@@ -1,11 +1,12 @@
-#[cfg(feature = "upstream")]
-use vortex_duckdb::duckdb::{ExtractedValue as Cell, QueryResult};
 #[cfg(not(feature = "upstream"))]
 use scandal_duckdb::{ExtractedValue as Cell, QueryResult};
+#[cfg(feature = "upstream")]
+use vortex_duckdb::duckdb::{ExtractedValue as Cell, QueryResult};
 use vortex_error::{VortexResult, vortex_bail};
 
 pub struct Answer {
     columns: u64,
+    #[allow(dead_code, reason = "Only the native suite reports batch counts.")]
     pub batches: u64,
     pub rows: u64,
     pub cells: Vec<Cell>,
@@ -39,8 +40,8 @@ impl Answer {
             }
         }
         Ok(Self {
-            batches,
             columns,
+            batches,
             rows,
             cells,
         })

@@ -1,69 +1,125 @@
 //! A file is installed once, when its footer finishes. Only the planning
 //! turn installs page inputs. The last handoff releases the file.
 use super::*;
-#[path="memory.rs"] pub(super) mod memory;
-use pages::Arrived;
+#[path = "memory.rs"]
+pub(super) mod memory;
 use crate::ledger::Kind;
 use crate::plan::AnyCell;
-#[path="decide.rs"] mod decide;
-#[path="reduce.rs"] mod reduce;
-#[path="advice.rs"] mod advice;
+use pages::Arrived;
+#[path = "advice.rs"]
+mod advice;
+#[path = "decide.rs"]
+mod decide;
+#[path = "reduce.rs"]
+mod reduce;
 
-#[path="evidence.rs"] mod evidence;
+#[path = "evidence.rs"]
+mod evidence;
 pub(super) use evidence::Inputs;
 
-#[path="order.rs"] pub(super) mod order;
+#[path = "order.rs"]
+pub(super) mod order;
 
 struct Table {
-    range:Range<u64>, col:usize, kind:Kind, cell:Arc<dyn AnyCell>, args:Args,
-    buyer:OnceLock<ConditionId>, installed:AtomicBool,
+    range: Range<u64>,
+    col: usize,
+    kind: Kind,
+    cell: Arc<dyn AnyCell>,
+    args: Args,
+    buyer: OnceLock<ConditionId>,
+    installed: AtomicBool,
 }
 
 pub(super) struct File {
-    visits:OnceLock<Vec<order::Visit>>,
-    g:usize, base:u64, end:u64, at:u64, rows:u64,
-    cols:Vec<Column>, known:Arc<[Arc<[Page]>]>, strips:planning::Layout,
-    tables:Mutex<plan::Tables>, cold:Vec<Table>, proofs:ArcSwapOption<(u64,Tests)>,
-    partition:OnceLock<Partition>, through:AtomicUsize, remaining:AtomicUsize,
-    inputs:Vec<Vec<PlanInputs>>, retained:Vec<Vec<AtomicUsize>>,
-    selected:Option<RowSet>, conditions:usize, pub(super) scope:Scope,
+    visits: OnceLock<Vec<order::Visit>>,
+    g: usize,
+    base: u64,
+    end: u64,
+    at: u64,
+    rows: u64,
+    cols: Vec<Column>,
+    known: Arc<[Arc<[Page]>]>,
+    strips: planning::Layout,
+    tables: Mutex<plan::Tables>,
+    cold: Vec<Table>,
+    proofs: ArcSwapOption<(u64, Tests)>,
+    partition: OnceLock<Partition>,
+    through: AtomicUsize,
+    remaining: AtomicUsize,
+    inputs: Vec<Vec<PlanInputs>>,
+    retained: Vec<Vec<AtomicUsize>>,
+    selected: Option<RowSet>,
+    conditions: usize,
+    pub(super) scope: Scope,
 }
 pub(crate) struct Strip {
-    decision:Decision, state:Mutex<Facts>,
-    trial:Mutex<Option<usize>>,
-    missing:AtomicUsize, left:AtomicUsize,
-    deferred:Mutex<Vec<(usize,Range<usize>)>>, ahead:Mutex<Option<bool>>,
-    mark:Arc<AtomicU64>, gate:AtomicUsize,
+    decision: Decision,
+    state: Mutex<Facts>,
+    trial: Mutex<Option<usize>>,
+    missing: AtomicUsize,
+    left: AtomicUsize,
+    deferred: Mutex<Vec<(usize, Range<usize>)>>,
+    ahead: Mutex<Option<bool>>,
+    mark: Arc<AtomicU64>,
+    gate: AtomicUsize,
 }
 
 impl Device {
-    pub(super) fn describe(&self,g:usize,expose:&Expose<'_>,after:&Await<'_,Op,Seat,Engine>) -> VortexResult<()> {
+    #[expect(
+        clippy::single_range_in_vec_init,
+        reason = "One interval, including its boundaries, is the input."
+    )]
+    pub(super) fn describe(
+        &self,
+        g: usize,
+        expose: &Expose<'_>,
+        after: &Await<'_, Op, Seat, Engine>,
+    ) -> VortexResult<()> {
         let lattice = &self.lattice;
         // A dense catalog may settle the whole reduction before we visit a group.
-        if g==0 && !self.prefix && lattice.query.rows.is_none() && lattice.query.conditions.is_empty()
+        if g == 0
+            && !self.prefix
+            && lattice.query.rows.is_none()
+            && lattice.query.conditions.is_empty()
             && let Some(Output::Aggregate { keys, requests }) = lattice.query.aggregate()
-            && keys.is_empty() && let Some(answer) = lattice.plan.scalar_partial(requests,&mut lattice.ctx.clone()) {
+            && keys.is_empty()
+            && let Some(answer) = lattice
+                .plan
+                .scalar_partial(requests, &mut lattice.ctx.clone())
+        {
             self.scan.partition().finish();
-            self.enqueue(0,RowSet::empty(),answer,&[]);
-            return Ok(())
+            self.enqueue(0, RowSet::empty(), answer, &[]);
+            return Ok(());
         }
-        let (file,Range { start:base,end },at,parent) = self.groups[g].clone();
-        let request = |goal,args:&Args| {
+        let (file, Range { start: base, end }, at, parent) = self.groups[g].clone();
+        let request = |goal, args: &Args| {
             let mut pending = vec![];
-            io::fetch(self,at,after,&mut pending,Some((g,goal)),0,args);
+            io::fetch(self, at, after, &mut pending, Some((g, goal)), 0, args);
             self.offer(pending);
         };
-        let selected_rows = lattice.query.rows.as_ref().map(|set|
-            set.intersect(&RowSet::from_range(base..end)).shifted_back(base));
+        let selected_rows = lattice.query.rows.as_ref().map(|set| {
+            set.intersect(&RowSet::from_range(base..end))
+                .shifted_back(base)
+        });
         let skip = selected_rows.as_ref().is_some_and(RowSet::is_empty) || {
             let mut ctx = lattice.ctx.clone();
             // Catalog paths describe data columns only. The synthetic delete flag
             // has its own schema, whose ordinal zero aliases the first data field.
-            lattice.query.conditions.iter().skip(usize::from(lattice.query.deletes))
-                .map(|c| Ok(c.judge(&self.catalog,base..end,false,&mut ctx)?.reject.len()==end-base))
-                .collect::<VortexResult<Vec<_>>>()?.contains(&true)
+            lattice
+                .query
+                .conditions
+                .iter()
+                .skip(usize::from(lattice.query.deletes))
+                .map(|c| {
+                    Ok(c.judge(&self.catalog, base..end, false, &mut ctx)?
+                        .reject
+                        .len()
+                        == end - base)
+                })
+                .collect::<VortexResult<Vec<_>>>()?
+                .contains(&true)
         };
-        let (mut root,mut args,mut scope) = match self.opening[g].lock().take() {
+        let (mut root, mut args, mut scope) = match self.opening[g].lock().take() {
             Some(turn) => turn,
             None => {
                 self.records.file();
@@ -73,49 +129,77 @@ impl Device {
                     Shape::Concat { .. } => lattice.plan.get(file)?,
                     _ => lattice.plan.clone(),
                 };
-                if g+1<self.groups.len() { expose(g+1,Goal::Describe,0,at+end-base) }
-                (child,vec![],Scope::below(&parent))
+                if g + 1 < self.groups.len() {
+                    expose(g + 1, Goal::Describe, 0, at + end - base)
+                }
+                (child, vec![], Scope::below(&parent))
             }
         };
-        let (mut rows,mut cols,mut strips,mut tables,mut cold) = (0,vec![],vec![0..0],vec![],vec![]);
+        let (mut rows, mut cols, mut strips, mut tables, mut cold) =
+            (0, vec![], vec![0..0], vec![], vec![]);
         if !skip {
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
-            let read = |s:&Address|io::bytes(&args,s);
+            let read = |s: &Address| io::bytes(&args, s);
             scope.list(root.objects());
-            let mut seen = Arrived::new(&read,&lattice.ctx,&scope);
-            while let Shape::Unopened(cell) = root.shape() && let Some(value) = seen.value(&cell.erase())? {
+            let mut seen = Arrived::new(&read, &lattice.ctx, &scope);
+            while let Shape::Unopened(cell) = root.shape()
+                && let Some(value) = seen.value(&cell.erase())?
+            {
                 root = root.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
                 if !root.objects().is_empty() {
                     drop(seen);
                     scope.list(root.objects());
-                    seen = Arrived::new(&read,&lattice.ctx,&scope);
+                    seen = Arrived::new(&read, &lattice.ctx, &scope);
                 }
             }
-            let layout = if seen.missing.borrow().is_empty() && root.rows()>0 { lattice.columns_of(&root,&seen,&self.records)? } else { None };
-            let (missing,held) = (seen.missing.take(),seen.held.take());
-            if missing.is_empty() && let Some((c,s,found)) = layout && !s.is_empty() && let Some((t,more)) = lattice.zone_inputs(root.rows(),found,&seen,false)? {
-                match if !self.prefix && selected_rows.is_none() { lattice.answer(root.rows(),&t,&c,&seen)? } else { None } {
-                    Some(answer) => self.enqueue(base,RowSet::empty(),answer,&[]),
-                    None => (rows,cols,strips,tables,cold) = (root.rows(),c,s,t,more),
+            let layout = if seen.missing.borrow().is_empty() && root.rows() > 0 {
+                lattice.columns_of(&root, &seen, &self.records)?
+            } else {
+                None
+            };
+            let (missing, held) = (seen.missing.take(), seen.held.take());
+            if missing.is_empty()
+                && let Some((c, s, found)) = layout
+                && !s.is_empty()
+                && let Some((t, more)) = lattice.zone_inputs(root.rows(), found, &seen, false)?
+            {
+                match if !self.prefix && selected_rows.is_none() {
+                    lattice.answer(root.rows(), &t, &c, &seen)?
+                } else {
+                    None
+                } {
+                    Some(answer) => self.enqueue(base, RowSet::empty(), answer, &[]),
+                    None => (rows, cols, strips, tables, cold) = (root.rows(), c, s, t, more),
                 }
             }
             // A single-input reduction can trade its data read for one map read.
             // Both pay a trip. Compare only the bytes neither the footer nor
             // another request supplied. Never follow a second, unpriced wave.
             let mut wave = scope.keyed(missing).0;
-            if wave.is_empty() && !self.prefix && selected_rows.is_none() && lattice.query.conditions.is_empty()
+            if wave.is_empty()
+                && !self.prefix
+                && selected_rows.is_none()
+                && lattice.query.conditions.is_empty()
                 && let [column] = cols.as_slice()
                 && let Shape::Leaf(leaf) = column.1.shape()
-                && let Some(Output::Aggregate {keys,requests}) = lattice.query.aggregate()
-                && keys.is_empty() && requests.iter().all(|r|r.is_row_count() || r.top_field_ordinal().is_some()) {
-                let price = |needs:&[_]| {
+                && let Some(Output::Aggregate { keys, requests }) = lattice.query.aggregate()
+                && keys.is_empty()
+                && requests
+                    .iter()
+                    .all(|r| r.is_row_count() || r.top_field_ordinal().is_some())
+            {
+                let price = |needs: &[_]| {
                     let mut spans = vec![];
-                    pages::needs(needs,&scope,&mut spans,&mut vec![]);
+                    pages::needs(needs, &scope, &mut spans, &mut vec![]);
                     scope.keyed(spans)
                 };
-                let (_,data) = price(leaf.inputs());
-                if let Some((map,_)) = cold.iter().map(|(_,_,_,c)|price(c.inputs()))
-                    .filter(|(_,cost)|*cost>0 && *cost<data).min_by_key(|(_,cost)|*cost) {
+                let (_, data) = price(leaf.inputs());
+                if let Some((map, _)) = cold
+                    .iter()
+                    .map(|(_, _, _, c)| price(c.inputs()))
+                    .filter(|(_, cost)| *cost > 0 && *cost < data)
+                    .min_by_key(|(_, cost)| *cost)
+                {
                     wave = map;
                 }
             }
@@ -123,272 +207,440 @@ impl Device {
                 scope.keep(seen.cells.take());
                 args.extend(wave.iter().cloned());
                 let mut opening = self.opening[g].lock();
-                *opening = Some((root,args,scope));
-                request(Goal::Describe,&wave);
-                return Ok(())
+                *opening = Some((root, args, scope));
+                request(Goal::Describe, &wave);
+                return Ok(());
             }
             scope.hold(held);
         }
-        if lattice.query.conditions.is_empty() { cold.clear() }
-        let cold = cold.into_iter().map(|(range,i,kind,cell)| {
-            let mut spans = vec![];
-            pages::needs(cell.inputs(),&scope,&mut spans,&mut vec![]);
-            let inputs = scope.keyed(spans).0;
-            Table { range,col:i,kind,cell,args:inputs,buyer:OnceLock::new(),installed:AtomicBool::new(false) }
-        }).collect();
-        let proofs = ArcSwapOption::from(Some(Arc::new((self.proof_version(),lattice.judge(&tables)?))));
-        let strips:planning::Layout = strips.into_iter().map(|r|(r,OnceLock::new())).collect();
+        if lattice.query.conditions.is_empty() {
+            cold.clear()
+        }
+        let cold = cold
+            .into_iter()
+            .map(|(range, i, kind, cell)| {
+                let mut spans = vec![];
+                pages::needs(cell.inputs(), &scope, &mut spans, &mut vec![]);
+                let inputs = scope.keyed(spans).0;
+                Table {
+                    range,
+                    col: i,
+                    kind,
+                    cell,
+                    args: inputs,
+                    buyer: OnceLock::new(),
+                    installed: AtomicBool::new(false),
+                }
+            })
+            .collect();
+        let proofs = ArcSwapOption::from(Some(Arc::new((
+            self.proof_version(),
+            lattice.judge(&tables)?,
+        ))));
+        let strips: planning::Layout = strips.into_iter().map(|r| (r, OnceLock::new())).collect();
         let through = AtomicUsize::new(strips.len());
-        let known:Arc<[_]> = cols.iter().take(lattice.query.projected).map(|c| c.2.clone()).collect();
-        let users:Vec<Vec<_>> = cols.iter().map(|c| c.2.iter()
-            .map(|p| AtomicUsize::new(overlaps(&strips,&p.rows).count())).collect()).collect();
-        let inputs = cols.iter().map(|c| c.2.iter().map(|_|PlanInputs::default()).collect()).collect();
-        let file = Arc::new(File { visits:OnceLock::new(),partition:OnceLock::new(),g,base,end,at,rows,cols,known,through,retained:users,inputs,tables:Mutex::new(tables),cold,
-            remaining:AtomicUsize::new(strips.len()),strips,proofs,
-            selected:selected_rows,conditions:lattice.query.conditions.iter().count(),scope });
+        let known: Arc<[_]> = cols
+            .iter()
+            .take(lattice.query.projected)
+            .map(|c| c.2.clone())
+            .collect();
+        let users: Vec<Vec<_>> = cols
+            .iter()
+            .map(|c| {
+                c.2.iter()
+                    .map(|p| AtomicUsize::new(overlaps(&strips, &p.rows).count()))
+                    .collect()
+            })
+            .collect();
+        let inputs = cols
+            .iter()
+            .map(|c| c.2.iter().map(|_| PlanInputs::default()).collect())
+            .collect();
+        let file = Arc::new(File {
+            visits: OnceLock::new(),
+            partition: OnceLock::new(),
+            g,
+            base,
+            end,
+            at,
+            rows,
+            cols,
+            known,
+            through,
+            retained: users,
+            inputs,
+            tables: Mutex::new(tables),
+            cold,
+            remaining: AtomicUsize::new(strips.len()),
+            strips,
+            proofs,
+            selected: selected_rows,
+            conditions: lattice.query.conditions.iter().count(),
+            scope,
+        });
         self.active[g].store(Some(file));
-        self.begin_file(g,expose);
+        self.begin_file(g, expose);
         Ok(())
     }
-
 }
 
 impl File {
-    fn position(&self,i:usize) -> u64 {
-        self.visits.get().map_or_else(|| self.at+self.strips[i].0.start,|v|v[i].at)
+    fn position(&self, i: usize) -> u64 {
+        self.visits
+            .get()
+            .map_or_else(|| self.at + self.strips[i].0.start, |v| v[i].at)
     }
-    fn strip(&self,i:usize) -> &Strip {
+    fn strip(&self, i: usize) -> &Strip {
         self.strips[i].1.get_or_init(|| {
             let range = self.strips[i].0.clone();
-            let n = self.cols[..self.known.len()].iter().map(|c|covering(c,&range).count()).sum();
+            let n = self.cols[..self.known.len()]
+                .iter()
+                .map(|c| covering(c, &range).count())
+                .sum();
             let mut live = RowSet::from_range(range.clone());
-            if let Some(rows) = &self.selected { live = live.intersect(rows) }
-            Strip { decision:Decision { rows:range,claim:OnceLock::new() },state:Mutex::new((live,vec![],vec![0;self.conditions],None)),
-                left:AtomicUsize::new(n),
-                ahead:Default::default(),deferred:Default::default(),mark:Default::default(),
-                gate:Default::default(),trial:Default::default(),missing:Default::default() }
+            if let Some(rows) = &self.selected {
+                live = live.intersect(rows)
+            }
+            Strip {
+                decision: Decision {
+                    rows: range,
+                    claim: OnceLock::new(),
+                },
+                state: Mutex::new((live, vec![], vec![0; self.conditions], None)),
+                left: AtomicUsize::new(n),
+                ahead: Default::default(),
+                deferred: Default::default(),
+                mark: Default::default(),
+                gate: Default::default(),
+                trial: Default::default(),
+                missing: Default::default(),
+            }
         })
     }
-    fn users(&self,page:&Page) -> impl Iterator<Item=usize> + '_ {
+    fn users(&self, page: &Page) -> impl Iterator<Item = usize> + '_ {
         let end = self.through.load(Acquire);
-        overlaps(&self.strips,&page.rows).take_while(move |&i|i<end)
+        overlaps(&self.strips, &page.rows).take_while(move |&i| i < end)
     }
 
-    fn claim(&self,d:&Device,i:usize) -> &Partition {
-        let part = self.partition.get_or_init(||d.scan.partition().split(self.at..self.at+(self.end-self.base)));
+    fn claim(&self, d: &Device, i: usize) -> &Partition {
+        let part = self.partition.get_or_init(|| {
+            d.scan
+                .partition()
+                .split(self.at..self.at + (self.end - self.base))
+        });
         let strip = &self.strip(i).decision;
-        assert!(strip.claim.set(part.stretch(strip.rows.clone(),self.known.clone())).is_ok());
+        assert!(
+            strip
+                .claim
+                .set(part.stretch(strip.rows.clone(), self.known.clone()))
+                .is_ok()
+        );
         part
     }
 
-    fn page_input(&self,col:usize,j:usize) -> VortexResult<Inputs> {
+    fn page_input(&self, col: usize, j: usize) -> VortexResult<Inputs> {
         let column = &self.cols[col];
         let page = &column.2[j];
         // One outer slot can stand for a whole chunk in a file of many groups.
-        let (base,node) = match column.1.shape() {
-            Shape::Concat { .. } => (page.rows.start,column.1.get(j)?),
-            _ => (0,column.1.clone()),
+        let (base, node) = match column.1.shape() {
+            Shape::Concat { .. } => (page.rows.start, column.1.get(j)?),
+            _ => (0, column.1.clone()),
         };
-        let rows = RowSet::from_range(page.rows.start-base..page.rows.end-base);
-        Inputs::new(node,base,&rows,&self.scope)
+        let rows = RowSet::from_range(page.rows.start - base..page.rows.end - base);
+        Inputs::new(node, base, &rows, &self.scope)
     }
-    fn install(&self,d:&Device,i:usize) -> VortexResult<usize> {
+    fn install(&self, d: &Device, i: usize) -> VortexResult<usize> {
         let span = &self.strips[i].0;
         let cols = &self.cols;
         let mut charge = 0;
-        for (col,column) in cols.iter().enumerate() {
-            let [read,made] = d.grown[col].each_ref().map(|n|n.load(Relaxed) as usize);
-            for j in covering(column,span) {
+        for (col, column) in cols.iter().enumerate() {
+            let [read, made] = d.grown[col].each_ref().map(|n| n.load(Relaxed) as usize);
+            for j in covering(column, span) {
                 let page = &column.2[j];
-                if page.rows.start<span.start || page.get().is_some() { continue }
+                if page.rows.start < span.start || page.get().is_some() {
+                    continue;
+                }
                 let mut input = self.inputs[col][j].lock();
                 if input.is_none() {
-                    *input = Some(self.page_input(col,j)?);
+                    *input = Some(self.page_input(col, j)?);
                 }
                 let new_bytes = input.as_ref().unwrap().new_bytes;
-                charge += new_bytes+(new_bytes as u128*made as u128/read.max(1) as u128) as usize;
+                charge +=
+                    new_bytes + (new_bytes as u128 * made as u128 / read.max(1) as u128) as usize;
             }
         }
         Ok(charge.max(1))
     }
-    fn plan(&self,d:&Device,start:usize,expose:&Expose<'_>,push:&SendWork<'_>,fields:&mut Fields) -> VortexResult<()> {
-        let (lattice,goal) = (&d.lattice,Goal::Visible(0));
+    fn plan(
+        &self,
+        d: &Device,
+        start: usize,
+        expose: &Expose<'_>,
+        push: &SendWork<'_>,
+        fields: &mut Fields,
+    ) -> VortexResult<()> {
+        let (lattice, goal) = (&d.lattice, Goal::Visible(0));
         let tests = &lattice.query.conditions;
         let more = if d.speculative { 1 } else { d.need().max(1) };
 
         let mut room = d.memory.available();
         for i in start..self.strips.len() {
             let span = &self.strips[i].0;
-            if i>=self.through.load(Acquire) { return Ok(()) }
+            if i >= self.through.load(Acquire) {
+                return Ok(());
+            }
 
             // A prediction can shorten this refill. Only host pulls and makers spend.
-            room = room.saturating_sub(self.install(d,i)?);
+            room = room.saturating_sub(self.install(d, i)?);
             let pos = self.position(i);
             let strip = self.strip(i);
             {
                 let mut path = d.history.lock();
-                if d.speculative && path.first_key_value().is_some_and(|(_,head)|pos>=head.load(Acquire)) { *strip.ahead.lock() = Some(false); }
-                assert!(path.insert(pos,strip.mark.clone()).is_none());
+                if d.speculative
+                    && path
+                        .first_key_value()
+                        .is_some_and(|(_, head)| pos >= head.load(Acquire))
+                {
+                    *strip.ahead.lock() = Some(false);
+                }
+                assert!(path.insert(pos, strip.mark.clone()).is_none());
             }
-            if !d.prefix && self.visits.get().is_none() { self.claim(d,i); }
+            if !d.prefix && self.visits.get().is_none() {
+                self.claim(d, i);
+            }
             // Publish the refill together.
             if let Some(visits) = self.visits.get() {
-                if let Some((g,j)) = visits[i].next {
+                if let Some((g, j)) = visits[i].next {
                     let next = d.active[g].load_full().unwrap();
-                    expose(g,goal,j,next.position(j));
-                } else { d.advance(visits[i].end,expose) }
-            } else if i+1==self.strips.len() { d.advance(self.g+1,expose) }
+                    expose(g, goal, j, next.position(j));
+                } else {
+                    d.advance(visits[i].end, expose)
+                }
+            } else if i + 1 == self.strips.len() {
+                d.advance(self.g + 1, expose)
+            }
 
             let version = d.proof_version();
             // The same resident evidence can exclude a different set of pages after a delivery.
             let mut proofs = self.proofs.load_full().unwrap();
-            if proofs.0!=version {
-                proofs = Arc::new((version,lattice.judge(&self.tables.lock())?));
+            if proofs.0 != version {
+                proofs = Arc::new((version, lattice.judge(&self.tables.lock())?));
                 self.proofs.store(Some(proofs.clone()));
             }
             let mut state = self.strip(i).state.lock();
-            for (id,accept,reject) in &proofs.1 {
+            for (id, accept, reject) in &proofs.1 {
                 state.2[id.0 as usize] = tests.get(*id).generation();
                 state.0 = state.0.difference(reject);
-                if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() { state.1.push(*id) }
+                if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() {
+                    state.1.push(*id)
+                }
             }
             drop(state);
-            self.choose(d,push,fields,goal,i,None)?;
-            if self.visits.get().is_some() { break }
-            if i+1<self.strips.len() && (room==0 || i+1-start>=more || !d.admit(self.at+span.end,None)) {
-                expose(self.g,goal,i+1,self.at+span.end);
-                break
+            self.choose(d, push, fields, goal, i, None)?;
+            if self.visits.get().is_some() {
+                break;
+            }
+            if i + 1 < self.strips.len()
+                && (room == 0 || i + 1 - start >= more || !d.admit(self.at + span.end, None))
+            {
+                expose(self.g, goal, i + 1, self.at + span.end);
+                break;
             }
         }
         Ok(())
     }
 
-    fn release_payload(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,seat:&mut Seat,
-        now:&dyn Fn()->u64,i:usize) -> VortexResult<()> {
+    fn release_payload(
+        &self,
+        d: &Device,
+        push: &SendWork<'_>,
+        fields: &mut Fields,
+        seat: &mut Seat,
+        now: &dyn Fn() -> u64,
+        i: usize,
+    ) -> VortexResult<()> {
         let cols = &self.cols;
         let ready = std::mem::take(&mut *self.strip(i).deferred.lock());
-        for (col,run) in ready {
+        for (col, run) in ready {
             for j in run {
                 let page = &cols[col].2[j];
                 let mut used = false;
                 for k in self.users(page) {
-                    used |= self.strip(k).current(d,cols,seat,now)?.overlaps_range(page.rows.clone());
+                    used |= self
+                        .strip(k)
+                        .current(d, cols, seat, now)?
+                        .overlaps_range(page.rows.clone());
                 }
-                self.payload(push,fields,col,j,used);
+                self.payload(push, fields, col, j, used);
             }
         }
         Ok(())
     }
 
-    pub(super) fn run(&self,d:&Device,goal:Goal,range:Range<usize>,after:&Await<'_,Op,Seat,Engine>,push:&SendWork<'_>,expose:&Expose<'_>,
-        fields:&mut Fields,seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<()> {
-        let (lattice,cols) = (&d.lattice,&self.cols);
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the inputs to a single turn explicit."
+    )]
+    pub(super) fn run(
+        &self,
+        d: &Device,
+        goal: Goal,
+        range: Range<usize>,
+        after: &Await<'_, Op, Seat, Engine>,
+        push: &SendWork<'_>,
+        expose: &Expose<'_>,
+        fields: &mut Fields,
+        seat: &mut Seat,
+        now: &dyn Fn() -> u64,
+    ) -> VortexResult<()> {
+        let (lattice, cols) = (&d.lattice, &self.cols);
         let tests = &lattice.query.conditions;
 
         for i in range {
             match goal {
-                Goal::Entries => self.apply_proof(d,push,fields,i)?,
-                Goal::Rank => if i<self.through.load(Acquire) { self.choose(d,push,fields,goal,i,None)? },
-                Goal::Visible(_) => return self.plan(d,i,expose,push,fields),
+                Goal::Entries => self.apply_proof(d, push, fields, i)?,
+                Goal::Rank => {
+                    if i < self.through.load(Acquire) {
+                        self.choose(d, push, fields, goal, i, None)?
+                    }
+                }
+                Goal::Visible(_) => return self.plan(d, i, expose, push, fields),
                 Goal::Field(key) | Goal::Open(key) => {
                     let col = key;
                     let column = &cols[col];
                     let page = &column.2[i];
-                    let selected = self.users(page).map(|j| self.strip(j).current(d,cols,seat,now).map(|r| r.intersect(&RowSet::from_range(page.rows.clone()))))
+                    let selected = self
+                        .users(page)
+                        .map(|j| {
+                            self.strip(j)
+                                .current(d, cols, seat, now)
+                                .map(|r| r.intersect(&RowSet::from_range(page.rows.clone())))
+                        })
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
                     let mut slot = self.inputs[col][i].lock();
                     if rows.is_empty() {
                         slot.take();
                         drop(slot);
-                        page.land(Mutex::new(None), |user| self.resume(push,user,col));
-                        continue
+                        page.land(Mutex::new(None), |user| self.resume(push, user, col));
+                        continue;
                     }
-                    if matches!(goal,Goal::Field(_)) {
+                    if matches!(goal, Goal::Field(_)) {
                         let mut input = slot.take().unwrap();
                         drop(slot);
-                        input.refine(d,col,&rows,&self.scope)?;
+                        input.refine(d, col, &rows, &self.scope)?;
                         *self.inputs[col][i].lock() = Some(input);
-                        fields.push(Want::Page(col,i,true));
-                        continue
+                        fields.push(Want::Page(col, i, true));
+                        continue;
                     }
                     let n = rows.len();
-                    let [read,made] = d.grown[col].each_ref().map(|n|n.load(Relaxed));
+                    let [read, made] = d.grown[col].each_ref().map(|n| n.load(Relaxed));
                     let input = slot.as_ref().unwrap();
-                    let bytes = input.args.iter().map(|(a,_)|u64::from(a.span.len)).sum::<u64>();
-                    let estimate = if read>0 { bytes.saturating_mul(made)/read } else {
-                        match input.plan.dtype() {
-                            vortex_array::dtype::DType::Primitive(p,_) => {
-                                let full = n.saturating_mul(p.byte_width() as u64);
-                                if bytes==full { 0 } else { full }
+                    let bytes = input
+                        .args
+                        .iter()
+                        .map(|(a, _)| u64::from(a.span.len))
+                        .sum::<u64>();
+                    let estimate =
+                        if let Some(estimate) = bytes.saturating_mul(made).checked_div(read) {
+                            estimate
+                        } else {
+                            match input.plan.dtype() {
+                                vortex_array::dtype::DType::Primitive(p, _) => {
+                                    let full = n.saturating_mul(p.byte_width() as u64);
+                                    if bytes == full { 0 } else { full }
+                                }
+                                _ => bytes.max(n),
                             }
-                            _ => bytes.max(n),
-                        }
+                        };
+                    let op = (self.g, goal);
+                    let Some(credit) = d.decode(op, i, estimate as usize, || after.delay(op, i))
+                    else {
+                        continue;
                     };
-                    let op = (self.g,goal);
-                    let Some(credit) = d.decode(op,i,estimate as usize,||after.delay(op,i)) else { continue };
                     let mut input = slot.take().unwrap();
                     drop(slot);
                     let start = now();
-                    let read = |s:&Address|io::bytes(&input.args,s);
-                    let at = Arrived::new(&read,&lattice.ctx,&self.scope);
-                    let decoded = lattice.decode_page(col,input.base,&input.plan,rows,&at)?;
-                    let (missing,edges) = (at.missing.take(),at.edges.take());
+                    let read = |s: &Address| io::bytes(&input.args, s);
+                    let at = Arrived::new(&read, &lattice.ctx, &self.scope);
+                    let decoded = lattice.decode_page(col, input.base, &input.plan, rows, &at)?;
+                    let (missing, edges) = (at.missing.take(), at.edges.take());
                     let edge_cells = at.edge_cells.take();
                     let Some(decoded) = decoded else {
                         input.held.extend(edge_cells);
                         input.held.extend(at.cells.take());
                         input.args.extend(self.scope.keyed(missing).0);
                         *self.inputs[col][i].lock() = Some(input);
-                        fields.push(Want::Page(col,i,true));
-                        continue
+                        fields.push(Want::Page(col, i, true));
+                        continue;
                     };
                     let elapsed = now().saturating_sub(start);
                     let made = {
                         let mut value = decoded.lock();
-                        let (_,array,_,held) = value.as_mut().unwrap();
-                        let (made,buffers) = memory::retain(credit,array,&[],&input.args);
+                        let (_, array, _, held) = value.as_mut().unwrap();
+                        let (made, buffers) = memory::retain(credit, array, &[], &input.args);
                         *held = buffers;
                         made as u64
                     };
-                    for (sum,n) in d.grown[col].iter().zip([bytes,made]) { sum.fetch_add(n,Relaxed); }
-                    d.records.page(lattice,col,n,&decoded,elapsed);
-                    if !tests.is_empty() { seat.2.push((goal,n,0,elapsed)) }
-                    page.land(decoded,|user| self.resume(push,user,col));
+                    for (sum, n) in d.grown[col].iter().zip([bytes, made]) {
+                        sum.fetch_add(n, Relaxed);
+                    }
+                    d.records.page(lattice, col, n, &decoded, elapsed);
+                    if !tests.is_empty() {
+                        seat.2.push((goal, n, 0, elapsed))
+                    }
+                    page.land(decoded, |user| self.resume(push, user, col));
                     // Elements at the edge of a page belong to its neighbour too.
                     if !edges.is_empty() || !edge_cells.is_empty() {
-                        for near in [i.wrapping_sub(1),i+1] {
-                            let Some(slot) = self.inputs[col].get(near) else { continue };
+                        for near in [i.wrapping_sub(1), i + 1] {
+                            let Some(slot) = self.inputs[col].get(near) else {
+                                continue;
+                            };
                             let mut slot = slot.lock();
                             // The next list page may belong to a later refill. Give
                             // its shared edge a home before dropping the last reference.
-                            if near>i && slot.is_none() && self.users(&cols[col].2[near]).next().is_some_and(|k|self.strips[k].1.get().is_none()) {
-                                *slot = Some(self.page_input(col,near)?);
+                            if near > i
+                                && slot.is_none()
+                                && self
+                                    .users(&cols[col].2[near])
+                                    .next()
+                                    .is_some_and(|k| self.strips[k].1.get().is_none())
+                            {
+                                *slot = Some(self.page_input(col, near)?);
                             }
                             if let Some(other) = slot.as_mut() {
                                 other.held.extend(edge_cells.iter().cloned());
-                                other.args.extend(input.args.iter().filter(|a|edges.contains(&a.0)).cloned());
+                                other.args.extend(
+                                    input.args.iter().filter(|a| edges.contains(&a.0)).cloned(),
+                                );
                             }
                         }
                     }
                 }
                 Goal::Test(id) => {
-                    if i>=self.through.load(Acquire) { continue }
-                    let Strip {decision:strip,state,..} = self.strip(i);
+                    if i >= self.through.load(Acquire) {
+                        continue;
+                    }
+                    let Strip {
+                        decision: strip,
+                        state,
+                        ..
+                    } = self.strip(i);
                     let facts = self.proofs.load();
                     let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;
                     let live = state.lock().0.clone();
                     let under = live.difference(accepted);
                     if under.is_empty() {
-                        self.choose(d,push,fields,goal,i,Some(accepted.clone()))?;
-                        continue
+                        self.choose(d, push, fields, goal, i, Some(accepted.clone()))?;
+                        continue;
                     }
                     let c = tests.get(id);
                     let version = c.generation();
-                    let hits = match lattice.test_rows(id,cols,&strip.rows,&under,seat,now) {
+                    let hits = match lattice.test_rows(id, cols, &strip.rows, &under, seat, now) {
                         // The rows before the failure may be all that a limit needs.
                         Err(cause) if d.prefix => {
-                            let (hits,end) = lattice.before_failure(id,cols,&strip.rows,&under)?;
+                            let (hits, end) =
+                                lattice.before_failure(id, cols, &strip.rows, &under)?;
                             let mut state = state.lock();
                             state.0 = state.0.intersect(&RowSet::from_range(0..end));
                             state.3 = Some(cause);
@@ -396,30 +648,38 @@ impl File {
                         }
                         hits => hits?,
                     };
-                    let before = std::mem::replace(&mut state.lock().2[id.0 as usize],version);
-                    if c.is_advice() && version>before && hits.is_empty() && under.len()==live.len()
-                        && let Some(lost) = self.strip(i).ahead.lock().as_mut() { *lost = true; }
-                    self.choose(d,push,fields,goal,i,Some(hits.union(accepted)))?
+                    let before = std::mem::replace(&mut state.lock().2[id.0 as usize], version);
+                    if c.is_advice()
+                        && version > before
+                        && hits.is_empty()
+                        && under.len() == live.len()
+                        && let Some(lost) = self.strip(i).ahead.lock().as_mut()
+                    {
+                        *lost = true;
+                    }
+                    self.choose(d, push, fields, goal, i, Some(hits.union(accepted)))?
                 }
                 Goal::Advice(_) => {
-                    self.release_payload(d,push,fields,seat,now,i)?;
+                    self.release_payload(d, push, fields, seat, now, i)?;
                 }
                 Goal::Emit(col) => {
                     for j in self.users(&cols[col].2[i]) {
-                        if d.advice[col].is_some() && self.strip(j).missing.fetch_sub(1,AcqRel)==1 {
-                            self.release_payload(d,push,fields,seat,now,j)?;
+                        if d.advice[col].is_some()
+                            && self.strip(j).missing.fetch_sub(1, AcqRel) == 1
+                        {
+                            self.release_payload(d, push, fields, seat, now, j)?;
                         }
-                        if self.strip(j).left.fetch_sub(1,AcqRel) == 1 {
-                            self.signal(d,push,j,Goal::Groups);
+                        if self.strip(j).left.fetch_sub(1, AcqRel) == 1 {
+                            self.signal(d, push, j, Goal::Groups);
                         }
                     }
                 }
                 Goal::Groups => {
-                    let live = self.strip(i).current(d,cols,seat,now)?;
-                    let pieces = self.pieces(d,live.len()) as usize;
-                    self.send(push,Goal::Reduce(i,pieces),0..pieces);
+                    let live = self.strip(i).current(d, cols, seat, now)?;
+                    let pieces = self.pieces(d, live.len()) as usize;
+                    self.send(push, Goal::Reduce(i, pieces), 0..pieces);
                 }
-                Goal::Reduce(index,count) => self.reduce(d,seat,now,index,i,count)?,
+                Goal::Reduce(index, count) => self.reduce(d, seat, now, index, i, count)?,
                 _ => unreachable!(),
             }
         }

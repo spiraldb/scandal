@@ -1400,12 +1400,16 @@ impl ExecutionPlan for ScandalExec {
             }
             ScanEmit::Unnest(unnest) => {
                 let output = (**unnest).clone();
-                let export = arrow_stream::RowExport::identity(self.schema(), self.vortex_session());
+                let export =
+                    arrow_stream::RowExport::identity(self.schema(), self.vortex_session());
                 self.streams.execute(
-                    partition, self.output_partitions, &self.metrics,
+                    partition,
+                    self.output_partitions,
+                    &self.metrics,
                     ScanOutput::rows(Arc::new(export), &context),
                     || {
-                        let exec = Arc::clone(self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())));
+                        let exec =
+                            Arc::clone(self.init_exec.get_or_init(|| Arc::new(self.fresh_clone())));
                         async move { exec.init_unnest_state(&output, &context) }
                     },
                     Ok,

@@ -99,14 +99,19 @@ pub fn try_from_grouped_expression(
 ) -> VortexResult<Option<Expression>> {
     if let Some([condition, yes, no]) = value.single_case() {
         // Restrict branches to values that can safely be evaluated eagerly.
-        if ![yes, no].iter().all(|e| matches!(e.as_class(), Some(BoundColumnRef(_) | BoundConstant(_)))) {
+        if ![yes, no]
+            .iter()
+            .all(|e| matches!(e.as_class(), Some(BoundColumnRef(_) | BoundConstant(_))))
+        {
             return Ok(None);
         }
         let (Some(test), Some(a), Some(b)) = (
             try_from_grouped_expression(condition, fields)?,
             try_from_grouped_expression(yes, fields)?,
             try_from_grouped_expression(no, fields)?,
-        ) else { return Ok(None) };
+        ) else {
+            return Ok(None);
+        };
         return Ok(Some(vortex::expr::case_when(test, a, b)));
     }
     try_from_expression_inner(
@@ -230,7 +235,11 @@ fn try_from_expression_inner(
         }
         BoundColumnRef(col_ref) => {
             let name = col_ref.name.as_ref();
-            if name == "file_row_number" && !ctx.fields.is_some_and(|fields| fields.iter().any(|field| field.name == name)) {
+            if name == "file_row_number"
+                && !ctx
+                    .fields
+                    .is_some_and(|fields| fields.iter().any(|field| field.name == name))
+            {
                 return Ok(Some(row_idx()));
             }
 

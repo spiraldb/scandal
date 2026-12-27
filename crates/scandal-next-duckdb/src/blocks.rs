@@ -16,8 +16,16 @@ pub(crate) struct Blocks {
 }
 
 impl Blocks {
-    pub fn new(object: u32, header: DuckDbFileHeader, registry: BlockRegistry) -> VortexResult<Self> {
-        let mut blocks = Self { object, store: MetadataBlockStore::with_header(header), shared: BTreeMap::default() };
+    pub fn new(
+        object: u32,
+        header: DuckDbFileHeader,
+        registry: BlockRegistry,
+    ) -> VortexResult<Self> {
+        let mut blocks = Self {
+            object,
+            store: MetadataBlockStore::with_header(header),
+            shared: BTreeMap::default(),
+        };
         for id in registry.metadata.into_iter().chain(registry.shared) {
             let cell = blocks.shared_block(id)?;
             blocks.shared.insert(id, cell);
@@ -27,10 +35,14 @@ impl Blocks {
 
     /// One block can serve columns in different groups. Only a dependency asks for it.
     pub fn holding(&self, plan: Plan) -> Plan {
-        self.shared.values().fold(plan, |plan, block| plan.holding(block))
+        self.shared
+            .values()
+            .fold(plan, |plan, block| plan.holding(block))
     }
 
-    pub fn weight(&self) -> usize { self.shared.len() * 256 }
+    pub fn weight(&self) -> usize {
+        self.shared.len() * 256
+    }
 
     pub fn continuation(&self, id: i64) -> VortexResult<Buffer<Cell<ByteBuffer>>> {
         match self.shared.get(&id) {
@@ -44,7 +56,9 @@ impl Blocks {
     }
 
     pub fn shared_block(&self, id: i64) -> VortexResult<Cell<ByteBuffer>> {
-        if let Some(cell) = self.shared.get(&id) { return Ok(cell.clone()) }
+        if let Some(cell) = self.shared.get(&id) {
+            return Ok(cell.clone());
+        }
         let store = self.store.clone();
         Ok(Cell::read(self.span(id)?, move |bytes| {
             let block = ByteBuffer::from(store.verify(id, bytes.clone().into_bytes())?);
@@ -55,7 +69,11 @@ impl Blocks {
 }
 
 pub(crate) fn span(object: u32, store: &MetadataBlockStore, id: i64) -> VortexResult<Span> {
-    Ok(Span { object, offset: store.offset(id)?, len: store.width()? })
+    Ok(Span {
+        object,
+        offset: store.offset(id)?,
+        len: store.width()?,
+    })
 }
 
 /// Reconstruct the mapping from inputs to block numbers by following the stream's pointers.

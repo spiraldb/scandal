@@ -29,24 +29,47 @@ fn check_rows(expected: &[Vec<ExtractedValue>], actual: &[Vec<ExtractedValue>], 
 }
 
 fn counters() -> [u64; 7] {
-    [&IO.file_reads, &IO.file_bytes, &IO.blocked_on_reads, &IO.parked, &IO.next_advice,
-     &IO.next_migrations, &IO.next_rows]
-        .map(|counter| counter.load(Ordering::Relaxed))
+    [
+        &IO.file_reads,
+        &IO.file_bytes,
+        &IO.blocked_on_reads,
+        &IO.parked,
+        &IO.next_advice,
+        &IO.next_migrations,
+        &IO.next_rows,
+    ]
+    .map(|counter| counter.load(Ordering::Relaxed))
 }
 
+#[expect(
+    clippy::use_debug,
+    reason = "The comparison harness uses the exact debug representation as an answer key."
+)]
 fn compare(db: &Database, format: &str, args: &str, native: &str) -> VortexResult<()> {
     let old = format!("scandal_{format}({args})");
     let new = format!("next_{format}({args})");
     for (case, sql) in [
-        ("project", "SELECT s, id FROM @ WHERE cat=3 AND id<200 ORDER BY id"),
-        ("nulls", "SELECT id, s FROM @ WHERE s IS NULL OR cat=4 ORDER BY id"),
+        (
+            "project",
+            "SELECT s, id FROM @ WHERE cat=3 AND id<200 ORDER BY id",
+        ),
+        (
+            "nulls",
+            "SELECT id, s FROM @ WHERE s IS NULL OR cat=4 ORDER BY id",
+        ),
         ("empty", "SELECT id FROM @ WHERE id<0"),
         ("count", "SELECT count(*) FROM @"),
         ("filtered count", "SELECT count(*) FROM @ WHERE cat=3"),
-        ("empty measures", "SELECT count(*), min(id), sum(cat) FROM @ WHERE id<0"),
+        (
+            "empty measures",
+            "SELECT count(*), min(id), sum(cat) FROM @ WHERE id<0",
+        ),
         ("limit", "SELECT cat FROM @ WHERE cat=2 LIMIT 37 OFFSET 13"),
         ("top", "SELECT id, s FROM @ ORDER BY id LIMIT 11"),
-        ("join", "SELECT id, s FROM @ JOIN range(100,300) keys(i) ON id=i ORDER BY id"),
+        (
+            "join",
+            "SELECT id, s FROM @ JOIN range(100,300) keys(i) ON id=i ORDER BY id",
+        ),
         ("full", "SELECT sum(id), count(s), sum(cat) FROM @"),
     ] {
         // The old adapter keys its footer cache by connection. Give each
@@ -88,17 +111,35 @@ fn next_matches_duckdb() -> VortexResult<()> {
             let args = format!("'{base}.{format}'");
             compare(&db, format, &args, &format!("read_{format}({args})"))?;
         }
-        compare(&db, "duckdb", &format!("'{base}.duckdb', 't'"), "original.t")?;
+        compare(
+            &db,
+            "duckdb",
+            &format!("'{base}.duckdb', 't'"),
+            "original.t",
+        )?;
     }
     // Only whole-file bounds let DuckDB discard this join before scanning.
     for format in ["parquet", "vortex", "duckdb"] {
         let arg = if format == "duckdb" { ", 't'" } else { "" };
-        let source = |part| format!("next_{format}('{}/part-{part}.{format}'{arg})", dir.path().display());
-        let sql = format!("EXPLAIN SELECT l.id FROM {} l JOIN {} r USING (id)", source(0), source(1));
+        let source = |part| {
+            format!(
+                "next_{format}('{}/part-{part}.{format}'{arg})",
+                dir.path().display()
+            )
+        };
+        let sql = format!(
+            "EXPLAIN SELECT l.id FROM {} l JOIN {} r USING (id)",
+            source(0),
+            source(1)
+        );
         let plan = rows(&conn, &sql)?;
-        assert!(format!("{plan:?}").contains("Empty Result"), "{format}: {plan:?}");
+        assert!(
+            format!("{plan:?}").contains("Empty Result"),
+            "{format}: {plan:?}"
+        );
     }
-    let limit = format!("EXPLAIN SELECT s FROM next_parquet('{base}.parquet') WHERE cat=2 LIMIT 42");
+    let limit =
+        format!("EXPLAIN SELECT s FROM next_parquet('{base}.parquet') WHERE cat=2 LIMIT 42");
     assert!(format!("{:?}", rows(&conn, &limit)?).contains("Scan Limit"));
     Ok(())
 }
@@ -123,8 +164,12 @@ fn next_returns_blocked_for_http() -> VortexResult<()> {
     let after = counters();
     // Reads leave the step as DuckDB tasks, or a device does them while the worker parks.
     assert!(after[2] > before[2] || after[3] > before[3]);
-    eprintln!("HTTP blocked {}, parked {}, moved {}",
-        after[2] - before[2], after[3] - before[3], after[5] - before[5]);
+    eprintln!(
+        "HTTP blocked {}, parked {}, moved {}",
+        after[2] - before[2],
+        after[3] - before[3],
+        after[5] - before[5]
+    );
     for name in ["scandal_parquet", "read_parquet"] {
         let query = sql.replace('@', &format!("{name}({url})"));
         check_rows(&rows(&conn, &query)?, &result, &query);
@@ -143,7 +188,8 @@ fn interrupt(conn: &ConnectionRef, sql: &str) {
         scope.spawn(|| {
             // Wait for physical work in both adapters. The native Parquet
             // reader does not pass through this counter.
-            while !sql.contains("read_parquet") && IO.file_reads.load(Ordering::Relaxed) < start + 2 {
+            while !sql.contains("read_parquet") && IO.file_reads.load(Ordering::Relaxed) < start + 2
+            {
                 if done.load(Ordering::Acquire) {
                     return;
                 }
@@ -178,16 +224,28 @@ fn next_interrupt_and_bad_middle_page() -> VortexResult<()> {
     let sources = ["read_parquet", "scandal_parquet", "next_parquet"]
         .map(|name| format!("{name}('{}')", file.display()));
     for source in &sources {
-        interrupt(&conn, &format!("SELECT sum(hash(id+i)) FROM {source} CROSS JOIN range(1000) t(i)"));
-        assert_eq!(conn.query(&format!("SELECT id FROM {source} WHERE id=7"))?.row_count(), 1);
+        interrupt(
+            &conn,
+            &format!("SELECT sum(hash(id+i)) FROM {source} CROSS JOIN range(1000) t(i)"),
+        );
+        assert_eq!(
+            conn.query(&format!("SELECT id FROM {source} WHERE id=7"))?
+                .row_count(),
+            1
+        );
     }
 
     // Keep the footer and first groups readable. Destroy the page header halfway through.
     let broken = dir.path().join("broken.parquet");
     std::fs::copy(&file, &broken)?;
     let offset = {
-        let reader = SerializedFileReader::new(File::open(&broken)?).map_err(|e| vortex_err!("{e}"))?;
-        reader.metadata().row_group(reader.num_row_groups()/2).column(0).data_page_offset()
+        let reader =
+            SerializedFileReader::new(File::open(&broken)?).map_err(|e| vortex_err!("{e}"))?;
+        reader
+            .metadata()
+            .row_group(reader.num_row_groups() / 2)
+            .column(0)
+            .data_page_offset()
     };
     let mut out = File::options().write(true).open(&broken)?;
     out.seek(SeekFrom::Start(offset as u64))?;
@@ -198,10 +256,16 @@ fn next_interrupt_and_bad_middle_page() -> VortexResult<()> {
         let before = counters();
         let error = conn.query(&format!("SELECT id FROM {bad}")).unwrap_err();
         if bad.starts_with("next_") {
-            assert!(counters()[6] > before[6], "failure before first output: {error}");
+            assert!(
+                counters()[6] > before[6],
+                "failure before first output: {error}"
+            );
         }
         eprintln!("{bad}: {error}");
-        assert_eq!(conn.query(&format!("SELECT id FROM {source}"))?.row_count(), 500000);
+        assert_eq!(
+            conn.query(&format!("SELECT id FROM {source}"))?.row_count(),
+            500000
+        );
     }
     Ok(())
 }
@@ -220,9 +284,16 @@ fn next_rebinds_and_refuses_uncheckpointed_commits() -> VortexResult<()> {
         conn.query("DETACH source_db")?;
         std::fs::rename(replacement, &file)?;
         if id == 1 {
-            conn.query(&format!("PREPARE snapshot AS SELECT id FROM next_duckdb('{}', 't')", file.display()))?;
+            conn.query(&format!(
+                "PREPARE snapshot AS SELECT id FROM next_duckdb('{}', 't')",
+                file.display()
+            ))?;
         }
-        check_rows(&[vec![Integer(id)]], &rows(&conn, "EXECUTE snapshot")?, "prepared snapshot");
+        check_rows(
+            &[vec![Integer(id)]],
+            &rows(&conn, "EXECUTE snapshot")?,
+            "prepared snapshot",
+        );
     }
     // A log appearing after PREPARE invalidates the file-only answer.
     std::fs::write(file.with_extension("duckdb.wal"), [1_u8])?;
@@ -239,21 +310,46 @@ fn next_computed_and_unnested_slots_match_native() -> VortexResult<()> {
     let conn = db.connect()?;
     let path = dir.path().join("lists.parquet");
     let path = path.display();
-    conn.query(&format!("COPY (SELECT *, id > 2 AS flag FROM (VALUES (1, 'é', [1,2,NULL]), (2, NULL, []),
-        (3,'x',NULL), (4,'abc',[2,5,6])) t(id,s,xs)) TO '{path}' (FORMAT parquet)"))?;
+    conn.query(&format!(
+        "COPY (SELECT *, id > 2 AS flag FROM (VALUES (1, 'é', [1,2,NULL]), (2, NULL, []),
+        (3,'x',NULL), (4,'abc',[2,5,6])) t(id,s,xs)) TO '{path}' (FORMAT parquet)"
+    ))?;
     for (query, marker) in [
-        ("SELECT count(*), min(id), max(id), sum(id) FROM @", ["Aggregations", "sum"]),
-        ("SELECT sum(flag), count(s), avg(id) FROM @", ["Aggregations", "sum"]),
-        ("SELECT s, count(*), sum(id) FROM @ GROUP BY s ORDER BY s", ["Grouped Keys", "Grouped Measures"]),
-        ("SELECT id, s, count(*) FROM @ WHERE id > 1 GROUP BY id, s ORDER BY id, s LIMIT 2", ["Grouped Keys", "Grouped Measures"]),
-        ("SELECT strlen(s), id FROM @ ORDER BY 2", ["SELECT projections", "byte_length"]),
-        ("SELECT id,x FROM (SELECT id,unnest(xs) x FROM @) WHERE x > 1 AND x > id ORDER BY id,x", ["Unnest: xs", "Unnest Element Filters"]),
-        ("SELECT id::BIGINT FROM @", ["SELECT projections", "id: cast"]),
+        (
+            "SELECT count(*), min(id), max(id), sum(id) FROM @",
+            ["Aggregations", "sum"],
+        ),
+        (
+            "SELECT sum(flag), count(s), avg(id) FROM @",
+            ["Aggregations", "sum"],
+        ),
+        (
+            "SELECT s, count(*), sum(id) FROM @ GROUP BY s ORDER BY s",
+            ["Grouped Keys", "Grouped Measures"],
+        ),
+        (
+            "SELECT id, s, count(*) FROM @ WHERE id > 1 GROUP BY id, s ORDER BY id, s LIMIT 2",
+            ["Grouped Keys", "Grouped Measures"],
+        ),
+        (
+            "SELECT strlen(s), id FROM @ ORDER BY 2",
+            ["SELECT projections", "byte_length"],
+        ),
+        (
+            "SELECT id,x FROM (SELECT id,unnest(xs) x FROM @) WHERE x > 1 AND x > id ORDER BY id,x",
+            ["Unnest: xs", "Unnest Element Filters"],
+        ),
+        (
+            "SELECT id::BIGINT FROM @",
+            ["SELECT projections", "id: cast"],
+        ),
     ] {
         let native = query.replace('@', &format!("read_parquet('{path}')"));
         let next = query.replace('@', &format!("next_parquet('{path}')"));
         let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {next}"))?);
-        for text in marker { assert!(plan.contains(text), "{plan}"); }
+        for text in marker {
+            assert!(plan.contains(text), "{plan}");
+        }
         check_rows(&rows(&conn, &native)?, &rows(&conn, &next)?, query);
     }
     Ok(())
@@ -268,10 +364,15 @@ fn row_fetch_joins_positions_across_snapshots() -> VortexResult<()> {
     conn.query("SET threads=4")?;
     write_files(&conn, dir.path())?;
     // The same offsets win in all three files, in reverse file order.
-    let query = format!("SELECT * FROM {{t}} WHERE cat >= 0 ORDER BY id % {ROWS_PER_FILE}, id DESC LIMIT 10");
+    let query = format!(
+        "SELECT * FROM {{t}} WHERE cat >= 0 ORDER BY id % {ROWS_PER_FILE}, id DESC LIMIT 10"
+    );
     for format in ["parquet", "vortex", "duckdb"] {
         let arg = if format == "duckdb" { ", 't'" } else { "" };
-        let source = format!("next_{format}('{}/part-*.{format}'{arg})", dir.path().display());
+        let source = format!(
+            "next_{format}('{}/part-*.{format}'{arg})",
+            dir.path().display()
+        );
         assert_same(&conn, &source, &query)?;
         let plan = rows(&conn, &format!("EXPLAIN {}", query.replace("{t}", &source)))?;
         assert!(format!("{plan:?}").contains("Join Type: SEMI"), "{plan:?}");
@@ -287,24 +388,46 @@ fn next_typed_partials() -> VortexResult<()> {
     let conn = db.connect()?;
     let path = dir.path().join("typed.parquet");
     let path = path.display();
-    conn.query(&format!("COPY (SELECT k, p::DECIMAL(15,2) p, d::DECIMAL(15,2) d, t::TIMESTAMP t, s
+    conn.query(&format!(
+        "COPY (SELECT k, p::DECIMAL(15,2) p, d::DECIMAL(15,2) d, t::TIMESTAMP t, s
         FROM (VALUES (0,10.23,0.02,'1969-12-31 23:59:59.999999','x'),
                      (0,-4.00,NULL,'1970-01-01 00:01:00','y'),
-                     (1,NULL,NULL,NULL,'z')) v(k,p,d,t,s)) TO '{path}' (FORMAT parquet)"))?;
+                     (1,NULL,NULL,NULL,'z')) v(k,p,d,t,s)) TO '{path}' (FORMAT parquet)"
+    ))?;
     let mut missing = vec![];
     for (query, marker) in [
         ("SELECT sum(p*d) FROM @", "Aggregations"),
-        ("SELECT k, sum(p) FROM @ GROUP BY k ORDER BY k", "Grouped Measures"),
-        ("SELECT k, sum(p*(1-d)) FROM @ GROUP BY k ORDER BY k", "Grouped Measures"),
-        ("SELECT k, sum(p), sum(p*(1-d)), sum(p*(1-d)*(1+d)), avg(p), avg(d), count(*) FROM @ GROUP BY k ORDER BY k", "Grouped Measures"),
-        ("SELECT minute(t), count(*) FROM @ GROUP BY 1 ORDER BY 1", "Grouped Keys"),
-        ("SELECT date_trunc('minute',t), count(*) FROM @ GROUP BY 1 ORDER BY 1", "Grouped Keys"),
-        ("SELECT CASE WHEN k=0 AND k<2 THEN s ELSE '' END, count(*) FROM @ GROUP BY 1 ORDER BY 1", "Grouped Keys"),
+        (
+            "SELECT k, sum(p) FROM @ GROUP BY k ORDER BY k",
+            "Grouped Measures",
+        ),
+        (
+            "SELECT k, sum(p*(1-d)) FROM @ GROUP BY k ORDER BY k",
+            "Grouped Measures",
+        ),
+        (
+            "SELECT k, sum(p), sum(p*(1-d)), sum(p*(1-d)*(1+d)), avg(p), avg(d), count(*) FROM @ GROUP BY k ORDER BY k",
+            "Grouped Measures",
+        ),
+        (
+            "SELECT minute(t), count(*) FROM @ GROUP BY 1 ORDER BY 1",
+            "Grouped Keys",
+        ),
+        (
+            "SELECT date_trunc('minute',t), count(*) FROM @ GROUP BY 1 ORDER BY 1",
+            "Grouped Keys",
+        ),
+        (
+            "SELECT CASE WHEN k=0 AND k<2 THEN s ELSE '' END, count(*) FROM @ GROUP BY 1 ORDER BY 1",
+            "Grouped Keys",
+        ),
     ] {
         let native = query.replace('@', &format!("read_parquet('{path}')"));
         let next = query.replace('@', &format!("next_parquet('{path}')"));
         let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {next}"))?);
-        if !plan.contains(marker) { missing.push(query); }
+        if !plan.contains(marker) {
+            missing.push(query);
+        }
         let result = |sql: &str| rows(&conn, &format!("SELECT COLUMNS(*)::VARCHAR FROM ({sql})"));
         check_rows(&result(&native)?, &result(&next)?, query);
     }

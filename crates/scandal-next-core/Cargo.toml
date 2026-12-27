@@ -8,7 +8,6 @@ description = "Shared work, slots and reads for scandal-next."
 
 [dependencies]
 crossbeam-queue = "0.3"
-smallvec.workspace = true
 
 [features]
 counts = []

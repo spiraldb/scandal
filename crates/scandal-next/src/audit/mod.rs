@@ -5,7 +5,9 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scandal::kernel::RowSet;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, ChunkedArray, ListArray, ListViewArray, MaskedArray, StructArray};
+use vortex_array::arrays::{
+    BoolArray, ChunkedArray, ListArray, ListViewArray, MaskedArray, StructArray,
+};
 use vortex_array::dtype::DType;
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
@@ -22,23 +24,33 @@ mod tests;
 
 /// Check a plan over revision-bound objects. Returns all visible rows for
 /// comparison with an independent reader, in physical order without gaps.
-pub fn audit(plan: &Plan, objects: &[(u32, &[u8])], session: &VortexSession) -> VortexResult<ArrayRef> {
+pub fn audit(
+    plan: &Plan,
+    objects: &[(u32, &[u8])],
+    session: &VortexSession,
+) -> VortexResult<ArrayRef> {
     Audit::new(objects, session).table(plan)
 }
 
 /// Include the opening recipe for a single file at object zero.
-pub fn file(open: Cell<Arc<Plan>>, bytes: &[u8], session: &VortexSession) -> VortexResult<ArrayRef> {
+pub fn file(
+    open: Cell<Arc<Plan>>,
+    bytes: &[u8],
+    session: &VortexSession,
+) -> VortexResult<ArrayRef> {
     let objects = [(0, bytes)];
     let mut audit = Audit::new(&objects, session);
     let plan = audit.get(&open)?;
     audit.table(&plan)
 }
 
+type AuditedCell = (Arc<dyn AnyCell>, Value, Vec<Need>);
+
 struct Audit<'a> {
     objects: &'a [(u32, &'a [u8])],
     ctx: ExecutionCtx,
     // Retain the allocation as long as its address is a key.
-    cells: FxHashMap<*const (), (Arc<dyn AnyCell>, Value, Vec<Need>)>,
+    cells: FxHashMap<*const (), AuditedCell>,
     opening: FxHashSet<*const ()>,
     ancestors: FxHashSet<*const ()>,
 }
@@ -51,12 +63,22 @@ struct Rows {
 
 impl Rows {
     fn dense(array: ArrayRef) -> Self {
-        Self { addresses: (0..array.len() as u64).collect(), array, deleted: RowSet::default() }
+        Self {
+            addresses: (0..array.len() as u64).collect(),
+            array,
+            deleted: RowSet::default(),
+        }
     }
 
     fn compare(&self, other: &Self, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        vortex_ensure!(self.addresses == other.addresses, "refinement changed row addresses");
-        vortex_ensure!(self.deleted.to_runs_vec() == other.deleted.to_runs_vec(), "refinement changed deletes");
+        vortex_ensure!(
+            self.addresses == other.addresses,
+            "refinement changed row addresses"
+        );
+        vortex_ensure!(
+            self.deleted.to_runs_vec() == other.deleted.to_runs_vec(),
+            "refinement changed deletes"
+        );
         let (mut left, mut right) = (self.array.repeated_probe(), other.array.repeated_probe());
         for (i, row) in self.addresses.iter().enumerate() {
             let (a, b) = (left.execute_scalar(i, ctx)?, right.execute_scalar(i, ctx)?);
@@ -69,19 +91,28 @@ impl Rows {
 impl<'a> Audit<'a> {
     fn new(objects: &'a [(u32, &'a [u8])], session: &VortexSession) -> Self {
         Self {
-            objects, ctx: session.create_execution_ctx(), cells: FxHashMap::default(),
-            opening: FxHashSet::default(), ancestors: FxHashSet::default(),
+            objects,
+            ctx: session.create_execution_ctx(),
+            cells: FxHashMap::default(),
+            opening: FxHashSet::default(),
+            ancestors: FxHashSet::default(),
         }
     }
 
     fn table(&mut self, plan: &Plan) -> VortexResult<ArrayRef> {
         let rows = self.walk(plan)?;
-        if rows.deleted.is_empty() { return Ok(rows.array) }
-        rows.array.filter(Mask::from_iter(rows.addresses.iter().map(|&r| !rows.deleted.contains(r))))
+        if rows.deleted.is_empty() {
+            return Ok(rows.array);
+        }
+        rows.array.filter(Mask::from_iter(
+            rows.addresses.iter().map(|&r| !rows.deleted.contains(r)),
+        ))
     }
 
     fn bytes(&self, object: u32, offset: u64, len: usize) -> VortexResult<&[u8]> {
-        self.objects.iter().find(|(id, _)| *id == object)
+        self.objects
+            .iter()
+            .find(|(id, _)| *id == object)
             .and_then(|(_, data)| data.get(usize::try_from(offset).ok()?..)?.get(..len))
             .ok_or_else(|| vortex_err!("outside object {object} at {offset} for {len} bytes"))
     }
@@ -92,18 +123,26 @@ impl<'a> Audit<'a> {
 
     fn cell(&mut self, cell: &Arc<dyn AnyCell>) -> VortexResult<Value> {
         let id = Arc::as_ptr(cell).cast();
-        if let Some((_, value, _)) = self.cells.get(&id) { return Ok(value.clone()) }
+        if let Some((_, value, _)) = self.cells.get(&id) {
+            return Ok(value.clone());
+        }
         vortex_ensure!(self.opening.insert(id), "cyclic cell");
         let (value, needs) = match cell.ready() {
             Some(value) => (value, vec![]),
             None => {
                 let session = self.ctx.session().clone();
-                self.run(cell.inputs(), cell.likely(), |args| cell.parse_in(args, Some(&session)))?
+                self.run(cell.inputs(), cell.likely(), |args| {
+                    cell.parse_in(args, Some(&session))
+                })?
             }
         };
         if let Some(tail) = value.downcast_ref::<Retained>() {
-            vortex_ensure!(self.bytes(tail.object, tail.offset, tail.bytes.len())? == &tail.bytes[..],
-                "retained bytes differ from object {} at {}", tail.object, tail.offset);
+            vortex_ensure!(
+                self.bytes(tail.object, tail.offset, tail.bytes.len())? == &tail.bytes[..],
+                "retained bytes differ from object {} at {}",
+                tail.object,
+                tail.offset
+            );
         }
         self.opening.remove(&id);
         self.cells.insert(id, (cell.clone(), value.clone(), needs));
@@ -113,7 +152,9 @@ impl<'a> Audit<'a> {
     fn input(&mut self, need: &Need) -> VortexResult<Input> {
         Ok(match need {
             Need::Value(cell) => Input::Value(self.cell(cell)?),
-            Need::Bytes(s) => Input::Bytes(ByteBuffer::from(self.bytes(s.object, s.offset, s.len as usize)?.to_vec())),
+            Need::Bytes(s) => Input::Bytes(ByteBuffer::from(
+                self.bytes(s.object, s.offset, s.len as usize)?.to_vec(),
+            )),
         })
     }
 
@@ -130,7 +171,9 @@ impl<'a> Audit<'a> {
                     Need::Bytes(span) if span.len > 0 => spans.push(*span),
                     Need::Value(cell) => {
                         let id = Arc::as_ptr(cell).cast();
-                        if seen.insert(id) { pending.push(&self.cells[&id].2); }
+                        if seen.insert(id) {
+                            pending.push(&self.cells[&id].2);
+                        }
                     }
                     _ => {}
                 }
@@ -139,23 +182,33 @@ impl<'a> Audit<'a> {
         spans.sort_unstable();
         for pair in spans.windows(2) {
             let (a, b) = (pair[0], pair[1]);
-            vortex_ensure!(a.object != b.object || b.offset - a.offset >= u64::from(a.len),
-                "overlapping inputs {a:?} and {b:?}");
+            vortex_ensure!(
+                a.object != b.object || b.offset - a.offset >= u64::from(a.len),
+                "overlapping inputs {a:?} and {b:?}"
+            );
         }
         Ok(())
     }
 
-    fn run(&mut self, needs: &[Need], likely: &[Need],
-           parse: impl Fn(&Inputs) -> VortexResult<Step<Value>>) -> VortexResult<(Value, Vec<Need>)> {
+    fn run(
+        &mut self,
+        needs: &[Need],
+        likely: &[Need],
+        parse: impl Fn(&Inputs) -> VortexResult<Step<Value>>,
+    ) -> VortexResult<(Value, Vec<Need>)> {
         let mut needs = needs.to_vec();
         let mut args = Vec::new();
         loop {
-            for need in &needs[args.len()..] { args.push(self.input(need)?); }
+            for need in &needs[args.len()..] {
+                args.push(self.input(need)?);
+            }
             self.disjoint(&needs)?;
             match parse(&Inputs(&args))? {
                 Step::Ready(value, _) => {
-                    for hint in likely { self.input(hint)?; }
-                    return Ok((value, needs))
+                    for hint in likely {
+                        self.input(hint)?;
+                    }
+                    return Ok((value, needs));
                 }
                 Step::More(more) => {
                     vortex_ensure!(!more.is_empty(), "empty continuation");
@@ -168,13 +221,22 @@ impl<'a> Audit<'a> {
     fn walk<const R: bool>(&mut self, plan: &Plan<R>) -> VortexResult<Rows> {
         let id = std::ptr::from_ref(plan).cast();
         vortex_ensure!(self.ancestors.insert(id), "cyclic plan");
-        for held in plan.held() { self.cell(held)?; }
+        for held in plan.held() {
+            self.cell(held)?;
+        }
         let rows = self.decode(plan)?;
-        vortex_ensure!(rows.array.dtype() == plan.dtype(), "decoded {} for {}", rows.array.dtype(), plan.dtype());
+        vortex_ensure!(
+            rows.array.dtype() == plan.dtype(),
+            "decoded {} for {}",
+            rows.array.dtype(),
+            plan.dtype()
+        );
         if !plan.evidence().is_empty() {
             self.evidence(plan, &rows, &rows.array, &mut vec![])?;
         }
-        if let Some(cell) = plan.refinement() && !matches!(plan.shape(), Shape::Unopened(_)) {
+        if let Some(cell) = plan.refinement()
+            && !matches!(plan.shape(), Shape::Unopened(_))
+        {
             let child = plan.refined((*self.get(cell)?).clone())?;
             rows.compare(&self.walk(&child)?, &mut self.ctx)?;
         }
@@ -191,7 +253,10 @@ impl<'a> Audit<'a> {
             Shape::Packed(cell) => {
                 let child = self.get(cell)?;
                 let rows = self.walk(&child)?;
-                vortex_ensure!(rows.array.len() as u64 == plan.rows(), "packed column changed row count");
+                vortex_ensure!(
+                    rows.array.len() as u64 == plan.rows(),
+                    "packed column changed row count"
+                );
                 Ok(rows)
             }
             Shape::Dict { codes, values } => {
@@ -209,16 +274,28 @@ impl<'a> Audit<'a> {
                         vortex_ensure!(value.is_null(), "non-null value for null code at {i}");
                     } else {
                         let at = key.as_primitive().as_::<usize>().unwrap();
-                        vortex_ensure!(value == entries.execute_scalar(at, &mut self.ctx)?, "wrong entry at {i}");
+                        vortex_ensure!(
+                            value == entries.execute_scalar(at, &mut self.ctx)?,
+                            "wrong entry at {i}"
+                        );
                     }
                 }
                 Ok(Rows::dense(array))
             }
             Shape::Leaf(leaf) => {
                 let (opened, _) = self.run(leaf.inputs(), &leaf.likely, |args| leaf.open(args))?;
-                let piece = Piece { opened, rows: 0..plan.rows(), mask: Mask::new_true(plan.rows().try_into()?) };
+                let piece = Piece {
+                    opened,
+                    rows: 0..plan.rows(),
+                    mask: Mask::new_true(plan.rows().try_into()?),
+                };
                 let array = leaf.codec().decode_erased(&[piece], &mut self.ctx)?;
-                vortex_ensure!(array.len() as u64 == plan.rows(), "decoded {} rows for {}", array.len(), plan.rows());
+                vortex_ensure!(
+                    array.len() as u64 == plan.rows(),
+                    "decoded {} rows for {}",
+                    array.len(),
+                    plan.rows()
+                );
                 let rows = Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array());
                 Ok(rows)
             }
@@ -227,7 +304,9 @@ impl<'a> Audit<'a> {
                 let mut start = 0;
                 for (i, &end) in row_ends.iter().enumerate() {
                     let child = plan.get(i)?;
-                    let part = self.walk(&child).map_err(|e| e.with_context(format!("child {i}")))?;
+                    let part = self
+                        .walk(&child)
+                        .map_err(|e| e.with_context(format!("child {i}")))?;
                     arrays.push(part.array);
                     addresses.extend(part.addresses.into_iter().map(|r| start + r));
                     deleted = deleted.union(&part.deleted.shifted_forward(start)?);
@@ -235,11 +314,18 @@ impl<'a> Audit<'a> {
                 }
                 vortex_ensure!(start == plan.rows(), "concat extent mismatch");
                 let array = ChunkedArray::try_new(arrays, plan.dtype().clone())?.into_array();
-                Ok(Rows { array, addresses, deleted })
+                Ok(Rows {
+                    array,
+                    addresses,
+                    deleted,
+                })
             }
             Shape::Deletes { child, deleted } => {
                 let mut rows = self.walk(child.as_ref())?;
-                let flags = self.walk(deleted.as_ref())?.array.execute::<BoolArray>(&mut self.ctx)?;
+                let flags = self
+                    .walk(deleted.as_ref())?
+                    .array
+                    .execute::<BoolArray>(&mut self.ctx)?;
                 let gone = RowSet::from_mask(0, flags.to_mask_fill_null_false(&mut self.ctx)?)?;
                 rows.deleted = rows.deleted.union(&gone);
                 Ok(rows)
@@ -247,30 +333,58 @@ impl<'a> Audit<'a> {
             Shape::Validity { child, valid } => {
                 let values = self.walk(child.as_ref())?.array;
                 let bits = self.walk(valid.as_ref())?.array;
-                let array = MaskedArray::try_new(values, Validity::Array(bits), &mut self.ctx)?.into_array();
+                let array = MaskedArray::try_new(values, Validity::Array(bits), &mut self.ctx)?
+                    .into_array();
                 let rows = Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array());
                 Ok(rows)
             }
-            Shape::List { offsets, elements, sizes } => {
+            Shape::List {
+                offsets,
+                elements,
+                sizes,
+            } => {
                 let offsets = self.walk(offsets.as_ref())?.array;
                 let elements = self.walk(elements.as_ref())?.array;
                 let array = match sizes {
                     Some(sizes) => {
                         let sizes = self.walk(sizes.as_ref())?.array;
-                        ListViewArray::try_new(elements, offsets, sizes, Validity::NonNullable, &mut self.ctx)?.into_array()
+                        ListViewArray::try_new(
+                            elements,
+                            offsets,
+                            sizes,
+                            Validity::NonNullable,
+                            &mut self.ctx,
+                        )?
+                        .into_array()
                     }
-                    None => ListArray::try_new(elements, offsets, Validity::NonNullable, &mut self.ctx)?.into_array(),
+                    None => {
+                        ListArray::try_new(elements, offsets, Validity::NonNullable, &mut self.ctx)?
+                            .into_array()
+                    }
                 };
-                Ok(Rows::dense(array.execute::<Canonical>(&mut self.ctx)?.into_array()))
+                Ok(Rows::dense(
+                    array.execute::<Canonical>(&mut self.ctx)?.into_array(),
+                ))
             }
             Shape::Struct { .. } => {
-                let DType::Struct(schema, _) = plan.dtype() else { return Err(vortex_err!("expected struct")) };
+                let DType::Struct(schema, _) = plan.dtype() else {
+                    return Err(vortex_err!("expected struct"));
+                };
                 let mut columns = vec![];
                 for i in 0..schema.names().len() {
                     let field = plan.field(i)?;
-                    columns.push(self.walk(&field).map_err(|e| e.with_context(format!("field {i}")))?.array);
+                    columns.push(
+                        self.walk(&field)
+                            .map_err(|e| e.with_context(format!("field {i}")))?
+                            .array,
+                    );
                 }
-                let array = StructArray::try_new(schema.names().clone(), columns, plan.rows().try_into()?, Validity::NonNullable)?;
+                let array = StructArray::try_new(
+                    schema.names().clone(),
+                    columns,
+                    plan.rows().try_into()?,
+                    Validity::NonNullable,
+                )?;
                 Ok(Rows::dense(array.into_array()))
             }
         }

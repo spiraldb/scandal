@@ -62,7 +62,9 @@ use vortex::error::vortex_err;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
-pub(crate) use self::file_system::{ClientContextPtr, DuckDbFileSystem, LocalFileIdentity, SnapshotReader};
+pub(crate) use self::file_system::{
+    ClientContextPtr, DuckDbFileSystem, LocalFileIdentity, SnapshotReader,
+};
 use crate::cpp;
 use crate::scan_v3::is_remote_path;
 
@@ -707,13 +709,19 @@ pub struct DuckDbReadTask {
 
 impl DuckDbReadTask {
     pub fn io_size(&self) -> u64 {
-        self.read.as_ref().map_or(0, |(_, (read, _))| read.read.len() as u64)
+        self.read
+            .as_ref()
+            .map_or(0, |(_, (read, _))| read.read.len() as u64)
     }
 
     pub fn execute(&mut self) {
-        let Some((io, read)) = self.read.take() else { return };
+        let Some((io, read)) = self.read.take() else {
+            return;
+        };
         if thread::current().id() != self.origin {
-            NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Ordering::Relaxed);
+            NATIVE_IO_STATS
+                .reads_elsewhere
+                .fetch_add(1, Ordering::Relaxed);
         }
         io.perform(read);
         for _ in 0..MAX_CHAINED_READS {
@@ -726,7 +734,9 @@ impl DuckDbReadTask {
 
 impl fmt::Debug for DuckDbReadTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DuckDbReadTask").field("size", &self.io_size()).finish_non_exhaustive()
+        f.debug_struct("DuckDbReadTask")
+            .field("size", &self.io_size())
+            .finish_non_exhaustive()
     }
 }
 

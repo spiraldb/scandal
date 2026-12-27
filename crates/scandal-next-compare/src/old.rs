@@ -6,15 +6,18 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
 use futures::future::join_all;
-use scandal_tokio::ObjectStoreDriver;
 use parking_lot::Mutex;
 use scandal::format::{FileFormat, ScanHints};
-use scandal::io::{ByteRead, CoalesceConfig, PhysicalRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadId, PhysicalReadResult};
+use scandal::io::{
+    ByteRead, CoalesceConfig, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalRead,
+    PhysicalReadId, PhysicalReadResult,
+};
 use scandal::operator::scan::{Scan, ScanOrder, ScanRequest, ScanWorker, ScanWorkerProgress};
 use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, Plan};
 use scandal::sync::WaitRegistration;
 use scandal_duckdb_format::DuckDbFormat;
 use scandal_parquet::ParquetFormat;
+use scandal_tokio::ObjectStoreDriver;
 use scandal_vortex::VortexFormat;
 use vortex_array::ExecutionCtx;
 use vortex_array::buffer::BufferHandle;
@@ -49,36 +52,68 @@ fn take(scheduler: &IoScheduler, max: usize) -> Vec<PhysicalRead> {
 fn local(disk: &Disk, scheduler: &IoScheduler, read: PhysicalRead) {
     let len = disk.len;
     let at = match read.read {
-        ByteRead::Range { byte_offset, len_bytes, alignment } => {
-            ReadAt { offset: byte_offset, len: len_bytes as usize, align: alignment }
-        }
+        ByteRead::Range {
+            byte_offset,
+            len_bytes,
+            alignment,
+        } => ReadAt {
+            offset: byte_offset,
+            len: len_bytes as usize,
+            align: alignment,
+        },
         ByteRead::Suffix { len_bytes } => {
             let n = u64::from(len_bytes).min(len);
-            ReadAt { offset: len - n, len: n as usize, align: read.read.alignment() }
+            ReadAt {
+                offset: len - n,
+                len: usize::try_from(n).unwrap_or(usize::MAX),
+                align: read.read.alignment(),
+            }
         }
     };
-    complete(scheduler, len, read.id, disk.read(at.offset, at.len, at.align));
+    complete(
+        scheduler,
+        len,
+        read.id,
+        disk.read(at.offset, at.len, at.align),
+    );
 }
 
 async fn fetch(driver: &ObjectStoreDriver, scheduler: &IoScheduler, read: PhysicalRead) {
     let id = read.id;
-    let result = driver.execute_read_with_metadata(read, Some(scheduler)).await;
+    let result = driver
+        .execute_read_with_metadata(read, Some(scheduler))
+        .await;
     scheduler.complete(id, result.map(|(data, _)| data));
 }
 
-fn complete(scheduler: &IoScheduler, len: u64, id: PhysicalReadId, bytes: SharedVortexResult<ByteBuffer>) {
-    let result = bytes.map(|bytes| PhysicalReadResult::new(BufferHandle::new_host(bytes), Some(len)));
+fn complete(
+    scheduler: &IoScheduler,
+    len: u64,
+    id: PhysicalReadId,
+    bytes: SharedVortexResult<ByteBuffer>,
+) {
+    let result =
+        bytes.map(|bytes| PhysicalReadResult::new(BufferHandle::new_host(bytes), Some(len)));
     scheduler.complete(id, result);
 }
 
-pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize) -> VortexResult<Old> {
-    let limits = if disk.remote.is_some() { IoLimits::object_storage() } else { IoLimits::nvme() };
+pub fn open(
+    case: &Case,
+    disk: &Disk,
+    session: &VortexSession,
+    workers: usize,
+) -> VortexResult<Old> {
+    let limits = if disk.remote.is_some() {
+        IoLimits::object_storage()
+    } else {
+        IoLimits::nvme()
+    };
     let scheduler = Arc::new(IoScheduler::new(limits, None));
     let coalesce = disk.remote.as_ref().map(|_| CoalesceConfig::object_store());
     let spec = ObjectSpec::new(ObjectIdentity::named("file"), 128, coalesce, Some(disk.len));
     let id = scheduler.register(spec.clone());
     let driver = disk.remote.as_ref().map(|remote| {
-        let driver = ObjectStoreDriver::new(remote.store.clone(), None);
+        let driver = ObjectStoreDriver::new(Arc::<crate::store::Store>::clone(&remote.store), None);
         driver.register_path_with_size(id, remote.store.path.clone(), Some(disk.len));
         Arc::new(driver)
     });
@@ -94,14 +129,21 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize) -
         let mut io = IoContext::new(&scope, &mut io_session);
         let mut opening = pin!(format.open(&spec, &mut io));
         loop {
-            match opening.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            match opening
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            {
                 Poll::Ready(file) => break file?.into_node(),
                 Poll::Pending => {
                     let reads = take(&scheduler, usize::MAX);
                     if let (Some(remote), Some(driver)) = (&disk.remote, &driver) {
-                        remote.runtime.block_on(join_all(reads.into_iter().map(|r| fetch(driver, &scheduler, r))));
+                        remote.runtime.block_on(join_all(
+                            reads.into_iter().map(|r| fetch(driver, &scheduler, r)),
+                        ));
                     } else {
-                        for read in reads { local(disk, &scheduler, read) }
+                        for read in reads {
+                            local(disk, &scheduler, read)
+                        }
                     }
                 }
             }
@@ -109,15 +151,32 @@ pub fn open(case: &Case, disk: &Disk, session: &VortexSession, workers: usize) -
     };
     let dtype = node.dtype().clone();
     let filter = case.filter(&dtype, session)?;
-    let columns = ColumnSelection::from_indices(case.columns(&dtype)?.into_iter().map(FieldOrdinal).collect());
+    let columns = ColumnSelection::from_indices(
+        case.columns(&dtype)?
+            .into_iter()
+            .map(FieldOrdinal)
+            .collect(),
+    );
     let request = ScanRequest::project_columns_with_session(&dtype, filter, columns, session)?
-        .with_hints(ScanHints { expected_workers: workers, ..ScanHints::default() });
-    let scan = Scan::builder_with_scheduler(Arc::new(Plan::Lazy(node)), request, scheduler, ScanOrder::Unordered)?
-        .with_session(session.clone())
-        .with_expected_workers(workers)
-        .with_predicate_timing()
-        .start();
-    Ok(Old { scan, driver, bells: Mutex::default() })
+        .with_hints(ScanHints {
+            expected_workers: workers,
+            ..ScanHints::default()
+        });
+    let scan = Scan::builder_with_scheduler(
+        Arc::new(Plan::Lazy(node)),
+        request,
+        scheduler,
+        ScanOrder::Unordered,
+    )?
+    .with_session(session.clone())
+    .with_expected_workers(workers)
+    .with_predicate_timing()
+    .start();
+    Ok(Old {
+        scan,
+        driver,
+        bells: Mutex::default(),
+    })
 }
 
 impl Job for Old {
@@ -135,7 +194,12 @@ impl Job for Old {
     fn ring(&self) {
         self.bells.lock().iter().for_each(|bell| bell.ring());
     }
-    fn step(&self, (worker, parked, bell): &mut Self::Worker, _: &mut ExecutionCtx, max_reads: usize) -> VortexResult<Progress<Self::Read>> {
+    fn step(
+        &self,
+        (worker, parked, bell): &mut Self::Worker,
+        _: &mut ExecutionCtx,
+        max_reads: usize,
+    ) -> VortexResult<Progress<Self::Read>> {
         *parked = None;
         let take = || take(self.scan.scheduler(), max_reads);
         let reads = take();
@@ -163,14 +227,16 @@ impl Job for Old {
     fn serve(&self, read: Self::Read, disk: &Disk) {
         let scheduler = self.scan.scheduler();
         if let (Some(remote), Some(driver)) = (&disk.remote, &self.driver) {
-            let scheduler = scheduler.clone();
-            let driver = driver.clone();
-            let store = remote.store.clone();
+            let scheduler = Arc::clone(scheduler);
+            let driver = Arc::clone(driver);
+            let store = Arc::<crate::store::Store>::clone(&remote.store);
             remote.spawn(async move {
                 let mut asked = crate::store::ASKED.get();
                 let mut next = Some(read);
                 while let Some(read) = next {
-                    crate::store::ASKED.scope(asked, fetch(&driver, &scheduler, read)).await;
+                    crate::store::ASKED
+                        .scope(asked, fetch(&driver, &scheduler, read))
+                        .await;
                     next = take(&scheduler, 1).pop();
                     asked = store.us();
                 }

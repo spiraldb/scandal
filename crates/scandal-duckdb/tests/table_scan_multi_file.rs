@@ -1,3 +1,10 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_possible_truncation,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 //! `scandal_vortex`, `scandal_parquet` and `scandal_duckdb` over several files: each scan is one
 //! `Plan::Concat` of lazily opened files, so these compare every format against the same rows
 //! in a native DuckDB table, through globs and path lists, with filters and projections.
@@ -9,8 +16,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
@@ -19,8 +26,8 @@ use futures::future::BoxFuture;
 use parquet::arrow::ArrowWriter;
 use scandal::format::FileFormat;
 use scandal::io::ObjectSpec;
-use scandal::plan::{ConstantLeaf, Plan};
 use scandal::plan::IoContext;
+use scandal::plan::{ConstantLeaf, Plan};
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_adapter::PlanBinding;
 use tempfile::tempdir;
@@ -742,6 +749,10 @@ fn explain_names_the_table_scan() -> VortexResult<()> {
 /// Serves `dir` over HTTP/1.1 with `HEAD` and single-range `GET`, until the guard drops.
 /// How a server delays the ranges that it is asked for.
 #[derive(Default)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "Preserve poison detection in the threaded test harness."
+)]
 struct Gate {
     delay_ms: AtomicU64,
     /// Ranges that touch it wait until it is empty.
@@ -752,9 +763,15 @@ struct Gate {
 
 impl Gate {
     fn pass(&self, range: &std::ops::RangeInclusive<usize>) {
-        self.most.fetch_max(self.live.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        self.most.fetch_max(
+            self.live.fetch_add(1, Ordering::SeqCst) + 1,
+            Ordering::SeqCst,
+        );
         std::thread::sleep(Duration::from_millis(self.delay_ms.load(Ordering::SeqCst)));
-        let is_held = || { let held = self.held.lock().unwrap(); held.start <= *range.end() && *range.start() < held.end };
+        let is_held = || {
+            let held = self.held.lock().unwrap();
+            held.start <= *range.end() && *range.start() < held.end
+        };
         while is_held() {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -794,7 +811,9 @@ impl FileServer {
                         let count = Arc::clone(&server_gets);
                         let heads = Arc::clone(&server_heads);
                         let gate = Arc::clone(&server_gate);
-                        std::thread::spawn(move || drop(serve(stream, &dir, &count, &heads, &gate)));
+                        std::thread::spawn(move || {
+                            drop(serve(stream, &dir, &count, &heads, &gate))
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(1));

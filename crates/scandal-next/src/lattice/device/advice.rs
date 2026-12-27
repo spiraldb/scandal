@@ -4,71 +4,126 @@ use super::*;
 
 impl Lattice {
     /// What passes before the first row that fails, and that row.
-    pub(super) fn before_failure(&self,id:ConditionId,cols:&[Column],span:&Range<u64>,under:&RowSet) -> VortexResult<(RowSet,u64)> {
+    pub(super) fn before_failure(
+        &self,
+        id: ConditionId,
+        cols: &[Column],
+        span: &Range<u64>,
+        under: &RowSet,
+    ) -> VortexResult<(RowSet, u64)> {
         let c = self.query.conditions.get(id);
-        let batch = c.input.build(under.len() as usize,|col|selected(&cols[col],span,under))?;
-        let (mut passed,mut good,mut bad) = (vortex_mask::Mask::new_false(0),0,batch.len());
-        while bad-good>1 {
+        let batch = c.input.build(under.len() as usize, |col| {
+            selected(&cols[col], span, under)
+        })?;
+        let (mut passed, mut good, mut bad) = (vortex_mask::Mask::new_false(0), 0, batch.len());
+        while bad - good > 1 {
             let middle = good.midpoint(bad);
-            match c.filter(&batch.slice(0..middle)?,&mut self.ctx.clone()) {
-                Ok(hits) => (passed,good) = (hits,middle),
+            match c.filter(&batch.slice(0..middle)?, &mut self.ctx.clone()) {
+                Ok(hits) => (passed, good) = (hits, middle),
                 Err(_) => bad = middle,
             }
         }
-        let end = under.delivery_prefix(bad as u64,false).bounds().unwrap().end-1;
-        Ok((under.delivery_prefix(good as u64,false).try_intersect_by_rank(&passed)?,end))
+        let end = under
+            .delivery_prefix(bad as u64, false)
+            .bounds()
+            .unwrap()
+            .end
+            - 1;
+        Ok((
+            under
+                .delivery_prefix(good as u64, false)
+                .try_intersect_by_rank(&passed)?,
+            end,
+        ))
     }
 
-    pub(super) fn test_rows(&self,id:ConditionId,cols:&[Column],span:&Range<u64>,under:&RowSet,
-        seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<RowSet> {
+    pub(super) fn test_rows(
+        &self,
+        id: ConditionId,
+        cols: &[Column],
+        span: &Range<u64>,
+        under: &RowSet,
+        seat: &mut Seat,
+        now: &dyn Fn() -> u64,
+    ) -> VortexResult<RowSet> {
         let start = now();
         // A stable unary test on a whole page can serve both neighbours.
         let c = self.query.conditions.get(id);
-        let hits = if let [col] = c.input.columns[..] && !c.is_advice() && !c.can_fail() {
+        let hits = if let [col] = c.input.columns[..]
+            && !c.is_advice()
+            && !c.can_fail()
+        {
             let column = &cols[col];
             let mut hits = vec![];
-            for j in covering(column,span) {
+            for j in covering(column, span) {
                 let page = &column.2[j];
-                if !under.overlaps_range(page.rows.clone()) { continue }
+                if !under.overlaps_range(page.rows.clone()) {
+                    continue;
+                }
                 let mut value = page.get().unwrap().lock();
-                let (rows,array,cache,_) = value.as_mut().unwrap();
-                if cache.as_ref().is_none_or(|(key,_)| *key!=id) {
-                    let batch = c.input.build(rows.len() as usize,|_|Ok(array.clone()))?;
-                    let mask = c.filter(&batch,&mut self.ctx.clone())?;
-                    *cache = Some((id,rows.try_intersect_by_rank(&mask)?));
+                let (rows, array, cache, _) = value.as_mut().unwrap();
+                if cache.as_ref().is_none_or(|(key, _)| *key != id) {
+                    let batch = c.input.build(rows.len() as usize, |_| Ok(array.clone()))?;
+                    let mask = c.filter(&batch, &mut self.ctx.clone())?;
+                    *cache = Some((id, rows.try_intersect_by_rank(&mask)?));
                 }
                 hits.push(cache.as_ref().unwrap().1.intersect(under));
             }
             RowSet::union_all(hits)
         } else {
-            let batch = c.input.build(under.len() as usize,|col|selected(&cols[col],span,under))?;
-            under.try_intersect_by_rank(&c.filter(&batch,&mut self.ctx.clone())?)?
+            let batch = c.input.build(under.len() as usize, |col| {
+                selected(&cols[col], span, under)
+            })?;
+            under.try_intersect_by_rank(&c.filter(&batch, &mut self.ctx.clone())?)?
         };
-        seat.2.push((Goal::Test(id),under.len(),under.len()-hits.len(),now().saturating_sub(start)));
+        seat.2.push((
+            Goal::Test(id),
+            under.len(),
+            under.len() - hits.len(),
+            now().saturating_sub(start),
+        ));
         Ok(hits)
     }
 }
 impl Strip {
-    pub(super) fn current(&self,d:&Device,cols:&[Column],seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<RowSet> {
+    pub(super) fn current(
+        &self,
+        d: &Device,
+        cols: &[Column],
+        seat: &mut Seat,
+        now: &dyn Fn() -> u64,
+    ) -> VortexResult<RowSet> {
         // Payload pages can race to apply the same update. The version
         // and its survivors change together, under this stretch alone.
         let mut facts = self.state.lock();
-        if self.decision.decided().is_none() || facts.0.is_empty() { return Ok(facts.0.clone()) }
+        if self.decision.decided().is_none() || facts.0.is_empty() {
+            return Ok(facts.0.clone());
+        }
         let rows = &self.decision.rows;
-        for c in d.lattice.query.conditions.iter().filter(|c|c.is_advice()) {
+        for c in d.lattice.query.conditions.iter().filter(|c| c.is_advice()) {
             let seen = &mut facts.2[c.id().0 as usize];
             let version = c.generation();
-            if version<=*seen || !c.is_usable() { continue }
-            if c.input.columns.iter().all(|&i|covering(&cols[i],rows).all(|j|cols[i].2[j].get().is_some())) {
+            if version <= *seen || !c.is_usable() {
+                continue;
+            }
+            if c.input
+                .columns
+                .iter()
+                .all(|&i| covering(&cols[i], rows).all(|j| cols[i].2[j].get().is_some()))
+            {
                 *seen = version;
                 facts.1.push(c.id());
             }
         }
-        if facts.1.is_empty() { return Ok(facts.0.clone()) }
+        if facts.1.is_empty() {
+            return Ok(facts.0.clone());
+        }
         while !facts.1.is_empty() && !facts.0.is_empty() {
-            let best = d.lattice.choose_test(&self.decision,&facts,cols,|_|false,|_,_|0.);
+            let best = d
+                .lattice
+                .choose_test(&self.decision, &facts, cols, |_| false, |_, _| 0.);
             let id = facts.1.remove(best);
-            facts.0 = d.lattice.test_rows(id,cols,rows,&facts.0,seat,now)?;
+            facts.0 = d.lattice.test_rows(id, cols, rows, &facts.0, seat, now)?;
             d.records.late(seat);
         }
         // Other stretches can use the observed selectivity while this

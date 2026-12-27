@@ -1,28 +1,40 @@
 //! What the scan has learned about its conditions, evidence and leaves.
 
-use std::hash::Hash;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+use std::hash::Hash;
 
 use crate::condition::{Condition, ConditionId, Generation};
 use crate::fields::Path;
 use crate::policy::{Link, TRIAL_SHARE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind { TreeZones, ColumnZones, Membership, Dictionary, Joint, Refinement }
+pub enum Kind {
+    TreeZones,
+    ColumnZones,
+    Membership,
+    Dictionary,
+    Joint,
+    Refinement,
+}
 
 pub struct Ledger<K = ConditionId>(Mutex<Rates<K>>);
 
 impl<K> Default for Ledger<K> {
-    fn default() -> Self { Self(Mutex::new(Rates::default())) }
+    fn default() -> Self {
+        Self(Mutex::new(Rates::default()))
+    }
 }
 
 impl<K> Default for Rates<K> {
     fn default() -> Self {
         Self {
-            opened: (0,0), filters: FxHashMap::default(), evidence: FxHashMap::default(),
-            leaves: FxHashMap::default(), pages: FxHashMap::default(),
+            opened: (0, 0),
+            filters: FxHashMap::default(),
+            evidence: FxHashMap::default(),
+            leaves: FxHashMap::default(),
+            pages: FxHashMap::default(),
         }
     }
 }
@@ -39,7 +51,7 @@ pub(crate) struct Rates<K> {
     pages: FxHashMap<usize, u64>,
 }
 
-#[derive(Default,Clone)]
+#[derive(Default, Clone)]
 struct Filter {
     rows: u64,
     rejected: u64,
@@ -70,18 +82,27 @@ impl Experience {
     }
 
     fn estimate(&self) -> (f64, f64) {
-        if self.observations >= 2 && self.saved == 0. { return (0., 0.) }
+        if self.observations >= 2 && self.saved == 0. {
+            return (0., 0.);
+        }
         self.smoothed()
     }
 
-    fn smoothed(&self) -> (f64,f64) {
+    fn smoothed(&self) -> (f64, f64) {
         let n = f64::from(self.observations);
-        ((self.saved * n + 0.25) / (n + 1.), (self.settled * n + 0.25) / (n + 1.))
+        (
+            (self.saved * n + 0.25) / (n + 1.),
+            (self.settled * n + 0.25) / (n + 1.),
+        )
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Action { Exact(ConditionId), Evidence(usize), Refine(ConditionId) }
+pub enum Action {
+    Exact(ConditionId),
+    Evidence(usize),
+    Refine(ConditionId),
+}
 
 /// All costs in ns. Only exact work appears on the credit side.
 pub struct Offer {
@@ -99,35 +120,65 @@ pub struct Offer {
 }
 
 impl Offer {
-    pub fn exact(&self) -> bool { matches!(self.action, Action::Exact(_)) }
+    pub fn exact(&self) -> bool {
+        matches!(self.action, Action::Exact(_))
+    }
 
     // Price the first two legal steps, then the remaining obligations.
     // Each purchase may replace several comparisons on one input.
     fn exact_plan(offers: &[Self], purchases: &[Action]) -> Option<(Action, f64)> {
         let cost = |o: &Self, paid: &[&Self]| {
-            let shared = o.columns.iter().filter(|f| paid.iter().any(|p| p.columns.contains(f))).count();
+            let shared = o
+                .columns
+                .iter()
+                .filter(|f| paid.iter().any(|p| p.columns.contains(f)))
+                .count();
             let mut read = o.read * (1. - shared as f64 / o.columns.len().max(1) as f64);
             let mut cpu = o.cost - o.read;
             // Exact filters save CPU per rejected row, but save a read only
             // on an empty batch. Finer leaves measure bytes avoided directly.
-            let optional = purchases.iter().filter_map(|a| offers.iter().find(|p| p.target == o.target && p.action == *a));
+            let optional = purchases.iter().filter_map(|a| {
+                offers
+                    .iter()
+                    .find(|p| p.target == o.target && p.action == *a)
+            });
             for p in paid.iter().copied().chain(optional) {
                 cpu *= 1. - p.saved;
                 let released = if p.exact() { read } else { read.min(p.read) };
-                read -= released * if matches!(p.action, Action::Refine(_)) { p.saved } else { p.settled };
+                read -= released
+                    * if matches!(p.action, Action::Refine(_)) {
+                        p.saved
+                    } else {
+                        p.settled
+                    };
             }
             cpu + read
         };
-        let remaining = |done| offers.iter().filter(move |o| o.exact() && Some(o.target) != done);
+        let remaining = |done| {
+            offers
+                .iter()
+                .filter(move |o| o.exact() && Some(o.target) != done)
+        };
         let legal = |o: &Self, done| remaining(done).all(|p| p.target.0 >= o.after);
-        remaining(None).filter(|o| legal(o, None)).map(|first| {
-            let rest = || remaining(Some(first.target));
-            let next = rest().filter(|o| legal(o, Some(first.target))).map(|second| {
-                cost(second, &[first]) + rest().filter(|o| o.target != second.target)
-                    .map(|o| cost(o, &[first, second])).sum::<f64>()
-            }).reduce(f64::min).unwrap_or(0.);
-            (first, cost(first, &[]) + next)
-        }).min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.read.total_cmp(&b.0.read))).map(|(o, total)| (o.action, total))
+        remaining(None)
+            .filter(|o| legal(o, None))
+            .map(|first| {
+                let rest = || remaining(Some(first.target));
+                let next = rest()
+                    .filter(|o| legal(o, Some(first.target)))
+                    .map(|second| {
+                        cost(second, &[first])
+                            + rest()
+                                .filter(|o| o.target != second.target)
+                                .map(|o| cost(o, &[first, second]))
+                                .sum::<f64>()
+                    })
+                    .reduce(f64::min)
+                    .unwrap_or(0.);
+                (first, cost(first, &[]) + next)
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.read.total_cmp(&b.0.read)))
+            .map(|(o, total)| (o.action, total))
     }
 
     pub fn choose(offers: &[Self]) -> Option<Action> {
@@ -136,133 +187,285 @@ impl Offer {
         for o in offers.iter().filter(|o| !o.exact()) {
             let left = |actions: &[Action]| Self::exact_plan(offers, actions).unwrap().1;
             let mut rest = left(&[o.action]);
-            if o.cost + rest >= exact { continue }
+            if o.cost + rest >= exact {
+                continue;
+            }
             // A competing purchase on the same obligation disappears
             // only if we settle the entire scope. Its credit cannot
             // exceed what the first purchase left.
-            for other in offers.iter().filter(|p| !p.exact() && p.action != o.action && p.target == o.target) {
+            for other in offers
+                .iter()
+                .filter(|p| !p.exact() && p.action != o.action && p.target == o.target)
+            {
                 rest = rest.min((1. - o.settled) * other.cost + left(&[o.action, other.action]));
             }
-            if o.cost + rest < best.1 { best = (o.action, o.cost + rest) }
+            if o.cost + rest < best.1 {
+                best = (o.action, o.cost + rest)
+            }
         }
         Some(best.0)
     }
 }
 
 impl Ledger {
-    pub fn exact(&self, c: &Condition, rows: u64, bytes: usize, link: Link, exposed: bool) -> Offer {
-        let (rate,saved,settled) = self.filter(c.id(),c.generation());
+    pub fn exact(
+        &self,
+        c: &Condition,
+        rows: u64,
+        bytes: usize,
+        link: Link,
+        exposed: bool,
+    ) -> Offer {
+        let (rate, saved, settled) = self.filter(c.id(), c.generation());
         let cpu = rate.unwrap_or(3. * c.fields().len().max(1) as f64) * rows as f64;
-        let read = link.time(bytes, if rate.is_some() { 0. } else { bytes as f64 * 0.5 }, exposed);
+        let read = link.time(
+            bytes,
+            if rate.is_some() {
+                0.
+            } else {
+                bytes as f64 * 0.5
+            },
+            exposed,
+        );
         let columns = c.input.columns.clone();
-        Offer { action: Action::Exact(c.id()), cost: read + cpu, read, saved, settled: settled.unwrap_or_default(),
-            target: c.id(), columns, after: c.must_follow().end }
+        Offer {
+            action: Action::Exact(c.id()),
+            cost: read + cpu,
+            read,
+            saved,
+            settled: settled.unwrap_or_default(),
+            target: c.id(),
+            columns,
+            after: c.must_follow().end,
+        }
     }
 
-    pub fn optional(&self, action: usize, c: &Condition, path: &Path, kind: Kind, cost: f64) -> Offer {
-        let (saved,settled) = self.estimate(c.id(),c.generation(),path,kind);
-        let action = if kind == Kind::Refinement { Action::Refine(c.id()) } else { Action::Evidence(action) };
-        Offer { action, cost, read: f64::INFINITY, saved, settled, target: c.id(), columns: SmallVec::new(), after: 0 }
+    pub fn optional(
+        &self,
+        action: usize,
+        c: &Condition,
+        path: &Path,
+        kind: Kind,
+        cost: f64,
+    ) -> Offer {
+        let (saved, settled) = self.estimate(c.id(), c.generation(), path, kind);
+        let action = if kind == Kind::Refinement {
+            Action::Refine(c.id())
+        } else {
+            Action::Evidence(action)
+        };
+        Offer {
+            action,
+            cost,
+            read: f64::INFINITY,
+            saved,
+            settled,
+            target: c.id(),
+            columns: SmallVec::new(),
+            after: 0,
+        }
     }
-
 }
 
 impl<K: Eq + Hash + Copy> Ledger<K> {
-    pub(crate) fn estimate(&self, goal: K, generation: Generation, path: &Path, kind: Kind) -> (f64,f64) {
+    pub(crate) fn estimate(
+        &self,
+        goal: K,
+        generation: Generation,
+        path: &Path,
+        kind: Kind,
+    ) -> (f64, f64) {
         let mut inner = self.0.lock();
-        let entry = inner.evidence.entry((goal, path.clone(), kind)).or_default();
-        if entry.generation < generation { *entry = Experience { generation, ..Default::default() } }
+        let entry = inner
+            .evidence
+            .entry((goal, path.clone(), kind))
+            .or_default();
+        if entry.generation < generation {
+            *entry = Experience {
+                generation,
+                ..Default::default()
+            }
+        }
         entry.attempts = entry.attempts.wrapping_add(1);
-        let trial = entry.attempts % (1. / TRIAL_SHARE) as u32 == 0;
+        let trial = entry.attempts.is_multiple_of((1. / TRIAL_SHARE) as u32);
         // Membership can only reject the entire domain or leave it
         // unchanged. Start the binary outcome with equal odds.
-        if kind == Kind::Membership && entry.observations == 0 { return (0.5,0.5) }
-        if trial || entry.generation > generation { Experience::default() } else { *entry }.estimate()
+        if kind == Kind::Membership && entry.observations == 0 {
+            return (0.5, 0.5);
+        }
+        if trial || entry.generation > generation {
+            Experience::default()
+        } else {
+            *entry
+        }
+        .estimate()
     }
 
-    pub(crate) fn filter(&self, goal:K, generation:Generation) -> (Option<f64>,f64,Option<f64>) {
-        self.0.lock().filter(goal,generation)
+    pub(crate) fn filter(
+        &self,
+        goal: K,
+        generation: Generation,
+    ) -> (Option<f64>, f64, Option<f64>) {
+        self.0.lock().filter(goal, generation)
     }
 
-    pub fn observed(&self, key:(K,Generation), path:&Path, kind:Kind, tested:u64, decided:u64) {
-        self.0.lock().observed(key,path,kind,tested,decided);
+    pub fn observed(
+        &self,
+        key: (K, Generation),
+        path: &Path,
+        kind: Kind,
+        tested: u64,
+        decided: u64,
+    ) {
+        self.0.lock().observed(key, path, kind, tested, decided);
     }
 
-    pub fn filtered(&self, key:(K,Generation), rows:u64, rejected:u64, nanos:u64) {
-        self.0.lock().filtered(key,rows,rejected,nanos);
+    pub fn filtered(&self, key: (K, Generation), rows: u64, rejected: u64, nanos: u64) {
+        self.0.lock().filtered(key, rows, rejected, nanos);
     }
 
     #[cfg(test)]
-    pub fn expected(&self, condition:impl Into<K>, kind:Kind) -> f64 {
-        self.0.lock().expected(condition,kind)
+    pub fn expected(&self, condition: impl Into<K>, kind: Kind) -> f64 {
+        self.0.lock().expected(condition, kind)
     }
 }
 
 impl<K: Eq + Hash + Copy> Rates<K> {
     /// The first trial has no observation. A pending trial has zero return
     /// until it finishes, so other stretches go straight to their exact test.
-    pub(crate) fn return_on(&self, goal:K, generation:Generation, path:&Path, kind:Kind) -> Option<f64> {
-        self.evidence.get(&(goal,path.clone(),kind)).filter(|e|e.generation==generation).map(|e|e.saved)
+    pub(crate) fn return_on(
+        &self,
+        goal: K,
+        generation: Generation,
+        path: &Path,
+        kind: Kind,
+    ) -> Option<f64> {
+        self.evidence
+            .get(&(goal, path.clone(), kind))
+            .filter(|e| e.generation == generation)
+            .map(|e| e.saved)
     }
 
-    pub(crate) fn trial(&mut self, goal:K, generation:Generation, path:&Path, kind:Kind) -> bool {
-        let key = (goal,path.clone(),kind);
-        if self.evidence.get(&key).is_some_and(|e| e.generation>=generation) { return false }
-        self.evidence.insert(key,Experience { generation,..Default::default() });
+    pub(crate) fn trial(
+        &mut self,
+        goal: K,
+        generation: Generation,
+        path: &Path,
+        kind: Kind,
+    ) -> bool {
+        let key = (goal, path.clone(), kind);
+        if self
+            .evidence
+            .get(&key)
+            .is_some_and(|e| e.generation >= generation)
+        {
+            return false;
+        }
+        self.evidence.insert(
+            key,
+            Experience {
+                generation,
+                ..Default::default()
+            },
+        );
         true
     }
 
-    pub(crate) fn width(&self, col:usize) -> Option<u64> { self.pages.get(&col).copied() }
-    pub(crate) fn record_width(&mut self, col:usize, width:u64) { self.pages.insert(col,width.max(1)); }
+    pub(crate) fn width(&self, col: usize) -> Option<u64> {
+        self.pages.get(&col).copied()
+    }
+    pub(crate) fn record_width(&mut self, col: usize, width: u64) {
+        self.pages.insert(col, width.max(1));
+    }
 
     pub(crate) fn rows(&self, goal: K) -> u64 {
         self.filters.get(&goal).map_or(0, |f| f.rows)
     }
 
-    pub(crate) fn recipe(&self, goal: K) -> Option<(f64,f64)> {
+    pub(crate) fn recipe(&self, goal: K) -> Option<(f64, f64)> {
         self.filters.get(&goal)?.work.price()
     }
 
-    pub(crate) fn filter(&self, goal: K, generation: Generation) -> (Option<f64>,f64,Option<f64>) {
+    pub(crate) fn filter(
+        &self,
+        goal: K,
+        generation: Generation,
+    ) -> (Option<f64>, f64, Option<f64>) {
         let inner = self;
-        let sample = inner.filters.get(&goal).filter(|f| f.generation == generation);
+        let sample = inner
+            .filters
+            .get(&goal)
+            .filter(|f| f.generation == generation);
         let saved = sample.map_or(0.5, |f| (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.));
         let settled = sample.map(|f| f.empty as f64 / f.batches as f64);
-        (sample.and_then(|f| f.rate),saved,settled)
+        (sample.and_then(|f| f.rate), saved, settled)
     }
 
-    pub fn observed(&mut self, key: (K, Generation), path: &Path, kind: Kind, tested: u64, decided: u64) {
-        if tested == 0 { return }
+    pub fn observed(
+        &mut self,
+        key: (K, Generation),
+        path: &Path,
+        kind: Kind,
+        tested: u64,
+        decided: u64,
+    ) {
+        if tested == 0 {
+            return;
+        }
         let inner = self;
-        let entry = inner.evidence.entry((key.0, path.clone(), kind)).or_default();
-        if key.1 < entry.generation { return }
-        if key.1 > entry.generation { *entry = Experience { generation: key.1, ..Default::default() } }
+        let entry = inner
+            .evidence
+            .entry((key.0, path.clone(), kind))
+            .or_default();
+        if key.1 < entry.generation {
+            return;
+        }
+        if key.1 > entry.generation {
+            *entry = Experience {
+                generation: key.1,
+                ..Default::default()
+            }
+        }
         entry.update(decided as f64 / tested as f64);
     }
 
     #[cfg(test)]
     pub fn expected(&self, condition: impl Into<K>, kind: Kind) -> f64 {
         let condition = condition.into();
-        self.evidence.iter().find(|((id, _, k), _)| *id == condition && *k == kind)
+        self.evidence
+            .iter()
+            .find(|((id, _, k), _)| *id == condition && *k == kind)
             .map_or(0.25, |(_, e)| e.estimate().0)
     }
 
-    pub fn filtered(&mut self, (condition, generation): (K, Generation), rows: u64, rejected: u64, nanos: u64) {
+    pub fn filtered(
+        &mut self,
+        (condition, generation): (K, Generation),
+        rows: u64,
+        rejected: u64,
+        nanos: u64,
+    ) {
         let inner = self;
         let entry = inner.filters.entry(condition).or_default();
-        if generation < entry.generation { return }
-        if generation > entry.generation { *entry = Filter { generation, ..Default::default() } }
+        if generation < entry.generation {
+            return;
+        }
+        if generation > entry.generation {
+            *entry = Filter {
+                generation,
+                ..Default::default()
+            }
+        }
         entry.rows += rows;
         entry.rejected += rejected;
         entry.batches += 1;
         entry.empty += u64::from(rows == rejected);
         if rows > 0 && nanos > 0 {
-            entry.work.add(rows,nanos);
+            entry.work.add(rows, nanos);
             let rate = nanos as f64 / rows as f64;
             entry.rate = Some(entry.rate.unwrap_or(rate).min(rate));
         }
     }
-
 }
 
 impl Ledger {
@@ -282,14 +485,23 @@ impl Ledger {
     /// in the first file must not open the rest of the directory.
     pub fn passing(&self, conditions: impl Iterator<Item = ConditionId>) -> f64 {
         let inner = self.0.lock();
-        conditions.map(|id| inner.filters.get(&id).map_or(0.5, |f|
-            1. - (f.rejected as f64 + 50.) / (f.rows as f64 + 100.))).fold(1., f64::min)
+        conditions
+            .map(|id| {
+                inner.filters.get(&id).map_or(0.5, |f| {
+                    1. - (f.rejected as f64 + 50.) / (f.rows as f64 + 100.)
+                })
+            })
+            .fold(1., f64::min)
     }
 
-    pub fn page_width(&self, field: usize) -> Option<u64> { self.0.lock().pages.get(&field).copied() }
+    pub fn page_width(&self, field: usize) -> Option<u64> {
+        self.0.lock().pages.get(&field).copied()
+    }
 
     pub fn refined(&self, field: usize, width: u64) {
-        if width > 0 { self.0.lock().pages.insert(field, width); }
+        if width > 0 {
+            self.0.lock().pages.insert(field, width);
+        }
     }
 
     /// Bytes and rows of leaves that were found, by column.
@@ -305,7 +517,10 @@ impl Ledger {
     /// None until a leaf of any of these fields has been seen.
     pub fn bytes_per_row(&self, fields: impl Iterator<Item = usize>) -> Option<f64> {
         let inner = self.0.lock();
-        fields.filter_map(|field| inner.leaves.get(&field)).map(|&(bytes, rows)| bytes as f64 / rows.max(1) as f64).reduce(|a, b| a + b)
+        fields
+            .filter_map(|field| inner.leaves.get(&field))
+            .map(|&(bytes, rows)| bytes as f64 / rows.max(1) as f64)
+            .reduce(|a, b| a + b)
     }
 }
 
@@ -315,8 +530,8 @@ mod tests {
     use vortex_expr::col;
     use vortex_functions::expr::is_null;
 
-    use crate::condition::Conditions;
     use super::*;
+    use crate::condition::Conditions;
 
     #[test]
     fn sparse_with_frozen_clock() {
@@ -334,21 +549,39 @@ mod tests {
         // Both tests reject half their rows. The slower test can pay for
         // going first only if whole batches (and thus reads) disappear.
         let exact = |id, cpu, read, settled| Offer {
-            action: Action::Exact(ConditionId(id)), cost: cpu + read, read,
-            saved: 0.5, settled, target: ConditionId(id), columns: SmallVec::new(), after: 0,
+            action: Action::Exact(ConditionId(id)),
+            cost: cpu + read,
+            read,
+            saved: 0.5,
+            settled,
+            target: ConditionId(id),
+            columns: SmallVec::new(),
+            after: 0,
         };
         for (settled, first, total) in [(0., 0, 120.), (0.5, 1, 75.)] {
             let offers = [exact(0, 10., 100., 0.), exact(1, 20., 0., settled)];
-            assert_eq!(Offer::exact_plan(&offers, &[]), Some((Action::Exact(ConditionId(first)), total)));
+            assert_eq!(
+                Offer::exact_plan(&offers, &[]),
+                Some((Action::Exact(ConditionId(first)), total))
+            );
         }
     }
 
     #[test]
     fn lookup_and_refinement_reverse_after_drift() {
         let int = DType::Primitive(PType::I64, Nullability::Nullable);
-        let dtype = DType::Struct(StructFields::new(["a"].into_iter().collect(), vec![int]), Nullability::NonNullable);
+        let dtype = DType::Struct(
+            StructFields::new(["a"].into_iter().collect(), vec![int]),
+            Nullability::NonNullable,
+        );
         let expr = is_null(col("a")).bind(&dtype).unwrap();
-        let conditions = Conditions::compile(&dtype, Some(&expr), &[], &scandal::session::new_scan_session()).unwrap();
+        let conditions = Conditions::compile(
+            &dtype,
+            Some(&expr),
+            &[],
+            &scandal::session::new_scan_session(),
+        )
+        .unwrap();
         let c = conditions.get(ConditionId(0));
         let path = c.decided_by().unwrap();
         for index in [Kind::Dictionary, Kind::Refinement] {
@@ -359,16 +592,32 @@ mod tests {
                     // settles its scope, so an index first costs 10 every time.
                     let mut map_first = 0;
                     for i in 0..100 {
-                        let saved = if settles { 100 * u64::from(i % 5 == 0) } else { 20 };
+                        let saved = if settles {
+                            100 * u64::from(i % 5 == 0)
+                        } else {
+                            20
+                        };
                         map_first += 1 + 10 * u64::from(saved < 100);
                         ledger.observed((c.id(), 0), path, Kind::ColumnZones, 100, saved);
                         ledger.observed((c.id(), 0), path, index, 100, 100);
                     }
-                    let exact = Offer { action: Action::Exact(c.id()), cost: 100., read: 0., saved: 1.,
-                        settled: 1., target: c.id(), columns: SmallVec::new(), after: 0 };
+                    let exact = Offer {
+                        action: Action::Exact(c.id()),
+                        cost: 100.,
+                        read: 0.,
+                        saved: 1.,
+                        settled: 1.,
+                        target: c.id(),
+                        columns: SmallVec::new(),
+                        after: 0,
+                    };
                     let map = ledger.optional(0, c, path, Kind::ColumnZones, 1.);
                     let lookup = ledger.optional(1, c, path, index, 10.);
-                    let choice = if map_first < 100 * 10 { map.action } else { lookup.action };
+                    let choice = if map_first < 100 * 10 {
+                        map.action
+                    } else {
+                        lookup.action
+                    };
                     assert_eq!(Offer::choose(&[exact, map, lookup]), Some(choice));
                 }
             }
@@ -379,13 +628,30 @@ mod tests {
     fn shared_map_pays_once_and_cannot_save_a_bridged_read() {
         // Two comparisons cost 10 each. The 90 of transfer remains in
         // the joined range even if both comparisons disappear.
-        let exact = |id| Offer { action: Action::Exact(id), cost: 100., read: 90.,
-            saved: 0., settled: 0., target: id, columns: SmallVec::from_slice(&[0]), after: 0 };
-        let map = |id| Offer { action: Action::Evidence(0), cost: 15., read: 0.,
-            saved: 1., settled: 1., target: id, columns: SmallVec::new(), after: 0 };
+        let exact = |id| Offer {
+            action: Action::Exact(id),
+            cost: 100.,
+            read: 90.,
+            saved: 0.,
+            settled: 0.,
+            target: id,
+            columns: SmallVec::from_slice(&[0]),
+            after: 0,
+        };
+        let map = |id| Offer {
+            action: Action::Evidence(0),
+            cost: 15.,
+            read: 0.,
+            saved: 1.,
+            settled: 1.,
+            target: id,
+            columns: SmallVec::new(),
+            after: 0,
+        };
         let (a, b) = (ConditionId(0), ConditionId(1));
         let mut offers = vec![exact(a), exact(b), map(a)];
-        let with_map = |offers: &[Offer]| 15. + Offer::exact_plan(offers, &[Action::Evidence(0)]).unwrap().1;
+        let with_map =
+            |offers: &[Offer]| 15. + Offer::exact_plan(offers, &[Action::Evidence(0)]).unwrap().1;
         assert_eq!(Offer::exact_plan(&offers, &[]).unwrap().1, 110.);
         assert_eq!(with_map(&offers), 115.);
         assert!(matches!(Offer::choose(&offers), Some(Action::Exact(_))));

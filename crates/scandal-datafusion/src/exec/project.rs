@@ -24,8 +24,8 @@ use scandal::operator::scan::ScanRequest;
 use scandal::plan::Emit;
 use vortex_array::dtype::DType;
 use vortex_arrow::ArrowSessionExt;
-use vortex_session::VortexSession;
 use vortex_expr::{BoundExpression, col, pack};
+use vortex_session::VortexSession;
 
 use super::arrow_stream::RowExport;
 use super::{ScanEmit, ScandalExec, SharedScanState};
@@ -53,7 +53,9 @@ impl ProjectEmit {
         }
     }
 
-    pub fn expression(&self) -> &BoundExpression { &self.expr }
+    pub fn expression(&self) -> &BoundExpression {
+        &self.expr
+    }
 
     fn bits(dtype: &DataType) -> Option<usize> {
         match dtype {
@@ -71,7 +73,9 @@ impl ProjectEmit {
         session: &VortexSession,
         build: impl FnOnce(ProjectionExec, BoundExpression) -> DFResult<Arc<dyn ExecutionPlan>>,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
-        if all_columns(projection.expr()) { return Ok(None) }
+        if all_columns(projection.expr()) {
+            return Ok(None);
+        }
         let input = projection.input().schema();
         let output = projection.schema();
         let mut names = FxHashSet::default();
@@ -84,42 +88,71 @@ impl ProjectEmit {
                 && let Some(expr) = convert_table_expr(&item.expr, &input, session)?
                 && !expr_contains_opaque(&expr)
                 && let Ok(expected) = session.arrow().from_arrow_field(field)
-                && expr.return_dtype(dtype).is_ok_and(|dt| dt.eq_ignore_nullability(&expected))
+                && expr
+                    .return_dtype(dtype)
+                    .is_ok_and(|dt| dt.eq_ignore_nullability(&expected))
             {
                 pushed.push((i, item.clone(), expr));
             } else {
                 for col in collect_columns(&item.expr) {
-                    if names.insert(col.name().to_owned()) { raw.push(col); }
+                    if names.insert(col.name().to_owned()) {
+                        raw.push(col);
+                    }
                 }
             }
         }
         // A result replaces one slot. Count only inputs that can
         // disappear, excluding direct outputs and inputs of residuals.
         // Keeping an expression can make another input necessary too.
-        let direct: FxHashSet<_> = pushed.iter()
+        let direct: FxHashSet<_> = pushed
+            .iter()
             .filter_map(|(_, item, _)| item.expr.downcast_ref::<Column>().map(Column::index))
             .collect();
         loop {
             let before = raw.len();
             pushed.retain(|(i, item, _)| {
-                let Some(width) = Self::bits(output.field(*i).data_type()) else { return true };
-                if item.expr.is::<Column>() { return true }
+                let Some(width) = Self::bits(output.field(*i).data_type()) else {
+                    return true;
+                };
+                if item.expr.is::<Column>() {
+                    return true;
+                }
                 let inputs = collect_columns(&item.expr);
-                if inputs.is_empty() || inputs.iter().any(|c| {
-                    Self::bits(input.field(c.index()).data_type()).is_none_or(|bits| bits > width)
-                }) { return true }
-                let freed = inputs.iter().filter(|c| !direct.contains(&c.index()) && !names.contains(c.name()));
-                if freed.take(2).count() > 1 { return true }
+                if inputs.is_empty()
+                    || inputs.iter().any(|c| {
+                        Self::bits(input.field(c.index()).data_type())
+                            .is_none_or(|bits| bits > width)
+                    })
+                {
+                    return true;
+                }
+                let freed = inputs
+                    .iter()
+                    .filter(|c| !direct.contains(&c.index()) && !names.contains(c.name()));
+                if freed.take(2).count() > 1 {
+                    return true;
+                }
                 for col in inputs {
-                    if names.insert(col.name().to_owned()) { raw.push(col); }
+                    if names.insert(col.name().to_owned()) {
+                        raw.push(col);
+                    }
                 }
                 false
             });
-            if raw.len() == before { break }
+            if raw.len() == before {
+                break;
+            }
         }
-        if pushed.iter().all(|(_, item, _)| item.expr.is::<Column>()) { return Ok(None) }
+        if pushed.iter().all(|(_, item, _)| item.expr.is::<Column>()) {
+            return Ok(None);
+        }
         // A residual and a direct output can share the same input slot.
-        pushed.retain(|(_, item, _)| !item.expr.downcast_ref::<Column>().is_some_and(|c| names.contains(c.name())));
+        pushed.retain(|(_, item, _)| {
+            !item
+                .expr
+                .downcast_ref::<Column>()
+                .is_some_and(|c| names.contains(c.name()))
+        });
         raw.sort_by_key(Column::index);
         let mut items = Vec::new();
         let mut fields = Vec::new();
@@ -138,15 +171,21 @@ impl ProjectEmit {
             fields.push((item.alias.clone(), expr));
             items.push(item);
         }
-        let Ok(expr) = pack(fields, dtype.nullability()).bind(dtype) else { return Ok(None) };
-        if !partial { return build(projection.clone(), expr).map(Some) }
-        let inner = ProjectionExec::try_new(items, projection.input().clone())?;
+        let Ok(expr) = pack(fields, dtype.nullability()).bind(dtype) else {
+            return Ok(None);
+        };
+        if !partial {
+            return build(projection.clone(), expr).map(Some);
+        }
+        let inner = ProjectionExec::try_new(items, Arc::clone(projection.input()))?;
         let schema = inner.schema();
         for item in &mut residual {
-            item.expr = reassign_expr_columns(item.expr.clone(), &schema)?;
+            item.expr = reassign_expr_columns(Arc::clone(&item.expr), &schema)?;
         }
         let scan = build(inner, expr)?;
-        Ok(Some(Arc::new(ProjectionExec::try_new_with_schema_metadata(residual, scan, &output)?)))
+        Ok(Some(Arc::new(
+            ProjectionExec::try_new_with_schema_metadata(residual, scan, &output)?,
+        )))
     }
 
     /// Underlying DataFusion [`ProjectionExec`].
@@ -216,7 +255,9 @@ impl ProjectEmit {
 impl ScandalExec {
     /// Tries to fold a DataFusion [`ProjectionExec`] over a `ScanEmit::Columns` [`ScandalExec`]
     /// into a single `ScanEmit::Project` [`ScandalExec`].
-    pub(crate) fn try_from_projection(projection: &ProjectionExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+    pub(crate) fn try_from_projection(
+        projection: &ProjectionExec,
+    ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
         let Some(source) = projection.input().downcast_ref::<ScandalExec>() else {
             return Ok(None);
         };
@@ -229,13 +270,18 @@ impl ScandalExec {
             return Ok(None);
         }
 
-        ProjectEmit::push(projection, source.table.plan().dtype(), source.vortex_session(), |projection, expr| {
-            let mut exec = source.fresh_clone();
-            let mut project = ProjectEmit::new(projection, expr, source.vortex_session());
-            exec.cache = project.sync_with_columns(source.reset_scan())?;
-            exec.emit = ScanEmit::Project(Box::new(project));
-            Ok(Arc::new(exec))
-        })
+        ProjectEmit::push(
+            projection,
+            source.table.plan().dtype(),
+            source.vortex_session(),
+            |projection, expr| {
+                let mut exec = source.fresh_clone();
+                let mut project = ProjectEmit::new(projection, expr, source.vortex_session());
+                exec.cache = project.sync_with_columns(source.reset_scan())?;
+                exec.emit = ScanEmit::Project(Box::new(project));
+                Ok(Arc::new(exec))
+            },
+        )
     }
 
     pub(super) fn init_project_state(

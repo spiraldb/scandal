@@ -1,3 +1,7 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Fail fast on invalid inputs to this standalone measurement tool."
+)]
 //! What it takes to open a table and to scan one of its columns, with every read of a round trip
 //! answered at once, after 20 ms.
 //!
@@ -49,8 +53,15 @@ fn main() -> VortexResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let file = File::open(&args[0])?;
     let session = scandal::session::new_scan_session();
-    let link = LinkEstimate { latency_ns: LATENCY_NS, bytes_per_s: 1 << 30 };
-    let config = || Config { memory: 1 << 30, link, ..Config::new(session.clone()) };
+    let link = LinkEstimate {
+        latency_ns: LATENCY_NS,
+        bytes_per_s: 1 << 30,
+    };
+    let config = || Config {
+        memory: 1 << 30,
+        link,
+        ..Config::new(session.clone())
+    };
     let root = scandal_next_duckdb::open(0, &args[1], &session);
     let (mut trips, mut bytes) = (0, 0);
     // Each catalog block is discovered from its predecessor.
@@ -62,11 +73,21 @@ fn main() -> VortexResult<()> {
     })?;
     println!("open: {trips} round trips, {trips} reads, {bytes} bytes");
     let column = plan.dtype().as_struct_fields().find(&args[2]).unwrap();
-    let query = Query { rows: None, filter: None, emit: scandal_next::fields::Path::project(plan.dtype(), vec![FieldOrdinal(column).into()])?, ordered: false, wanted: Wanted::All };
-    let scan = Scan::open((*plan).clone(), query, config())?;
+    let query = Query {
+        rows: None,
+        filter: None,
+        emit: scandal_next::fields::Path::project(plan.dtype(), vec![FieldOrdinal(column).into()])?,
+        ordered: false,
+        wanted: Wanted::All,
+    };
+    let scan = Scan::open(std::sync::Arc::clone(&(*plan)), query, config())?;
     let scan_trips = drive(&scan, &file)?;
     let stats = scan.stats();
-    println!("scan: {scan_trips} round trips, {} reads, {} bytes, {} wasted so far",
-        trips + stats.reads, bytes + stats.bytes_read, stats.bytes_wasted);
+    println!(
+        "scan: {scan_trips} round trips, {} reads, {} bytes, {} wasted so far",
+        trips + stats.reads,
+        bytes + stats.bytes_read,
+        stats.bytes_wasted
+    );
     Ok(())
 }

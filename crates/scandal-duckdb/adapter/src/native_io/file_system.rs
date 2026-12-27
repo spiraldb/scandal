@@ -170,8 +170,13 @@ impl DuckDbFileSystem {
         let mut size = 0;
         // SAFETY: bind holds the context and the path throughout this call.
         let state = unsafe {
-            cpp::duckdb_vx_sidecar_size(self.client_context.0, path.as_ptr().cast(), path.len(),
-                &raw mut size, &raw mut error)
+            cpp::duckdb_vx_sidecar_size(
+                self.client_context.0,
+                path.as_ptr().cast(),
+                path.len(),
+                &raw mut size,
+                &raw mut error,
+            )
         };
         unsafe { check_vx_error(error) }?;
         if state != cpp::duckdb_state::DuckDBSuccess {
@@ -264,11 +269,14 @@ impl DuckDbFileSystem {
             .map(|(_, f)| Arc::clone(f));
         if let Some(file) = local {
             let revision = file.local_stats()?;
-            return Ok(Some(SnapshotReader::Pinned(Arc::new(HandleReader {
-                file,
-                allocator: self.local_allocator.clone(),
-                identity: identity.clone(),
-            }), revision)));
+            return Ok(Some(SnapshotReader::Pinned(
+                Arc::new(HandleReader {
+                    file,
+                    allocator: self.local_allocator.clone(),
+                    identity: identity.clone(),
+                }),
+                revision,
+            )));
         }
         if let Some(file) = self.take_idle_exclusive(id) {
             if let Some(revision) = file.version()? {
@@ -453,7 +461,7 @@ impl SnapshotReader {
         context: cpp::duckdb_client_context,
     ) -> Arc<dyn ObjectReader> {
         match self {
-            Self::Pinned(reader, _) => reader.clone(),
+            Self::Pinned(reader, _) => Arc::<HandleReader>::clone(reader),
             Self::Version(session, identity, revision, size) => {
                 // SAFETY: the caller guarantees the execution context lifetime.
                 let mut reader = unsafe { DuckDbFileSystem::new(context, session.clone()) };
@@ -635,7 +643,9 @@ impl FsFile {
         // SAFETY: the handle is live and the caller provides the destination.
         if cfg!(any(test, feature = "_test-harness")) {
             NATIVE_IO_STATS.file_reads.fetch_add(1, Ordering::Relaxed);
-            NATIVE_IO_STATS.file_bytes.fetch_add(len as u64, Ordering::Relaxed);
+            NATIVE_IO_STATS
+                .file_bytes
+                .fetch_add(len as u64, Ordering::Relaxed);
         }
         let state = unsafe {
             cpp::duckdb_vx_fs_read(

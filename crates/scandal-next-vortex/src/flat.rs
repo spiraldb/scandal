@@ -3,6 +3,7 @@
 mod cuts;
 
 use std::sync::Arc;
+use vortex_error::VortexExpect;
 
 use scandal_next::plan::{Bound, Cell, Codec, Cuts, Opening, Run, Span, Step};
 use vortex_array::arrays::ChunkedArray;
@@ -20,14 +21,23 @@ use crate::column::child;
 use crate::file::File;
 
 /// The array of a flat layout, still encoded.
-fn parse(file: &File, layout: &LayoutRef, bytes: ByteBuffer) -> VortexResult<(ArrayRef,SerializedArray)> {
+fn parse(
+    file: &File,
+    layout: &LayoutRef,
+    bytes: ByteBuffer,
+) -> VortexResult<(ArrayRef, SerializedArray)> {
     let (flat, bytes) = (layout.as_::<Flat>(), BufferHandle::new_host(bytes));
     let parts = match flat.array_tree() {
         Some(tree) => SerializedArray::from_flatbuffer_and_segment(tree.clone(), bytes)?,
         None => SerializedArray::try_from(bytes)?,
     };
-    let array = parts.decode(layout.dtype(), usize::try_from(layout.row_count())?, flat.array_ctx(), &file.session)?;
-    Ok((array,parts))
+    let array = parts.decode(
+        layout.dtype(),
+        usize::try_from(layout.row_count())?,
+        flat.array_ctx(),
+        &file.session,
+    )?;
+    Ok((array, parts))
 }
 
 fn flats(layout: &LayoutRef, out: &mut Vec<LayoutRef>) -> VortexResult<()> {
@@ -36,7 +46,10 @@ fn flats(layout: &LayoutRef, out: &mut Vec<LayoutRef>) -> VortexResult<()> {
     } else if layout.is::<Chunked>() {
         (0..layout.nslots()).try_for_each(|chunk| flats(&child(layout, chunk)?, out))?;
     } else {
-        vortex_bail!("a {} layout for statistics is not supported", layout.encoding_id());
+        vortex_bail!(
+            "a {} layout for statistics is not supported",
+            layout.encoding_id()
+        );
     }
     Ok(())
 }
@@ -49,17 +62,24 @@ pub(crate) fn array<T: Send + Sync + 'static>(
 ) -> VortexResult<Cell<T>> {
     let mut blocks = vec![];
     flats(layout, &mut blocks)?;
-    let needs = blocks.iter().map(|block| file.segment(block.as_::<Flat>().segment_id())).collect::<VortexResult<Vec<_>>>()?;
+    let needs = blocks
+        .iter()
+        .map(|block| file.segment(block.as_::<Flat>().segment_id()))
+        .collect::<VortexResult<Vec<_>>>()?;
     let (file, dtype) = (Arc::clone(file), layout.dtype().clone());
     Ok(Cell::read(needs, move |inputs| {
-        let mut arrays = blocks.iter().zip(inputs).map(|(block, bytes)| parse(&file, block, bytes.clone()).map(|(array,_)| array)).collect::<VortexResult<Vec<_>>>()?;
+        let mut arrays = blocks
+            .iter()
+            .zip(inputs)
+            .map(|(block, bytes)| parse(&file, block, bytes.clone()).map(|(array, _)| array))
+            .collect::<VortexResult<Vec<_>>>()?;
         let array = match arrays.len() {
             1 => arrays.swap_remove(0),
             _ => ChunkedArray::try_new(arrays, dtype.clone())?.into_array(),
         };
         // Keep dictionary encodings so predicates can search compressed values.
         let mut ctx = file.ctx();
-        let weight = array.nbytes() as usize;
+        let weight = usize::try_from(array.nbytes()).vortex_expect("buffer fits the address space");
         Ok(Step::Ready(make(array, &mut ctx)?, weight))
     }))
 }
@@ -74,28 +94,49 @@ pub(crate) struct Blocks {
 
 impl Codec for Blocks {
     type Inputs = Span;
-    type Opened = (ArrayRef,Cuts);
+    type Opened = (ArrayRef, Cuts);
 
-    fn cuts(&self, part:u32, opened:Option<&Self::Opened>) -> Cuts {
-        if let Some((_,cuts)) = opened { return cuts.clone() }
+    fn cuts(&self, part: u32, opened: Option<&Self::Opened>) -> Cuts {
+        if let Some((_, cuts)) = opened {
+            return cuts.clone();
+        }
         let layout = if self.chunked {
-            let Ok(block) = child(&self.layout,part as usize) else { return Cuts::Whole };
+            let Ok(block) = child(&self.layout, part as usize) else {
+                return Cuts::Whole;
+            };
             block
-        } else { self.layout.clone() };
+        } else {
+            Arc::clone(&self.layout)
+        };
         let flat = layout.as_::<Flat>();
-        let Some(bytes) = flat.array_tree() else { return Cuts::Unknown };
-        let Ok(tree) = SerializedArray::from_array_tree(bytes.clone()) else { return Cuts::Whole };
-        cuts::tree(&tree,flat.array_ctx(),layout.dtype(),layout.row_count())
+        let Some(bytes) = flat.array_tree() else {
+            return Cuts::Unknown;
+        };
+        let Ok(tree) = SerializedArray::from_array_tree(bytes.clone()) else {
+            return Cuts::Whole;
+        };
+        cuts::tree(&tree, flat.array_ctx(), layout.dtype(), layout.row_count())
     }
 
-    fn dtype(&self) -> DType { self.dtype.clone() }
+    fn dtype(&self) -> DType {
+        self.dtype.clone()
+    }
 
     fn open(&self, part: u32, data: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
-        let block = if self.chunked { child(&self.layout, part as usize)? } else { Arc::clone(&self.layout) };
+        let block = if self.chunked {
+            child(&self.layout, part as usize)?
+        } else {
+            Arc::clone(&self.layout)
+        };
         let weight = data.len();
-        let (array,tree) = parse(&self.file, &block, data.clone())?;
-        let cuts = cuts::tree(&tree,block.as_::<Flat>().array_ctx(),block.dtype(),block.row_count());
-        Ok(Step::Ready((array,cuts), weight))
+        let (array, tree) = parse(&self.file, &block, data.clone())?;
+        let cuts = cuts::tree(
+            &tree,
+            block.as_::<Flat>().array_ctx(),
+            block.dtype(),
+            block.row_count(),
+        );
+        Ok(Step::Ready((array, cuts), weight))
     }
 
     fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
@@ -103,17 +144,21 @@ impl Codec for Blocks {
         for piece in run.iter() {
             let mut array = piece.opened.0.clone();
             if piece.rows != (0..array.len() as u64) {
-                array = array.slice(piece.rows.start as usize..piece.rows.end as usize)?;
+                array = array
+                    .slice(usize::try_from(piece.rows.start)?..usize::try_from(piece.rows.end)?)?;
             }
             if !piece.mask.all_true() {
-                array = array.filter(piece.mask.clone())?;
+                array = array.filter(piece.mask)?;
             }
             arrays.push(array);
         }
         let array = match &arrays[..] {
             [] => return Ok(Canonical::empty(&self.dtype).into_array()),
             [_] => arrays.swap_remove(0),
-            [first, ..] => { let dtype = first.dtype().clone(); ChunkedArray::try_new(arrays, dtype)?.into_array() }
+            [first, ..] => {
+                let dtype = first.dtype().clone();
+                ChunkedArray::try_new(arrays, dtype)?.into_array()
+            }
         };
         Ok(array)
     }

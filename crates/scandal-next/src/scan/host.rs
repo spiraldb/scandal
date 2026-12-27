@@ -11,12 +11,15 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult};
 use vortex_session::VortexSession;
 
-use crate::lattice::{Lattice,cursor::device::{self,Driver,Outside}};
 use super::{Present, PresentWorker};
 use crate::condition::Advice;
 #[cfg(test)]
 use crate::condition::ConditionId;
 use crate::handle::WeakHandle;
+use crate::lattice::{
+    Lattice,
+    cursor::device::{self, Driver, Outside},
+};
 #[cfg(test)]
 use crate::ledger::Kind;
 use crate::plan::{Plan, Span};
@@ -118,7 +121,7 @@ pub struct Config {
 
 impl Config {
     /// Minimum useful unit of independent conversion work.
-    pub const SPLIT_ROWS:usize = crate::policy::SPLIT_ROWS as usize;
+    pub const SPLIT_ROWS: usize = crate::policy::SPLIT_ROWS as usize;
     /// For a local disk, with 1 GiB of memory and nobody to notify.
     pub fn new(session: VortexSession) -> Self {
         Self {
@@ -143,13 +146,22 @@ impl Config {
 
 /// What a single small read takes, and what all reads together get.
 #[derive(Clone, Copy, Debug)]
-pub struct LinkEstimate { pub latency_ns: u64, pub bytes_per_s: u64 }
+pub struct LinkEstimate {
+    pub latency_ns: u64,
+    pub bytes_per_s: u64,
+}
 
 impl LinkEstimate {
     /// An NVMe disk in the same machine.
-    pub const LOCAL_DISK: Self = Self { latency_ns: 100_000, bytes_per_s: 3_000_000_000 };
+    pub const LOCAL_DISK: Self = Self {
+        latency_ns: 100_000,
+        bytes_per_s: 3_000_000_000,
+    };
     /// An object store in the same region.
-    pub const OBJECT_STORE: Self = Self { latency_ns: 30_000_000, bytes_per_s: 1_000_000_000 };
+    pub const OBJECT_STORE: Self = Self {
+        latency_ns: 30_000_000,
+        bytes_per_s: 1_000_000_000,
+    };
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -212,24 +224,54 @@ enum Of {
 }
 
 impl Read {
-    pub(crate) fn bind(span:Span,bind:crate::seam::Bind) -> Self { Self { span,of:Some(Of::Bind(bind)) } }
-    pub(super) fn present(flight: Flight, scan: WeakHandle) -> Self { Self { span: flight.span, of: Some(Of::Present(flight, scan)) } }
-    fn cursor(flight: device::Flight) -> Self { Self { span: flight.span(), of: Some(Of::Cursor(flight)) } }
+    pub(crate) fn bind(span: Span, bind: crate::seam::Bind) -> Self {
+        Self {
+            span,
+            of: Some(Of::Bind(bind)),
+        }
+    }
+    pub(super) fn present(flight: Flight, scan: WeakHandle) -> Self {
+        Self {
+            span: flight.span,
+            of: Some(Of::Present(flight, scan)),
+        }
+    }
+    fn cursor(flight: device::Flight) -> Self {
+        Self {
+            span: flight.span(),
+            of: Some(Of::Cursor(flight)),
+        }
+    }
 
     /// The object a cursor plan or its host named for this span.
     pub fn object(&self) -> Option<&Object> {
-        match self.of.as_ref()? { Of::Cursor(read) => read.object(), Of::Bind(read) => read.object.as_deref(), _ => None }
+        match self.of.as_ref()? {
+            Of::Cursor(read) => read.object(),
+            Of::Bind(read) => read.object.as_deref(),
+            _ => None,
+        }
     }
 
-    pub fn span(&self) -> Span { self.span }
+    pub fn span(&self) -> Span {
+        self.span
+    }
 
     /// Resolve a numbered host's handle. An ordinal from a listing is only a hint.
-    pub fn span_in(&self, objects:&[Object]) -> VortexResult<Span> {
-        let Some(object) = self.object() else { return Ok(self.span) };
-        if objects.get(self.span.object as usize)==Some(object) { return Ok(self.span) }
-        let index = objects.iter().position(|o|o==object)
-            .ok_or_else(||vortex_error::vortex_err!("unopened revision of {:?}",object.name))?;
-        Ok(Span { object:u32::try_from(index)?, ..self.span })
+    pub fn span_in(&self, objects: &[Object]) -> VortexResult<Span> {
+        let Some(object) = self.object() else {
+            return Ok(self.span);
+        };
+        if objects.get(self.span.object as usize) == Some(object) {
+            return Ok(self.span);
+        }
+        let index = objects
+            .iter()
+            .position(|o| o == object)
+            .ok_or_else(|| vortex_error::vortex_err!("unopened revision of {:?}", object.name))?;
+        Ok(Span {
+            object: u32::try_from(index)?,
+            ..self.span
+        })
     }
 
     /// The batch that the present engine issued it for.
@@ -243,8 +285,10 @@ impl Read {
     /// From any thread. The time is on the clock that is given to [`Worker::step`].
     pub fn complete(mut self, now_ns: u64, result: VortexResult<ByteBuffer>) {
         match self.of.take() {
-            Some(Of::Present(flight, scan)) => { scan.enter(|shared| shared.complete(flight, now_ns, result)); }
-            Some(Of::Bind(bind)) => bind.finish(self.span,Some(result)),
+            Some(Of::Present(flight, scan)) => {
+                scan.enter(|shared| shared.complete(flight, now_ns, result));
+            }
+            Some(Of::Bind(bind)) => bind.finish(self.span, Some(result)),
             Some(Of::Cursor(read)) => read.land(now_ns, result),
             None => {}
         }
@@ -254,8 +298,10 @@ impl Read {
 impl Drop for Read {
     fn drop(&mut self) {
         match self.of.take() {
-            Some(Of::Present(flight, scan)) => { scan.enter(|shared| shared.back(flight)); }
-            Some(Of::Bind(bind)) => bind.finish(self.span,None),
+            Some(Of::Present(flight, scan)) => {
+                scan.enter(|shared| shared.back(flight));
+            }
+            Some(Of::Bind(bind)) => bind.finish(self.span, None),
             Some(Of::Cursor(read)) => read.back(),
             None => {}
         }
@@ -276,17 +322,17 @@ pub struct Stats {
     pub needs_withdrawn: u64,
     pub leaves_opened: u64,
     /// Rows submitted to column decoders before and after advice becomes usable.
-    pub cursor_decoded: [u64;2],
+    pub cursor_decoded: [u64; 2],
     /// Rows rejected by advice after initial settlement.
     pub cursor_late: u64,
     /// Row evaluations and elapsed worker ns in tests after settlement.
-    pub cursor_rechecks: [u64;2],
+    pub cursor_rechecks: [u64; 2],
     /// Most outer pages opened for any one field.
     pub cursor_max_pages: u64,
     /// Pages, selected rows, array bytes, slices, filters, concatenations, decode ns.
-    pub cursor_columns: Vec<[u64;7]>,
+    pub cursor_columns: Vec<[u64; 7]>,
     /// Group evaluations, partial rows, group ns and total handoff ns.
-    pub cursor_folds: [u64;4],
+    pub cursor_folds: [u64; 4],
     /// Leaves opened a second time in one scan.
     pub leaves_reopened: u64,
     pub nodes_explored: u64,
@@ -319,23 +365,31 @@ enum Side {
 /// share of memory and lookahead.
 pub struct Worker(Hand);
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the selected implementation inline for the lifetime of the scan."
+)]
 enum Hand {
     Present(PresentWorker),
-    Cursor(Option<Driver>,Arc<Outside>),
+    Cursor(Option<Driver>, Arc<Outside>),
 }
 
 impl Scan {
     /// Thread-local recipe calls since the last sample, for single-thread comparisons.
     pub fn take_recipe_calls() -> Option<u64> {
         #[cfg(feature = "counters")]
-        { Some(crate::counters::take_recipes()) }
+        {
+            Some(crate::counters::take_recipes())
+        }
         #[cfg(not(feature = "counters"))]
-        { None }
+        {
+            None
+        }
     }
 
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
         if config.engine == Engine::Present {
-            return Ok(Self(Side::Present(Present::open(plan, query, config)?)))
+            return Ok(Self(Side::Present(Present::open(plan, query, config)?)));
         }
         let ordered = query.ordered;
         let mut lattice = Lattice::new(plan, query, config.session.clone())?;
@@ -348,7 +402,7 @@ impl Scan {
     pub fn worker(&self) -> Worker {
         Worker(match &self.0 {
             Side::Present(scan) => Hand::Present(scan.worker()),
-            Side::Cursor(outside) => Hand::Cursor(outside.driver(),outside.clone()),
+            Side::Cursor(outside) => Hand::Cursor(outside.driver(), outside.clone()),
         })
     }
 
@@ -395,7 +449,10 @@ impl Scan {
     /// Memory that a cursor holds.
     #[cfg(test)]
     pub(crate) fn drawn(&self) -> usize {
-        match &self.0 { Side::Cursor(outside) => outside.drawn(), _ => unreachable!("only of a cursor") }
+        match &self.0 {
+            Side::Cursor(outside) => outside.drawn(),
+            _ => unreachable!("only of a cursor"),
+        }
     }
 
     #[cfg(test)]
@@ -410,7 +467,9 @@ impl Scan {
 impl Drop for Scan {
     fn drop(&mut self) {
         // The present engine's side ends itself when it is dropped.
-        if let Side::Cursor(outside) = &self.0 { outside.cancel(VortexError::external("scan dropped")) }
+        if let Side::Cursor(outside) = &self.0 {
+            outside.cancel(VortexError::external("scan dropped"))
+        }
     }
 }
 
@@ -418,7 +477,7 @@ impl Worker {
     /// Whom [`Config::ring`] means. Only the cursor engine rings one worker.
     pub fn seat(&self) -> usize {
         match &self.0 {
-            Hand::Cursor(step,..) => step.as_ref().unwrap().seat(),
+            Hand::Cursor(step, ..) => step.as_ref().unwrap().seat(),
             _ => 0,
         }
     }
@@ -432,20 +491,33 @@ impl Worker {
     pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
         match &mut self.0 {
             Hand::Present(worker) => worker.step(now_ns, max_reads),
-            Hand::Cursor(step,outside) => {
+            Hand::Cursor(step, outside) => {
                 // A caller without a seat can still act as a dedicated reader.
-                if step.is_none() && max_reads!=0 && let Some(read) = outside.next_read(now_ns()) {
-                    return Ok(Progress::Reads(vec![Read::cursor(read)]))
+                if step.is_none()
+                    && max_reads != 0
+                    && let Some(read) = outside.next_read(now_ns())
+                {
+                    return Ok(Progress::Reads(vec![Read::cursor(read)]));
                 }
-                if step.is_none() { *step = outside.driver() }
-                let step = step.as_mut().ok_or_else(|| vortex_error::vortex_err!("more workers step a cursor than it has seats"))?;
-                let read = |step:&mut Driver,idle| {
-                    if max_reads==0 { return None }
-                    outside.pull(step,now_ns(),idle).map(|r|Progress::Reads(vec![Read::cursor(r)]))
+                if step.is_none() {
+                    *step = outside.driver()
+                }
+                let step = step.as_mut().ok_or_else(|| {
+                    vortex_error::vortex_err!("more workers step a cursor than it has seats")
+                })?;
+                let read = |step: &mut Driver, idle| {
+                    if max_reads == 0 {
+                        return None;
+                    }
+                    outside
+                        .pull(step, now_ns(), idle)
+                        .map(|r| Progress::Reads(vec![Read::cursor(r)]))
                 };
-                if let Some(read) = read(step,false) { return Ok(read) }
-                match outside.step(step,&now_ns)? {
-                    Progress::Idle => Ok(read(step,true).unwrap_or(Progress::Idle)),
+                if let Some(read) = read(step, false) {
+                    return Ok(read);
+                }
+                match outside.step(step, &now_ns)? {
+                    Progress::Idle => Ok(read(step, true).unwrap_or(Progress::Idle)),
                     progress => Ok(progress),
                 }
             }

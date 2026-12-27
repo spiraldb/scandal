@@ -1,3 +1,14 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::clone_on_ref_ptr,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::tests_outside_test_module,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 //! DataFusion as a host of `scandal-next`.
 //!
 //! [`NextTable`] is a table over files, local or in an object store of the session. Its [`NextExec`] has
@@ -8,17 +19,19 @@ use std::sync::Arc;
 
 use datafusion::execution::SessionStateBuilder;
 use scandal_datafusion::rules::topk_probe::TopKRule;
-use scandal_datafusion::rules::{TopKZoneOrderRule, AggregatePushdownRule, ScandalUnnestRule, ScalarInputs};
+use scandal_datafusion::rules::{
+    AggregatePushdownRule, ScalarInputs, ScandalUnnestRule, TopKZoneOrderRule,
+};
 
 mod exec;
 mod files;
 mod host;
 mod stats;
 mod table;
-#[doc(hidden)]
-pub mod trace;
 #[cfg(test)]
 mod tests;
+#[doc(hidden)]
+pub mod trace;
 
 pub use exec::NextExec;
 pub use files::{Files, Format};
@@ -35,12 +48,17 @@ pub fn register_rules(builder: SessionStateBuilder) -> SessionStateBuilder {
 }
 
 /// Keep scalar projection and unnest available independently of reduction.
-pub fn register_rules_with_aggregates(mut builder: SessionStateBuilder, enabled: bool) -> SessionStateBuilder {
+pub fn register_rules_with_aggregates(
+    mut builder: SessionStateBuilder,
+    enabled: bool,
+) -> SessionStateBuilder {
     builder = builder.with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
-    builder = builder.with_physical_optimizer_rule(Arc::new(ScandalUnnestRule::<NextExec>::default()));
+    builder =
+        builder.with_physical_optimizer_rule(Arc::new(ScandalUnnestRule::<NextExec>::default()));
     if enabled {
         builder = builder.with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
-    builder = builder.with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<NextExec>::default()));
+        builder = builder
+            .with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<NextExec>::default()));
     }
     builder
         .with_physical_optimizer_rule(Arc::new(TopKZoneOrderRule::with_scan(NextExec::ranked)))

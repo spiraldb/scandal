@@ -3,7 +3,8 @@
 //! One object per file: column chunks (dictionary, then pages), offset indexes, statistics,
 //! deletes, footer. Everything is little-endian `u64` words and length-prefixed strings.
 
-use std::collections::{BTreeMap, HashMap};
+use rustc_hash::FxHashMap as HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -11,8 +12,8 @@ use parking_lot::Mutex;
 use scandal::plan::RowSet;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::plan::*;
-use vortex_array::dtype::{DType, PType};
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
@@ -149,9 +150,17 @@ impl Object {
 
     pub fn read(&self, offset: u64, len: u32) -> ByteBuffer {
         let end = offset + u64::from(len);
-        assert!(end <= self.len, "read {offset}..{end} past the end {}", self.len);
+        assert!(
+            end <= self.len,
+            "read {offset}..{end} past the end {}",
+            self.len
+        );
         let mut out = vec![0_u8; len as usize];
-        let first = self.segments.range(..=offset).next_back().map_or(offset, |(&at, _)| at);
+        let first = self
+            .segments
+            .range(..=offset)
+            .next_back()
+            .map_or(offset, |(&at, _)| at);
         for (&at, bytes) in self.segments.range(first..end) {
             let (from, to) = (at.max(offset), (at + bytes.len() as u64).min(end));
             if from < to {
@@ -305,7 +314,9 @@ fn write_zone(out: &mut Out, values: &[Option<V>], sloppy: Option<&mut Rng>) {
 
 fn ends(rng: &mut Rng, n: usize, size: usize, even: bool) -> Vec<u64> {
     if even {
-        (1..=n.div_ceil(size)).map(|i| (i * size).min(n) as u64).collect()
+        (1..=n.div_ceil(size))
+            .map(|i| (i * size).min(n) as u64)
+            .collect()
     } else {
         rng.cuts(n, size)
     }
@@ -344,7 +355,9 @@ impl Toy {
         let deleted: Vec<_> = (0..table.rows)
             .map(|_| options.deletes != Place::Absent && rng.one_in(options.delete_one_in))
             .collect();
-        let null_roots = options.null_roots.then(|| (0..table.rows).map(|_| rng.one_in(6)).collect());
+        let null_roots = options
+            .null_roots
+            .then(|| (0..table.rows).map(|_| rng.one_in(6)).collect());
         let (mut objects, mut footers) = (vec![], vec![]);
         let (mut start, mut largest_group, mut largest_file_metadata) = (0, 0, 0);
         for (file, &rows) in options.file_rows.iter().enumerate() {
@@ -356,17 +369,34 @@ impl Toy {
                 footer.u(end);
             }
             let bounds: Vec<_> = (0..groups.len())
-                .map(|g| start + if g == 0 { 0 } else { groups[g - 1] as usize }..start + groups[g] as usize)
+                .map(|g| {
+                    start + if g == 0 { 0 } else { groups[g - 1] as usize }
+                        ..start + groups[g] as usize
+                })
                 .collect();
             for (g, range) in bounds.iter().enumerate() {
                 let before = object.len;
                 // A visibility bitmap can travel with any column chunk.
-                let owner = (options.deletes_on_groups && options.deletes != Place::Absent).then(|| rng.below(options.columns.len()));
+                let owner = (options.deletes_on_groups && options.deletes != Place::Absent)
+                    .then(|| rng.below(options.columns.len()));
                 for (field, o) in options.columns.iter().enumerate() {
                     let values = &table.columns[field][range.clone()];
-                    chunk(&mut object, &mut footer, (file, g, field), values, o, options.sloppy, rng);
+                    chunk(
+                        &mut object,
+                        &mut footer,
+                        (file, g, field),
+                        values,
+                        o,
+                        options.sloppy,
+                        rng,
+                    );
                     if owner == Some(field) {
-                        place(&mut footer, &mut object, options.deletes, runs(&deleted[range.clone()]));
+                        place(
+                            &mut footer,
+                            &mut object,
+                            options.deletes,
+                            runs(&deleted[range.clone()]),
+                        );
                     } else {
                         footer.u(0);
                     }
@@ -382,9 +412,22 @@ impl Toy {
                 }
                 place(&mut footer, &mut object, o.group_zones, body);
             }
-            let file_deletes = if options.deletes_on_groups { Place::Absent } else { options.deletes };
-            place(&mut footer, &mut object, file_deletes, runs(&deleted[start..start + rows]));
-            let end = if options.open[file] { object.len } else { object.len + footer.0.len() as u64 };
+            let file_deletes = if options.deletes_on_groups {
+                Place::Absent
+            } else {
+                options.deletes
+            };
+            place(
+                &mut footer,
+                &mut object,
+                file_deletes,
+                runs(&deleted[start..start + rows]),
+            );
+            let end = if options.open[file] {
+                object.len
+            } else {
+                object.len + footer.0.len() as u64
+            };
             largest_file_metadata = largest_file_metadata.max(end - metadata);
             footers.push(object.push(footer.0, 0));
             objects.push(object);
@@ -401,7 +444,16 @@ impl Toy {
             body.0
         });
         let catalog = catalog.collect();
-        Self { options, objects, footers, deleted, null_roots, catalog, largest_group, largest_file_metadata }
+        Self {
+            options,
+            objects,
+            footers,
+            deleted,
+            null_roots,
+            catalog,
+            largest_group,
+            largest_file_metadata,
+        }
     }
 
     /// Whether a read covers the footer of its file.
@@ -420,7 +472,15 @@ impl Toy {
             _ => 0,
         };
         let mut end = 0;
-        self.options.file_rows.iter().enumerate().map(|(file, &rows)| { end += rows as u64 + slack(file); end }).collect()
+        self.options
+            .file_rows
+            .iter()
+            .enumerate()
+            .map(|(file, &rows)| {
+                end += rows as u64 + slack(file);
+                end
+            })
+            .collect()
     }
 
     /// The row of the table at an address.
@@ -431,7 +491,10 @@ impl Toy {
         if let Layout::Directory { .. } = self.options.layout {
             assert_eq!(Directory::locate(address), (file, row as u64));
         }
-        assert!(row < self.options.file_rows[file], "no row {row} in file {file}");
+        assert!(
+            row < self.options.file_rows[file],
+            "no row {row} in file {file}"
+        );
         self.options.file_rows[..file].iter().sum::<usize>() + row
     }
 
@@ -439,32 +502,68 @@ impl Toy {
         self.objects[span.object as usize].read(span.offset, span.len)
     }
 
-    pub fn dtype(&self) -> DType { nullable_root_dtype(self.options.null_roots) }
+    pub fn dtype(&self) -> DType {
+        nullable_root_dtype(self.options.null_roots)
+    }
 
     /// Files whose footer is known are described anew, with other cells, on every call.
-    pub fn plan(&self, probe: &Arc<Probe>, costs: Costs, session: &VortexSession) -> VortexResult<Arc<Plan>> {
-        let shared = Arc::new(Shared { probe: Arc::clone(probe), costs, session: session.clone(), root: root_dtype(), twins: self.options.twins });
-        let spans: Vec<_> = self.footers.iter().enumerate().map(|(file, footer)| shared.span(file as u32, *footer)).collect();
-        let open: Vec<_> = spans.iter().zip(&self.options.open).map(|(span, open)| open.then(|| self.device(*span))).collect();
+    pub fn plan(
+        &self,
+        probe: &Arc<Probe>,
+        costs: Costs,
+        session: &VortexSession,
+    ) -> VortexResult<Arc<Plan>> {
+        let shared = Arc::new(Shared {
+            probe: Arc::clone(probe),
+            costs,
+            session: session.clone(),
+            root: root_dtype(),
+            twins: self.options.twins,
+        });
+        let spans: Vec<_> = self
+            .footers
+            .iter()
+            .enumerate()
+            .map(|(file, footer)| shared.span(file as u32, *footer))
+            .collect();
+        let open: Vec<_> = spans
+            .iter()
+            .zip(&self.options.open)
+            .map(|(span, open)| open.then(|| self.device(*span)))
+            .collect();
         let (row_ends, dtype, s) = (self.row_ends(), root_dtype(), Arc::clone(&shared));
         let footer = move |file: usize| {
             let (s, span) = (Arc::clone(&s), spans[file]);
             Cell::read(span, move |bytes| {
                 s.parsed(span, bytes);
-                Ok(Step::Ready(parse_footer(&s, file as u32, bytes.as_slice())?, bytes.len()))
+                Ok(Step::Ready(
+                    parse_footer(&s, file as u32, bytes.as_slice())?,
+                    bytes.len(),
+                ))
             })
         };
         if let Layout::Directory { catalog } = self.options.layout {
-            let files = open.iter().enumerate().map(|(file, open)| Ok(match open {
-                Some(bytes) => Cell::ready(parse_footer(&shared, file as u32, bytes.as_slice())?),
-                None => footer(file),
-            }));
+            let files = open.iter().enumerate().map(|(file, open)| {
+                Ok(match open {
+                    Some(bytes) => {
+                        Cell::ready(parse_footer(&shared, file as u32, bytes.as_slice())?)
+                    }
+                    None => footer(file),
+                })
+            });
             let mut plan = Directory::plan(dtype, files.collect::<VortexResult<_>>()?);
             if catalog {
                 let zones = self.catalog.iter().enumerate().map(|(field, body)| {
-                    Ok(Some(Cell::ready(zone_table(&shared, field, Arc::clone(&row_ends), body)?)))
+                    Ok(Some(Cell::ready(zone_table(
+                        &shared,
+                        field,
+                        Arc::clone(&row_ends),
+                        body,
+                    )?)))
                 });
-                plan = evidence(zones.collect::<VortexResult<_>>()?).into_iter().fold(plan, Plan::with_evidence);
+                plan = evidence(zones.collect::<VortexResult<_>>()?)
+                    .into_iter()
+                    .fold(plan, Plan::with_evidence);
             }
             return Ok(Arc::new(plan));
         }
@@ -479,7 +578,9 @@ impl Toy {
         };
         let ends_len = row_ends.len();
         let plan = Plan::lazy(dtype, row_ends, files)?;
-        if self.options.bare_root && ends_len == 1 { return plan.get(0) }
+        if self.options.bare_root && ends_len == 1 {
+            return plan.get(0);
+        }
         Ok(Arc::new(plan))
     }
 }
@@ -521,30 +622,51 @@ fn chunk(
         for v in values {
             match (page_dict, v) {
                 (Some(dict), None) if null_entry => body.value(&Some(V::I(dict.len() as i64))),
-                (Some(dict), Some(v)) => body.value(&Some(V::I(dict.binary_search(v).unwrap() as i64))),
+                (Some(dict), Some(v)) => {
+                    body.value(&Some(V::I(dict.binary_search(v).unwrap() as i64)))
+                }
                 _ => body.value(v),
             }
         }
         let len = 72 + body.0.len() as u64 + o.pad;
         let mut out = Out::default();
-        out.u(MAGIC).u(file as u64).u(group as u64).u(field as u64).u(page as u64);
-        out.u(object.len).u(len).u(values.len() as u64).u(page_dict.is_some().into());
+        out.u(MAGIC)
+            .u(file as u64)
+            .u(group as u64)
+            .u(field as u64)
+            .u(page as u64);
+        out.u(object.len)
+            .u(len)
+            .u(values.len() as u64)
+            .u(page_dict.is_some().into());
         out.0.extend(body.0);
         pages.push(object.push(out.0, o.pad));
     }
     footer.span((chunk, object.len - chunk));
     // The plan of a struct that is never null may leave its validity out.
-    footer.u((field >= LEAVES && values.iter().all(|v| *v == Some(V::I(1))) && rng.one_in(2)).into());
+    footer
+        .u((field >= LEAVES && values.iter().all(|v| *v == Some(V::I(1))) && rng.one_in(2)).into());
     footer.span(dict_span.unwrap_or_default());
-    footer.u(dict.as_ref().map_or(0, |d| 1 + d.len() as u64)).u(mixed.into())
-        .u((o.dict == Dict::Nested).into()).u(null_entry.into());
+    footer
+        .u(dict.as_ref().map_or(0, |d| 1 + d.len() as u64))
+        .u(mixed.into())
+        .u((o.dict == Dict::Nested).into())
+        .u(null_entry.into());
     // The offset index: page row ends, then page byte ends relative to the chunk.
     let mut index = Out::default();
     index.u(pages.len() as u64);
-    row_ends.iter().for_each(|&end| { index.u(end); });
+    row_ends.iter().for_each(|&end| {
+        index.u(end);
+    });
     index.u(pages.len() as u64);
-    pages.iter().for_each(|&(at, len)| { index.u(at + len - chunk); });
-    let index_at = match o.paging { Paging::Pages => Place::Resident, Paging::Refine => Place::Read, Paging::Whole => Place::Absent };
+    pages.iter().for_each(|&(at, len)| {
+        index.u(at + len - chunk);
+    });
+    let index_at = match o.paging {
+        Paging::Pages => Place::Resident,
+        Paging::Refine => Place::Read,
+        Paging::Whole => Place::Absent,
+    };
     place(footer, object, index_at, index);
     let mut zones = Out::default();
     let mut from = 0;
@@ -552,7 +674,11 @@ fn chunk(
         let values = &values[std::mem::replace(&mut from, end as usize)..end as usize];
         write_zone(&mut zones, values, sloppy.then_some(&mut *rng));
     }
-    let zones_at = if o.paging == Paging::Whole { Place::Absent } else { o.page_zones };
+    let zones_at = if o.paging == Paging::Whole {
+        Place::Absent
+    } else {
+        o.page_zones
+    };
     place(footer, object, zones_at, zones);
 }
 
@@ -568,11 +694,20 @@ struct Shared {
 
 impl Shared {
     fn span(&self, object: u32, (offset, len): (u64, u64)) -> Span {
-        Span { object, offset, len: len.try_into().unwrap() }
+        Span {
+            object,
+            offset,
+            len: len.try_into().unwrap(),
+        }
     }
     fn parsed(&self, span: Span, bytes: &ByteBuffer) {
         assert_eq!(bytes.len(), span.len as usize, "wrong bytes for {span:?}");
-        *self.probe.parses.lock().entry((span.object, span.offset)).or_default() += 1;
+        *self
+            .probe
+            .parses
+            .lock()
+            .entry((span.object, span.offset))
+            .or_default() += 1;
         self.used(span.object, span.offset, u64::from(span.len));
     }
     fn used(&self, object: u32, offset: u64, len: u64) {
@@ -588,7 +723,10 @@ struct PageIndex {
 
 fn parse_index(bytes: &[u8]) -> PageIndex {
     let mut r = In(bytes);
-    PageIndex { row_ends: r.list().into(), byte_ends: r.list() }
+    PageIndex {
+        row_ends: r.list().into(),
+        byte_ends: r.list(),
+    }
 }
 
 enum Placed {
@@ -608,12 +746,21 @@ fn placed(r: &mut In, object: u32) -> Placed {
         }
         _ => {
             let (offset, len) = r.span();
-            Placed::Read(Span { object, offset, len: len as u32 })
+            Placed::Read(Span {
+                object,
+                offset,
+                len: len as u32,
+            })
         }
     }
 }
 
-fn zone_table(s: &Shared, field: usize, row_ends: Arc<[u64]>, bytes: &[u8]) -> VortexResult<ZoneTable> {
+fn zone_table(
+    s: &Shared,
+    field: usize,
+    row_ends: Arc<[u64]>,
+    bytes: &[u8],
+) -> VortexResult<ZoneTable> {
     let mut r = In(bytes);
     let zones: Vec<_> = row_ends
         .iter()
@@ -622,10 +769,21 @@ fn zone_table(s: &Shared, field: usize, row_ends: Arc<[u64]>, bytes: &[u8]) -> V
             let (null_count, nan_count) = (r.maybe(), r.maybe());
             let is_bound = r.u() == 1;
             let upper = max.filter(|_| is_bound).map(InclusiveUpper);
-            Zone { min, upper, null_count, nan_count, ..Zone::default() }
+            Zone {
+                min,
+                upper,
+                null_count,
+                nan_count,
+                ..Zone::default()
+            }
         })
         .collect();
-    ZoneTable::from_zones(field_dtype(field), row_ends, &zones, &mut ExecutionCtx::new(s.session.clone()))
+    ZoneTable::from_zones(
+        field_dtype(field),
+        row_ends,
+        &zones,
+        &mut ExecutionCtx::new(s.session.clone()),
+    )
 }
 
 fn deletes(s: &Arc<Shared>, at: Placed) -> Option<Cell<RowSet>> {
@@ -650,16 +808,24 @@ fn evidence(cells: Vec<Option<Cell<ZoneTable>>>) -> Vec<Evidence> {
         return vec![];
     }
     let cells: ZoneCells = Arc::new(cells);
-    vec![Evidence::Zones(Arc::new(move |path: &FieldPath| cells[leaf_at(path)?].clone()))]
+    vec![Evidence::Zones(Arc::new(move |path: &FieldPath| {
+        cells[leaf_at(path)?].clone()
+    }))]
 }
 
 /// The dictionary of a chunk as an array.
 fn dict_values(dict: &Cell<Vec<V>>, field: u32, null: bool, depth: usize) -> Cell<ArrayRef> {
     let values = Cell::read(dict.clone(), move |entries| {
-        let entries = entries.iter().cloned().map(Some).chain(null.then_some(None));
+        let entries = entries
+            .iter()
+            .cloned()
+            .map(Some)
+            .chain(null.then_some(None));
         Ok(Step::Ready(array(field as usize, entries), 64))
     });
-    if depth == 0 { return values }
+    if depth == 0 {
+        return values;
+    }
     // Two consumers at each level share both inputs of the previous level.
     let mut needs = vec![values];
     let alias = |mut inputs: Handles<'_, Cell<ArrayRef>>| {
@@ -727,14 +893,30 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                     let mut r = In(bytes.as_slice());
                     vortex_ensure!(r.u() == MAGIC, "not a dictionary");
                     let n = r.u();
-                    Ok(Step::Ready((0..n).map(|_| r.value().unwrap()).collect::<Vec<V>>(), span.len as usize))
+                    Ok(Step::Ready(
+                        (0..n).map(|_| r.value().unwrap()).collect::<Vec<V>>(),
+                        span.len as usize,
+                    ))
                 })
             });
             let dict = dict.map(|d| {
                 let n = size - 1 + u64::from(null);
-                let values = dict_values(&d, field, null, if (file + field) % 7 == 0 { 5 } else { 0 });
-                let array = Arc::new(Plan::array(n, column_dtype(field as usize), values, |v| Ok(v.as_ref().clone())));
-                if !nested { return array }
+                let values = dict_values(
+                    &d,
+                    field,
+                    null,
+                    if (file + field).is_multiple_of(7) {
+                        5
+                    } else {
+                        0
+                    },
+                );
+                let array = Arc::new(Plan::array(n, column_dtype(field as usize), values, |v| {
+                    Ok(v.as_ref().clone())
+                }));
+                if !nested {
+                    return array;
+                }
                 let codes = ColumnPlan::resident(PrimitiveArray::from_iter(0..n).into_array());
                 Arc::new(ColumnPlan::dict(codes, array).unwrap())
             });
@@ -746,12 +928,21 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                     let s = Arc::clone(s);
                     index_cell = Some(Cell::read(span, move |bytes| {
                         s.parsed(span, bytes);
-                        Ok(Step::Ready(parse_index(bytes.as_slice()), span.len as usize))
+                        Ok(Step::Ready(
+                            parse_index(bytes.as_slice()),
+                            span.len as usize,
+                        ))
                     }));
                 }
             }
             let stats = placed(&mut r, file);
-            zones.push(page_zones(s, field as usize, stats, pages.as_ref(), index_cell.as_ref())?);
+            zones.push(page_zones(
+                s,
+                field as usize,
+                stats,
+                pages.as_ref(),
+                index_cell.as_ref(),
+            )?);
             visibility = visibility.or(deletes(s, placed(&mut r, file)));
             let chunk = Chunk {
                 group: g as u32,
@@ -771,14 +962,24 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
     }
     let codecs: Vec<_> = (0..COLUMNS)
         .map(|field| {
-            Arc::new(ToyCodec { shared: Arc::clone(s), file, field: field as u32, codes: false })
+            Arc::new(ToyCodec {
+                shared: Arc::clone(s),
+                file,
+                field: field as u32,
+                codes: false,
+            })
         })
         .collect();
     let mut zones = vec![];
     for field in 0..COLUMNS {
         zones.push(match placed(&mut r, file) {
             Placed::Absent => None,
-            Placed::Resident(bytes) => Some(Cell::ready(zone_table(s, field, Arc::clone(&row_ends), &bytes)?)),
+            Placed::Resident(bytes) => Some(Cell::ready(zone_table(
+                s,
+                field,
+                Arc::clone(&row_ends),
+                &bytes,
+            )?)),
             Placed::Read(span) => {
                 let (s, ends) = (Arc::clone(s), Arc::clone(&row_ends));
                 Some(Cell::read(span, move |bytes| {
@@ -797,17 +998,22 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
             .into_iter()
             .enumerate()
             .map(|(g, (rows, chunks, zones, visibility))| Group {
-                deletes: visibility.or_else(|| file_deletes.as_ref().map(|file| {
-                    let start = row_ends[g] - rows;
-                    let local = move |set: &RowSet| set.intersect(&RowSet::from_range(start..start + rows)).shifted_back(start);
-                    if let Some(set) = file.resident() {
-                        Cell::ready(local(set))
-                    } else {
-                        Cell::read(file.clone(), move |file| {
-                            Ok(Step::Ready(local(&file), rows.div_ceil(8) as usize))
-                        })
-                    }
-                })),
+                deletes: visibility.or_else(|| {
+                    file_deletes.as_ref().map(|file| {
+                        let start = row_ends[g] - rows;
+                        let local = move |set: &RowSet| {
+                            set.intersect(&RowSet::from_range(start..start + rows))
+                                .shifted_back(start)
+                        };
+                        if let Some(set) = file.resident() {
+                            Cell::ready(local(set))
+                        } else {
+                            Cell::read(file.clone(), move |file| {
+                                Ok(Step::Ready(local(&file), rows.div_ceil(8) as usize))
+                            })
+                        }
+                    })
+                }),
                 rows,
                 zones,
                 chunks: chunks
@@ -816,7 +1022,9 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
                         chunk.codec = Some(Arc::clone(&codecs[chunk.field as usize]));
                         chunk.refine = index.map(|index| {
                             let inner = chunk.clone();
-                            Cell::read(index, move |index| Ok(Step::Ready(Arc::new(inner.paged(index)), 64)))
+                            Cell::read(index, move |index| {
+                                Ok(Step::Ready(Arc::new(inner.paged(index)), 64))
+                            })
                         });
                         chunk
                     })
@@ -828,7 +1036,12 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
     let children = move |g| {
         let twin = twins.then(|| Arc::new(node(&groups, g, T, None)));
         let fields = fields(&groups, g, None, twin);
-        let group = attach(Plan::group(groups[g].rows, root.clone(), fields)?, &groups, g, None);
+        let group = attach(
+            Plan::group(groups[g].rows, root.clone(), fields)?,
+            &groups,
+            g,
+            None,
+        );
         Ok(Arc::new(match &groups[g].deletes {
             Some(set) => Plan::deleting(Arc::new(group), set.clone())?,
             None => group,
@@ -843,28 +1056,61 @@ fn parse_footer(s: &Arc<Shared>, file: u32, bytes: &[u8]) -> VortexResult<Arc<Pl
     Ok(Arc::new(plan))
 }
 
-fn fields(groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>, twin: Option<Arc<ColumnPlan>>) -> Children {
+fn fields(
+    groups: &Arc<Vec<Group>>,
+    g: usize,
+    field: Option<usize>,
+    twin: Option<Arc<ColumnPlan>>,
+) -> Children {
     let all = Arc::clone(groups);
-    Children::new(move |i| Ok(match (parts(field)[i], &twin) {
-        (T | Q, Some(twin)) => Arc::clone(twin),
-        (part, twin) => Arc::new(node(&all, g, part, twin.clone())),
-    }))
+    Children::new(move |i| {
+        Ok(match (parts(field)[i], &twin) {
+            (T | Q, Some(twin)) => Arc::clone(twin),
+            (part, twin) => Arc::new(node(&all, g, part, twin.clone())),
+        })
+    })
 }
 
-fn node(groups: &Arc<Vec<Group>>, g: usize, field: usize, twin: Option<Arc<ColumnPlan>>) -> ColumnPlan {
+fn node(
+    groups: &Arc<Vec<Group>>,
+    g: usize,
+    field: usize,
+    twin: Option<Arc<ColumnPlan>>,
+) -> ColumnPlan {
     let group = &groups[g];
-    if field < LEAVES { return group.chunks[field].plan() }
+    if field < LEAVES {
+        return group.chunks[field].plan();
+    }
     let dtype = field_dtype(field);
     let validity = dtype.is_nullable().then(|| {
         let chunk = &group.chunks[field];
-        if chunk.unused { scandal_next::fields::all_valid(group.rows) } else { Arc::new(chunk.plan()) }
+        if chunk.unused {
+            scandal_next::fields::all_valid(group.rows)
+        } else {
+            Arc::new(chunk.plan())
+        }
     });
-    let plan = Plan::structure(group.rows, dtype.clone(), fields(groups, g, Some(field), twin), validity).unwrap();
+    let plan = Plan::structure(
+        group.rows,
+        dtype.clone(),
+        fields(groups, g, Some(field), twin),
+        validity,
+    )
+    .unwrap();
     let plan = attach(plan, groups, g, Some(field));
-    if g % 5 == 1 { Plan::unopened(group.rows, dtype, Cell::ready(Arc::new(plan))) } else { plan }
+    if g % 5 == 1 {
+        Plan::unopened(group.rows, dtype, Cell::ready(Arc::new(plan)))
+    } else {
+        plan
+    }
 }
 
-fn attach<const R: bool>(plan: Plan<R>, groups: &Arc<Vec<Group>>, g: usize, field: Option<usize>) -> Plan<R> {
+fn attach<const R: bool>(
+    plan: Plan<R>,
+    groups: &Arc<Vec<Group>>,
+    g: usize,
+    field: Option<usize>,
+) -> Plan<R> {
     // Groups differ in which struct on the way to a field has its evidence.
     let above = field.map_or(vec![], path);
     let here = move |below: &FieldPath| {
@@ -886,9 +1132,12 @@ fn page_zones(
     let s = Arc::clone(s);
     Ok(match (stats, pages, index) {
         (Placed::Absent, ..) | (_, None, None) => None,
-        (Placed::Resident(bytes), Some(pages), _) => {
-            Some(Cell::ready(zone_table(&s, field, Arc::clone(&pages.row_ends), &bytes)?))
-        }
+        (Placed::Resident(bytes), Some(pages), _) => Some(Cell::ready(zone_table(
+            &s,
+            field,
+            Arc::clone(&pages.row_ends),
+            &bytes,
+        )?)),
         (Placed::Read(span), Some(pages), _) => {
             let ends = Arc::clone(&pages.row_ends);
             Some(Cell::read(span, move |bytes| {
@@ -900,14 +1149,20 @@ fn page_zones(
         (Placed::Resident(bytes), None, Some(index)) => {
             Some(Cell::read(index.clone(), move |index| {
                 let ends = Arc::clone(&index.row_ends);
-                Ok(Step::Ready(zone_table(&s, field, ends, &bytes)?, bytes.len()))
+                Ok(Step::Ready(
+                    zone_table(&s, field, ends, &bytes)?,
+                    bytes.len(),
+                ))
             }))
         }
         (Placed::Read(span), None, Some(index)) => {
             Some(Cell::read((span, index.clone()), move |(bytes, index)| {
                 s.parsed(span, bytes);
                 let ends = Arc::clone(&index.row_ends);
-                Ok(Step::Ready(zone_table(&s, field, ends, bytes.as_slice())?, span.len as usize))
+                Ok(Step::Ready(
+                    zone_table(&s, field, ends, bytes.as_slice())?,
+                    span.len as usize,
+                ))
             }))
         }
     })
@@ -918,8 +1173,13 @@ impl Chunk {
         let plain = self.codec.as_ref().unwrap();
         let values = self.dict.as_ref().filter(|_| !self.mixed || page % 3 != 1);
         let part = self.group << 16 | page;
-        let Some(values) = values else { return Plan::leaf(rows, plain.leaf(part, bytes)) };
-        let codec = Arc::new(ToyCodec { codes: true, ..plain.as_ref().clone() });
+        let Some(values) = values else {
+            return Plan::leaf(rows, plain.leaf(part, bytes));
+        };
+        let codec = Arc::new(ToyCodec {
+            codes: true,
+            ..plain.as_ref().clone()
+        });
         let codes = Arc::new(Plan::leaf(rows, codec.leaf(part, bytes)));
         ColumnPlan::dict(codes, values.clone()).unwrap()
     }
@@ -929,8 +1189,12 @@ impl Chunk {
             Some(pages) => self.paged(Arc::clone(pages)),
             None => self.leaf(WHOLE, self.rows, self.bytes),
         };
-        if let Some(cell) = &self.refine { plan = plan.with_refine(cell.clone()).unwrap(); }
-        if let Some(dict) = &self.dict { plan = plan.holding_column(dict).unwrap(); }
+        if let Some(cell) = &self.refine {
+            plan = plan.with_refine(cell.clone()).unwrap();
+        }
+        if let Some(dict) = &self.dict {
+            plan = plan.holding_column(dict).unwrap();
+        }
         plan
     }
 
@@ -944,7 +1208,11 @@ impl Chunk {
                 offset: chunk.bytes.offset + from,
                 len: (pages.byte_ends[page] - from) as u32,
             };
-            Ok(Arc::new(chunk.leaf(page as u32, pages.row_ends[page] - at(&pages.row_ends), bytes)))
+            Ok(Arc::new(chunk.leaf(
+                page as u32,
+                pages.row_ends[page] - at(&pages.row_ends),
+                bytes,
+            )))
         };
         Plan::lazy(column_dtype(self.field as usize), row_ends, children).unwrap()
     }
@@ -955,17 +1223,28 @@ impl Codec for ToyCodec {
     type Opened = Column;
     fn dtype(&self) -> DType {
         let ty = column_dtype(self.field as usize);
-        if self.codes { DType::Primitive(PType::U32, ty.nullability()) } else { ty }
+        if self.codes {
+            DType::Primitive(PType::U32, ty.nullability())
+        } else {
+            ty
+        }
     }
 
     fn open(&self, part: u32, bytes: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let (group, page) = (part >> 16, part & 0xFFFF);
         let mut rest = bytes.as_slice();
-        let (mut values, mut next, mut offset) = (Column::new(), if page == WHOLE { 0 } else { page }, 0);
+        let (mut values, mut next, mut offset) =
+            (Column::new(), if page == WHOLE { 0 } else { page }, 0);
         while !rest.is_empty() {
             let mut r = In(rest);
             let head = [r.u(), r.u(), r.u(), r.u(), r.u()];
-            let want = [MAGIC, self.file.into(), group.into(), self.field.into(), next.into()];
+            let want = [
+                MAGIC,
+                self.file.into(),
+                group.into(),
+                self.field.into(),
+                next.into(),
+            ];
             assert_eq!(head, want, "the bytes of another page");
             let (at, len, rows, coded) = (r.u(), r.u(), r.u(), r.u());
             assert_eq!(coded == 1, self.codes);
@@ -976,11 +1255,20 @@ impl Codec for ToyCodec {
                 values.push(r.value());
             }
             rest = &rest[len as usize..];
-            assert!(rest.is_empty() || page == WHOLE, "a page with trailing bytes");
+            assert!(
+                rest.is_empty() || page == WHOLE,
+                "a page with trailing bytes"
+            );
             next += 1;
         }
         self.shared.used(self.file, offset, bytes.len() as u64);
-        *self.shared.probe.opens.lock().entry((self.file, self.field, part)).or_default() += 1;
+        *self
+            .shared
+            .probe
+            .opens
+            .lock()
+            .entry((self.file, self.field, part))
+            .or_default() += 1;
         Ok(Step::Ready(values, bytes.len()))
     }
 
@@ -990,16 +1278,32 @@ impl Codec for ToyCodec {
         for piece in run.iter() {
             let values = piece.opened;
             let rows = piece.rows.start as usize..piece.rows.end as usize;
-            assert_eq!(piece.mask.len(), rows.len(), "one mask entry per covered row");
+            assert_eq!(
+                piece.mask.len(),
+                rows.len(),
+                "one mask entry per covered row"
+            );
             covered += rows.len() as u64;
-            out.extend(values[rows].iter().zip(piece.mask.iter()).filter(|x| x.1).map(|x| x.0.clone()));
+            out.extend(
+                values[rows]
+                    .iter()
+                    .zip(piece.mask.iter())
+                    .filter(|x| x.1)
+                    .map(|x| x.0.clone()),
+            );
         }
         self.shared.probe.decoded.fetch_add(covered, Relaxed);
-        self.shared.probe.charge(covered * self.shared.costs.decode_ps_per_value);
+        self.shared
+            .probe
+            .charge(covered * self.shared.costs.decode_ps_per_value);
         if self.codes {
             let codes = out.into_iter().map(|v| v.map(|v| int(&v) as u32));
-            return Ok(if self.dtype().is_nullable() { PrimitiveArray::from_option_iter(codes) }
-                else { PrimitiveArray::from_iter(codes.map(Option::unwrap)) }.into_array());
+            return Ok(if self.dtype().is_nullable() {
+                PrimitiveArray::from_option_iter(codes)
+            } else {
+                PrimitiveArray::from_iter(codes.map(Option::unwrap))
+            }
+            .into_array());
         }
         Ok(array(self.field as usize, out.into_iter()))
     }

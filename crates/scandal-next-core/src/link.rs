@@ -17,14 +17,20 @@ pub struct Estimate {
 impl Estimate {
     pub fn round_trip_bytes(self) -> u64 {
         let bytes = u128::from(self.latency_ns) * u128::from(self.bytes_per_s) / 1_000_000_000;
-        bytes.min(u128::from(u64::MAX)) as u64
+        u64::try_from(bytes).unwrap_or(u64::MAX)
     }
 }
 
 /// Units of work and the time each took: how much of that every unit costs
 /// again, and how much is for having begun.
 #[derive(Clone, Copy, Default, Debug)]
-pub struct Work { n: f64, size: f64, ns: f64, squares: f64, products: f64 }
+pub struct Work {
+    n: f64,
+    size: f64,
+    ns: f64,
+    squares: f64,
+    products: f64,
+}
 
 impl Work {
     pub fn add(&mut self, size: u64, ns: u64) {
@@ -37,11 +43,21 @@ impl Work {
     }
 
     fn halve(&mut self) {
-        for sum in [&mut self.n, &mut self.size, &mut self.ns, &mut self.squares, &mut self.products] { *sum /= 2.; }
+        for sum in [
+            &mut self.n,
+            &mut self.size,
+            &mut self.ns,
+            &mut self.squares,
+            &mut self.products,
+        ] {
+            *sum /= 2.;
+        }
     }
 
     /// For each thing, whatever it is for.
-    pub fn rate(&self) -> Option<f64> { (self.size > 0.).then(|| self.ns / self.size) }
+    pub fn rate(&self) -> Option<f64> {
+        (self.size > 0.).then(|| self.ns / self.size)
+    }
 
     /// For each piece and for each thing in it, by least squares. While all pieces
     /// were as large as each other nothing is known to be for having begun.
@@ -50,7 +66,9 @@ impl Work {
         let spread = self.n * self.squares - self.size * self.size;
         let each = if spread > 0. {
             ((self.n * self.products - self.size * self.ns) / spread).clamp(0., most)
-        } else { most };
+        } else {
+            most
+        };
         Some(((self.ns - each * self.size) / self.n, each))
     }
 }
@@ -72,17 +90,32 @@ struct Totals {
 #[derive(Default)]
 pub struct Link {
     prior: Estimate,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "Use the same lock and poison recovery as the Loom model."
+    )]
     totals: Mutex<Totals>,
     // Bits of the price of a read, bytes and bytes for each ns while busy, and the mean wait.
     told: [AtomicU64; 5],
     out: AtomicU64,
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Convert continuous rate estimates to whole bytes and nanoseconds. The flight count is bounded by the host."
+)]
 impl Link {
     /// What the host expects, until the first read has landed.
-    pub fn new(prior: Estimate) -> Self { Self { prior, ..Self::default() } }
+    pub fn new(prior: Estimate) -> Self {
+        Self {
+            prior,
+            ..Self::default()
+        }
+    }
 
-    pub fn flying(&self) -> usize { self.out.load(Acquire) as usize }
+    pub fn flying(&self) -> usize {
+        self.out.load(Acquire) as usize
+    }
 
     pub fn issue(&self) {
         self.out.fetch_add(1, Release);
@@ -94,7 +127,9 @@ impl Link {
     }
 
     pub fn land(&self, bytes: u64, started: u64, landed: u64) {
-        if bytes == 0 || landed <= started { return }
+        if bytes == 0 || landed <= started {
+            return;
+        }
         let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
         if started >= t.wave {
             t.reads.halve();
@@ -109,36 +144,64 @@ impl Link {
         } else {
             t.busy += landed.saturating_sub(t.to) as f64;
             let from = started.max(t.before);
-            if from < t.from { t.busy += (t.from - from) as f64; t.from = from; }
+            if from < t.from {
+                t.busy += (t.from - from) as f64;
+                t.from = from;
+            }
         }
         t.to = t.to.max(landed);
-        let (begun, each) = t.reads.price().unwrap();
-        for (told, now) in self.told.iter().zip([begun, each, t.reads.size / t.reads.n, t.reads.size / t.busy, t.reads.ns / t.reads.n]) {
+        let Some((begun, each)) = t.reads.price() else {
+            unreachable!("a nonempty read was just recorded")
+        };
+        for (told, now) in self.told.iter().zip([
+            begun,
+            each,
+            t.reads.size / t.reads.n,
+            t.reads.size / t.busy,
+            t.reads.ns / t.reads.n,
+        ]) {
             told.store(now.to_bits(), Relaxed);
         }
     }
 
-    fn told(&self, i: usize) -> f64 { f64::from_bits(self.told[i].load(Relaxed)) }
+    fn told(&self, i: usize) -> f64 {
+        f64::from_bits(self.told[i].load(Relaxed))
+    }
 
     /// ns of a reader for a read, and for each byte of it. None before the first landing.
-    pub fn price(&self) -> Option<(f64, f64)> { (self.told(3) > 0.).then(|| (self.told(0), self.told(1))) }
+    pub fn price(&self) -> Option<(f64, f64)> {
+        (self.told(3) > 0.).then(|| (self.told(0), self.told(1)))
+    }
 
     /// Bytes that are worth reading to save a read, never more than reads have had so far.
-    pub fn gap(&self) -> u64 { (self.told(0) / self.told(1)).min(self.told(2)) as u64 }
+    pub fn gap(&self) -> u64 {
+        (self.told(0) / self.told(1)).min(self.told(2)) as u64
+    }
 
     /// Average time from issue to landing.
     pub fn mean_ns(&self) -> u64 {
-        if self.told(3) > 0. { self.told(4) as u64 } else { self.prior.latency_ns }
+        if self.told(3) > 0. {
+            self.told(4) as u64
+        } else {
+            self.prior.latency_ns
+        }
     }
 
     /// Bytes in a second while reads are under way, at the depth they have now.
-    pub fn drain(&self) -> u64 { (self.told(3) * 1e9) as u64 }
+    pub fn drain(&self) -> u64 {
+        (self.told(3) * 1e9) as u64
+    }
 
     /// What a read costs before its first byte, and what the device can bring: at least what
     /// all reads bring together, and what one reader sees once its bytes come.
     pub fn estimate(&self) -> Estimate {
-        if self.told(3) == 0. { return self.prior }
-        Estimate { latency_ns: self.told(0).round() as u64, bytes_per_s: (self.told(3).max(1. / self.told(1)) * 1e9).round() as u64 }
+        if self.told(3) == 0. {
+            return self.prior;
+        }
+        Estimate {
+            latency_ns: self.told(0).round() as u64,
+            bytes_per_s: (self.told(3).max(1. / self.told(1)) * 1e9).round() as u64,
+        }
     }
 }
 
@@ -146,8 +209,14 @@ impl Link {
 mod tests {
     use super::*;
 
-    const LOCAL: Estimate = Estimate { latency_ns: 100_000, bytes_per_s: 3_000_000_000 };
-    const STORE: Estimate = Estimate { latency_ns: 30_000_000, bytes_per_s: 1_000_000_000 };
+    const LOCAL: Estimate = Estimate {
+        latency_ns: 100_000,
+        bytes_per_s: 3_000_000_000,
+    };
+    const STORE: Estimate = Estimate {
+        latency_ns: 30_000_000,
+        bytes_per_s: 1_000_000_000,
+    };
 
     // One reader at a time, with a delay that varies by 2%.
     fn serial(link: &Link, now: &mut u64, truth: Estimate) {
@@ -156,13 +225,18 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             let bytes = (1 + (seed >> 32) % 32) << 16;
             let start = *now;
-            *now += truth.latency_ns * (980 + (seed >> 40) % 41) / 1000 + bytes * 1_000_000_000 / truth.bytes_per_s;
+            *now += truth.latency_ns * (980 + (seed >> 40) % 41) / 1000
+                + bytes * 1_000_000_000 / truth.bytes_per_s;
             link.land(bytes, start, *now);
         }
     }
 
     // Whatever the host expected or an earlier device did, 10 times too much or too little.
     #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "This test perturbs the integral estimate by a floating point factor."
+    )]
     fn a_few_reads_replace_what_was_believed() {
         for truth in [LOCAL, STORE] {
             for wrong in [0.1, 1., 10.] {
@@ -176,8 +250,13 @@ mod tests {
                 assert_eq!(link.estimate(), other);
                 serial(&link, &mut now, other);
                 serial(&link, &mut now, truth);
-                let trip = link.estimate().round_trip_bytes() as f64 / truth.round_trip_bytes() as f64;
-                assert!((0.7..1.4).contains(&trip), "{truth:?} after {other:?}: {:?}", link.estimate());
+                let trip =
+                    link.estimate().round_trip_bytes() as f64 / truth.round_trip_bytes() as f64;
+                assert!(
+                    (0.7..1.4).contains(&trip),
+                    "{truth:?} after {other:?}: {:?}",
+                    link.estimate()
+                );
             }
         }
     }
@@ -197,7 +276,11 @@ mod tests {
             // All bytes over all the time, latency included if there are too few readers to hide it.
             let wave = (STORE.latency_ns + 2_000_000).max(streams as u64 * 2_000_000);
             let rate = streams as u64 * 2_000_000 * 1_000_000_000 / wave;
-            assert!(link.drain().abs_diff(rate) < rate / 20, "{streams}: {} for {rate}", link.drain());
+            assert!(
+                link.drain().abs_diff(rate) < rate / 20,
+                "{streams}: {} for {rate}",
+                link.drain()
+            );
         }
     }
 
@@ -215,7 +298,9 @@ mod tests {
     #[test]
     fn equal_sizes_leave_gaps_open() {
         let mut work = Work::default();
-        for _ in 0..5 { work.add(100, 700) }
+        for _ in 0..5 {
+            work.add(100, 700)
+        }
         assert_eq!(work.price(), Some((0., 7.)));
         work.add(200, 800);
         assert_eq!(work.price(), Some((600., 1.)));
@@ -226,7 +311,10 @@ mod tests {
 #[test]
 fn loom_landing() {
     loom::model(|| {
-        let prior = Estimate { latency_ns: 500, bytes_per_s: 1_000_000_000 };
+        let prior = Estimate {
+            latency_ns: 500,
+            bytes_per_s: 1_000_000_000,
+        };
         let link = loom::sync::Arc::new(Link::new(prior));
         for i in 0..3 {
             link.land(1_000_000, i * 2_000_000, i * 2_000_000 + 1_100_000);

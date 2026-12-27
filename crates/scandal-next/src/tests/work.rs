@@ -18,10 +18,14 @@ unsafe impl GlobalAlloc for CountAlloc {
         let _ = BYTES.try_with(|n| n.set(n.get() + layout.size()));
         unsafe { System.alloc(layout) }
     }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) { unsafe { System.dealloc(ptr, layout) } }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
 }
 
-pub(crate) fn moved(n: usize) { MOVES.set(MOVES.get() + n); }
+pub(crate) fn moved(n: usize) {
+    MOVES.set(MOVES.get() + n);
+}
 
 thread_local! {
     static ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -45,56 +49,132 @@ pub(crate) fn examine(facts: usize, proofs: usize) {
 }
 
 pub(crate) fn work() -> [usize; 7] {
-    [RUN_WORK.take(), FACTS.take(), PROOFS.take(), ENTRIES.take(), MOVES.take(), ALLOCS.take(), BYTES.take()]
+    [
+        RUN_WORK.take(),
+        FACTS.take(),
+        PROOFS.take(),
+        ENTRIES.take(),
+        MOVES.take(),
+        ALLOCS.take(),
+        BYTES.take(),
+    ]
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Shape { Counts, Disjoint, Project, Wait }
+enum Shape {
+    Counts,
+    Disjoint,
+    Project,
+    Wait,
+}
 
 fn scan(shape: Shape, pages: u64) -> [usize; 7] {
     let mut ctx = ExecutionCtx::new(session());
     let pending = matches!(shape, Shape::Counts);
     let ty = if pending { int().as_nullable() } else { int() };
-    let width = if matches!(shape, Shape::Project | Shape::Wait) { 5 } else { 1 };
+    let width = if matches!(shape, Shape::Project | Shape::Wait) {
+        5
+    } else {
+        1
+    };
     // Every page holds 1,2,3,4. Page counts complete alternating
     // positive bounds. Otherwise the page rules out its last two rows.
     let (ends, stats) = if pending {
-        (vec![3, 4], vec![Zone { null_count: Some(0), ..Default::default() }, zone(4, 4)])
+        (
+            vec![3, 4],
+            vec![
+                Zone {
+                    null_count: Some(0),
+                    ..Default::default()
+                },
+                zone(4, 4),
+            ],
+        )
     } else {
         (vec![2, 4], vec![Zone::default(), zone(3, 4)])
     };
     let table = ZoneTable::from_zones(ty.clone(), ends.into(), &stats, &mut ctx).unwrap();
-    let codec: Arc<dyn ErasedCodec> = Arc::new(Plain { null_zero: pending, ..Default::default() });
-    let fields = (0..width).map(|field| {
-        let (codec, table) = (codec.clone(), table.clone());
-        let children = move |i| {
-            let page = Plan::leaf(4, Leaf {
-                layout: 0, part: 0, inputs: smallvec![Need::Bytes(span(1, 10 * (field as u64 * pages + i as u64) + 1, 4))],
-                likely: smallvec![], codec: codec.clone(),
-            });
-            Ok(Arc::new(page.with_evidence(Evidence::zones(Cell::ready(table.clone())))))
-        };
-        Arc::new(Plan::lazy(ty.clone(), (1..=pages).map(|i| 4*i).collect(), children).unwrap())
-    }).collect();
+    let codec: Arc<dyn ErasedCodec> = Arc::new(Plain {
+        null_zero: pending,
+        ..Default::default()
+    });
+    let fields = (0..width)
+        .map(|field| {
+            let (codec, table) = (codec.clone(), table.clone());
+            let children = move |i| {
+                let page = Plan::leaf(
+                    4,
+                    Leaf {
+                        layout: 0,
+                        part: 0,
+                        inputs: smallvec![Need::Bytes(span(
+                            1,
+                            10 * (field as u64 * pages + i as u64) + 1,
+                            4
+                        ))],
+                        likely: smallvec![],
+                        codec: codec.clone(),
+                    },
+                );
+                Ok(Arc::new(page.with_evidence(Evidence::zones(Cell::ready(
+                    table.clone(),
+                )))))
+            };
+            Arc::new(
+                Plan::lazy(ty.clone(), (1..=pages).map(|i| 4 * i).collect(), children).unwrap(),
+            )
+        })
+        .collect();
     let dtype = if pending {
-        DType::Struct(StructFields::new(["a"].into_iter().collect(), vec![ty.clone()]), Nullability::NonNullable)
-    } else { root(width) };
+        DType::Struct(
+            StructFields::new(["a"].into_iter().collect(), vec![ty.clone()]),
+            Nullability::NonNullable,
+        )
+    } else {
+        root(width)
+    };
     let n = 4 * pages;
     let mut plan = Plan::structure(n, dtype, Children::resident(fields), None).unwrap();
     if pending {
-        let zones: Vec<_> = (0..n).map(|i| Zone { min: (i % 2 == 0).then(|| 1_i64.into()), ..Default::default() }).collect();
+        let zones: Vec<_> = (0..n)
+            .map(|i| Zone {
+                min: (i % 2 == 0).then(|| 1_i64.into()),
+                ..Default::default()
+            })
+            .collect();
         let bounds = ZoneTable::from_zones(ty, (1..=n).collect(), &zones, &mut ctx).unwrap();
         plan = plan.with_evidence(evidence(vec![(0, Cell::ready(bounds))]));
-        plan = deleting(plan, Cell::ready(RowSet::from_ranges((0..pages).map(|p| 4*p+1..4*p+2))));
+        plan = deleting(
+            plan,
+            Cell::ready(RowSet::from_ranges(
+                (0..pages).map(|p| 4 * p + 1..4 * p + 2),
+            )),
+        );
     }
-    let filter = Some(if pending { gte(col("a"), 1) } else { lt(col("a"), 2) });
+    let filter = Some(if pending {
+        gte(col("a"), 1)
+    } else {
+        lt(col("a"), 2)
+    });
     // Exercise the projection gate under both link presets.
     let link = match shape {
         Shape::Project => LinkEstimate::OBJECT_STORE,
-        Shape::Wait => LinkEstimate { latency_ns: 0, ..LinkEstimate::LOCAL_DISK },
+        Shape::Wait => LinkEstimate {
+            latency_ns: 0,
+            ..LinkEstimate::LOCAL_DISK
+        },
         _ => LinkEstimate::LOCAL_DISK,
     };
-    let rig = open(plan, Setup { filter, link, projection: (0..width).collect(), frozen: true, ..Default::default() });
+    let rig = open(
+        plan,
+        Setup {
+            filter,
+            link,
+            projection: (0..width).collect(),
+            frozen: true,
+            ..Default::default()
+        },
+    );
     work();
     let rows = run(&rig);
     let total = work();
@@ -127,7 +207,15 @@ fn work_per_page() {
 fn review_selection_independent_of_width() {
     let selections = |projection: Vec<usize>| {
         let plan = flat(0, 100, [10; 3], false);
-        let scan = open(plan, Setup { filter: Some(lt(col("b"), 2)), projection, frozen: true, ..Default::default() });
+        let scan = open(
+            plan,
+            Setup {
+                filter: Some(lt(col("b"), 2)),
+                projection,
+                frozen: true,
+                ..Default::default()
+            },
+        );
         SELECTIONS.set(0);
         assert_eq!(run(&scan).len(), 20);
         SELECTIONS.get()
@@ -139,12 +227,20 @@ fn review_selection_independent_of_width() {
 fn review_counts_belong_to_the_table() {
     let mut ctx = ExecutionCtx::new(session());
     let ty = int().as_nullable();
-    let dtype = DType::Struct(StructFields::new(["a"].into_iter().collect(), vec![ty.clone()]), Nullability::NonNullable);
+    let dtype = DType::Struct(
+        StructFields::new(["a"].into_iter().collect(), vec![ty.clone()]),
+        Nullability::NonNullable,
+    );
     let filter = lt(col("a"), 1000).bind(&dtype).unwrap();
-    let conditions = crate::condition::Conditions::compile(&dtype, Some(&filter), &[], &session()).unwrap();
+    let conditions =
+        crate::condition::Conditions::compile(&dtype, Some(&filter), &[], &session()).unwrap();
     let c = conditions.iter().next().unwrap();
-    let table = ZoneTable::from_zones(ty, (1..=1000).collect(), &vec![zone(0, 1); 1000], &mut ctx).unwrap();
+    let table =
+        ZoneTable::from_zones(ty, (1..=1000).collect(), &vec![zone(0, 1); 1000], &mut ctx).unwrap();
     COUNTS.set(0);
-    for _ in 0..2 { c.prove(0..1000, &[(c.fields().next().unwrap(), &table)], &mut ctx).unwrap(); }
+    for _ in 0..2 {
+        c.prove(0..1000, &[(c.fields().next().unwrap(), &table)], &mut ctx)
+            .unwrap();
+    }
     assert_eq!(COUNTS.get(), 0, "rebuilding validity at proof time");
 }

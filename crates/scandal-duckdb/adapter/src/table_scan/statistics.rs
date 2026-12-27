@@ -28,13 +28,15 @@ impl next::Bound {
     /// The catalog covers the pinned snapshot in root coordinates. Only publish
     /// tables the optimizer already materialized, without asking for any more.
     pub(super) fn execution_plan(&self) -> VortexResult<Arc<Plan>> {
-        let zones: Vec<_> = self.facts.iter()
+        let zones: Vec<_> = self
+            .facts
+            .iter()
             .map(|slot| slot.get().and_then(|summary| summary.zones.clone()))
             .collect();
         if zones.iter().all(Option::is_none) {
-            return Ok(self.plan.clone());
+            return Ok(Arc::clone(&self.plan));
         }
-        self.plan.clone().with_catalog(move |i| zones.get(i)?.clone())
+        Arc::clone(&self.plan).with_catalog(move |i| zones.get(i)?.clone())
     }
 
     pub(super) fn cardinality(&self) -> Cardinality {
@@ -62,7 +64,10 @@ impl TableBindState {
 
     fn facts(&self, field: FieldOrdinal, budget: usize) -> ColumnFacts {
         let root = &self.bind.dtype;
-        let Some(dtype) = root.as_struct_fields_opt().and_then(|fields| fields.field_by_index(field.0)) else {
+        let Some(dtype) = root
+            .as_struct_fields_opt()
+            .and_then(|fields| fields.field_by_index(field.0))
+        else {
             return ColumnFacts::default();
         };
         if root.is_nullable() {
@@ -76,7 +81,8 @@ impl TableBindState {
             && let Some(slot) = file.facts.get(field.0)
         {
             let summary = slot.get_or_init(|| {
-                let Some((cell, table)) = file.plan.resident_zones(field, &self.bind.session) else {
+                let Some((cell, table)) = file.plan.resident_zones(field, &self.bind.session)
+                else {
                     return Summary::default();
                 };
                 let mut ctx = self.bind.session.create_execution_ctx();

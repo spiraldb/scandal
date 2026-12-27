@@ -40,7 +40,8 @@ use vortex_session::VortexSession;
 use decimal::try_translate_decimal_cast_comparison;
 pub(crate) use dynamic::{OpenTimeDynamicPruning, extract_open_time_dynamic_pruning};
 pub use dynamic::{
-    contains_dynamic_filter, convert_dynamic_filter_to_vortex, dynamic_conjuncts, extract_dynamic_field_ordinals, is_pure_dynamic_filter,
+    contains_dynamic_filter, convert_dynamic_filter_to_vortex, dynamic_conjuncts,
+    extract_dynamic_field_ordinals, is_pure_dynamic_filter,
 };
 pub(crate) use hash_lookup::register as register_hash_lookup;
 pub(crate) use membership::df_scalar_to_vortex_for_field;

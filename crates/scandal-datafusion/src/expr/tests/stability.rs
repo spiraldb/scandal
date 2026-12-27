@@ -18,7 +18,9 @@ use crate::expr::{TranslatedFilter, translate_physical_expr};
 #[test]
 fn volatile_variant_call_stays_in_datafusion() -> Result<(), Box<dyn std::error::Error>> {
     let session = VortexSession::default();
-    let field = session.arrow().to_arrow_field("v", &DType::Variant(Nullability::NonNullable))?;
+    let field = session
+        .arrow()
+        .to_arrow_field("v", &DType::Variant(Nullability::NonNullable))?;
     let schema = Schema::new(vec![field]);
     let converter = ExpressionConverter::new(session.clone());
     for volatility in [Volatility::Immutable, Volatility::Volatile] {
@@ -41,15 +43,25 @@ fn volatile_variant_call_stays_in_datafusion() -> Result<(), Box<dyn std::error:
         let filter: Arc<dyn PhysicalExpr> = Arc::new(IsNullExpr::new(Arc::clone(&call)));
         let accepted = volatility == Volatility::Immutable;
         let output = Schema::new(vec![call.return_field(&schema)?]);
-        let exprs = ProjectionExprs::new(vec![ProjectionExpr::new(Arc::clone(&call), "out".to_owned())]);
+        let exprs = ProjectionExprs::new(vec![ProjectionExpr::new(
+            Arc::clone(&call),
+            "out".to_owned(),
+        )]);
         let split = converter.projection(exprs, &schema, Some(&output))?;
-        let projected = split.leftover_projection.as_ref()[0].expr.downcast_ref::<Column>().is_some();
+        let projected = split.leftover_projection.as_ref()[0]
+            .expr
+            .downcast_ref::<Column>()
+            .is_some();
         let pushed = matches!(
             translate_physical_expr(&filter, &[0], &schema, &session),
             TranslatedFilter::Exact(_)
         );
         let converted = converter.try_convert(&call, &schema)?.is_some();
-        assert_eq!([converted, pushed, projected], [accepted; 3], "{volatility:?}");
+        assert_eq!(
+            [converted, pushed, projected],
+            [accepted; 3],
+            "{volatility:?}"
+        );
     }
     Ok(())
 }

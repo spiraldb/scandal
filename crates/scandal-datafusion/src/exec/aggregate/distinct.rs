@@ -8,12 +8,12 @@ use arrow_schema::DataType;
 use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use rustc_hash::FxHashSet;
-use scandal::plan::{AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnVTable};
 use scandal::kernel::group_by::AtomicGroupByCardinalityPolicy;
-use vortex_array::arrays::{Dict, PrimitiveArray, StructArray};
+use scandal::plan::{AggregateArgs, AggregateEmptyOptions, AggregateFnId, AggregateFnVTable};
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::expr::BoundExpression;
+use vortex_array::arrays::{Dict, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Canonical, Columnar, ExecutionCtx, IntoArray};
 use vortex_buffer::{Alignment, Buffer, BufferMut};
@@ -217,14 +217,24 @@ impl AggregateFnVTable for DistinctCount {
         batch: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<bool> {
-        if !batch.is::<Dict>() { return Ok(false) }
+        if !batch.is::<Dict>() {
+            return Ok(false);
+        }
         // DISTINCT keys use the dictionary coverage proof, or collect hit
         // codes when filtered. The set still coalesces duplicate entries.
         let key = BoundExpression::new_root(batch.dtype().clone());
         let groups = AtomicGroupByCardinalityPolicy::new().group(batch, &[key], &[], ctx)?;
         let groups = groups.execute::<StructArray>(ctx)?;
-        let values = groups.unmasked_field(0).clone().execute::<PrimitiveArray>(ctx)?;
-        self.accumulate(args, partial, &Columnar::Canonical(Canonical::Primitive(values)), ctx)?;
+        let values = groups
+            .unmasked_field(0)
+            .clone()
+            .execute::<PrimitiveArray>(ctx)?;
+        self.accumulate(
+            args,
+            partial,
+            &Columnar::Canonical(Canonical::Primitive(values)),
+            ctx,
+        )?;
         Ok(true)
     }
 
@@ -313,11 +323,17 @@ mod tests {
 
     #[test]
     fn dictionary_distinct_counts_only_referenced_non_null_values() -> VortexResult<()> {
-        let values = PrimitiveArray::from_option_iter([Some(-1i64), None, Some(7), Some(-1), Some(9)]).into_array();
-        let codes = PrimitiveArray::from_option_iter([Some(3u8), Some(0), Some(1), None, Some(4), Some(3)]).into_array();
+        let values =
+            PrimitiveArray::from_option_iter([Some(-1i64), None, Some(7), Some(-1), Some(9)])
+                .into_array();
+        let codes =
+            PrimitiveArray::from_option_iter([Some(3u8), Some(0), Some(1), None, Some(4), Some(3)])
+                .into_array();
         let dict = DictArray::try_new(codes, values)?.into_array();
         let mut ctx = ExecutionCtx::new(crate::default_scandal_session());
-        let mut acc = DistinctCount.bind(AggregateEmptyOptions).accumulator(dict.dtype())?;
+        let mut acc = DistinctCount
+            .bind(AggregateEmptyOptions)
+            .accumulator(dict.dtype())?;
         acc.accumulate(&dict, &mut ctx)?;
         let mut keys = FxHashSet::default();
         DistinctCount::extend_set(&acc.flush()?, &mut keys)?;

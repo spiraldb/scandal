@@ -18,8 +18,8 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, Physic
 use datafusion::physical_plan::buffer::BufferExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
-use datafusion::physical_plan::limit::LocalLimitExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+use datafusion::physical_plan::limit::LocalLimitExec;
 
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::physical_expr::PhysicalExprRef;
@@ -42,21 +42,41 @@ pub trait AggregateSource: ExecutionPlan + Sized {
     fn can_sum_decimal(&self, grouped: bool) -> bool;
     fn dynamic_filters(&self) -> &[PhysicalExprRef];
     /// True only if every producer retains its own check above the scan.
-    fn dynamic_filters_are_hints(&self) -> bool { false }
+    fn dynamic_filters_are_hints(&self) -> bool {
+        false
+    }
     fn without_dynamic_filters(&self) -> Self;
     fn can_reduce(&self) -> bool;
     /// Prepare exact input rows before substituting keys and measures.
-    fn aggregate_input(self: Arc<Self>, rows: Option<std::ops::Range<usize>>, filter: Option<&PhysicalExprRef>) -> Option<Arc<Self>> {
-        (rows.is_none() && filter.is_none() && self.fetch().is_none() && self.can_reduce()).then_some(self)
+    fn aggregate_input(
+        self: Arc<Self>,
+        rows: Option<std::ops::Range<usize>>,
+        filter: Option<&PhysicalExprRef>,
+    ) -> Option<Arc<Self>> {
+        (rows.is_none() && filter.is_none() && self.fetch().is_none() && self.can_reduce())
+            .then_some(self)
     }
     /// The host can expose extra local keys as singleton DISTINCT states.
-    fn distinct_keys(&self) -> bool { false }
+    fn distinct_keys(&self) -> bool {
+        false
+    }
     fn reduced(&self, output: ScanEmit, properties: PlanProperties) -> Self;
 
-    fn output_partitions(&self) -> usize { self.properties().partitioning.partition_count() }
+    fn output_partitions(&self) -> usize {
+        self.properties().partitioning.partition_count()
+    }
 
-    fn with_aggregate(&self, mode: AggregateMode, aggs: Vec<ScandalAggExpr>, schema: SchemaRef, partitions: usize) -> Self {
-        let output = AggregateEmit { mode, aggs: aggs.into() };
+    fn with_aggregate(
+        &self,
+        mode: AggregateMode,
+        aggs: Vec<ScandalAggExpr>,
+        schema: SchemaRef,
+        partitions: usize,
+    ) -> Self {
+        let output = AggregateEmit {
+            mode,
+            aggs: aggs.into(),
+        };
         let properties = output.properties(schema, partitions);
         self.reduced(ScanEmit::Aggregate(Box::new(output)), properties)
     }
@@ -71,7 +91,9 @@ pub trait AggregateSource: ExecutionPlan + Sized {
 pub struct AggregatePushdownRule<T = ScandalExec>(PhantomData<T>);
 
 impl<T> Default for AggregatePushdownRule<T> {
-    fn default() -> Self { Self(PhantomData) }
+    fn default() -> Self {
+        Self(PhantomData)
+    }
 }
 
 impl AggregatePushdownRule {
@@ -88,208 +110,216 @@ impl<T: AggregateSource> PhysicalOptimizerRule for AggregatePushdownRule<T> {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
-        let transformed = plan.transform_down_up(preserve_fetched_partials, |node| {
-            let Some(agg_exec) = downcast_plan::<AggregateExec>(&node) else {
-                return Ok(Transformed::no(node));
-            };
-            if agg_exec.filter_expr().iter().any(Option::is_some) || agg_exec.fetch().is_some() {
-                return Ok(Transformed::no(node));
-            }
-            if !agg_exec.group_expr().is_true_no_grouping() {
-                return match try_rewrite_grouped_aggregate::<T>(agg_exec)? {
-                    Some(rewritten) => Ok(Transformed::yes(rewritten)),
-                    None => Ok(Transformed::no(node)),
+        let transformed =
+            plan.transform_down_up(preserve_fetched_partials, |node| {
+                let Some(agg_exec) = downcast_plan::<AggregateExec>(&node) else {
+                    return Ok(Transformed::no(node));
                 };
-            }
-            if agg_exec.aggr_expr().is_empty() {
-                return Ok(Transformed::no(node));
-            }
-
-            match *agg_exec.mode() {
-                // Multi-partition canonical shape:
-                // `AggregateExec(Final) -> CoalescePartitionsExec -> AggregateExec(Partial) | ScandalAggExec(Partial)`
-                AggregateMode::Final => {
-                    if agg_exec.aggr_expr().iter().any(|agg| agg.is_distinct()) {
-                        if agg_exec.input().properties().partitioning.partition_count() == 1
-                            && let Some(input) = stream_into_final::<T>(agg_exec.input(), agg_exec)?
-                        {
-                            return Ok(Transformed::yes(node.replace_children(
-                                vec![input],
-                                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-                            )?));
-                        }
-                        return Ok(Transformed::no(node));
-                    }
-                    let mid = peel_coop(agg_exec.input());
-                    if mid.fetch().is_some()
-                        || downcast_plan::<CoalescePartitionsExec>(&mid).is_none()
-                    {
-                        return Ok(Transformed::no(node));
-                    }
-                    let mid_children = mid.children();
-                    let Some(child0) = mid_children.first().copied() else {
-                        return Ok(Transformed::no(node));
+                if agg_exec.filter_expr().iter().any(Option::is_some) || agg_exec.fetch().is_some()
+                {
+                    return Ok(Transformed::no(node));
+                }
+                if !agg_exec.group_expr().is_true_no_grouping() {
+                    return match try_rewrite_grouped_aggregate::<T>(agg_exec)? {
+                        Some(rewritten) => Ok(Transformed::yes(rewritten)),
+                        None => Ok(Transformed::no(node)),
                     };
-                    let inner = peel_coop(child0);
-                    // Case A: `AggregateExec(Partial)` was already rewritten to `ScanEmit::Aggregate(Partial)`
-                    // by the bottom-up walk — collapse the outer `Final -> CoalescePartitionsExec` only
-                    // when single-partition; multi-partition plans keep `Final -> Coalesce -> ScandalExec(Partial)`.
-                    if let Some(scandal_agg) = downcast_plan::<T>(&inner)
-                        && let ScanEmit::Aggregate(agg_emit) = scandal_agg.emit()
-                        && scandal_agg.output_partitions() <= 1
-                        && !agg_emit.streams_partials()
-                        && agg_emit.aggs().len() == agg_exec.aggr_expr().len()
-                        && agg_emit
-                            .aggs()
-                            .iter()
-                            .zip(agg_exec.aggr_expr())
-                            .all(|(state, consumer)| state.matches_final(consumer))
-                    {
-                        let single_aggs: Vec<ScandalAggExpr> = agg_emit
-                            .aggs()
-                            .iter()
-                            .cloned()
-                            .map(ScandalAggExpr::into_single_mode)
-                            .collect();
-                        let expected_cols: usize = single_aggs
-                            .iter()
-                            .map(|a| match a {
-                                ScandalAggExpr::AvgPartial { .. } => 2,
-                                _ => 1,
-                            })
-                            .sum();
-                        if expected_cols == agg_exec.schema().fields().len() {
-                            let collapsed = scandal_agg.with_aggregate(
+                }
+                if agg_exec.aggr_expr().is_empty() {
+                    return Ok(Transformed::no(node));
+                }
+
+                match *agg_exec.mode() {
+                    // Multi-partition canonical shape:
+                    // `AggregateExec(Final) -> CoalescePartitionsExec -> AggregateExec(Partial) | ScandalAggExec(Partial)`
+                    AggregateMode::Final => {
+                        if agg_exec.aggr_expr().iter().any(|agg| agg.is_distinct()) {
+                            if agg_exec.input().properties().partitioning.partition_count() == 1
+                                && let Some(input) =
+                                    stream_into_final::<T>(agg_exec.input(), agg_exec)?
+                            {
+                                return Ok(Transformed::yes(node.replace_children(
+                                    vec![input],
+                                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                                )?));
+                            }
+                            return Ok(Transformed::no(node));
+                        }
+                        let mid = peel_coop(agg_exec.input());
+                        if mid.fetch().is_some()
+                            || downcast_plan::<CoalescePartitionsExec>(&mid).is_none()
+                        {
+                            return Ok(Transformed::no(node));
+                        }
+                        let mid_children = mid.children();
+                        let Some(child0) = mid_children.first().copied() else {
+                            return Ok(Transformed::no(node));
+                        };
+                        let inner = peel_coop(child0);
+                        // Case A: `AggregateExec(Partial)` was already rewritten to `ScanEmit::Aggregate(Partial)`
+                        // by the bottom-up walk — collapse the outer `Final -> CoalescePartitionsExec` only
+                        // when single-partition; multi-partition plans keep `Final -> Coalesce -> ScandalExec(Partial)`.
+                        if let Some(scandal_agg) = downcast_plan::<T>(&inner)
+                            && let ScanEmit::Aggregate(agg_emit) = scandal_agg.emit()
+                            && scandal_agg.output_partitions() <= 1
+                            && !agg_emit.streams_partials()
+                            && agg_emit.aggs().len() == agg_exec.aggr_expr().len()
+                            && agg_emit
+                                .aggs()
+                                .iter()
+                                .zip(agg_exec.aggr_expr())
+                                .all(|(state, consumer)| state.matches_final(consumer))
+                        {
+                            let single_aggs: Vec<ScandalAggExpr> = agg_emit
+                                .aggs()
+                                .iter()
+                                .cloned()
+                                .map(ScandalAggExpr::into_single_mode)
+                                .collect();
+                            let expected_cols: usize = single_aggs
+                                .iter()
+                                .map(|a| match a {
+                                    ScandalAggExpr::AvgPartial { .. } => 2,
+                                    _ => 1,
+                                })
+                                .sum();
+                            if expected_cols == agg_exec.schema().fields().len() {
+                                let collapsed = scandal_agg.with_aggregate(
+                                    AggregateMode::Single,
+                                    single_aggs,
+                                    agg_exec.schema(),
+                                    1,
+                                );
+                                return Ok(Transformed::yes(Arc::new(collapsed)));
+                            }
+                        }
+                        // Case B: `AggregateExec(Partial)` over `ScandalExec`.
+                        if let Some(partial_agg) = downcast_plan::<AggregateExec>(&inner)
+                            && *partial_agg.mode() == AggregateMode::Partial
+                            && partial_agg.group_expr().is_true_no_grouping()
+                            && partial_agg.filter_expr().iter().all(Option::is_none)
+                            && partial_agg.fetch().is_none()
+                            && matching_aggregates(partial_agg, agg_exec)
+                            && let Some((scandal_exec, proj_exprs)) =
+                                extract_scandal_with_proj_exprs::<T>(
+                                    partial_agg.input(),
+                                    Some(partial_agg),
+                                )
+                            && scandal_exec.output_partitions() <= 1
+                            && let Some(lowered) = try_lower_aggs_full(
+                                partial_agg.aggr_expr(),
+                                AggOutput::Final,
+                                scandal_exec.as_ref(),
+                                proj_exprs.as_deref(),
+                            )?
+                        {
+                            let collapsed = scandal_exec.with_aggregate(
                                 AggregateMode::Single,
-                                single_aggs,
+                                lowered,
                                 agg_exec.schema(),
                                 1,
                             );
                             return Ok(Transformed::yes(Arc::new(collapsed)));
                         }
+                        Ok(Transformed::no(node))
                     }
-                    // Case B: `AggregateExec(Partial)` over `ScandalExec`.
-                    if let Some(partial_agg) = downcast_plan::<AggregateExec>(&inner)
-                        && *partial_agg.mode() == AggregateMode::Partial
-                        && partial_agg.group_expr().is_true_no_grouping()
-                        && partial_agg.filter_expr().iter().all(Option::is_none)
-                        && partial_agg.fetch().is_none()
-                        && matching_aggregates(partial_agg, agg_exec)
-                        && let Some((scandal_exec, proj_exprs)) =
-                            extract_scandal_with_proj_exprs::<T>(partial_agg.input(), Some(partial_agg))
-                        && scandal_exec.output_partitions() <= 1
-                        && let Some(lowered) = try_lower_aggs_full(
-                            partial_agg.aggr_expr(),
-                            AggOutput::Final,
+                    AggregateMode::Single
+                    | AggregateMode::SinglePartitioned
+                    | AggregateMode::Partial => {
+                        let is_partial = *agg_exec.mode() == AggregateMode::Partial;
+                        let Some((scandal_exec, proj_exprs)) =
+                            extract_scandal_with_proj_exprs::<T>(agg_exec.input(), Some(agg_exec))
+                        else {
+                            return Ok(Transformed::no(node));
+                        };
+                        let output = if agg_exec.aggr_expr().iter().any(|agg| agg.is_distinct()) {
+                            if *agg_exec.mode() != AggregateMode::Single {
+                                return Ok(Transformed::no(node));
+                            }
+                            AggOutput::Streamed
+                        } else if is_partial {
+                            AggOutput::Partial
+                        } else {
+                            AggOutput::Final
+                        };
+                        let lowered = try_lower_aggs_full(
+                            agg_exec.aggr_expr(),
+                            output,
                             scandal_exec.as_ref(),
                             proj_exprs.as_deref(),
-                        )?
-                    {
-                        let collapsed = scandal_exec.with_aggregate(
-                            AggregateMode::Single,
+                        )?;
+                        let (lowered, wrap_single_in_final) = match lowered {
+                            Some(lowered) => (lowered, matches!(output, AggOutput::Streamed)),
+                            None if matches!(output, AggOutput::Streamed)
+                                && scandal_exec.distinct_keys() =>
+                            {
+                                return match try_rewrite_grouped_aggregate::<T>(agg_exec)? {
+                                    Some(plan) => Ok(Transformed::yes(plan)),
+                                    None => Ok(Transformed::no(node)),
+                                };
+                            }
+                            None if *agg_exec.mode() == AggregateMode::Single
+                                && matches!(output, AggOutput::Final) =>
+                            {
+                                // Single-partition Decimal AVG uses Partial states (count + sum)
+                                // followed by a 1-row DataFusion Final merge for exact DecimalAverager
+                                // precision/rounding parity.
+                                let Some(partial_lowered) = try_lower_aggs_full(
+                                    agg_exec.aggr_expr(),
+                                    AggOutput::Partial,
+                                    scandal_exec.as_ref(),
+                                    proj_exprs.as_deref(),
+                                )?
+                                else {
+                                    return Ok(Transformed::no(node));
+                                };
+                                (partial_lowered, true)
+                            }
+                            None => return Ok(Transformed::no(node)),
+                        };
+                        let out_parts = if is_partial {
+                            agg_exec.properties().partitioning.partition_count().max(1)
+                        } else {
+                            1
+                        };
+                        // DataFusion may have combined Partial and Final for a single
+                        // partition. Streamed DISTINCT sets and Decimal AVG states still
+                        // need a final merge.
+                        if wrap_single_in_final {
+                            let mut states = Vec::with_capacity(lowered.len());
+                            for agg in agg_exec.aggr_expr() {
+                                states.extend(agg.state_fields()?);
+                            }
+                            let partial = scandal_exec.with_aggregate(
+                                AggregateMode::Partial,
+                                lowered,
+                                Arc::new(Schema::new_with_metadata(
+                                    states,
+                                    agg_exec.schema().metadata().clone(),
+                                )),
+                                1,
+                            );
+                            let final_agg = AggregateExec::try_new(
+                                AggregateMode::Final,
+                                PhysicalGroupBy::new_single(vec![]),
+                                agg_exec.aggr_expr().to_vec(),
+                                agg_exec.filter_expr().to_vec(),
+                                Arc::new(partial),
+                                agg_exec.input_schema(),
+                            )?;
+                            return Ok(Transformed::yes(Arc::new(final_agg)));
+                        }
+                        let rewritten = scandal_exec.with_aggregate(
+                            *agg_exec.mode(),
                             lowered,
                             agg_exec.schema(),
-                            1,
+                            out_parts,
                         );
-                        return Ok(Transformed::yes(Arc::new(collapsed)));
+                        Ok(Transformed::yes(Arc::new(rewritten)))
                     }
-                    Ok(Transformed::no(node))
+                    _ => Ok(Transformed::no(node)),
                 }
-                AggregateMode::Single
-                | AggregateMode::SinglePartitioned
-                | AggregateMode::Partial => {
-                    let is_partial = *agg_exec.mode() == AggregateMode::Partial;
-                    let Some((scandal_exec, proj_exprs)) =
-                        extract_scandal_with_proj_exprs::<T>(agg_exec.input(), Some(agg_exec))
-                    else {
-                        return Ok(Transformed::no(node));
-                    };
-                    let output = if agg_exec.aggr_expr().iter().any(|agg| agg.is_distinct()) {
-                        if *agg_exec.mode() != AggregateMode::Single {
-                            return Ok(Transformed::no(node));
-                        }
-                        AggOutput::Streamed
-                    } else if is_partial {
-                        AggOutput::Partial
-                    } else {
-                        AggOutput::Final
-                    };
-                    let lowered = try_lower_aggs_full(
-                        agg_exec.aggr_expr(),
-                        output,
-                        scandal_exec.as_ref(),
-                        proj_exprs.as_deref(),
-                    )?;
-                    let (lowered, wrap_single_in_final) = match lowered {
-                        Some(lowered) => (lowered, matches!(output, AggOutput::Streamed)),
-                        None if matches!(output, AggOutput::Streamed) && scandal_exec.distinct_keys() => {
-                            return match try_rewrite_grouped_aggregate::<T>(agg_exec)? {
-                                Some(plan) => Ok(Transformed::yes(plan)),
-                                None => Ok(Transformed::no(node)),
-                            };
-                        }
-                        None if *agg_exec.mode() == AggregateMode::Single
-                            && matches!(output, AggOutput::Final) =>
-                        {
-                            // Single-partition Decimal AVG uses Partial states (count + sum)
-                            // followed by a 1-row DataFusion Final merge for exact DecimalAverager
-                            // precision/rounding parity.
-                            let Some(partial_lowered) = try_lower_aggs_full(
-                                agg_exec.aggr_expr(),
-                                AggOutput::Partial,
-                                scandal_exec.as_ref(),
-                                proj_exprs.as_deref(),
-                            )?
-                            else {
-                                return Ok(Transformed::no(node));
-                            };
-                            (partial_lowered, true)
-                        }
-                        None => return Ok(Transformed::no(node)),
-                    };
-                    let out_parts = if is_partial {
-                        agg_exec.properties().partitioning.partition_count().max(1)
-                    } else {
-                        1
-                    };
-                    // DataFusion may have combined Partial and Final for a single
-                    // partition. Streamed DISTINCT sets and Decimal AVG states still
-                    // need a final merge.
-                    if wrap_single_in_final {
-                        let mut states = Vec::with_capacity(lowered.len());
-                        for agg in agg_exec.aggr_expr() {
-                            states.extend(agg.state_fields()?);
-                        }
-                        let partial = scandal_exec.with_aggregate(
-                            AggregateMode::Partial,
-                            lowered,
-                            Arc::new(Schema::new_with_metadata(
-                                states,
-                                agg_exec.schema().metadata().clone(),
-                            )),
-                            1,
-                        );
-                        let final_agg = AggregateExec::try_new(
-                            AggregateMode::Final,
-                            PhysicalGroupBy::new_single(vec![]),
-                            agg_exec.aggr_expr().to_vec(),
-                            agg_exec.filter_expr().to_vec(),
-                            Arc::new(partial),
-                            agg_exec.input_schema(),
-                        )?;
-                        return Ok(Transformed::yes(Arc::new(final_agg)));
-                    }
-                    let rewritten = scandal_exec.with_aggregate(
-                        *agg_exec.mode(),
-                        lowered,
-                        agg_exec.schema(),
-                        out_parts,
-                    );
-                    Ok(Transformed::yes(Arc::new(rewritten)))
-                }
-                _ => Ok(Transformed::no(node)),
-            }
-        })?;
+            })?;
         Ok(transformed.data)
     }
 
@@ -334,7 +364,8 @@ fn stream_into_final<T: AggregateSource>(
     {
         return Ok(None);
     }
-    let Some((scan, projection)) = extract_scandal_with_proj_exprs::<T>(partial.input(), Some(partial))
+    let Some((scan, projection)) =
+        extract_scandal_with_proj_exprs::<T>(partial.input(), Some(partial))
     else {
         return Ok(None);
     };
@@ -345,7 +376,11 @@ fn stream_into_final<T: AggregateSource>(
         projection.as_deref(),
     )?
     else {
-        return if scan.distinct_keys() { try_rewrite_grouped_aggregate::<T>(partial) } else { Ok(None) };
+        return if scan.distinct_keys() {
+            try_rewrite_grouped_aggregate::<T>(partial)
+        } else {
+            Ok(None)
+        };
     };
     Ok(Some(Arc::new(scan.with_aggregate(
         AggregateMode::Partial,
@@ -368,7 +403,10 @@ fn preserve_fetched_partials(
             input = peel_coop(limit.input());
         }
         if !input.downcast_ref::<AggregateExec>().is_some_and(|agg| {
-            matches!(agg.mode(), AggregateMode::Final | AggregateMode::FinalPartitioned)
+            matches!(
+                agg.mode(),
+                AggregateMode::Final | AggregateMode::FinalPartitioned
+            )
         }) {
             return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
         }

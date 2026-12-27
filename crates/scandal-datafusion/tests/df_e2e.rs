@@ -1275,8 +1275,14 @@ async fn numeric_column_hash_join_matches_disabled_pushdown()
 -> Result<(), Box<dyn std::error::Error>> {
     // Compact input slots follow schema order, so slot 0 reads "1" and slot 1 reads "0".
     let probe = RecordBatch::try_from_iter([
-        ("1", Arc::new(Int64Array::from(vec![10, 10, 20, 20, 1, 2])) as _),
-        ("0", Arc::new(Int64Array::from(vec![1, 2, 1, 2, 10, 20])) as _),
+        (
+            "1",
+            Arc::new(Int64Array::from(vec![10, 10, 20, 20, 1, 2])) as _,
+        ),
+        (
+            "0",
+            Arc::new(Int64Array::from(vec![1, 2, 1, 2, 10, 20])) as _,
+        ),
     ])?;
     let tmp = TempDir::new()?;
     let path = tmp.path().join("probe.parquet");
@@ -4965,8 +4971,9 @@ async fn shadowed_substr_uses_registered_udf() -> Result<(), Box<dyn std::error:
 async fn pyarrow3_decimal_bounds() -> Result<(), Box<dyn std::error::Error>> {
     for encoding in ["plain", "dict"] {
         let ctx = SessionContext::new();
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../scandal-parquet/tests/data/pyarrow3_decimal9_{encoding}.parquet"));
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../scandal-parquet/tests/data/pyarrow3_decimal9_{encoding}.parquet"
+        ));
         let provider = ScandalTableProvider::try_from_local_path(
             ScandalFormat::Parquet,
             &path,
@@ -4985,7 +4992,11 @@ async fn pyarrow3_decimal_bounds() -> Result<(), Box<dyn std::error::Error>> {
             let batches = ctx.sql(&sql).await?.collect().await?;
             assert_eq!(format_batches_canonical(&batches)?.join(","), ids, "{sql}");
         }
-        let batches = ctx.sql("SELECT MIN(d), MAX(d) FROM t").await?.collect().await?;
+        let batches = ctx
+            .sql("SELECT MIN(d), MAX(d) FROM t")
+            .await?
+            .collect()
+            .await?;
         assert_eq!(format_batches_canonical(&batches)?, ["-2.00|3.00"]);
     }
     Ok(())

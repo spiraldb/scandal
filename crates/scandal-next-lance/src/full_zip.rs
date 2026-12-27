@@ -3,50 +3,80 @@
 //! holds where each row ends.
 
 use std::sync::Arc;
+use vortex_error::VortexExpect;
 
 use lance_encoding::buffer::LanceBuffer;
 use lance_encoding::compression::{
-    DecompressionStrategy, DefaultDecompressionStrategy, FixedPerValueDecompressor, VariablePerValueDecompressor,
+    DecompressionStrategy, DefaultDecompressionStrategy, FixedPerValueDecompressor,
+    VariablePerValueDecompressor,
 };
 use lance_encoding::data::{BlockInfo, DataBlock, FixedWidthDataBlock, VariableWidthBlock};
 use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::FullZipLayout;
 use lance_encoding::format::metadata::full_zip_layout::Details;
 use lance_encoding::repdef::ControlWordParser;
-use scandal_next::plan::{Bound, Cell, Codec, Leaf, Opening, ColumnPlan as Plan, Run, Span, Step};
+use scandal_next::plan::{Bound, Cell, Codec, ColumnPlan as Plan, Leaf, Opening, Run, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use crate::external;
 use crate::nested::Parts;
-use lance_encoding::format::EncodingUtils;
-use lance_encoding::repdef::max_visible_level;
 use crate::page::{Pages, check_flat, part};
 use crate::values::{Validity, array};
+use lance_encoding::format::EncodingUtils;
+use lance_encoding::repdef::max_visible_level;
 
 enum Kind {
     /// Every row has this many bytes, its control word included.
-    Fixed { stride: usize, values: Box<dyn FixedPerValueDecompressor> },
+    Fixed {
+        stride: usize,
+        values: Box<dyn FixedPerValueDecompressor>,
+    },
     /// Bytes of a length, and of an offset after unzipping.
-    Variable { width: usize, values: Box<dyn VariablePerValueDecompressor> },
+    Variable {
+        width: usize,
+        values: Box<dyn VariablePerValueDecompressor>,
+    },
 }
 
 /// One allocation per page and not per leaf, so that all its leaves decode together.
-struct Zipped { pages: Pages, control: usize, words: ControlWordParser, kind: Kind }
+struct Zipped {
+    pages: Pages,
+    control: usize,
+    words: ControlWordParser,
+    kind: Kind,
+}
 
-fn word(bytes: &[u8]) -> u64 { bytes.iter().rev().fold(0, |sum, &byte| sum << 8 | u64::from(byte)) }
+fn word(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .rev()
+        .fold(0, |sum, &byte| sum << 8 | u64::from(byte))
+}
 
 impl Zipped {
-    fn record<'a>(&self, bytes: &'a [u8], at: &mut usize, repetition: &mut Vec<u16>, definition: &mut Vec<u16>) -> VortexResult<(bool, &'a [u8])> {
+    fn record<'a>(
+        &self,
+        bytes: &'a [u8],
+        at: &mut usize,
+        repetition: &mut Vec<u16>,
+        definition: &mut Vec<u16>,
+    ) -> VortexResult<(bool, &'a [u8])> {
         let cut = || vortex_err!("a truncated Lance value");
-        let rest = bytes.get(*at..).filter(|rest| rest.len() >= self.control).ok_or_else(cut)?;
+        let rest = bytes
+            .get(*at..)
+            .filter(|rest| rest.len() >= self.control)
+            .ok_or_else(cut)?;
         self.words.parse(rest, repetition, definition);
         let null = definition.pop().is_some_and(|level| level != 0);
         let rest = &rest[self.control..];
         let value = match self.kind {
             Kind::Fixed { stride, .. } => rest.get(..stride - self.control).ok_or_else(cut)?,
-            Kind::Variable { .. } if null => { *at += self.control; &[] }
+            Kind::Variable { .. } if null => {
+                *at += self.control;
+                &[]
+            }
             Kind::Variable { width, .. } => {
                 let len = usize::try_from(word(rest.get(..width).ok_or_else(cut)?))?;
                 let value = rest[width..].get(..len).ok_or_else(cut)?;
@@ -61,7 +91,9 @@ impl Zipped {
 impl Codec for Zipped {
     type Inputs = Span;
     type Opened = bytes::Bytes;
-    fn dtype(&self) -> DType { self.pages.dtype.clone() }
+    fn dtype(&self) -> DType {
+        self.pages.dtype.clone()
+    }
 
     fn open(&self, rows: u32, data: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         let bytes = data.clone().into_bytes();
@@ -72,29 +104,40 @@ impl Codec for Zipped {
             for _ in 0..rows {
                 self.record(&bytes, &mut at, &mut repetition, &mut definition)?;
             }
-            vortex_ensure!(at == bytes.len(), "trailing data in a Lance run of {rows} rows");
+            vortex_ensure!(
+                at == bytes.len(),
+                "trailing data in a Lance run of {rows} rows"
+            );
         }
         let weight = bytes.len();
         Ok(Step::Ready(bytes, weight))
     }
 
     fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let (mut rows, mut validity, mut data, mut offsets) = (0_u64, Validity::default(), vec![], vec![]);
+        let (mut rows, mut validity, mut data, mut offsets) =
+            (0_u64, Validity::default(), vec![], vec![]);
         let (mut repetition, mut definition) = (vec![], vec![]);
         for piece in run.iter() {
             let bytes = piece.opened;
             let mut at = 0;
             for row in 0..piece.rows.end {
-                let keep = row >= piece.rows.start && piece.mask.value((row - piece.rows.start) as usize);
+                let keep = row >= piece.rows.start
+                    && piece.mask.value(
+                        usize::try_from(row - piece.rows.start)
+                            .vortex_expect("buffer fits the address space"),
+                    );
                 if let Kind::Fixed { stride, .. } = self.kind {
                     if !keep {
                         continue;
                     }
-                    at = row as usize * stride;
+                    at = usize::try_from(row)? * stride;
                 }
-                let (null, value) = self.record(bytes, &mut at, &mut repetition, &mut definition)?;
+                let (null, value) =
+                    self.record(bytes, &mut at, &mut repetition, &mut definition)?;
                 if keep {
-                    if let Kind::Variable { width, .. } = self.kind { offsets.extend_from_slice(&(data.len() as u64).to_le_bytes()[..width]) }
+                    if let Kind::Variable { width, .. } = self.kind {
+                        offsets.extend_from_slice(&(data.len() as u64).to_le_bytes()[..width])
+                    }
                     data.extend_from_slice(value);
                     validity.levels(&[u16::from(null)]);
                     rows += 1;
@@ -109,23 +152,49 @@ impl Codec for Zipped {
 }
 
 impl Zipped {
-    fn values(&self, rows: u64, data: Vec<u8>, mut offsets: Vec<u8>, validity: Validity) -> VortexResult<ArrayRef> {
+    fn values(
+        &self,
+        rows: u64,
+        data: Vec<u8>,
+        mut offsets: Vec<u8>,
+        validity: Validity,
+    ) -> VortexResult<ArrayRef> {
         let block = match &self.kind {
             Kind::Fixed { stride, values } => {
                 let bits_per_value = 8 * (stride - self.control) as u64;
-                values.decompress(FixedWidthDataBlock { data: LanceBuffer::from(data), bits_per_value, num_values: rows, block_info: BlockInfo::new() }, rows)
+                values.decompress(
+                    FixedWidthDataBlock {
+                        data: LanceBuffer::from(data),
+                        bits_per_value,
+                        num_values: rows,
+                        block_info: BlockInfo::new(),
+                    },
+                    rows,
+                )
             }
             Kind::Variable { width, values } => {
-                vortex_ensure!(*width == 8 || i32::try_from(data.len()).is_ok(), "more than 2 GB of strings in one batch");
+                vortex_ensure!(
+                    *width == 8 || i32::try_from(data.len()).is_ok(),
+                    "more than 2 GB of strings in one batch"
+                );
                 offsets.extend_from_slice(&(data.len() as u64).to_le_bytes()[..*width]);
                 values.decompress(VariableWidthBlock {
-                    data: LanceBuffer::from(data), offsets: LanceBuffer::from(offsets), bits_per_offset: 8 * *width as u8, num_values: rows,
+                    data: LanceBuffer::from(data),
+                    offsets: LanceBuffer::from(offsets),
+                    bits_per_offset: 8 * u8::try_from(*width)?,
+                    num_values: rows,
                     block_info: BlockInfo::new(),
                 })
             }
         };
         let block: DataBlock = block.map_err(external)?;
-        array(block, &self.pages.field, usize::try_from(rows)?, validity.finish(), &self.pages.session)
+        array(
+            block,
+            &self.pages.field,
+            usize::try_from(rows)?,
+            validity.finish(),
+            &self.pages.session,
+        )
     }
 }
 
@@ -134,7 +203,11 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
     let rows = page.num_rows;
     let codec = Arc::new(zipped(pages, layout)?);
     let data = pages.buffer(page, 0)?;
-    let stride = if let Kind::Fixed { stride, .. } = codec.kind { Some(stride as u64) } else { None };
+    let stride = if let Kind::Fixed { stride, .. } = codec.kind {
+        Some(stride as u64)
+    } else {
+        None
+    };
     let dtype = pages.dtype.clone();
     let leaf = move |rows, span, indexed_rows| Plan::leaf(rows, codec.leaf(indexed_rows, span));
     let whole = leaf(rows, data, 0);
@@ -143,13 +216,19 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
         return whole.with_refine(Cell::read(Cell::ready(stride), move |stride| {
             let stride = *stride;
             let each = Leaf::fixed_rows(stride);
-            let row_ends: Arc<[u64]> = (1..=rows.div_ceil(each)).map(|run| (run * each).min(rows)).collect();
+            let row_ends: Arc<[u64]> = (1..=rows.div_ceil(each))
+                .map(|run| (run * each).min(rows))
+                .collect();
             let weight = size_of_val(&*row_ends);
             let leaf = leaf.clone();
             let plan = Plan::lazy(dtype.clone(), row_ends, move |i| {
                 let start = i as u64 * each;
                 let end = (start + each).min(rows);
-                Ok(Arc::new(leaf(end - start, part(data, start * stride..end * stride)?, 0)))
+                Ok(Arc::new(leaf(
+                    end - start,
+                    part(data, start * stride..end * stride)?,
+                    0,
+                )))
             })?;
             Ok(Step::Ready(Arc::new(plan), weight))
         }));
@@ -159,25 +238,49 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
     }
     let index = pages.buffer(page, 1)?;
     let width = u64::from(index.len) / (rows + 1);
-    vortex_ensure!((1..=8).contains(&width) && width * (rows + 1) == u64::from(index.len), "a Lance index of {} bytes for {rows} rows", index.len);
+    vortex_ensure!(
+        (1..=8).contains(&width) && width * (rows + 1) == u64::from(index.len),
+        "a Lance index of {} bytes for {rows} rows",
+        index.len
+    );
     whole.with_refine(Cell::read(index, move |words| {
         // One offset per row, and the end of the last.
-        let mut offsets = words.chunks_exact(width as usize).map(word);
-        vortex_ensure!(offsets.next() == Some(0), "a Lance index must start at zero");
+        let mut offsets = words.chunks_exact(usize::try_from(width)?).map(word);
+        vortex_ensure!(
+            offsets.next() == Some(0),
+            "a Lance index must start at zero"
+        );
         let mut previous = 0;
         for offset in offsets.clone() {
-            vortex_ensure!(offset > previous && offset <= u64::from(data.len), "invalid Lance row end {offset}");
+            vortex_ensure!(
+                offset > previous && offset <= u64::from(data.len),
+                "invalid Lance row end {offset}"
+            );
             previous = offset;
         }
-        vortex_ensure!(previous == u64::from(data.len), "a Lance index does not cover its page");
+        vortex_ensure!(
+            previous == u64::from(data.len),
+            "a Lance index does not cover its page"
+        );
         let ends = (1..).zip(offsets);
         let runs = Leaf::runs(ends);
-        let (leaf, row_ends, weight) = (leaf.clone(), runs.iter().map(|run| run.0).collect(), runs.len() * 24);
+        let (leaf, row_ends, weight) = (
+            leaf.clone(),
+            runs.iter().map(|run| run.0).collect(),
+            runs.len() * 24,
+        );
         let children = move |i: usize| {
             let (start, end) = (i.checked_sub(1).map_or((0, 0), |prev| runs[prev]), runs[i]);
-            Ok(Arc::new(leaf(end.0 - start.0, part(data, start.1..end.1)?, u32::try_from(end.0 - start.0)?)))
+            Ok(Arc::new(leaf(
+                end.0 - start.0,
+                part(data, start.1..end.1)?,
+                u32::try_from(end.0 - start.0)?,
+            )))
         };
-        Ok(Step::Ready(Arc::new(Plan::lazy(dtype.clone(), row_ends, children)?), weight))
+        Ok(Step::Ready(
+            Arc::new(Plan::lazy(dtype.clone(), row_ends, children)?),
+            weight,
+        ))
     }))
 }
 
@@ -185,23 +288,47 @@ fn zipped(pages: &Pages, layout: &FullZipLayout) -> VortexResult<Zipped> {
     let strategy = DefaultDecompressionStrategy::default();
     let words = ControlWordParser::new(layout.bits_rep.try_into()?, layout.bits_def.try_into()?);
     let control = words.bytes_per_word();
-    let (Some(encoding), Some(details)) = (&layout.value_compression, &layout.details) else { vortex_bail!("a Lance page without an encoding") };
+    let (Some(encoding), Some(details)) = (&layout.value_compression, &layout.details) else {
+        vortex_bail!("a Lance page without an encoding")
+    };
     let kind = match details {
         Details::BitsPerValue(_) => {
-            let values = strategy.create_fixed_per_value_decompressor(encoding).map_err(external)?;
+            let values = strategy
+                .create_fixed_per_value_decompressor(encoding)
+                .map_err(external)?;
             let bits = values.bits_per_value();
-            vortex_ensure!(bits > 0 && bits % 8 == 0, "Lance values of {bits} bits in a zipped page");
-            Kind::Fixed { stride: control + usize::try_from(bits / 8)?, values }
+            vortex_ensure!(
+                bits > 0 && bits % 8 == 0,
+                "Lance values of {bits} bits in a zipped page"
+            );
+            Kind::Fixed {
+                stride: control + usize::try_from(bits / 8)?,
+                values,
+            }
         }
         Details::BitsPerOffset(bits) => {
             vortex_ensure!([32, 64].contains(bits), "Lance lengths of {bits} bits");
-            Kind::Variable { width: *bits as usize / 8, values: strategy.create_variable_per_value_decompressor(encoding).map_err(external)? }
+            Kind::Variable {
+                width: *bits as usize / 8,
+                values: strategy
+                    .create_variable_per_value_decompressor(encoding)
+                    .map_err(external)?,
+            }
         }
     };
-    Ok(Zipped { pages: pages.clone(), control, words, kind })
+    Ok(Zipped {
+        pages: pages.clone(),
+        control,
+        words,
+        kind,
+    })
 }
 
-pub(crate) fn nested(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> VortexResult<Cell<Parts>> {
+pub(crate) fn nested(
+    pages: &Pages,
+    page: &PageInfo,
+    layout: &FullZipLayout,
+) -> VortexResult<Cell<Parts>> {
     let rows = page.num_rows;
     let pages = pages.clone();
     let mut required = pages.clone();
@@ -209,7 +336,13 @@ pub(crate) fn nested(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> 
     required.field = pages.field.clone().with_nullable(false);
     let codec = Arc::new(zipped(&required, layout)?);
     let layers = layout.layers.clone();
-    let visible = max_visible_level(&layers.iter().copied().map(EncodingUtils::repdef_layer_to_def_interp).collect::<Vec<_>>());
+    let visible = max_visible_level(
+        &layers
+            .iter()
+            .copied()
+            .map(EncodingUtils::repdef_layer_to_def_interp)
+            .collect::<Vec<_>>(),
+    );
     let items = layout.num_items;
     Ok(Cell::read(pages.buffer(page, 0)?, move |data| {
         let (mut rep, mut def, mut at) = (Vec::new(), Vec::new(), 0);
@@ -218,7 +351,9 @@ pub(crate) fn nested(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> 
             codec.words.parse(&data[at..], &mut rep, &mut def);
             at += codec.control;
             let level = def.last().copied().unwrap_or_default();
-            if level > visible { continue }
+            if level > visible {
+                continue;
+            }
             let len = match codec.kind {
                 Kind::Fixed { stride, .. } => stride - codec.control,
                 Kind::Variable { .. } if level > 0 => 0,
@@ -234,19 +369,35 @@ pub(crate) fn nested(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> 
         vortex_ensure!(at == data.len(), "incorrect Lance full zip extent");
         let items = ranges.len() as u64;
         let bytes = data.clone();
-        let codec = codec.clone();
-        let values = Plan::array(items, required.dtype.clone(), Vec::<Span>::new(), move |_| {
-            let (mut data, mut offsets) = (vec![], vec![]);
-            for range in &ranges {
-                if let Kind::Variable { width, .. } = codec.kind {
-                    offsets.extend_from_slice(&(data.len() as u64).to_le_bytes()[..width]);
+        let codec = Arc::clone(&codec);
+        let values = Plan::array(
+            items,
+            required.dtype.clone(),
+            Vec::<Span>::new(),
+            move |_| {
+                let (mut data, mut offsets) = (vec![], vec![]);
+                for range in &ranges {
+                    if let Kind::Variable { width, .. } = codec.kind {
+                        offsets.extend_from_slice(&(data.len() as u64).to_le_bytes()[..width]);
+                    }
+                    data.extend_from_slice(&bytes[range.clone()]);
                 }
-                data.extend_from_slice(&bytes[range.clone()]);
-            }
-            codec.values(items, data, offsets, Validity::default())
-        });
+                codec.values(items, data, offsets, Validity::default())
+            },
+        );
         let levels = |v: Vec<u16>| (!v.is_empty()).then_some(v);
-        let parts = Parts::new(&pages, rows, &layers, levels(rep), levels(def), vec![values], None)?;
-        Ok(Step::Ready(parts, data.len() + items as usize * 16 + (rows as usize + 1)*8))
+        let parts = Parts::new(
+            &pages,
+            rows,
+            &layers,
+            levels(rep),
+            levels(def),
+            vec![values],
+            None,
+        )?;
+        Ok(Step::Ready(
+            parts,
+            data.len() + usize::try_from(items)? * 16 + (usize::try_from(rows)? + 1) * 8,
+        ))
     }))
 }

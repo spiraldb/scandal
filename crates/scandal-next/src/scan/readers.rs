@@ -2,8 +2,8 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering::AcqRel;
 
-use crate::sync::AtomicUsize;
 use super::{Read, Scan};
+use crate::sync::AtomicUsize;
 
 /// One per scan. The host schedules each returned reader on its own executor.
 #[derive(Default)]
@@ -15,20 +15,33 @@ pub struct QueuedReader(Arc<AtomicUsize>);
 impl ReaderQueue {
     /// After stepping or completing a read, including before parking. A single observation
     /// covers at most that many calls, even if they all finish before submission returns.
-    pub fn fill<'a>(&'a self, scan: &Scan) -> impl ExactSizeIterator<Item = QueuedReader> + use<'a> {
+    pub fn fill<'a>(
+        &'a self,
+        scan: &Scan,
+    ) -> impl ExactSizeIterator<Item = QueuedReader> + use<'a> {
         self.reserve(scan.more_reads())
     }
 
     fn reserve(&self, wanted: usize) -> Submissions<'_> {
         // Publish to readers already queued too. Either they leave first and we replace
         // them, or they acquire this publication before they ask the scan.
-        let queued = if wanted == 0 { 0 } else { self.0.fetch_max(wanted, AcqRel) };
-        Submissions { queue: &self.0, left: wanted.saturating_sub(queued) }
+        let queued = if wanted == 0 {
+            0
+        } else {
+            self.0.fetch_max(wanted, AcqRel)
+        };
+        Submissions {
+            queue: &self.0,
+            left: wanted.saturating_sub(queued),
+        }
     }
 }
 
 /// Return any calls the host could not submit.
-struct Submissions<'a> { queue: &'a Arc<AtomicUsize>, left: usize }
+struct Submissions<'a> {
+    queue: &'a Arc<AtomicUsize>,
+    left: usize,
+}
 
 impl Iterator for Submissions<'_> {
     type Item = QueuedReader;
@@ -38,19 +51,25 @@ impl Iterator for Submissions<'_> {
         Some(QueuedReader(Arc::clone(self.queue)))
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) { (self.left, Some(self.left)) }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
 }
 
 impl ExactSizeIterator for Submissions<'_> {}
 
 impl Drop for Submissions<'_> {
     fn drop(&mut self) {
-        if self.left != 0 { self.queue.fetch_sub(self.left, AcqRel); }
+        if self.left != 0 {
+            self.queue.fetch_sub(self.left, AcqRel);
+        }
     }
 }
 
 impl Drop for QueuedReader {
-    fn drop(&mut self) { self.0.fetch_sub(1, AcqRel); }
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AcqRel);
+    }
 }
 
 impl QueuedReader {
@@ -109,9 +128,9 @@ mod tests {
 
 #[cfg(all(test, loom, feature = "loom"))]
 mod models {
+    use super::*;
     use loom::thread;
     use std::sync::atomic::Ordering::Relaxed;
-    use super::*;
 
     #[test]
     fn loom_a_queued_reader_sees_new_work_or_is_replaced() {

@@ -46,7 +46,6 @@ impl Query {
     }
 
     /// What tells this query from every other that runs now.
-
     pub(super) fn validate(self, context: cpp::duckdb_client_context) -> VortexResult<()> {
         if Some(self) != Self::current(context) {
             return Err(vortex_err!("file statistics require a fresh query binding"));
@@ -251,7 +250,11 @@ fn validate_footer(
 }
 
 impl DuckDbFileSystem {
-    pub(super) fn current_version(&self, id: ObjectId, remote: bool) -> VortexResult<Option<FooterVersion>> {
+    pub(super) fn current_version(
+        &self,
+        id: ObjectId,
+        remote: bool,
+    ) -> VortexResult<Option<FooterVersion>> {
         Ok(if remote {
             self.footer_version(id, None)?
                 .map(|(rev, len)| FooterVersion::Remote(rev, len))

@@ -10,31 +10,31 @@ use std::any::Any;
 use std::sync::Arc;
 
 use arrow_schema::{DataType, Schema};
-use vortex_array::dtype::DecimalDType;
-use vortex_array::scalar::NumericOperator;
-#[cfg(feature = "vortex")]
-use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::common::Result;
 #[cfg(feature = "vortex")]
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
+#[cfg(feature = "vortex")]
+use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, Column, Literal};
 use datafusion::physical_expr::projection::ProjectionExprs;
 #[cfg(not(feature = "vortex"))]
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::plan::ScalarFnExprExt;
+use vortex_array::VortexSessionExecute;
+use vortex_array::dtype::DecimalDType;
+#[cfg(not(feature = "vortex"))]
+use vortex_array::dtype::Nullability;
+use vortex_array::scalar::NumericOperator;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
+use vortex_arrow::ArrowSessionExt;
 #[cfg(feature = "vortex")]
 use vortex_datafusion::convert::{
     DefaultExpressionConverter, ExpressionConverter as VortexExpressionConverter,
 };
-use vortex_array::VortexSessionExecute;
-#[cfg(not(feature = "vortex"))]
-use vortex_array::dtype::Nullability;
-use vortex_array::scalar_fn::builtin::cast::Cast;
-use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
-use vortex_arrow::ArrowSessionExt;
 #[cfg(not(feature = "vortex"))]
 use vortex_expr::pack;
 use vortex_expr::{Expression, and, col, compare_with_mode, lit, or};
@@ -81,7 +81,9 @@ impl ExpressionConverter {
     /// Keep the precision and scale selected by the physical planner at
     /// every node, including intermediates introduced by projection inlining.
     pub(crate) fn aggregate_input(
-        &self, expr: &Arc<dyn PhysicalExpr>, schema: &Schema,
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        schema: &Schema,
     ) -> Result<Option<Expression>> {
         if is_volatile(expr) {
             return Ok(None);
@@ -112,7 +114,8 @@ impl ExpressionConverter {
                 };
                 // Integer literals are decimal(20,0) in DataFusion. Align
                 // once at bind time instead of scaling each row.
-                if op != NumericOperator::Mul && scale < s
+                if op != NumericOperator::Mul
+                    && scale < s
                     && let Some(literal) = (child.as_ref() as &dyn Any).downcast_ref::<Literal>()
                 {
                     let target = DataType::Decimal128(p, s);
@@ -121,12 +124,22 @@ impl ExpressionConverter {
                         return Ok(None);
                     }
                     let aligned: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(value));
-                    return Ok(self.try_convert(&aligned, schema)?.map(|e| (DecimalDType::new(p, s), e)));
+                    return Ok(self
+                        .try_convert(&aligned, schema)?
+                        .map(|e| (DecimalDType::new(p, s), e)));
                 }
-                Ok(self.aggregate_input(child, schema)?.map(|e| (DecimalDType::new(precision, scale), e)))
+                Ok(self
+                    .aggregate_input(child, schema)?
+                    .map(|e| (DecimalDType::new(precision, scale), e)))
             };
             if let (Some((l, a)), Some((r, b))) = (operand(bin.left())?, operand(bin.right())?) {
-                return Ok(scandal::kernel::decimal::arithmetic(op, l, r, DecimalDType::new(p, s), [a, b]));
+                return Ok(scandal::kernel::decimal::arithmetic(
+                    op,
+                    l,
+                    r,
+                    DecimalDType::new(p, s),
+                    [a, b],
+                ));
             }
             return Ok(None);
         }

@@ -15,9 +15,9 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::LazyLock;
 
+use crate::buffer_pool::BufferPool;
 use allocator_api2::alloc::AllocError;
 use allocator_api2::alloc::Allocator;
-use crate::buffer_pool::BufferPool;
 use vortex::buffer::BufferAllocatorRef;
 
 use crate::cpp;

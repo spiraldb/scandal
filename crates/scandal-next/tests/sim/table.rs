@@ -103,18 +103,25 @@ pub fn parts(of: Option<usize>) -> &'static [usize] {
 }
 
 pub fn name(field: usize) -> &'static str {
-    ["id", "a", "b", "f", "s", "p", "x", "y", "z", "w", "u", "z", "u", "n", "t", "q", "m"][field]
+    [
+        "id", "a", "b", "f", "s", "p", "x", "y", "z", "w", "u", "z", "u", "n", "t", "q", "m",
+    ][field]
 }
 
 /// The struct that a field is in.
 pub fn around(field: usize) -> Option<usize> {
-    [N, T, Q, M].into_iter().find(|of| parts(Some(*of)).contains(&field))
+    [N, T, Q, M]
+        .into_iter()
+        .find(|of| parts(Some(*of)).contains(&field))
 }
 
 pub fn path(field: usize) -> Vec<FieldOrdinal> {
     let of = around(field);
     let at = parts(of).iter().position(|f| *f == field).unwrap();
-    of.map_or(vec![], path).into_iter().chain([FieldOrdinal(at)]).collect()
+    of.map_or(vec![], path)
+        .into_iter()
+        .chain([FieldOrdinal(at)])
+        .collect()
 }
 
 /// The field without parts at a path.
@@ -124,10 +131,15 @@ pub fn leaf_at(wanted: &[FieldOrdinal]) -> Option<usize> {
 
 fn struct_dtype(of: Option<usize>, nullable: Nullability) -> DType {
     let fields = parts(of);
-    DType::Struct(StructFields::new(names(of), fields.iter().map(|f| field_dtype(*f)).collect()), nullable)
+    DType::Struct(
+        StructFields::new(names(of), fields.iter().map(|f| field_dtype(*f)).collect()),
+        nullable,
+    )
 }
 
-fn names(of: Option<usize>) -> FieldNames { parts(of).iter().map(|f| name(*f)).collect() }
+fn names(of: Option<usize>) -> FieldNames {
+    parts(of).iter().map(|f| name(*f)).collect()
+}
 
 pub fn field_dtype(field: usize) -> DType {
     let n = Nullability::Nullable;
@@ -142,25 +154,41 @@ pub fn field_dtype(field: usize) -> DType {
 }
 
 pub fn column_dtype(column: usize) -> DType {
-    if column < LEAVES { field_dtype(column) } else { DType::Bool(Nullability::NonNullable) }
+    if column < LEAVES {
+        field_dtype(column)
+    } else {
+        DType::Bool(Nullability::NonNullable)
+    }
 }
 
-pub fn root_dtype() -> DType { nullable_root_dtype(false) }
+pub fn root_dtype() -> DType {
+    nullable_root_dtype(false)
+}
 
-pub fn nullable_root_dtype(nullable: bool) -> DType { struct_dtype(None, nullable.into()) }
+pub fn nullable_root_dtype(nullable: bool) -> DType {
+    struct_dtype(None, nullable.into())
+}
 
 /// The same names and types with a different order at a random struct boundary.
 pub fn reordered(rng: &mut Rng) -> DType {
     let parent = rng.pick(&[None, Some(N), Some(T)]);
     let build = |of, nested: Option<(usize, DType)>| {
         let mut fields = parts(of).to_vec();
-        if of == parent { fields.reverse() }
+        if of == parent {
+            fields.reverse()
+        }
         let names = fields.iter().map(|&f| name(f)).collect();
-        let types = fields.iter().map(|&f| match &nested {
-            Some((child, dtype)) if f == *child => dtype.clone(),
-            _ => field_dtype(f),
-        }).collect();
-        DType::Struct(StructFields::new(names, types), Nullability::from(of.is_some()))
+        let types = fields
+            .iter()
+            .map(|&f| match &nested {
+                Some((child, dtype)) if f == *child => dtype.clone(),
+                _ => field_dtype(f),
+            })
+            .collect();
+        DType::Struct(
+            StructFields::new(names, types),
+            Nullability::from(of.is_some()),
+        )
     };
     let t = build(Some(T), None);
     let n = build(Some(N), Some((T, t)));
@@ -174,7 +202,15 @@ pub struct Table {
     pub null_roots: Option<Vec<bool>>,
 }
 
-const FLOATS: [f64; 7] = [f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN];
+const FLOATS: [f64; 7] = [
+    f64::NEG_INFINITY,
+    -1.0,
+    -0.0,
+    0.0,
+    1.0,
+    f64::INFINITY,
+    f64::NAN,
+];
 const STRINGS: [&str; 8] = ["", "a", "ab", "abc", "a\u{10ffff}", "b", "ba", "bab"];
 
 /// One that a column may hold.
@@ -236,7 +272,11 @@ impl Table {
         for (field, twin) in [(Z, QZ), (U, QU), (T, Q)] {
             columns[twin] = columns[field].clone();
         }
-        Self { rows, columns, null_roots: None }
+        Self {
+            rows,
+            columns,
+            null_roots: None,
+        }
     }
 
     /// The value of a field, which is null wherever a struct around it is.
@@ -254,7 +294,12 @@ impl Table {
         if field < LEAVES {
             return self.columns[field][row].clone();
         }
-        Some(V::T(parts(Some(field)).iter().map(|f| self.value(*f, row)).collect()))
+        Some(V::T(
+            parts(Some(field))
+                .iter()
+                .map(|f| self.value(*f, row))
+                .collect(),
+        ))
     }
 
     /// Rows of a field, or of the root, as they are stored.
@@ -264,10 +309,17 @@ impl Table {
             Some(f) if f < LEAVES => return column(f),
             Some(f) if f < COLUMNS => Validity::Array(column(f)),
             Some(_) => Validity::NonNullable,
-            None => self.present(rows).map_or(Validity::NonNullable, Validity::Array),
+            None => self
+                .present(rows)
+                .map_or(Validity::NonNullable, Validity::Array),
         };
-        let fields: Vec<_> = parts(field).iter().map(|f| self.stored(Some(*f), rows)).collect();
-        StructArray::try_new(names(field), fields, rows.len(), validity).unwrap().into_array()
+        let fields: Vec<_> = parts(field)
+            .iter()
+            .map(|f| self.stored(Some(*f), rows))
+            .collect();
+        StructArray::try_new(names(field), fields, rows.len(), validity)
+            .unwrap()
+            .into_array()
     }
 
     /// Null where a struct around the field is.
@@ -275,27 +327,43 @@ impl Table {
         let (mut array, mut of) = (self.stored(Some(field), rows), around(field));
         while let Some(f) = of {
             if f < COLUMNS {
-                array = array.mask(self::array(f, rows.iter().map(|&r| self.columns[f][r].clone()))).unwrap();
+                array = array
+                    .mask(self::array(
+                        f,
+                        rows.iter().map(|&r| self.columns[f][r].clone()),
+                    ))
+                    .unwrap();
             }
             of = around(f);
         }
-        self.present(rows).into_iter().fold(array, |array, present| array.mask(present).unwrap())
+        self.present(rows)
+            .into_iter()
+            .fold(array, |array, present| array.mask(present).unwrap())
     }
 
     /// Where the root is not null, if it may be.
     fn present(&self, rows: &[usize]) -> Option<ArrayRef> {
-        self.null_roots.as_ref().map(|null| BoolArray::from_iter(rows.iter().map(|&r| !null[r])).into_array())
+        self.null_roots
+            .as_ref()
+            .map(|null| BoolArray::from_iter(rows.iter().map(|&r| !null[r])).into_array())
     }
 
-    pub fn array(&self) -> ArrayRef { self.stored(None, &(0..self.rows).collect::<Vec<_>>()) }
+    pub fn array(&self) -> ArrayRef {
+        self.stored(None, &(0..self.rows).collect::<Vec<_>>())
+    }
 }
 
 pub fn array(field: usize, values: impl Iterator<Item = Option<V>>) -> ArrayRef {
     match field {
         N | T | Q => BoolArray::from_iter(values.map(|v| int(&v.unwrap()) == 1)).into_array(),
-        X => PrimitiveArray::from_iter(values.map(|v| int(&v.expect("never null as stored")))).into_array(),
-        ID | A | B | Z | QZ => PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| int(&v)))).into_array(),
-        F | W | U | QU => PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| float(&v)))).into_array(),
+        X => PrimitiveArray::from_iter(values.map(|v| int(&v.expect("never null as stored"))))
+            .into_array(),
+        ID | A | B | Z | QZ => {
+            PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| int(&v)))).into_array()
+        }
+        F | W | U | QU => {
+            PrimitiveArray::from_option_iter(values.map(|v| v.map(|v| float(&v)))).into_array()
+        }
         _ => VarBinViewArray::from_iter_nullable_str(values.map(|v| match v {
             Some(V::S(s)) => Some(s),
             None => None,
@@ -306,11 +374,15 @@ pub fn array(field: usize, values: impl Iterator<Item = Option<V>>) -> ArrayRef 
 }
 
 pub fn int(v: &V) -> i64 {
-    let V::I(i) = v else { panic!("not an int: {v:?}") };
+    let V::I(i) = v else {
+        panic!("not an int: {v:?}")
+    };
     *i
 }
 pub fn float(v: &V) -> f64 {
-    let V::F(f) = v else { panic!("not a float: {v:?}") };
+    let V::F(f) = v else {
+        panic!("not a float: {v:?}")
+    };
     f64::from_bits(*f)
 }
 
@@ -319,41 +391,71 @@ pub fn values(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Column {
         DType::Primitive(PType::I64, _) => {
             let a = array.clone().execute::<PrimitiveArray>(ctx).unwrap();
             let valid = a.validity().unwrap().execute_mask(a.len(), ctx).unwrap();
-            a.as_slice::<i64>().iter().zip(valid.iter()).map(|(&v, ok)| ok.then_some(V::I(v))).collect()
+            a.as_slice::<i64>()
+                .iter()
+                .zip(valid.iter())
+                .map(|(&v, ok)| ok.then_some(V::I(v)))
+                .collect()
         }
         DType::Primitive(PType::F64, _) => {
             let a = array.clone().execute::<PrimitiveArray>(ctx).unwrap();
             let valid = a.validity().unwrap().execute_mask(a.len(), ctx).unwrap();
-            a.as_slice::<f64>().iter().zip(valid.iter()).map(|(&v, ok)| ok.then_some(V::F(v.to_bits()))).collect()
+            a.as_slice::<f64>()
+                .iter()
+                .zip(valid.iter())
+                .map(|(&v, ok)| ok.then_some(V::F(v.to_bits())))
+                .collect()
         }
         DType::Bool(Nullability::NonNullable) => {
             let a = array.clone().execute::<BoolArray>(ctx).unwrap();
-            a.to_mask_fill_null_false(ctx).unwrap().iter().map(|v| Some(V::I(v.into()))).collect()
+            a.to_mask_fill_null_false(ctx)
+                .unwrap()
+                .iter()
+                .map(|v| Some(V::I(v.into())))
+                .collect()
         }
         DType::Utf8(_) => {
             let a = array.clone().execute::<VarBinViewArray>(ctx).unwrap();
             let valid = a.validity().unwrap().execute_mask(a.len(), ctx).unwrap();
             (0..a.len())
-                .map(|i| valid.value(i).then(|| V::S(String::from_utf8(a.bytes_at(i).as_slice().to_vec()).unwrap())))
+                .map(|i| {
+                    valid.value(i).then(|| {
+                        V::S(String::from_utf8(a.bytes_at(i).as_slice().to_vec()).unwrap())
+                    })
+                })
                 .collect()
         }
         DType::Struct(..) => {
             let a = array.clone().execute::<StructArray>(ctx).unwrap();
             let valid = a.validity().unwrap().execute_mask(a.len(), ctx).unwrap();
-            let fields: Vec<_> = (0..a.names().len()).map(|i| values(a.unmasked_field(i), ctx)).collect();
-            (0..a.len()).map(|row| valid.value(row).then(|| V::T(fields.iter().map(|f| f[row].clone()).collect()))).collect()
+            let fields: Vec<_> = (0..a.names().len())
+                .map(|i| values(a.unmasked_field(i), ctx))
+                .collect();
+            (0..a.len())
+                .map(|row| {
+                    valid
+                        .value(row)
+                        .then(|| V::T(fields.iter().map(|f| f[row].clone()).collect()))
+                })
+                .collect()
         }
         other => panic!("unexpected {other}"),
     }
 }
 
 /// Rows of an output batch, one vector per projected field, in the order asked for.
-pub fn batch_columns(batch: &ArrayRef, projection: &[usize], ctx: &mut ExecutionCtx) -> (usize, Vec<Column>) {
+pub fn batch_columns(
+    batch: &ArrayRef,
+    projection: &[usize],
+    ctx: &mut ExecutionCtx,
+) -> (usize, Vec<Column>) {
     let array = batch.clone().execute::<StructArray>(ctx).unwrap();
     let names: Vec<_> = array.names().iter().map(|n| n.to_string()).collect();
     let want: Vec<_> = projection.iter().map(|&f| name(f).to_string()).collect();
     assert_eq!(names, want, "batch fields");
-    let columns = (0..names.len()).map(|i| values(array.unmasked_field(i), ctx)).collect();
+    let columns = (0..names.len())
+        .map(|i| values(array.unmasked_field(i), ctx))
+        .collect();
     (array.len(), columns)
 }
 
@@ -382,8 +484,12 @@ pub const OPS: [CompareOperator; 6] = [
     CompareOperator::Gte,
 ];
 
-pub const FLOAT_ORDERS: [FloatOrder; 4] =
-    [FloatOrder::TotalOrder, FloatOrder::ZerosEqual, FloatOrder::Canonical, FloatOrder::Ieee754];
+pub const FLOAT_ORDERS: [FloatOrder; 4] = [
+    FloatOrder::TotalOrder,
+    FloatOrder::ZerosEqual,
+    FloatOrder::Canonical,
+    FloatOrder::Ieee754,
+];
 
 fn holds(op: CompareOperator, ord: Option<Ordering>) -> bool {
     match op {
@@ -432,8 +538,16 @@ impl Pred {
                 Self::SelectedNull(parent, fields)
             }
             0 => Self::IsNull(1 + rng.below(FIELDS - 1)),
-            1 => rng.pick(&[Self::Pair(A, op, B), Self::Pair(X, op, Z), Self::Pair(A, op, X)]),
-            2 | 3 => Self::Cmp(rng.pick(&[F, W, U, QU]), op, V::F(rng.pick(&FLOATS).to_bits())),
+            1 => rng.pick(&[
+                Self::Pair(A, op, B),
+                Self::Pair(X, op, Z),
+                Self::Pair(A, op, X),
+            ]),
+            2 | 3 => Self::Cmp(
+                rng.pick(&[F, W, U, QU]),
+                op,
+                V::F(rng.pick(&FLOATS).to_bits()),
+            ),
             6 => Self::Prefix(rng.pick(&[S, Y]), rng.pick(&STRINGS)),
             4 => Self::Cmp(rng.pick(&[S, Y]), op, V::S(rng.pick(&STRINGS).into())),
             5 => Self::Cmp(rng.pick(&[B, Z, QZ]), op, V::I(rng.below(100) as i64)),
@@ -484,19 +598,28 @@ impl Pred {
             Self::Pair(x, op, y) => compare_with_mode(*op, mode, field_expr(*x), field_expr(*y)),
             Self::IsNull(f) => is_null(field_expr(*f)),
             Self::IsNan(f) => is_nan(field_expr(*f)),
-            Self::SelectedNull(f, fields) => is_null(select(fields.iter().map(|i| name(*i)).collect::<Vec<_>>(), field_expr(*f))),
+            Self::SelectedNull(f, fields) => is_null(select(
+                fields.iter().map(|i| name(*i)).collect::<Vec<_>>(),
+                field_expr(*f),
+            )),
             Self::Not(x) => not(x.expr(floats)),
             Self::Or(x, y) => or(x.expr(floats), y.expr(floats)),
             Self::And(x, y) => and(x.expr(floats), y.expr(floats)),
-            Self::Div(f, op, v) => {
-                compare_with_mode(*op, mode, binary(NumericOperator::Div, lit(12_i64), field_expr(*f)), lit(*v))
-            }
+            Self::Div(f, op, v) => compare_with_mode(
+                *op,
+                mode,
+                binary(NumericOperator::Div, lit(12_i64), field_expr(*f)),
+                lit(*v),
+            ),
         }
     }
 }
 
 pub fn field_expr(field: usize) -> Expression {
-    match around(field) { None => col(name(field)), Some(of) => get_item(name(field), field_expr(of)) }
+    match around(field) {
+        None => col(name(field)),
+        Some(of) => get_item(name(field), field_expr(of)),
+    }
 }
 
 /// The evaluator above agrees with Vortex, apart from division, which has no unguarded meaning.
@@ -518,7 +641,11 @@ fn predicates_mean_the_same_in_vortex() {
             .unwrap();
         for row in 0..table.rows {
             let want = pred.eval(&table, row, floats) == Some(true);
-            assert_eq!(got.value(row), want, "case {case} row {row} {floats:?} {pred:?}");
+            assert_eq!(
+                got.value(row),
+                want,
+                "case {case} row {row} {floats:?} {pred:?}"
+            );
         }
     }
 }

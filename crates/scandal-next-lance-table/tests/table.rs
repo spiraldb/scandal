@@ -1,5 +1,17 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_possible_truncation,
+        clippy::clone_on_ref_ptr,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::tests_outside_test_module,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 //! A local host that opens objects only on an issued read.
-use std::collections::HashMap;
+use hashbrown::HashMap;
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -22,9 +34,9 @@ use scandal_next_lance_table::Table;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
-use vortex_session::VortexSession;
 use vortex_error::vortex_err;
 use vortex_expr::{gt, lit};
+use vortex_session::VortexSession;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -36,7 +48,11 @@ struct Output {
     bytes: u64,
 }
 
-fn listing(root: &Path, manifest: &Manifest, session: &vortex_session::VortexSession) -> Result<(Table, Vec<String>)> {
+fn listing(
+    root: &Path,
+    manifest: &Manifest,
+    session: &vortex_session::VortexSession,
+) -> Result<(Table, Vec<String>)> {
     let mut paths = vec![];
     let mut listing = HashMap::new();
     for dir in ["data", "_deletions"] {
@@ -47,42 +63,71 @@ fn listing(root: &Path, manifest: &Manifest, session: &vortex_session::VortexSes
             paths.push(path);
         }
     }
-    let table = Table::new(manifest, move |path| {
-        listing.get(path).copied().ok_or_else(|| vortex_err!("unknown {path}"))
-    }, session)?;
+    let table = Table::new(
+        manifest,
+        move |path| {
+            listing
+                .get(path)
+                .copied()
+                .ok_or_else(|| vortex_err!("unknown {path}"))
+        },
+        session,
+    )?;
     Ok((table, paths))
 }
 
-fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, i64)>) -> Result<Output> {
+fn scan(
+    root: &Path,
+    manifest: &Manifest,
+    project: &[i32],
+    filter: Option<(i32, i64)>,
+) -> Result<Output> {
     let session = new_scan_session();
     let (table, paths) = listing(root, manifest, &session)?;
-    let predicate = filter.map(|(id, bound)| {
-        gt(table.column(id)?, lit(bound)).bind(table.plan.dtype())
-    }).transpose()?;
+    let predicate = filter
+        .map(|(id, bound)| gt(table.column(id)?, lit(bound)).bind(table.plan.dtype()))
+        .transpose()?;
     let query = || -> Result<Query> {
         Ok(Query {
             rows: None,
             filter: predicate.clone(),
-            emit: scandal_next::fields::Path::project(table.plan.dtype(), table.projection(project)?)?,
+            emit: scandal_next::fields::Path::project(
+                table.plan.dtype(),
+                table.projection(project)?,
+            )?,
             ordered: true,
             wanted: Wanted::All,
         })
     };
-    let named = by_name(root, Arc::clone(&table.plan), query()?, project.len(), &session);
+    let named = by_name(
+        root,
+        Arc::clone(&table.plan),
+        query()?,
+        project.len(),
+        &session,
+    );
     let query = query()?;
     let config = Config {
-        memory: 1 << 20, link: LinkEstimate::OBJECT_STORE, engine: scandal_next::scan::Engine::Cursor, ..Config::new(session.clone())
+        memory: 1 << 20,
+        link: LinkEstimate::OBJECT_STORE,
+        engine: scandal_next::scan::Engine::Cursor,
+        ..Config::new(session.clone())
     };
     let scan = Scan::open(table.plan, query, config)?;
     let mut worker = scan.worker();
     let mut ctx = session.create_execution_ctx();
-    let mut output = Output { columns: vec![vec![]; project.len()], ..Default::default() };
+    let mut output = Output {
+        columns: vec![vec![]; project.len()],
+        ..Default::default()
+    };
     let mut opened = HashMap::new();
     loop {
         match worker.step(|| 0, 1024)? {
             Progress::Output(batch) => {
                 output.count += batch.array.len();
-                if project.is_empty() { continue }
+                if project.is_empty() {
+                    continue;
+                }
                 let schema = session.arrow().to_arrow_schema(batch.array.dtype())?;
                 let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
                 let array = batch.array.execute_arrow(Some(&target), &mut ctx)?;
@@ -108,7 +153,9 @@ fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, 
                 for read in reads.into_iter().rev() {
                     let span = read.span();
                     let path = &paths[span.object as usize];
-                    let file = opened.entry(span.object).or_insert_with(|| File::open(root.join(path)).unwrap());
+                    let file = opened
+                        .entry(span.object)
+                        .or_insert_with(|| File::open(root.join(path)).unwrap());
                     let mut bytes = vec![0; span.len as usize];
                     file.read_exact_at(&mut bytes, span.offset)?;
                     *output.reads.entry(path.clone()).or_default() += 1;
@@ -122,18 +169,28 @@ fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, 
 
 /// The table on the cursor, which is given no object: every file is read by
 /// the name that its fragment lists it under. The columns and the number of rows.
-fn by_name(root: &Path, plan: Arc<Plan>, query: Query, columns: usize, session: &VortexSession) -> Result<(Vec<Vec<Option<i64>>>, usize)> {
+fn by_name(
+    root: &Path,
+    plan: Arc<Plan>,
+    query: Query,
+    columns: usize,
+    session: &VortexSession,
+) -> Result<(Vec<Vec<Option<i64>>>, usize)> {
     let answer = image::scan(plan, query, session, Default::default(), |name, span| {
-        let file = File::open(root.join(std::str::from_utf8(name.name.as_slice()).unwrap())).map_err(|e| vortex_err!("{e}"))?;
+        let file = File::open(root.join(std::str::from_utf8(name.name.as_slice()).unwrap()))
+            .map_err(|e| vortex_err!("{e}"))?;
         let mut bytes = vec![0; (span.end - span.start) as usize];
-        file.read_exact_at(&mut bytes, span.start).map_err(|e| vortex_err!("{e}"))?;
+        file.read_exact_at(&mut bytes, span.start)
+            .map_err(|e| vortex_err!("{e}"))?;
         Ok(ByteBuffer::copy_from(&bytes))
     })?;
     let (mut out, mut count, mut ctx) = (vec![vec![]; columns], 0, session.create_execution_ctx());
     for batch in answer.batches {
         let array = batch.array;
         count += array.len();
-        if columns == 0 { continue }
+        if columns == 0 {
+            continue;
+        }
         let schema = session.arrow().to_arrow_schema(array.dtype())?;
         let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
         let array = array.execute_arrow(Some(&target), &mut ctx)?;
@@ -157,23 +214,33 @@ async fn write(root: &Path, keys: &[i64], size: usize, modulus: i64) -> Result<M
         RecordBatchIterator::new([Ok(batch)], schema),
         root.to_str().unwrap(),
         Some(WriteParams {
-            max_rows_per_file: size, max_rows_per_group: size,
+            max_rows_per_file: size,
+            max_rows_per_group: size,
             enable_v2_manifest_paths: modulus == 2,
             data_storage_version: Some(LanceFileVersion::V2_1),
             ..Default::default()
         }),
-    ).await?;
+    )
+    .await?;
     dataset.drop_columns(&["drop_me"]).await?;
-    dataset.alter_columns(&[ColumnAlteration::new("id".into()).rename("key_id".into())]).await?;
-    dataset.add_columns(NewColumnTransform::SqlExpressions(vec![
-        ("derived".into(), "key_id * 3".into())
-    ]), None, None).await?;
+    dataset
+        .alter_columns(&[ColumnAlteration::new("id".into()).rename("key_id".into())])
+        .await?;
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("derived".into(), "key_id * 3".into())]),
+            None,
+            None,
+        )
+        .await?;
     dataset.delete(&format!("key_id % {modulus} = 0")).await?;
     let version = dataset.version_id();
     for entry in root.join("_versions").read_dir()? {
         let path = entry?.path();
         let name = path.file_name().unwrap().to_str().unwrap();
-        if ManifestNamingScheme::detect_scheme(name).and_then(|s| s.parse_version(name)) == Some(version) {
+        if ManifestNamingScheme::detect_scheme(name).and_then(|s| s.parse_version(name))
+            == Some(version)
+        {
             let bytes = fs::read(path)?;
             assert!(Table::manifest(&bytes, version + 1).is_err());
             return Ok(Table::manifest(&bytes, version)?);
@@ -198,12 +265,20 @@ async fn random_tables() -> Result<()> {
         let size = 12000 + random() % 2000;
         let parts = 1 + random() % 3;
         let modulus = if case % 2 == 0 { 101 } else { 2 };
-        let keys: Vec<_> = (0..size * parts).map(|_| (random() % 50000) as i64).collect();
+        let keys: Vec<_> = (0..size * parts)
+            .map(|_| (random() % 50000) as i64)
+            .collect();
         let bound = (random() % 50000) as i64;
-        if case < first { continue }
+        if case < first {
+            continue;
+        }
         let mut manifest = write(&root, &keys, size, modulus).await?;
         assert_eq!(manifest.fragments.len(), parts);
-        let kind = if modulus == 2 { DeletionFileType::Bitmap } else { DeletionFileType::Array };
+        let kind = if modulus == 2 {
+            DeletionFileType::Bitmap
+        } else {
+            DeletionFileType::Array
+        };
         for f in manifest.fragments.iter() {
             assert_eq!(f.files.len(), 2);
             assert_eq!(f.deletion_file.as_ref().unwrap().file_type, kind);
@@ -217,12 +292,26 @@ async fn random_tables() -> Result<()> {
             (vec![other], Some((derived, 3 * bound))),
         ] {
             let result = scan(&root, &manifest, &project, filter)?;
-            let live: Vec<_> = keys.iter().copied()
-                .filter(|x| x % modulus != 0 && (filter.is_none() || *x > bound)).collect();
+            let live: Vec<_> = keys
+                .iter()
+                .copied()
+                .filter(|x| x % modulus != 0 && (filter.is_none() || *x > bound))
+                .collect();
             assert_eq!(result.count, live.len());
             for (&id, column) in project.iter().zip(&result.columns) {
-                let expected = live.iter().map(|&x| Some(if id == key { x } else if id == other { x + 7 } else { x * 3 }));
-                assert!(column.iter().copied().eq(expected), "case {case} field {id}");
+                let expected = live.iter().map(|&x| {
+                    Some(if id == key {
+                        x
+                    } else if id == other {
+                        x + 7
+                    } else {
+                        x * 3
+                    })
+                });
+                assert!(
+                    column.iter().copied().eq(expected),
+                    "case {case} field {id}"
+                );
             }
             for (f, fragment) in manifest.fragments.iter().zip(keys.chunks(size)) {
                 // A filter can exclude an entire fragment before its deletes
@@ -232,14 +321,26 @@ async fn random_tables() -> Result<()> {
                 let visible = fragment.iter().any(|&x| candidate(x) && x % modulus != 0);
                 let path = relative_deletion_file_path(f.id, f.deletion_file.as_ref().unwrap());
                 let reads = result.reads.get(&path).copied().unwrap_or(0);
-                assert!((usize::from(any)..=1).contains(&reads), "case {case} {path} read {reads} times");
+                assert!(
+                    (usize::from(any)..=1).contains(&reads),
+                    "case {case} {path} read {reads} times"
+                );
                 for file in &f.files {
-                    let wanted = file.fields.iter().any(|&id| project.contains(&id) || filter.is_some_and(|(k, _)| k == id));
+                    let wanted = file
+                        .fields
+                        .iter()
+                        .any(|&id| project.contains(&id) || filter.is_some_and(|(k, _)| k == id));
                     let path = format!("data/{}", file.path);
                     let opened = result.reads.contains_key(&path);
-                    let tested = file.fields.iter().any(|&id| filter.is_some_and(|(k, _)| k == id));
+                    let tested = file
+                        .fields
+                        .iter()
+                        .any(|&id| filter.is_some_and(|(k, _)| k == id));
                     assert!(!opened || wanted, "case {case} read unrelated {path}");
-                    assert!(opened || !(tested || visible && wanted), "case {case} skipped {path}");
+                    assert!(
+                        opened || !(tested || visible && wanted),
+                        "case {case} skipped {path}"
+                    );
                     totals[0] += 1;
                     totals[1] += u64::from(opened);
                 }
@@ -252,14 +353,28 @@ async fn random_tables() -> Result<()> {
         // Model a fragment predating the nullable column, keeping the actual files on disk.
         Arc::make_mut(&mut manifest.fragments)[0].files.pop();
         let result = scan(&root, &manifest, &[derived], None)?;
-        let expected = keys.iter().enumerate().filter(|(_, x)| **x % modulus != 0)
+        let expected = keys
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| **x % modulus != 0)
             .map(|(i, x)| (i >= size).then_some(x * 3));
         assert!(result.columns[0].iter().copied().eq(expected));
         let result = scan(&root, &manifest, &[key], Some((derived, 0)))?;
         let first = &manifest.fragments[0];
-        assert!(!result.reads.contains_key(&relative_deletion_file_path(first.id, first.deletion_file.as_ref().unwrap())));
-        assert!(!result.reads.contains_key(&format!("data/{}", first.files[0].path)));
-        let expected = keys[size..].iter().copied().filter(|x| x % modulus != 0).map(Some);
+        assert!(!result.reads.contains_key(&relative_deletion_file_path(
+            first.id,
+            first.deletion_file.as_ref().unwrap()
+        )));
+        assert!(
+            !result
+                .reads
+                .contains_key(&format!("data/{}", first.files[0].path))
+        );
+        let expected = keys[size..]
+            .iter()
+            .copied()
+            .filter(|x| x % modulus != 0)
+            .map(Some);
         assert!(result.columns[0].iter().copied().eq(expected));
     }
     eprintln!("{cases} tables [listed data, opened data, deletes, reads, bytes] {totals:?}");
@@ -278,13 +393,32 @@ async fn shared_footer_and_delete_across_batches() -> Result<()> {
     let result = scan(&root, &manifest, &[key, other], None)?;
     assert_eq!(result.reads[&deletion], 1);
     assert_eq!(result.reads.len(), 2);
-    assert!(result.columns[0].iter().copied().eq((1..100_000).step_by(2).map(Some)));
-    assert!(result.columns[1].iter().copied().eq((1..100_000).step_by(2).map(|x| Some(x + 7))));
-    eprintln!("two fields, one file: {} reads, {} bytes", result.reads.values().sum::<usize>(), result.bytes);
+    assert!(
+        result.columns[0]
+            .iter()
+            .copied()
+            .eq((1..100_000).step_by(2).map(Some))
+    );
+    assert!(
+        result.columns[1]
+            .iter()
+            .copied()
+            .eq((1..100_000).step_by(2).map(|x| Some(x + 7)))
+    );
+    eprintln!(
+        "two fields, one file: {} reads, {} bytes",
+        result.reads.values().sum::<usize>(),
+        result.bytes
+    );
     let empty = scan(&root, &manifest, &[added], Some((key, 100_000)))?;
     assert_eq!(empty.count, 0);
-    eprintln!("row rejection: {} files, {} deletes, {} reads, {} bytes", empty.reads.len(),
-        empty.reads.get(&deletion).copied().unwrap_or(0), empty.reads.values().sum::<usize>(), empty.bytes);
+    eprintln!(
+        "row rejection: {} files, {} deletes, {} reads, {} bytes",
+        empty.reads.len(),
+        empty.reads.get(&deletion).copied().unwrap_or(0),
+        empty.reads.values().sum::<usize>(),
+        empty.bytes
+    );
     // An inconsistent deletion count is visible only when the cell is needed.
     let mut missing = manifest;
     let first = &mut Arc::make_mut(&mut missing.fragments)[0];
@@ -305,18 +439,28 @@ async fn nullability_changes_without_rewriting_data() -> Result<()> {
     let batch = RecordBatch::try_from_iter_with_nullable([
         ("required", values(), false),
         ("optional", values(), true),
-        ("empty", Arc::new(Input::from(vec![None; 3])) as ArrayRef, true),
+        (
+            "empty",
+            Arc::new(Input::from(vec![None; 3])) as ArrayRef,
+            true,
+        ),
     ])?;
     let schema = batch.schema();
     let mut dataset = Dataset::write(
         RecordBatchIterator::new([Ok(batch)], schema),
         root.to_str().unwrap(),
-        Some(WriteParams { data_storage_version: Some(LanceFileVersion::V2_1), ..Default::default() }),
-    ).await?;
-    dataset.alter_columns(&[
-        ColumnAlteration::new("required".into()).set_nullable(true),
-        ColumnAlteration::new("optional".into()).set_nullable(false),
-    ]).await?;
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        }),
+    )
+    .await?;
+    dataset
+        .alter_columns(&[
+            ColumnAlteration::new("required".into()).set_nullable(true),
+            ColumnAlteration::new("optional".into()).set_nullable(false),
+        ])
+        .await?;
     fs::create_dir_all(root.join("_deletions"))?;
     let manifest = dataset.manifest();
     let [required, optional, empty] = std::array::from_fn(|i| manifest.schema.fields[i].id);
@@ -345,10 +489,10 @@ async fn manifest_columns_share_one_tail_read() -> Result<()> {
     Ok(())
 }
 
-#[path = "../../scandal-next/tests/support/image.rs"]
-mod image;
 #[path = "../../scandal-next/tests/support/aggregate.rs"]
 mod aggregate;
+#[path = "../../scandal-next/tests/support/image.rs"]
+mod image;
 use scandal::plan::{AggRequest, IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
@@ -360,11 +504,25 @@ async fn exact_renamed_column_after_deletes() -> Result<()> {
     let manifest = write(root, &[2, 3, 8, 5, 5, 5], 3, 2).await?;
     let session = new_scan_session();
     let (table, paths) = listing(root, &manifest, &session)?;
-    let files = paths.iter().map(|p| fs::read(root.join(p))).collect::<std::io::Result<Vec<_>>>()?;
+    let files = paths
+        .iter()
+        .map(|p| fs::read(root.join(p)))
+        .collect::<std::io::Result<Vec<_>>>()?;
     let input = table.column(1)?.bind(table.plan.dtype())?;
-    let requests = [Min.bind(Default::default()), Max.bind(Default::default()), IntegerSum.bind(SumWidth::Wide)]
-        .map(|func| AggRequest::expr(input.clone(), func));
-    let (actual, _) = image::reduce(table.plan.clone(), &session, &files, |i| paths[i].as_bytes().to_vec(), requests.clone().into(), None);
+    let requests = [
+        Min.bind(Default::default()),
+        Max.bind(Default::default()),
+        IntegerSum.bind(SumWidth::Wide),
+    ]
+    .map(|func| AggRequest::expr(input.clone(), func));
+    let (actual, _) = image::reduce(
+        table.plan.clone(),
+        &session,
+        &files,
+        |i| paths[i].as_bytes().to_vec(),
+        requests.clone().into(),
+        None,
+    );
     let (v, _) = aggregate::reduce(table.plan, &session, &files, requests.into(), None, None);
     assert_eq!(actual, v);
     assert_eq!(v[..2], [3i64.into(), 5i64.into()]);
@@ -386,13 +544,40 @@ async fn shares_match_source() -> Result<()> {
         // The last field of the first fragment is absent.
         Arc::make_mut(&mut manifest.fragments)[0].files.pop();
         let (table, paths) = listing(&root, &manifest, &session)?;
-        let files = paths.iter().map(|path| Ok((scandal_next::plan::Object { name: path.clone().into_bytes(), revision: vec![] }, fs::read(root.join(path))?)))
+        let files = paths
+            .iter()
+            .map(|path| {
+                Ok((
+                    scandal_next::plan::Object {
+                        name: path.clone().into_bytes(),
+                        revision: vec![],
+                    },
+                    fs::read(root.join(path))?,
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
-        shares::check(|| Arc::clone(&table.plan), &files, &session, "key_id", &[0, 1, 2],
-        keys.iter().enumerate().filter(|(_,k)| **k % modulus != 0).map(|(i,&k)| {
-            let at = (i / 3000) as u64 * scandal_next::plan::Directory::STRIDE + (i % 3000) as u64;
-            (at, vec![k.into(),(k+7).into(),(i >= 3000).then_some(k*3).into()])
-        }));
+        shares::check(
+            || Arc::clone(&table.plan),
+            &files,
+            &session,
+            "key_id",
+            &[0, 1, 2],
+            keys.iter()
+                .enumerate()
+                .filter(|(_, k)| **k % modulus != 0)
+                .map(|(i, &k)| {
+                    let at = (i / 3000) as u64 * scandal_next::plan::Directory::STRIDE
+                        + (i % 3000) as u64;
+                    (
+                        at,
+                        vec![
+                            k.into(),
+                            (k + 7).into(),
+                            (i >= 3000).then_some(k * 3).into(),
+                        ],
+                    )
+                }),
+        );
     }
     Ok(())
 }

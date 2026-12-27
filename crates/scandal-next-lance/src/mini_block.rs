@@ -2,13 +2,16 @@
 //! holds the size of each. Values may be indices into a dictionary of the page.
 
 use std::sync::Arc;
+use vortex_error::VortexExpect;
 
 use lance_encoding::buffer::LanceBuffer;
-use lance_encoding::compression::{BlockDecompressor, DecompressionStrategy, DefaultDecompressionStrategy, MiniBlockDecompressor};
+use lance_encoding::compression::{
+    BlockDecompressor, DecompressionStrategy, DefaultDecompressionStrategy, MiniBlockDecompressor,
+};
 use lance_encoding::data::{DataBlock, DataBlockBuilder};
 use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::MiniBlockLayout;
-use scandal_next::plan::{Bound, Cell, Codec, Leaf, Opening, ColumnPlan as Plan, Run, Span, Step};
+use scandal_next::plan::{Bound, Cell, Codec, ColumnPlan as Plan, Leaf, Opening, Run, Span, Step};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -21,6 +24,16 @@ use crate::values::{Validity, array, coded, levels};
 
 const ALIGN: usize = 8;
 
+type ChunkLayout = (
+    Arc<Decoder>,
+    Cell<Index>,
+    Span,
+    Option<Cell<ArrayRef>>,
+    Option<PType>,
+);
+
+type DecodedChunk = (Vec<LanceBuffer>, Option<Vec<u16>>, Option<Vec<u16>>);
+
 /// Where each chunk ends, in rows and in bytes.
 struct Index(Vec<(u64, u64)>);
 
@@ -29,23 +42,49 @@ impl Index {
     /// of its rows. The last chunk has the rows that remain.
     fn parse(words: &[u8], large: bool, rows: u64, len: u64) -> VortexResult<Self> {
         let words: Vec<u32> = if large {
-            words.as_chunks().0.iter().map(|&word| u32::from_le_bytes(word)).collect()
+            words
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&word| u32::from_le_bytes(word))
+                .collect()
         } else {
-            words.as_chunks().0.iter().map(|&word| u16::from_le_bytes(word).into()).collect()
+            words
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&word| u16::from_le_bytes(word).into())
+                .collect()
         };
         let (mut ends, mut at) = (Vec::with_capacity(words.len()), (0, 0));
         for (i, word) in words.iter().enumerate() {
             let last = i + 1 == words.len();
             vortex_ensure!(last || word & 15 != 0, "a Lance chunk without rows");
-            at = (if last { rows } else { at.0 + (1 << (word & 15)) }, at.1 + (u64::from(word >> 4) + 1) * ALIGN as u64);
-            vortex_ensure!(at.0 <= rows && at.1 <= len, "Lance chunk {i} ends after its page");
+            at = (
+                if last {
+                    rows
+                } else {
+                    at.0 + (1 << (word & 15))
+                },
+                at.1 + (u64::from(word >> 4) + 1) * ALIGN as u64,
+            );
+            vortex_ensure!(
+                at.0 <= rows && at.1 <= len,
+                "Lance chunk {i} ends after its page"
+            );
             ends.push(at);
         }
-        vortex_ensure!(at.0 == rows, "Lance chunks of {} rows in a page of {rows}", at.0);
+        vortex_ensure!(
+            at.0 == rows,
+            "Lance chunks of {} rows in a page of {rows}",
+            at.0
+        );
         Ok(Self(ends))
     }
 
-    fn start(&self, chunk: usize) -> (u64, u64) { chunk.checked_sub(1).map_or((0, 0), |prev| self.0[prev]) }
+    fn start(&self, chunk: usize) -> (u64, u64) {
+        chunk.checked_sub(1).map_or((0, 0), |prev| self.0[prev])
+    }
 }
 
 /// Of one page.
@@ -60,18 +99,26 @@ struct Decoder {
 
 impl Decoder {
     /// A header with the number of levels and the size of each buffer, then the buffers. All are aligned.
-    fn split(&self, chunk: &LanceBuffer) -> VortexResult<(Vec<LanceBuffer>, Option<Vec<u16>>, Option<Vec<u16>>)> {
+    fn split(&self, chunk: &LanceBuffer) -> VortexResult<DecodedChunk> {
         let mut at = 0;
         let mut word = |large: bool| {
             let width = if large { 4 } else { 2 };
-            let word = chunk.get(at..at + width).ok_or_else(|| vortex_err!("a truncated Lance chunk"))?;
+            let word = chunk
+                .get(at..at + width)
+                .ok_or_else(|| vortex_err!("a truncated Lance chunk"))?;
             at += width;
-            VortexResult::Ok(word.iter().rev().fold(0, |sum, &byte| sum << 8 | usize::from(byte)))
+            VortexResult::Ok(
+                word.iter()
+                    .rev()
+                    .fold(0, |sum, &byte| sum << 8 | usize::from(byte)),
+            )
         };
         let count = word(false)? as u64;
         let rep = self.repetition.as_ref().map(|_| word(false)).transpose()?;
         let nulls = self.levels.as_ref().map(|_| word(false)).transpose()?;
-        let sizes = (0..self.buffers).map(|_| word(self.large)).collect::<VortexResult<Vec<_>>>()?;
+        let sizes = (0..self.buffers)
+            .map(|_| word(self.large))
+            .collect::<VortexResult<Vec<_>>>()?;
         let mut next = |len: usize| {
             let start = at.next_multiple_of(ALIGN);
             vortex_ensure!(start + len <= chunk.len(), "a truncated Lance chunk");
@@ -80,17 +127,34 @@ impl Decoder {
         };
         let rep = rep.map(&mut next).transpose()?;
         let nulls = nulls.map(&mut next).transpose()?;
-        let buffers = sizes.into_iter().map(next).collect::<VortexResult<Vec<_>>>()?;
+        let buffers = sizes
+            .into_iter()
+            .map(next)
+            .collect::<VortexResult<Vec<_>>>()?;
         let stream = |encoding: &Option<Box<dyn BlockDecompressor>>, bytes| {
-            encoding.as_ref().zip(bytes).map(|(codec, bytes)| levels(&**codec, bytes, count)).transpose()
+            encoding
+                .as_ref()
+                .zip(bytes)
+                .map(|(codec, bytes)| levels(&**codec, bytes, count))
+                .transpose()
         };
-        Ok((buffers, stream(&self.repetition, rep)?, stream(&self.levels, nulls)?))
+        Ok((
+            buffers,
+            stream(&self.repetition, rep)?,
+            stream(&self.levels, nulls)?,
+        ))
     }
 
     fn chunk(&self, chunk: &LanceBuffer, rows: u64) -> VortexResult<(DataBlock, Option<Vec<u16>>)> {
         let (buffers, _, nulls) = self.split(chunk)?;
-        vortex_ensure!(nulls.as_ref().is_none_or(|v| v.len() as u64 == rows), "wrong Lance level count");
-        Ok((self.values.decompress(buffers, rows).map_err(external)?, nulls))
+        vortex_ensure!(
+            nulls.as_ref().is_none_or(|v| v.len() as u64 == rows),
+            "wrong Lance level count"
+        );
+        Ok((
+            self.values.decompress(buffers, rows).map_err(external)?,
+            nulls,
+        ))
     }
 }
 
@@ -103,28 +167,61 @@ struct Chunks {
     runs: Option<(Arc<Index>, Vec<usize>)>,
 }
 
-struct Block { bytes: LanceBuffer, index: Arc<Index>, first: usize, end: usize }
+struct Block {
+    bytes: LanceBuffer,
+    index: Arc<Index>,
+    first: usize,
+    end: usize,
+}
 
 impl Codec for Chunks {
     type Inputs = (Span, Option<Cell<Index>>);
     type Opened = Block;
     fn dtype(&self) -> DType {
-        if let Some(ptype) = self.codes { DType::Primitive(ptype, self.pages.dtype.nullability()) } else { self.pages.dtype.clone() }
+        if let Some(ptype) = self.codes {
+            DType::Primitive(ptype, self.pages.dtype.nullability())
+        } else {
+            self.pages.dtype.clone()
+        }
     }
 
-    fn open(&self, part: u32, (data, index): Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
+    fn open(
+        &self,
+        part: u32,
+        (data, index): Bound<'_, Self::Inputs>,
+    ) -> VortexResult<Opening<Self>> {
         let part = part as usize;
         let (index, first, end) = match &self.runs {
-            Some((index, ends)) => (Arc::clone(index), part.checked_sub(1).map_or(0, |prev| ends[prev]), ends[part]),
-            None => { let index = index.ok_or_else(|| vortex_err!("missing chunk index"))?; let end = index.0.len(); (index, 0, end) }
+            Some((index, ends)) => (
+                Arc::clone(index),
+                part.checked_sub(1).map_or(0, |prev| ends[prev]),
+                ends[part],
+            ),
+            None => {
+                let index = index.ok_or_else(|| vortex_err!("missing chunk index"))?;
+                let end = index.0.len();
+                (index, 0, end)
+            }
         };
         let bytes = LanceBuffer::from_bytes(data.clone().into_bytes(), 1);
         let weight = bytes.len();
-        Ok(Step::Ready(Block { bytes, index, first, end }, weight))
+        Ok(Step::Ready(
+            Block {
+                bytes,
+                index,
+                first,
+                end,
+            },
+            weight,
+        ))
     }
 
     fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let estimate = run.iter().map(|piece| piece.opened.bytes.len()).sum::<usize>() * 2;
+        let estimate = run
+            .iter()
+            .map(|piece| piece.opened.bytes.len())
+            .sum::<usize>()
+            * 2;
         let mut out = DataBlockBuilder::with_capacity_estimate(estimate as u64);
         let (mut validity, mut keep, mut rows) = (Validity::default(), vec![], 0);
         for piece in run.iter() {
@@ -133,22 +230,32 @@ impl Codec for Chunks {
             let wanted = base + piece.rows.start..base + piece.rows.end;
             let chunks = &block.index.0[..block.end];
             // Only chunks that hold a selected row are decompressed.
-            for chunk in block.first.max(chunks.partition_point(|end| end.0 <= wanted.start))..block.end {
-                let ((start, at), (end, to)) = (block.index.start(chunk), chunks[chunk]);
+            let first = block
+                .first
+                .max(chunks.partition_point(|end| end.0 <= wanted.start));
+            for (chunk, &(end, to)) in chunks.iter().enumerate().skip(first) {
+                let (start, at) = block.index.start(chunk);
                 if start >= wanted.end {
                     break;
                 }
                 let covered = start.max(wanted.start)..end.min(wanted.end);
-                let mask = piece.mask.slice((covered.start - wanted.start) as usize..(covered.end - wanted.start) as usize);
+                let mask = piece.mask.slice(
+                    usize::try_from(covered.start - wanted.start)?
+                        ..usize::try_from(covered.end - wanted.start)?,
+                );
                 if mask.all_false() {
                     continue;
                 }
-                let bytes = block.bytes.slice_with_length((at - from) as usize, (to - at) as usize);
+                let bytes = block
+                    .bytes
+                    .slice_with_length(usize::try_from(at - from)?, usize::try_from(to - at)?);
                 let (values, nulls) = self.decoder.chunk(&bytes, end - start)?;
                 let inside = covered.start - start..covered.end - start;
                 out.append(&values, inside.clone()).map_err(external)?;
                 match nulls {
-                    Some(nulls) => validity.levels(&nulls[inside.start as usize..inside.end as usize]),
+                    Some(nulls) => validity.levels(
+                        &nulls[usize::try_from(inside.start)?..usize::try_from(inside.end)?],
+                    ),
                     None => validity.valid(mask.len()),
                 }
                 rows += mask.len();
@@ -160,10 +267,27 @@ impl Codec for Chunks {
         }
         let (keep, nulls) = (Mask::concat(keep.iter())?, validity.finish());
         if self.codes.is_some() {
-            return coded(out.finish(), rows, nulls, keep, &self.pages.field, &self.pages.session);
+            return coded(
+                out.finish(),
+                rows,
+                nulls,
+                keep,
+                &self.pages.field,
+                &self.pages.session,
+            );
         }
-        let array = array(out.finish(), &self.pages.field, rows, nulls, &self.pages.session)?;
-        if keep.all_true() { Ok(array) } else { array.filter(keep) }
+        let array = array(
+            out.finish(),
+            &self.pages.field,
+            rows,
+            nulls,
+            &self.pages.session,
+        )?;
+        if keep.all_true() {
+            Ok(array)
+        } else {
+            array.filter(keep)
+        }
     }
 }
 
@@ -171,7 +295,12 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
     check_flat(&layout.layers)?;
     let rows = page.num_rows;
     let (decoder, index, data, dictionary, codes) = setup(pages, page, layout, rows)?;
-    let codec = Arc::new(Chunks { codes, pages: pages.clone(), decoder: Arc::clone(&decoder), runs: None });
+    let codec = Arc::new(Chunks {
+        codes,
+        pages: pages.clone(),
+        decoder: Arc::clone(&decoder),
+        runs: None,
+    });
     let whole = codec.leaf(0, (data, Some(index.clone())));
     let dtype = codec.dtype();
     let output = pages.dtype.clone();
@@ -179,9 +308,17 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
     let refine = Cell::read(index, move |index| {
         let runs = Leaf::runs(index.0.iter().copied());
         let row_ends: Arc<[u64]> = runs.iter().map(|run| run.0).collect();
-        let ends = row_ends.iter().map(|&row| index.0.partition_point(|end| end.0 < row) + 1).collect();
+        let ends = row_ends
+            .iter()
+            .map(|&row| index.0.partition_point(|end| end.0 < row) + 1)
+            .collect();
         let weight = runs.len() * 24;
-        let codec = Arc::new(Chunks { codes, pages: pages.clone(), decoder: Arc::clone(&decoder), runs: Some((index, ends)) });
+        let codec = Arc::new(Chunks {
+            codes,
+            pages: pages.clone(),
+            decoder: Arc::clone(&decoder),
+            runs: Some((index, ends)),
+        });
         let children = move |i: usize| {
             let (start, end) = (i.checked_sub(1).map_or((0, 0), |prev| runs[prev]), runs[i]);
             let bytes = part(data, start.1..end.1)?;
@@ -189,24 +326,53 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
             let rows = end.0 - start.0;
             Ok(Arc::new(Plan::leaf(rows, leaf)))
         };
-        Ok(Step::Ready(Arc::new(Plan::lazy(dtype.clone(), row_ends, children)?), weight))
+        Ok(Step::Ready(
+            Arc::new(Plan::lazy(dtype.clone(), row_ends, children)?),
+            weight,
+        ))
     });
     let plan = Plan::leaf(rows, whole).with_refine(refine)?;
     match dictionary {
-        Some(values) => Plan::dict(Arc::new(plan), Arc::new(Plan::array(layout.num_dictionary_items, output, values, |a| Ok(a.as_ref().clone())))),
+        Some(values) => Plan::dict(
+            Arc::new(plan),
+            Arc::new(Plan::array(
+                layout.num_dictionary_items,
+                output,
+                values,
+                |a| Ok(a.as_ref().clone()),
+            )),
+        ),
         None => Ok(plan),
     }
 }
 
-fn setup(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout, rows: u64)
-    -> VortexResult<(Arc<Decoder>, Cell<Index>, Span, Option<Cell<ArrayRef>>, Option<PType>)> {
+fn setup(
+    pages: &Pages,
+    page: &PageInfo,
+    layout: &MiniBlockLayout,
+    rows: u64,
+) -> VortexResult<ChunkLayout> {
     let large = layout.has_large_chunk;
     let strategy = DefaultDecompressionStrategy::default();
-    let Some(encoding) = &layout.value_compression else { vortex_bail!("a Lance page without an encoding") };
+    let Some(encoding) = &layout.value_compression else {
+        vortex_bail!("a Lance page without an encoding")
+    };
     let decoder = Arc::new(Decoder {
-        repetition: layout.rep_compression.as_ref().map(|encoding| strategy.create_block_decompressor(encoding)).transpose().map_err(external)?,
-        levels: layout.def_compression.as_ref().map(|encoding| strategy.create_block_decompressor(encoding)).transpose().map_err(external)?,
-        values: strategy.create_miniblock_decompressor(encoding, &strategy).map_err(external)?,
+        repetition: layout
+            .rep_compression
+            .as_ref()
+            .map(|encoding| strategy.create_block_decompressor(encoding))
+            .transpose()
+            .map_err(external)?,
+        levels: layout
+            .def_compression
+            .as_ref()
+            .map(|encoding| strategy.create_block_decompressor(encoding))
+            .transpose()
+            .map_err(external)?,
+        values: strategy
+            .create_miniblock_decompressor(encoding, &strategy)
+            .map_err(external)?,
         buffers: usize::try_from(layout.num_buffers)?,
         large,
     });
@@ -216,16 +382,34 @@ fn setup(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout, rows: u64)
         let weight = index.0.len() * 16;
         Ok(Step::Ready(index, weight))
     });
-    let dictionary = layout.dictionary.as_ref().map(|encoding| {
-        let decompressor = strategy.create_block_decompressor(encoding).map_err(external)?;
-        let (items, pages) = (layout.num_dictionary_items, pages.clone());
-        VortexResult::Ok(Cell::read(pages.buffer(page, 2)?, move |data| {
-            let block = decompressor.decompress(Some(LanceBuffer::from_bytes(data.clone().into_bytes(), 64)), items).map_err(external)?;
-            let values = array(block, &pages.field, usize::try_from(items)?, None, &pages.session)?;
-            let weight = values.nbytes() as usize;
-            Ok(Step::Ready(values, weight))
-        }))
-    }).transpose()?;
+    let dictionary = layout
+        .dictionary
+        .as_ref()
+        .map(|encoding| {
+            let decompressor = strategy
+                .create_block_decompressor(encoding)
+                .map_err(external)?;
+            let (items, pages) = (layout.num_dictionary_items, pages.clone());
+            VortexResult::Ok(Cell::read(pages.buffer(page, 2)?, move |data| {
+                let block = decompressor
+                    .decompress(
+                        Some(LanceBuffer::from_bytes(data.clone().into_bytes(), 64)),
+                        items,
+                    )
+                    .map_err(external)?;
+                let values = array(
+                    block,
+                    &pages.field,
+                    usize::try_from(items)?,
+                    None,
+                    &pages.session,
+                )?;
+                let weight =
+                    usize::try_from(values.nbytes()).vortex_expect("buffer fits the address space");
+                Ok(Step::Ready(values, weight))
+            }))
+        })
+        .transpose()?;
 
     let codes = if dictionary.is_some() {
         // Eight values occupy as many bytes as there are bits in one index.
@@ -236,11 +420,17 @@ fn setup(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout, rows: u64)
             Some(64) => PType::U64,
             bits => vortex_bail!("unsupported Lance dictionary index width {bits:?}"),
         })
-    } else { None };
+    } else {
+        None
+    };
     Ok((decoder, index, data, dictionary, codes))
 }
 
-pub(crate) fn nested(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> VortexResult<Cell<Parts>> {
+pub(crate) fn nested(
+    pages: &Pages,
+    page: &PageInfo,
+    layout: &MiniBlockLayout,
+) -> VortexResult<Cell<Parts>> {
     let (rows, items) = (page.num_rows, layout.num_items);
     let mut required = pages.clone();
     required.dtype = pages.dtype.as_nonnullable();
@@ -252,30 +442,77 @@ pub(crate) fn nested(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -
     Ok(Cell::read((index, data), move |(index, bytes)| {
         let block = LanceBuffer::from_bytes(bytes.clone().into_bytes(), 1);
         let (mut rep, mut def, mut chunks) = (Vec::new(), Vec::new(), Vec::new());
-        let ty = codes.map(|p| DType::Primitive(p, false.into())).unwrap_or_else(|| required.dtype.clone());
+        let ty = codes
+            .map(|p| DType::Primitive(p, false.into()))
+            .unwrap_or_else(|| required.dtype.clone());
         for (i, &(end, to)) in index.0.iter().enumerate() {
             let (start, at) = index.start(i);
             let count = end - start;
-            let (buffers, repetition, definition) = decoder.split(&block.slice_with_length(at as usize, (to-at) as usize))?;
-            if let Some(v) = repetition { rep.extend(v) }
-            if let Some(v) = definition { def.extend(v) }
-            let decoder = decoder.clone();
+            let (buffers, repetition, definition) = decoder
+                .split(&block.slice_with_length(usize::try_from(at)?, usize::try_from(to - at)?))?;
+            if let Some(v) = repetition {
+                rep.extend(v)
+            }
+            if let Some(v) = definition {
+                def.extend(v)
+            }
+            let decoder = Arc::clone(&decoder);
             let required = required.clone();
-            chunks.push(Plan::array(count, ty.clone(), Vec::<Span>::new(), move |_| {
-                let buffers = buffers.iter().map(|b| b.slice_with_length(0, b.len())).collect();
-                let values = decoder.values.decompress(buffers, count).map_err(external)?;
-                if codes.is_some() {
-                    coded(values, count as usize, None, Mask::new_true(count as usize), &required.field, &required.session)
-                } else {
-                    array(values, &required.field, count as usize, None, &required.session)
-                }
-            }));
+            chunks.push(Plan::array(
+                count,
+                ty.clone(),
+                Vec::<Span>::new(),
+                move |_| {
+                    let buffers = buffers
+                        .iter()
+                        .map(|b| b.slice_with_length(0, b.len()))
+                        .collect();
+                    let values = decoder
+                        .values
+                        .decompress(buffers, count)
+                        .map_err(external)?;
+                    if codes.is_some() {
+                        coded(
+                            values,
+                            usize::try_from(count)?,
+                            None,
+                            Mask::new_true(usize::try_from(count)?),
+                            &required.field,
+                            &required.session,
+                        )
+                    } else {
+                        array(
+                            values,
+                            &required.field,
+                            usize::try_from(count)?,
+                            None,
+                            &required.session,
+                        )
+                    }
+                },
+            ));
         }
         let table = dictionary.as_ref().map(|dict| {
-            Arc::new(Plan::array(entries, required.dtype.clone(), dict.clone(), |a| Ok(a.as_ref().clone())))
+            Arc::new(Plan::array(
+                entries,
+                required.dtype.clone(),
+                dict.clone(),
+                |a| Ok(a.as_ref().clone()),
+            ))
         });
         let levels = |v: Vec<u16>| (!v.is_empty()).then_some(v);
-        let parts = Parts::new(&pages, rows, &layers, levels(rep), levels(def), chunks, table)?;
-        Ok(Step::Ready(parts, bytes.len() + (rows as usize + 1)*8 + items as usize))
+        let parts = Parts::new(
+            &pages,
+            rows,
+            &layers,
+            levels(rep),
+            levels(def),
+            chunks,
+            table,
+        )?;
+        Ok(Step::Ready(
+            parts,
+            bytes.len() + (usize::try_from(rows)? + 1) * 8 + usize::try_from(items)?,
+        ))
     }))
 }

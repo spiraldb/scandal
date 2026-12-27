@@ -34,7 +34,11 @@ fn pushed_sum_requires_the_original_physical_schema() -> VortexResult<()> {
 
     for (original, replacement) in [(PType::I64, PType::F64), (PType::F64, PType::I64)] {
         let mut source = bind(["a", "b"], original)?;
-        let sum = Measure { kind: "sum".into(), column: Some(0), expr: None };
+        let sum = Measure {
+            kind: "sum".into(),
+            column: Some(0),
+            expr: None,
+        };
         assert!(Reduction::new(&source, vec![], vec![sum], None)?.bind(&mut source)?);
         let bytes = serialize(&source)?;
         deserialize(&mut bind(["a", "b"], original)?, &bytes, &[])?;

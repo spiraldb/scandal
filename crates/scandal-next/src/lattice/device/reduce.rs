@@ -1,96 +1,157 @@
 //! Handoff, grouped pieces and retirement of the last page user.
 use super::*;
-use vortex_array::{arrays::{ExtensionArray,PrimitiveArray,extension::ExtensionArrayExt},dtype::NativePType,match_each_native_ptype};
+use vortex_array::{
+    arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt},
+    dtype::NativePType,
+    match_each_native_ptype,
+};
 use vortex_mask::Mask;
 
 impl File {
-    pub(super) fn pieces(&self,d:&Device,n:u64) -> u64 {
+    pub(super) fn pieces(&self, d: &Device, n: u64) -> u64 {
         match d.lattice.query.aggregate() {
-            Some(Output::Aggregate { keys,.. }) if !keys.is_empty() => {
+            Some(Output::Aggregate { keys, .. }) if !keys.is_empty() => {
                 // 10. Each extra partial buys a shorter critical path, but also one more
                 // handoff. The first wave measures both with one piece per seat.
                 let seats = (d.workers as u64).min(n).max(1);
-                let rate = d.lattice.rates.load().filter(Goal::Groups,0).0;
+                let rate = d.lattice.rates.load().filter(Goal::Groups, 0).0;
                 let ready = d.scan.stock() as f64 * d.cover().0 as f64 / d.workers as f64;
-                let Some(ns) = rate else { return if d.scan.stock()>=d.workers {1} else {seats} };
+                let Some(ns) = rate else {
+                    return if d.scan.stock() >= d.workers {
+                        1
+                    } else {
+                        seats
+                    };
+                };
                 let work = n as f64 * ns;
                 let handoff = d.host.load(Relaxed) as f64;
-                (2..=seats).find(|&k| {
-                    let left = work / (k-1) as f64;
-                    left <= ready.max(work / k as f64) + handoff
-                })
-                    .map_or(seats,|k|k-1)
-            },
+                (2..=seats)
+                    .find(|&k| {
+                        let left = work / (k - 1) as f64;
+                        left <= ready.max(work / k as f64) + handoff
+                    })
+                    .map_or(seats, |k| k - 1)
+            }
             _ => 1,
         }
     }
-    pub(super) fn reduce(&self,d:&Device,seat:&mut Seat,now:&dyn Fn()->u64,index:usize,i:usize,count:usize) -> VortexResult<()> {
-        let (lattice,cols,begin) = (&d.lattice,&self.cols,now());
+    pub(super) fn reduce(
+        &self,
+        d: &Device,
+        seat: &mut Seat,
+        now: &dyn Fn() -> u64,
+        index: usize,
+        i: usize,
+        count: usize,
+    ) -> VortexResult<()> {
+        let (lattice, cols, begin) = (&d.lattice, &self.cols, now());
         let live = self.strip(index).state.lock().0.clone();
         if !live.is_empty() {
-            let (input,out) = lattice.query.projection.as_ref().unwrap();
+            let (input, out) = lattice.query.projection.as_ref().unwrap();
             let rows = if let Some(first) = lattice.fetch {
                 // A heap can be empty or loose. Grow what it gets by what it
                 // had, a share for each seat. The rest waits for its answer.
                 let had = lattice.rates.load().rows(Goal::Emit(0));
-                let rows = self.best(lattice,&live,first.max(had.div_ceil(d.workers as u64)))?;
+                let rows = self.best(lattice, &live, first.max(had.div_ceil(d.workers as u64)))?;
                 self.strip(index).state.lock().0 = live.difference(&rows);
                 *self.strip(index).ahead.lock() = None;
-                seat.2.push((Goal::Emit(0),rows.len(),0,0));
+                seat.2.push((Goal::Emit(0), rows.len(), 0, 0));
                 rows
-            } else if count==1 { live } else {
-                let cut = |k:usize| (k as u128 * live.len() as u128 / count as u128) as u64;
-                live.delivery_prefix(cut(i+1),false).difference(&live.delivery_prefix(cut(i),false))
+            } else if count == 1 {
+                live
+            } else {
+                let cut = |k: usize| (k as u128 * live.len() as u128 / count as u128) as u64;
+                live.delivery_prefix(cut(i + 1), false)
+                    .difference(&live.delivery_prefix(cut(i), false))
             };
             let span = rows.bounds().unwrap();
             let mut inputs = Vec::new();
-            let batch = input.build(rows.len() as usize,|col|planning::select(&cols[col],&span,&rows,|held| {
-                if !matches!(out,Output::Aggregate { .. }) { inputs.extend_from_slice(held); }
-            }))?;
-            let emit = |start,rows,array| d.enqueue(start,rows,array,&inputs);
+            let batch = input.build(rows.len() as usize, |col| {
+                planning::select(&cols[col], &span, &rows, |held| {
+                    if !matches!(out, Output::Aggregate { .. }) {
+                        inputs.extend_from_slice(held);
+                    }
+                })
+            })?;
+            let emit = |start, rows, array| d.enqueue(start, rows, array, &inputs);
             let mut ctx = lattice.ctx.clone();
             match out {
-                Output::Aggregate { keys,requests,.. } if keys.is_empty() => {
+                Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
                     // Reserve the batch when it first has rows. At the end a zero
                     // sequence then proves that even undrained seats are empty.
-                    let (_,acc) = match &mut seat.0 {
+                    let (_, acc) = match &mut seat.0 {
                         Some(state) => state,
-                        slot => slot.insert((d.sequence.fetch_add(1,Relaxed),AccumulatorSet::try_new(requests)?)),
+                        slot => slot.insert((
+                            d.sequence.fetch_add(1, Relaxed),
+                            AccumulatorSet::try_new(requests)?,
+                        )),
                     };
-                    acc.accumulate_batch(&batch,&mut ctx)?;
+                    acc.accumulate_batch(&batch, &mut ctx)?;
                     lattice.publish_extrema(acc);
                 }
-                Output::Aggregate { keys,requests,.. } => {
+                Output::Aggregate { keys, requests, .. } => {
                     let started = now();
-                    let array = eval_grouped_partials(&batch,keys,requests,&mut seat.1,&mut ctx)?;
+                    let array =
+                        eval_grouped_partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
                     let elapsed = now().saturating_sub(started);
-                    d.records.group(array.len(),elapsed);
-                    seat.2.push((Goal::Groups,rows.len(),0,elapsed));
-                    emit(self.base+span.start,RowSet::empty(),array);
+                    d.records.group(array.len(), elapsed);
+                    seat.2.push((Goal::Groups, rows.len(), 0, elapsed));
+                    emit(self.base + span.start, RowSet::empty(), array);
                 }
                 Output::Project(expr) => {
-                    let expr = lattice.membership.as_ref().map_or(expr,|m|&m.residual);
-                    let array = crate::recipes::apply(&batch,expr,&mut ctx)?;
+                    let expr = lattice.membership.as_ref().map_or(expr, |m| &m.residual);
+                    let array = crate::recipes::apply(&batch, expr, &mut ctx)?;
                     let rows = rows.shifted_forward(self.base)?;
                     for start in (0..array.len()).step_by(lattice.batch as usize) {
-                        let end = start.saturating_add(lattice.batch as usize).min(array.len());
-                        let slice = if end-start==array.len() { array.clone() } else { array.slice(start..end)? };
-                        let positions = rows.delivery_prefix(end as u64,false).difference(&rows.delivery_prefix(start as u64,false));
+                        let end = start
+                            .saturating_add(lattice.batch as usize)
+                            .min(array.len());
+                        let slice = if end - start == array.len() {
+                            array.clone()
+                        } else {
+                            array.slice(start..end)?
+                        };
+                        let positions = rows
+                            .delivery_prefix(end as u64, false)
+                            .difference(&rows.delivery_prefix(start as u64, false));
                         let at = positions.bounds().unwrap().start;
-                        emit(at,positions,slice);
+                        emit(at, positions, slice);
                     }
-                    if array.len() as u64>lattice.batch { (d.notify)() }
+                    if array.len() as u64 > lattice.batch {
+                        (d.notify)()
+                    }
                 }
                 // The last row before a limit may put out more than is left of it.
-                Output::Unnest(program) => if let Some(mut array) = program.unnest_decoded(batch,&RowSet::from_range(0..rows.len()),&mut ctx)? {
-                    if d.prefix && self.base+self.strip(index).decision.rows.end==d.until.load(Acquire) {
-                        array = array.slice(0..array.len().min(d.tail.load(Acquire) as usize))?;
+                Output::Unnest(program) => {
+                    if let Some(mut array) = program.unnest_decoded(
+                        batch,
+                        &RowSet::from_range(0..rows.len()),
+                        &mut ctx,
+                    )? {
+                        if d.prefix
+                            && self.base + self.strip(index).decision.rows.end
+                                == d.until.load(Acquire)
+                        {
+                            array =
+                                array.slice(0..array.len().min(d.tail.load(Acquire) as usize))?;
+                        }
+                        for start in (0..array.len()).step_by(lattice.batch as usize) {
+                            emit(
+                                self.base + span.start,
+                                RowSet::empty(),
+                                array.slice(
+                                    start
+                                        ..array
+                                            .len()
+                                            .min(start.saturating_add(lattice.batch as usize)),
+                                )?,
+                            );
+                        }
+                        if array.len() as u64 > lattice.batch {
+                            (d.notify)()
+                        }
                     }
-                    for start in (0..array.len()).step_by(lattice.batch as usize) {
-                        emit(self.base+span.start,RowSet::empty(),array.slice(start..array.len().min(start.saturating_add(lattice.batch as usize)))?);
-                    }
-                    if array.len() as u64>lattice.batch { (d.notify)() }
-                },
+                }
             }
         }
         lattice.publish_samples(&mut seat.2);
@@ -99,21 +160,30 @@ impl File {
     }
     /// The rows with the best keys give a heap the tightest bound. The host owns the order, so
     /// this one only chooses who goes first: rows it misjudges stay behind with the others.
-    fn best(&self,lattice:&Lattice,live:&RowSet,count:u64) -> VortexResult<RowSet> {
-        let (path,descending) = lattice.order.as_ref().unwrap();
-        let col = lattice.query.columns[..self.known.len()].iter().position(|c|c.path==*path);
-        if let Some(col) = col && live.len()>count {
+    fn best(&self, lattice: &Lattice, live: &RowSet, count: u64) -> VortexResult<RowSet> {
+        let (path, descending) = lattice.order.as_ref().unwrap();
+        let col = lattice.query.columns[..self.known.len()]
+            .iter()
+            .position(|c| c.path == *path);
+        if let Some(col) = col
+            && live.len() > count
+        {
             let mut ctx = lattice.ctx.clone();
-            let mut keys = selected(&self.cols[col],&live.bounds().unwrap(),live)?;
-            if keys.dtype().is_extension() { keys = keys.execute::<ExtensionArray>(&mut ctx)?.storage_array().clone() }
+            let mut keys = selected(&self.cols[col], &live.bounds().unwrap(), live)?;
+            if keys.dtype().is_extension() {
+                keys = keys
+                    .execute::<ExtensionArray>(&mut ctx)?
+                    .storage_array()
+                    .clone()
+            }
             if keys.dtype().is_primitive() {
                 let keys = keys.execute::<PrimitiveArray>(&mut ctx)?;
-                let valid = keys.validity()?.execute_mask(keys.len(),&mut ctx)?;
-                let picked = match_each_native_ptype!(keys.ptype(),|T| {
+                let valid = keys.validity()?.execute_mask(keys.len(), &mut ctx)?;
+                let picked = match_each_native_ptype!(keys.ptype(), |T| {
                     let keys = keys.as_slice::<T>();
-                    let mut at:Vec<_> = (0..keys.len()).filter(|&i|valid.value(i)).collect();
-                    if at.len()>count as usize {
-                        at.select_nth_unstable_by(count as usize-1,|&a,&b| {
+                    let mut at: Vec<_> = (0..keys.len()).filter(|&i| valid.value(i)).collect();
+                    if at.len() > count as usize {
+                        at.select_nth_unstable_by(count as usize - 1, |&a, &b| {
                             let order = keys[a].total_compare(keys[b]);
                             if *descending { order.reverse() } else { order }
                         });
@@ -122,23 +192,32 @@ impl File {
                     at.sort_unstable();
                     at
                 });
-                if !picked.is_empty() { return live.try_intersect_by_rank(&Mask::from_indices(live.len() as usize,picked)) }
+                if !picked.is_empty() {
+                    return live
+                        .try_intersect_by_rank(&Mask::from_indices(live.len() as usize, picked));
+                }
             }
         }
-        Ok(live.delivery_prefix(count,false))
+        Ok(live.delivery_prefix(count, false))
     }
     // Only the last prefix of this reduction can release its inputs.
-    pub(in super::super) fn retire(&self,d:&Device,push:&SendWork<'_>,i:usize) -> bool {
-        let Strip {decision:strip,state,..} = self.strip(i);
+    pub(in super::super) fn retire(&self, d: &Device, push: &SendWork<'_>, i: usize) -> bool {
+        let Strip {
+            decision: strip,
+            state,
+            ..
+        } = self.strip(i);
         if d.lattice.fetch.is_some() && !state.lock().0.is_empty() {
-            self.send(push,Goal::Groups,i..i+1);
-            return false
+            self.send(push, Goal::Groups, i..i + 1);
+            return false;
         }
         let cols = &self.cols;
-        for (col,column) in cols.iter().enumerate() {
-            for j in covering(column,&strip.rows) {
-                if self.retained[col][j].fetch_sub(1,AcqRel)==1 {
-                    if let Some(value) = column.2[j].get() { value.lock().take(); }
+        for (col, column) in cols.iter().enumerate() {
+            for j in covering(column, &strip.rows) {
+                if self.retained[col][j].fetch_sub(1, AcqRel) == 1 {
+                    if let Some(value) = column.2[j].get() {
+                        value.lock().take();
+                    }
                     self.inputs[col][j].lock().take();
                 }
             }
@@ -147,14 +226,19 @@ impl File {
         strip.claim.get().unwrap().deliver();
         d.retired(self.position(i));
         // A stretch pruned without making a bet says nothing about a wider window.
-        if ahead==Some(true) || !strip.decided().unwrap().is_empty() {
+        if ahead == Some(true) || !strip.decided().unwrap().is_empty() {
             d.resize_window(ahead.is_some() && state.lock().0.is_empty());
         }
-        if d.ordered && (i+1<self.through.load(Acquire) || i+1==self.strips.len() && self.g+1<d.groups.len()) {
-            self.signal(d,push,i+1,Goal::Groups)
+        if d.ordered
+            && (i + 1 < self.through.load(Acquire)
+                || i + 1 == self.strips.len() && self.g + 1 < d.groups.len())
+        {
+            self.signal(d, push, i + 1, Goal::Groups)
         }
         // Even an empty reduction can let the next stretch enter the window.
-        if !d.front.is_empty() { d.scan.nudge() }
-        self.remaining.fetch_sub(1,AcqRel)==1
+        if !d.front.is_empty() {
+            d.scan.nudge()
+        }
+        self.remaining.fetch_sub(1, AcqRel) == 1
     }
 }

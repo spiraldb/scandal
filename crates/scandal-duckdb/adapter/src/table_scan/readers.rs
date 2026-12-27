@@ -18,7 +18,10 @@ use crate::duckdb::check_vx_error;
 use crate::native_io::{NATIVE_IO_STATS, panic_message};
 
 /// DuckDB's executor for the async tasks of one scan.
-pub(super) struct AsyncPool { executor: NonNull<cpp::duckdb_vx_readers_>, queue: ReaderQueue }
+pub(super) struct AsyncPool {
+    executor: NonNull<cpp::duckdb_vx_readers_>,
+    queue: ReaderQueue,
+}
 
 // SAFETY: DuckDB schedules tasks from any thread.
 unsafe impl Send for AsyncPool {}
@@ -34,13 +37,21 @@ impl AsyncPool {
         let mut threads = 0;
         // SAFETY: the caller's.
         let pool = unsafe { cpp::duckdb_vx_readers_new(context, &raw mut threads) };
-        Some((Self { executor: NonNull::new(pool)?, queue: ReaderQueue::default() }, usize::try_from(threads).unwrap_or(usize::MAX)))
+        Some((
+            Self {
+                executor: NonNull::new(pool)?,
+                queue: ReaderQueue::default(),
+            },
+            usize::try_from(threads).unwrap_or(usize::MAX),
+        ))
     }
 }
 
 impl Drop for AsyncPool {
     // SAFETY: it is ours, and freed once.
-    fn drop(&mut self) { unsafe { cpp::duckdb_vx_readers_free(self.executor.as_ptr()) } }
+    fn drop(&mut self) {
+        unsafe { cpp::duckdb_vx_readers_free(self.executor.as_ptr()) }
+    }
 }
 
 /// Where each worker waits, so that a ring wakes no other.
@@ -54,8 +65,14 @@ impl Bells {
     /// One that waits. If none does, those that are about to look again.
     pub fn ring_one(&self) {
         match self.0.iter().find(|bell| bell.waiter_count() > 0) {
-            Some(bell) => { bell.notify_all(); }
-            None => for bell in &self.0 { bell.notify_all(); }
+            Some(bell) => {
+                bell.notify_all();
+            }
+            None => {
+                for bell in &self.0 {
+                    bell.notify_all();
+                }
+            }
         }
     }
 }
@@ -70,17 +87,30 @@ pub(super) struct Reading {
 
 impl Reading {
     pub fn new(scan: Scan, file: File, bells: Arc<Bells>, pool: Option<AsyncPool>) -> Self {
-        Self { scan, file, bells, pool }
+        Self {
+            scan,
+            file,
+            bells,
+            pool,
+        }
     }
 
-    pub fn has_tasks(&self) -> bool { self.pool.is_some() }
+    pub fn has_tasks(&self) -> bool {
+        self.pool.is_some()
+    }
 
     /// Does the read that the scan wants most now, if it wants one.
     pub fn read_one(&self) -> bool {
-        let Some(read) = self.scan.next_read(self.file.now()) else { return false };
-        if cfg!(any(test, feature = "_test-harness")) { NATIVE_IO_STATS.inline_reads.fetch_add(1, Relaxed); }
+        let Some(read) = self.scan.next_read(self.file.now()) else {
+            return false;
+        };
+        if cfg!(any(test, feature = "_test-harness")) {
+            NATIVE_IO_STATS.inline_reads.fetch_add(1, Relaxed);
+        }
         // Tasks are kept coming by the caller.
-        if !self.has_tasks() && self.scan.more_reads() > 0 { self.bells.ring_one() }
+        if !self.has_tasks() && self.scan.more_reads() > 0 {
+            self.bells.ring_one()
+        }
         let bytes = self.perform(&read);
         read.complete(self.file.now(), bytes);
         true
@@ -98,7 +128,9 @@ impl Reading {
             let task = Box::into_raw(Box::new(Reader(Arc::downgrade(self), queued)));
             let mut error = ptr::null_mut();
             // SAFETY: the pool is live, and DuckDB frees the task.
-            let _ = unsafe { cpp::duckdb_vx_readers_schedule(pool.executor.as_ptr(), task.cast(), &raw mut error) };
+            let _ = unsafe {
+                cpp::duckdb_vx_readers_schedule(pool.executor.as_ptr(), task.cast(), &raw mut error)
+            };
             // SAFETY: DuckDB made the error, or none.
             if let Err(error) = unsafe { check_vx_error(error) } {
                 return self.scan.cancel(error);
@@ -109,7 +141,9 @@ impl Reading {
     /// No task runs or will run after it.
     pub fn end(&self) {
         // SAFETY: the pool is live. This is not one of its threads.
-        if let Some(pool) = &self.pool { unsafe { cpp::duckdb_vx_readers_end(pool.executor.as_ptr()) } }
+        if let Some(pool) = &self.pool {
+            unsafe { cpp::duckdb_vx_readers_end(pool.executor.as_ptr()) }
+        }
     }
 }
 
@@ -118,19 +152,26 @@ pub(crate) struct Reader(Weak<Reading>, QueuedReader);
 
 impl Reader {
     pub(crate) fn execute(self) {
-        let Some(reading) = self.0.upgrade() else { return };
+        let Some(reading) = self.0.upgrade() else {
+            return;
+        };
         let result = catch_unwind(AssertUnwindSafe(|| {
             if reading.file.interrupted() {
                 return reading.scan.cancel(vortex_err!("DuckDB query interrupted"));
             }
-            let Some(read) = self.1.next_read(&reading.scan, reading.file.now()) else { return };
+            let Some(read) = self.1.next_read(&reading.scan, reading.file.now()) else {
+                return;
+            };
             NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
             let bytes = reading.perform(&read);
             read.complete(reading.file.now(), bytes);
             reading.keep_reading();
         }));
         if let Err(panic) = result {
-            reading.scan.cancel(vortex_err!("a read task panicked: {}", panic_message(&*panic)));
+            reading.scan.cancel(vortex_err!(
+                "a read task panicked: {}",
+                panic_message(&*panic)
+            ));
         }
     }
 }
@@ -139,14 +180,20 @@ impl Reader {
 pub(super) struct Readers(Arc<Reading>);
 
 impl Readers {
-    pub fn new(reading: Reading) -> Self { Self(Arc::new(reading)) }
+    pub fn new(reading: Reading) -> Self {
+        Self(Arc::new(reading))
+    }
 }
 
 impl Deref for Readers {
     type Target = Arc<Reading>;
-    fn deref(&self) -> &Self::Target { &self.0 }
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl Drop for Readers {
-    fn drop(&mut self) { self.0.end() }
+    fn drop(&mut self) {
+        self.0.end()
+    }
 }

@@ -4,6 +4,7 @@ use scandal_next_format::{Decoder, Run};
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_error::VortexExpect;
 use vortex_error::{VortexResult, vortex_bail};
 
 pub enum Page {
@@ -16,12 +17,33 @@ pub struct PriceDecoder;
 
 impl PriceDecoder {
     pub fn open(b: vortex_buffer::ByteBuffer) -> VortexResult<Page> {
-        let f = |v: &[u8]| f64::from_le_bytes(v.try_into().unwrap());
+        let f = |v: &[u8]| {
+            f64::from_le_bytes(
+                v.try_into()
+                    .unwrap_or_else(|_| unreachable!("fixed-width field")),
+            )
+        };
         match b.first() {
-            Some(0) => Ok(Page::Raw(b[1..].chunks_exact(8).map(f).collect())),
-            Some(1) => Ok(Page::Rle(b[1..].chunks_exact(12).map(|v| {
-                (u32::from_le_bytes(v[..4].try_into().unwrap()), f(&v[4..]))
-            }).collect())),
+            Some(0) => Ok(Page::Raw(
+                b[1..].as_chunks::<8>().0.iter().map(|v| f(v)).collect(),
+            )),
+            Some(1) => Ok(Page::Rle(
+                b[1..]
+                    .as_chunks::<12>()
+                    .0
+                    .iter()
+                    .map(|v| {
+                        (
+                            u32::from_le_bytes(
+                                v[..4]
+                                    .try_into()
+                                    .unwrap_or_else(|_| unreachable!("fixed-width field")),
+                            ),
+                            f(&v[4..]),
+                        )
+                    })
+                    .collect(),
+            )),
             other => vortex_bail!("bad price page tag {other:?}"),
         }
     }
@@ -30,7 +52,9 @@ impl PriceDecoder {
 impl Decoder for PriceDecoder {
     type Opened = Page;
 
-    fn dtype(&self) -> DType { DType::Primitive(PType::F64, NonNullable) }
+    fn dtype(&self) -> DType {
+        DType::Primitive(PType::F64, NonNullable)
+    }
 
     fn len(&self, page: &Page) -> u64 {
         match page {
@@ -45,7 +69,9 @@ impl Decoder for PriceDecoder {
             match piece.opened {
                 Page::Raw(v) => {
                     for (k, row) in piece.rows.clone().enumerate() {
-                        if piece.mask.value(k) { out.push(v[row as usize]); }
+                        if piece.mask.value(k) {
+                            out.push(v[usize::try_from(row)?]);
+                        }
                     }
                 }
                 Page::Rle(runs) => {
@@ -53,11 +79,15 @@ impl Decoder for PriceDecoder {
                     let mut at = runs.iter();
                     let mut cur = at.next();
                     for (k, row) in piece.rows.clone().enumerate() {
-                        while let Some((n, _)) = cur && start + u64::from(*n) <= row {
+                        while let Some((n, _)) = cur
+                            && start + u64::from(*n) <= row
+                        {
                             start += u64::from(*n);
                             cur = at.next();
                         }
-                        if piece.mask.value(k) { out.push(cur.expect("row inside page").1); }
+                        if piece.mask.value(k) {
+                            out.push(cur.vortex_expect("row inside page").1);
+                        }
                     }
                 }
             }

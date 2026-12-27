@@ -1,3 +1,10 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::tests_outside_test_module,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 //! Alone in its process: it takes the process-wide row counter as the sign that its own scan began.
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,17 +26,27 @@ fn next_rechecks_the_local_revision_after_output_starts() -> VortexResult<()> {
     scandal_duckdb::initialize(&db)?;
     let conn = db.connect()?;
     conn.query("SET threads=1")?;
-    conn.query(&format!("COPY (SELECT i FROM range({ROWS}) t(i)) TO '{}' (ROW_GROUP_SIZE 8192)",path.display()))?;
+    conn.query(&format!(
+        "COPY (SELECT i FROM range({ROWS}) t(i)) TO '{}' (ROW_GROUP_SIZE 8192)",
+        path.display()
+    ))?;
     let file = File::options().write(true).open(&path)?;
-    let sql = format!("SELECT sum(i % 101) FROM (SELECT i FROM next_parquet('{}') OFFSET 1)",path.display());
+    let sql = format!(
+        "SELECT sum(i % 101) FROM (SELECT i FROM next_parquet('{}') OFFSET 1)",
+        path.display()
+    );
     // A change that comes after the last row may come after the last check too. Then try again.
     for attempt in 1.. {
         let start = IO.next_rows.load(Ordering::Relaxed);
         let done = AtomicBool::new(false);
         let (in_time, result) = thread::scope(|scope| {
             let changed = scope.spawn(|| {
-                while IO.next_rows.load(Ordering::Relaxed) == start && !done.load(Ordering::Acquire) { thread::yield_now(); }
-                file.set_modified(SystemTime::now() - Duration::from_secs(10 * attempt)).unwrap();
+                while IO.next_rows.load(Ordering::Relaxed) == start && !done.load(Ordering::Acquire)
+                {
+                    thread::yield_now();
+                }
+                file.set_modified(SystemTime::now() - Duration::from_secs(10 * attempt))
+                    .unwrap();
                 IO.next_rows.load(Ordering::Acquire) - start < ROWS
             });
             let result = conn.query(&sql);
@@ -37,8 +54,13 @@ fn next_rechecks_the_local_revision_after_output_starts() -> VortexResult<()> {
             (changed.join().unwrap(), result)
         });
         if in_time {
-            assert!(result.unwrap_err().to_string().contains("changed since bind"));
-            break
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("changed since bind")
+            );
+            break;
         }
     }
     Ok(())

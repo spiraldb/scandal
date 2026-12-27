@@ -53,7 +53,9 @@ fn avro(schema: &str, rows: Vec<Value>) -> Vec<u8> {
     let schema = AvroSchema::parse_str(schema).unwrap();
     let mut writer = Writer::new(&schema, Vec::new()).unwrap();
     for row in rows {
-        writer.append_value(AvroValue::try_from(row).unwrap().resolve(&schema).unwrap()).unwrap();
+        writer
+            .append_value(AvroValue::try_from(row).unwrap().resolve(&schema).unwrap())
+            .unwrap();
     }
     writer.into_inner().unwrap()
 }
@@ -64,7 +66,9 @@ fn parquet(columns: Vec<(&str, Option<i32>, ArrayRef)>, group: usize, delta: boo
     for (name, id, array) in columns {
         let mut field = Field::new(name, array.data_type().clone(), name == "before");
         if let Some(id) = id {
-            field.metadata_mut().insert("PARQUET:field_id", id.to_string());
+            field
+                .metadata_mut()
+                .insert("PARQUET:field_id", id.to_string());
         }
         fields.push(field);
         arrays.push(array);
@@ -72,7 +76,9 @@ fn parquet(columns: Vec<(&str, Option<i32>, ArrayRef)>, group: usize, delta: boo
     let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
     let mut props = WriterProperties::builder().set_max_row_group_row_count(Some(group));
     if delta {
-        props = props.set_dictionary_enabled(false).set_encoding(Encoding::DELTA_BINARY_PACKED);
+        props = props
+            .set_dictionary_enabled(false)
+            .set_encoding(Encoding::DELTA_BINARY_PACKED);
     }
     let props = props.build();
     let mut writer = ArrowWriter::try_new(vec![], batch.schema(), Some(props)).unwrap();
@@ -91,10 +97,19 @@ pub struct Table {
 }
 
 impl Table {
-    pub fn data(&mut self, rows: &[Row], group: usize, narrow: bool, mapped: bool, stored: bool) -> usize {
+    pub fn data(
+        &mut self,
+        rows: &[Row],
+        group: usize,
+        narrow: bool,
+        mapped: bool,
+        stored: bool,
+    ) -> usize {
         let id = self.objects.len();
         let x: ArrayRef = if narrow {
-            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.0 as i32)))
+            Arc::new(Int32Array::from_iter_values(
+                rows.iter().map(|r| r.0 as i32),
+            ))
         } else {
             Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0)))
         };
@@ -107,7 +122,11 @@ impl Table {
         }
         let bytes = parquet(columns, group, self.delta);
         let min = rows.iter().map(|r| r.0).min().unwrap();
-        let bound = if narrow { (min as i32).to_le_bytes().to_vec() } else { min.to_le_bytes().to_vec() };
+        let bound = if narrow {
+            (min as i32).to_le_bytes().to_vec()
+        } else {
+            min.to_le_bytes().to_vec()
+        };
         self.data.push(json!({"status":1,"data_file":{
             "content":0,"file_format":"PARQUET","file_path":id.to_string(),
             "record_count":rows.len(),"file_size_in_bytes":bytes.len(),"partition":{"renamed":rows[0].3},
@@ -126,15 +145,22 @@ impl Table {
             "record_count":rows.len(),"file_size_in_bytes":blob.len()+8,"partition":{"renamed":part},
             "referenced_data_file":file.to_string(),"content_offset":4,"content_size_in_bytes":blob.len(),
             "lower_bounds":[]}}));
-        self.objects.push([b"PFA1".as_slice(), &blob, b"PFA1"].concat());
+        self.objects
+            .push([b"PFA1".as_slice(), &blob, b"PFA1"].concat());
         id
     }
 
     pub fn positions(&mut self, part: i32, target: Option<usize>, rows: &[(usize, u64)]) -> usize {
         let names = StringArray::from_iter_values(rows.iter().map(|r| r.0.to_string()));
         let pos = Int64Array::from_iter_values(rows.iter().map(|r| r.1 as i64));
-        let bytes = parquet(vec![("file_path", Some(2147483546), Arc::new(names)),
-            ("pos", Some(2147483545), Arc::new(pos))], 7, false);
+        let bytes = parquet(
+            vec![
+                ("file_path", Some(2147483546), Arc::new(names)),
+                ("pos", Some(2147483545), Arc::new(pos)),
+            ],
+            7,
+            false,
+        );
         let id = self.objects.len();
         self.deletes.push(json!({"status":1,"data_file":{
             "content":1,"file_format":"PARQUET","file_path":id.to_string(),
@@ -155,8 +181,18 @@ impl Table {
             "manifest_path":format!("m{i}"),"manifest_length":data.len(),"partition_spec_id":0,
             "content":i,"sequence_number":3,"added_snapshot_id":10
         })).collect());
-        let manifests = selected.manifests(&list)?.iter().zip(bytes).rev()
-            .map(|(m, bytes)| m.decode(&bytes)).collect::<VortexResult<_>>()?;
-        scandal_next_iceberg::plan(selected, manifests, |path| Ok(path.parse().unwrap()), session)
+        let manifests = selected
+            .manifests(&list)?
+            .iter()
+            .zip(bytes)
+            .rev()
+            .map(|(m, bytes)| m.decode(&bytes))
+            .collect::<VortexResult<_>>()?;
+        scandal_next_iceberg::plan(
+            selected,
+            manifests,
+            |path| Ok(path.parse().unwrap()),
+            session,
+        )
     }
 }

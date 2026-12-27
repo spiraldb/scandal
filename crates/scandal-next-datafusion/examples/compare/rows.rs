@@ -15,13 +15,16 @@ pub(super) struct Rows {
 }
 
 impl Rows {
-    pub fn len(&self) -> usize { self.order.len() }
-
-    pub fn sort_unstable(&mut self) {
-        self.order.sort_unstable_by(|a,b| self.bytes[a.clone()].cmp(&self.bytes[b.clone()]));
+    pub fn len(&self) -> usize {
+        self.order.len()
     }
 
-    fn iter(&self) -> impl Iterator<Item=&[u8]> {
+    pub fn sort_unstable(&mut self) {
+        self.order
+            .sort_unstable_by(|a, b| self.bytes[a.clone()].cmp(&self.bytes[b.clone()]));
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
         self.order.iter().map(|r| &self.bytes[r.clone()])
     }
 
@@ -41,7 +44,9 @@ impl Rows {
             let (length, rest) = row.split_at(8);
             let n = u64::from_le_bytes(length.try_into().ok()?);
             row = rest;
-            cells.push(if n == u64::MAX { None } else {
+            cells.push(if n == u64::MAX {
+                None
+            } else {
                 let (cell, rest) = row.split_at(n as usize);
                 row = rest;
                 Some(std::str::from_utf8(cell).ok()?)
@@ -62,24 +67,35 @@ impl PartialEq for Rows {
 pub(super) fn rows(batches: &[RecordBatch]) -> Result<Rows> {
     let options = FormatOptions::default().with_null("NULL");
     let mut out = Rows::default();
-    out.order.reserve(batches.iter().map(RecordBatch::num_rows).sum());
+    out.order
+        .reserve(batches.iter().map(RecordBatch::num_rows).sum());
     let bytes = &mut out.bytes;
     for batch in batches {
-        let formats = batch.columns().iter().map(|c| ArrayFormatter::try_new(c.as_ref(), &options)).collect::<std::result::Result<Vec<_>, _>>()?;
+        let formats = batch
+            .columns()
+            .iter()
+            .map(|c| ArrayFormatter::try_new(c.as_ref(), &options))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         for row in 0..batch.num_rows() {
             let start = bytes.len();
             for (column, format) in batch.columns().iter().zip(&formats) {
                 let at = bytes.len();
                 bytes.extend_from_slice(&u64::MAX.to_le_bytes());
-                if column.is_null(row) { continue }
+                if column.is_null(row) {
+                    continue;
+                }
                 let value = format.value(row);
                 if column.data_type() == &DataType::Float64 {
-                    write!(bytes, "{:.9e}", value.to_string().parse::<f64>().expect("a float"))?;
+                    write!(
+                        bytes,
+                        "{:.9e}",
+                        value.to_string().parse::<f64>().expect("a float")
+                    )?;
                 } else {
                     write!(bytes, "{value}")?;
                 }
                 let n = (bytes.len() - at - 8) as u64;
-                bytes[at..at+8].copy_from_slice(&n.to_le_bytes());
+                bytes[at..at + 8].copy_from_slice(&n.to_le_bytes());
             }
             out.order.push(start..bytes.len());
         }

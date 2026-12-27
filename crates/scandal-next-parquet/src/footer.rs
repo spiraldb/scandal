@@ -28,7 +28,11 @@ impl Footer {
     pub fn need(&self, range: &Range<u64>) -> VortexResult<Span> {
         let len = u32::try_from(range.end - range.start)
             .map_err(|_| vortex_err!("Parquet byte range {range:?} is over 4 GiB"))?;
-        Ok(Span { object: self.object, offset: range.start, len })
+        Ok(Span {
+            object: self.object,
+            offset: range.start,
+            len,
+        })
     }
 }
 
@@ -39,7 +43,9 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
 
 /// Same file, with flat chunks declared through scandal-next-format.
 pub fn open_format(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
-    open_with(object, len, session, |file| file.plan_with(crate::format::column))
+    open_with(object, len, session, |file| {
+        file.plan_with(crate::format::column)
+    })
 }
 
 /// Lists of scalars and structs of scalars as offsets and independent element
@@ -52,28 +58,44 @@ pub fn open_apart(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Pl
 /// Include filter inputs as well as outputs. Query paths are relative to the
 /// resulting schema. This can project struct children inside repeated fields,
 /// where a scan path cannot descend. Maps require both key and value.
-pub fn open_projected(object: u32, len: u64, session: &VortexSession, leaves: Vec<usize>) -> Cell<Arc<Plan>> {
+pub fn open_projected(
+    object: u32,
+    len: u64,
+    session: &VortexSession,
+    leaves: Vec<usize>,
+) -> Cell<Arc<Plan>> {
     open_file(object, len, session, Some(leaves), false, File::plan)
 }
 
 /// Bind the physical file to a table while the footer and field IDs are available.
 pub fn open_with(
-    object: u32, len: u64, session: &VortexSession,
+    object: u32,
+    len: u64,
+    session: &VortexSession,
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
     open_file(object, len, session, None, false, bind)
 }
 
 fn open_file(
-    object: u32, len: u64, session: &VortexSession, leaves: Option<Vec<usize>>, apart: bool,
+    object: u32,
+    len: u64,
+    session: &VortexSession,
+    leaves: Option<Vec<usize>>,
+    apart: bool,
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
     let session = session.clone();
     Cell::trailer(object, len, move |(last, prefix)| {
         let start = len - last.len() as u64;
-        let end = last.len().checked_sub(8).ok_or_else(|| vortex_err!("short Parquet trailer"))?;
+        let end = last
+            .len()
+            .checked_sub(8)
+            .ok_or_else(|| vortex_err!("short Parquet trailer"))?;
         let trailer = FooterTail::try_from(&last[end..]).map_err(|e| vortex_err!("{e}"))?;
-        if trailer.is_encrypted_footer() { return Err(vortex_err!("encrypted Parquet footer")) }
+        if trailer.is_encrypted_footer() {
+            return Err(vortex_err!("encrypted Parquet footer"));
+        }
         let size = trailer.metadata_length();
         let whole;
         let bytes = if let Some(rest) = prefix {
@@ -83,15 +105,34 @@ fn open_file(
             &last[end - size..end]
         } else {
             let missing = u32::try_from(size - end)?;
-            let offset = start.checked_sub(u64::from(missing)).ok_or_else(|| vortex_err!("short Parquet file"))?;
-            return Ok(Step::More(Span { object, offset, len: missing }));
+            let offset = start
+                .checked_sub(u64::from(missing))
+                .ok_or_else(|| vortex_err!("short Parquet file"))?;
+            return Ok(Step::More(Span {
+                object,
+                offset,
+                len: missing,
+            }));
         };
-        let metadata = Arc::new(groups::decode(bytes).map(Ok).unwrap_or_else(|| groups::legacy(bytes))
-            .map_err(|e| vortex_err!("{e}"))?);
+        let metadata = Arc::new(
+            groups::decode(bytes)
+                .map(Ok)
+                .unwrap_or_else(|| groups::legacy(bytes))
+                .map_err(|e| vortex_err!("{e}"))?,
+        );
         let weight = metadata.memory_size() + last.len();
         let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
-        let footer = Footer { object, len, metadata, schema, session: session.clone() };
+        let footer = Footer {
+            object,
+            len,
+            metadata,
+            schema,
+            session: session.clone(),
+        };
         let plan = bind(File::new(Arc::new(footer), leaves.as_deref(), apart)?)?;
-        Ok(Step::Ready(Arc::new(plan.holding_bytes(object, start, last.clone())), weight))
+        Ok(Step::Ready(
+            Arc::new(plan.holding_bytes(object, start, last.clone())),
+            weight,
+        ))
     })
 }

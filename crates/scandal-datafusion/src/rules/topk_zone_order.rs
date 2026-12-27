@@ -21,7 +21,12 @@ use scandal::plan::FieldOrdinal;
 use super::{downcast_plan, has_global_sort_prefix, is_buffer, supports_minmax_or_count_col};
 use crate::exec::{ScanEmit, ScandalExec};
 
-type Attach = fn(&dyn ExecutionPlan, usize, arrow_schema::SortOptions, usize) -> Option<Arc<dyn ExecutionPlan>>;
+type Attach = fn(
+    &dyn ExecutionPlan,
+    usize,
+    arrow_schema::SortOptions,
+    usize,
+) -> Option<Arc<dyn ExecutionPlan>>;
 
 /// Asks the scan beneath `SortExec(fetch=K)` to visit promising regions first
 /// (`min` ASC / `max` DESC) so the sort can tighten its dynamic filter early.
@@ -30,7 +35,9 @@ type Attach = fn(&dyn ExecutionPlan, usize, arrow_schema::SortOptions, usize) ->
 pub struct TopKZoneOrderRule(Attach);
 
 impl Default for TopKZoneOrderRule {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TopKZoneOrderRule {
@@ -44,7 +51,9 @@ impl TopKZoneOrderRule {
     }
 
     /// Share the sort and projection walk with another scan implementation.
-    pub const fn with_scan(attach: Attach) -> Self { Self(attach) }
+    pub const fn with_scan(attach: Attach) -> Self {
+        Self(attach)
+    }
 
     /// A projection between a local sort and its merge preserves row counts.
     /// Follow it to the sort, whose expression is bound against its own input.
@@ -70,7 +79,13 @@ impl TopKZoneOrderRule {
             let Some(col) = (primary.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
                 return Ok(None);
             };
-            try_attach_zone_sort(Arc::clone(sort.input()), col.index(), primary.options, k, self.0)?
+            try_attach_zone_sort(
+                Arc::clone(sort.input()),
+                col.index(),
+                primary.options,
+                k,
+                self.0,
+            )?
         } else if (downcast_plan::<ProjectionExec>(plan).is_some() || is_buffer(plan))
             && plan.fetch().is_none()
             && let [child] = plan.children().as_slice()
@@ -175,7 +190,8 @@ fn try_attach_zone_sort(
             }
             None => projected_col_idx,
         };
-        let Some(new_child) = try_attach_zone_sort(Arc::clone(filter.input()), inner_idx, options, k, attach)?
+        let Some(new_child) =
+            try_attach_zone_sort(Arc::clone(filter.input()), inner_idx, options, k, attach)?
         else {
             return Ok(None);
         };
@@ -194,8 +210,13 @@ fn try_attach_zone_sort(
         let Some(inner_col) = (proj_expr.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
             return Ok(None);
         };
-        let Some(new_child) =
-            try_attach_zone_sort(Arc::clone(proj.input()), inner_col.index(), options, k, attach)?
+        let Some(new_child) = try_attach_zone_sort(
+            Arc::clone(proj.input()),
+            inner_col.index(),
+            options,
+            k,
+            attach,
+        )?
         else {
             return Ok(None);
         };
@@ -214,7 +235,8 @@ fn try_attach_zone_sort(
         && cur.children().len() == 1
     {
         let child = Arc::clone(cur.children()[0]);
-        let Some(new_child) = try_attach_zone_sort(child, projected_col_idx, options, k, attach)? else {
+        let Some(new_child) = try_attach_zone_sort(child, projected_col_idx, options, k, attach)?
+        else {
             return Ok(None);
         };
         return cur

@@ -1,14 +1,26 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_possible_truncation,
+        clippy::clone_on_ref_ptr,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::tests_outside_test_module,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 #[allow(dead_code)]
 mod common;
 #[allow(dead_code)]
 #[path = "common/nested.rs"]
 mod oracle;
-#[path = "common/readers.rs"]
-mod readers;
 #[path = "nested/points.rs"]
 mod points;
 #[path = "nested/random.rs"]
 mod random;
+#[path = "common/readers.rs"]
+mod readers;
 
 use std::sync::Arc;
 
@@ -33,9 +45,13 @@ use common::{Rng, concat, expected, scan};
 fn list_states() {
     let session = scandal::session::new_scan_session();
     let lists = ListArray::from_iter_primitive::<Int32Type, _, _>([
-        None, Some(vec![]), Some(vec![None]), Some(vec![Some(4), None]),
+        None,
+        Some(vec![]),
+        Some(vec![None]),
+        Some(vec![Some(4), None]),
     ]);
-    let batch = RecordBatch::try_from_iter([("items", Arc::new(lists) as arrow_array::ArrayRef)]).unwrap();
+    let batch =
+        RecordBatch::try_from_iter([("items", Arc::new(lists) as arrow_array::ArrayRef)]).unwrap();
     let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     let file = writer.into_inner().unwrap().into();
@@ -45,15 +61,30 @@ fn list_states() {
 }
 
 fn project(
-    file: &Bytes, leaves: Vec<usize>, columns: Vec<usize>, filter: &Expression,
-    session: &VortexSession, rng: &mut Rng,
+    file: &Bytes,
+    leaves: Vec<usize>,
+    columns: Vec<usize>,
+    filter: &Expression,
+    session: &VortexSession,
+    rng: &mut Rng,
 ) -> VortexResult<(Vec<vortex_array::ArrayRef>, Stats, Vec<Span>)> {
     let cell = open_projected(0, file.len() as u64, session, leaves);
     let plan = common::resolve(&cell, file, rng, session)?;
-    let paths = columns.into_iter().map(|i| FieldOrdinal(i).into()).collect();
+    let paths = columns
+        .into_iter()
+        .map(|i| FieldOrdinal(i).into())
+        .collect();
     let mut spans = vec![];
-    let (batches, stats) = common::run(|span| spans.push(span), rng, plan, std::slice::from_ref(file),
-        Some(filter), paths, Wanted::All, session)?;
+    let (batches, stats) = common::run(
+        |span| spans.push(span),
+        rng,
+        plan,
+        std::slice::from_ref(file),
+        Some(filter),
+        paths,
+        Wanted::All,
+        session,
+    )?;
     Ok((batches.into_iter().map(|b| b.array).collect(), stats, spans))
 }
 
@@ -65,12 +96,18 @@ fn child_path_masks_null_ancestors() {
     writer.write(&batch).unwrap();
     let file = Bytes::from(writer.into_inner().unwrap());
     let path = scandal_next::fields::Path::from(&[FieldOrdinal(1), FieldOrdinal(1)][..]);
-    let (out, _) = common::scan_paths(&mut Rng(2), open, &file, None, vec![path], &session).unwrap();
+    let (out, _) =
+        common::scan_paths(&mut Rng(2), open, &file, None, vec![path], &session).unwrap();
     let pair = batch.column(1).as_struct();
     assert!((1..pair.len()).contains(&pair.null_count()));
     let y = pair.column(1).as_primitive::<Int32Type>();
-    let masked = Int32Array::from_iter(y.iter().enumerate().map(|(i, v)| if pair.is_valid(i) { v } else { None }));
-    let reference = RecordBatch::try_from_iter([("y", Arc::new(masked) as arrow_array::ArrayRef)]).unwrap();
+    let masked = Int32Array::from_iter(
+        y.iter()
+            .enumerate()
+            .map(|(i, v)| if pair.is_valid(i) { v } else { None }),
+    );
+    let reference =
+        RecordBatch::try_from_iter([("y", Arc::new(masked) as arrow_array::ArrayRef)]).unwrap();
     let want = expected(&reference, None, &[0], &session);
     assert_eq!(concat(out, &want, &session).as_ref(), want.as_ref());
 }
@@ -85,13 +122,19 @@ fn validity_and_projected_child_share_one_chunk() {
     let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
     writer.write(&batch).unwrap();
     let file = Bytes::from(writer.into_inner().unwrap());
-    let meta = ParquetMetaDataReader::new().parse_and_finish(&file).unwrap();
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&file)
+        .unwrap();
     let filter = lt(col("id"), lit(201_i32));
-    let (out, stats, spans) = project(&file, vec![0, 2], vec![1], &filter, &session, &mut Rng(3)).unwrap();
+    let (out, stats, spans) =
+        project(&file, vec![0, 2], vec![1], &filter, &session, &mut Rng(3)).unwrap();
     assert_eq!(out.iter().map(|a| a.len()).sum::<usize>(), 200);
     let hits = |i| {
         let (start, len) = meta.row_group(0).column(i).byte_range();
-        spans.iter().filter(|s| s.offset < start + len && start < s.offset + u64::from(s.len)).count()
+        spans
+            .iter()
+            .filter(|s| s.offset < start + len && start < s.offset + u64::from(s.len))
+            .count()
     };
     assert_eq!((hits(1), hits(2)), (0, 1));
     assert_eq!(stats.bytes_overlapping, 0);
@@ -104,8 +147,13 @@ fn nested_file(rng: &mut Rng) -> (RecordBatch, Bytes) {
         1 => Some(vec![]),
         _ => Some(vec![Some(i), None]),
     }));
-    let mut columns: Vec<_> = original.schema().fields().iter().zip(original.columns())
-        .map(|(field, array)| (field.name().clone(), array.clone())).collect();
+    let mut columns: Vec<_> = original
+        .schema()
+        .fields()
+        .iter()
+        .zip(original.columns())
+        .map(|(field, array)| (field.name().clone(), array.clone()))
+        .collect();
     columns.push(("list".to_owned(), Arc::new(lists)));
     let batch = RecordBatch::try_from_iter(columns).unwrap();
     let props = WriterProperties::builder()
@@ -160,7 +208,10 @@ fn serial_structs() {
 #[test]
 fn split_points_against_arrow() {
     let session = scandal::session::new_scan_session();
-    let count = std::env::var("NESTED_FILES").ok().and_then(|n| n.parse().ok()).unwrap_or(32);
+    let count = std::env::var("NESTED_FILES")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(32);
     for seed in 0..count {
         let mut rng = Rng(seed);
         let n = 1 + rng.below(100);
@@ -168,16 +219,35 @@ fn split_points_against_arrow() {
         let batch = RecordBatch::try_from_iter_with_nullable([
             ("pairs", batch.column(2).clone(), true),
             ("s", batch.column(1).clone(), true),
-            ("id", Arc::new(Int32Array::from_iter_values(0..n as i32)), false),
-        ]).unwrap();
-        let props = WriterProperties::builder().set_dictionary_enabled(seed & 1 == 0)
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(0..n as i32)),
+                false,
+            ),
+        ])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(seed & 1 == 0)
             .set_offset_index_disabled(seed & 2 == 0)
-            .set_write_batch_size(5).set_data_page_row_count_limit(11)
-            .set_writer_version(if seed & 4 == 0 { parquet::file::properties::WriterVersion::PARQUET_1_0 }
-                else { parquet::file::properties::WriterVersion::PARQUET_2_0 }).build();
+            .set_write_batch_size(5)
+            .set_data_page_row_count_limit(11)
+            .set_writer_version(if seed & 4 == 0 {
+                parquet::file::properties::WriterVersion::PARQUET_1_0
+            } else {
+                parquet::file::properties::WriterVersion::PARQUET_2_0
+            })
+            .build();
         let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
         writer.write(&batch).unwrap();
         let bytes = Bytes::from(writer.into_inner().unwrap());
-        oracle::projections(scandal_next_parquet::open_apart, &bytes, &batch, &session, seed, &mut rng, false);
+        oracle::projections(
+            scandal_next_parquet::open_apart,
+            &bytes,
+            &batch,
+            &session,
+            seed,
+            &mut rng,
+            false,
+        );
     }
 }

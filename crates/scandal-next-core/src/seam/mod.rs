@@ -3,8 +3,6 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
 
-
-
 /// The types a core never looks into. Written by the engine, on a unit type.
 pub trait Kinds: Copy + Debug + Send + Sync + 'static {
     /// What a take fails with.

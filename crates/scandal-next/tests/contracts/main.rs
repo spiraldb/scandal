@@ -1,5 +1,5 @@
 //! What any engine must answer, and which bytes it may not need for it.
-use std::sync::{Arc,LazyLock};
+use std::sync::{Arc, LazyLock};
 
 use scandal::FieldOrdinal;
 use scandal::kernel::RowSet;
@@ -18,17 +18,18 @@ use vortex_buffer::ByteBuffer;
 use vortex_expr::{Expression, binary, col, compare_with_mode, gt, lit};
 use vortex_functions::expr::dynamic;
 
-#[path = "../support/image.rs"]
-mod image;
 mod aggregate;
-mod guards;
-mod validity;
 mod deleted_lists;
 mod deletes;
+mod guards;
+#[path = "../support/image.rs"]
+mod image;
 mod lists;
 mod nested;
+mod validity;
 
-static SESSION: LazyLock<vortex_session::VortexSession> = LazyLock::new(scandal::session::new_scan_session);
+static SESSION: LazyLock<vortex_session::VortexSession> =
+    LazyLock::new(scandal::session::new_scan_session);
 
 fn ints(values: impl IntoIterator<Item = i64>) -> Arc<ColumnPlan> {
     ColumnPlan::resident(PrimitiveArray::from_iter(values).into_array())
@@ -36,41 +37,77 @@ fn ints(values: impl IntoIterator<Item = i64>) -> Arc<ColumnPlan> {
 
 fn group(columns: Vec<Arc<ColumnPlan>>) -> Arc<Plan> {
     let names = ["a", "b", "c"].into_iter().take(columns.len()).collect();
-    let dtype = DType::Struct(StructFields::new(names, columns.iter().map(|c| c.dtype().clone()).collect()), Nullability::NonNullable);
+    let dtype = DType::Struct(
+        StructFields::new(names, columns.iter().map(|c| c.dtype().clone()).collect()),
+        Nullability::NonNullable,
+    );
     Arc::new(Plan::group(columns[0].rows(), dtype, Children::resident(columns)).unwrap())
 }
 
 fn lt(field: &'static str, n: i64) -> Expression {
-    compare_with_mode(CompareOperator::Lt, CompareMode::TOTAL_ORDER, col(field), lit(n))
+    compare_with_mode(
+        CompareOperator::Lt,
+        CompareMode::TOTAL_ORDER,
+        col(field),
+        lit(n),
+    )
 }
 
 fn zoned() -> Arc<ColumnPlan> {
     let a = ints(7..15);
-    let zones = ZoneTable::from_zones(a.dtype().clone(), vec![8].into(),
-        &[Zone { min: Some(7i64.into()), ..Zone::default() }],
-        &mut ExecutionCtx::new(SESSION.clone())).unwrap();
-    Arc::new(Plan::array(8, a.dtype().clone(), Cell::ready(0u8), |_| {
-        Ok(PrimitiveArray::from_iter(7i64..15).into_array())
-    }).with_evidence(Evidence::zones(Cell::ready(zones))))
+    let zones = ZoneTable::from_zones(
+        a.dtype().clone(),
+        vec![8].into(),
+        &[Zone {
+            min: Some(7i64.into()),
+            ..Zone::default()
+        }],
+        &mut ExecutionCtx::new(SESSION.clone()),
+    )
+    .unwrap();
+    Arc::new(
+        Plan::array(8, a.dtype().clone(), Cell::ready(0u8), |_| {
+            Ok(PrimitiveArray::from_iter(7i64..15).into_array())
+        })
+        .with_evidence(Evidence::zones(Cell::ready(zones))),
+    )
 }
 
 /// The rows of a scan and where each of its reads starts.
-fn run(plan: Arc<Plan>, emit: Emit, filter: Option<Expression>, wanted: Wanted) -> (Vec<Vec<Scalar>>, Vec<u64>) {
+fn run(
+    plan: Arc<Plan>,
+    emit: Emit,
+    filter: Option<Expression>,
+    wanted: Wanted,
+) -> (Vec<Vec<Scalar>>, Vec<u64>) {
     let filter = filter.map(|e| e.bind(plan.dtype()).unwrap());
-    let query = Query { rows: None, filter, emit, ordered: true, wanted };
+    let query = Query {
+        rows: None,
+        filter,
+        emit,
+        ordered: true,
+        wanted,
+    };
     let mut reads = vec![];
-    let setup = image::Setup { sources: image::one(b"test"), ..Default::default() };
+    let setup = image::Setup {
+        sources: image::one(b"test"),
+        ..Default::default()
+    };
     let out = image::scan(plan, query, &SESSION, setup, |_, span| {
         reads.push(span.start);
         Ok(ByteBuffer::from(vec![0; (span.end - span.start) as usize]))
-    }).unwrap();
+    })
+    .unwrap();
     let mut ctx = ExecutionCtx::new(SESSION.clone());
     let mut rows = vec![];
     for batch in out.batches {
         let array = batch.array.execute::<StructArray>(&mut ctx).unwrap();
         for i in 0..array.len() {
-            rows.push((0..array.dtype().as_struct_fields().nfields()).map(|j|
-                array.unmasked_field(j).execute_scalar(i, &mut ctx).unwrap()).collect());
+            rows.push(
+                (0..array.dtype().as_struct_fields().nfields())
+                    .map(|j| array.unmasked_field(j).execute_scalar(i, &mut ctx).unwrap())
+                    .collect(),
+            );
         }
     }
     (rows, reads)
@@ -80,17 +117,34 @@ fn run(plan: Arc<Plan>, emit: Emit, filter: Option<Expression>, wanted: Wanted) 
 /// both Boolean and have ordinal zero in their respective schemas.
 #[test]
 fn catalog_facts_do_not_describe_the_delete_flag() {
-    let flags = ColumnPlan::resident(BoolArray::from_iter([true,true]).into_array());
-    let file = group(vec![flags.clone(),ints([10,11])]);
+    let flags = ColumnPlan::resident(BoolArray::from_iter([true, true]).into_array());
+    let file = group(vec![flags.clone(), ints([10, 11])]);
     let file = Arc::new(Plan::deleting(file, Cell::ready(RowSet::from_range(1..2))).unwrap());
-    let zones = ZoneTable::from_zones(flags.dtype().clone(),vec![2,4].into(),&[
-        Zone { min:Some(true.into()),null_count:Some(0),..Default::default() },
-        Zone { min:Some(true.into()),null_count:Some(0),..Default::default() },
-    ],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let zones = ZoneTable::from_zones(
+        flags.dtype().clone(),
+        vec![2, 4].into(),
+        &[
+            Zone {
+                min: Some(true.into()),
+                null_count: Some(0),
+                ..Default::default()
+            },
+            Zone {
+                min: Some(true.into()),
+                null_count: Some(0),
+                ..Default::default()
+            },
+        ],
+        &mut ExecutionCtx::new(SESSION.clone()),
+    )
+    .unwrap();
     let table = Cell::ready(zones);
-    let plan = Plan::concat(file.dtype().clone(),vec![file.clone(),file]).unwrap()
-        .with_evidence(Evidence::Zones(Arc::new(move |path| (path==[FieldOrdinal(0)]).then(||table.clone()))));
+    let plan = Plan::concat(file.dtype().clone(), vec![file.clone(), file])
+        .unwrap()
+        .with_evidence(Evidence::Zones(Arc::new(move |path| {
+            (path == [FieldOrdinal(0)]).then(|| table.clone())
+        })));
     let emit = Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap();
-    let (rows,_) = run(Arc::new(plan),emit,Some(col("a")),Wanted::All);
-    assert_eq!(rows,vec![vec![10i64.into()],vec![10i64.into()]]);
+    let (rows, _) = run(Arc::new(plan), emit, Some(col("a")), Wanted::All);
+    assert_eq!(rows, vec![vec![10i64.into()], vec![10i64.into()]]);
 }

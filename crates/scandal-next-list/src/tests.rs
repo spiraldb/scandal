@@ -1,13 +1,16 @@
 use super::*;
 
-mod differential;
 mod composition;
+mod differential;
 
 #[test]
 fn empty_slice_at_nonzero_base() -> Result<(), Error> {
     let result = Mapping::Offsets(&[8i32, 8, 8]).resolve(&RowSet::from_range(0..2), None, 10)?;
     assert!(result.rows().is_empty());
-    assert_eq!(result.lists().map(|l| l.elements).collect::<Vec<_>>(), [0..0, 0..0]);
+    assert_eq!(
+        result.lists().map(|l| l.elements).collect::<Vec<_>>(),
+        [0..0, 0..0]
+    );
     Ok(())
 }
 
@@ -19,17 +22,34 @@ fn corrupt_metadata_and_occurrence_overflow() -> Result<(), Error> {
         assert!(Mapping::Offsets(&o).resolve(&one, None, 10).is_err());
     }
     assert!(Mapping::Offsets(&[0u32, 1]).resolve(&two, None, 1).is_err());
-    assert!(Mapping::Offsets(&[0, 1]).resolve(&one, Some(&[]), 1).is_err());
+    assert!(
+        Mapping::Offsets(&[0, 1])
+            .resolve(&one, Some(&[]), 1)
+            .is_err()
+    );
     let sparse = RowSet::from_ranges([0..1, 2..3]);
-    assert!(Mapping::Offsets(&[0, 6, 5, 7]).resolve(&sparse, None, 7).is_err());
+    assert!(
+        Mapping::Offsets(&[0, 6, 5, 7])
+            .resolve(&sparse, None, 7)
+            .is_err()
+    );
     for sizes in [&[][..], &[2][..]] {
-        let views = Mapping::Views { offsets: &[u64::MAX - 1], sizes };
+        let views = Mapping::Views {
+            offsets: &[u64::MAX - 1],
+            sizes,
+        };
         assert!(views.resolve(&one, None, u64::MAX).is_err());
     }
-    let views = Mapping::Views { offsets: &[0, 0], sizes: &[u64::MAX, 1] };
+    let views = Mapping::Views {
+        offsets: &[0, 0],
+        sizes: &[u64::MAX, 1],
+    };
     let result = views.resolve(&two, None, u64::MAX)?;
     assert_eq!(result.rows().len(), u64::MAX);
-    assert_eq!(result.unnest_count(Policy::Drop, true), Err(Error::CountOverflow));
+    assert_eq!(
+        result.unnest_count(Policy::Drop, true),
+        Err(Error::CountOverflow)
+    );
     assert!(result.filter(&Mask::from_iter([true])).is_err());
     Ok(())
 }
@@ -41,19 +61,25 @@ fn check<T: Copy + Eq + TryInto<u64>>(
     original: &[Option<Vec<u64>>],
     keep: impl Fn(u64) -> bool,
 ) -> Result<(), Error> {
-    let expected: Vec<Option<Vec<_>>> = original.iter().map(|list| {
-        list.as_ref().map(|v| v.iter().copied().filter(|&x| keep(x)).collect())
-    }).collect();
+    let expected: Vec<Option<Vec<_>>> = original
+        .iter()
+        .map(|list| {
+            list.as_ref()
+                .map(|v| v.iter().copied().filter(|&x| keep(x)).collect())
+        })
+        .collect();
     let mut distinct: Vec<_> = expected.iter().flatten().flatten().copied().collect();
     distinct.sort_unstable();
     distinct.dedup();
     let read: Vec<_> = result.rows().to_runs_vec().into_iter().flatten().collect();
     assert_eq!(read, distinct);
-    let actual: Vec<_> = result.lists().map(|list| {
-        (list.kind != Kind::Null).then(|| {
-            list.elements.map(|i| read[i as usize]).collect::<Vec<_>>()
+    let actual: Vec<_> = result
+        .lists()
+        .map(|list| {
+            (list.kind != Kind::Null)
+                .then(|| list.elements.map(|i| read[i as usize]).collect::<Vec<_>>())
         })
-    }).collect();
+        .collect();
     assert_eq!(actual, expected);
     for (policy, nulls, empty) in [
         (Policy::Drop, false, false),
@@ -93,15 +119,27 @@ fn vectors_of_vectors() -> Result<(), Error> {
         let parents = RowSet::from_indices(ids.clone()).map_err(|_| Error::ParentBounds)?;
         for views in [false, true] {
             for validity in [None, Some(valid.as_slice())] {
-                let oracle: Vec<_> = ids.iter().map(|&id| {
-                    let i = id as usize;
-                    let start = if views { starts[i] } else { i64::from(offsets[i]) };
-                    validity.is_none_or(|v| v[i]).then(|| {
-                        (start..start + sizes[i]).map(|x| x as u64).collect::<Vec<_>>()
+                let oracle: Vec<_> = ids
+                    .iter()
+                    .map(|&id| {
+                        let i = id as usize;
+                        let start = if views {
+                            starts[i]
+                        } else {
+                            i64::from(offsets[i])
+                        };
+                        validity.is_none_or(|v| v[i]).then(|| {
+                            (start..start + sizes[i])
+                                .map(|x| x as u64)
+                                .collect::<Vec<_>>()
+                        })
                     })
-                }).collect();
+                    .collect();
                 if views {
-                    let mapping = Mapping::Views { offsets: &starts, sizes: &sizes };
+                    let mapping = Mapping::Views {
+                        offsets: &starts,
+                        sizes: &sizes,
+                    };
                     compare(mapping, &parents, validity, &oracle)?;
                 } else {
                     compare(Mapping::Offsets(offsets), &parents, validity, &oracle)?;
@@ -136,8 +174,16 @@ fn gapless_nulls_borrow_boundaries() -> Result<(), Error> {
     let valid = [true, true, false, true, true];
     let result = Mapping::Offsets(&offsets).resolve(&RowSet::from_range(1..4), Some(&valid), 12)?;
     assert_eq!(result.rows(), &RowSet::from_range(2..8));
-    assert!(result.offsets().is_some_and(|o| std::ptr::eq(o, &offsets[1..=4])));
-    check(&result, &[Some(vec![2, 3, 4]), None, Some(vec![5, 6, 7])], |_| true)
+    assert!(
+        result
+            .offsets()
+            .is_some_and(|o| std::ptr::eq(o, &offsets[1..=4]))
+    );
+    check(
+        &result,
+        &[Some(vec![2, 3, 4]), None, Some(vec![5, 6, 7])],
+        |_| true,
+    )
 }
 
 #[test]
@@ -150,13 +196,19 @@ fn empty_selection_does_not_inspect_unselected_boundaries() -> Result<(), Error>
 
 #[test]
 fn shared_elements_are_read_once_even_after_filtering() -> Result<(), Error> {
-    let views = Mapping::Views { offsets: &[4i32, 1, 5], sizes: &[3, 2, 2] };
+    let views = Mapping::Views {
+        offsets: &[4i32, 1, 5],
+        sizes: &[3, 2, 2],
+    };
     let result = views.resolve(&RowSet::from_range(0..3), None, 7)?;
     assert_eq!(result.rows().to_runs_vec(), [1..3, 4..7]);
     assert_eq!(result.unnest_count(Policy::Drop, true)?, 7);
     let result = result.filter(&Mask::from_indices(5, [0, 3]))?;
     assert_eq!(result.rows().to_runs_vec(), [1..2, 5..6]);
     assert_eq!(result.unnest_count(Policy::Drop, true)?, 3);
-    assert_eq!(result.lists().map(|l| l.elements).collect::<Vec<_>>(), [1..2, 0..1, 1..2]);
+    assert_eq!(
+        result.lists().map(|l| l.elements).collect::<Vec<_>>(),
+        [1..2, 0..1, 1..2]
+    );
     Ok(())
 }

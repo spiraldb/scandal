@@ -11,6 +11,7 @@ license.workspace = true
 counts = ["scandal-next/counters"]
 
 [dependencies]
+hashbrown.workspace = true
 arrow-schema = { workspace = true }
 crossbeam-queue = "0.3"
 async-trait = { workspace = true }

@@ -11,11 +11,11 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, Physic
 use scandal::plan::FieldOrdinal;
 use vortex_expr::Expression;
 
+use super::AggregateSource;
 use super::lowering::{
     AggOutput, collect_table_cols, direct_table_col, extract_scandal_with_proj_exprs,
     inline_expr_to_table_schema, try_lower_aggs_full,
 };
-use super::AggregateSource;
 use crate::exec::{GroupByEmit, ScanEmit, ScandalAggExpr, build_plan_properties};
 use crate::expr::convert_table_expr;
 
@@ -64,9 +64,11 @@ pub(super) fn try_rewrite_grouped_aggregate<T: AggregateSource>(
     let mut key_names: Vec<String> = Vec::with_capacity(num_keys);
 
     for (key_idx, (key_input_expr, key_name)) in gby.expr().iter().enumerate() {
-        let Some(key_table_expr) =
-            inline_expr_to_table_schema(key_input_expr, proj_exprs.as_deref(), scandal_exec.as_ref())
-        else {
+        let Some(key_table_expr) = inline_expr_to_table_schema(
+            key_input_expr,
+            proj_exprs.as_deref(),
+            scandal_exec.as_ref(),
+        ) else {
             return Ok(None);
         };
         let Some(key_field) = agg.schema().fields().get(key_idx).cloned() else {
@@ -138,7 +140,8 @@ pub(super) fn try_rewrite_grouped_aggregate<T: AggregateSource>(
         aggs: lowered_aggs.into(),
     };
     let properties = build_plan_properties(&partial_schema, out_partitions);
-    let group_by_exec: Arc<dyn ExecutionPlan> = Arc::new(scandal_exec.reduced(ScanEmit::GroupBy(Box::new(output)), properties));
+    let group_by_exec: Arc<dyn ExecutionPlan> =
+        Arc::new(scandal_exec.reduced(ScanEmit::GroupBy(Box::new(output)), properties));
 
     if !wrap_in_final {
         return Ok(Some(group_by_exec));

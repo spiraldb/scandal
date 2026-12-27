@@ -1,3 +1,13 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::clone_on_ref_ptr,
+        clippy::panic,
+        clippy::tests_outside_test_module,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 //! Workers take prefixes of ranges of work and subscribe to landings. Only the host performs I/O.
 #![forbid(unsafe_code)]
 
@@ -19,6 +29,10 @@ pub mod visits {
     static THREADS: AtomicUsize = AtomicUsize::new(0);
     std::thread_local! { static LANE: usize = THREADS.fetch_add(1, Relaxed) % LANES.len(); }
 
-    pub fn one() { LANES[LANE.with(|n| *n)].0.fetch_add(1, Relaxed); }
-    pub fn total() -> u64 { LANES.iter().map(|lane| lane.0.load(Relaxed)).sum() }
+    pub fn one() {
+        LANES[LANE.with(|n| *n)].0.fetch_add(1, Relaxed);
+    }
+    pub fn total() -> u64 {
+        LANES.iter().map(|lane| lane.0.load(Relaxed)).sum()
+    }
 }

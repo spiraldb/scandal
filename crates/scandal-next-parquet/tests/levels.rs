@@ -1,3 +1,14 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_possible_truncation,
+        clippy::clone_on_ref_ptr,
+        clippy::panic,
+        clippy::tests_outside_test_module,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
@@ -14,28 +25,38 @@ fn v1(pairs: &[(u8, u8)]) -> Page {
         }
     }
     Page::DataPage {
-        buf: buf.into(), num_values: pairs.len() as u32, encoding: Encoding::PLAIN,
-        def_level_encoding: Encoding::RLE, rep_level_encoding: Encoding::RLE, statistics: None,
+        buf: buf.into(),
+        num_values: pairs.len() as u32,
+        encoding: Encoding::PLAIN,
+        def_level_encoding: Encoding::RLE,
+        rep_level_encoding: Encoding::RLE,
+        statistics: None,
     }
 }
 
 #[test]
 fn ancestor_holes_and_empty_maps() {
     let path = Path::new(&[Struct(true), Map(true), Struct(false), Leaf(true)]).unwrap();
-    let page = v1(&[(0,0), (0,1), (0,2), (0,3), (1,4)]);
-    let piece = path.decode(&page, Carry::default(), &RowSet::from_range(0..4)).unwrap();
-    assert_eq!(piece.layers[0].valid, [false,true,true,true]);
-    assert_eq!(piece.layers[1].valid, [false,false,true,true]);
-    assert_eq!(piece.layers[1].offsets, [0,0,0,0,2]);
-    assert_eq!(piece.layers[2].valid, [true,true]);
-    assert_eq!(piece.layers[3].valid, [false,true]);
+    let page = v1(&[(0, 0), (0, 1), (0, 2), (0, 3), (1, 4)]);
+    let piece = path
+        .decode(&page, Carry::default(), &RowSet::from_range(0..4))
+        .unwrap();
+    assert_eq!(piece.layers[0].valid, [false, true, true, true]);
+    assert_eq!(piece.layers[1].valid, [false, false, true, true]);
+    assert_eq!(piece.layers[1].offsets, [0, 0, 0, 0, 2]);
+    assert_eq!(piece.layers[2].valid, [true, true]);
+    assert_eq!(piece.layers[3].valid, [false, true]);
     assert_eq!(piece.values, vec![0..1]);
 }
 
 #[test]
 fn continuation_at_each_depth_and_rejected_rows() {
     let path = Path::new(&[List(false), List(false), Leaf(false)]).unwrap();
-    let pages = [v1(&[(0,2),(2,2),(0,2)]), v1(&[(2,2)]), v1(&[(1,2),(0,2),(2,2)])];
+    let pages = [
+        v1(&[(0, 2), (2, 2), (0, 2)]),
+        v1(&[(2, 2)]),
+        v1(&[(1, 2), (0, 2), (2, 2)]),
+    ];
     let keep = RowSet::from_range(1..2);
     let a = path.decode(&pages[0], Carry::default(), &keep).unwrap();
     let b = path.decode(&pages[1], a.carry, &keep).unwrap();
@@ -44,49 +65,74 @@ fn continuation_at_each_depth_and_rejected_rows() {
     assert_eq!(b.values, vec![0..1]);
     assert_eq!(c.values, vec![0..1]);
     let mut layers = a.layers;
-    for piece in [b,c] {
-        for (layer, next) in layers.iter_mut().zip(piece.layers) { layer.append(next); }
+    for piece in [b, c] {
+        for (layer, next) in layers.iter_mut().zip(piece.layers) {
+            layer.append(next);
+        }
     }
-    assert_eq!(layers[0].offsets, [0,2]);
-    assert_eq!(layers[1].offsets, [0,2,3]);
-    assert_eq!(layers[2].valid, [true;3]);
+    assert_eq!(layers[0].offsets, [0, 2]);
+    assert_eq!(layers[1].offsets, [0, 2, 3]);
+    assert_eq!(layers[2].valid, [true; 3]);
     assert!(path.decode(&pages[1], Carry::default(), &keep).is_err());
-    assert!(path.decode(&v1(&[(0,0),(1,2)]), Carry::default(), &keep).is_err());
+    assert!(
+        path.decode(&v1(&[(0, 0), (1, 2)]), Carry::default(), &keep)
+            .is_err()
+    );
 }
 
 #[test]
 fn skip_a_billion_elements() {
     let path = Path::new(&[List(false), Leaf(false)]).unwrap();
     let mut page = v1(&[]);
-    if let Page::DataPage { buf, num_values, .. } = &mut page {
-        *num_values = (1<<30) + 2;
+    if let Page::DataPage {
+        buf, num_values, ..
+    } = &mut page
+    {
+        *num_values = (1 << 30) + 2;
         *buf = Bytes::from_static(&[
-            10,0,0,0, 2,0, 128,128,128,128,8,1, 2,0,
-            6,0,0,0, 132,128,128,128,8,1,
+            10, 0, 0, 0, 2, 0, 128, 128, 128, 128, 8, 1, 2, 0, 6, 0, 0, 0, 132, 128, 128, 128, 8, 1,
         ]);
     }
-    let p = path.decode(&page, Carry::default(), &RowSet::from_range(1..2)).unwrap();
+    let p = path
+        .decode(&page, Carry::default(), &RowSet::from_range(1..2))
+        .unwrap();
     assert_eq!(p.values, vec![1073741825..1073741826]);
-    assert_eq!(p.layers[0].offsets, [0,1]);
+    assert_eq!(p.layers[0].offsets, [0, 1]);
 }
 
 #[test]
 fn only_claim_physical_counts_and_proven_boundaries() {
-    let locations = [0,3].map(|first_row_index| PageLocation {
-        first_row_index, offset: first_row_index * 10, compressed_page_size: 10,
+    let locations = [0, 3].map(|first_row_index| PageLocation {
+        first_row_index,
+        offset: first_row_index * 10,
+        compressed_page_size: 10,
     });
-    assert_eq!(indexed_rows(&locations, 0..50, 5).unwrap(), [0..3,3..5]);
+    assert_eq!(indexed_rows(&locations, 0..50, 5).unwrap(), [0..3, 3..5]);
     assert!(indexed_rows(&locations, 0..50, 3).is_err());
-    let old = Counts::page(&v1(&[(0,0),(0,1),(1,1)]), true).unwrap();
-    assert_eq!((old.rows,old.entries,old.nulls,old.present()), (None,3,None,None));
+    let old = Counts::page(&v1(&[(0, 0), (0, 1), (1, 1)]), true).unwrap();
+    assert_eq!(
+        (old.rows, old.entries, old.nulls, old.present()),
+        (None, 3, None, None)
+    );
     let mut page = Page::DataPageV2 {
-        buf: Bytes::new(), num_values: 7, num_rows: 2, num_nulls: 3,
-        rep_levels_byte_len: 2, def_levels_byte_len: 2, encoding: Encoding::PLAIN,
-        is_compressed: false, statistics: None,
+        buf: Bytes::new(),
+        num_values: 7,
+        num_rows: 2,
+        num_nulls: 3,
+        rep_levels_byte_len: 2,
+        def_levels_byte_len: 2,
+        encoding: Encoding::PLAIN,
+        is_compressed: false,
+        statistics: None,
     };
     let new = Counts::page(&page, true).unwrap();
-    assert_eq!((new.rows,new.entries,new.nulls,new.present()), (Some(2),7,Some(3),Some(4)));
-    if let Page::DataPageV2 { num_nulls, .. } = &mut page { *num_nulls = 8; }
+    assert_eq!(
+        (new.rows, new.entries, new.nulls, new.present()),
+        (Some(2), 7, Some(3), Some(4))
+    );
+    if let Page::DataPageV2 { num_nulls, .. } = &mut page {
+        *num_nulls = 8;
+    }
     assert!(Counts::page(&page, true).is_err());
 }
 
@@ -101,65 +147,105 @@ fn invalid_paths_and_page_boundaries() {
     assert!(Path::new(&[Leaf(true), Leaf(true)]).is_err());
     let path = Path::new(&[List(false), Leaf(false)]).unwrap();
     let all = RowSet::from_range(0..2);
-    let previous = v1(&[(0,1)]);
+    let previous = v1(&[(0, 1)]);
     let a = path.decode(&previous, Carry::default(), &all).unwrap();
     let page = Page::DataPageV2 {
-        buf: Bytes::from_static(&[2,1,2,1]), num_values: 1, num_rows: 1, num_nulls: 0,
-        rep_levels_byte_len: 2, def_levels_byte_len: 2, encoding: Encoding::PLAIN,
-        is_compressed: false, statistics: None,
+        buf: Bytes::from_static(&[2, 1, 2, 1]),
+        num_values: 1,
+        num_rows: 1,
+        num_nulls: 0,
+        rep_levels_byte_len: 2,
+        def_levels_byte_len: 2,
+        encoding: Encoding::PLAIN,
+        is_compressed: false,
+        statistics: None,
     };
-    assert!(path.decode(&page,a.carry,&all).is_err());
-    assert!(path.decode(&v1(&[(0,1),(1,0)]), Carry::default(), &all).is_err());
-    let mut broken = v1(&[(0,1)]);
-    if let Page::DataPage { buf, .. } = &mut broken { buf.truncate(7); }
-    assert!(path.decode(&broken,Carry::default(),&all).is_err());
+    assert!(path.decode(&page, a.carry, &all).is_err());
+    assert!(
+        path.decode(&v1(&[(0, 1), (1, 0)]), Carry::default(), &all)
+            .is_err()
+    );
+    let mut broken = v1(&[(0, 1)]);
+    if let Page::DataPage { buf, .. } = &mut broken {
+        buf.truncate(7);
+    }
+    assert!(path.decode(&broken, Carry::default(), &all).is_err());
 }
 
 #[test]
 fn start_at_known_cut_without_reading_preceding_pages() {
     let path = Path::new(&[Struct(true), Leaf(false)]).unwrap();
-    let page = v1(&[(0,0),(0,1)]);
+    let page = v1(&[(0, 0), (0, 1)]);
     // Non-repeated paths omit the repetition stream.
-    let Page::DataPage { mut buf, .. } = page else { unreachable!() };
-    let page = Page::DataPage {
-        buf: buf.split_off(8), num_values: 2, encoding: Encoding::PLAIN,
-        def_level_encoding: Encoding::RLE, rep_level_encoding: Encoding::RLE, statistics: None,
+    let Page::DataPage { mut buf, .. } = page else {
+        unreachable!()
     };
-    assert_eq!(Counts::page(&page,false).unwrap().rows,Some(2));
-    let out = path.decode(&page, Carry::at(500), &RowSet::from_range(501..502)).unwrap();
-    assert_eq!(out.values,vec![0..1]);
-    assert_eq!(out.layers[1].valid,[true]);
-    assert_eq!(out.carry.next_row(),502);
+    let page = Page::DataPage {
+        buf: buf.split_off(8),
+        num_values: 2,
+        encoding: Encoding::PLAIN,
+        def_level_encoding: Encoding::RLE,
+        rep_level_encoding: Encoding::RLE,
+        statistics: None,
+    };
+    assert_eq!(Counts::page(&page, false).unwrap().rows, Some(2));
+    let out = path
+        .decode(&page, Carry::at(500), &RowSet::from_range(501..502))
+        .unwrap();
+    assert_eq!(out.values, vec![0..1]);
+    assert_eq!(out.layers[1].valid, [true]);
+    assert_eq!(out.carry.next_row(), 502);
 }
 
 #[test]
 fn header_prefix_stops_at_unindexed_v1() {
-    let known = Counts { rows: Some(3), entries: 9, nulls: Some(4) };
+    let known = Counts {
+        rows: Some(3),
+        entries: 9,
+        nulls: Some(4),
+    };
     assert_eq!(known.row_span(Some(5)).unwrap(), Some(5..8));
-    assert_eq!(known.row_span(None).unwrap(),None);
+    assert_eq!(known.row_span(None).unwrap(), None);
     assert!(known.row_span(Some(u64::MAX)).is_err());
-    let v1 = Counts::page(&v1(&[(0,1),(1,1)]),true).unwrap();
-    assert_eq!(v1.row_span(Some(0)).unwrap(),None);
+    let v1 = Counts::page(&v1(&[(0, 1), (1, 1)]), true).unwrap();
+    assert_eq!(v1.row_span(Some(0)).unwrap(), None);
 }
 
 #[test]
 fn every_v1_cut_preserves_selected_ancestors() {
     let path = Path::new(&[List(true), Struct(true), List(true), Leaf(true)]).unwrap();
-    let pairs = [(0,0),(0,1),(0,2),(1,3),(1,4),(1,5),(2,6),(2,5),(1,6),(0,6),(2,6)];
+    let pairs = [
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (1, 3),
+        (1, 4),
+        (1, 5),
+        (2, 6),
+        (2, 5),
+        (1, 6),
+        (0, 6),
+        (2, 6),
+    ];
     for mask in 0..16 {
         let keep = RowSet::from_indices((0..4).filter(|i| mask & (1 << i) != 0).collect()).unwrap();
         let page = v1(&pairs);
-        let whole = path.decode(&page,Carry::default(),&keep).unwrap();
+        let whole = path.decode(&page, Carry::default(), &keep).unwrap();
         for cut in 1..pairs.len() {
             let left = v1(&pairs[..cut]);
             let right = v1(&pairs[cut..]);
-            let mut a = path.decode(&left,Carry::default(),&keep).unwrap();
-            let b = path.decode(&right,a.carry,&keep).unwrap();
-            for (layer, next) in a.layers.iter_mut().zip(b.layers) { layer.append(next); }
-            assert_eq!(a.layers,whole.layers);
+            let mut a = path.decode(&left, Carry::default(), &keep).unwrap();
+            let b = path.decode(&right, a.carry, &keep).unwrap();
+            for (layer, next) in a.layers.iter_mut().zip(b.layers) {
+                layer.append(next);
+            }
+            assert_eq!(a.layers, whole.layers);
             let base = pairs[..cut].iter().filter(|p| p.1 == 6).count();
-            let ordinals = a.values.into_iter().flatten()
-                .chain(b.values.into_iter().flatten().map(|v| v+base));
+            let ordinals = a
+                .values
+                .into_iter()
+                .flatten()
+                .chain(b.values.into_iter().flatten().map(|v| v + base));
             assert!(ordinals.eq(whole.values.iter().cloned().flatten()));
         }
     }
@@ -167,27 +253,41 @@ fn every_v1_cut_preserves_selected_ancestors() {
 
 #[test]
 fn packed_word_cuts_and_rejected_continuations() {
-    let path = Path::new(&[List(false),Leaf(false)]).unwrap();
+    let path = Path::new(&[List(false), Leaf(false)]).unwrap();
     // A list crosses the word boundary. A rejected empty parent cannot resume.
     let packed = |empty: u8| {
-        let mut buf = vec![10,0,0,0, 19];
-        buf.extend([0;8]);
+        let mut buf = vec![10, 0, 0, 0, 19];
+        buf.extend([0; 8]);
         buf.push(1);
-        buf.extend([10,0,0,0, 19]);
-        buf.extend([255;7]);
+        buf.extend([10, 0, 0, 0, 19]);
+        buf.extend([255; 7]);
         buf.extend([255 ^ empty, 255]);
         Page::DataPage {
-            buf: buf.into(), num_values: 69, encoding: Encoding::PLAIN,
-            def_level_encoding: Encoding::RLE, rep_level_encoding: Encoding::RLE, statistics: None,
+            buf: buf.into(),
+            num_values: 69,
+            encoding: Encoding::PLAIN,
+            def_level_encoding: Encoding::RLE,
+            rep_level_encoding: Encoding::RLE,
+            statistics: None,
         }
     };
     let page = packed(0);
-    for rows in [vec![0,63,66],vec![63,64,65],vec![64],vec![]] {
+    for rows in [vec![0, 63, 66], vec![63, 64, 65], vec![64], vec![]] {
         let keep = RowSet::from_indices(rows.clone()).unwrap();
         let piece = path.decode(&page, Carry::default(), &keep).unwrap();
         let expected = (0..69).filter(|&i| rows.contains(&(i - u64::from(i >= 64))));
-        assert!(piece.values.into_iter().flatten().map(|v| v as u64).eq(expected));
-        assert_eq!(piece.carry.next_row(),68);
+        assert!(
+            piece
+                .values
+                .into_iter()
+                .flatten()
+                .map(|v| v as u64)
+                .eq(expected)
+        );
+        assert_eq!(piece.carry.next_row(), 68);
     }
-    assert!(path.decode(&packed(128), Carry::default(), &RowSet::default()).is_err());
+    assert!(
+        path.decode(&packed(128), Carry::default(), &RowSet::default())
+            .is_err()
+    );
 }

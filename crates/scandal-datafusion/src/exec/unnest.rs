@@ -3,8 +3,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::Result as DFResult;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
@@ -67,7 +67,11 @@ impl UnnestEmit {
         // before expanding the list, including live dynamic predicates.
         let bound_parent_filter =
             PushedPredicate::bind_conjunction(preds, dtype).map_err(vortex_to_df_err)?;
-        Ok(ScanRequest::new_with_session(bound_parent_filter, self.bind(dtype)?, scan.vortex_session()))
+        Ok(ScanRequest::new_with_session(
+            bound_parent_filter,
+            self.bind(dtype)?,
+            scan.vortex_session(),
+        ))
     }
 
     /// Bind element and post filters in their respective domains.
@@ -134,15 +138,28 @@ const fn null_handling_label(nh: UnnestNullHandling) -> &'static str {
 
 impl UnnestSource for ScandalExec {
     fn unnest_input(&self) -> Option<UnnestInput<'_>> {
-        if self.has_inexact_pushed_filter() || self.limit().is_some() || self.zone_sort_order().is_some() { return None }
+        if self.has_inexact_pushed_filter()
+            || self.limit().is_some()
+            || self.zone_sort_order().is_some()
+        {
+            return None;
+        }
         Some(UnnestInput {
-            schema: self.table_schema(), session: self.vortex_session(), projection: self.table_slot_projection()?,
-            predicates: self.pushed_predicates(), dynamic: self.dynamic_filters(),
+            schema: self.table_schema(),
+            session: self.vortex_session(),
+            projection: self.table_slot_projection()?,
+            predicates: self.pushed_predicates(),
+            dynamic: self.dynamic_filters(),
         })
     }
 
-    fn with_unnest(&self, properties: PlanProperties, parents: Vec<PushedPredicate>,
-        dynamic: Vec<PhysicalExprRef>, output: UnnestEmit) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+    fn with_unnest(
+        &self,
+        properties: PlanProperties,
+        parents: Vec<PushedPredicate>,
+        dynamic: Vec<PhysicalExprRef>,
+        output: UnnestEmit,
+    ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
         let mut next = self.clone_with_table_filters(parents, dynamic);
         next.output_partitions = properties.partitioning.partition_count();
         next.cache = Arc::new(properties);
@@ -217,7 +234,11 @@ impl ScandalExec {
             }
 
             let dynamic = DynamicFilterTracking::classify(&remapped).contains_dynamic_filter();
-            let terms = if dynamic { datafusion::physical_expr::split_conjunction(&remapped) } else { vec![&remapped] };
+            let terms = if dynamic {
+                datafusion::physical_expr::split_conjunction(&remapped)
+            } else {
+                vec![&remapped]
+            };
             let mut status = PushedDown::No;
             for term in terms {
                 if DynamicFilterTracking::classify(term).contains_dynamic_filter() {
@@ -225,10 +246,17 @@ impl ScandalExec {
                 } else if let Some(expr) = converter.try_convert(term, table_schema)?
                     && is_infallible(&expr)
                 {
-                    let cols = collect_columns(term).into_iter().map(|c| FieldOrdinal(c.index())).collect();
+                    let cols = collect_columns(term)
+                        .into_iter()
+                        .map(|c| FieldOrdinal(c.index()))
+                        .collect();
                     let pred = PushedPredicate::new(expr, cols);
-                    if !new_parent_preds.contains(&pred) { new_parent_preds.push(pred); }
-                    if !dynamic { status = PushedDown::Yes; }
+                    if !new_parent_preds.contains(&pred) {
+                        new_parent_preds.push(pred);
+                    }
+                    if !dynamic {
+                        status = PushedDown::Yes;
+                    }
                 } else {
                     continue;
                 }

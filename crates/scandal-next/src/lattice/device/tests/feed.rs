@@ -2,37 +2,51 @@ use super::*;
 
 #[test]
 fn only_taken_reads_and_retained_values_cost_memory() {
-    let scan = small(1024,2,Arc::default(),&[4,4,4]);
+    let scan = small(1024, 2, Arc::default(), &[4, 4, 4]);
     let mut worker = scan.worker();
-    for files in [2,1] {
-        assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
-        assert_eq!(scan.drawn(),0);
+    for files in [2, 1] {
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+        assert_eq!(scan.drawn(), 0);
         let active = reads(&scan);
-        assert_eq!(scan.drawn(),files);
-        for read in active { read.complete(3,Ok(vec![0].into())); }
-        assert_eq!(scan.drawn(),files);
-        for _ in 0..files { assert!(matches!(advance(&mut worker),Ok(Progress::Output(_)))); }
-        assert_eq!(scan.drawn(),0);
+        assert_eq!(scan.drawn(), files);
+        for read in active {
+            read.complete(3, Ok(vec![0].into()));
+        }
+        assert_eq!(scan.drawn(), files);
+        for _ in 0..files {
+            assert!(matches!(advance(&mut worker), Ok(Progress::Output(_))));
+        }
+        assert_eq!(scan.drawn(), 0);
     }
-    assert!(matches!(advance(&mut worker),Ok(Progress::Done)));
-    assert!(scan.stats().peak_bytes>=1+4*8);
+    assert!(matches!(advance(&mut worker), Ok(Progress::Done)));
+    assert!(scan.stats().peak_bytes > 4 * 8);
 }
 
 #[test]
 fn grouped_takes_never_publish_an_empty_tail() {
     // Nine survivors shared eight ways. Rounding each take up to two
     // would exhaust the input before the last three takers arrived.
-    let dtype = DType::Primitive(PType::I64,NonNullable);
-    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype]),NonNullable);
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let root = DType::Struct(StructFields::new(["x"].into(), vec![dtype]), NonNullable);
     let column = ColumnPlan::resident(PrimitiveArray::from_iter(0..17i64).into_array());
-    let plan = Plan::group(17,root.clone(),Children::resident(vec![column])).unwrap();
+    let plan = Plan::group(17, root.clone(), Children::resident(vec![column])).unwrap();
     let key = vortex_expr::col("x").bind(&root).unwrap();
-    let emit = Emit::grouped_aggregate(vec![key],vec![AggRequest::row_count()]).unwrap();
-    let query = Query { rows:Some(RowSet::from_range(3..12)), filter:None, ordered:false, wanted:Wanted::All, emit };
-    let config = Config { engine:scan::Engine::Cursor,workers:8,
-        memory:1024,reads:1,
-        ..Config::new(scandal::session::new_scan_session()) };
-    let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+    let emit = Emit::grouped_aggregate(vec![key], vec![AggRequest::row_count()]).unwrap();
+    let query = Query {
+        rows: Some(RowSet::from_range(3..12)),
+        filter: None,
+        ordered: false,
+        wanted: Wanted::All,
+        emit,
+    };
+    let config = Config {
+        engine: scan::Engine::Cursor,
+        workers: 8,
+        memory: 1024,
+        reads: 1,
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
     let mut worker = scan.worker();
     let mut groups = 0;
     loop {
@@ -45,147 +59,271 @@ fn grouped_takes_never_publish_an_empty_tail() {
             _ => panic!("resident keys stalled"),
         }
     }
-    assert_eq!(groups,9);
+    assert_eq!(groups, 9);
 }
 
 #[test]
 fn correlated_filters_cannot_end_a_prefix_early() {
     // Both tests admit one row in ten. Their intersection can be either
     // of them, or empty until the last page.
-    for common_from in [0,9] {
-        let ty = DType::Primitive(PType::I64,NonNullable);
-        let root = DType::Struct(StructFields::new(["x","y"].into(),vec![ty.clone();2]),NonNullable);
+    for common_from in [0, 9] {
+        let ty = DType::Primitive(PType::I64, NonNullable);
+        let root = DType::Struct(
+            StructFields::new(["x", "y"].into(), vec![ty.clone(); 2]),
+            NonNullable,
+        );
         let field = |y| {
-            let pages = (0..10).map(|i| {
-                let shift = i64::from(y && i<common_from);
-                ColumnPlan::resident(PrimitiveArray::from_iter((0..10i64).map(|j|(j+shift)%10)).into_array())
-            }).collect();
-            Arc::new(ColumnPlan::concat(ty.clone(),pages).unwrap())
+            let pages = (0..10)
+                .map(|i| {
+                    let shift = i64::from(y && i < common_from);
+                    ColumnPlan::resident(
+                        PrimitiveArray::from_iter((0..10i64).map(|j| (j + shift) % 10))
+                            .into_array(),
+                    )
+                })
+                .collect();
+            Arc::new(ColumnPlan::concat(ty.clone(), pages).unwrap())
         };
-        let plan = Plan::group(100,root.clone(),Children::resident(vec![field(false),field(true)])).unwrap();
-        let test = |name| vortex_expr::lt(vortex_expr::col(name),vortex_expr::lit(1i64));
-        let filter = vortex_expr::and(test("x"),test("y")).bind(&root).unwrap();
-        let query = Query { rows:None, ordered:true, wanted:Wanted::First(1), filter:Some(filter),
-            emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
-        let config = Config { engine:scan::Engine::Cursor, workers:8,
-            memory:4096,reads:8,
-            ..Config::new(scandal::session::new_scan_session()) };
-        let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+        let plan = Plan::group(
+            100,
+            root.clone(),
+            Children::resident(vec![field(false), field(true)]),
+        )
+        .unwrap();
+        let test = |name| vortex_expr::lt(vortex_expr::col(name), vortex_expr::lit(1i64));
+        let filter = vortex_expr::and(test("x"), test("y")).bind(&root).unwrap();
+        let query = Query {
+            rows: None,
+            ordered: true,
+            wanted: Wanted::First(1),
+            filter: Some(filter),
+            emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
+        };
+        let config = Config {
+            engine: scan::Engine::Cursor,
+            workers: 8,
+            memory: 4096,
+            reads: 8,
+            ..Config::new(scandal::session::new_scan_session())
+        };
+        let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
         let mut worker = scan.worker();
         let mut out = vec![];
         loop {
-            match worker.step(||0,0).unwrap() {
+            match worker.step(|| 0, 0).unwrap() {
                 Progress::Continue => (),
                 Progress::Output(batch) => out.extend(batch.positions()),
                 Progress::Done => break,
                 _ => panic!("resident prefix stalled"),
             }
         }
-        assert_eq!(out,[common_from*10]);
+        assert_eq!(out, [common_from * 10]);
     }
 }
 
 #[test]
 fn a_cold_test_leaves_even_adjacent_payload_unread() {
-    for offset in [1,2] {
-        let dtype = DType::Primitive(PType::I64,NonNullable);
-        let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
-        let x = Arc::new(ColumnPlan::array(4,dtype.clone(),Span {object:0,offset:0,len:1},|_| {
-            Ok(PrimitiveArray::from_iter(0..4i64).into_array())
-        }));
-        let y = Arc::new(ColumnPlan::array(4,dtype,Span {object:0,offset,len:1},|_|panic!("unused payload")));
-        let plan = Plan::group(4,root.clone(),Children::resident(vec![x,y])).unwrap();
-        let query = Query { rows:None,ordered:false,wanted:Wanted::All,
-            filter:Some(vortex_expr::lt(vortex_expr::col("x"),vortex_expr::lit(0i64)).bind(&root).unwrap()),
-            emit:Path::project(&root,vec![FieldOrdinal(1).into()]).unwrap() };
-        let config = Config { engine:scan::Engine::Cursor,workers:1,
-            objects:vec![Object { name:vec![1],revision:vec![] }],
-            ..Config::new(scandal::session::new_scan_session()) };
-        let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+    for offset in [1, 2] {
+        let dtype = DType::Primitive(PType::I64, NonNullable);
+        let root = DType::Struct(
+            StructFields::new(["x", "y"].into(), vec![dtype.clone(); 2]),
+            NonNullable,
+        );
+        let x = Arc::new(ColumnPlan::array(
+            4,
+            dtype.clone(),
+            Span {
+                object: 0,
+                offset: 0,
+                len: 1,
+            },
+            |_| Ok(PrimitiveArray::from_iter(0..4i64).into_array()),
+        ));
+        let y = Arc::new(ColumnPlan::array(
+            4,
+            dtype,
+            Span {
+                object: 0,
+                offset,
+                len: 1,
+            },
+            |_| panic!("unused payload"),
+        ));
+        let plan = Plan::group(4, root.clone(), Children::resident(vec![x, y])).unwrap();
+        let query = Query {
+            rows: None,
+            ordered: false,
+            wanted: Wanted::All,
+            filter: Some(
+                vortex_expr::lt(vortex_expr::col("x"), vortex_expr::lit(0i64))
+                    .bind(&root)
+                    .unwrap(),
+            ),
+            emit: Path::project(&root, vec![FieldOrdinal(1).into()]).unwrap(),
+        };
+        let config = Config {
+            engine: scan::Engine::Cursor,
+            workers: 1,
+            objects: vec![Object {
+                name: vec![1],
+                revision: vec![],
+            }],
+            ..Config::new(scandal::session::new_scan_session())
+        };
+        let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
         let mut worker = scan.worker();
-        assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
         let read = scan.next_read(1).unwrap();
-        assert_eq!((read.span().offset,read.span().len),(0,1));
-        read.complete(2,Ok(vec![0].into()));
-        assert!(matches!(advance(&mut worker),Ok(Progress::Done)));
-        assert_eq!(scan.stats().reads,1);
+        assert_eq!((read.span().offset, read.span().len), (0, 1));
+        read.complete(2, Ok(vec![0].into()));
+        assert!(matches!(advance(&mut worker), Ok(Progress::Done)));
+        assert_eq!(scan.stats().reads, 1);
     }
 }
 
 #[test]
 fn a_dictionary_in_a_chunk_can_rule_out_its_codes() {
-    let chunk = |base,entries:[i64;2]| {
-        let codes = ints([0,1,0,1],&[4],base);
-        let values = ints(entries,&[2],base+10);
-        Arc::new(ColumnPlan::dict(codes,values).unwrap())
+    let chunk = |base, entries: [i64; 2]| {
+        let codes = ints([0, 1, 0, 1], &[4], base);
+        let values = ints(entries, &[2], base + 10);
+        Arc::new(ColumnPlan::dict(codes, values).unwrap())
     };
-    let pages = vec![chunk(0,[7,8]),chunk(20,[9,1])];
-    let col = ColumnPlan::concat(pages[0].dtype().clone(),pages).unwrap();
-    let ask = Ask { engine:scan::Engine::Cursor,workers:1,plan:table(vec![Arc::new(col)]),
-        filter:Some(vortex_expr::lt(vortex_expr::col("a"),vortex_expr::lit(2i64))),
-        wanted:Wanted::All,rows:None,emit:None };
-    let (rows,reads) = ask.reads(None).unwrap();
-    assert_eq!(rows,vec![vec![Some(1)];2]);
-    assert_eq!(reads,[10,20,30]);
+    let pages = vec![chunk(0, [7, 8]), chunk(20, [9, 1])];
+    let col = ColumnPlan::concat(pages[0].dtype().clone(), pages).unwrap();
+    let ask = Ask {
+        engine: scan::Engine::Cursor,
+        workers: 1,
+        plan: table(vec![Arc::new(col)]),
+        filter: Some(vortex_expr::lt(
+            vortex_expr::col("a"),
+            vortex_expr::lit(2i64),
+        )),
+        wanted: Wanted::All,
+        rows: None,
+        emit: None,
+    };
+    let (rows, reads) = ask.reads(None).unwrap();
+    assert_eq!(rows, vec![vec![Some(1)]; 2]);
+    assert_eq!(reads, [10, 20, 30]);
 }
 
 #[test]
 fn a_dictionary_trial_does_not_split_a_read() {
     let chunk = |base| {
-        let codes = ints([0,1,0,1],&[4],base);
-        let values = ints([9,1],&[2],base+1);
-        Arc::new(ColumnPlan::dict(codes,values).unwrap())
+        let codes = ints([0, 1, 0, 1], &[4], base);
+        let values = ints([9, 1], &[2], base + 1);
+        Arc::new(ColumnPlan::dict(codes, values).unwrap())
     };
-    let pages = vec![chunk(0),chunk(10)];
-    let col = ColumnPlan::concat(pages[0].dtype().clone(),pages).unwrap();
-    let ask = Ask { engine:scan::Engine::Cursor,workers:1,plan:table(vec![Arc::new(col)]),
-        filter:Some(vortex_expr::lt(vortex_expr::col("a"),vortex_expr::lit(2i64))),
-        wanted:Wanted::All,rows:None,emit:None };
-    let (rows,reads) = ask.reads(None).unwrap();
-    assert_eq!(rows,vec![vec![Some(1)];4]);
-    assert_eq!(reads,[0,10]);
+    let pages = vec![chunk(0), chunk(10)];
+    let col = ColumnPlan::concat(pages[0].dtype().clone(), pages).unwrap();
+    let ask = Ask {
+        engine: scan::Engine::Cursor,
+        workers: 1,
+        plan: table(vec![Arc::new(col)]),
+        filter: Some(vortex_expr::lt(
+            vortex_expr::col("a"),
+            vortex_expr::lit(2i64),
+        )),
+        wanted: Wanted::All,
+        rows: None,
+        emit: None,
+    };
+    let (rows, reads) = ask.reads(None).unwrap();
+    assert_eq!(rows, vec![vec![Some(1)]; 4]);
+    assert_eq!(reads, [0, 10]);
 }
 
 /// All descriptions except the first have landed. There is only enough
 /// room for three footers. Reordering must keep the root addresses.
 #[test]
 fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
-    let dtype = DType::Primitive(PType::I64,NonNullable);
-    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let root = DType::Struct(
+        StructFields::new(["x"].into(), vec![dtype.clone()]),
+        NonNullable,
+    );
     let session = scandal::session::new_scan_session();
-    for separate in [None,Some(false),Some(true)] {
-        let files = [30i64,20,10].into_iter().enumerate().map(|(i,key)| {
-            let span = move |offset| Span { object:0,offset:offset+i as u64*10,len:1 };
-            let high = if separate==Some(true) { key+1 } else { 40 };
-            let col = ColumnPlan::array(2,dtype.clone(),span(100),
-                move |_|Ok(PrimitiveArray::from_iter([key,high]).into_array()));
-            let mut group = Plan::group(2,root.clone(),Children::resident(vec![Arc::new(col)])).unwrap();
-            if separate.is_some() {
-                let zone = Zone { min:Some(key.into()),upper:Some(InclusiveUpper(high.into())),..Default::default() };
-                let table = ZoneTable::from_zones(dtype.clone(),[2].into(),&[zone],&mut ExecutionCtx::new(session.clone())).unwrap();
-                group = group.with_evidence(crate::plan::Evidence::Zones(Arc::new(move |_|Some(crate::plan::Cell::ready(table.clone())))));
-            }
-            let group = Arc::new(group);
-            crate::plan::Cell::read(span(0),move |_|Ok(Step::Ready(group.clone(),0)))
-        }).collect();
-        let plan = crate::plan::Directory::plan(root.clone(),files);
-        let expr = dynamic(CompareOperator::Lte,||None,dtype.clone(),true,vortex_expr::col("x"));
-        let query = Query { rows:None,filter:None,ordered:false,
-            wanted:Wanted::Candidates(vec![Advice::new(expr.bind(&root).unwrap()).unwrap()]),
-            emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
-        let config = Config { engine:scan::Engine::Cursor,workers:4,reads:4,memory:3,
-            top_k:Some(scan::TopK { field:FieldOrdinal(0),descending:false,fetch:1 }),
-            objects:vec![Object { name:vec![1],revision:vec![] }],..Config::new(session.clone()) };
-        let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+    for separate in [None, Some(false), Some(true)] {
+        let files = [30i64, 20, 10]
+            .into_iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let span = move |offset| Span {
+                    object: 0,
+                    offset: offset + i as u64 * 10,
+                    len: 1,
+                };
+                let high = if separate == Some(true) { key + 1 } else { 40 };
+                let col = ColumnPlan::array(2, dtype.clone(), span(100), move |_| {
+                    Ok(PrimitiveArray::from_iter([key, high]).into_array())
+                });
+                let mut group =
+                    Plan::group(2, root.clone(), Children::resident(vec![Arc::new(col)])).unwrap();
+                if separate.is_some() {
+                    let zone = Zone {
+                        min: Some(key.into()),
+                        upper: Some(InclusiveUpper(high.into())),
+                        ..Default::default()
+                    };
+                    let table = ZoneTable::from_zones(
+                        dtype.clone(),
+                        [2].into(),
+                        &[zone],
+                        &mut ExecutionCtx::new(session.clone()),
+                    )
+                    .unwrap();
+                    group =
+                        group.with_evidence(crate::plan::Evidence::Zones(Arc::new(move |_| {
+                            Some(crate::plan::Cell::ready(table.clone()))
+                        })));
+                }
+                let group = Arc::new(group);
+                crate::plan::Cell::read(span(0), move |_| Ok(Step::Ready(group.clone(), 0)))
+            })
+            .collect();
+        let plan = crate::plan::Directory::plan(root.clone(), files);
+        let expr = dynamic(
+            CompareOperator::Lte,
+            || None,
+            dtype.clone(),
+            true,
+            vortex_expr::col("x"),
+        );
+        let query = Query {
+            rows: None,
+            filter: None,
+            ordered: false,
+            wanted: Wanted::Candidates(vec![Advice::new(expr.bind(&root).unwrap()).unwrap()]),
+            emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
+        };
+        let config = Config {
+            engine: scan::Engine::Cursor,
+            workers: 4,
+            reads: 4,
+            memory: 3,
+            top_k: Some(scan::TopK {
+                field: FieldOrdinal(0),
+                descending: false,
+                fetch: 1,
+            }),
+            objects: vec![Object {
+                name: vec![1],
+                revision: vec![],
+            }],
+            ..Config::new(session.clone())
+        };
+        let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
         let mut worker = scan.worker();
-        assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
         let mut footers = reads(&scan);
-        assert_eq!(footers.len(),3);
+        assert_eq!(footers.len(), 3);
         let first = footers.remove(0);
-        for job in footers { job.complete(3,Ok(vec![0].into())) }
-        assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
-        first.complete(3,Ok(vec![0].into()));
-        let (mut visits,mut rows) = (vec![],vec![]);
+        for job in footers {
+            job.complete(3, Ok(vec![0].into()))
+        }
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+        first.complete(3, Ok(vec![0].into()));
+        let (mut visits, mut rows) = (vec![], vec![]);
         loop {
             match advance(&mut worker).unwrap() {
                 Progress::Output(batch) => rows.extend(batch.positions()),
@@ -193,28 +331,49 @@ fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
                 Progress::Idle => {
                     let job = scan.next_read(4).unwrap();
                     visits.push(job.span().offset);
-                    job.complete(5,Ok(vec![0].into()));
+                    job.complete(5, Ok(vec![0].into()));
                 }
                 _ => unreachable!(),
             }
         }
-        assert_eq!(visits,if separate==Some(true) { [120,110,100] } else { [100,110,120] });
+        assert_eq!(
+            visits,
+            if separate == Some(true) {
+                [120, 110, 100]
+            } else {
+                [100, 110, 120]
+            }
+        );
         rows.sort_unstable();
         let stride = crate::plan::Directory::STRIDE;
-        assert_eq!(rows,[0,1,stride,stride+1,2*stride,2*stride+1]);
+        assert_eq!(rows, [0, 1, stride, stride + 1, 2 * stride, 2 * stride + 1]);
     }
 }
 
 /// Vortex nested seed 1480. The parent and child use one physical stream.
 #[test]
 fn a_child_dictionary_cannot_describe_its_parent() {
-    let dict = ColumnPlan::dict(ints([0,1],&[2],0),ints([7,8],&[2],10)).unwrap();
-    let dtype = DType::Struct(StructFields::new(["x"].into(),vec![dict.dtype().clone()]),NonNullable);
-    let parent = ColumnPlan::structure(2,dtype,Children::resident(vec![Arc::new(dict)]),None).unwrap();
+    let dict = ColumnPlan::dict(ints([0, 1], &[2], 0), ints([7, 8], &[2], 10)).unwrap();
+    let dtype = DType::Struct(
+        StructFields::new(["x"].into(), vec![dict.dtype().clone()]),
+        NonNullable,
+    );
+    let parent =
+        ColumnPlan::structure(2, dtype, Children::resident(vec![Arc::new(dict)]), None).unwrap();
     let a = vortex_expr::col("a");
-    let child = vortex_expr::get_item("x",a.clone());
-    let filter = vortex_expr::or(vortex_expr::is_not_null(a),vortex_expr::lt(child,vortex_expr::lit(0i64)));
-    let ask = Ask { engine:scan::Engine::Cursor,workers:1,plan:table(vec![Arc::new(parent)]),
-        filter:Some(filter),wanted:Wanted::All,rows:None,emit:None };
-    assert_eq!(ask.positions().unwrap(),[0,1]);
+    let child = vortex_expr::get_item("x", a.clone());
+    let filter = vortex_expr::or(
+        vortex_expr::is_not_null(a),
+        vortex_expr::lt(child, vortex_expr::lit(0i64)),
+    );
+    let ask = Ask {
+        engine: scan::Engine::Cursor,
+        workers: 1,
+        plan: table(vec![Arc::new(parent)]),
+        filter: Some(filter),
+        wanted: Wanted::All,
+        rows: None,
+        emit: None,
+    };
+    assert_eq!(ask.positions().unwrap(), [0, 1]);
 }

@@ -9,9 +9,9 @@ pub use partial::extract_row_scalars;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, UInt64Array};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type};
+use arrow_array::{ArrayRef as ArrowArrayRef, Int64Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, SchemaRef};
 use datafusion::common::stats::Precision;
 use datafusion::common::{DataFusionError, Result as DFResult, ScalarValue, Statistics};
@@ -200,9 +200,11 @@ impl ScandalAggExpr {
     pub fn push_agg_requests(&self, root_dtype: &DType, out: &mut Vec<AggRequest>) -> DFResult<()> {
         match self {
             Self::CountStar => out.push(AggRequest::row_count()),
-            Self::DistinctKey { .. } => return Err(DataFusionError::Internal(
-                "a DISTINCT key must be bound with the grouping keys".into(),
-            )),
+            Self::DistinctKey { .. } => {
+                return Err(DataFusionError::Internal(
+                    "a DISTINCT key must be bound with the grouping keys".into(),
+                ));
+            }
             Self::CountDistinct { col } => {
                 out.push(
                     AggRequest::top_field(
@@ -300,7 +302,9 @@ impl ScandalAggExpr {
                 });
                 if matches!(
                     sum_data_type,
-                    DataType::Decimal64(_, _) | DataType::Decimal128(_, _) | DataType::Decimal256(_, _)
+                    DataType::Decimal64(_, _)
+                        | DataType::Decimal128(_, _)
+                        | DataType::Decimal256(_, _)
                 ) {
                     push_direct_sum(bound, root_dtype, opts, out)?;
                 } else {
@@ -434,7 +438,11 @@ pub struct AggregateEmit {
 
 impl AggregateEmit {
     pub(crate) fn properties(&self, output_schema: SchemaRef, partitions: usize) -> PlanProperties {
-        let emission = if self.streams_partials() { EmissionType::Incremental } else { EmissionType::Final };
+        let emission = if self.streams_partials() {
+            EmissionType::Incremental
+        } else {
+            EmissionType::Final
+        };
         PlanProperties::new(
             EquivalenceProperties::new(output_schema),
             Partitioning::UnknownPartitioning(partitions.max(1)),
@@ -455,9 +463,9 @@ impl AggregateEmit {
             || req.is_floating_sum()
             || (req.func().is::<SumV2>()
                 && Self::can_merge_decimal(exact_rows)
-                && req.input().is_some_and(|inp| {
-                    matches!(inp.dtype(), DType::Decimal(dec, _) if dec.precision() <= 66)
-                }))
+                && req.input().is_some_and(
+                    |inp| matches!(inp.dtype(), DType::Decimal(dec, _) if dec.precision() <= 66),
+                ))
     }
 
     pub fn bind(dtype: &DType, aggs: &[ScandalAggExpr], keys: &[Expression]) -> DFResult<Emit> {
@@ -573,15 +581,27 @@ impl AggregateEmit {
 }
 
 impl AggregateSource for ScandalExec {
-    fn emit(&self) -> &ScanEmit { self.emit() }
-    fn table_schema(&self) -> &SchemaRef { self.table_schema() }
-    fn table_slot_projection(&self) -> Option<&[usize]> { self.table_slot_projection() }
-    fn vortex_session(&self) -> &VortexSession { self.vortex_session() }
+    fn emit(&self) -> &ScanEmit {
+        self.emit()
+    }
+    fn table_schema(&self) -> &SchemaRef {
+        self.table_schema()
+    }
+    fn table_slot_projection(&self) -> Option<&[usize]> {
+        self.table_slot_projection()
+    }
+    fn vortex_session(&self) -> &VortexSession {
+        self.vortex_session()
+    }
     fn can_sum_decimal(&self, grouped: bool) -> bool {
         !grouped || AggregateEmit::can_merge_decimal(self.table().plan().row_domain().exact_rows())
     }
-    fn dynamic_filters(&self) -> &[Arc<dyn datafusion::physical_expr::PhysicalExpr>] { self.dynamic_filters() }
-    fn without_dynamic_filters(&self) -> Self { self.without_dynamic_filters() }
+    fn dynamic_filters(&self) -> &[Arc<dyn datafusion::physical_expr::PhysicalExpr>] {
+        self.dynamic_filters()
+    }
+    fn without_dynamic_filters(&self) -> Self {
+        self.without_dynamic_filters()
+    }
     fn can_reduce(&self) -> bool {
         !self.has_deletes() && !self.has_inexact_pushed_filter() && self.limit().is_none()
     }
@@ -622,9 +642,7 @@ impl ScandalExec {
         let emit = AggregateEmit::bind(dtype, aggs, keys)?;
         let exact_rows = self.table().plan().row_domain().exact_rows();
         let request = ScanRequest::new_with_session(filter, emit, self.vortex_session())
-            .with_reorderable_aggregates(|req| {
-                AggregateEmit::accepts_parallel(req, exact_rows)
-            });
+            .with_reorderable_aggregates(|req| AggregateEmit::accepts_parallel(req, exact_rows));
         Ok(request)
     }
 
@@ -760,9 +778,11 @@ pub fn output_agg_batch(
             .ok_or_else(|| DataFusionError::Internal("Missing aggregate output field".into()))?
             .data_type();
         match agg {
-            ScandalAggExpr::DistinctKey { .. } => return Err(DataFusionError::Internal(
-                "a DISTINCT key requires a grouped partial".into(),
-            )),
+            ScandalAggExpr::DistinctKey { .. } => {
+                return Err(DataFusionError::Internal(
+                    "a DISTINCT key requires a grouped partial".into(),
+                ));
+            }
             ScandalAggExpr::CountDistinct { .. } => {
                 let state = value
                     .ok_or_else(|| DataFusionError::Internal("Missing DISTINCT state".into()))?;
@@ -781,8 +801,7 @@ pub fn output_agg_batch(
             | ScandalAggExpr::MaxExpr { .. } => {
                 columns.push(output_scalar(ctx, value.as_ref(), target)?.to_array_of_size(1)?);
             }
-            ScandalAggExpr::Sum { .. }
-            | ScandalAggExpr::SumExpr { .. } => {
+            ScandalAggExpr::Sum { .. } | ScandalAggExpr::SumExpr { .. } => {
                 columns.push(output_sum(ctx, value.as_ref(), target)?);
             }
             ScandalAggExpr::AvgPartial { sum_data_type, .. } => {
@@ -820,37 +839,60 @@ fn count_value(value: Option<&Scalar>) -> DFResult<u64> {
 
 /// DataFusion adds SUM states modulo the accumulator width. A SQL cast
 /// checks precision instead, rejecting even states that later cancel.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "SUM state arithmetic wraps at the accumulator width."
+)]
 pub(super) fn sum_array(array: ArrowArrayRef, target: &DataType) -> DFResult<ArrowArrayRef> {
     if array.data_type() == target {
         return Ok(array);
     }
     macro_rules! narrow {
         ($from:ty, $to:ty, $convert:expr, $p:expr, $s:expr) => {
-            Ok(Arc::new(array.as_primitive::<$from>().unary::<_, $to>($convert)
-                .with_precision_and_scale(*$p, *$s)?))
+            Ok(Arc::new(
+                array
+                    .as_primitive::<$from>()
+                    .unary::<_, $to>($convert)
+                    .with_precision_and_scale(*$p, *$s)?,
+            ))
         };
     }
     match (array.data_type(), target) {
-        (DataType::Decimal256(_, a), DataType::Decimal128(p, s)) if a == s =>
-            narrow!(Decimal256Type, Decimal128Type, |x| x.as_i128(), p, s),
-        (DataType::Decimal128(_, a), DataType::Decimal128(p, s)) if a == s =>
-            narrow!(Decimal128Type, Decimal128Type, |x| x, p, s),
-        (DataType::Decimal128(_, a), DataType::Decimal64(p, s)) if a == s =>
-            narrow!(Decimal128Type, Decimal64Type, |x| x as i64, p, s),
-        (DataType::Decimal128(_, a), DataType::Decimal32(p, s)) if a == s =>
-            narrow!(Decimal128Type, Decimal32Type, |x| x as i32, p, s),
-        _ => Ok(arrow_cast::cast_with_options(&array, target, &arrow_cast::CastOptions {
-            safe: false, ..Default::default()
-        })?),
+        (DataType::Decimal256(_, a), DataType::Decimal128(p, s)) if a == s => {
+            narrow!(Decimal256Type, Decimal128Type, |x| x.as_i128(), p, s)
+        }
+        (DataType::Decimal128(_, a), DataType::Decimal128(p, s)) if a == s => {
+            narrow!(Decimal128Type, Decimal128Type, |x| x, p, s)
+        }
+        (DataType::Decimal128(_, a), DataType::Decimal64(p, s)) if a == s => {
+            narrow!(Decimal128Type, Decimal64Type, |x| x as i64, p, s)
+        }
+        (DataType::Decimal128(_, a), DataType::Decimal32(p, s)) if a == s => {
+            narrow!(Decimal128Type, Decimal32Type, |x| x as i32, p, s)
+        }
+        _ => Ok(arrow_cast::cast_with_options(
+            &array,
+            target,
+            &arrow_cast::CastOptions {
+                safe: false,
+                ..Default::default()
+            },
+        )?),
     }
 }
 
-fn output_sum(ctx: &mut ExecutionCtx, value: Option<&Scalar>, target: &DataType) -> DFResult<ArrowArrayRef> {
+fn output_sum(
+    ctx: &mut ExecutionCtx,
+    value: Option<&Scalar>,
+    target: &DataType,
+) -> DFResult<ArrowArrayRef> {
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(arrow_array::new_null_array(target, 1));
     };
-    let array = ConstantArray::new(value.clone(), 1).into_array()
-        .execute_arrow(None, ctx).map_err(vortex_to_df_err)?;
+    let array = ConstantArray::new(value.clone(), 1)
+        .into_array()
+        .execute_arrow(None, ctx)
+        .map_err(vortex_to_df_err)?;
     sum_array(array, target)
 }
 

@@ -98,7 +98,8 @@ pub fn deserialize(
     let state = SerializedBindState::decode(bytes)
         .map_err(|e| vortex_err!("failed to decode bind state: {e}"))?;
     vortex_ensure!(
-        state.legacy_schema.is_none() && state.projection_columns.len() == state.projection_exprs.len(),
+        state.legacy_schema.is_none()
+            && state.projection_columns.len() == state.projection_exprs.len(),
         "incompatible scan binding, replan the query"
     );
     bind_data.extension_mode = state.extension_mode.or(bind_data.extension_mode);
@@ -123,7 +124,9 @@ pub fn deserialize(
         field.logical_type = if state.reduction.is_some() || types.is_empty() {
             LogicalType::try_from(&dtype)?
         } else {
-            types.get(column).copied()
+            types
+                .get(column)
+                .copied()
                 .ok_or_else(|| vortex_err!("pushed projection {column} is out of range"))?
                 .to_owned()
         };
@@ -165,7 +168,10 @@ pub fn deserialize(
         });
     }
     if let Some(reduction) = state.reduction {
-        vortex_ensure!(reduction.bind(bind_data)?, "cannot restore pushed reduction, replan the query");
+        vortex_ensure!(
+            reduction.bind(bind_data)?,
+            "cannot restore pushed reduction, replan the query"
+        );
     }
     Ok(())
 }

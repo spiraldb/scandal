@@ -12,24 +12,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ::vortex::array::ArrayRef;
-use ::vortex::array::builtins::ArrayBuiltins;
 use ::vortex::array::ExecutionCtx;
 use ::vortex::array::IntoArray as _;
 use ::vortex::array::VortexSessionExecute as _;
-use ::vortex::array::arrays::Chunked;
 use ::vortex::array::arrays::BoolArray;
-use ::vortex::array::arrays::bool::BoolArrayExt;
-use ::vortex::array::arrays::struct_::StructArrayExt;
-use ::vortex::array::arrays::{Constant, Decimal, DecimalArray};
-use ::vortex::array::validity::Validity;
+use ::vortex::array::arrays::Chunked;
 use ::vortex::array::arrays::Slice;
 use ::vortex::array::arrays::SliceArray;
 use ::vortex::array::arrays::Struct;
 use ::vortex::array::arrays::StructArray;
+use ::vortex::array::arrays::bool::BoolArrayExt;
 use ::vortex::array::arrays::chunked::ChunkedArrayExt as _;
 use ::vortex::array::arrays::decimal::DecimalDataParts;
 use ::vortex::array::arrays::slice::SliceArraySlotsExt as _;
+use ::vortex::array::arrays::struct_::StructArrayExt;
+use ::vortex::array::arrays::{Constant, Decimal, DecimalArray};
+use ::vortex::array::builtins::ArrayBuiltins;
 use ::vortex::array::match_each_decimal_value_type;
+use ::vortex::array::validity::Validity;
 use ::vortex::buffer::Buffer;
 use ::vortex::dtype::DecimalDType;
 use ::vortex::dtype::DecimalType;
@@ -49,11 +49,11 @@ use scandal::plan::{Emit, PartitionSequence, Plan, RowRestriction};
 use vortex::session::VortexSession;
 
 use self::files::BoundFiles;
-pub(crate) use self::next::PlanCache;
-pub(crate) use self::readers::Reader;
 #[cfg(feature = "_extension")]
 pub use self::files::file_spec;
 pub(crate) use self::files::{FooterBinding, FooterVersion, LastFooter, cacheable_local_version};
+pub(crate) use self::next::PlanCache;
+pub(crate) use self::readers::Reader;
 use crate::cpp;
 use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;
@@ -102,7 +102,11 @@ impl TableBindState {
     /// Next bound the entire concatenation. Only the lazy file source
     /// estimates the table by multiplying the first file's row count.
     pub(crate) fn cardinality_inputs(&self) -> u64 {
-        if self.bind.pinned_reader { 1 } else { self.file_count }
+        if self.bind.pinned_reader {
+            1
+        } else {
+            self.file_count
+        }
     }
 }
 
@@ -124,7 +128,13 @@ pub(crate) fn table_scan_bind(
     };
     let (source, dtype, rows, is_remote) = match &registration.source {
         Source::Next { open, plans, .. } => {
-            let file = next::Bound::bind(open, plans.as_ref(), input, client_context, allow_statistics)?;
+            let file = next::Bound::bind(
+                open,
+                plans.as_ref(),
+                input,
+                client_context,
+                allow_statistics,
+            )?;
             let dtype = file.plan.dtype().clone();
             let rows = file.cardinality();
             (BoundSource::Next(file), dtype, rows, remote)
@@ -166,6 +176,10 @@ pub(crate) fn table_scan_bind(
     })
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The scan owns its engine inline for its entire lifetime."
+)]
 enum Engine {
     Next(next::Host),
     Metadata(next::Metadata),
@@ -250,17 +264,30 @@ pub(crate) fn table_scan_init_global(
             .collect::<VortexResult<Vec<_>>>()?;
         &projected
     };
-    let decimal_sums = table.bind.grouped_agg().iter().flat_map(|g| {
-        g.measures.iter().enumerate().filter_map(|(i, m)| matches!(m,
-            crate::table_function::GroupedMeasure::WideSum(_) |
-            crate::table_function::GroupedMeasure::DecimalSum(_)
-        ).then_some(g.keys.len() + i))
-    }).collect::<Vec<_>>();
+    let decimal_sums = table
+        .bind
+        .grouped_agg()
+        .iter()
+        .flat_map(|g| {
+            g.measures.iter().enumerate().filter_map(|(i, m)| {
+                matches!(
+                    m,
+                    crate::table_function::GroupedMeasure::WideSum(_)
+                        | crate::table_function::GroupedMeasure::DecimalSum(_)
+                )
+                .then_some(g.keys.len() + i)
+            })
+        })
+        .collect::<Vec<_>>();
     let (reader, filesystem) = match table.source.as_ref() {
         BoundSource::Next(file) => {
             let engine = file.start(init_input, output, output_limit)?;
             return Ok(TableGlobalState {
-                max_threads: if output_limit.is_some() || matches!(engine, Engine::Metadata(_)) { 1 } else { init_input.max_threads() as u64 },
+                max_threads: if output_limit.is_some() || matches!(engine, Engine::Metadata(_)) {
+                    1
+                } else {
+                    init_input.max_threads() as u64
+                },
                 engine,
                 cache: Arc::default(),
                 session: table.bind.session.clone(),
@@ -428,7 +455,11 @@ pub(crate) fn table_scan_init_global(
     }
     let scan = ScandalTableScan::new(builder.start(), registered, io);
     Ok(TableGlobalState {
-        engine: Engine::Legacy { global, scan, empty_projection_rows },
+        engine: Engine::Legacy {
+            global,
+            scan,
+            empty_projection_rows,
+        },
         cache: Arc::new(ConversionCache::default()),
         max_threads,
         session: table.bind.session.clone(),
@@ -455,6 +486,10 @@ fn restrict_rows(root: &Arc<Plan>, global: &GlobalState) -> VortexResult<Arc<Pla
     })
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep worker state inline for the lifetime of the partition."
+)]
 enum LocalWorker {
     Legacy(ScandalWorker),
     Next(next::Local),
@@ -500,7 +535,14 @@ pub(crate) fn table_scan_scan(
         return Ok(ReaderScan::Finished);
     };
     let result = match (&global.engine, worker) {
-        (Engine::Legacy { global: state, scan, empty_projection_rows }, LocalWorker::Legacy(worker)) => {
+        (
+            Engine::Legacy {
+                global: state,
+                scan,
+                empty_projection_rows,
+            },
+            LocalWorker::Legacy(worker),
+        ) => {
             if let Some(remaining) = empty_projection_rows {
                 let batch = duckdb_vector_size() as u64;
                 let taken = remaining
@@ -545,28 +587,36 @@ pub(crate) fn table_scan_scan(
                             }
                             local.worker = None;
                             global.on_worker_idle();
-                            return Ok(
-                                if scan.is_drained()? && finalize_scan(state, chunk)? {
-                                    ReaderScan::HaveMoreOutput
-                                } else {
-                                    ReaderScan::Finished
-                                },
-                            );
+                            return Ok(if scan.is_drained()? && finalize_scan(state, chunk)? {
+                                ReaderScan::HaveMoreOutput
+                            } else {
+                                ReaderScan::Finished
+                            });
                         }
                     }
                 }
             }
 
-            local.output.export(global, chunk, state.file_row_number_column_pos,
-                || scan.next_array(worker, waiting))
+            local
+                .output
+                .export(global, chunk, state.file_row_number_column_pos, || {
+                    scan.next_array(worker, waiting)
+                })
         }
         (Engine::Metadata(state), LocalWorker::Metadata) => state.emit(chunk),
-        (Engine::Next(host), LocalWorker::Next(worker)) => {
-            match &host.output {
-                next::Output::Scalar(state) => host.reduce(state, worker, waiting, chunk, local.output.ctx.as_mut().vortex_expect("aggregate context")),
-                next::Output::Rows(slot) => local.output.export(global, chunk, *slot, || host.next(worker, waiting, &global.session)),
-            }.inspect_err(|error| host.reading.scan.cancel(error.clone()))
+        (Engine::Next(host), LocalWorker::Next(worker)) => match &host.output {
+            next::Output::Scalar(state) => host.reduce(
+                state,
+                worker,
+                waiting,
+                chunk,
+                local.output.ctx.as_mut().vortex_expect("aggregate context"),
+            ),
+            next::Output::Rows(slot) => local.output.export(global, chunk, *slot, || {
+                host.next(worker, waiting, &global.session)
+            }),
         }
+        .inspect_err(|error| host.reading.scan.cancel(error.clone())),
         _ => vortex_bail!("DuckDB local worker does not belong to this scan"),
     }?;
     if matches!(result, ReaderScan::Finished) {
@@ -642,7 +692,15 @@ impl Output {
 
 /// DuckDB merges nullable DECIMAL(38, scale) states. SumV2 keeps
 /// emptiness separate, while wide integers carry an extra digit.
-fn export_decimal_sums(mut array: ArrayRef, sums: &[usize], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "The export checks each physical sum width before dispatch."
+)]
+fn export_decimal_sums(
+    mut array: ArrayRef,
+    sums: &[usize],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
     const DEC38_MAX: i128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
     let target = DecimalDType::new(38, 0);
     let mut base_offset = 0usize;
@@ -674,29 +732,48 @@ fn export_decimal_sums(mut array: ArrayRef, sums: &[usize], ctx: &mut ExecutionC
     for (i, field) in fields.into_iter().enumerate() {
         if sums.contains(&i) && field.dtype().is_struct() {
             let state = field.execute::<StructArray>(ctx)?;
-            let clear = |index| state.unmasked_field(index).as_opt::<Constant>()
-                .is_some_and(|flag| flag.scalar().as_bool().value() == Some(false));
+            let clear = |index| {
+                state
+                    .unmasked_field(index)
+                    .as_opt::<Constant>()
+                    .is_some_and(|flag| flag.scalar().as_bool().value() == Some(false))
+            };
             if !clear(1) {
                 let overflow = state.unmasked_field(1).clone().execute::<BoolArray>(ctx)?;
-                if overflow.to_bit_buffer().slice(base_offset..slice_end).true_count() != 0 {
+                if overflow
+                    .to_bit_buffer()
+                    .slice(base_offset..slice_end)
+                    .true_count()
+                    != 0
+                {
                     vortex_bail!("decimal sum overflow");
                 }
             }
             let sum = state.unmasked_field(0).clone();
-            let dec = sum.dtype().as_decimal_opt().ok_or_else(|| vortex_err!("expected decimal sum"))?;
+            let dec = sum
+                .dtype()
+                .as_decimal_opt()
+                .ok_or_else(|| vortex_err!("expected decimal sum"))?;
             let output = DecimalDType::new(38, dec.scale());
             // Increasing precision within the same storage width preserves
             // every unscaled value. No empty groups need a validity bitmap.
             if clear(2) && dec.precision() <= 38 && sum.is::<Decimal>() {
                 let values = sum.clone().execute::<DecimalArray>(ctx)?;
                 if values.values_type() == DecimalType::I128 && values.all_valid(ctx)? {
-                    out_fields.push(DecimalArray::try_new_handle_from_trusted_values(
-                        values.buffer_handle().clone(), DecimalType::I128, output, Validity::AllValid,
-                    )?.into_array());
+                    out_fields.push(
+                        DecimalArray::try_new_handle_from_trusted_values(
+                            values.buffer_handle().clone(),
+                            DecimalType::I128,
+                            output,
+                            Validity::AllValid,
+                        )?
+                        .into_array(),
+                    );
                     continue;
                 }
             }
-            let dt = ::vortex::dtype::DType::Decimal(output, ::vortex::dtype::Nullability::Nullable);
+            let dt =
+                ::vortex::dtype::DType::Decimal(output, ::vortex::dtype::Nullability::Nullable);
             out_fields.push(sum.mask(state.unmasked_field(2).not()?)?.cast(dt)?);
             continue;
         }
@@ -760,8 +837,8 @@ fn export_decimal_sums(mut array: ArrayRef, sums: &[usize], ctx: &mut ExecutionC
 mod tests {
     use super::*;
     use ::vortex::array::arrays::ConstantArray;
-    use ::vortex::scalar::Scalar;
     use ::vortex::dtype::{FieldNames, i256};
+    use ::vortex::scalar::Scalar;
 
     #[test]
     fn populated_decimal_sums_keep_their_buffer_without_a_mask() -> VortexResult<()> {
@@ -771,12 +848,18 @@ mod tests {
         let no = ConstantArray::new(Scalar::from(false), 2).into_array();
         let state = StructArray::try_new(
             FieldNames::from(["sum", "is_overflow", "is_empty"]),
-            [sum.into_array(), no.clone(), no], 2, Validity::AllValid,
-        )?.into_array();
+            [sum.into_array(), no.clone(), no],
+            2,
+            Validity::AllValid,
+        )?
+        .into_array();
         let batch = StructArray::from_fields(&[("s", state)])?.into_array();
         let out = export_decimal_sums(batch, &[0], &mut ctx)?.execute::<StructArray>(&mut ctx)?;
         let field = out.unmasked_field(0);
-        assert_eq!(field.dtype().as_decimal_opt(), Some(&DecimalDType::new(38, 2)));
+        assert_eq!(
+            field.dtype().as_decimal_opt(),
+            Some(&DecimalDType::new(38, 2))
+        );
         assert!(field.is::<Decimal>());
         let decimal = field.clone().execute::<DecimalArray>(&mut ctx)?;
         assert!(matches!(decimal.validity()?, Validity::AllValid));

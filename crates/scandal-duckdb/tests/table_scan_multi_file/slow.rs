@@ -15,7 +15,13 @@ unsafe extern "C" {
     fn duckdb_interrupt(connection: *mut std::ffi::c_void);
 }
 
-struct Slow { _dir: tempfile::TempDir, db: Database, server: FileServer, table: String, groups: Vec<std::ops::Range<usize>> }
+struct Slow {
+    _dir: tempfile::TempDir,
+    db: Database,
+    server: FileServer,
+    table: String,
+    groups: Vec<std::ops::Range<usize>>,
+}
 
 /// Twenty row groups of one column. Nothing if DuckDB cannot read over HTTP here.
 fn slow() -> VortexResult<Option<Slow>> {
@@ -32,13 +38,24 @@ fn slow() -> VortexResult<Option<Slow>> {
     // Values that do not compress, so that the groups are far enough apart to be read on their own.
     conn.query(&format!("COPY (SELECT hash(i) AS id FROM range({ROWS}) t(i)) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 200000, COMPRESSION uncompressed)", file.display()))?;
     let reader = SerializedFileReader::new(File::open(&file)?).map_err(|e| vortex_err!("{e}"))?;
-    let groups = reader.metadata().row_groups().iter().map(|group| {
-        let (start, len) = group.column(0).byte_range();
-        start as usize..(start + len) as usize
-    }).collect();
+    let groups = reader
+        .metadata()
+        .row_groups()
+        .iter()
+        .map(|group| {
+            let (start, len) = group.column(0).byte_range();
+            start as usize..(start + len) as usize
+        })
+        .collect();
     let server = FileServer::start(dir.path().to_owned())?;
     let table = format!("next_parquet('http://{}/t.parquet')", server.addr);
-    Ok(Some(Slow { _dir: dir, db, server, table, groups }))
+    Ok(Some(Slow {
+        _dir: dir,
+        db,
+        server,
+        table,
+        groups,
+    }))
 }
 
 fn until(what: &str, mut is_so: impl FnMut() -> bool) {
@@ -49,7 +66,10 @@ fn until(what: &str, mut is_so: impl FnMut() -> bool) {
     }
 }
 
-const ENGINES: [&str; 2] = ["SET scandal_next_cursor=true", "SET scandal_next_cursor=false"];
+const ENGINES: [&str; 2] = [
+    "SET scandal_next_cursor=true",
+    "SET scandal_next_cursor=false",
+];
 
 #[test]
 fn slow_files_are_read_by_async_threads_or_by_workers() -> VortexResult<()> {
@@ -64,19 +84,35 @@ fn slow_files_are_read_by_async_threads_or_by_workers() -> VortexResult<()> {
         for engine in ENGINES {
             conn.query(engine)?;
             slow.server.gate.most.store(0, SeqCst);
-            let (elsewhere, inline) = (IO.reads_elsewhere.load(Relaxed), IO.inline_reads.load(Relaxed));
+            let (elsewhere, inline) = (
+                IO.reads_elsewhere.load(Relaxed),
+                IO.inline_reads.load(Relaxed),
+            );
             assert_eq!(format!("{:?}", rows(&conn, &sql)?), expected, "{engine}");
             let most = slow.server.gate.most.load(SeqCst);
-            let (elsewhere, inline) = (IO.reads_elsewhere.load(Relaxed) - elsewhere, IO.inline_reads.load(Relaxed) - inline);
-            eprintln!("threads={threads} async={tasks} {engine}: {most} together, {elsewhere} by tasks, {inline} by workers");
+            let (elsewhere, inline) = (
+                IO.reads_elsewhere.load(Relaxed) - elsewhere,
+                IO.inline_reads.load(Relaxed) - inline,
+            );
+            eprintln!(
+                "threads={threads} async={tasks} {engine}: {most} together, {elsewhere} by tasks, {inline} by workers"
+            );
             assert!(most <= if tasks == 0 { threads } else { tasks }, "{most}");
-            assert!(if tasks == 0 { elsewhere == 0 && inline > 0 } else { elsewhere > 0 && most > 1 });
+            assert!(if tasks == 0 {
+                elsewhere == 0 && inline > 0
+            } else {
+                elsewhere > 0 && most > 1
+            });
         }
     }
     Ok(())
 }
 
 #[test]
+#[expect(
+    clippy::unwrap_in_result,
+    reason = "A poisoned test gate invalidates the experiment."
+)]
 fn a_slow_read_holds_up_nothing_that_has_landed() -> VortexResult<()> {
     let Some(slow) = slow()? else { return Ok(()) };
     let conn = slow.db.connect()?;
@@ -93,11 +129,19 @@ fn a_slow_read_holds_up_nothing_that_has_landed() -> VortexResult<()> {
             let query = scope.spawn(|| rows(conn, &sql).map(|rows| rows.len()));
             let start = Instant::now();
             // Every other group, but for what shares a read with the held one.
-            while IO.next_rows.load(Relaxed) - from < ROWS / 2 && start.elapsed() < PATIENCE { thread::sleep(Duration::from_millis(1)) }
-            let (seen, live) = (IO.next_rows.load(Relaxed) - from, slow.server.gate.live.load(SeqCst));
+            while IO.next_rows.load(Relaxed) - from < ROWS / 2 && start.elapsed() < PATIENCE {
+                thread::sleep(Duration::from_millis(1))
+            }
+            let (seen, live) = (
+                IO.next_rows.load(Relaxed) - from,
+                slow.server.gate.live.load(SeqCst),
+            );
             *slow.server.gate.held.lock().unwrap() = 0..0;
             assert_eq!(query.join().unwrap().unwrap(), 1);
-            assert!(seen >= ROWS / 2 && live > 0, "{engine}: {seen} rows while {live} reads were held");
+            assert!(
+                seen >= ROWS / 2 && live > 0,
+                "{engine}: {seen} rows while {live} reads were held"
+            );
         });
         assert_eq!(IO.next_rows.load(Relaxed) - from, ROWS);
     }
@@ -121,7 +165,9 @@ fn an_interrupted_query_leaves_no_read_behind() -> VortexResult<()> {
             let done = AtomicBool::new(false);
             thread::scope(|scope| {
                 scope.spawn(|| {
-                    until("the query reads", || slow.server.gets.load(SeqCst) > from + 2 || done.load(SeqCst));
+                    until("the query reads", || {
+                        slow.server.gets.load(SeqCst) > from + 2 || done.load(SeqCst)
+                    });
                     // SAFETY: DuckDB supports it from any thread, and the connection outlives the scope.
                     unsafe { duckdb_interrupt(conn.as_ptr().cast()) };
                 });
@@ -129,7 +175,10 @@ fn an_interrupted_query_leaves_no_read_behind() -> VortexResult<()> {
                 done.store(true, SeqCst);
                 assert!(error.to_lowercase().contains("interrupt"), "{error}");
             });
-            let (live, gets) = (slow.server.gate.live.load(SeqCst), slow.server.gets.load(SeqCst));
+            let (live, gets) = (
+                slow.server.gate.live.load(SeqCst),
+                slow.server.gets.load(SeqCst),
+            );
             assert_eq!(live, 0, "{engine}, {tasks} async threads");
             thread::sleep(Duration::from_millis(150));
             assert_eq!(slow.server.gets.load(SeqCst), gets, "read after its end");

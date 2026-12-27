@@ -18,7 +18,9 @@ pub(crate) struct WeakHandle(Weak<Shared>);
 struct Unwinding<'a>(&'a Shared);
 
 impl Handle {
-    pub fn new(shared: Shared) -> Self { Self(Arc::new(shared)) }
+    pub fn new(shared: Shared) -> Self {
+        Self(Arc::new(shared))
+    }
 
     /// If this panics the scan ends. What it dropped may have been the last that a task waited for, so
     /// whoever has been woken is readied.
@@ -33,10 +35,17 @@ impl Handle {
 }
 
 impl WeakHandle {
-    pub fn new(shared: &Arc<Shared>) -> Self { Self(Arc::downgrade(shared)) }
-    pub fn enter<T>(&self, run: impl FnOnce(&Arc<Shared>) -> T) -> Option<T> { Some(Handle(self.0.upgrade()?).enter(run)) }
+    pub fn new(shared: &Arc<Shared>) -> Self {
+        Self(Arc::downgrade(shared))
+    }
+    pub fn enter<T>(&self, run: impl FnOnce(&Arc<Shared>) -> T) -> Option<T> {
+        Some(Handle(self.0.upgrade()?).enter(run))
+    }
 }
 
 impl Drop for Unwinding<'_> {
-    fn drop(&mut self) { self.0.end(Err(VortexError::external("a call into the scan panicked"))) }
+    fn drop(&mut self) {
+        self.0
+            .end(Err(VortexError::external("a call into the scan panicked")))
+    }
 }

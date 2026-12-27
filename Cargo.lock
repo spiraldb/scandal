@@ -6619,6 +6619,7 @@ dependencies = [
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
  "bytes",
+ "hashbrown 0.17.2",
  "lz4_flex 0.14.2",
  "rand 0.9.5",
  "scandal",
@@ -6675,7 +6676,6 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-queue",
  "loom",
- "smallvec",
 ]
 
 [[package]]
@@ -6689,6 +6689,7 @@ dependencies = [
  "datafusion 56.0.0",
  "datafusion-physical-expr-common 56.0.0",
  "futures",
+ "hashbrown 0.17.2",
  "libc",
  "object_store 0.14.2",
  "parking_lot 0.12.5",
@@ -6817,6 +6818,7 @@ dependencies = [
  "arrow-ipc 60.2.0",
  "arrow-schema 60.2.0",
  "bytes",
+ "hashbrown 0.17.2",
  "lance",
  "lance-file",
  "lance-table",
@@ -6877,6 +6879,7 @@ dependencies = [
 name = "scandal-next-tablet"
 version = "0.1.0"
 dependencies = [
+ "hashbrown 0.17.2",
  "scandal",
  "scandal-next",
  "scandal-next-format",

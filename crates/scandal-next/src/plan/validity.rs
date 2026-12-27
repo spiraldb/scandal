@@ -3,16 +3,20 @@
 //! only the flags.
 use std::sync::Arc;
 
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_array::arrays::MaskedArray;
-use vortex_array::validity::Validity;
 use vortex_array::dtype::{DType, Nullability};
+use vortex_array::validity::Validity;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 
 use super::{ColumnPlan, Shape};
 
 impl ColumnPlan {
-    pub(crate) fn mask(values: ArrayRef, flags: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    pub(crate) fn mask(
+        values: ArrayRef,
+        flags: ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         Ok(MaskedArray::try_new(values, Validity::Array(flags), ctx)?.into_array())
     }
 
@@ -26,8 +30,20 @@ impl ColumnPlan {
     #[track_caller]
     pub fn nullable(child: Arc<Self>, valid: Arc<Self>) -> VortexResult<Self> {
         let rows = child.rows();
-        vortex_ensure!(!child.dtype().is_nullable(), "the values below a validity are nullable themselves: {}", child.dtype());
-        valid.check(&DType::Bool(Nullability::NonNullable), rows..=rows, "validity")?;
-        Ok(Self::new(rows, child.dtype().as_nullable(), Shape::Validity { child, valid }))
+        vortex_ensure!(
+            !child.dtype().is_nullable(),
+            "the values below a validity are nullable themselves: {}",
+            child.dtype()
+        );
+        valid.check(
+            &DType::Bool(Nullability::NonNullable),
+            rows..=rows,
+            "validity",
+        )?;
+        Ok(Self::new(
+            rows,
+            child.dtype().as_nullable(),
+            Shape::Validity { child, valid },
+        ))
     }
 }

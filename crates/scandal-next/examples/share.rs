@@ -1,20 +1,22 @@
 //! Resident D62 experiment. Linux process CPU clock. See docs/next/rounds/share.md.
+use parking_lot::Mutex;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Barrier, OnceLock};
 use std::time::Instant;
-use parking_lot::Mutex;
-use vortex_array::validity::Validity;
-use vortex_buffer::{BitBuffer, BufferMut};
-use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, ChunkedArray, DictArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::builders::VarBinViewBuilder;
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::{Arity, ChildName, EmptyOptions, ExecutionArgs, ScalarFnId, ScalarFnVTable};
+use vortex_array::scalar_fn::{
+    Arity, ChildName, EmptyOptions, ExecutionArgs, ScalarFnId, ScalarFnVTable,
+};
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
+use vortex_buffer::{BitBuffer, BufferMut};
 use vortex_error::VortexResult;
 use vortex_expr::{ArrayExprExt, ScalarFnExprExt, and, eq, gt_eq, lit, lt, root};
 use vortex_functions::expr::{byte_length, in_list_of, like};
@@ -53,13 +55,17 @@ unsafe impl GlobalAlloc for Meter {
         new
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if COUNT.load(Relaxed) { LIVE.fetch_sub(layout.size() as isize, Relaxed); }
+        if COUNT.load(Relaxed) {
+            LIVE.fetch_sub(layout.size() as isize, Relaxed);
+        }
         unsafe { System.dealloc(ptr, layout) }
     }
 }
 
 fn cpu() -> u64 {
-    unsafe extern "C" { fn clock_gettime(id: i32, ts: *mut [u64; 2]) -> i32; }
+    unsafe extern "C" {
+        fn clock_gettime(id: i32, ts: *mut [u64; 2]) -> i32;
+    }
     let mut ts = [0; 2];
     // SAFETY: Linux x86_64 timespec, CLOCK_PROCESS_CPUTIME_ID.
     assert_eq!(unsafe { clock_gettime(2, &mut ts) }, 0);
@@ -75,19 +81,36 @@ impl ScalarFnVTable for Upper {
         static ID: CachedId = CachedId::new("share.upper");
         *ID
     }
-    fn arity(&self, _: &EmptyOptions) -> Arity { Arity::Exact(1) }
-    fn child_name(&self, _: &EmptyOptions, _: usize) -> ChildName { ChildName::from("input") }
+    fn arity(&self, _: &EmptyOptions) -> Arity {
+        Arity::Exact(1)
+    }
+    fn child_name(&self, _: &EmptyOptions, _: usize) -> ChildName {
+        ChildName::from("input")
+    }
     fn return_dtype(&self, _: &EmptyOptions, args: &[DType]) -> VortexResult<DType> {
         Ok(args[0].clone())
     }
     fn supports(&self, _: SupportsFn<'_>, _: &EmptyOptions, args: &[DType]) -> bool {
         matches!(args, [DType::Utf8(_)])
     }
-    fn is_strict(&self, _: &EmptyOptions) -> bool { true }
-    fn is_infallible(&self, _: &EmptyOptions) -> bool { true }
-    fn execute(&self, _: &EmptyOptions, args: &dyn ExecutionArgs, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn is_strict(&self, _: &EmptyOptions) -> bool {
+        true
+    }
+    fn is_infallible(&self, _: &EmptyOptions) -> bool {
+        true
+    }
+    fn execute(
+        &self,
+        _: &EmptyOptions,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         let input = args.get(0)?.execute::<VarBinViewArray>(ctx)?;
-        let mut out = VarBinViewBuilder::with_capacity_in(input.dtype().clone(), input.len(), ctx.allocator().clone());
+        let mut out = VarBinViewBuilder::with_capacity_in(
+            input.dtype().clone(),
+            input.len(),
+            ctx.allocator().clone(),
+        );
         let mut tmp = Vec::new();
         let views = input.resolved_views();
         for i in 0..input.len() {
@@ -120,7 +143,7 @@ impl Parts {
             Self::Bits(bits) => {
                 let src = part.as_bool().to_bit_buffer();
                 let bytes = src.byte_aligned_bytes().unwrap();
-                bits.as_mut_slice()[start/8..start/8 + bytes.len()].copy_from_slice(bytes);
+                bits.as_mut_slice()[start / 8..start / 8 + bytes.len()].copy_from_slice(bytes);
             }
             Self::Lengths(lengths) => {
                 let src = part.as_primitive().as_slice::<u64>();
@@ -133,8 +156,12 @@ impl Parts {
     fn finish(self, d: usize) -> ArrayRef {
         match self {
             Self::Bits(bits) => BoolArray::from(BitBuffer::new(bits.freeze(), d)).into_array(),
-            Self::Lengths(lengths) => PrimitiveArray::new(lengths.freeze(), Validity::NonNullable).into_array(),
-            Self::Views(chunks) => ChunkedArray::from_iter(chunks.into_iter().map(Option::unwrap)).into_array(),
+            Self::Lengths(lengths) => {
+                PrimitiveArray::new(lengths.freeze(), Validity::NonNullable).into_array()
+            }
+            Self::Views(chunks) => {
+                ChunkedArray::from_iter(chunks.into_iter().map(Option::unwrap)).into_array()
+            }
         }
     }
 }
@@ -156,12 +183,20 @@ impl Case<'_> {
         let count = d.div_ceil(width);
         loop {
             let key = run.claim.fetch_add(1, Relaxed);
-            if key >= count { break }
+            if key >= count {
+                break;
+            }
             let start = key * width;
-            let values = if count == 1 { self.values.clone() } else {
+            let values = if count == 1 {
+                self.values.clone()
+            } else {
                 self.values.slice(start..(start + width).min(d)).unwrap()
             };
-            let part = values.apply_bound(&self.expr).unwrap().execute::<Canonical>(ctx).unwrap();
+            let part = values
+                .apply_bound(&self.expr)
+                .unwrap()
+                .execute::<Canonical>(ctx)
+                .unwrap();
             if count == 1 {
                 run.table.set(part.into_array()).unwrap();
                 break;
@@ -186,15 +221,24 @@ impl Case<'_> {
     }
 
     fn worker(&self, width: usize, run: &Run, ctx: &mut ExecutionCtx) {
-        if width != 0 { self.build(width, run, ctx); }
+        if width != 0 {
+            self.build(width, run, ctx);
+        }
         // Park selected codes in batch slots while other workers finish their ranges.
         loop {
             let i = run.prepare.fetch_add(1, Relaxed);
-            let Some(batch) = self.codes.get(i) else { break };
+            let Some(batch) = self.codes.get(i) else {
+                break;
+            };
             let codes = if self.rows.len() == batch.len() {
                 batch.clone().into_array()
             } else {
-                batch.take(self.rows.clone().into_array()).unwrap().execute::<Canonical>(ctx).unwrap().into_array()
+                batch
+                    .take(self.rows.clone().into_array())
+                    .unwrap()
+                    .execute::<Canonical>(ctx)
+                    .unwrap()
+                    .into_array()
             };
             run.ready[i].set(codes).unwrap();
         }
@@ -207,7 +251,10 @@ impl Case<'_> {
             let result = if let Some(table) = shared {
                 table.take(codes).unwrap()
             } else {
-                DictArray::new(codes, self.values.clone()).into_array().apply_bound(&self.expr).unwrap()
+                DictArray::new(codes, self.values.clone())
+                    .into_array()
+                    .apply_bound(&self.expr)
+                    .unwrap()
             };
             slot.set(result.execute::<Canonical>(ctx).unwrap()).unwrap();
         }
@@ -217,11 +264,15 @@ impl Case<'_> {
 fn check(a: &Canonical, b: &Canonical) {
     match a {
         Canonical::Bool(x) => assert_eq!(x.to_bit_buffer(), b.as_bool().to_bit_buffer()),
-        Canonical::Primitive(x) => assert_eq!(x.as_slice::<u64>(), b.as_primitive().as_slice::<u64>()),
+        Canonical::Primitive(x) => {
+            assert_eq!(x.as_slice::<u64>(), b.as_primitive().as_slice::<u64>())
+        }
         Canonical::VarBinView(x) => {
             let (left, right) = (x.resolved_views(), b.as_varbinview().resolved_views());
             assert_eq!(x.len(), b.as_varbinview().len());
-            for i in 0..x.len() { assert_eq!(left.bytes(i), right.bytes(i)); }
+            for i in 0..x.len() {
+                assert_eq!(left.bytes(i), right.bytes(i));
+            }
         }
         _ => unreachable!(),
     }
@@ -281,25 +332,43 @@ impl Case<'_> {
                 if round == 0 {
                     peaks[mode] = PEAK.load(Relaxed);
                     if trials == 0 {
-                        println!("{op},{d},{batches},{n},{workers},{mode},0,{entries},,,{},,", peaks[mode]);
+                        println!(
+                            "{op},{d},{batches},{n},{workers},{mode},0,{entries},,,{},,",
+                            peaks[mode]
+                        );
                     }
                     if mode == 0 {
                         reference = run.output;
                     } else {
-                        for (a,b) in reference.iter().zip(&run.output) { check(a.wait(), b.wait()); }
-                        if mode == 3 { reference.clear(); }
+                        for (a, b) in reference.iter().zip(&run.output) {
+                            check(a.wait(), b.wait());
+                        }
+                        if mode == 3 {
+                            reference.clear();
+                        }
                     }
                 } else {
                     // Replay dense gathers on the already built table and selected codes.
                     // The claim and prepare cursors stay exhausted.
-                    let gather = if mode != 0 && d >= 65536 && batches == 128 && n == 16384
-                        && matches!(op, "int_eq" | "str_len" | "str_upper") {
+                    let gather = if mode != 0
+                        && d >= 65536
+                        && batches == 128
+                        && n == 16384
+                        && matches!(op, "int_eq" | "str_len" | "str_upper")
+                    {
                         run.next.store(0, Relaxed);
-                        for slot in &mut run.output { slot.take(); }
+                        for slot in &mut run.output {
+                            slot.take();
+                        }
                         let (cpu, wall) = self.execute(&run, width, workers, false);
                         format!("{cpu:.6},{wall:.6}")
-                    } else { ",".to_owned() };
-                    println!("{op},{d},{batches},{n},{workers},{mode},{round},{entries},{work:.6},{wall:.6},{},{gather}", peaks[mode]);
+                    } else {
+                        ",".to_owned()
+                    };
+                    println!(
+                        "{op},{d},{batches},{n},{workers},{mode},{round},{entries},{work:.6},{wall:.6},{},{gather}",
+                        peaks[mode]
+                    );
                 }
             }
         }
@@ -307,33 +376,66 @@ impl Case<'_> {
 }
 
 fn label(i: u32) -> String {
-    format!("item-{:07}-{}", i, if i % 2 == 0 { "xray" } else { "abc" })
+    format!(
+        "item-{:07}-{}",
+        i,
+        if i.is_multiple_of(2) { "xray" } else { "abc" }
+    )
 }
 
 fn main() {
     let trials = std::env::args().nth(1).map_or(9, |s| s.parse().unwrap());
     let mut seed = 37u64;
-    println!("op,d,batches,selected_per_batch,workers,mode,trial,table_entries,cpu_ns,wall_ns,peak_bytes,gather_cpu_ns,gather_wall_ns");
+    println!(
+        "op,d,batches,selected_per_batch,workers,mode,trial,table_entries,cpu_ns,wall_ns,peak_bytes,gather_cpu_ns,gather_wall_ns"
+    );
     for d in [10u32, 1024, 65536, 262144, 1048576] {
-        let codes: Vec<_> = (0..128).map(|_| PrimitiveArray::from_iter((0..16384).map(|_| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            ((seed >> 32) as u32) % d
-        }))).collect();
+        let codes: Vec<_> = (0..128)
+            .map(|_| {
+                PrimitiveArray::from_iter((0..16384).map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    ((seed >> 32) as u32) % d
+                }))
+            })
+            .collect();
         for strings in [true, false] {
             let values = if strings {
                 VarBinViewArray::from_iter_str((0..d).map(label)).into_array()
             } else {
                 PrimitiveArray::from_iter(0..d).into_array()
             };
-            let item = |i| if strings { Scalar::from(label(i)) } else { Scalar::from(i) };
+            let item = |i| {
+                if strings {
+                    Scalar::from(label(i))
+                } else {
+                    Scalar::from(i)
+                }
+            };
             let mut ops = vec![
                 ("eq", eq(root(), lit(item(d / 2)))),
-                ("in", in_list_of(root(), values.dtype().clone(), (0..10).map(|i| item(i*d/10)).collect()).unwrap()),
-                ("range", and(gt_eq(root(), lit(item(d/4))), lt(root(), lit(item(3*d/4))))),
+                (
+                    "in",
+                    in_list_of(
+                        root(),
+                        values.dtype().clone(),
+                        (0..10).map(|i| item(i * d / 10)).collect(),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "range",
+                    and(
+                        gt_eq(root(), lit(item(d / 4))),
+                        lt(root(), lit(item(3 * d / 4))),
+                    ),
+                ),
             ];
             if strings {
-                ops.extend([("like", like(root(), lit("%x%"))), ("len", byte_length(root())),
-                            ("upper", Upper.new_expr(EmptyOptions, [root()]))]);
+                ops.extend([
+                    ("like", like(root(), lit("%x%"))),
+                    ("len", byte_length(root())),
+                    ("upper", Upper.new_expr(EmptyOptions, [root()])),
+                ]);
             }
             for (name, expr) in ops {
                 let op = format!("{}_{name}", if strings { "str" } else { "int" });
@@ -348,8 +450,9 @@ fn main() {
                     }
                     for n in selections {
                         let case = Case {
-                            values: &values, codes: &codes[..batches],
-                            rows: PrimitiveArray::from_iter((0..n).map(|i| i*16384/n)),
+                            values: &values,
+                            codes: &codes[..batches],
+                            rows: PrimitiveArray::from_iter((0..n).map(|i| i * 16384 / n)),
                             expr: expr.bind(values.dtype()).unwrap(),
                         };
                         case.measure(&op, 16, trials);

@@ -33,8 +33,19 @@ fn fail_one(scan: &Rig, pick: impl Fn(&Read) -> bool) -> Vec<Read> {
 #[test]
 fn a_failure_behind_the_first_batch_is_told_at_once() {
     for limit in [None, Some(150)] {
-        let plan = concat([0, 1 << 20].map(|start| structure(vec![leaf(&plain(), 0, start, 100)])).into());
-        let scan = open(plan, Setup { projection: vec![0], limit, ..Default::default() });
+        let plan = concat(
+            [0, 1 << 20]
+                .map(|start| structure(vec![leaf(&plain(), 0, start, 100)]))
+                .into(),
+        );
+        let scan = open(
+            plan,
+            Setup {
+                projection: vec![0],
+                limit,
+                ..Default::default()
+            },
+        );
         let others = fail_one(&scan, |read| read.span().offset > 0);
         let told = error(&scan);
         assert_eq!(told.is_some(), limit.is_none(), "{told:?}");
@@ -46,21 +57,61 @@ fn a_failure_behind_the_first_batch_is_told_at_once() {
 /// What it waits for besides may never come.
 #[test]
 fn a_task_does_not_wait_for_the_rest_when_one_read_has_failed() {
-    let far = |offset| Need::Bytes(Span { object: METADATA, offset, len: 100 });
-    let of = |inputs| structure(vec![Plan::leaf(100, Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: plain() })]);
+    let far = |offset| {
+        Need::Bytes(Span {
+            object: METADATA,
+            offset,
+            len: 100,
+        })
+    };
+    let of = |inputs| {
+        structure(vec![Plan::leaf(
+            100,
+            Leaf {
+                layout: 0,
+                part: 0,
+                inputs,
+                likely: smallvec![],
+                codec: plain(),
+            },
+        )])
+    };
     let value = |inputs| Need::Value(Cell::new(inputs, |_| Ok(Step::Ready((), 8))).erase());
     let data = || Need::Bytes(span(0, 0, 100));
     let nested = value(vec![value(vec![far(0)]), far(1 << 30)]);
-    let two = structure(vec![leaf(&plain(), 0, 0, 100), Plan::leaf(100, Leaf { layout: 0, part: 0, inputs: smallvec![far(0)], likely: smallvec![], codec: plain() })]);
+    let two = structure(vec![
+        leaf(&plain(), 0, 0, 100),
+        Plan::leaf(
+            100,
+            Leaf {
+                layout: 0,
+                part: 0,
+                inputs: smallvec![far(0)],
+                likely: smallvec![],
+                codec: plain(),
+            },
+        ),
+    ]);
     for (name, plan, columns) in [
         ("two inputs", of(smallvec![data(), far(0)]), 1),
         ("a value", of(smallvec![data(), value(vec![far(0)])]), 1),
         ("a value of a value", of(smallvec![data(), nested]), 1),
         ("two columns", two, 2),
     ] {
-        let scan = open(plan, Setup { projection: (0..columns).collect(), ..Default::default() });
-        let _others = fail_one(&scan, |read| read.span().object == METADATA && read.span().offset == 0);
-        assert!(error(&scan).is_some_and(|error| error.contains("bad disk")), "{name}");
+        let scan = open(
+            plan,
+            Setup {
+                projection: (0..columns).collect(),
+                ..Default::default()
+            },
+        );
+        let _others = fail_one(&scan, |read| {
+            read.span().object == METADATA && read.span().offset == 0
+        });
+        assert!(
+            error(&scan).is_some_and(|error| error.contains("bad disk")),
+            "{name}"
+        );
     }
 }
 
@@ -69,8 +120,24 @@ fn a_task_does_not_wait_for_the_rest_when_one_read_has_failed() {
 fn nothing_is_queued_after_the_end() {
     let broken = Arc::new(AtomicBool::new(false));
     let is_broken = Arc::clone(&broken);
-    let bound = dynamic(CompareOperator::Lt, move || { assert!(!is_broken.load(SeqCst), "bound"); Some(1000_i64.into()) }, int(), true, col("a"));
-    let scan = open(structure(vec![leaf(&plain(), 0, 0, 100)]), Setup { advice: vec![bound], projection: vec![0], ..Default::default() });
+    let bound = dynamic(
+        CompareOperator::Lt,
+        move || {
+            assert!(!is_broken.load(SeqCst), "bound");
+            Some(1000_i64.into())
+        },
+        int(),
+        true,
+        col("a"),
+    );
+    let scan = open(
+        structure(vec![leaf(&plain(), 0, 0, 100)]),
+        Setup {
+            advice: vec![bound],
+            projection: vec![0],
+            ..Default::default()
+        },
+    );
     scan.until_idle();
     assert_eq!(scan.stats().queued_bytes, 800);
     broken.store(true, SeqCst);
@@ -86,7 +153,15 @@ fn nothing_is_queued_after_the_end() {
 fn reads_that_are_dropped_after_the_end_notify_nobody() {
     let heard = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&heard);
-    let scan = open(flat(0, 1000, [100; 3], false), Setup { notify: Arc::new(move || { count.fetch_add(1, SeqCst); }), ..Default::default() });
+    let scan = open(
+        flat(0, 1000, [100; 3], false),
+        Setup {
+            notify: Arc::new(move || {
+                count.fetch_add(1, SeqCst);
+            }),
+            ..Default::default()
+        },
+    );
     scan.until_idle();
     let mut reads = scan.reads(8);
     heard.store(0, SeqCst);
@@ -105,22 +180,58 @@ fn values_are_destroyed_outside_the_scan_lock() {
     impl Drop for Dictionary {
         fn drop(&mut self) {
             let (scan, dropped, blocked) = &*self.0;
-            let Some(scan) = scan.get().and_then(Weak::upgrade) else { return };
+            let Some(scan) = scan.get().and_then(Weak::upgrade) else {
+                return;
+            };
             let (send, heard) = mpsc::channel();
-            std::thread::spawn(move || { scan.stats(); let _ = send.send(()); });
+            std::thread::spawn(move || {
+                scan.stats();
+                let _ = send.send(());
+            });
             dropped.fetch_add(1, SeqCst);
-            blocked.fetch_add(usize::from(heard.recv_timeout(Duration::from_secs(2)).is_err()), SeqCst);
+            blocked.fetch_add(
+                usize::from(heard.recv_timeout(Duration::from_secs(2)).is_err()),
+                SeqCst,
+            );
         }
     }
     let seen = Arc::new((OnceLock::new(), AtomicUsize::new(0), AtomicUsize::new(0)));
     let weight = 1 << 20;
-    let groups: Vec<_> = (0..20).map(|g| {
-        let seen = Arc::clone(&seen);
-        let dictionary = Cell::new(vec![Need::Bytes(Span { object: METADATA, offset: g << 18, len: 1 << 18 })], move |_| Ok(Step::Ready(Dictionary(Arc::clone(&seen)), weight)));
-        let inputs = smallvec![Need::Bytes(span(0, g * 100, 100)), Need::Value(dictionary.erase())];
-        structure(vec![Plan::leaf(100, Leaf { layout: 0, part: 0, inputs, likely: smallvec![], codec: plain() })])
-    }).collect();
-    let Rig { scan, workers, .. } = open(concat(groups), Setup { projection: vec![0], memory: 4 * weight, ..Default::default() });
+    let groups: Vec<_> = (0..20)
+        .map(|g| {
+            let seen = Arc::clone(&seen);
+            let dictionary = Cell::new(
+                vec![Need::Bytes(Span {
+                    object: METADATA,
+                    offset: g << 18,
+                    len: 1 << 18,
+                })],
+                move |_| Ok(Step::Ready(Dictionary(Arc::clone(&seen)), weight)),
+            );
+            let inputs = smallvec![
+                Need::Bytes(span(0, g * 100, 100)),
+                Need::Value(dictionary.erase())
+            ];
+            structure(vec![Plan::leaf(
+                100,
+                Leaf {
+                    layout: 0,
+                    part: 0,
+                    inputs,
+                    likely: smallvec![],
+                    codec: plain(),
+                },
+            )])
+        })
+        .collect();
+    let Rig { scan, workers, .. } = open(
+        concat(groups),
+        Setup {
+            projection: vec![0],
+            memory: 4 * weight,
+            ..Default::default()
+        },
+    );
     let scan = Arc::new(scan);
     seen.0.set(Arc::downgrade(&scan)).unwrap();
     let mut rows = 0;
@@ -133,7 +244,10 @@ fn values_are_destroyed_outside_the_scan_lock() {
         }
     }
     let (dropped, blocked) = (seen.1.load(SeqCst), seen.2.load(SeqCst));
-    assert!(rows == 2000 && dropped > 0 && blocked == 0, "{blocked} of {dropped} blocked, {rows} rows");
+    assert!(
+        rows == 2000 && dropped > 0 && blocked == 0,
+        "{blocked} of {dropped} blocked, {rows} rows"
+    );
 }
 
 /// Vortex can panic wherever an error is made. The setting is read once, so this runs in a process of its own.
@@ -141,11 +255,22 @@ fn values_are_destroyed_outside_the_scan_lock() {
 fn reading_makes_no_errors() {
     const NAME: &str = "VORTEX_PANIC_ON_ERR";
     if std::env::var_os(NAME).is_some() {
-        same(run(&open(flat(0, 1000, [100; 3], false), Setup::default())), expect(1000, &[0, 1, 2], |_| true));
+        same(
+            run(&open(flat(0, 1000, [100; 3], false), Setup::default())),
+            expect(1000, &[0, 1, 2], |_| true),
+        );
         return;
     }
-    let test = Command::new(std::env::current_exe().unwrap()).args(["--exact", "tests::ending::reading_makes_no_errors"]).env(NAME, "1").output().unwrap();
-    assert!(test.status.success(), "{}", String::from_utf8_lossy(&test.stdout));
+    let test = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::ending::reading_makes_no_errors"])
+        .env(NAME, "1")
+        .output()
+        .unwrap();
+    assert!(
+        test.status.success(),
+        "{}",
+        String::from_utf8_lossy(&test.stdout)
+    );
 }
 
 /// An I/O thread that panics drops its read, and a host that fails then too must not abort the process.
@@ -153,11 +278,22 @@ fn reading_makes_no_errors() {
 fn a_read_may_be_dropped_by_a_panic() {
     let armed = Arc::new(AtomicBool::new(false));
     let is_armed = Arc::clone(&armed);
-    let scan = open(structure(vec![leaf(&plain(), 0, 0, 100)]), Setup { projection: vec![0], notify: Arc::new(move || assert!(!is_armed.load(SeqCst), "notify")), ..Default::default() });
+    let scan = open(
+        structure(vec![leaf(&plain(), 0, 0, 100)]),
+        Setup {
+            projection: vec![0],
+            notify: Arc::new(move || assert!(!is_armed.load(SeqCst), "notify")),
+            ..Default::default()
+        },
+    );
     scan.until_idle();
     let reads = scan.reads(1);
     armed.store(true, SeqCst);
-    let panic = catch_unwind(AssertUnwindSafe(|| { let _reads = reads; panic!("the device") })).unwrap_err();
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        let _reads = reads;
+        panic!("the device")
+    }))
+    .unwrap_err();
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"the device"));
     armed.store(false, SeqCst);
     // It is wanted again.

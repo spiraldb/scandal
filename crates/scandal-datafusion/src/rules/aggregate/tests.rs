@@ -547,10 +547,15 @@ async fn multikey_integer_and_string_groups_push_down() -> TestResult<()> {
     )?);
     let str_optimized = rule.optimize(str_plan, &config)?;
     assert!(
-        str_optimized.downcast_ref::<AggregateExec>().is_some_and(|agg| {
-            *agg.mode() == AggregateMode::Final
-                && agg.input().downcast_ref::<ScandalExec>().is_some_and(ScandalExec::is_group_by)
-        }),
+        str_optimized
+            .downcast_ref::<AggregateExec>()
+            .is_some_and(|agg| {
+                *agg.mode() == AggregateMode::Final
+                    && agg
+                        .input()
+                        .downcast_ref::<ScandalExec>()
+                        .is_some_and(ScandalExec::is_group_by)
+            }),
         "string+int multi-key GROUP BY should emit scan partials"
     );
     Ok(())

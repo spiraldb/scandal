@@ -15,7 +15,6 @@ loom = ["dep:loom"]
 bytes.workspace = true
 arc-swap.workspace = true
 crossbeam-queue = "0.3"
-loom = { workspace = true, optional = true }
 parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
 scandal = { workspace = true }
@@ -29,6 +28,9 @@ vortex-expr = { workspace = true }
 vortex-functions = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
+
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true, optional = true }
 
 [dev-dependencies]
 scandal-next-core = { path = "../scandal-next-core", features = ["counts"] }

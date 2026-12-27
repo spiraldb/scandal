@@ -18,7 +18,11 @@ pub struct Case {
 
 /// The table whose scan is the case.
 #[derive(Clone, Copy)]
-pub enum Leaf { Tpch(&'static str), Hits(usize), Made(&'static str) }
+pub enum Leaf {
+    Tpch(&'static str),
+    Hits(usize),
+    Made(&'static str),
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Check {
@@ -41,25 +45,70 @@ const SPARSE: &str = "SELECT l_orderkey, l_extendedprice, l_comment FROM lineite
 pub fn cases() -> Vec<Case> {
     use Leaf::*;
     let case = |name: &'static str, leaf, sql, check| Case {
-        name, sql, leaf, check, vortex: name.starts_with('V'), ordered: false, delay_ns: 0,
+        name,
+        sql,
+        leaf,
+        check,
+        vortex: name.starts_with('V'),
+        ordered: false,
+        delay_ns: 0,
     };
     let lineitem = Tpch("lineitem");
     vec![
         case("V-T6", lineitem, Q6, Check::Sums(0)),
         case("V-T8", lineitem, Q8, Check::Rows),
         case("V-T2", Tpch("partsupp"), Q2, Check::Rows),
-        case("V-C2", Hits(100), "SELECT SUM(\"AdvEngineID\"), COUNT(*), AVG(\"ResolutionWidth\") FROM hits", Check::Sums(0)),
-        case("V-T18", lineitem, "SELECT l_orderkey, SUM(l_quantity) FROM lineitem GROUP BY l_orderkey", Check::Sums(1)),
-        case("P-T18", lineitem, "SELECT l_orderkey, SUM(l_quantity) FROM lineitem GROUP BY l_orderkey", Check::Sums(1)),
+        case(
+            "V-C2",
+            Hits(100),
+            "SELECT SUM(\"AdvEngineID\"), COUNT(*), AVG(\"ResolutionWidth\") FROM hits",
+            Check::Sums(0),
+        ),
+        case(
+            "V-T18",
+            lineitem,
+            "SELECT l_orderkey, SUM(l_quantity) FROM lineitem GROUP BY l_orderkey",
+            Check::Sums(1),
+        ),
+        case(
+            "P-T18",
+            lineitem,
+            "SELECT l_orderkey, SUM(l_quantity) FROM lineitem GROUP BY l_orderkey",
+            Check::Sums(1),
+        ),
         case("P-T12", lineitem, Q12, Check::Rows),
-        case("P-LIKE", Hits(20), "SELECT COUNT(*) FROM hits WHERE \"URL\" LIKE '%google%'", Check::Sums(0)),
+        case(
+            "P-LIKE",
+            Hits(20),
+            "SELECT COUNT(*) FROM hits WHERE \"URL\" LIKE '%google%'",
+            Check::Sums(0),
+        ),
         case("P-hits", Hits(2), "SELECT * FROM hits", Check::Rows),
-        Case { ordered: true, ..case("P-hits-ord", Hits(2), "SELECT * FROM hits", Check::Rows) },
+        Case {
+            ordered: true,
+            ..case("P-hits-ord", Hits(2), "SELECT * FROM hits", Check::Rows)
+        },
         case("V-hits", Hits(2), "SELECT * FROM hits", Check::Rows),
-        case("P-top", Hits(20), "SELECT \"SearchPhrase\", \"EventTime\" FROM hits WHERE \"SearchPhrase\" <> '' ORDER BY \"EventTime\" LIMIT 10", Check::Top(10)),
-        case("V-limit", Hits(20), "SELECT * FROM hits WHERE \"URL\" LIKE '%google%' LIMIT 10", Check::Limit(10)),
-        Case { delay_ns: 30_000_000, ..case("P-T6-30ms", lineitem, Q6, Check::Sums(0)) },
-        Case { delay_ns: 30_000_000, ..case("V-T6-30ms", lineitem, Q6, Check::Sums(0)) },
+        case(
+            "P-top",
+            Hits(20),
+            "SELECT \"SearchPhrase\", \"EventTime\" FROM hits WHERE \"SearchPhrase\" <> '' ORDER BY \"EventTime\" LIMIT 10",
+            Check::Top(10),
+        ),
+        case(
+            "V-limit",
+            Hits(20),
+            "SELECT * FROM hits WHERE \"URL\" LIKE '%google%' LIMIT 10",
+            Check::Limit(10),
+        ),
+        Case {
+            delay_ns: 30_000_000,
+            ..case("P-T6-30ms", lineitem, Q6, Check::Sums(0))
+        },
+        Case {
+            delay_ns: 30_000_000,
+            ..case("V-T6-30ms", lineitem, Q6, Check::Sums(0))
+        },
         case("P-T6", lineitem, Q6, Check::Sums(0)),
         case("P-page", Made("page"), Q12, Check::Rows),
         case("P-group", Made("group"), Q12, Check::Rows),
@@ -73,23 +122,53 @@ impl Case {
     pub fn tables(&self) -> Vec<(&'static str, Vec<PathBuf>)> {
         let format = if self.vortex { "vortex" } else { "parquet" };
         match self.leaf {
-            Leaf::Tpch(_) => ["lineitem", "orders", "customer", "part", "partsupp", "supplier", "nation", "region"].into_iter()
-                .filter(|name| self.sql.contains(name))
-                .map(|name| (name, vec![format!("{TPCH}/{format}/{name}.{format}").into()])).collect(),
+            Leaf::Tpch(_) => [
+                "lineitem", "orders", "customer", "part", "partsupp", "supplier", "nation",
+                "region",
+            ]
+            .into_iter()
+            .filter(|name| self.sql.contains(name))
+            .map(|name| {
+                (
+                    name,
+                    vec![format!("{TPCH}/{format}/{name}.{format}").into()],
+                )
+            })
+            .collect(),
             Leaf::Hits(files) => {
-                let dir = if self.vortex { "vortex-file-compressed" } else { "parquet" };
-                vec![("hits", (0..files).map(|i| format!("{HITS}/{dir}/hits_{i}.{format}").into()).collect())]
+                let dir = if self.vortex {
+                    "vortex-file-compressed"
+                } else {
+                    "parquet"
+                };
+                vec![(
+                    "hits",
+                    (0..files)
+                        .map(|i| format!("{HITS}/{dir}/hits_{i}.{format}").into())
+                        .collect(),
+                )]
             }
-            Leaf::Made(name) => vec![("lineitem", vec![format!("{OUT}/data/{name}.parquet").into()])],
+            Leaf::Made(name) => vec![(
+                "lineitem",
+                vec![format!("{OUT}/data/{name}.parquet").into()],
+            )],
         }
     }
 
     pub fn table(&self) -> &'static str {
-        match self.leaf { Leaf::Tpch(name) => name, Leaf::Hits(_) => "hits", Leaf::Made(_) => "lineitem" }
+        match self.leaf {
+            Leaf::Tpch(name) => name,
+            Leaf::Hits(_) => "hits",
+            Leaf::Made(_) => "lineitem",
+        }
     }
 
     /// A column that only the wanted leaf has.
     pub fn column(&self) -> &'static str {
-        match self.leaf { Leaf::Tpch("partsupp") => "ps_", Leaf::Tpch(_) | Leaf::Made(_) => "l_", Leaf::Hits(_) => "" }
+        match self.leaf {
+            Leaf::Tpch("partsupp") => "ps_",
+            Leaf::Tpch(_) | Leaf::Made(_) => "l_",
+            Leaf::Hits(_) => "",
+        }
     }
 }

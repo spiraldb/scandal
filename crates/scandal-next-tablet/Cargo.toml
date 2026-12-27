@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+hashbrown.workspace = true
 scandal-next = { path = "../scandal-next" }
 scandal-next-format = { path = "../scandal-next-format" }
 scandal = { workspace = true }

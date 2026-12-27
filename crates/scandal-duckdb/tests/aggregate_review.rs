@@ -1,3 +1,11 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_possible_truncation,
+        clippy::tests_outside_test_module,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 #[path = "../../scandal-next/tests/support/host_aggregates.rs"]
 mod cases;
 
@@ -15,17 +23,28 @@ fn generated_aggregates() -> VortexResult<()> {
     let run = |sql: &str| -> cases::Answer {
         let result = conn.query(sql).map_err(|e| e.to_string())?;
         let n = result.column_count() as usize;
-        let types = (0..n).map(|i| format!("{:?}",result.column_type(i))).collect::<Vec<_>>();
+        let types = (0..n)
+            .map(|i| format!("{:?}", result.column_type(i)))
+            .collect::<Vec<_>>();
         let mut rows = vec![];
         for chunk in result {
             for row in 0..chunk.len() {
-                rows.push((0..n).map(|col| {
-                    match chunk.get_vector(col).get_value(row, chunk.len()).unwrap().extract() {
-                        ExtractedValue::Double(x) if x == 0. => "0".to_string(),
-                        ExtractedValue::Double(x) => format!("{x:.12e}"),
-                        value => format!("{value:?}"),
-                    }
-                }).collect::<Vec<_>>());
+                rows.push(
+                    (0..n)
+                        .map(|col| {
+                            match chunk
+                                .get_vector(col)
+                                .get_value(row, chunk.len())
+                                .unwrap()
+                                .extract()
+                            {
+                                ExtractedValue::Double(0.) => "0".to_string(),
+                                ExtractedValue::Double(x) => format!("{x:.12e}"),
+                                value => format!("{value:?}"),
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                );
             }
         }
         rows.sort();
@@ -36,12 +55,19 @@ fn generated_aggregates() -> VortexResult<()> {
     for seed in 100..200 {
         let path = dir.path().join(format!("{seed}.parquet"));
         drop(cases::input(seed, &path));
-        for (j,sql) in cases::queries(seed, true).iter().enumerate() {
-            let query = |reader| sql.replace("from t", &format!("from {reader}_parquet('{}')", path.display()));
+        for (j, sql) in cases::queries(seed, true).iter().enumerate() {
+            let query = |reader| {
+                sql.replace(
+                    "from t",
+                    &format!("from {reader}_parquet('{}')", path.display()),
+                )
+            };
             let native = run(&query("read"));
             let next = run(&query("next"));
             errors += usize::from(native.is_err() && next.is_err());
-            if !cases::compare(seed*50+j, sql, native, next) { failures += 1; }
+            if !cases::compare(seed * 50 + j, sql, native, next) {
+                failures += 1;
+            }
         }
     }
     eprintln!("5000 comparisons, {errors} both errored");
@@ -58,16 +84,29 @@ fn same_size_refresh_with_preserved_mtime() -> VortexResult<()> {
     let conn = db.connect()?;
     let query = |reader| -> VortexResult<Vec<String>> {
         let mut values = vec![];
-        for chunk in conn.query(&format!("select max(x), sum(x) from {reader}_parquet('{}')", path.display()))? {
+        for chunk in conn.query(&format!(
+            "select max(x), sum(x) from {reader}_parquet('{}')",
+            path.display()
+        ))? {
             for i in 0..2 {
-                values.push(format!("{:?}",chunk.get_vector(i).get_value(0,chunk.len()).unwrap().extract()));
+                values.push(format!(
+                    "{:?}",
+                    chunk
+                        .get_vector(i)
+                        .get_value(0, chunk.len())
+                        .unwrap()
+                        .extract()
+                ));
             }
         }
         Ok(values)
     };
-    for x in [10,20] {
+    for x in [10, 20] {
         cases::replace(&path, x);
-        std::fs::File::options().write(true).open(&path)?.set_modified(std::time::UNIX_EPOCH)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(std::time::UNIX_EPOCH)?;
         assert_eq!(query("next")?, query("read")?, "x={x}");
     }
     Ok(())
@@ -95,7 +134,7 @@ fn decimal_rounding() -> VortexResult<()> {
     };
     let native = run("read")?;
     let actual = run("next")?;
-    assert_eq!(native,actual);
+    assert_eq!(native, actual);
     Ok(())
 }
 
@@ -111,7 +150,10 @@ fn exact_averages_after_serialization() -> VortexResult<()> {
         let path = dir.path().join(format!("avg{p}.parquet"));
         let (_, select) = cases::averages(p, &path);
         for group in ["", " group by k order by k"] {
-            let sql = format!("select {select} from next_parquet('{}'){group}", path.display());
+            let sql = format!(
+                "select {select} from next_parquet('{}'){group}",
+                path.display()
+            );
             let rows = |sql: &str| -> VortexResult<Vec<String>> {
                 let result = conn.query(sql)?;
                 let n = result.column_count() as usize;
@@ -119,16 +161,31 @@ fn exact_averages_after_serialization() -> VortexResult<()> {
                 for chunk in result {
                     for row in 0..chunk.len() {
                         for col in 0..n {
-                            rows.push(format!("{:?}", chunk.get_vector(col).get_value(row, chunk.len()).unwrap().extract()));
+                            rows.push(format!(
+                                "{:?}",
+                                chunk
+                                    .get_vector(col)
+                                    .get_value(row, chunk.len())
+                                    .unwrap()
+                                    .extract()
+                            ));
                         }
                     }
                 }
                 Ok(rows)
             };
             let plan = rows(&format!("explain (format json) {sql}"))?.join("");
-            let marker = if group.is_empty() { "Aggregations" } else { "Grouped Measures" };
+            let marker = if group.is_empty() {
+                "Aggregations"
+            } else {
+                "Grouped Measures"
+            };
             assert!(plan.contains(marker), "{plan}");
-            assert_eq!(rows(&sql)?, rows(&sql.replace("next_parquet", "read_parquet"))?, "{sql}");
+            assert_eq!(
+                rows(&sql)?,
+                rows(&sql.replace("next_parquet", "read_parquet"))?,
+                "{sql}"
+            );
         }
     }
     Ok(())

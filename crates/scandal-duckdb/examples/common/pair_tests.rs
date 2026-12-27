@@ -1,7 +1,11 @@
 use super::*;
 
 fn sample(cpu: u64, wall: u64) -> Sample {
-    Sample { cpu, wall, ..Sample::default() }
+    Sample {
+        cpu,
+        wall,
+        ..Sample::default()
+    }
 }
 
 #[test]
@@ -40,7 +44,9 @@ fn retest_balances_positions_and_amortizes_short_queries() {
     loop {
         balance += if pass.order()[0] == 1 { 1 } else { -1 };
         observations += 1;
-        if !pass.record([quick; 3]) { break; }
+        if !pass.record([quick; 3]) {
+            break;
+        }
     }
     assert_eq!(balance, 0);
     assert!(observations > 4);
@@ -53,6 +59,8 @@ fn confirmation_uses_a_full_sample_even_if_the_first_pair_matches() {
     assert!(pass.record(same));
     assert!(pass.record(same));
     let mut n = 1;
-    while pass.record(same) { n += 1; }
+    while pass.record(same) {
+        n += 1;
+    }
     assert_eq!(n, 40);
 }

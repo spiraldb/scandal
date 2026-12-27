@@ -8,10 +8,21 @@ use vortex_error::{VortexResult, vortex_err};
 use crate::plan::{Cell, Span, Step};
 use crate::seam::{Load, Object, load};
 
-fn part(object: u32, offset: u64, len: u32) -> Span { Span { object, offset, len } }
+fn part(object: u32, offset: u64, len: u32) -> Span {
+    Span {
+        object,
+        offset,
+        len,
+    }
+}
 
 fn objects(n: usize) -> Vec<Object> {
-    (0..n).map(|i| Object { name: format!("part-{i}").into_bytes(), revision: b"v1".to_vec() }).collect()
+    (0..n)
+        .map(|i| Object {
+            name: format!("part-{i}").into_bytes(),
+            revision: b"v1".to_vec(),
+        })
+        .collect()
 }
 
 #[test]
@@ -22,13 +33,18 @@ fn only_required_bytes_join_across_cells_and_keep_argument_order() -> VortexResu
         count.fetch_add(1, SeqCst);
         Ok(Step::Ready(bytes[1], 1))
     });
-    let root = Cell::read((part(0, 8, 1), (shared.clone(), (part(0, 2, 2), shared))), |(a, (b, (c, d)))| {
-        Ok(Step::Ready([a[0], *b, c[1], *d], 4))
-    });
+    let root = Cell::read(
+        (part(0, 8, 1), (shared.clone(), (part(0, 2, 2), shared))),
+        |(a, (b, (c, d)))| Ok(Step::Ready([a[0], *b, c[1], *d], 4)),
+    );
     let mut reads = vec![];
     let result = load(&root, &new_scan_session(), |span| {
         reads.push(span);
-        Ok(ByteBuffer::from((span.offset..span.offset + u64::from(span.len)).map(|i| i as u8).collect::<Vec<_>>()))
+        Ok(ByteBuffer::from(
+            (span.offset..span.offset + u64::from(span.len))
+                .map(|i| i as u8)
+                .collect::<Vec<_>>(),
+        ))
     })?;
     reads.sort();
     assert_eq!(reads, [part(0, 2, 4), part(0, 8, 1)]);
@@ -39,29 +55,53 @@ fn only_required_bytes_join_across_cells_and_keep_argument_order() -> VortexResu
 
 #[test]
 fn more_keeps_previous_inputs_and_only_reads_the_missing_union() -> VortexResult<()> {
-    let root = Cell::read((Cell::ready(7), vec![part(0, 0, 2)]), |(tag, parts)| {
-        match parts.len() {
+    let root = Cell::read(
+        (Cell::ready(7), vec![part(0, 0, 2)]),
+        |(tag, parts)| match parts.len() {
             1 => Ok(Step::More(vec![part(0, 3, 2), part(0, 1, 2)])),
             3 => Ok(Step::More(vec![part(0, 0, 5)])),
-            _ => Ok(Step::Ready((*tag, parts.map(|p| p.to_vec()).collect::<Vec<_>>()), 0)),
-        }
-    });
+            _ => Ok(Step::Ready(
+                (*tag, parts.map(|p| p.to_vec()).collect::<Vec<_>>()),
+                0,
+            )),
+        },
+    );
     let mut reads = vec![];
     let result = load(&root, &new_scan_session(), |s| {
         reads.push(s);
-        Ok(ByteBuffer::copy_from(&b"abcde"[s.offset as usize..][..s.len as usize]))
+        Ok(ByteBuffer::copy_from(
+            &b"abcde"[s.offset as usize..][..s.len as usize],
+        ))
     })?;
     assert_eq!(reads, [part(0, 0, 2), part(0, 2, 3)]);
-    assert_eq!(*result, (7, vec![b"ab".to_vec(), b"de".to_vec(), b"bc".to_vec(), b"abcde".to_vec()]));
+    assert_eq!(
+        *result,
+        (
+            7,
+            vec![
+                b"ab".to_vec(),
+                b"de".to_vec(),
+                b"bc".to_vec(),
+                b"abcde".to_vec()
+            ]
+        )
+    );
     Ok(())
 }
 
 #[test]
 fn a_slow_read_holds_up_neither_the_others_nor_the_order() -> VortexResult<()> {
-    let roots = (0..9).map(|i| Cell::read(part(i, 4, 1), |b| Ok(Step::Ready(b[0], 1)))).collect::<Vec<_>>();
-    let root = Cell::read(roots, |parts| Ok(Step::Ready(parts.map(|p| *p).collect::<Vec<_>>(), 9)));
+    let roots = (0..9)
+        .map(|i| Cell::read(part(i, 4, 1), |b| Ok(Step::Ready(b[0], 1))))
+        .collect::<Vec<_>>();
+    let root = Cell::read(roots, |parts| {
+        Ok(Step::Ready(parts.map(|p| *p).collect::<Vec<_>>(), 9))
+    });
     let mut bind = Load::new(&root, &new_scan_session(), &objects(9));
-    assert!(bind.next_read().is_none(), "nothing is known before the first step");
+    assert!(
+        bind.next_read().is_none(),
+        "nothing is known before the first step"
+    );
     assert!(bind.step()?.is_none());
     let slow = bind.next_read().unwrap();
     let mut calls = 1;
@@ -92,8 +132,14 @@ fn required_failures_keep_the_kind_source_and_cause() {
         (Ok(ByteBuffer::zeroed(1)), "short read"),
         (Err(vortex_err!("disk error")), "disk error"),
     ] {
-        let error = Load::new(&root, &session, &files).run(|_| reply.clone()).unwrap_err().to_string();
-        assert!(error.contains(expected) && error.contains("part-1"), "{error}");
+        let error = Load::new(&root, &session, &files)
+            .run(|_| reply.clone())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(expected) && error.contains("part-1"),
+            "{error}"
+        );
     }
 }
 
@@ -102,8 +148,10 @@ fn empty_more_and_panics_are_named_failures() {
     let empty = Cell::<()>::read(vec![part(0, 0, 1)], |_| Ok(Step::More(vec![])));
     let panic = Cell::<()>::read(part(0, 0, 1), |_| panic!("parser"));
     for (root, kind) in [(empty, "named nothing"), (panic, "panicked")] {
-        let error = Load::new(&root, &new_scan_session(), &objects(1)).run(|_| Ok(ByteBuffer::zeroed(1)))
-            .unwrap_err().to_string();
+        let error = Load::new(&root, &new_scan_session(), &objects(1))
+            .run(|_| Ok(ByteBuffer::zeroed(1)))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(kind) && error.contains("part-0"), "{error}");
     }
 }
@@ -120,20 +168,23 @@ fn more_can_use_another_revision_but_cannot_read_an_unknown_source() -> VortexRe
     let session = new_scan_session();
     let read = |s: Span| Ok(ByteBuffer::from(vec![s.object as u8]));
     assert_eq!(*Load::new(&root, &session, &files).run(read)?, (0, 1));
-    let error = Load::new(&root, &session, &files[..1]).run(read).unwrap_err().to_string();
+    let error = Load::new(&root, &session, &files[..1])
+        .run(read)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("unknown object 1"), "{error}");
     Ok(())
 }
 
 #[test]
 fn dropping_a_bind_read_returns_it_to_its_load() -> VortexResult<()> {
-    let cell = Cell::read(part(0,1,1),|bytes|Ok(Step::Ready(bytes[0],1)));
-    let mut bind = Load::new(&cell,&new_scan_session(),&objects(1));
+    let cell = Cell::read(part(0, 1, 1), |bytes| Ok(Step::Ready(bytes[0], 1)));
+    let mut bind = Load::new(&cell, &new_scan_session(), &objects(1));
     assert!(bind.step()?.is_none());
     drop(bind.next_read().unwrap());
     let retry = bind.next_read().unwrap();
-    assert_eq!(retry.span(),part(0,1,1));
-    retry.complete(0,Ok(vec![42].into()));
-    assert_eq!(*bind.step()?.unwrap(),42);
+    assert_eq!(retry.span(), part(0, 1, 1));
+    retry.complete(0, Ok(vec![42].into()));
+    assert_eq!(*bind.step()?.unwrap(), 42);
     Ok(())
 }

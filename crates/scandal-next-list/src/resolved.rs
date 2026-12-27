@@ -17,7 +17,9 @@ impl Ranks {
     fn before(&self, x: u64) -> u64 {
         let i = self.0.partition_point(|&(end, _)| end <= x);
         let prior = if i == 0 { 0 } else { self.0[i - 1].1 };
-        self.0.get(i).map_or(prior, |&(end, rank)| prior.max(rank.saturating_sub(end - x)))
+        self.0.get(i).map_or(prior, |&(end, rank)| {
+            prior.max(rank.saturating_sub(end - x))
+        })
     }
 
     // Physical exclusive end just after the nth survivor, n > 0.
@@ -30,16 +32,24 @@ impl Ranks {
 impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
     pub(super) fn from_lists(lists: Vec<List>) -> Self {
         let rows = RowSet::from_ranges(lists.iter().map(List::elements));
-        Self { rows, recipe: Recipe::Lists(lists), filtered: false }
+        Self {
+            rows,
+            recipe: Recipe::Lists(lists),
+            filtered: false,
+        }
     }
 
     /// Keep the mapping after its decoded inputs have been released.
-    pub fn into_owned(self) -> Resolved<'static,T> {
+    pub fn into_owned(self) -> Resolved<'static, T> {
         let recipe = match self.recipe {
             Recipe::Lists(lists) => Recipe::Lists(lists),
             Recipe::Dense { .. } => Recipe::Lists(self.spans().collect()),
         };
-        Resolved { rows: self.rows, recipe, filtered: self.filtered }
+        Resolved {
+            rows: self.rows,
+            recipe,
+            filtered: self.filtered,
+        }
     }
 
     /// Distinct physical demand. A page is shared iff both halves meet it.
@@ -58,22 +68,38 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
     /// Selected parents and their physical element ranges, before filtering.
     pub fn spans(&self) -> impl Iterator<Item = List> + '_ {
         let (first, offsets, valid, lists) = match &self.recipe {
-            Recipe::Dense { first, offsets, valid } => (*first, *offsets, *valid, &[][..]),
+            Recipe::Dense {
+                first,
+                offsets,
+                valid,
+            } => (*first, *offsets, *valid, &[][..]),
             Recipe::Lists(v) => (0, &[][..], None, v.as_slice()),
         };
-        offsets.windows(2).enumerate().map(move |(i, w)| {
-            // Already checked by Mapping::build.
-            let start = w[0].try_into().ok().expect("checked boundary");
-            let end = w[1].try_into().ok().expect("checked boundary");
-            let kind = if valid.is_some_and(|v| !v[i]) {
-                Kind::Null
-            } else if start == end {
-                Kind::Empty
-            } else {
-                Kind::Elements
-            };
-            List { parent: first + i as u64, kind, elements: start..end }
-        }).chain(lists.iter().cloned())
+        offsets
+            .windows(2)
+            .enumerate()
+            .map(move |(i, w)| {
+                // Already checked by Mapping::build.
+                let start = w[0]
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!("boundary checked when resolving the list"));
+                let end = w[1]
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!("boundary checked when resolving the list"));
+                let kind = if valid.is_some_and(|v| !v[i]) {
+                    Kind::Null
+                } else if start == end {
+                    Kind::Empty
+                } else {
+                    Kind::Elements
+                };
+                List {
+                    parent: first + i as u64,
+                    kind,
+                    elements: start..end,
+                }
+            })
+            .chain(lists.iter().cloned())
     }
 
     /// Ranges into rows() in parent order. Repeated views repeat their ranges.
@@ -111,15 +137,19 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
 
     pub fn unnest_count(&self, policy: Policy, synthetic_passes: bool) -> Result<u64, Error> {
         self.lists().try_fold(0u64, |total, list| {
-            total.checked_add(list.unnest_count(policy, synthetic_passes)).ok_or(Error::CountOverflow)
+            total
+                .checked_add(list.unnest_count(policy, synthetic_passes))
+                .ok_or(Error::CountOverflow)
         })
     }
 
     /// Stream (original parent, packed child index). None denotes a synthetic
     /// null. Take a prefix of this iterator for LIMIT including synthetic rows.
-    pub fn unnest(&self, policy: Policy, synthetic_passes: bool)
-        -> impl Iterator<Item = (u64, Option<u64>)> + '_
-    {
+    pub fn unnest(
+        &self,
+        policy: Policy,
+        synthetic_passes: bool,
+    ) -> impl Iterator<Item = (u64, Option<u64>)> + '_ {
         self.lists().flat_map(move |list| {
             (0..list.unnest_count(policy, synthetic_passes))
                 .map(move |i| (list.parent, list.index(i)))
@@ -134,7 +164,10 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
 
     /// Mask on the distinct packed child.
     pub fn filter(self, mask: &Mask) -> Result<Self, Error> {
-        let rows = self.rows.try_intersect_by_rank(mask).map_err(|_| Error::Shape)?;
+        let rows = self
+            .rows
+            .try_intersect_by_rank(mask)
+            .map_err(|_| Error::Shape)?;
         Ok(self.with_rows(rows))
     }
 
@@ -146,7 +179,11 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
 
     fn subset(&self, lists: Vec<List>) -> Self {
         let part = Self::from_lists(lists);
-        if self.filtered { part.retain(&self.rows) } else { part }
+        if self.filtered {
+            part.retain(&self.rows)
+        } else {
+            part
+        }
     }
 
     /// LIMIT counts real occurrences, in parent order. Stop even inside a view.
@@ -156,13 +193,17 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
 
     /// Null ancestors hide the physical range, including nonempty ranges.
     pub fn mask_parents(&self, hidden: &RowSet) -> Self {
-        self.subset(self.spans().map(|mut list| {
-            if hidden.contains(list.parent) {
-                list.kind = Kind::Null;
-                list.elements.end = list.elements.start;
-            }
-            list
-        }).collect())
+        self.subset(
+            self.spans()
+                .map(|mut list| {
+                    if hidden.contains(list.parent) {
+                        list.kind = Kind::Null;
+                        list.elements.end = list.elements.start;
+                    }
+                    list
+                })
+                .collect(),
+        )
     }
 
     /// Count synthetic rows against the same occurrence limit as real rows.
@@ -175,8 +216,11 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
             }
             let rank = |x| ranks.as_ref().map_or(x, |r| r.before(x));
             let start = rank(list.elements.start);
-            let len = if list.kind == Kind::Elements { rank(list.elements.end) - start }
-                else { list.unnest_count(policy, synthetic_passes) };
+            let len = if list.kind == Kind::Elements {
+                rank(list.elements.end) - start
+            } else {
+                list.unnest_count(policy, synthetic_passes)
+            };
             if len > n {
                 list.elements.end = ranks.as_ref().map_or(start + n, |r| r.through(start + n));
             }

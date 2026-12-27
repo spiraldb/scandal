@@ -20,7 +20,17 @@ type Book = crate::ledger::Rates<Goal>;
 /// One kind of work of a cursor, and the key of its price. A number is a column, a strip or a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Goal {
-    Visible(usize), Test(ConditionId), Advice(ConditionId), Rank, Groups, Reduce(usize,usize), Emit(usize), Describe, Field(usize), Open(usize), Entries,
+    Visible(usize),
+    Test(ConditionId),
+    Advice(ConditionId),
+    Rank,
+    Groups,
+    Reduce(usize, usize),
+    Emit(usize),
+    Describe,
+    Field(usize),
+    Open(usize),
+    Entries,
 }
 
 pub struct Lattice {
@@ -43,12 +53,22 @@ pub struct Lattice {
 impl Lattice {
     pub fn new(plan: Arc<Plan>, scan: scan::Query, session: VortexSession) -> VortexResult<Self> {
         let (query, limit) = BoundQuery::bind(plan.dtype(), scan, &session)?;
-        let membership = cursor::Membership::bind(&query,&session);
-        let extrema = cursor::extrema(&query,limit);
-        Ok(Self { plan, query, membership, extrema, limit, order: None, fetch: None, ctx: ExecutionCtx::new(session),
-            rates: Default::default(), batch: u64::MAX, sources: vec![] })
+        let membership = cursor::Membership::bind(&query, &session);
+        let extrema = cursor::extrema(&query, limit);
+        Ok(Self {
+            plan,
+            query,
+            membership,
+            extrema,
+            limit,
+            order: None,
+            fetch: None,
+            ctx: ExecutionCtx::new(session),
+            rates: Default::default(),
+            batch: u64::MAX,
+            sources: vec![],
+        })
     }
-
 
     fn top_k(&mut self, heap: scan::TopK) {
         if heap.fetch > 0 && self.query.conditions.iter().any(|c| c.is_advice()) {

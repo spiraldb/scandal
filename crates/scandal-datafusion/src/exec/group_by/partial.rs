@@ -6,8 +6,8 @@ mod tests;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef as ArrowArrayRef, BooleanArray, Int64Array, ListArray, RecordBatch, RecordBatchOptions,
-    StructArray, UInt64Array,
+    Array, ArrayRef as ArrowArrayRef, BooleanArray, Int64Array, ListArray, RecordBatch,
+    RecordBatchOptions, StructArray, UInt64Array,
 };
 use arrow_schema::{DataType, Field, SchemaRef};
 use arrow_select::nullif::nullif;
@@ -95,7 +95,11 @@ pub fn convert_raw_group_by_record_batch(
     // Extra keys precede the measures on the wire. Restore the original
     // aggregate order and hand the final union an empty list for NULL.
     let mut distinct = num_keys;
-    let mut measure = num_keys + aggs.iter().filter(|a| matches!(a, ScandalAggExpr::DistinctKey { .. })).count();
+    let mut measure = num_keys
+        + aggs
+            .iter()
+            .filter(|a| matches!(a, ScandalAggExpr::DistinctKey { .. }))
+            .count();
     for agg in aggs {
         let target = columns.len();
         let idx = measure;
@@ -177,14 +181,25 @@ pub fn convert_raw_group_by_record_batch(
                 let key = raw_batch.column(distinct);
                 distinct += 1;
                 let (offsets, values) = if key.null_count() == 0 {
-                    (OffsetBuffer::from_lengths(std::iter::repeat_n(1, num_rows)), key.clone())
+                    (
+                        OffsetBuffer::from_lengths(std::iter::repeat_n(1, num_rows)),
+                        Arc::clone(key),
+                    )
                 } else {
                     let valid = is_not_null(key.as_ref())?;
                     let lengths = valid.values().iter().map(usize::from);
-                    (OffsetBuffer::from_lengths(lengths), filter(key.as_ref(), &valid)?)
+                    (
+                        OffsetBuffer::from_lengths(lengths),
+                        filter(key.as_ref(), &valid)?,
+                    )
                 };
                 let values = reconcile_column_array(&values, item)?;
-                columns.push(Arc::new(ListArray::try_new(item.clone(), offsets, values, None)?));
+                columns.push(Arc::new(ListArray::try_new(
+                    Arc::clone(item),
+                    offsets,
+                    values,
+                    None,
+                )?));
                 continue;
             }
             ScandalAggExpr::CountDistinct { .. } | ScandalAggExpr::AvgSingle { .. } => {

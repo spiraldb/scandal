@@ -13,9 +13,9 @@ use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::plan::{FieldOrdinal, UnnestNullHandling};
 use vortex_expr::{Expression, get_item, root, transform::replace};
 
+use super::UnnestInput;
 use super::expr::{classify_virtual_expr_refs, substitute_columns};
 use crate::convert::ExpressionConverter;
-use super::UnnestInput;
 use crate::expr::{PushedPredicate, is_infallible, remap_physical_expr_to_table};
 
 pub(super) struct PreUnnestContext {

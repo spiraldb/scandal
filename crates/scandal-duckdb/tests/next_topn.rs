@@ -1,3 +1,10 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::tests_outside_test_module,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 //! Isolate the process-wide file counters from other scans.
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -28,7 +35,9 @@ fn topn_reuses_planner_zones_after_the_first_batch() -> VortexResult<()> {
         for chunk in result {
             for row in 0..chunk.len() {
                 let value = chunk.get_vector(0).get_value(row, chunk.len()).unwrap();
-                let ExtractedValue::BigInt(id) = value.extract() else { panic!("expected BIGINT") };
+                let ExtractedValue::BigInt(id) = value.extract() else {
+                    panic!("expected BIGINT")
+                };
                 ids.push(id);
             }
         }
@@ -39,7 +48,10 @@ fn topn_reuses_planner_zones_after_the_first_batch() -> VortexResult<()> {
     let bytes = IO.file_bytes.load(Relaxed) - before;
     assert_eq!(ids, [1, 2, 3, 4, 5, 6, 8, 9, 10, 11]);
     // Allow the footer and several groups of lookahead (256 KiB each).
-    assert!(bytes < 2 * 1024 * 1024, "read {bytes} bytes across 32 ordered groups");
+    assert!(
+        bytes < 2 * 1024 * 1024,
+        "read {bytes} bytes across 32 ordered groups"
+    );
 
     // An offset needs the full heap before its bound is usable. The
     // first survivors already fill it on this ascending file.

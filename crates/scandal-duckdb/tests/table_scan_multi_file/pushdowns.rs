@@ -134,10 +134,7 @@ fn grouped_wide_sum_and_group_by_const_parity() -> VortexResult<()> {
             sum_no_ovf_big.replace("{t}", &source)
         );
         let plan_big = format!("{:?}", rows(&conn, &explain_big)?);
-        assert!(
-            plan_big.contains("wide_sum"),
-            "{format}: {plan_big}"
-        );
+        assert!(plan_big.contains("wide_sum"), "{format}: {plan_big}");
         assert_same(&conn, &source, sum_no_ovf_big)?;
 
         // ClickBench Q34 pattern: GROUP BY 1, s (constant expression + column).

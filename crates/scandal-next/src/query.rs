@@ -20,7 +20,10 @@ use crate::scan::{Query, Wanted};
 pub(crate) enum Output {
     Project(BoundExpression),
     Unnest(Box<ScanProgram>),
-    Aggregate { keys: Vec<BoundExpression>, requests: Vec<AggRequest> },
+    Aggregate {
+        keys: Vec<BoundExpression>,
+        requests: Vec<AggRequest>,
+    },
 }
 
 #[derive(Default)]
@@ -50,14 +53,17 @@ impl BoundQuery {
         }
     }
 
-
     /// One more required test, for a plan that may mark rows as deleted.
     pub(crate) fn drop_deleted(&mut self) -> VortexResult<()> {
-        let flag = StructFields::new(["deleted"].into(), vec![DType::Bool(Nullability::NonNullable)]);
+        let flag = StructFields::new(
+            ["deleted"].into(),
+            vec![DType::Bool(Nullability::NonNullable)],
+        );
         let root = DType::Struct(flag, Nullability::NonNullable);
         let mut fields = Fields::new(&root);
         fields.columns = std::mem::take(&mut self.columns);
-        self.conditions.precede(&mut fields, eq(col("deleted"), lit(false)).bind(&root)?)?;
+        self.conditions
+            .precede(&mut fields, eq(col("deleted"), lit(false)).bind(&root)?)?;
         self.columns = fields.columns;
         self.deletes = true;
         Ok(())
@@ -67,8 +73,15 @@ impl BoundQuery {
         matches!(self.projection, Some((_, Output::Unnest(_))))
     }
 
-    pub(crate) fn bind(root: &DType, query: Query, session: &VortexSession) -> VortexResult<(Self, u64)> {
-        vortex_ensure!(root.is_struct() && !root.is_nullable(), "a scan needs a non-nullable struct root");
+    pub(crate) fn bind(
+        root: &DType,
+        query: Query,
+        session: &VortexSession,
+    ) -> VortexResult<(Self, u64)> {
+        vortex_ensure!(
+            root.is_struct() && !root.is_nullable(),
+            "a scan needs a non-nullable struct root"
+        );
         let (limit, mut advice) = match query.wanted {
             Wanted::All => (u64::MAX, vec![]),
             Wanted::First(rows) => (rows, vec![]),
@@ -78,42 +91,72 @@ impl BoundQuery {
         let mut measures = vec![];
         let projection = Some(match query.emit {
             Emit::Project(expr) => {
-                vortex_ensure!(expr.is_root_bound_to(root), "projection is bound to a different root dtype");
+                vortex_ensure!(
+                    expr.is_root_bound_to(root),
+                    "projection is bound to a different root dtype"
+                );
                 let masks = ScanMasks::compute_for_emit(&[], &Emit::Project(expr.clone()));
-                let dependencies = fields_read(&mut fields, masks.output_cols.to_field_masks(root))?;
+                let dependencies =
+                    fields_read(&mut fields, masks.output_cols.to_field_masks(root))?;
                 (fields.input(&dependencies, &expr)?, Output::Project(expr))
             }
             Emit::Unnest(spec) => {
                 let element = UnnestSpec::elem_dtype(root, &spec.list_path)?;
                 let row = UnnestSpec::virtual_row_dtype(root, &spec.list_path, spec.null_handling)?;
-                for (filter, dtype) in [(&spec.element_filter, &element), (&spec.post_filter, &row)] {
+                for (filter, dtype) in [(&spec.element_filter, &element), (&spec.post_filter, &row)]
+                {
                     if let Some(expr) = filter {
-                        vortex_ensure!(expr.is_root_bound_to(dtype) && matches!(expr.dtype(), DType::Bool(_)), "invalid UNNEST filter");
+                        vortex_ensure!(
+                            expr.is_root_bound_to(dtype) && matches!(expr.dtype(), DType::Bool(_)),
+                            "invalid UNNEST filter"
+                        );
                     }
                 }
-                vortex_ensure!(spec.projection.is_root_bound_to(&row), "invalid UNNEST projection");
+                vortex_ensure!(
+                    spec.projection.is_root_bound_to(&row),
+                    "invalid UNNEST projection"
+                );
                 let masks = ScanMasks::split_unnest_masks(&spec);
                 let dependencies = fields_read(&mut fields, masks.physical_root_masks)?;
-                let input = fields.input(&dependencies, &BoundExpression::new_root(root.clone()))?;
-                let program = ScanProgram::compile_emit_with_session(None, Emit::Unnest(spec), session);
+                let input =
+                    fields.input(&dependencies, &BoundExpression::new_root(root.clone()))?;
+                let program =
+                    ScanProgram::compile_emit_with_session(None, Emit::Unnest(spec), session);
                 (input, Output::Unnest(Box::new(program)))
             }
-            Emit::Aggregate { keys, measures: mut requests } => {
+            Emit::Aggregate {
+                keys,
+                measures: mut requests,
+            } => {
                 // A partial loses the individual rows the host would have
                 // to recheck. Only the required filter may exclude them.
                 advice.clear();
-                for expr in keys.iter().chain(requests.iter().filter_map(AggRequest::input)) {
-                    vortex_ensure!(expr.is_root_bound_to(root), "aggregate bound to a different root dtype");
+                for expr in keys
+                    .iter()
+                    .chain(requests.iter().filter_map(AggRequest::input))
+                {
+                    vortex_ensure!(
+                        expr.is_root_bound_to(root),
+                        "aggregate bound to a different root dtype"
+                    );
                 }
                 for req in &mut requests {
-                    if req.func().is::<Count>() && req.top_field_ordinal().is_some()
-                        && !req.input_dtype().is_nullable() && !req.input_dtype().is_float()
+                    if req.func().is::<Count>()
+                        && req.top_field_ordinal().is_some()
+                        && !req.input_dtype().is_nullable()
+                        && !req.input_dtype().is_float()
                     {
                         *req = AggRequest::row_count();
                     }
                 }
-                vortex_ensure!(AccumulatorSet::expected_partial_dtypes(&requests).is_some(), "aggregate has no partial state");
-                let mut masks = keys.iter().flat_map(ScanMasks::referenced_field_masks).collect::<Vec<_>>();
+                vortex_ensure!(
+                    AccumulatorSet::expected_partial_dtypes(&requests).is_some(),
+                    "aggregate has no partial state"
+                );
+                let mut masks = keys
+                    .iter()
+                    .flat_map(ScanMasks::referenced_field_masks)
+                    .collect::<Vec<_>>();
                 let zones = keys.is_empty() && requests.iter().any(crate::aggregate::uses_stats);
                 let root_expr = BoundExpression::new_root(root.clone());
                 for req in &requests {
@@ -131,6 +174,20 @@ impl BoundQuery {
         });
         let projected = fields.columns.len();
         let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice)?;
-        Ok((Self { rows: query.rows, conditions, projection, measures, row_bound: u64::MAX, columns: fields.columns, projected, deletes: false, unnest: None, demanded }, limit))
+        Ok((
+            Self {
+                rows: query.rows,
+                conditions,
+                projection,
+                measures,
+                row_bound: u64::MAX,
+                columns: fields.columns,
+                projected,
+                deletes: false,
+                unnest: None,
+                demanded,
+            },
+            limit,
+        ))
     }
 }

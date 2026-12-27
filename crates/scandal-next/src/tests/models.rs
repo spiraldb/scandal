@@ -25,21 +25,39 @@ struct Counting(AtomicUsize);
 impl Codec for Counting {
     type Inputs = Span;
     type Opened = usize;
-    fn dtype(&self) -> DType { DType::Primitive(PType::I32, Nullability::NonNullable) }
+    fn dtype(&self) -> DType {
+        DType::Primitive(PType::I32, Nullability::NonNullable)
+    }
     fn open(&self, _: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> {
         self.0.fetch_add(1, SeqCst);
         Ok(Step::Ready(bytes.len(), 64))
     }
-    fn decode(&self, _: Run<'_, usize>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> { vortex_bail!("not decoded") }
+    fn decode(&self, _: Run<'_, usize>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        vortex_bail!("not decoded")
+    }
 }
 
-struct World { reads: Arc<Reads>, codec: Arc<Counting>, ran: [AtomicUsize; 2] }
+struct World {
+    reads: Arc<Reads>,
+    codec: Arc<Counting>,
+    ran: [AtomicUsize; 2],
+}
 
 impl World {
-    fn new() -> Arc<Self> { Arc::new(Self { reads: Reads::new(LinkEstimate::LOCAL_DISK, None), codec: Arc::new(Counting(AtomicUsize::new(0))), ran: Default::default() }) }
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            reads: Reads::new(LinkEstimate::LOCAL_DISK, None),
+            codec: Arc::new(Counting(AtomicUsize::new(0))),
+            ran: Default::default(),
+        })
+    }
 
     fn slot(&self, part: u32) -> Request {
-        let span = Span { object: 0, offset: u64::from(part * LEN), len: LEN };
+        let span = Span {
+            object: 0,
+            offset: u64::from(part * LEN),
+            len: LEN,
+        };
         let plan = Plan::leaf(4, self.codec.leaf(part, span));
         Slot::leaf(&self.reads, &Arc::new(plan), None, usize::MAX).0
     }
@@ -56,7 +74,15 @@ impl World {
         loop {
             let waiter = Waiter::new(at, &self.reads);
             let mut sweep = Sweep::new(&self.reads, 0, Some(Arc::clone(&waiter)));
-            let ready = sweep.visit(slot, Urgency { class: Class::Required, at }, until, None);
+            let ready = sweep.visit(
+                slot,
+                Urgency {
+                    class: Class::Required,
+                    at,
+                },
+                until,
+                None,
+            );
             sweep.finish();
             if ready {
                 self.ran[at as usize].fetch_add(1, SeqCst);
@@ -64,7 +90,14 @@ impl World {
             }
             if !sweep.open(None, |_| {}) {
                 if waiter.park() {
-                    assert!(if until == Until::Done { slot.is_done() } else { slot.is_here() }, "readied for nothing");
+                    assert!(
+                        if until == Until::Done {
+                            slot.is_done()
+                        } else {
+                            slot.is_here()
+                        },
+                        "readied for nothing"
+                    );
                     self.ran[at as usize].fetch_add(1, SeqCst);
                 }
                 return;
@@ -75,7 +108,9 @@ impl World {
     }
 
     fn ready_woken(&self) {
-        self.reads.take_woken().iter().for_each(|waiter| { self.ran[waiter.at as usize].fetch_add(1, SeqCst); });
+        self.reads.take_woken().iter().for_each(|waiter| {
+            self.ran[waiter.at as usize].fetch_add(1, SeqCst);
+        });
     }
 
     fn pump(&self) {
@@ -91,7 +126,9 @@ impl World {
         self.reads.settled();
     }
 
-    fn ran(&self) -> [usize; 2] { [self.ran[0].load(SeqCst), self.ran[1].load(SeqCst)] }
+    fn ran(&self) -> [usize; 2] {
+        [self.ran[0].load(SeqCst), self.ran[1].load(SeqCst)]
+    }
 
     /// Nothing is left behind by slots that are gone.
     fn assert_empty(&self) {
@@ -99,7 +136,14 @@ impl World {
         // Of batches that have gone away.
         self.ready_woken();
         assert!(!self.reads.any_outstanding());
-        assert_eq!((self.reads.pending(), self.reads.required(), self.reads.reserved()), (0, 0, 0));
+        assert_eq!(
+            (
+                self.reads.pending(),
+                self.reads.required(),
+                self.reads.reserved()
+            ),
+            (0, 0, 0)
+        );
     }
 }
 
@@ -110,7 +154,10 @@ fn model(run: impl Fn() + Send + Sync + 'static) {
     builder.preemption_bound = Some(3);
     let runs = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&runs);
-    builder.check(move || { count.fetch_add(1, SeqCst); run() });
+    builder.check(move || {
+        count.fetch_add(1, SeqCst);
+        run()
+    });
     println!("{} interleavings", runs.load(SeqCst));
     assert!(runs.load(SeqCst) > 1);
 }
@@ -146,7 +193,15 @@ fn loom_a_cancelled_batch_leaves_the_other_its_bytes() {
         let (other, shared) = (Arc::clone(&world), slot.clone());
         let cancelled = thread::spawn(move || {
             let sweep = &mut Sweep::new(&other.reads, 0, Some(Waiter::new(1, &other.reads)));
-            sweep.visit(&shared, Urgency { class: Class::Required, at: 1 }, Until::Here, None);
+            sweep.visit(
+                &shared,
+                Urgency {
+                    class: Class::Required,
+                    at: 1,
+                },
+                Until::Here,
+                None,
+            );
             sweep.finish();
             drop(shared);
         });
@@ -154,7 +209,14 @@ fn loom_a_cancelled_batch_leaves_the_other_its_bytes() {
         cancelled.join().unwrap();
         assert_eq!(world.ran()[0], 1);
         world.batch(1, &slot, Until::Done);
-        assert_eq!((world.ran()[1], world.codec.0.load(SeqCst), world.reads.stats().reads), (1, 1, 1));
+        assert_eq!(
+            (
+                world.ran()[1],
+                world.codec.0.load(SeqCst),
+                world.reads.stats().reads
+            ),
+            (1, 1, 1)
+        );
         drop(slot);
         world.assert_empty();
     });
@@ -166,9 +228,17 @@ fn loom_a_cancelled_batch_leaves_the_other_its_bytes() {
 fn loom_a_failure_wakes_whoever_waits_for_the_rest_too() {
     model(|| {
         let world = World::new();
-        let bytes = |offset| Need::Bytes(Span { object: 0, offset, len: LEN });
+        let bytes = |offset| {
+            Need::Bytes(Span {
+                object: 0,
+                offset,
+                len: LEN,
+            })
+        };
         let private = Cell::new(vec![bytes(1000)], |_| Ok(Step::Ready((), 8)));
-        let cell = Cell::new(vec![bytes(0), Need::Value(private.erase())], |_| Ok(Step::Ready((), 8)));
+        let cell = Cell::new(vec![bytes(0), Need::Value(private.erase())], |_| {
+            Ok(Step::Ready((), 8))
+        });
         let slot = world.reads.cell(&cell.erase());
         world.ask(&slot, Class::Evidence, 0);
         let first = world.reads.take(1, 0, 0, true).pop().expect("a read");
@@ -243,7 +313,15 @@ fn loom_an_idle_check_sees_a_read_that_is_on_its_way() {
         let slots = [world.slot(0), world.slot(1)];
         let mut sweep = Sweep::new(&world.reads, 0, Some(Waiter::new(0, &world.reads)));
         for slot in &slots {
-            sweep.visit(slot, Urgency { class: Class::Required, at: 0 }, Until::Here, None);
+            sweep.visit(
+                slot,
+                Urgency {
+                    class: Class::Required,
+                    at: 0,
+                },
+                Until::Here,
+                None,
+            );
         }
         sweep.finish();
         let [gone, _kept] = slots;
@@ -273,14 +351,19 @@ fn loom_a_flight_keeps_its_charge() {
         let flights = world.reads.take(1, 0, 0, true);
         batch.join().unwrap();
         assert_eq!(world.reads.reserved(), flights.len() * LEN as usize);
-        flights.into_iter().for_each(|flight| world.complete(flight, Ok(ByteBuffer::zeroed(LEN as usize))));
+        flights
+            .into_iter()
+            .for_each(|flight| world.complete(flight, Ok(ByteBuffer::zeroed(LEN as usize))));
         world.assert_empty();
     });
 }
 
 /// A host that keeps one mark for each worker, however often it is notified, and wakes all of them.
 #[derive(Default)]
-struct Marks { heard: Mutex<[bool; 2]>, changed: Condvar }
+struct Marks {
+    heard: Mutex<[bool; 2]>,
+    changed: Condvar,
+}
 
 impl Marks {
     /// Until the worker is done or fails. It gets ready, steps, and waits only if nothing came since.
@@ -305,7 +388,11 @@ impl Marks {
 
 /// Two batches that one read serves, with two workers that wait for it.
 fn waiting() -> (Scan, Arc<Marks>, [Worker; 2], Read) {
-    let plan = super::concat((0..2).map(|i| super::structure(vec![super::leaf(&super::plain(), 0, i * 8, 8)])).collect());
+    let plan = super::concat(
+        (0..2)
+            .map(|i| super::structure(vec![super::leaf(&super::plain(), 0, i * 8, 8)]))
+            .collect(),
+    );
     let (scan, marks, workers, mut reads) = waiting_for(plan, 1);
     (scan, marks, workers, reads.pop().unwrap())
 }
@@ -314,9 +401,33 @@ fn waiting() -> (Scan, Arc<Marks>, [Worker; 2], Read) {
 fn waiting_for(plan: Plan, columns: usize) -> (Scan, Arc<Marks>, [Worker; 2], Vec<Read>) {
     let marks = Arc::new(Marks::default());
     let mark = Arc::clone(&marks);
-    let notify = Arc::new(move || { *mark.heard.lock().unwrap() = [true; 2]; mark.changed.notify_all(); });
-    let query = Query { rows: None, filter: None, emit: crate::fields::Path::project(plan.dtype(), (0..columns).map(|field| FieldOrdinal(field).into()).collect()).unwrap(), ordered: false, wanted: Wanted::All };
-    let scan = Scan::open(Arc::new(plan), query, Config { workers: 2, notify, ..Config::new(super::session()) }).unwrap();
+    let notify = Arc::new(move || {
+        *mark.heard.lock().unwrap() = [true; 2];
+        mark.changed.notify_all();
+    });
+    let query = Query {
+        rows: None,
+        filter: None,
+        emit: crate::fields::Path::project(
+            plan.dtype(),
+            (0..columns)
+                .map(|field| FieldOrdinal(field).into())
+                .collect(),
+        )
+        .unwrap(),
+        ordered: false,
+        wanted: Wanted::All,
+    };
+    let scan = Scan::open(
+        Arc::new(plan),
+        query,
+        Config {
+            workers: 2,
+            notify,
+            ..Config::new(super::session())
+        },
+    )
+    .unwrap();
     let mut workers = [scan.worker(), scan.worker()];
     while !matches!(workers[1].step(|| 0, 0).unwrap(), Progress::Idle) {}
     let mut reads = vec![];
@@ -327,84 +438,114 @@ fn waiting_for(plan: Plan, columns: usize) -> (Scan, Arc<Marks>, [Worker; 2], Ve
 }
 
 /// Opening and stepping a scan takes more stack than Loom gives a thread.
-fn large<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> thread::JoinHandle<T> { thread::Builder::new().stack_size(1 << 17).spawn(run).unwrap() }
+fn large<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> thread::JoinHandle<T> {
+    thread::Builder::new()
+        .stack_size(1 << 17)
+        .spawn(run)
+        .unwrap()
+}
 
 /// One read readies both batches, which may be one notification for a host. The second worker waits as
 /// well, and never comes back.
 #[test]
 fn loom_no_notification_is_lost_with_a_worker_that_never_returns() {
-    model(|| large(|| {
-        let (scan, marks, [mut worker, _never], read) = waiting();
-        let io = large(move || super::serve(read, 1));
-        assert_eq!(marks.drive(0, &mut worker).unwrap(), 16);
-        io.join().unwrap();
-        drop(scan);
-    }).join().unwrap());
+    model(|| {
+        large(|| {
+            let (scan, marks, [mut worker, _never], read) = waiting();
+            let io = large(move || super::serve(read, 1));
+            assert_eq!(marks.drive(0, &mut worker).unwrap(), 16);
+            io.join().unwrap();
+            drop(scan);
+        })
+        .join()
+        .unwrap()
+    });
 }
 
 /// One batch needs both. A read that finds the scan locked may leave its news to the other one.
 #[test]
 fn loom_reads_that_complete_together_wake_the_worker() {
-    model(|| large(|| {
-        let (scan, marks, [mut worker, _never], mut reads) = {
-            let columns = [0, 1].map(|field| super::leaf(&super::plain(), field, 0, 8));
-            waiting_for(super::structure(columns.into()), 2)
-        };
-        assert_eq!(reads.len(), 2);
-        let (one, other) = (reads.pop().unwrap(), reads.pop().unwrap());
-        let io = [one, other].map(|read| large(move || super::serve(read, 1)));
-        assert_eq!(marks.drive(0, &mut worker).unwrap(), 8);
-        for worker in io { worker.join().unwrap() }
-        drop(scan);
-    }).join().unwrap());
+    model(|| {
+        large(|| {
+            let (scan, marks, [mut worker, _never], mut reads) = {
+                let columns = [0, 1].map(|field| super::leaf(&super::plain(), field, 0, 8));
+                waiting_for(super::structure(columns.into()), 2)
+            };
+            assert_eq!(reads.len(), 2);
+            let (one, other) = (reads.pop().unwrap(), reads.pop().unwrap());
+            let io = [one, other].map(|read| large(move || super::serve(read, 1)));
+            assert_eq!(marks.drive(0, &mut worker).unwrap(), 8);
+            for worker in io {
+                worker.join().unwrap()
+            }
+            drop(scan);
+        })
+        .join()
+        .unwrap()
+    });
 }
 
 /// Both workers wait, and both must hear of the end.
 #[test]
 fn loom_all_workers_end() {
-    model(|| large(|| {
-        let (scan, marks, [mut one, mut other], read) = waiting();
-        let theirs = Arc::clone(&marks);
-        let second = large(move || theirs.drive(1, &mut other).unwrap());
-        super::serve(read, 1);
-        assert_eq!(marks.drive(0, &mut one).unwrap() + second.join().unwrap(), 16);
-        drop(scan);
-    }).join().unwrap());
+    model(|| {
+        large(|| {
+            let (scan, marks, [mut one, mut other], read) = waiting();
+            let theirs = Arc::clone(&marks);
+            let second = large(move || theirs.drive(1, &mut other).unwrap());
+            super::serve(read, 1);
+            assert_eq!(
+                marks.drive(0, &mut one).unwrap() + second.join().unwrap(),
+                16
+            );
+            drop(scan);
+        })
+        .join()
+        .unwrap()
+    });
 }
 
 /// A reader gives the read back while one worker waits and another leaves.
 #[test]
 fn loom_a_dropped_read_can_be_taken_again() {
-    model(|| large(|| {
-        let (scan, marks, [mut worker, other], read) = waiting();
-        let io = large(move || {
-            drop(other);
-            let span = read.span();
-            drop(read);
-            let retry = scan.next_read(1).unwrap();
-            assert_eq!(retry.span(), span);
-            super::serve(retry, 2);
-            scan
-        });
-        assert_eq!(marks.drive(0, &mut worker).unwrap(), 16);
-        drop(io.join().unwrap());
-    }).join().unwrap());
+    model(|| {
+        large(|| {
+            let (scan, marks, [mut worker, other], read) = waiting();
+            let io = large(move || {
+                drop(other);
+                let span = read.span();
+                drop(read);
+                let retry = scan.next_read(1).unwrap();
+                assert_eq!(retry.span(), span);
+                super::serve(retry, 2);
+                scan
+            });
+            assert_eq!(marks.drive(0, &mut worker).unwrap(), 16);
+            drop(io.join().unwrap());
+        })
+        .join()
+        .unwrap()
+    });
 }
 
 /// One batch needs both, and only one of them ever comes back. The worker may be about to park it.
 #[test]
 fn loom_a_failure_is_told_before_the_other_read_completes() {
-    model(|| large(|| {
-        let (scan, marks, [mut worker, _never], mut reads) = {
-            let columns = [0, 1].map(|field| super::leaf(&super::plain(), field, 0, 8));
-            waiting_for(super::structure(columns.into()), 2)
-        };
-        let (lost, late) = (reads.pop().unwrap(), reads.pop().unwrap());
-        let io = large(move || lost.complete(1, Err(vortex_err!("failed read"))));
-        assert!(marks.drive(0, &mut worker).is_err());
-        io.join().unwrap();
-        drop((late, scan));
-    }).join().unwrap());
+    model(|| {
+        large(|| {
+            let (scan, marks, [mut worker, _never], mut reads) = {
+                let columns = [0, 1].map(|field| super::leaf(&super::plain(), field, 0, 8));
+                waiting_for(super::structure(columns.into()), 2)
+            };
+            let (lost, late) = (reads.pop().unwrap(), reads.pop().unwrap());
+            let io = large(move || lost.complete(1, Err(vortex_err!("failed read"))));
+            assert!(marks.drive(0, &mut worker).is_err());
+            io.join().unwrap();
+            drop((late, scan));
+        })
+        .join()
+        .unwrap()
+    });
 }
 
 /// A task that is being parked while something fails is readied by one of the two.
@@ -416,7 +557,9 @@ fn loom_a_failure_readies_a_task_once() {
         let events = [waiter.subscribe(), waiter.subscribe()];
         let io = events.map(|event| thread::spawn(move || event.fail()));
         let ran = usize::from(waiter.park());
-        for worker in io { worker.join().unwrap() }
+        for worker in io {
+            worker.join().unwrap()
+        }
         assert_eq!(ran + world.reads.take_woken().len(), 1);
     });
 }
@@ -444,7 +587,13 @@ fn loom_first_evidence_wakes_once() {
 fn loom_renewed_demand_keeps_one_sibling() {
     model(|| {
         let world = World::new();
-        let bytes = |offset| Need::Bytes(Span { object: 0, offset, len: LEN });
+        let bytes = |offset| {
+            Need::Bytes(Span {
+                object: 0,
+                offset,
+                len: LEN,
+            })
+        };
         let cell = Cell::new(vec![bytes(0), bytes(1000)], |_| Ok(Step::Ready((), 8)));
         let first = world.reads.cell(&cell.erase());
         world.ask(&first, Class::Evidence, 0);
@@ -471,7 +620,11 @@ fn loom_renewed_demand_keeps_one_sibling() {
 fn loom_shared_cell_wakes_both_waiters() {
     model(|| {
         let world = World::new();
-        let bytes = Need::Bytes(Span { object: 0, offset: 0, len: LEN });
+        let bytes = Need::Bytes(Span {
+            object: 0,
+            offset: 0,
+            len: LEN,
+        });
         let input = Cell::new(vec![bytes], |_| Ok(Step::Ready((), 0)));
         let shared = Need::Value(input.erase());
         let parent = Cell::new(vec![shared.clone(), shared], |_| Ok(Step::Ready((), 0)));
@@ -482,11 +635,20 @@ fn loom_shared_cell_wakes_both_waiters() {
         let mut wave = Wave::default();
         let waiters = [0, 1].map(|at| Waiter::new(at, &world.reads));
         for waiter in &waiters {
-            wave.push(&[&slot], Urgency { class: Class::Required, at: 0 }, Some(waiter));
+            wave.push(
+                &[&slot],
+                Urgency {
+                    class: Class::Required,
+                    at: 0,
+                },
+                Some(waiter),
+            );
         }
         world.reads.ask(wave, 0);
         for waiter in waiters {
-            if waiter.park() { world.ran[waiter.at as usize].fetch_add(1, SeqCst); }
+            if waiter.park() {
+                world.ran[waiter.at as usize].fetch_add(1, SeqCst);
+            }
         }
         pump.join().unwrap();
         world.ready_woken();

@@ -22,7 +22,9 @@ pub use self::init::build_partials;
 pub use self::init::convert_result;
 pub use self::init::finalize_scan;
 pub use self::init::init_scan;
-pub(crate) use self::init::{bind_output, init_scan_with_projection, write_aggregates, accepts_parallel};
+pub(crate) use self::init::{
+    accepts_parallel, bind_output, init_scan_with_projection, write_aggregates,
+};
 pub use self::serde::deserialize;
 pub use self::serde::serialize;
 #[cfg(feature = "_extension")]
@@ -113,7 +115,9 @@ assert_impl_all!(BindState: Send, Clone);
 
 impl BindState {
     pub(crate) fn needs_survivor_limit(&self) -> bool {
-        !self.pinned_reader || self.first_cardinality.exact_rows().is_none() || !self.filters.required.is_empty()
+        !self.pinned_reader
+            || self.first_cardinality.exact_rows().is_none()
+            || !self.filters.required.is_empty()
     }
 
     pub fn empty() -> Self {
@@ -291,7 +295,8 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
     }
 
     if !bind_data.aggregates().is_empty() {
-        let aggregations = bind_data.aggregates()
+        let aggregations = bind_data
+            .aggregates()
             .iter()
             .map(|agg| match agg {
                 ColumnAggregate::Real {

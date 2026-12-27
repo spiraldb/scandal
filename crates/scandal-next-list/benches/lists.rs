@@ -1,10 +1,17 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::unwrap_used,
+    reason = "Fail fast on invalid inputs to this standalone measurement tool."
+)]
 use std::fs;
 
 use divan::{Bencher, black_box};
 use scandal_next_list::{Mapping, RowSet};
 
 const N: usize = 32_000;
-const RATES: &[usize] = &[0, 1, 5, 10, 25, 50, 100, 200, 350, 500, 650, 800, 900, 999, 1000];
+const RATES: &[usize] = &[
+    0, 1, 5, 10, 25, 50, 100, 200, 350, 500, 650, 800, 900, 999, 1000,
+];
 const MEANS: &[usize] = &[1, 4, 16, 64];
 
 struct Batch {
@@ -28,10 +35,12 @@ impl Batch {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             (seed >> 32) as usize
         };
-        let mut lengths: Vec<_> = (0..N / 2).flat_map(|_| {
-            let k = next() % (2 * mean + 1);
-            [k, 2 * mean - k]
-        }).collect();
+        let mut lengths: Vec<_> = (0..N / 2)
+            .flat_map(|_| {
+                let k = next() % (2 * mean + 1);
+                [k, 2 * mean - k]
+            })
+            .collect();
         let mut ids: Vec<_> = (0..N as u64).collect();
         for i in 1..N {
             lengths.swap(i, next() % (i + 1));
@@ -43,15 +52,24 @@ impl Batch {
             offsets.push(offsets.last().unwrap() + n as u64);
         }
         let encoded = (0..N * mean).map(|_| next() as u16).collect();
-        Self { offsets, encoded, parents: RowSet::from_indices(ids).unwrap() }
+        Self {
+            offsets,
+            encoded,
+            parents: RowSet::from_indices(ids).unwrap(),
+        }
     }
 
     fn selected(&self) -> Output {
         let map = Mapping::Offsets(&self.offsets)
-            .resolve(&self.parents, None, self.encoded.len() as u64).unwrap();
+            .resolve(&self.parents, None, self.encoded.len() as u64)
+            .unwrap();
         let mut values = Vec::with_capacity(map.rows().len() as usize);
         map.rows().visit_runs(|r| {
-            values.extend(self.encoded[r.start as usize..r.end as usize].iter().map(decode));
+            values.extend(
+                self.encoded[r.start as usize..r.end as usize]
+                    .iter()
+                    .map(decode),
+            );
         });
         (map.new_offsets().unwrap(), values)
     }
@@ -66,11 +84,18 @@ impl Batch {
         self.parents.visit_runs(|r| {
             let base = self.offsets[r.start as usize];
             let shift = *offsets.last().unwrap();
-            offsets.extend(self.offsets[r.start as usize + 1..=r.end as usize].iter().map(|x| x - base + shift));
+            offsets.extend(
+                self.offsets[r.start as usize + 1..=r.end as usize]
+                    .iter()
+                    .map(|x| x - base + shift),
+            );
         });
         let mut values = Vec::with_capacity(*offsets.last().unwrap() as usize);
         self.parents.visit_runs(|r| {
-            values.extend_from_slice(&all[self.offsets[r.start as usize] as usize..self.offsets[r.end as usize] as usize]);
+            values.extend_from_slice(
+                &all[self.offsets[r.start as usize] as usize
+                    ..self.offsets[r.end as usize] as usize],
+            );
         });
         (offsets, values)
     }
@@ -91,8 +116,13 @@ fn decode_first<const MEAN: usize>(b: Bencher, rate: usize) {
 
 // Linux thread CPU for a busy host. Alternate the same two Divan bodies.
 fn cpu() -> u64 {
-    fs::read_to_string("/proc/thread-self/schedstat").unwrap()
-        .split_whitespace().next().unwrap().parse().unwrap()
+    fs::read_to_string("/proc/thread-self/schedstat")
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 fn measure(batch: &Batch, f: fn(&Batch) -> Output) -> u64 {

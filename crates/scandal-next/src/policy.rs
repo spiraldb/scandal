@@ -54,12 +54,18 @@ pub struct Link {
 }
 
 impl Link {
-    fn rate(&self) -> f64 { self.consumption.min(self.bandwidth) }
+    fn rate(&self) -> f64 {
+        self.consumption.min(self.bandwidth)
+    }
 
-    pub fn round_trip(&self) -> f64 { self.bandwidth * self.latency as f64 }
+    pub fn round_trip(&self) -> f64 {
+        self.bandwidth * self.latency as f64
+    }
 
     pub fn time(&self, bytes: usize, cpu: f64, exposed: bool) -> f64 {
-        if bytes == 0 { return cpu }
+        if bytes == 0 {
+            return cpu;
+        }
         cpu + bytes as f64 / self.bandwidth.max(f64::MIN_POSITIVE)
             + if exposed { self.latency as f64 } else { 0. }
     }
@@ -83,7 +89,9 @@ impl Estimator {
         if issued >= self.round {
             self.round = now;
             self.rounds = (self.rounds + 1) % 4;
-            if self.rounds == 0 { self.previous = std::mem::take(&mut self.current); }
+            if self.rounds == 0 {
+                self.previous = std::mem::take(&mut self.current);
+            }
         }
         // Only count time this read was outstanding. A gap before issue belongs
         // to the host. With overlapping reads the last delivery starts the interval.
@@ -99,11 +107,18 @@ impl Estimator {
         // Attribute the excess to queueing or stragglers.
         let shortest = self.shortest.get_or_insert((elapsed, bytes));
         *shortest = (*shortest).min((elapsed, bytes));
-        let delay = |time: u64, size| time.saturating_sub((f64::from(size) / rate).round() as u64) as f64;
+        let delay =
+            |time: u64, size| time.saturating_sub((f64::from(size) / rate).round() as u64) as f64;
         let low = delay(shortest.0, shortest.1);
-        if low == 0.0 { return (rate, shortest.0); }
+        if low == 0.0 {
+            return (rate, shortest.0);
+        }
         let sample = delay(elapsed, bytes).min(3.0 * low);
-        self.mean = if self.mean == 0.0 { low } else { ((63.0 * self.mean + sample) / 64.0).min(2.0 * low) };
+        self.mean = if self.mean == 0.0 {
+            low
+        } else {
+            ((63.0 * self.mean + sample) / 64.0).min(2.0 * low)
+        };
         (rate, self.mean as u64)
     }
 }
@@ -121,14 +136,23 @@ pub struct Window {
 
 impl Window {
     pub fn new(lookahead: Lookahead, memory: usize) -> Self {
-        Self { lookahead, memory, region: None, first: MIN_BATCH_BYTES }
+        Self {
+            lookahead,
+            memory,
+            region: None,
+            first: MIN_BATCH_BYTES,
+        }
     }
 
     /// What an exploring task is expected to yield.
-    pub fn region(&self) -> usize { self.region.unwrap_or(MIN_BATCH_BYTES).max(1) }
+    pub fn region(&self) -> usize {
+        self.region.unwrap_or(MIN_BATCH_BYTES).max(1)
+    }
 
     pub fn target(&self, link: &Link, workers: usize) -> usize {
-        if let Lookahead::Fixed(bytes) = self.lookahead { return bytes; }
+        if let Lookahead::Fixed(bytes) = self.lookahead {
+            return bytes;
+        }
         // Allow for workers the link can feed, with at least one batch plus a refill.
         let batch = self.first.max(MIN_BATCH_BYTES) as f64;
         let fed = workers as f64 * link.rate() / link.consumption;
@@ -145,8 +169,7 @@ impl Window {
     }
 
     pub fn cut(&mut self, batches: usize, bytes: usize) {
-        if batches > 0 {
-            let bytes = bytes / batches;
+        if let Some(bytes) = bytes.checked_div(batches) {
             if self.region.is_none() {
                 self.first = bytes.max(1);
             }
@@ -179,7 +202,9 @@ fn overlapping_reads_track_mean_delay_under_jitter_and_stragglers() {
         let delay = if i % 2 == 0 { 50 } else { 150 };
         for j in 1..=4 {
             let (_, mean) = estimator.observe(start, start + delay + j * 10, 100);
-            if i >= 90 { assert!((90..=110).contains(&mean), "round {i}, delay {mean}"); }
+            if i >= 90 {
+                assert!((90..=110).contains(&mean), "round {i}, delay {mean}");
+            }
         }
     }
     // Two outstanding stragglers arrive after the ordinary reads, at 5x and 10x.

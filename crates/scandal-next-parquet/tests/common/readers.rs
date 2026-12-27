@@ -9,8 +9,8 @@ use scandal_next::scan::Wanted;
 use vortex_expr::Expression;
 use vortex_session::VortexSession;
 
+use crate::common::{Open, Rng, concat, resolve, run, same_rows};
 use cursor::Counts;
-use crate::common::{Open, Rng, concat, resolve, same_rows, run};
 
 #[path = "seam.rs"]
 #[allow(dead_code)]
@@ -32,18 +32,39 @@ pub struct Totals {
 }
 
 impl Totals {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the inputs to a single turn explicit."
+    )]
     pub fn check(
-        &mut self, rng: &mut Rng, open: Open, file: &Bytes, filter: &Expression, projection: &[usize],
-        session: &VortexSession, want: &ArrayRef,
+        &mut self,
+        rng: &mut Rng,
+        open: Open,
+        file: &Bytes,
+        filter: &Expression,
+        projection: &[usize],
+        session: &VortexSession,
+        want: &ArrayRef,
     ) {
         let footer = || open(0, file.len() as u64, session);
-        let dtype = resolve(&footer(), file, rng, session).unwrap().dtype().clone();
+        let dtype = resolve(&footer(), file, rng, session)
+            .unwrap()
+            .dtype()
+            .clone();
         let plan = Arc::new(Directory::plan(dtype, vec![footer()]));
         let paths = projection.iter().map(|&i| FieldOrdinal(i).into()).collect();
         let mut spans = vec![];
         let (out, stats) = run(
-            |s| spans.push(s), rng, plan, std::slice::from_ref(file), Some(filter), paths, Wanted::All, session,
-        ).unwrap();
+            |s| spans.push(s),
+            rng,
+            plan,
+            std::slice::from_ref(file),
+            Some(filter),
+            paths,
+            Wanted::All,
+            session,
+        )
+        .unwrap();
         spans.sort_by_key(|s| s.offset);
         let mut end = 0_u64;
         for span in spans {
@@ -59,17 +80,28 @@ impl Totals {
         self.batches += out.len();
         let present = concat(out.into_iter().map(|b| b.array).collect(), want, session);
         let equal = |a: &ArrayRef, b: &ArrayRef| a.as_ref() == b.as_ref() || same_rows(a, b);
-        assert!(equal(&present, want), "present engine, query {}", self.queries);
+        assert!(
+            equal(&present, want),
+            "present engine, query {}",
+            self.queries
+        );
 
         for (at_once, total) in [(true, &mut self.immediate), (false, &mut self.shuffled)] {
-            let (out, c) = cursor::ordered(rng, open, file, Some(filter), projection, session, at_once)
-                .unwrap_or_else(|e| panic!("query {}, {filter:?}, {projection:?}: {e}", self.queries));
+            let (out, c) =
+                cursor::ordered(rng, open, file, Some(filter), projection, session, at_once)
+                    .unwrap_or_else(|e| {
+                        panic!("query {}, {filter:?}, {projection:?}: {e}", self.queries)
+                    });
             if at_once {
                 self.extra_present += stats.bytes_read.saturating_sub(c.bytes);
                 self.extra_cursor += c.bytes.saturating_sub(stats.bytes_read);
             }
             let got = concat(out, want, session);
-            assert!(equal(&got, &present) && equal(&got, want), "cursor query {}, immediate {at_once}", self.queries);
+            assert!(
+                equal(&got, &present) && equal(&got, want),
+                "cursor query {}, immediate {at_once}",
+                self.queries
+            );
             *total += c;
         }
     }
