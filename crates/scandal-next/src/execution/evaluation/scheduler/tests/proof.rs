@@ -308,3 +308,25 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
     }
     assert!(d.learning.values().any(|s| s.get(0).cpu >= 50_000.));
 }
+
+#[test]
+#[ignore = "Finish cannot price a proof beside another column's first exact read"]
+fn an_independent_zone_map_can_ride_the_first_test() {
+    // If a survives, b's map can save its whole page. Even a miss
+    // adds only a byte to the first flight, not a second round trip.
+    let a = ints([0], &[1], 0);
+    let b = ColumnPlan::array(
+        1,
+        DType::Primitive(PType::I64, NonNullable),
+        Span { object: 0, offset: 1_000, len: 500_000 },
+        |_| panic!("the map excludes b"),
+    );
+    let plan = table(vec![a, zoned(b, 100, 1, [2].into_iter())]);
+    let filter = vortex_expr::and(
+        small_keys(),
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
+    );
+    let mut first = first_wave(remote(plan, filter, 2));
+    first.sort_unstable();
+    assert_eq!(first, [0, 100]);
+}
