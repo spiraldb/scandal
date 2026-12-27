@@ -39,8 +39,9 @@ pub(super) fn fetch(
     // Rank may have passed while we joined an existing maker.
     let end = d.until.load(Acquire);
     if from >= end {
+        let mut cancelled = vec![];
         for (_, slot) in args {
-            slot.prune(end, true);
+            slot.prune(end, true, &mut cancelled);
         }
     }
 }
@@ -142,6 +143,7 @@ impl Flight {
 
 impl Scheduler {
     fn add(&self, first: bool, args: impl Iterator<Item = Instance>) {
+        let mut cancelled = vec![];
         let mut queue = self.wants.queue.lock();
         let end = self.until.load(Acquire);
         let track = first && self.prefix && end == u64::MAX;
@@ -152,7 +154,7 @@ impl Scheduler {
         }
         let mut added = 0;
         for (key, piece) in args {
-            if end != u64::MAX && !piece.upgrade().is_some_and(|s| s.prune(end, false)) {
+            if end != u64::MAX && !piece.upgrade().is_some_and(|s| s.prune(end, false, &mut cancelled)) {
                 continue;
             }
             if track {
@@ -166,17 +168,17 @@ impl Scheduler {
         self.wants.count.store(queue.pending.len(), Release);
     }
 
-    pub(super) fn cut(&self, end: u64) {
+    pub(super) fn cut(&self, end: u64, cancelled: &mut Vec<Resume>) {
         let mut queue = self.wants.queue.lock();
         self.until.store(end, Release);
         for piece in queue.subscriptions.drain(..) {
             if let Some(slot) = piece.upgrade() {
-                slot.prune(end, true);
+                slot.prune(end, true, cancelled);
             }
         }
         let mut bytes = 0;
         queue.pending.retain(|key, pieces| {
-            pieces.retain(|piece| piece.upgrade().is_some_and(|s| s.prune(end, false)));
+            pieces.retain(|piece| piece.upgrade().is_some_and(|s| s.prune(end, false, cancelled)));
             bytes += pieces.len() as u64 * u64::from(key.span.len);
             !pieces.is_empty()
         });
@@ -321,15 +323,16 @@ impl Scheduler {
             seed = key;
         }
         let size = seed.span.len as usize;
-        let Some(mut credit) = self.memory.take(size, required, &self.wake, || {
-            self.blocked.store(true, Release)
-        }) else {
-            // Another scan spent what we saw between selection and issue.
-            // Re-select under pressure before sleeping on an ordinary miss.
-            if !required && size <= room {
-                self.blocked.store(false, Release)
+        let mut credit = match self.memory.take(size, required, &self.wake) {
+            Ok(credit) => credit,
+            Err(waiter) => {
+                // If another scan spent the room we saw, reselect now.
+                self.blocked.store(required || size > room, Release);
+                drop(path);
+                drop(queue);
+                waiter.park();
+                return None;
             }
-            return None;
         };
         drop(path);
         let physical = seed == first;
@@ -386,6 +389,7 @@ impl Scheduler {
         let len = run.end - run.start;
         self.wants.count.store(queue.pending.len(), Release);
         self.wants.bytes.fetch_sub(bytes, AcqRel);
+        drop(queue);
         if pieces.is_empty() {
             return None;
         }

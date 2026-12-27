@@ -29,7 +29,7 @@ pub fn load<T: Send + Sync + 'static>(
     session: &VortexSession,
     read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
 ) -> VortexResult<Arc<T>> {
-    Load::new(root, session, &[]).run(read)
+    Load::new(root, session, &[]).run(read, || unreachable!("private unlimited bank"))
 }
 
 /// A value on its way, with every cell that it needs.
@@ -46,11 +46,16 @@ pub struct Load<T> {
     value: PhantomData<fn() -> T>,
 }
 
+// Only a cacheable bind has transferable credit. A weak reference
+// neither keeps a discarded input alive nor extends its charge.
+type Transfer = Weak<Mutex<Option<Charge>>>;
+
 #[derive(Default)]
 struct Requests {
     wanted: Vec<Span>,
     flying: Vec<Span>,
     completed: Vec<(Span, VortexResult<ByteBuffer>)>,
+    transfers: Option<Vec<(usize, Transfer)>>,
 }
 
 pub(crate) struct Bind {
@@ -65,9 +70,17 @@ impl Bind {
         let mut io = io.lock();
         io.flying.retain(|s| *s != span);
         match result {
-            Some(bytes) => io
-                .completed
-                .push((span, bytes.map(|b| paid(b, self.credit)))),
+            Some(Ok(bytes)) => {
+                let bytes = if let Some(transfers) = &mut io.transfers {
+                    let credit = Arc::new(Mutex::new(Some(self.credit)));
+                    transfers.push((span.len as usize, Arc::downgrade(&credit)));
+                    paid(bytes, credit)
+                } else {
+                    paid(bytes, self.credit)
+                };
+                io.completed.push((span, Ok(bytes)));
+            }
+            Some(Err(error)) => io.completed.push((span, Err(error))),
             None => io.wanted.push(span),
         }
     }
@@ -250,6 +263,9 @@ impl<T: Send + Sync + 'static> Load<T> {
             .collect();
         io.wanted = union(missing, &known);
         io.wanted.reverse();
+        if io.wanted.is_empty() && io.flying.is_empty() && io.completed.is_empty() {
+            vortex_bail!("a footer waits for nothing")
+        }
         Ok(None)
     }
 
@@ -258,9 +274,14 @@ impl<T: Send + Sync + 'static> Load<T> {
     pub fn next_read(&mut self) -> Option<Read> {
         let mut io = self.io.lock();
         let span = *io.wanted.last()?;
-        let credit = self
-            .bank
-            .take(span.len as usize, io.flying.is_empty(), &self.wake, || {})?;
+        let credit = match self.bank.take(span.len as usize, io.flying.is_empty(), &self.wake) {
+            Ok(credit) => credit,
+            Err(waiter) => {
+                drop(io);
+                waiter.park();
+                return None;
+            }
+        };
         io.wanted.pop();
         io.flying.push(span);
         Some(Read::bind(
@@ -273,10 +294,38 @@ impl<T: Send + Sync + 'static> Load<T> {
         ))
     }
 
+    /// Offer a completed bind and its physical weight to a host cache.
+    /// Only successful admission transfers the bill. If refused, retained
+    /// buffers keep their original charge through the last view.
+    pub fn run_cached(
+        self,
+        read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
+        wait: impl FnMut() -> VortexResult<()>,
+        admit: impl FnOnce(&Arc<T>, usize) -> VortexResult<bool>,
+    ) -> VortexResult<Arc<T>> {
+        let io = Arc::clone(&self.io);
+        io.lock().transfers = Some(vec![]);
+        let value = self.run(read, wait)?;
+        let transfers = io.lock().transfers.take().unwrap();
+        let weight = transfers.iter().map(|(bytes, _)| bytes).sum();
+        if admit(&value, weight)? {
+            for (_, credit) in transfers {
+                if let Some(credit) = credit.upgrade() {
+                    let refund = credit.lock().take();
+                    drop(refund);
+                }
+            }
+        }
+        Ok(value)
+    }
+
     /// To the end on this thread, for a host that reads where it stands.
+    /// The host must latch the wake passed to with_bank, even when it
+    /// precedes wait. Returning an error from wait interrupts the bind.
     pub fn run(
         mut self,
         mut read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
+        mut wait: impl FnMut() -> VortexResult<()>,
     ) -> VortexResult<Arc<T>> {
         loop {
             if let Some(value) = self.step()? {
@@ -293,7 +342,7 @@ impl<T: Send + Sync + 'static> Load<T> {
                 }
             }
             if !progress {
-                vortex_bail!("binding needs memory held by another scan")
+                wait()?;
             }
         }
     }

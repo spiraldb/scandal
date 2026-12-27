@@ -21,13 +21,12 @@ use std::sync::{
 type Wake = dyn Fn() + Send + Sync;
 #[derive(Default)]
 struct Book {
-    refunds: u64,
     borrower: Option<Weak<Wake>>,
-    waiting: Vec<Weak<Wake>>,
+    waiting: Vec<Waiter>,
 }
 
 pub struct Memory {
-    total: usize,
+    total: AtomicUsize,
     drawn: AtomicUsize,
     peak: AtomicUsize,
     slow: AtomicBool,
@@ -39,18 +38,36 @@ pub struct Charge {
     bytes: usize,
 }
 
-fn wake(waiters: Vec<Weak<Wake>>) {
-    for w in waiters {
-        if let Some(f) = w.upgrade() {
-            f()
+/// The bank registers one half before unlocking. The caller publishes
+/// its continuation and releases its own locks before calling park.
+/// Whichever arrives second delivers the wake.
+#[derive(Debug)]
+#[must_use]
+pub struct Waiter {
+    owner: Weak<Wake>,
+    ready: Arc<AtomicBool>,
+}
+
+impl Waiter {
+    pub fn park(self) {
+        if self.ready.swap(true, AcqRel)
+            && let Some(wake) = self.owner.upgrade()
+        {
+            wake()
         }
+    }
+}
+
+fn wake(waiters: Vec<Waiter>) {
+    for waiter in waiters {
+        waiter.park();
     }
 }
 
 impl Memory {
     pub fn new(total: usize) -> Arc<Self> {
         Arc::new(Self {
-            total,
+            total: AtomicUsize::new(total),
             drawn: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             slow: AtomicBool::new(false),
@@ -69,6 +86,13 @@ impl Memory {
             .iter()
             .find_map(|(id, w)| (*id == pool).then(|| w.upgrade()).flatten())
         {
+            // Keep outstanding credit in the same ledger. Increasing
+            // capacity can satisfy a waiter just like a refund.
+            let old = bank.total.swap(total, AcqRel);
+            drop(pools);
+            if total > old {
+                bank.refund(0);
+            }
             return bank;
         }
         let bank = Self::new(total);
@@ -83,10 +107,10 @@ impl Memory {
         self.peak.load(Relaxed)
     }
     pub fn debt(&self) -> usize {
-        self.drawn().saturating_sub(self.total)
+        self.drawn().saturating_sub(self.total.load(Acquire))
     }
     pub fn available(&self) -> usize {
-        self.total.saturating_sub(self.drawn())
+        self.total.load(Acquire).saturating_sub(self.drawn())
     }
 
     pub fn empty(self: &Arc<Self>) -> Charge {
@@ -108,11 +132,10 @@ impl Memory {
         bytes: usize,
         head: bool,
         owner: &Arc<Wake>,
-        park: impl FnOnce(),
-    ) -> Option<Charge> {
+    ) -> Result<Charge, Waiter> {
         let mut credit = self.empty();
         if credit.extend(bytes) {
-            return Some(credit);
+            return Ok(credit);
         }
         let mut b = self.book.lock().unwrap();
         self.slow.store(true, Release);
@@ -121,7 +144,7 @@ impl Memory {
         self.drawn.fetch_add(0, AcqRel);
         if credit.extend(bytes) {
             self.update(&b);
-            return Some(credit);
+            return Ok(credit);
         }
         let id = Arc::downgrade(owner);
         if !head
@@ -129,26 +152,14 @@ impl Memory {
                 .as_ref()
                 .is_some_and(|w| w.strong_count() != 0 && !w.ptr_eq(&id))
         {
-            // Publish the continuation outside the lock. A refund or
-            // handoff during publication owes this caller a retry too.
-            let before = b.refunds;
-            drop(b);
-            park();
-            let mut b = self.book.lock().unwrap();
-            if b.refunds != before {
-                drop(b);
-                owner();
-                return None;
-            }
-            if !b.waiting.iter().any(|w| w.ptr_eq(&id)) {
-                b.waiting.push(id)
-            }
-            return None;
+            let ready = Arc::new(AtomicBool::new(false));
+            b.waiting.push(Waiter { owner: id.clone(), ready: ready.clone() });
+            return Err(Waiter { owner: id, ready });
         }
         b.borrower = Some(id);
         self.add(bytes);
         credit.bytes = bytes;
-        Some(credit)
+        Ok(credit)
     }
 
     fn update(&self, b: &Book) {
@@ -166,7 +177,6 @@ impl Memory {
             .is_some_and(|w| w.ptr_eq(&Arc::downgrade(owner)))
         {
             b.borrower = None;
-            b.refunds = b.refunds.wrapping_add(1);
             let waiters = std::mem::take(&mut b.waiting);
             self.update(&b);
             drop(b);
@@ -180,10 +190,10 @@ impl Memory {
             return;
         }
         let mut b = self.book.lock().unwrap();
-        if left <= self.total && self.drawn() <= self.total {
+        let total = self.total.load(Acquire);
+        if left <= total && self.drawn() <= total {
             b.borrower = None
         }
-        b.refunds = b.refunds.wrapping_add(1);
         let waiters = std::mem::take(&mut b.waiting);
         self.update(&b);
         drop(b);
@@ -199,7 +209,7 @@ impl Charge {
         }
         let mut n = self.bank.drawn();
         loop {
-            if extra > self.bank.total.saturating_sub(n) {
+            if extra > self.bank.total.load(Acquire).saturating_sub(n) {
                 return false;
             }
             match self
@@ -248,13 +258,33 @@ fn parking_can_return_the_last_credit() {
     let owner: Arc<Wake> = Arc::new(move || {
         called.fetch_add(1, Relaxed);
     });
-    let charge = bank.take(1, false, &owner, || unreachable!()).unwrap();
-    assert!(
-        bank.take(1, false, &owner, || {
-            assert!(bank.book.try_lock().is_ok());
-            drop(charge);
-        })
-        .is_none()
-    );
+    let charge = bank.take(1, false, &owner).unwrap();
+    let Err(waiter) = bank.take(1, false, &owner) else { panic!() };
+    drop(charge);
+    assert_eq!(calls.load(Relaxed), 0);
+    waiter.park();
     assert_eq!(calls.load(Relaxed), 1);
+}
+
+#[cfg(all(test, not(loom)))]
+#[test]
+fn a_live_pool_observes_smaller_and_larger_limits() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let pool = Arc::as_ptr(&calls) as usize;
+    let bank = Memory::shared(pool, 10);
+    let called = calls.clone();
+    let owner: Arc<Wake> = Arc::new(move || {
+        called.fetch_add(1, Relaxed);
+    });
+    let charge = bank.take(8, false, &owner).unwrap();
+    let next = Memory::shared(pool, 5);
+    assert_eq!(next.debt(), 3);
+    let Err(waiter) = next.take(1, false, &owner) else { panic!() };
+    waiter.park();
+    let larger = Memory::shared(pool, 12);
+    assert_eq!(calls.load(Relaxed), 1);
+    assert!(Arc::ptr_eq(&bank, &larger));
+    assert_eq!(bank.available(), 4);
+    drop(charge);
+    assert_eq!(bank.available(), 12);
 }

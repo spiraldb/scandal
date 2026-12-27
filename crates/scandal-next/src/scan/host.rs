@@ -5,7 +5,6 @@ use std::sync::{Arc, Weak};
 
 use scandal::kernel::RowSet;
 use scandal::plan::Emit;
-use scandal_next_core::work::Charge;
 use vortex_array::ArrayRef;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
@@ -92,6 +91,7 @@ pub struct Config {
 }
 
 impl Config {
+    pub const DEFAULT_MEMORY: usize = 1 << 30;
     /// For a local disk, with 1 GiB of memory and nobody to notify.
     pub fn new(session: VortexSession) -> Self {
         Self {
@@ -101,7 +101,7 @@ impl Config {
             batch_rows: usize::MAX,
             reads: 8,
             objects: vec![],
-            memory: 1 << 30,
+            memory: Self::DEFAULT_MEMORY,
             bank: None,
             link: LinkEstimate::LOCAL_DISK,
             resident: None,
@@ -183,17 +183,17 @@ enum Completion {
 
 // The physical backing owns the entire bill, including gaps. A slice
 // retained by a parser or a host can outlive the scan that read it.
-struct Paid {
+struct Paid<C> {
     data: ByteBuffer,
-    _credit: Charge,
+    _credit: C,
 }
-impl AsRef<[u8]> for Paid {
+impl<C> AsRef<[u8]> for Paid<C> {
     fn as_ref(&self) -> &[u8] {
         self.data.as_slice()
     }
 }
 
-pub(crate) fn paid(data: ByteBuffer, credit: Charge) -> ByteBuffer {
+pub(crate) fn paid(data: ByteBuffer, credit: impl Send + Sync + 'static) -> ByteBuffer {
     let alignment = data.alignment();
     ByteBuffer::from_bytes_aligned(
         bytes::Bytes::from_owner(Paid {

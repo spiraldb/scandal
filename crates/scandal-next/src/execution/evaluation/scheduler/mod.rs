@@ -501,7 +501,7 @@ impl Scheduler {
         false
     }
     /// `places` has the row of each occurrence, if a row can put out any other number than one.
-    fn rank(&self, rows: &mut RowSet, places: Option<&[usize]>, end: u64) -> bool {
+    fn rank(&self, rows: &mut RowSet, places: Option<&[usize]>) -> bool {
         if !self.prefix {
             return false;
         }
@@ -516,7 +516,6 @@ impl Scheduler {
         self.needed.store(left - n, Release);
         if left == n {
             self.tail.store(n, Release);
-            self.cut(end)
         }
         left == n
     }

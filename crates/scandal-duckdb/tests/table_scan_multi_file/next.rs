@@ -434,3 +434,54 @@ fn next_typed_partials() -> VortexResult<()> {
     assert!(missing.is_empty(), "{missing:?}");
     Ok(())
 }
+
+#[test]
+fn snapshots_outlive_handle_eviction() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=4")?;
+    let base = dir.path().display();
+    conn.query(&format!("COPY (SELECT 7 AS id) TO '{base}/seed.parquet' (FORMAT parquet)"))?;
+    for i in 0..3000 {
+        std::fs::hard_link(dir.path().join("seed.parquet"), dir.path().join(format!("{i}.parquet")))?;
+    }
+    let check = |prefix: &str| -> VortexResult<()> {
+        let paths = (0..3000).map(|i| format!("'{prefix}/{i}.parquet'")).collect::<Vec<_>>().join(",");
+        let sql = format!("SELECT sum(id) FROM next_parquet([{paths}])");
+        check_rows(&[vec![HugeInt(21000)]], &rows(&conn, &sql)?, prefix);
+        Ok(())
+    };
+    check(&base.to_string())?;
+    if let Err(e) = conn.query("LOAD httpfs") {
+        eprintln!("httpfs unavailable: {e}");
+        return Ok(());
+    }
+    conn.query("SET GLOBAL enable_external_file_cache=false")?;
+    let server = FileServer::start(dir.path().to_owned())?;
+    check(&format!("http://{}",server.addr))
+}
+
+#[test]
+fn bind_opens_only_the_schema_file() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let base = dir.path().display();
+    conn.query(&format!("COPY (SELECT 7 AS id) TO '{base}/seed.parquet' (FORMAT parquet)"))?;
+    for i in 0..9999 {
+        std::fs::hard_link(dir.path().join("seed.parquet"), dir.path().join(format!("{i}.parquet")))?;
+    }
+    let sql = format!("EXPLAIN SELECT id FROM next_parquet('{base}/*.parquet')");
+    let before = IO.open_files.load(Ordering::Relaxed);
+    IO.peak_open_files.store(before, Ordering::Relaxed);
+    let start = std::time::Instant::now();
+    let result = conn.query(&sql);
+    let peak = IO.peak_open_files.load(Ordering::Relaxed) - before;
+    eprintln!("10,000 paths, EXPLAIN {:?}, peak {peak} handles", start.elapsed());
+    result?;
+    assert_eq!(peak, 1);
+    Ok(())
+}

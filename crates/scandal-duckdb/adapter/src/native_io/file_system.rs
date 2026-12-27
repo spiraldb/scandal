@@ -165,6 +165,38 @@ impl DuckDbFileSystem {
         Ok(len)
     }
 
+    /// Pin the same handle that supplied the length. A concurrent opener
+    /// can evict any idle handle between two lookups in the pool.
+    pub(crate) fn open_snapshot(
+        &self,
+        id: ObjectId,
+        identity: &ObjectIdentity,
+    ) -> VortexResult<(u64, SnapshotReader)> {
+        let file = FsFile::open(self.client_context.0, &identity.location)?;
+        let len = file.size()?;
+        let snapshot = match SharedLocalFsFile::try_from_fs_file(file) {
+            Ok(file) => {
+                let stats = file.local_stats()?;
+                SnapshotReader::Pinned(
+                    Arc::new(HandleReader {
+                        file: Arc::new(file),
+                        allocator: self.local_allocator.clone(),
+                        identity: identity.clone(),
+                    }),
+                    stats,
+                )
+            }
+            Err(file) => {
+                let Some(version) = file.version()? else {
+                    vortex_bail!("no stable version for {}", identity.location)
+                };
+                self.give_back_exclusive(id, file);
+                SnapshotReader::Version(self.session.clone(), identity.clone(), version, len)
+            }
+        };
+        Ok((len, snapshot))
+    }
+
     pub(crate) fn sidecar_size(&self, path: &str) -> VortexResult<u64> {
         let mut error = ptr::null_mut();
         let mut size = 0;
@@ -380,6 +412,33 @@ impl ObjectReader for DuckDbFileSystem {
         identity: &ObjectIdentity,
         read: ByteRead,
     ) -> VortexResult<PhysicalReadResult> {
+        self.read_checked(object_id, identity, read, self.expected.as_ref().map(|(id, v, n)| (id, v, *n)))
+    }
+}
+
+impl DuckDbFileSystem {
+    pub(crate) fn read_snapshot(
+        &self,
+        object: ObjectId,
+        identity: &ObjectIdentity,
+        read: ByteRead,
+        snapshot: &SnapshotReader,
+    ) -> VortexResult<PhysicalReadResult> {
+        match snapshot {
+            SnapshotReader::Pinned(reader, _) => reader.read(object, identity, read),
+            SnapshotReader::Version(_, id, version, size) => {
+                self.read_checked(object, identity, read, Some((id, version, *size)))
+            }
+        }
+    }
+
+    fn read_checked(
+        &self,
+        object_id: ObjectId,
+        identity: &ObjectIdentity,
+        read: ByteRead,
+        expected: Option<(&ObjectIdentity, &ObjectRevision, u64)>,
+    ) -> VortexResult<PhysicalReadResult> {
         // OpenFile and positional Read take no revision precondition. A
         // handle's optional version tag cannot pin reads across reopens.
         if identity.revision.is_pinned() || !identity.scope.is_empty() {
@@ -395,11 +454,11 @@ impl ObjectReader for DuckDbFileSystem {
         }
 
         let opened = FsFile::open(self.client_context.0, &identity.location)?;
-        if let Some((expected_identity, revision, size)) = &self.expected
+        if let Some((expected_identity, revision, size)) = expected
             && identity == expected_identity
-            && (opened.version()?.as_ref() != Some(revision) || opened.size()? != *size)
+            && (opened.version()?.as_ref() != Some(revision) || opened.size()? != size)
         {
-            vortex_bail!("object changed since DuckDB bound its statistics");
+            vortex_bail!("object changed since DuckDB bound its statistics: {}", identity.location);
         }
         if let Some(footers) = self.footers.get() {
             let version = if is_remote_path(&identity.location) {

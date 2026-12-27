@@ -107,6 +107,7 @@ impl File {
             return Ok(());
         }
         if d.prefix && goal != Goal::Rank {
+            drop(state);
             self.signal(d, push, i, Goal::Rank);
             return Ok(());
         }
@@ -119,8 +120,11 @@ impl File {
         push: &SendWork<'_>,
         fields: &mut Fields,
         i: usize,
-        mut state: parking_lot::MutexGuard<'_, Facts>,
+        state: parking_lot::MutexGuard<'_, Facts>,
     ) -> VortexResult<()> {
+        let mut cancelled = vec![];
+        let mut replaced = vec![];
+        let mut state = state;
         let (cols, projected, strip) = (&self.cols, self.known.len(), &self.strip(i).decision);
         let first = d
             .advice
@@ -138,7 +142,8 @@ impl File {
         if d.prefix {
             self.claim(d, i);
         }
-        if d.rank(&mut state.0, places.as_deref(), self.base + strip.rows.end) {
+        if d.rank(&mut state.0, places.as_deref()) {
+            d.cut(self.base + strip.rows.end, &mut cancelled);
             self.through.store(i + 1, Release);
             self.remaining.fetch_sub(self.strips.len() - i - 1, AcqRel);
             // The entire unexplored suffix is now known
@@ -199,8 +204,10 @@ impl File {
                     else {
                         continue;
                     };
-                    *held = credit;
-                    *array = dense;
+                    replaced.push((
+                        std::mem::replace(held, credit),
+                        std::mem::replace(array, dense),
+                    ));
                     *under = wanted;
                     *ranks = None;
                 }
@@ -262,6 +269,8 @@ impl File {
             }
         }
         drop(state);
+        drop(cancelled);
+        drop(replaced);
         if let Some(id) = first {
             let (early, late) = ready
                 .into_iter()

@@ -1,6 +1,6 @@
 #![expect(
     clippy::disallowed_types,
-    reason = "Preserve poisoning of seats held through callbacks and of the free list."
+    reason = "Preserve poisoning of seats and of the free list."
 )]
 //! Prefix work. A take may publish immediately or subscribe to a landing.
 //! Both the last finisher and the landing stay counted as they publish.
@@ -64,7 +64,7 @@ impl<T, S, K: Kinds> Drop for Worker<T, S, K> {
 /// its next poll. A caller may leave between polls, even after Pending.
 pub struct Cursor<T, S, K: Kinds> {
     ready: SegQueue<Arc<Run<T>>>,
-    seats: Vec<Mutex<S>>,
+    seats: Vec<Mutex<Option<S>>>,
     shared: bool,
     waiting: AtomicUsize,
     live: AtomicUsize,
@@ -94,7 +94,7 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
                 .map(|_| AtomicUsize::new(0))
                 .collect(),
             free: Mutex::new((0..seats.len()).collect()),
-            seats: seats.into_iter().map(Mutex::new).collect(),
+            seats: seats.into_iter().map(|s| Mutex::new(Some(s))).collect(),
             shared: false,
             waiting: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
@@ -327,12 +327,16 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
                 self.nudge()
             }
             if self.end.load(Acquire) == 0 {
+                // The worker owns this seat until finish. Its callbacks
+                // may release credit and wake another scheduler.
+                let mut state = self.seats[seat].lock().unwrap().take().unwrap();
                 let result = take(
                     op,
                     start..start + size,
-                    &mut self.seats[seat].lock().unwrap(),
+                    &mut state,
                     &|op, units, floor| self.publish(op, units, floor),
                 );
+                *self.seats[seat].lock().unwrap() = Some(state);
                 if let Err(e) = result {
                     self.fail(Failure::Format(e))
                 }
@@ -367,4 +371,4 @@ pub use reads::{Await, Input, Resume};
 mod ask;
 pub use ask::Ask;
 mod memory;
-pub use memory::{Charge, Memory};
+pub use memory::{Charge, Memory, Waiter};

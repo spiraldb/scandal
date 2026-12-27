@@ -40,6 +40,6 @@ Read counts and bytes include issued reads that later failed or were dropped. Jo
 
 ## Host bindings
 
-DataFusion partitions poll the same scan. On Linux a local read may start with a nonblocking cache probe. Tokio's blocking pool finishes the suffix or reads a whole local range. Object store futures check the revision. The host limit is the greater of metadata fetch concurrency and partition count. Scans share a bank keyed by the task memory pool. An infinite pool has no finite cap. Dropping the last unfinished partition cancels the scan.
+DataFusion partitions poll the same scan. On Linux a local read may start with a nonblocking cache probe. Tokio's blocking pool finishes the suffix or reads a whole local range. Object store futures check the revision. DataFusion supplies no hard read limit. Scandal measures demand independently of metadata prefetch. Scans share a bank keyed by the task memory pool. An infinite pool has no finite cap. Dropping the last unfinished partition stops the reads. A late partition may resume if no batch has left the scan. Otherwise the execution must be reset.
 
 DuckDB uses its file system and a bank keyed by its buffer manager with that manager's maximum memory. Local pipeline workers pull reads directly. For remote files DuckDB can run reader calls on its async pool. With no async threads, pipeline workers read. A blocked pipeline resumes through its interrupt state. Global teardown drains the executor before releasing files.

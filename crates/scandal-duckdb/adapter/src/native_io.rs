@@ -35,6 +35,7 @@ use std::task::Wake;
 use std::task::Waker;
 use std::thread;
 use std::thread::ThreadId;
+use std::time::Duration;
 
 use parking_lot::Condvar;
 use parking_lot::Mutex;
@@ -146,6 +147,7 @@ pub struct NativeIoStats {
     /// Executions that accepted advice, changes of worker thread and rows handed to the exporter.
     pub next_advice: AtomicU64,
     pub next_migrations: AtomicU64,
+    pub next_workers: AtomicU64,
     pub next_rows: AtomicU64,
     pub next_bytes: AtomicU64,
     /// Reads performed.
@@ -260,12 +262,27 @@ impl Wake for ParkWaker {
 
 /// A waiter's waker that a thread can wait on in synchronous mode.
 #[derive(Default)]
-struct Latch {
+pub(crate) struct Latch {
     is_set: Mutex<bool>,
     woken: Condvar,
 }
 
 impl Latch {
+    /// DuckDB bind has an interrupt flag but no task to reschedule.
+    /// Check the flag outside the lock, at least every millisecond.
+    pub(crate) fn wait_for_bind(&self, mut interrupted: impl FnMut() -> bool) -> VortexResult<()> {
+        loop {
+            if interrupted() {
+                vortex_bail!("DuckDB query interrupted")
+            }
+            let mut ready = self.is_set.lock();
+            if mem::take(&mut *ready) {
+                return Ok(());
+            }
+            self.woken.wait_for(&mut ready, Duration::from_millis(1));
+        }
+    }
+
     fn reset(&self) {
         *self.is_set.lock() = false;
     }
@@ -794,6 +811,22 @@ impl Drop for OwnedInterrupt {
 }
 
 mod file_system;
+
+#[cfg(test)]
+#[test]
+fn bind_keeps_an_early_wake_and_observes_interruption() {
+    let latch = Arc::new(Latch::default());
+    latch.wake_by_ref();
+    let mut polls = 0;
+    let mut interrupted = || {
+        assert!(latch.is_set.try_lock().is_some());
+        polls += 1;
+        polls >= 3
+    };
+    assert!(latch.wait_for_bind(&mut interrupted).is_ok());
+    assert!(latch.wait_for_bind(interrupted).is_err());
+    assert_eq!(polls, 3);
+}
 
 #[cfg(test)]
 mod tests {

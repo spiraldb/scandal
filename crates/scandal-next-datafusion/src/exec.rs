@@ -640,15 +640,18 @@ impl ExecutionPlan for NextExec {
             let mut ctx = session.create_execution_ctx();
             let mut share = share;
             let stream = futures::stream::once(async move {
-                while let Some(batch) = share.next().await.map_err(to_df)? {
-                    bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
-                    share
-                        .exported(merge.merge(&batch.array, &mut ctx))
-                        .map_err(to_df)?;
-                }
-                let states = merge.finish().map_err(to_df)?;
-                let row =
-                    output_agg_batch(&mut ctx, agg.aggs(), states.into_iter().map(Some), &schema)?;
+                while share
+                    .next(|batch| {
+                        bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
+                        merge.merge(&batch.array, &mut ctx).map_err(to_df)
+                    })
+                    .await?
+                    .is_some()
+                {}
+                let row = share.export(|| {
+                    let states = merge.finish().map_err(to_df)?;
+                    output_agg_batch(&mut ctx, agg.aggs(), states.into_iter().map(Some), &schema)
+                })?;
                 metrics.record_output(1);
                 Ok(row)
             });
@@ -667,18 +670,10 @@ impl ExecutionPlan for NextExec {
             schema,
         );
         let options = ArrowExportOptions::default().with(CompactBuffers(false));
-        let size = task.session_config().batch_size().max(1);
-        let split = matches!(self.emit, ScanEmit::Columns);
         let stream = try_unfold(
             (state, options),
             move |((bytes, mut share, mut ctx, export, metrics, output, schema), options)| async move {
-                let pending = if split { share.host.slices.pop() } else { None };
-                let (batch, offset) = if let Some(rest) = pending {
-                    rest
-                } else {
-                    let Some(batch) = share.next().await.map_err(to_df)? else {
-                        return Ok(None);
-                    };
+                let Some(batch) = share.next(|batch| {
                     bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
                     let batch = match &output {
                         ScanEmit::GroupBy(group) => export.export_with(
@@ -708,9 +703,7 @@ impl ExecutionPlan for NextExec {
                         }
                         _ => {
                             let ids = positioned.then(|| batch.positions());
-                            let array = share
-                                .exported(export.export(batch.array, &options, &mut ctx))
-                                .map_err(to_df)?;
+                            let array = export.export(batch.array, &options, &mut ctx).map_err(to_df)?;
                             if let Some(ids) = ids {
                                 topk::with_positions(array, &schema, ids)?
                             } else {
@@ -718,17 +711,9 @@ impl ExecutionPlan for NextExec {
                             }
                         }
                     };
-                    (batch, 0)
-                };
-                let batch = if split && batch.num_rows() > size {
-                    let len = (batch.num_rows() - offset).min(size);
-                    let part = batch.slice(offset, len);
-                    if offset + len < batch.num_rows() {
-                        share.host.slices.push((batch, offset + len))
-                    }
-                    part
-                } else {
-                    batch
+                    Ok(batch)
+                }).await? else {
+                    return Ok(None);
                 };
                 metrics.record_output(batch.num_rows());
                 Ok(Some((
@@ -745,4 +730,20 @@ impl ExecutionPlan for NextExec {
             stream,
         )))
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_final_conversion_error_reaches_a_late_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = crate::tests::export_table(&dir).await;
+    let exec = NextExec::try_new(table, vec![0], vec![], None, 2).unwrap();
+    let task = TaskContext::default();
+    let mut first = exec.join(0, &task).unwrap();
+    while first.next(|_| Ok(())).await.unwrap().is_some() {}
+    let error: Result<()> = first.export(|| internal_err!("bad final state"));
+    assert!(error.is_err());
+    let mut late = exec.join(1, &task).unwrap();
+    let error = late.next(|_| Ok(())).await.unwrap_err();
+    assert!(error.to_string().contains("bad final state"));
 }

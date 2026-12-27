@@ -134,7 +134,7 @@ fn required_failures_keep_the_kind_source_and_cause() {
         (Err(vortex_err!("disk error")), "disk error"),
     ] {
         let error = Load::new(&root, &session, &files)
-            .run(|_| reply.clone())
+            .run(|_| reply.clone(), || unreachable!())
             .unwrap_err()
             .to_string();
         assert!(
@@ -150,7 +150,7 @@ fn empty_more_and_panics_are_named_failures() {
     let panic = Cell::<()>::read(part(0, 0, 1), |_| panic!("parser"));
     for (root, kind) in [(empty, "named nothing"), (panic, "panicked")] {
         let error = Load::new(&root, &new_scan_session(), &objects(1))
-            .run(|_| Ok(ByteBuffer::zeroed(1)))
+            .run(|_| Ok(ByteBuffer::zeroed(1)), || unreachable!())
             .unwrap_err()
             .to_string();
         assert!(error.contains(kind) && error.contains("part-0"), "{error}");
@@ -168,9 +168,9 @@ fn more_can_use_another_revision_but_cannot_read_an_unknown_source() -> VortexRe
     });
     let session = new_scan_session();
     let read = |s: Span| Ok(ByteBuffer::from(vec![s.object as u8]));
-    assert_eq!(*Load::new(&root, &session, &files).run(read)?, (0, 1));
+    assert_eq!(*Load::new(&root, &session, &files).run(read, || unreachable!())?, (0, 1));
     let error = Load::new(&root, &session, &files[..1])
-        .run(read)
+        .run(read, || unreachable!())
         .unwrap_err()
         .to_string();
     assert!(error.contains("unknown object 1"), "{error}");
@@ -203,9 +203,64 @@ fn bind_pays_for_joined_bytes_through_the_last_view() -> VortexResult<()> {
     assert_eq!(bank.debt(), 4);
     drop(read);
     assert_eq!(bank.drawn(), 0);
-    let view = load.run(|s| Ok(ByteBuffer::zeroed(s.len as usize)))?;
+    let view = load.run(|s| Ok(ByteBuffer::zeroed(s.len as usize)), || unreachable!())?;
     assert_eq!((view.len(), bank.drawn()), (3, 5));
     drop(view);
     assert_eq!(bank.drawn(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_synchronous_bind_waits_for_the_other_borrower() -> VortexResult<()> {
+    let bank = Memory::new(1);
+    let other: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let hold = bank.take(2, true, &other).unwrap();
+    let root = Cell::read(part(0, 0, 2), |b| Ok(Step::Ready(b[0], 1)));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake = wakes.clone();
+    let load = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), move || {
+        wake.fetch_add(1, SeqCst);
+    });
+    let mut hold = Some(hold);
+    let value = load.run(
+        |_| Ok(vec![42, 1].into()),
+        || {
+            drop(hold.take().unwrap());
+            assert_eq!(wakes.load(SeqCst), 1);
+            Ok(())
+        },
+    )?;
+    assert_eq!(*value, 42);
+    assert_eq!(wakes.load(SeqCst), 1);
+    assert_eq!(bank.drawn(), 0);
+    Ok(())
+}
+
+#[test]
+fn only_cache_admission_transfers_the_footer_charge() -> VortexResult<()> {
+    let root = Cell::read(part(0, 0, 10), |bytes| Ok(Step::Ready(bytes.slice_unaligned(2..3), 0)));
+    for accepted in [true, false] {
+        let bank = Memory::new(8);
+        let mut resident = None;
+        let load = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), || {});
+        let bound = load.run_cached(
+            |_| Ok(ByteBuffer::zeroed(10)),
+            || unreachable!(),
+            |view, weight| {
+                assert_eq!((bank.drawn(), weight), (10, 10));
+                if accepted {
+                    resident = Some(view.clone());
+                }
+                Ok(accepted)
+            },
+        )?;
+        assert_eq!(bank.drawn(), if accepted { 0 } else { 10 });
+        drop(bound);
+        assert_eq!(bank.drawn(), 0);
+        if let Some(view) = resident {
+            assert_eq!(view.len(), 1);
+            assert_eq!(Arc::strong_count(&bank), 1);
+        }
+    }
     Ok(())
 }

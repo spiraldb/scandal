@@ -246,6 +246,7 @@ impl Scheduler {
                 args.extend(wave.iter().cloned());
                 let mut opening = self.opening[g].lock();
                 *opening = Some((root, args, scope));
+                drop(opening);
                 request(&wave);
                 return Ok(());
             }
@@ -567,8 +568,9 @@ impl File {
                     let rows = RowSet::union_all(selected);
                     let mut slot = self.inputs[col][i].lock();
                     if rows.is_empty() {
-                        slot.take();
+                        let stale = slot.take();
                         drop(slot);
+                        drop(stale);
                         page.land(Mutex::new(None), |user| self.resume(push, user, col));
                         continue;
                     }
@@ -602,18 +604,18 @@ impl File {
                         };
                     let op = (self.g, goal);
                     let estimate = (estimate as usize).max(input.retry_bytes);
+                    drop(slot);
                     let Some(credit) = d.decode(op, i, estimate, || after.delay(op, i)) else {
                         continue;
                     };
-                    let mut input = slot.take().unwrap();
-                    drop(slot);
+                    let mut input = self.inputs[col][i].lock().take().unwrap();
                     let start = now();
                     let read = |s: &Address| io::bytes(&input.args, s);
                     let at = Arrived::new(&read, &program.ctx, &self.scope);
                     let decoded = program.decode_page(col, input.base, &input.plan, rows, &at)?;
                     let (missing, edges) = (at.missing.take(), at.edges.take());
                     let edge_cells = at.edge_cells.take();
-                    let Some(decoded) = decoded else {
+                    let Some(mut decoded) = decoded else {
                         input.held.extend(edge_cells);
                         input.held.extend(at.cells.take());
                         input.args.extend(self.scope.keyed(missing).0);
@@ -624,7 +626,7 @@ impl File {
                     let elapsed = now().saturating_sub(start);
                     let args = std::mem::take(&mut input.args);
                     let made = {
-                        let mut value = decoded.lock();
+                        let value = decoded.get_mut();
                         let PageData { array, held, .. } = value.as_mut().unwrap();
                         // Slicing runs can evaluate the same boundary value twice.
                         // Share the values and cut only the piecewise run indices.
