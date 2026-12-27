@@ -109,7 +109,7 @@ struct Device {
     output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize,
 }
 impl Lattice {
-    pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Arc<Outside>> {
+    pub(crate) fn drive(self, config:Config, ordered:bool) -> VortexResult<Arc<Outside>> {
         let mut lattice = self;
         if let Some(heap) = config.top_k { lattice.top_k(heap) }
         // The host's objects, under those that the table lists. A host that starts reads itself
@@ -131,8 +131,12 @@ impl Lattice {
         let width = AtomicUsize::new(if speculative {config.workers} else {usize::MAX});
 
         let workers = config.workers;
-        let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
-            ring, (0,Goal::Describe), 0..1, 1, lattice.plan.rows()));
+        let notify = config.notify.clone();
+        let shared = config.ring.is_none();
+        let ring = config.ring.unwrap_or_else(|| Arc::new(move |_| notify()));
+        let scan = Cursor::new((0..workers).map(|_| Seat::default()).collect(),
+            move |seat| ring(seat), (0,Goal::Describe), 0..1, 1, lattice.plan.rows());
+        let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
         let records = Arc::new(Records::new(lattice.query.columns.len()));
         let link = Link::new(Estimate { latency_ns:config.link.latency_ns,bytes_per_s:config.link.bytes_per_s });
         let wait_memory = Arc::new(AtomicBool::new(false));

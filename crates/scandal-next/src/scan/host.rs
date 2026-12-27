@@ -327,16 +327,14 @@ impl Scan {
         { None }
     }
 
-    pub fn open(plan: Arc<Plan>, query: Query, mut config: Config) -> VortexResult<Self> {
+    pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
         if config.engine == Engine::Present {
             return Ok(Self(Side::Present(Present::open(plan, query, config)?)))
         }
         let ordered = query.ordered;
         let mut lattice = Lattice::new(plan, query, config.session.clone())?;
         lattice.batch = config.batch_rows.max(1) as u64;
-        let notify = config.notify.clone();
-        let ring = config.ring.take().unwrap_or_else(|| Arc::new(move |_| notify()));
-        let outside = lattice.drive(config, ordered, move |seat| ring(seat))?;
+        let outside = lattice.drive(config, ordered)?;
         Ok(Self(Side::Cursor(outside)))
     }
 

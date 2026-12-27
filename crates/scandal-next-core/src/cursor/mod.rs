@@ -32,7 +32,7 @@ impl<T,S,K:Kinds> Worker<T,S,K> {
 
 impl<T,S,K:Kinds> Drop for Worker<T,S,K> {
     fn drop(&mut self) {
-        if self.parked {
+        if self.parked && !self.scan.shared {
             let bits = usize::BITS as usize;
             let bit = 1usize << (self.id%bits);
             let old = self.scan.armed[self.id/bits].fetch_and(!bit,AcqRel);
@@ -49,7 +49,7 @@ impl<T,S,K:Kinds> Drop for Worker<T,S,K> {
 pub struct Cursor<T,S,K: Kinds> {
     ready: SegQueue<Arc<Run<T>>>,
     seats: Vec<Mutex<S>>,
-    drivers: AtomicUsize,
+    shared: bool,
     live: AtomicUsize,
     end: AtomicUsize,
     armed: Vec<AtomicUsize>,
@@ -70,7 +70,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
             armed: (0..seats.len().div_ceil(usize::BITS as usize)).map(|_| AtomicUsize::new(0)).collect(),
             free: Mutex::new((0..seats.len()).collect()),
             seats: seats.into_iter().map(Mutex::new).collect(),
-            drivers: AtomicUsize::new(0),
+            shared: false,
             live: AtomicUsize::new(0),
             end: AtomicUsize::new(0),
             partition: Partition::new(rows),
@@ -79,6 +79,15 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         };
         scan.publish(op, units, floor);
         scan
+    }
+
+    /// The host wakes every waiter with one call, regardless of the index.
+    /// Share a single registration. A successful poll or a departing seat
+    /// cannot withdraw the registration of another sleeper.
+    pub fn shared_bell(mut self) -> Self {
+        self.shared = true;
+        self.armed.truncate(1);
+        self
     }
 
     // Model the FIFO's release/acquire contract. Crossbeam's own
@@ -116,28 +125,27 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         assert!(!units.is_empty());
         if self.end.load(Acquire) != 0 { return }
         self.live.fetch_add(1, Relaxed);
-        let (floor,mut takers) = (floor.max(1),units.len().div_ceil(floor.max(1)));
+        let floor = floor.max(1);
         self.push(Arc::new((op, units.end, floor,
             AtomicUsize::new(units.start), AtomicUsize::new(units.len()))));
-        // One for each piece, as far as anyone sleeps.
-        while self.wake(false) && takers > 1 { takers -= 1; }
+        // The taker republishes any suffix and rings the next seat.
+        self.nudge();
     }
 
     // Even an empty mask needs an RMW. An arm after it must see the push.
     // Each successful driver brings one more driver into the next wave.
-    fn wake(&self, all: bool) -> bool {
+    fn wake(&self, all: bool) {
         for (word, armed) in self.armed.iter().enumerate() {
-            let mut left = if all { armed.swap(0,AcqRel) } else {
-                let old = armed.fetch_update(AcqRel,Acquire,|m| Some(m & m.wrapping_sub(1))).unwrap();
+            let mut left = if all || self.shared { armed.swap(0,AcqRel) } else {
+                let old = armed.try_update(AcqRel,Acquire,|m| Some(m & m.wrapping_sub(1))).unwrap();
                 old & old.wrapping_neg()
             };
             while left != 0 {
                 (self.ring)(word * usize::BITS as usize + left.trailing_zeros() as usize);
-                if !all { return true }
+                if !all { return }
                 left &= left - 1;
             }
         }
-        false
     }
 
     /// One seat can do what no operation says, such as fill the room that a read left.
@@ -202,13 +210,14 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         last: impl FnOnce(&T, &Push<'_,T>),
     ) -> Poll<Result<bool,Failure<K>>> {
         let bits = usize::BITS as usize;
-        let armed = &self.armed[seat / bits];
-        let bit = 1usize << (seat % bits);
+        let seat_bit = if self.shared { 0 } else { seat };
+        let armed = &self.armed[seat_bit / bits];
+        let bit = 1usize << (seat_bit % bits);
         let mut listening = false;
         let run = loop {
             let state = self.end.load(Acquire);
             if state != 0 {
-                armed.fetch_and(!bit, AcqRel);
+                if !self.shared { armed.fetch_and(!bit, AcqRel); }
                 return Poll::Ready(if state == DONE { Ok(false) } else { Err(self.cause.get().unwrap().clone()) })
             }
             if let Some(run) = self.pop() { break run }
@@ -216,8 +225,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
             armed.fetch_or(bit, AcqRel);
             listening = true;
         };
-        armed.fetch_and(!bit, AcqRel);
-        self.drivers.fetch_add(1, AcqRel);
+        if !self.shared { armed.fetch_and(!bit, AcqRel); }
         let (op, end, floor, next, _) = &*run;
         // Only the queue entry owns the suffix. Give it back before
         // entering user code so the next prefix can run concurrently.
@@ -226,8 +234,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         if end-start-size < *floor { size = end-start; }
         next.store(start+size, Relaxed);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            if start+size < *end { self.push(run.clone()) }
-            if self.available() { self.wake(false); }
+            if start+size < *end { self.push(run.clone()); self.nudge() }
             if self.end.load(Acquire) == 0 {
                 let result = take(op, start..start+size, &mut self.seats[seat].lock().unwrap(),
                      &|op, units, floor| self.publish(op, units, floor));
@@ -240,8 +247,6 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
             self.cancel();
             resume_unwind(error)
         }
-        // The departing caller might be the last one still driving.
-        if self.drivers.fetch_sub(1, AcqRel) == 1 && self.available() { self.wake(true); }
         Poll::Ready(if self.end.load(Acquire) == CANCELLED { Err(self.cause.get().unwrap().clone()) } else { Ok(true) })
     }
 

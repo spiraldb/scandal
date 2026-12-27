@@ -246,6 +246,47 @@ mod models {
         });
     }
 
+    // The only awake driver can take the first prefix and never come back.
+    // A peer either gets the suffix or hears the ring for it.
+    #[test]
+    fn loom_suffix_handoff() {
+        check(|| {
+            let heard = Arc::new(AtomicUsize::new(0));
+            let bell = heard.clone();
+            let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![(),()],move |i| {
+                bell.fetch_or(1<<i,Relaxed);
+            },(),0..2,1,0));
+            let peer = scan.clone();
+            let t = thread::spawn(move || peer.run(1,|_,_,_,_| Ok(()),|_,_| {}).is_pending());
+            let _ = scan.run(0,|_,_,_,_| Ok(()),|_,_| {});
+            if t.join().unwrap() {
+                assert!(scan.available());
+                assert_ne!(heard.load(Acquire)&2,0);
+            }
+        });
+    }
+
+    // A host with a shared bell may keep the first sleeper forever. A
+    // second seat taking work must not clear that sleeper's registration.
+    #[test]
+    fn loom_shared_bell_survives_another_take() {
+        check(|| {
+            let heard = Arc::new(AtomicUsize::new(0));
+            let bell = heard.clone();
+            let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![(),()],move |_| {
+                bell.fetch_add(1,Relaxed);
+            },(),0..1,1,0).shared_bell());
+            let run = scan.pop().unwrap();
+            let peer = scan.clone();
+            let t = thread::spawn(move || peer.run(1,|_,_,_,_| Ok(()),|_,_| {}).is_pending());
+            scan.finish(&run,1,|_,push| push((),0..1,1));
+            let _ = scan.run(0,|_,_,_,_| Ok(()),|_,push| push((),0..1,1));
+            if t.join().unwrap() {
+                assert!(heard.load(Acquire)>0);
+            }
+        });
+    }
+
     #[test]
     fn loom_sleep_publish() {
         check(|| {
@@ -363,6 +404,6 @@ fn one_landing_followed_by_one_successor() {
         input.land(Arc::from([0]),Resume::landed);
         assert_eq!(calls.swap(0,Relaxed),1);
         assert!(workers[0].run_io(|_,_,_,_,_| Ok(()),|_,push|push(2,0..1,1)).is_ready());
-        eprintln!("seats {seats} calls {}",calls.load(Relaxed));
+        assert_eq!(calls.load(Relaxed),usize::from(seats>1));
     }
 }

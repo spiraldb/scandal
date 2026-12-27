@@ -30,6 +30,7 @@ pub(crate) struct Host {
     /// Leave the rest with the host so any remaining caller can drain it.
     pub slices: SegQueue<(RecordBatch,usize)>,
     files: Arc<Files>,
+    local: bool,
     /// Reaches every partition that waits, because some may not be polled again.
     progress: Arc<Notify>,
     readers: Readers,
@@ -57,7 +58,8 @@ impl Host {
         if let MemoryLimit::Finite(bytes) = task.memory_pool().memory_limit() { config.memory = bytes }
         // What the session lets DataFusion's own readers have under way, and one for each partition.
         config.reads = task.session_config().options().execution.meta_fetch_concurrency.get().max(workers);
-        if !files.are_local() { config.link = LinkEstimate::OBJECT_STORE }
+        let local = files.are_local();
+        if !local { config.link = LinkEstimate::OBJECT_STORE }
         let engine = config.engine;
         if engine == Engine::Cursor && matches!(task.memory_pool().memory_limit(), MemoryLimit::Infinite) {
             config.memory = usize::MAX;
@@ -68,7 +70,7 @@ impl Host {
         Ok(Arc::new(Self {
             scan, engine,
             slices: SegQueue::new(),
-            files,
+            files, local,
             progress,
             readers,
             partitions: AtomicUsize::new(0),
@@ -85,7 +87,7 @@ impl Host {
     /// still go to readers that ask when they start.
     #[cfg(target_os = "linux")]
     fn try_local(self: &Arc<Self>) -> bool {
-        if !self.files.are_local() || self.scan.more_reads() == 0 { return false }
+        if !self.local || self.scan.more_reads() == 0 { return false }
         let from = now();
         let Some(read) = self.scan.next_read(from) else { return false };
         let span = match read.span_in(&self.files.objects) {
@@ -116,7 +118,7 @@ impl Host {
         while tasks.try_join_next().is_some() {}
         for queued in batch {
             let reader = Reader::new(self, queued);
-            if self.files.are_local() {
+            if self.local {
                 tasks.spawn_blocking_on(move || {
                     if let Some(reader) = reader.start() {
                         let bytes = reader.work.span_in(&reader.files().objects).and_then(|s|reader.files().read_blocking(s));

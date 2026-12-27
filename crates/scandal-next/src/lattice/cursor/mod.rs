@@ -60,7 +60,8 @@ impl Lattice {
         config.workers = workers;
         if let Some((memory,reads)) = budget { config.memory = memory; config.reads = reads; }
         config.objects = self.sources.clone();
-        let outside = self.drive(config,false,ring)?;
+        config.ring = Some(Arc::new(ring));
+        let outside = self.drive(config,false)?;
         let read = Arc::new(read);
         Ok((0..workers).map(|_| {
             let mut driver = outside.driver().unwrap();
