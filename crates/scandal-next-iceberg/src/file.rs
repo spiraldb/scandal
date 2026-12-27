@@ -1,7 +1,6 @@
 //! Bind logical fields once per footer. Keep group and column construction lazy.
 use std::sync::Arc;
 
-use scandal::kernel::RowSet;
 use scandal::plan::{FieldMapping, FieldOrdinal, SchemaEvolution};
 use scandal_iceberg::metadata::NameMapping;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
@@ -16,7 +15,6 @@ pub fn bind(
     file: Arc<File>,
     table: &SchemaEvolution,
     mapping: Option<&NameMapping>,
-    deletes: Option<Cell<RowSet>>,
     session: &VortexSession,
 ) -> VortexResult<Plan> {
     let schema = file.metadata().file_metadata().schema_descr().root_schema();
@@ -88,18 +86,13 @@ pub fn bind(
         }
     })?;
     let file_session = session.clone();
-    let plan = plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
+    Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
         let [index] = path else { return None };
         let (FieldMapping::Physical(source), target) = columns.get(index.0)? else {
             return None;
         };
         widen_zones(&file, *source, target, None, &file_session)
-    })));
-    // The positions of one data file are one set, so its flags are one leaf over the whole file.
-    match deletes {
-        Some(set) => Plan::deleting(Arc::new(plan), set),
-        None => Ok(plan),
-    }
+    }))))
 }
 
 fn is_exact_widening(from: &DType, to: &DType) -> bool {

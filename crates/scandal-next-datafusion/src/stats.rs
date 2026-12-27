@@ -31,7 +31,18 @@ impl NextTable {
             return stats;
         };
         let Some(columns) = &self.0.columns else {
-            stats.num_rows = Precision::Inexact(rows.min(limit.unwrap_or(rows)));
+            let live = self
+                .0
+                .plan
+                .resident_rows(&self.0.session)
+                .and_then(|n| usize::try_from(n).ok());
+            stats.num_rows = match live {
+                Some(n) if filters.is_empty() && !dynamic => {
+                    Precision::Exact(n.min(limit.unwrap_or(n)))
+                }
+                Some(n) => Precision::Inexact(n.min(limit.unwrap_or(n))),
+                None => Precision::Inexact(rows.min(limit.unwrap_or(rows))),
+            };
             stats.calculate_total_byte_size(schema);
             return stats;
         };

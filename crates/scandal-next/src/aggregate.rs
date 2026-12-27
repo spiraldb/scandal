@@ -160,7 +160,15 @@ impl Plan {
         ctx: &mut ExecutionCtx,
     ) -> Option<ArrayRef> {
         if !self.is_dense() {
-            return None;
+            if !requests.iter().all(AggRequest::is_row_count) {
+                return None;
+            }
+            let live = self.resident_rows(ctx.session())?;
+            let mut state = AccumulatorSet::try_new(requests).ok()?;
+            state.add_row_count(live).ok()?;
+            return state
+                .flush_partials(group_by_field_names(0, requests.len()))
+                .ok();
         }
         let mut state = AccumulatorSet::try_new(requests).ok()?;
         state.add_row_count(self.rows()).ok()?;

@@ -4,9 +4,10 @@ use super::*;
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Children, SortKey};
 use pages::{Arrived, Found};
+use scandal::plan::AggRequest;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::{
-    IntoArray,
+    ExecutionCtx, IntoArray,
     arrays::{ConstantArray, StructArray},
     validity::Validity,
 };
@@ -260,16 +261,31 @@ impl Program {
         let Some(Output::Aggregate { keys, requests, .. }) = self.query.aggregate() else {
             return Ok(None);
         };
-        if rows == 0
-            || self
-                .judge(tables)?
-                .1
-                .iter()
-                .any(|(_, accept, _)| accept.len() != rows)
+        if rows == 0 {
+            return Ok(None);
+        }
+        let proofs = &self.judge(tables)?.1;
+        let skip = usize::from(self.query.deletes);
+        if proofs[skip..]
+            .iter()
+            .any(|(_, accept, _)| accept.len() != rows)
         {
             return Ok(None);
         }
         let mut ctx = self.ctx.clone();
+        if skip == 1 && proofs[0].1.len() != rows {
+            if !keys.is_empty() || !requests.iter().all(AggRequest::is_row_count) {
+                return Ok(None);
+            }
+            let Some(deleted) = self.deleted_rows(rows, tables, &mut ctx) else {
+                return Ok(None);
+            };
+            let mut state = AccumulatorSet::try_new(requests)?;
+            state.add_row_count(rows - deleted)?;
+            return state
+                .flush_partials(group_by_field_names(0, requests.len()))
+                .map(Some);
+        }
         let names = group_by_field_names(keys.len(), requests.len());
         let mut columns = vec![];
         for key in keys {
@@ -408,6 +424,47 @@ impl Program {
         Ok(Some(
             StructArray::try_new(names, columns, 1, Validity::NonNullable)?.into_array(),
         ))
+    }
+
+    fn deleted_rows(&self, rows: u64, tables: &Tables, ctx: &mut ExecutionCtx) -> Option<u64> {
+        let col = self.query.columns.len() - 1;
+        let mut through = 0;
+        let mut total = 0u64;
+        for (range, bounds) in &tables.bounds {
+            if range.start != through {
+                continue;
+            }
+            let mut tables = bounds
+                .iter()
+                .filter(|(i, t)| *i == col && t.dtype().is_boolean() && t.covers(range.end - range.start));
+            let (_, table) = tables.next()?;
+            if tables.next().is_some() {
+                continue;
+            }
+            let mut part = 0u64;
+            for i in 0..table.row_ends().len() {
+                let len = table.zone_len(i);
+                if len == 0 {
+                    continue;
+                }
+                let sum = table.claim(i, ctx).ok()?.sum?;
+                let n = sum
+                    .cast(&vortex_array::dtype::DType::Primitive(
+                        vortex_array::dtype::PType::U64,
+                        vortex_array::dtype::Nullability::NonNullable,
+                    ))
+                    .ok()?
+                    .as_primitive()
+                    .as_::<u64>()?;
+                if n > len {
+                    return None;
+                }
+                part = part.checked_add(n)?;
+            }
+            total = total.checked_add(part)?;
+            through = range.end;
+        }
+        (through == rows && total <= rows).then_some(total)
     }
 
     pub(super) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<Answers>> {

@@ -250,7 +250,7 @@ fn footer_rejects_every_group() -> VortexResult<()> {
 #[test]
 fn invalid_delete_is_required_only_for_surviving_files() -> VortexResult<()> {
     let mut table = Table::default();
-    table.data(&[(5, None, 13, 1)], 1, false, false, false);
+    table.data(&[(5, None, 13, 1), (6, None, 13, 1)], 2, false, false, false);
     let dv = table.vector(0, 1, &[0]);
     table.objects[dv][12] ^= 1;
     let skipped = scan(&table, Some(lt(col("x"), lit(3_i64))), true)?;
@@ -363,9 +363,10 @@ fn random_snapshots() {
                 pick(3) == 0,
                 stored,
             );
+            let is_dv = pick(2) == 0;
             let delete = if removed.is_empty() {
                 None
-            } else if pick(2) == 0 {
+            } else if is_dv {
                 Some(table.vector(file, part, &removed))
             } else {
                 let positions = removed.iter().map(|&i| (file, i)).collect::<Vec<_>>();
@@ -376,7 +377,8 @@ fn random_snapshots() {
                 2 => part != partition,
                 _ => false,
             };
-            expected_reads.push((file, delete, excluded));
+            let all_deleted_dv = is_dv && removed.len() == n as usize;
+            expected_reads.push((file, delete, excluded, all_deleted_dv));
         }
         let out =
             scan(&table, Some(filter.clone()), true).unwrap_or_else(|e| panic!("case {case}: {e}"));
@@ -384,36 +386,48 @@ fn random_snapshots() {
         let (named, _, reads) = by_name(&table, Some(filter), true)
             .unwrap_or_else(|e| panic!("case {case} by name: {e}"));
         assert_eq!(named, naive, "case {case} by name");
-        // Without the predicate every name must resolve. With it, a
-        // manifest exclusion should also prune the named scan.
+        // Without the predicate every name not proven empty by a Puffin DV must resolve.
+        // With it, a manifest exclusion should also prune the named scan.
         let (_, _, all) =
             by_name(&table, None, true).unwrap_or_else(|e| panic!("case {case} unfiltered: {e}"));
-        assert!(all.iter().all(|reads| *reads > 0), "case {case}: {all:?}");
         bytes += out.bytes;
-        for (file, delete, excluded) in expected_reads {
+        for (file, delete, excluded, all_deleted_dv) in expected_reads {
+            assert_eq!(
+                all[file] > 0,
+                !all_deleted_dv,
+                "case {case} unfiltered, file {file}, {all:?}"
+            );
+            if let Some(id) = delete {
+                assert_eq!(
+                    all[id] > 0,
+                    !all_deleted_dv,
+                    "case {case} unfiltered, delete {id}, {all:?}"
+                );
+            }
+            let skipped = excluded || all_deleted_dv;
             assert_eq!(
                 reads[file] > 0,
-                !excluded,
+                !skipped,
                 "case {case} by name, file {file}, {reads:?}"
             );
-            if excluded && let Some(id) = delete {
+            if skipped && let Some(id) = delete {
                 assert_eq!(reads[id], 0, "case {case} by name, delete {id}");
             }
             files += 1;
             opened += out.reads[file].len();
             assert_eq!(
                 out.reads[file].len(),
-                usize::from(!excluded),
+                usize::from(!skipped),
                 "case {case}, file {file}"
             );
             if let Some(id) = delete {
                 deletes += 1;
                 read += out.reads[id].len();
                 assert!(
-                    out.reads[id].len() <= usize::from(!excluded),
+                    out.reads[id].len() <= usize::from(!skipped),
                     "case {case}, delete {id}"
                 );
-                if kind <= 2 && !excluded {
+                if kind <= 2 && !skipped {
                     assert_eq!(out.reads[id].len(), 1);
                 }
                 if !out.reads[id].is_empty() && out.reads[id] == out.reads[file] {

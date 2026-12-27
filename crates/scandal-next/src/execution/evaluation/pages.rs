@@ -514,20 +514,41 @@ fn ends(plan: &ColumnPlan, grid: &[Range<u64>]) -> VortexResult<Vec<u64>> {
 }
 
 /// Every node of rows with its place.
-fn visit(plan: &Arc<Plan>, start: u64, nodes: &mut Vec<(u64, Arc<Plan>)>) -> VortexResult<()> {
+fn visit(
+    plan: &Arc<Plan>,
+    start: u64,
+    at: &Arrived<'_>,
+    data_needed: bool,
+    nodes: &mut Vec<(u64, Arc<Plan>)>,
+) -> VortexResult<bool> {
+    if let Shape::Unopened(cell) = plan.shape() {
+        if !data_needed {
+            return Ok(true);
+        }
+        let Some(value) = at.value(&cell.erase())? else {
+            return Ok(false);
+        };
+        let refined = plan.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+        vortex_ensure!(
+            refined.rows() == plan.rows(),
+            "exact unopened refinement changed row count"
+        );
+        return visit(&refined, start, at, data_needed, nodes);
+    }
     nodes.push((start, plan.clone()));
     match plan.shape() {
-        Shape::Struct { .. } => (),
-        Shape::Deletes { child, .. } => visit(child, start, nodes)?,
+        Shape::Struct { .. } => Ok(true),
+        Shape::Deletes { child, .. } => visit(child, start, at, data_needed, nodes),
         Shape::Concat { row_ends, .. } => {
+            let mut all = true;
             for (i, end) in row_ends.iter().enumerate() {
                 let child = plan.get(i)?;
-                visit(&child, start + end - child.rows(), nodes)?;
+                all &= visit(&child, start + end - child.rows(), at, data_needed, nodes)?;
             }
+            Ok(all)
         }
         _ => vortex_bail!("unsupported scan input: {plan:?} below a file"),
     }
-    Ok(())
 }
 
 // Integer storage, including dates and timestamps. The encoding is
@@ -736,12 +757,18 @@ impl Program {
                 .any(|c| c.input.columns.contains(&i))
         };
         let mut nodes = vec![];
-        visit(plan, 0, &mut nodes)?;
+        let complete = visit(
+            plan,
+            0,
+            at,
+            data > 0 || self.order.is_some(),
+            &mut nodes,
+        )?;
         for (_, node) in &nodes {
             at.hold(node)
         }
         vortex_ensure!(
-            nodes[1..].iter().all(|(_, n)| n.objects().is_empty()),
+            nodes.len() <= 1 || nodes[1..].iter().all(|(_, n)| n.objects().is_empty()),
             "unsupported scan input: objects listed below a file"
         );
         let mut parts = vec![vec![]; fields.len()];
@@ -857,7 +884,7 @@ impl Program {
             self.deleted(&nodes, plan.rows(), at, &mut parts[data], &mut found)?
         }
         let missing = at.missing.take();
-        if !missing.is_empty() {
+        if !complete || !missing.is_empty() {
             for (_, cells) in &mut found {
                 cells.retain(|(i, ..)| tested(*i))
             }
@@ -865,9 +892,14 @@ impl Program {
                 .zone_inputs(plan.rows(), found, at, true, tables)?
                 .is_none()
             {
+                at.missing.take();
+                at.cells.take();
+                at.held.take();
                 return Ok(Some(Default::default()));
             }
-            at.missing.replace(missing);
+            if !missing.is_empty() {
+                at.missing.replace(missing);
+            }
             return Ok(None);
         }
         let plans = parts
@@ -1017,6 +1049,7 @@ impl Program {
                     max_exact: true,
                     upper: Some(InclusiveUpper(false.into())),
                     null_count: Some(0),
+                    sum: Some(0u64.into()),
                     ..Default::default()
                 };
                 let table = ZoneTable::from_zones(

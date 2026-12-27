@@ -1123,6 +1123,84 @@ impl Plan {
             table.covers(self.rows()).then_some((cell, table))
         })
     }
+
+    /// Exact surviving row count certified by resident metadata, without opening leaves or files.
+    pub fn resident_rows(&self, session: &VortexSession) -> Option<u64> {
+        if self.is_dense() {
+            return Some(self.rows);
+        }
+        match &self.shape {
+            Shape::Struct { .. } => Some(self.rows),
+            Shape::Concat {
+                children: Children::Resident(nodes),
+                ..
+            } => nodes
+                .iter()
+                .try_fold(0u64, |acc, n| acc.checked_add(n.resident_rows(session)?)),
+            Shape::Deletes { child, deleted } => {
+                if !child.is_dense() {
+                    return None;
+                }
+                let mut ctx = ExecutionCtx::new(session.clone());
+                let gone = deleted.resident_deleted_rows(&mut ctx)?;
+                self.rows.checked_sub(gone)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl ColumnPlan {
+    fn resident_deleted_rows(&self, ctx: &mut ExecutionCtx) -> Option<u64> {
+        if self.rows == 0 {
+            return Some(0);
+        }
+        if let Some(table) = self.evidence().iter().find_map(|offer| {
+            let Evidence::Zones(get) = offer else {
+                return None;
+            };
+            let cell = get(&[])?;
+            let table = crate::seam::load(&cell, ctx.session(), |_| {
+                Err(vortex_err!("nonresident statistics"))
+            })
+            .ok()?;
+            (table.dtype().is_boolean() && table.covers(self.rows)).then_some(table)
+        }) {
+            let mut total = 0u64;
+            for i in 0..table.row_ends().len() {
+                let len = table.zone_len(i);
+                if len == 0 {
+                    continue;
+                }
+                let sum = table.claim(i, ctx).ok()?.sum?;
+                let n = sum
+                    .cast(&DType::Primitive(
+                        vortex_array::dtype::PType::U64,
+                        Nullability::NonNullable,
+                    ))
+                    .ok()?
+                    .as_primitive()
+                    .as_::<u64>()?;
+                if n > len {
+                    return None;
+                }
+                total = total.checked_add(n)?;
+            }
+            if total <= self.rows {
+                return Some(total);
+            }
+        }
+        if let Shape::Concat {
+            children: Children::Resident(nodes),
+            ..
+        } = &self.shape
+        {
+            return nodes
+                .iter()
+                .try_fold(0u64, |acc, n| acc.checked_add(n.resident_deleted_rows(ctx)?));
+        }
+        None
+    }
 }
 
 impl<const R: bool> Plan<R> {

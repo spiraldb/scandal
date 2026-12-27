@@ -623,7 +623,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
     assert!(projected.reads.is_empty());
 
     // With deletes across three fragments: exact extent, zero fragment footer reads,
-    // and one deletion-file read per fragment with partial deletes.
+    // and zero deletion-file reads when num_deleted_rows is recorded on every fragment.
     let (table, paths) = listing(&root, &with_deletes, &session)?;
     assert_eq!(table.plan.rows(), keys.len() as u64);
     let files = read_files(&paths)?;
@@ -636,24 +636,24 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         None,
     );
     assert_eq!(states, vec![(expected_live.len() as u64).into()]);
-    for (path, &count) in paths.iter().zip(&reads) {
-        if path.starts_with("data/") {
-            assert_eq!(count, 0, "unexpected footer read on {path}");
-        } else {
-            assert_eq!(count, 1, "expected single delete read on {path}");
-        }
-    }
+    assert!(reads.iter().all(|&n| n == 0), "{reads:?}");
 
-    // When num_deleted_rows equals physical_rows on a fragment, even its deletion file is skipped.
+    // When num_deleted_rows equals physical_rows on a fragment, its deletion file is also skipped;
+    // when num_deleted_rows is absent on another fragment, only that fragment's deletion file is read.
     let mut all_deleted_first = with_deletes.clone();
     Arc::make_mut(&mut all_deleted_first.fragments)[0]
         .deletion_file
         .as_mut()
         .unwrap()
         .num_deleted_rows = Some(30);
-    let first_del = relative_deletion_file_path(
-        all_deleted_first.fragments[0].id,
-        all_deleted_first.fragments[0]
+    Arc::make_mut(&mut all_deleted_first.fragments)[1]
+        .deletion_file
+        .as_mut()
+        .unwrap()
+        .num_deleted_rows = None;
+    let second_del = relative_deletion_file_path(
+        all_deleted_first.fragments[1].id,
+        all_deleted_first.fragments[1]
             .deletion_file
             .as_ref()
             .unwrap(),
@@ -671,15 +671,16 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
     let remaining_live = keys[30..].iter().filter(|&&x| x % 3 != 0).count() as u64;
     assert_eq!(states, vec![remaining_live.into()]);
     for (path, &count) in paths.iter().zip(&reads) {
-        if path.starts_with("data/") || path == &first_del {
-            assert_eq!(count, 0, "unexpected read on {path}");
-        } else {
+        if path == &second_del {
             assert_eq!(count, 1, "expected single delete read on {path}");
+        } else {
+            assert_eq!(count, 0, "unexpected read on {path}");
         }
     }
 
     // Absent physical_rows (None or Some(0)) falls back to the 2^40 lazy directory stride,
-    // reads a footer for each fragment missing its count, and still returns exact rows and positions.
+    // reads a footer for each fragment missing its count (to learn physical_rows), skips every
+    // deletion file whose num_deleted_rows is recorded, and still returns exact rows and positions.
     let [key, other, derived] = std::array::from_fn(|i| with_deletes.schema.fields[i].id);
     for absent in [None, Some(0)] {
         let mut legacy = with_deletes.clone();
@@ -698,7 +699,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         assert_eq!(states, vec![(expected_live.len() as u64).into()]);
         let probed = format!("data/{}", legacy.fragments[1].files[0].path);
         for (path, &count) in paths.iter().zip(&reads) {
-            if path == &probed || path.starts_with("_deletions/") {
+            if path == &probed {
                 assert_eq!(count, 1, "expected one read on {path}");
             } else {
                 assert_eq!(count, 0, "unexpected read on {path}");
