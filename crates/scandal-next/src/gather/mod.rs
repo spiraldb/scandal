@@ -10,11 +10,11 @@ use parking_lot::Mutex;
 use scandal::FieldOrdinal;
 use scandal::kernel::RowSet;
 use scandal_next_core::work::Charge;
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 
 use crate::fields::Path;
 use crate::plan::{Plan, Span};
-use vortex_buffer::ByteBuffer;
 use crate::scan::{Config, Memory, Progress, Query, Read, Scan, Wanted, Worker};
 
 mod resident;
@@ -40,6 +40,7 @@ struct Request {
 struct Queue {
     requests: VecDeque<Request>,
     ended: bool,
+    highest_id: u64,
     // Length of the prefix being prepared, scanned or drained.
     sealed: usize,
     ready: Option<Ready>,
@@ -49,6 +50,7 @@ struct Queue {
 
 struct Window {
     scan: Scan,
+    keep: bool,
     seats: Vec<Mutex<Worker>>,
     // Count a turn until its output has been deposited. A peer can see
     // Done between taking an output and depositing it here.
@@ -109,11 +111,18 @@ impl Gather {
 
     pub fn announce(&self, id: u64, rows: Arc<[u64]>) -> VortexResult<()> {
         let mut q = self.queue.lock();
+        if let Some(e) = &q.failure {
+            return Err(e.clone());
+        }
         vortex_ensure!(!q.ended, "input closed");
-        vortex_ensure!(!q.requests.iter().any(|r| r.id == id), "duplicate batch id");
+        // Increasing IDs are common when announcing an entire epoch.
+        if id <= q.highest_id {
+            vortex_ensure!(!q.requests.iter().any(|r| r.id == id), "duplicate batch id");
+        }
         vortex_ensure!(!rows.is_empty() && rows.iter().all(|&i| i < self.plan.rows()), "empty or invalid positions");
         let mut credit = self.bank.empty();
         vortex_ensure!(credit.extend(size_of::<Request>()), "announcement budget exhausted");
+        q.highest_id = q.highest_id.max(id);
         q.requests.push_back(Request { id, rows, cancelled: false, _credit: credit });
         drop(q);
         (self.config.notify)();
@@ -154,8 +163,10 @@ impl Gather {
     }
 
     pub fn next_read(&self, now: u64) -> Option<Read> {
-        let mut read = self.current.load().as_ref()?.scan.next_read(now)?;
-        if read.object().is_none() && self.config.objects.is_empty() {
+        let current = self.current.load();
+        let w = current.as_ref()?;
+        let mut read = w.scan.next_read(now)?;
+        if w.keep && read.object().is_none() && self.config.objects.is_empty() {
             read.keep = Some(self.keep.clone());
         }
         Some(read)
@@ -181,13 +192,12 @@ impl Gather {
         let head = q.requests[0].rows.len();
         let first = head.saturating_mul(per_row);
         let metadata = q.requests.len() * size_of::<Request>();
-        vortex_ensure!(first.saturating_add(metadata) <= self.config.memory, "batch exceeds gather budget");
+        vortex_ensure!(first.saturating_add(metadata) <= self.bank.capacity(), "batch exceeds gather budget");
         let demand = q.requests.iter().map(|r| r.rows.len()).sum::<usize>();
         // A known reuse within one scan also saves decode and planning.
         // Prefer that to keeping bytes for an unknown future request.
-        if first > self.bank.available() || (q.measured.is_some()
-            && demand.saturating_mul(per_row + width) > self.bank.available())
-        {
+        let fits = demand.saturating_mul(per_row + width) <= self.bank.available();
+        if first > self.bank.available() || (q.measured.is_some() && !fits) {
             self.resident.lock().clear();
         }
         let Some(mut credit) = self.bank.take(first, false, &self.config.notify, || {}) else {
@@ -229,6 +239,7 @@ impl Gather {
             q.discard();
         } else {
             self.current.store(Some(Arc::new(Window {
+                keep: !q.ended || (fits && q.sealed < q.requests.len()),
                 seats, scan, order, turns: AtomicUsize::new(0), parts: Mutex::default(),
                 credit: Mutex::new(credit),
             })));
@@ -242,10 +253,28 @@ impl Gather {
     pub fn turn(&self, seat: usize) -> VortexResult<bool> {
         let result = self.step(seat);
         if let Err(e) = &result {
-            self.queue.lock().failure = Some(e.clone());
-            (self.config.notify)();
+            self.fail(e);
         }
         result
+    }
+
+    fn fail(&self, error: &VortexError) {
+        let mut q = self.queue.lock();
+        if q.failure.is_some() {
+            return;
+        }
+        q.failure = Some(error.clone());
+        q.ready = None;
+        q.requests.clear();
+        q.sealed = 0;
+        let old = self.current.swap(None);
+        drop(q);
+        if let Some(w) = old {
+            w.scan.cancel(error.clone());
+        }
+        self.resident.lock().clear();
+        (self.config.reader)();
+        (self.config.notify)();
     }
 
     fn step(&self, seat: usize) -> VortexResult<bool> {
@@ -270,8 +299,10 @@ impl Gather {
             Ok(Progress::Idle) => Ok(false),
             Err(e) => Err(e),
         };
-        if result.is_err() && !self.live(&w) {
-            return Ok(true);
+        if let Err(e) = result {
+            // Leave this turn counted until failure retires the window.
+            // Otherwise a peer can publish a partial result as complete.
+            return if self.live(&w) { Err(e) } else { Ok(true) };
         }
         if w.turns.fetch_sub(TURN, AcqRel) == TURN + CLOSED && self.live(&w) {
             let ready = Ready::new(&w)?;
@@ -295,6 +326,14 @@ impl Gather {
 
     /// A single consumer drains in announcement order.
     pub fn pop(&self) -> VortexResult<Delivery> {
+        let result = self.deliver();
+        if let Err(e) = &result {
+            self.fail(e);
+        }
+        result
+    }
+
+    fn deliver(&self) -> VortexResult<Delivery> {
         let mut q = self.queue.lock();
         if let Some(e) = &q.failure {
             return Err(e.clone());
@@ -310,7 +349,7 @@ impl Gather {
                 if bytes > self.bank.available() {
                     self.resident.lock().clear();
                     let held = ready.reserved + q.requests.len() * size_of::<Request>();
-                    vortex_ensure!(bytes <= self.config.memory.saturating_sub(held),
+                    vortex_ensure!(bytes <= self.bank.capacity().saturating_sub(held),
                         "gather output and permutation exceed budget");
                 }
                 let Some(credit) = self.bank.take(bytes, false, &self.config.notify, || {}) else {
@@ -328,7 +367,11 @@ impl Gather {
                 return Ok(Delivery::Batch(req.id, batch, credit));
             }
         }
-        Ok(if q.ended && q.requests.is_empty() { Delivery::Done } else { Delivery::Pending })
+        if q.ended && q.requests.is_empty() {
+            self.resident.lock().clear();
+            return Ok(Delivery::Done);
+        }
+        Ok(Delivery::Pending)
     }
 }
 

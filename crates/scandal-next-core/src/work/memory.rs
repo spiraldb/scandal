@@ -75,6 +75,11 @@ impl Memory {
         bank
     }
 
+    /// Distinguish a request that can wait for credit from one that can never fit.
+    pub fn capacity(&self) -> usize {
+        self.total
+    }
+
     pub fn drawn(&self) -> usize {
         self.drawn.load(Relaxed)
     }

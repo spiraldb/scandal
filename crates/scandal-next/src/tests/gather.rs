@@ -127,6 +127,10 @@ fn required_read_failure_is_terminal_and_wakes_the_consumer() {
     }
     assert!(failure.unwrap().to_string().contains("broken payload"));
     assert!(g.pop().is_err());
+    assert!(g.turn(1).is_err());
+    assert_eq!(g.more_reads(), 0);
+    assert!(g.next_read(now()).is_none());
+    assert_eq!(bank.drawn(), 0);
     assert!(bells.load(Relaxed) > before);
     drop(g);
     assert_eq!(bank.drawn(), 0);
@@ -169,6 +173,18 @@ fn late_reuse_cancel_sealed_member_and_wait_for_credit() {
     g.end();
     g.cancel(7);
     assert!(matches!(g.pop().unwrap(), Delivery::Done));
-    drop(g);
+    assert_eq!(bank.drawn(), 0);
+}
+
+#[test]
+fn oversized_request_cannot_wait_for_an_impossible_refund() {
+    let bank = Memory::new(1024);
+    let config = Config { bank: Some(bank.clone()), ..Config::new(session()) };
+    let plan = Arc::new(flat(0, 64, [3, 5, 7], false));
+    let g = Gather::open(plan, &[0], config, Arc::new(now)).unwrap();
+    g.announce(0, Arc::from([1; 64])).unwrap();
+    assert!(g.turn(0).unwrap_err().to_string().contains("budget"));
+    assert!(g.announce(1, Arc::from([0])).is_err());
+    assert!(g.pop().is_err());
     assert_eq!(bank.drawn(), 0);
 }
