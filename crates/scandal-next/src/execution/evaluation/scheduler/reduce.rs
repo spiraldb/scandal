@@ -25,7 +25,7 @@ impl File {
 
     pub(super) fn pieces(&self, d: &Scheduler, index: usize, live: &RowSet) -> u64 {
         let n = live.len();
-        match d.program.query.aggregate() {
+        match d.program.query.projection.as_ref().map(|(_, out)| out) {
             Some(Output::Aggregate { keys, .. }) if !keys.is_empty() => {
                 // 10. Each extra partial buys a shorter critical path, but also one more
                 // handoff. The first wave measures both with one piece per seat.
@@ -48,13 +48,13 @@ impl File {
             }
             // Split the tail before assembly. Slicing the assembled result can
             // make every consumer open every child of the same chunked array.
-            None if d.workers > 1
-                && !d.ordered
-                && !d.prefix
-                && !d.heap()
-                && !live.is_empty()
-                && matches!(d.program.query.projection, Some((_, Output::Project(_))))
-                && d.scan.stock() < d.workers =>
+            Some(Output::Project(_))
+                if d.workers > 1
+                    && !d.ordered
+                    && !d.prefix
+                    && !d.heap()
+                    && n > d.program.batch
+                    && d.scan.stock() < d.workers =>
             {
                 self.output_pages(&self.strips[index].0)
                     .len()
