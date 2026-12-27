@@ -647,7 +647,15 @@ fn one_borrower_and_a_refund_wakes_the_other_scan() {
 
 #[test]
 fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
-    for limit in [1, 2, 3] {
+    // For positions, two pending bytes need another two for decoding.
+    // Sharing the spare over the two needs leaves one byte each at six.
+    for (limit, positions, joined) in [
+        (1, false, false),
+        (2, false, false),
+        (3, false, true),
+        (5, true, false),
+        (6, true, true),
+    ] {
         let col = ColumnPlan::array(
             1,
             DType::from(PType::I64),
@@ -684,13 +692,14 @@ fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
             Arc::new(plan),
             Query {
                 emit,
-                rows: None,
+                rows: positions.then(|| RowSet::from_range(0..1)),
                 filter: None,
                 ordered: true,
                 wanted: Wanted::All,
             },
             Config {
                 memory: limit,
+                reads: if positions { 2 } else { 8 },
                 ..config()
             },
         )
@@ -704,7 +713,6 @@ fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
             Progress::Continue
         ) {}
         let active = reads(&scan);
-        let joined = limit == 3;
         assert_eq!(active.len(), if joined { 1 } else { 2 });
         assert_eq!(scan.drawn(), if joined { 3 } else { 2 });
         for r in active {

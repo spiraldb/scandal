@@ -70,6 +70,15 @@ impl<W> Reads<W> {
         }
     }
 
+    pub fn scatter_gap(&self, depth: usize) -> u64 {
+        // A skipped gap also competes with the remaining payload and
+        // its decode. Share only the spare space among pending keys.
+        let pending = self.bytes.load(Relaxed) as usize;
+        let spare = self.memory.available().saturating_sub(pending.saturating_mul(2));
+        let gap = spare / self.count.load(Relaxed).max(1);
+        self.link.scatter_gap(depth).min(gap as u64)
+    }
+
     pub fn retain(&self, mark: impl FnOnce(), keep: impl Fn(&Slot<VortexResult<Bytes>, W>, bool) -> bool) {
         let mut queue = self.queue.lock();
         mark();

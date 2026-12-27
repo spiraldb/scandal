@@ -304,12 +304,7 @@ impl Driver for Gather {
         self.depth.saturating_sub(flying)
     }
     fn gap_limit(&self) -> impl Fn(u32) -> u64 {
-        // A skipped gap also competes with the remaining payload and
-        // its decode. Share only the spare space among pending keys.
-        let pending = self.io.bytes.load(Relaxed) as usize;
-        let spare = self.io.memory.available().saturating_sub(pending.saturating_mul(2));
-        let gap = spare / self.io.count.load(Relaxed).max(1);
-        let limit = self.io.link.scatter_gap(self.depth).min(gap as u64);
+        let limit = self.io.scatter_gap(self.depth);
         move |_| limit
     }
     fn priority(&self) -> impl Fn(&User) -> bool {

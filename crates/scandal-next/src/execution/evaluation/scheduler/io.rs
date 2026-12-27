@@ -69,7 +69,7 @@ impl Driver for Scheduler {
     }
     fn gap_limit(&self) -> impl Fn(u32) -> u64 {
         let scatter = self.program.query.rows.is_some();
-        let gap = if scatter { self.io.link.scatter_gap(self.reads) } else { self.gap() };
+        let gap = if scatter { self.io.scatter_gap(self.reads) } else { self.gap() };
         move |len| if scatter { gap } else { gap.min(len.into()) }
     }
     fn priority(&self) -> impl Fn(&Self::User) -> bool {
