@@ -8,7 +8,7 @@ Batches own output slots. Blocks carry (batch, ordinal, lane) subscribers. Last 
 
 * 1. The regression was real. A partial mask can trigger refinement if predicted savings exceed index bytes and wait. The review's read counts were hypothetical. Filtered scans and positions now use the same whole-page test, price record gaps at link depth and index page inputs once per attempt.
 * 2, 3, 5. Only the head can borrow for a read or decode. Tests fill the bank with the head last on disk and with the next decode ready first. Eviction detaches owners before refund. A callback tries both locks. Tests land abandoned reads successfully and in error with another read flying. Both free credit before checking demand. Cached bytes count toward demand, subject to actual release at pull.
-* 4, 6. A nullable refinement test selects duplicate lanes on the second page, checks flags in parent coordinates and keeps a 64 KiB layout paid across the wait. Packed and nullable plans could already select lanes through the generic decoder. They missed opportunities to split. Cancellation rebuilds waits for surviving subscribers and can repeat an issued read. Tests cancel during a private read and inside a failing codec.
+* 4, 6. A nullable refinement test selects duplicate lanes on the second page, checks flags in parent coordinates and uses a weak reference to check that the layout survives the wait and drops after delivery. Packed and nullable plans could already select lanes through the generic decoder. They missed opportunities to split. Cancellation rebuilds waits for surviving subscribers and can repeat an issued read. Tests cancel during a private read and inside a failing codec.
 * 7. Failure publication, head identity and the active prefix are atomic. Each column registers a run together. A weak skip list indexes paid ranges incrementally, including enclosing reads hidden by shorter ones in the old tree. The shared scan queue still locks to choose and charge a physical read, and the link locks to update its estimate. Slot publication, ancestor declarations, eviction and per-column scatter also synchronize.
 * 8. Gather uses Read, ReaderQueue and traffic statistics from scan. Worker turns and ordered pop remain separate. Tests check seat wakes, terminal codec and host panics, and credit through the last exported child, including a repeated fixed-size vector. The original code really did ignore ring. Workers already affected admission headroom by c0b61ec5a.
 * 9. Use declared fixed widths until delivery, then measure output bytes including duplicates, packed bytes and largest decode per worker. Ready work, mean queued span, free bytes and host seats bound demand. No worker clock or measured CPU drain rate.
@@ -136,3 +136,28 @@ checked quarters include verification. No timings across build feature sets.
 
 39 targeted tests passed, including 2,000 gather seeds with and without
 deletes. No full suites or clippy.
+
+## Lance shuffle memory
+
+In bench/wave, x.lance sim 8 64 all quarter, glibc mallinfo2 sampled
+every 10 ms. MiB, before and after the store review and two copy fixes.
+
+* Peak charged 72 → 69, live heap 134 → 119, RSS 402 → 373.
+  At 400 RSS before, 240 was free inside the allocator. At 372 after,
+  231 was free. One malloc arena as a diagnostic gave 205 RSS at the
+  same 134 live before. No allocator settings changed in the engine.
+* Separate allocation stacks for requests ≥32 KiB found 130 → 117 MiB
+  live at peak. Before, 77 unzipped + 5 take + 48 queued output. After,
+  58 landed + 50 unzipped + 8 other. The consumer checks and drops one
+  1 MiB batch at a time. Output can queue while earlier batches finish.
+  A read owns no host buffer until it lands. Peaks vary with scheduling,
+  including 458 RSS with stack tracing on.
+* Fixed full-zip now reserves the selected payload exactly. Its cumulative
+  allocation requests fell from 593 to 255 MiB. Vortex reserves alignment
+  padding on a fresh allocation. Detaching only when smaller eliminated
+  256 MiB of output copies. The actual 256 MiB take remains.
+* The checked heap runs issued 17,290 and 15,127 reads for 6.04 and
+  5.89 GB. Link estimates vary across runs. Neither is a fixed count.
+* Local eight-worker check, bash ab oldmem newmem lance, CPU ratio
+  0.878 (0.800–0.902). This includes the store changes and variable
+  read plans. The allocation counts isolate the two fixes.

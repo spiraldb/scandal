@@ -102,3 +102,21 @@ There is no measurable CPU change. Eight-worker elapsed ratio was 1.064
 (range 1.030–1.584), so equal latency is unproven. On 100 files both answers
 matched DataFusion's own Parquet reader. Only targeted tests and the covering
 generator ran. The interrupted timing sweep was dropped.
+
+## Second review
+
+* The two-group Parquet regression read 12 of 12 pages per group warm.
+  Both scans now read one. Only tree-level zones can repeat the footer.
+* Lance lists dataset-qualified names. A different root with identical
+  manifest, data and delete names gets its own cold reads. Unversioned
+  handles at different ordinals share neither ranges nor parse results.
+* The store uses the format weight. Shared slots no longer bill gather
+  after publication. Two gathers with a one-byte bank parse one layout.
+  Unstored layouts and live references after eviction can exceed the budget.
+* One Sources table replaces the parallel execution lists. Files still
+  needs names before pinning for bind diagnostics. Reads check the pin
+  directly. Removed local numbers from Recipe, the nested raw dictionary
+  hold, and the zone cell returned to optimizers. Catalog is test-only.
+* The standalone four-group Bloom expectation also failed before this
+  change. All nine evidence tests passed with the integration fixture
+  from 99bd48beb. At 100 µs the filter still pays after three misses.
