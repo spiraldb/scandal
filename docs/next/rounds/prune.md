@@ -3,9 +3,8 @@
 **Cursor.** Wait is one trip less queued bytes. A cold proof gets one
 trial at the full unread bytes of the current stretch. Later credit is
 the fraction decided (accept or reject) × (unread bytes + wait).
-Cost is map bytes + wait.
-Opening and testing CPU inform test order, with no separate decode credit
-here. At 30 ms the initial trip is 30 MB against one stretch's inputs.
+Cost is map bytes + wait. Decode and test CPU inform test order but
+earn no credit here. At 30 ms the initial trip is 30 MB against one stretch's inputs.
 Declining the map admits the keys. The queue does not bypass a bought map.
 
 Cursor can now overlap a trial with the exact read it would start anyway.
@@ -14,10 +13,11 @@ size. A prefix, serial reader or unresolved refinement gets no such credit.
 Parquet offset indexes retain their separate covered-page calculation.
 
 Ohm release, eight partitions, local fixtures and simulated 30 ms, raw runs
-in `/mnt/nvme/sn/bench/prune`. SF1 Vortex, three alternating pairs, medians
-including open. The harness counts a HEAD in addition to GETs.
+in `/mnt/nvme/sn/bench/prune`. SF1 Vortex, three alternating pairs. Medians
+include the opening GET and exclude HEAD. The semi-join alone goes from
+54 to 17 GETs after open.
 
-| Query | Requests | MB | CPU ms |
+| Query | GETs | MB | CPU ms |
 |---|---:|---:|---:|
 | Semi, 32 keys | 55 → 18 | 13.58 → 4.77 | 72 → 29 |
 | Literal list | 22 → 18 | 13.58 → 4.77 | 47 → 24 |
@@ -47,7 +47,7 @@ bounded retention and accounting. DuckDB owns its rule.
 
 Parquet C23 (10M hits), one pass → rule, equal answers. At ten, keeping
 URL leaves 102 deferred columns. Local 449 → 212 MB and 3.75 → 1.94 CPU s,
-30 ms 462 → 215 MB and 418 → 214 requests. At 1,024 all 646 hits return
+30 ms 462 → 215 MB and 418 → 214 GETs. At 1,024 all 646 hits return
 in one pass, 864 → 865 MB local and 873 → 873 remote (old rule 985 local).
 RegionID alone stays early at 150/152 MB. The catalog wrapper around
 a single file counts no extra blocks.
