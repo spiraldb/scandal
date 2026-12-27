@@ -64,3 +64,7 @@ repair. CPU ms fell from 1378 to 773 (first 658), C24 from 922 to 517
 | P-C23 | 435 / 657 | 397 / 636 | 395 / 623 |
 | P-C24 | 131 / 150 | 130 / 150 | 127 / 139 |
 | V-T6 | 34.6 / 33.3 | 34.6 / 35.2 | 34.6 / 30.3 |
+
+Passed with Ohm: 399 library and integration tests, 20 core/list, 189
+formats and 45 DataFusion. Reran the 38 cursor tests and all four generators
+at 2,000 cases each. The 18 existing ignores stayed in place.
