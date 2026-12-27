@@ -481,17 +481,18 @@ impl Program {
                     .filter(|(_, j, _)| **j == i)
                 {
                     let mut spans = vec![];
-                    let resident = at.scope.available(cell).is_some();
-                    if !resident {
+                    let resident = at.scope.available(cell);
+                    if resident.is_none() {
                         needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
                     }
                     if !spans.is_empty()
                         || field.dtype.is_struct()
-                        || *range != (0..plan.rows()) && !resident
+                        || *range != (0..plan.rows()) && resident.is_none()
                     {
                         continue;
                     }
-                    let Some(table) = self.table(cell, at) else {
+                    let Some(table) = resident.and_then(|v| v.downcast::<ZoneTable>().ok())
+                        .or_else(|| self.table(cell, at)) else {
                         // A speculative lookup must not add a second wave to the layout.
                         at.missing.take();
                         continue;

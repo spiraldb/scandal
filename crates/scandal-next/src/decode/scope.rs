@@ -212,10 +212,7 @@ impl<W> Scope<W> {
     }
 
     pub(crate) fn available(&self, cell: &Arc<dyn AnyCell>) -> Option<crate::plan::Value> {
-        cell.ready().or_else(|| {
-            let slot = self.values.as_ref()?.slot(cell.recipe()?, cell);
-            Some(slot.1.get()?.0.clone())
-        })
+        cell.ready().or_else(|| self.values.as_ref()?.available(cell.recipe()?))
     }
 
     pub(crate) fn find(

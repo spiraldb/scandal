@@ -1,4 +1,7 @@
 use super::*;
+use crate::values::{Binding, Pin, Store};
+use crate::seam::Load;
+use scandal_next_core::Estimate;
 use crate::plan::{Cell, Children, ColumnPlan, Directory, Object, Step};
 use std::sync::atomic::AtomicUsize;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray, struct_::StructArrayExt};
@@ -138,9 +141,27 @@ fn exercise(seed: usize, with_deletes: bool) {
         let rows = (0..12).filter(|&r| deleted(r)).collect();
         let flags = Cell::ready(scandal::kernel::RowSet::from_indices(rows).unwrap());
         let file = Plan::deleting(g.plan.clone(), flags).unwrap();
-        let dir = Directory::plan(file.dtype().clone(), vec![Cell::ready(Arc::new(file))]);
         let mut config = Config::new(g.ctx.session().clone());
         config.memory = limit;
+        let file = Arc::new(file);
+        let footer = if seed % 3 == 0 {
+            Cell::ready(file.clone())
+        } else {
+            struct Trailer;
+            let plan = file.clone();
+            let footer = Cell::read(Span { object: 0, offset: 4_000_000, len: 3 },
+                move |_| Ok(Step::Ready(plan.clone(), 3))).keyed::<Trailer>(0, 4_000_003, 0);
+            config.values = Some(Binding::new(Store::new(usize::MAX), Estimate::LOCAL_DISK,
+                move |_| Some(Pin::new(vec![0], seed)), || 0));
+            if seed % 3 == 1 {
+                let bound = Load::new(&footer, g.ctx.session(), &[])
+                    .with_values(config.values.clone())
+                    .run(|_| Ok(vec![12, 13, 14].into()), || unreachable!()).unwrap();
+                assert!(Arc::ptr_eq(&file, &bound));
+            }
+            footer
+        };
+        let dir = Directory::plan(file.dtype().clone(), vec![footer]);
         Gather::open(Arc::new(dir), vec![0], config).unwrap()
     } else { g };
     let mut reads = vec![];

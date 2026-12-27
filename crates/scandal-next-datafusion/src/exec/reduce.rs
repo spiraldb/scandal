@@ -97,7 +97,6 @@ impl NextExec {
             plan,
             schema: Arc::new(Schema::new(schema)),
             session: table.session.clone(),
-            zones: Arc::clone(&table.zones),
             columns: table
                 .columns
                 .as_ref()

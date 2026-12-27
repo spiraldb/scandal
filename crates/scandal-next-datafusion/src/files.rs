@@ -20,7 +20,8 @@ use scandal_next::files::Reader;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
 use scandal::host::LocalFileDriver;
 use scandal_next::plan::{Cell, Plan, Span};
-use scandal_next::scan::Memory;
+use scandal_next::scan::{LinkEstimate, Memory};
+use scandal_next::values::{Binding, Pin, Store};
 use scandal_next::seam::Load;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -59,7 +60,7 @@ impl Format {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Version {
     Local(u64, std::time::SystemTime, [u64; 4]),
     Store(ObjectMeta),
@@ -183,7 +184,7 @@ impl Local {
     }
 }
 
-pub struct Files(pub(crate) scandal_next::files::Files<Location, Version>);
+pub struct Files(pub(crate) scandal_next::files::Files<Location, Version>, Arc<Store>);
 
 impl Files {
     pub(crate) fn len(&self) -> usize { self.0.locations.len() }
@@ -193,11 +194,32 @@ impl Files {
         (0..self.len()).try_fold(0u64, |n, i| n.checked_add(self.0.version(i)?.len()))
     }
 
+    #[cfg(test)]
     pub(crate) async fn open(places: Vec<Location>) -> VortexResult<Arc<Self>> {
+        Self::open_with(places, Store::new(usize::MAX)).await
+    }
+
+    pub(crate) fn values(self: &Arc<Self>) -> Binding {
+        let files = self.clone();
+        let start = std::time::Instant::now();
+        let link = if self.are_local() { LinkEstimate::LOCAL_DISK } else { LinkEstimate::OBJECT_STORE };
+        Binding::new(self.1.clone(), link, move |id| {
+            let i = id as usize;
+            let version = files.0.version(i)?;
+            match version {
+                Version::Store(m) if m.e_tag.is_none() && m.version.is_none() => return None,
+                Version::Local(..) if !cfg!(unix) => return None,
+                _ => (),
+            }
+            Some(Pin::new(files.0.objects[i].name.clone(), version.clone()))
+        }, move || start.elapsed().as_nanos() as u64)
+    }
+
+    pub(crate) async fn open_with(places: Vec<Location>, store: Arc<Store>) -> VortexResult<Arc<Self>> {
         let files = Arc::new(Self(scandal_next::files::Files::new(places, |location| match location {
             Location::Path(path) => path.as_os_str().as_encoded_bytes().to_vec(),
             Location::Object(_, url) => url.to_string().into_bytes(),
-        })));
+        }), store));
         if files.len() == 0 { vortex_bail!("a table needs a file") }
         files.read(Span { object: 0, offset: 0, len: 0 }).await?;
         Ok(files)
@@ -274,7 +296,7 @@ impl Files {
         let load = Load::with_bank(root, session, &self.0.objects, bank, move || {
             wake.notify_one()
         });
-        load.run_async(|span| self.read(span), || progress.notified()).await
+        load.with_values(Some(self.values())).run_async(|span| self.read(span), || progress.notified()).await
     }
 
     /// Local files may change while they are open. A store says so itself with each read.

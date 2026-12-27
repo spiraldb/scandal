@@ -80,6 +80,7 @@ impl Host {
             notify,
             workers,
             objects: files.0.objects.clone(),
+            values: Some(files.values()),
             ..Config::new(session.clone())
         };
         // Metadata prefetch is a planning option. Neither transport

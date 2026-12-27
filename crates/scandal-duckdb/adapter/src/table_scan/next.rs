@@ -205,7 +205,7 @@ impl Bound {
                 accepts_parallel(r) || r.func().is::<First>()
             })?;
             let mut ctx = bind.session.create_execution_ctx();
-            if let Some(partial) = query.metadata_partial(&self.plan, &mut ctx) {
+            if let Some(partial) = query.metadata_partial(&self.plan, &mut ctx, self.values.as_ref()) {
                 if cfg!(any(test, feature = "_test-harness")) {
                     NATIVE_IO_STATS.next_rows.fetch_add(1, Relaxed);
                     NATIVE_IO_STATS

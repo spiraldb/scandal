@@ -160,7 +160,7 @@ impl Binding {
 }
 
 pub(crate) struct Run {
-    binding: Binding,
+    pub(crate) binding: Binding,
     link: Option<Arc<Link>>,
     slots: Mutex<FxHashMap<Recipe, Weak<Shared>>>,
 }
@@ -184,6 +184,13 @@ impl Run {
 
     pub(crate) fn active(&self, recipe: Recipe) -> Option<Arc<Shared>> {
         self.slots.lock().unwrap().get(&recipe)?.upgrade()
+    }
+
+    pub(crate) fn available(&self, recipe: Recipe) -> Option<Value> {
+        if let Some(slot) = self.active(recipe) {
+            return Some(slot.1.get()?.0.clone());
+        }
+        self.binding.store.get(&self.binding.key(recipe)?)
     }
 
     pub(crate) fn now(&self) -> u64 { (self.binding.clock)() }
@@ -241,5 +248,28 @@ mod models {
             assert!(store.get(&key(0)).is_none());
             assert!(store.get(&key(1)).is_some());
         });
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuse_and_remake_cost_per_byte_compete_with_new_arrivals() {
+        let size = size_of::<(Key, Entry)>();
+        let store = Store::new(4 * size);
+        let key = |part| (Pin::new(vec![], 0), Recipe::file::<(), usize>(0, 1, part));
+        let put = |part, cost| store.insert(key(part), Arc::new(part), size, cost);
+        put(0, 2.);
+        put(1, 3.);
+        assert!(store.get(&key(0)).is_some());
+        put(2, 5.);
+        assert!(store.get(&key(1)).is_none());
+        // A large, cheap candidate would have to displace both entries.
+        store.insert(key(3), Arc::new(3usize), 3 * size, 1.);
+        assert!(store.get(&key(3)).is_none());
+        assert!(store.get(&key(0)).is_some());
+        assert!(store.get(&key(2)).is_some());
     }
 }

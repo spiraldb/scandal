@@ -262,3 +262,29 @@ fn only_a_pinned_value_crosses_binds_and_leaves_its_read_credit_behind() -> Vort
     }
     Ok(())
 }
+
+#[test]
+fn siblings_share_a_decode_but_an_unpolled_bind_cannot_block_another() -> VortexResult<()> {
+    struct Header;
+    let parses = Arc::new(AtomicUsize::new(0));
+    let child = || {
+        let parses = parses.clone();
+        Cell::read(part(0, 0, 1), move |bytes| {
+            parses.fetch_add(1, SeqCst);
+            Ok(Step::Ready(bytes[0], 1))
+        }).keyed::<Header>(0, 1, 0)
+    };
+    let root = Cell::read((child(), child()), |(a, b)| Ok(Step::Ready(*a + *b, 1)));
+    let binding = Binding::new(Store::new(usize::MAX), Estimate::LOCAL_DISK,
+        |_| Some(Pin::new(vec![1], 1)), || 0);
+    let open = || Load::new(&root, &new_scan_session(), &[]).with_values(Some(binding.clone()));
+    let mut parked = open();
+    assert!(parked.step()?.is_none());
+    let pending = parked.next_read().unwrap();
+    let result = open().run(|_| Ok(vec![3].into()), || unreachable!())?;
+    assert_eq!(*result, 6);
+    assert_eq!(parses.load(SeqCst), 1);
+    drop(pending);
+    assert_eq!(*open().step()?.unwrap(), 6);
+    Ok(())
+}

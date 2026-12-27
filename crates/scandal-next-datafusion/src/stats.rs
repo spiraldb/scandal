@@ -7,7 +7,7 @@ use scandal::operator::scan::Cardinality;
 use scandal::plan::FieldOrdinal;
 use scandal_datafusion::PushedPredicate;
 use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Cell, Plan, Shape};
+use scandal_next::plan::{Plan, Shape};
 use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::ExecuteArrowExt;
 
@@ -35,7 +35,7 @@ impl NextTable {
             stats.calculate_total_byte_size(schema);
             return stats;
         };
-        // The first lookup visits the footer under the catalog and
+        // The first lookup visits the footer through the store and
         // publishes its zones for both planning and execution.
         let column = |index: usize| {
             columns[index].get_or_init(|| {
@@ -62,12 +62,9 @@ impl NextTable {
                 let Some(dtype) = dtype.as_struct_fields().field_by_index(field.0) else {
                     return Default::default();
                 };
-                column(field.0);
-                let Some(table) = self
-                    .0
-                    .zones
-                    .get(field.0)
-                    .and_then(|zone| zone.get()?.resident())
+                let Some((_, table)) = self.0.plan.resident_zones_in(
+                    field, &self.0.session, Some(&self.0.files.values()),
+                )
                 else {
                     return Default::default();
                 };
@@ -101,12 +98,9 @@ impl NextTable {
         field: &Field,
         ctx: &mut ExecutionCtx,
     ) -> ColumnStatistics {
-        if let Some((_, table)) = plan.resident_zones(FieldOrdinal(index), &self.0.session) {
-            if let Some(slot) = self.0.zones.get(index)
-                && table.covers(self.0.plan.rows())
-            {
-                slot.get_or_init(|| Cell::ready((*table).clone()));
-            }
+        if let Some((_, table)) = plan.resident_zones_in(
+            FieldOrdinal(index), &self.0.session, Some(&self.0.files.values()),
+        ) {
             return Self::summarize(&table, field, ctx);
         }
         // Multiple files have a common concat above their individual footer evidence.
@@ -222,7 +216,7 @@ mod tests {
             table
                 .0
                 .plan
-                .resident_zones(FieldOrdinal(0), &table.0.session)
+                .resident_zones_in(FieldOrdinal(0), &table.0.session, Some(&table.0.files.values()))
                 .unwrap()
                 .1
         };
