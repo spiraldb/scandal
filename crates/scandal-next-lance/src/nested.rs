@@ -170,3 +170,81 @@ impl Pages {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::datatypes::{DataType, Field};
+    use vortex_array::dtype::Nullability::Nullable;
+
+    fn strings() -> Pages {
+        Pages {
+            object: 0,
+            field: Field::new("x", DataType::Utf8, false),
+            dtype: DType::Utf8(NonNullable),
+            session: scandal::session::new_scan_session(),
+        }
+    }
+
+    use lance_encoding::decoder::PageInfo;
+    use lance_encoding::format::metadata::{ConstantLayout, PageLayout, RepDefLayer};
+    use scandal_next::seam::load;
+
+    #[test]
+    fn constant_nulls_cover_each_repetition() -> VortexResult<()> {
+        let mut data = strings();
+        data.dtype = DType::Utf8(Nullable);
+        let page = PageInfo {
+            num_rows: 3,
+            priority: 0,
+            encoding: PageEncoding::Structural(PageLayout::default()),
+            buffer_offsets_and_sizes: Arc::from([(0, 12), (12, 0)]),
+        };
+        let layout = ConstantLayout {
+            layers: vec![
+                RepDefLayer::RepdefNullableItem as i32,
+                RepDefLayer::RepdefAllValidList as i32,
+            ],
+            ..Default::default()
+        };
+        let cell = constant::nested(&data, &page, &layout)?;
+        let parts = load(&cell, &data.session, |_| {
+            Ok(vortex_buffer::ByteBuffer::copy_from(&[
+                1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+            ]))
+        })?;
+        assert_eq!(parts.values.rows(), 3);
+        Ok(())
+    }
+    use vortex_array::ExecutionCtx;
+
+    #[test]
+    fn omitted_levels_for_a_null_struct() -> VortexResult<()> {
+        let mut data = strings();
+        data.dtype = DType::Utf8(Nullable);
+        let session = data.session.clone();
+        let page = PageInfo {
+            num_rows: 1,
+            priority: 0,
+            encoding: PageEncoding::Structural(PageLayout::default()),
+            buffer_offsets_and_sizes: Arc::from([]),
+        };
+        let layout = ConstantLayout {
+            layers: vec![RepDefLayer::RepdefNullableItem as i32; 2],
+            ..Default::default()
+        };
+        let parts = load(
+            &constant::nested(&data, &page, &layout)?,
+            &session,
+            |_| unreachable!(),
+        )?;
+        let bits = load(&parts.parent.array_value()?, &session, |_| unreachable!())?;
+        assert_eq!(
+            bits.execute_scalar(0, &mut ExecutionCtx::new(session))?
+                .as_bool()
+                .value(),
+            Some(false)
+        );
+        Ok(())
+    }
+}

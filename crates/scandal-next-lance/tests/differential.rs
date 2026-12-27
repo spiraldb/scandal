@@ -546,3 +546,27 @@ fn shares_match_source() {
         );
     }
 }
+
+#[test]
+fn all_null_items_and_empty_lists() {
+    for item in [vec![None, None], vec![]] {
+        let list =
+            ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>(vec![
+                Some(item);
+                3
+            ]);
+        let batch = RecordBatch::try_from_iter([("l", Arc::new(list) as ArrayRef)]).unwrap();
+        for version in [ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2] {
+            let file = write(
+                &batch,
+                &Options {
+                    version,
+                    rows: 10,
+                    page: 1000,
+                    settings: vec![],
+                },
+            );
+            nested::check(open, &file, &batch, &session(), 0, &[0], 0);
+        }
+    }
+}
