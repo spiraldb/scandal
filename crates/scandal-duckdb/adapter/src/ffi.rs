@@ -453,6 +453,10 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_cardinality(
     }));
     if let Ok(rows) = rows {
         report_cardinality(rows, stats);
+        if let Some(limit) = table.max_rows() {
+            stats.has_max_cardinality = true;
+            stats.max_cardinality = limit;
+        }
     }
 }
 

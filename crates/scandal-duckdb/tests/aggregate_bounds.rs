@@ -136,3 +136,45 @@ fn partial_merge_preserves_distinct_nulls_and_prefixes() -> VortexResult<()> {
     assert!(missed.is_empty(), "{}", missed.join("\n"));
     Ok(())
 }
+
+#[test]
+fn directory_extent_bounds_partial_counts_and_small_sums() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for file in 0..2 {
+        let path = dir.path().join(format!("{file}.parquet"));
+        conn.query(&format!(
+            "COPY (SELECT i%3 k, CASE WHEN i%3<>0 THEN (-32768)::SMALLINT END v \
+             FROM range(1000) t(i)) TO '{}' (FORMAT parquet)", path.display()
+        ))?;
+    }
+    let path = dir.path().join("*.parquet");
+    for (measure, narrow) in [
+        ("sum(v)", true),
+        ("avg(v)", true),
+        ("count(v)", true),
+        ("sum(v::INTEGER)", false),
+    ] {
+        let sql = format!("SELECT k, {measure} FROM next_parquet('{}') GROUP BY k", path.display());
+        let native = sql.replace("next_parquet", "read_parquet");
+        let mut plan = String::new();
+        for chunk in conn.query(&format!("EXPLAIN {sql}"))? {
+            for row in 0..chunk.len() {
+                let cell = chunk.get_vector(1).get_value(row, chunk.len()).unwrap();
+                if let ExtractedValue::Varchar(text) = cell.extract() {
+                    plan.push_str(text.as_str());
+                }
+            }
+        }
+        assert!(plan.contains("Grouped Keys"), "{sql}\n{plan}");
+        assert_eq!(plan.contains("sum_no_overflow"), narrow, "{sql}\n{plan}");
+        for chunk in conn.query(&format!(
+            "({sql} EXCEPT ALL {native}) UNION ALL ({native} EXCEPT ALL {sql})"
+        ))? {
+            assert_eq!(chunk.len(), 0, "{sql}\n{plan}");
+        }
+    }
+    Ok(())
+}
