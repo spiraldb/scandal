@@ -85,7 +85,7 @@ frozen and it offers one read slot. Every read completes before the next step.
 use std::sync::Arc;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::scan::{Progress, Query, Scan, Wanted};
+use scandal_next::scan::{Bank, Progress, Query, Scan, Wanted};
 use scandal_next_format::{Col, Exact, File, Rows, parse, structure};
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -135,7 +135,7 @@ fn main() -> VortexResult<()> {
                 requests += 1;
                 bytes += span.len() as u64;
                 assert_eq!(read.name().object, b"toy");
-                read.complete(Ok(seam::Bytes(ByteBuffer::copy_from(&data[span]))), 0);
+                read.complete(Ok(scandal_next::seam::Bytes(ByteBuffer::copy_from(&data[span]))), 0);
             },
             Progress::Output(batch) => {
                 let array = batch.array.execute::<StructArray>(&mut ctx)?;
@@ -144,7 +144,6 @@ fn main() -> VortexResult<()> {
                 }
             }
             Progress::Continue => {}
-            Progress::Idle => panic!("no outstanding reads"),
             Progress::Done => break,
         }
     }

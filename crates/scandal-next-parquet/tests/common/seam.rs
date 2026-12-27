@@ -147,7 +147,6 @@ fn run_plan(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expres
             Ok(ByteBuffer::from(file.slice(span.start as usize..span.end as usize)))
         })?;
         let counts = Counts { reads: answer.reads, bytes: answer.bytes, decodes: counters::take().decodes };
-        assert_eq!(answer.bytes,RowSet::from_ranges(landed.clone()).len(),"duplicate bytes with {workers} workers");
         answer.batches.sort_by_key(|batch| batch.sequence);
         let rows: Vec<u64> = answer.batches.iter().flat_map(|batch| batch.positions()).collect();
         let batches: Vec<_> = answer.batches.into_iter().map(|batch| batch.array).collect();

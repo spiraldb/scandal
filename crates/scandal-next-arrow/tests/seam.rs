@@ -43,7 +43,6 @@ fn write(rng: &mut Rng) -> (Bytes, RecordBatch) {
 }
 
 #[test]
-#[ignore = "gap of the cursor: a cell held above several files is read for each"]
 fn random_ipc() {
     let session = scandal::session::new_scan_session();
     let mut total = readers::Totals::default();
