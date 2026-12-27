@@ -70,6 +70,11 @@ fn compare(db: &Database, format: &str, args: &str, native: &str) -> VortexResul
             "join",
             "SELECT id, s FROM @ JOIN range(100,300) keys(i) ON id=i ORDER BY id",
         ),
+        // A candidate projection can span multiple DuckDB vectors and a short tail.
+        (
+            "wide join",
+            "SELECT id, s FROM @ JOIN range(100,10003) keys(i) ON id=i ORDER BY id",
+        ),
         ("full", "SELECT sum(id), count(s), sum(cat) FROM @"),
     ] {
         // The old adapter keys its footer cache by connection. Give each
@@ -87,7 +92,7 @@ fn compare(db: &Database, format: &str, args: &str, native: &str) -> VortexResul
             if source == &new && case == "top" && format == "parquet" {
                 assert_eq!((delta[4], delta[6]), (0, 11));
             }
-            if source == &new && case == "join" && format == "parquet" {
+            if source == &new && matches!(case, "join" | "wide join") && format == "parquet" {
                 assert!(delta[4] > 0, "missing {case} advice for {source}");
             }
             check_rows(&expected, &actual, &sql.replace('@', source));

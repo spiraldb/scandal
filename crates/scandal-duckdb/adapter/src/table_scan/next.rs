@@ -229,7 +229,7 @@ impl Bound {
         // ArrayExporter drains a projection over as many DataChunks as it
         // takes. Only bound the scan handoff when the next vector can
         // change which rows are needed, or for a non-projection emit.
-        if !matches!(query.wanted, Wanted::All)
+        if !matches!(query.wanted, Wanted::All | Wanted::Candidates(_))
             || !matches!(query.emit, scandal::plan::Emit::Project(_))
         {
             config.batch_rows = super::duckdb_vector_size();
