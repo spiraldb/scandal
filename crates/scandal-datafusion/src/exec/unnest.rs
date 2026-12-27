@@ -57,6 +57,16 @@ impl UnnestEmit {
         self.element_filter_exprs.len()
     }
 
+    /// Plain parent table column ordinal for `output_slot`, if that output slot projects one.
+    #[must_use]
+    pub fn parent_table_column(&self, output_slot: usize) -> Option<usize> {
+        self.output_col_to_parent_table_expr
+            .get(output_slot)?
+            .as_ref()?
+            .downcast_ref::<Column>()
+            .map(Column::index)
+    }
+
     pub(super) fn compile_request(
         &self,
         scan: &ScandalExec,
