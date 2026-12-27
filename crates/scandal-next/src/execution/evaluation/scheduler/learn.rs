@@ -28,7 +28,6 @@ pub(super) struct Purchase {
     pub cost: f64,
     pub gain: f64,
     pub retry: bool,
-    pub miss: (f64, f64),
 }
 
 impl History {
@@ -175,7 +174,7 @@ mod tests {
     use super::*;
 
     fn purchase() -> Purchase {
-        Purchase { id: ConditionId(0), version: 0, weight: 1., cost: 1., gain: 3., retry: false, miss: (0., 0.) }
+        Purchase { id: ConditionId(0), version: 0, weight: 1., cost: 1., gain: 3., retry: false }
     }
 
     #[test]

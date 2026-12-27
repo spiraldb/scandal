@@ -92,12 +92,13 @@ impl File {
                     }
                 }
             }
-            let (cut, empty) = book.rejection(goal);
+            // A hypothetical miss belongs in Proof::after. Once it lands,
+            // exact samples already describe the surviving rows. Applying
+            // the old forecast again can zero both rates on a cold miss.
+            let (cut, reject) = book.rejection(goal);
             let hint = test.is_advice() && required && work.bytes > 0.;
             work.cpu_ns = (work.cpu_ns + rows) * visits;
             let exact = per_visit(work, link, queued, visits, visits);
-            let seen = &state.2[id.0 as usize];
-            let (reject, cut) = seen.residual.unwrap_or((empty, cut));
             let term = Term { cost: (exact - rows).max(0.), cpu: rows, cut, guarded, reject, omitted: hint };
             if !hint {
                 for &(key, _) in &owned { shared |= !slots.insert(key) }
@@ -167,7 +168,7 @@ impl File {
                             Next::Values(_) => state.0.len() as f64 / width,
                         },
                         cost: (proof.step + proof.residual - exact).max(0.),
-                        gain: proof.residual, retry: false, miss: (proof.miss(reject), proof.miss(cut)),
+                        gain: proof.residual, retry: false,
                     };
                     offers.push(Offer { k, next, proof, key, buy, joined });
                 };
@@ -314,7 +315,7 @@ mod tests {
             ];
             let plan = Finish::new(&terms, &[], 30.);
             let buy = Purchase {
-                id, version: 0, weight: 1., cost: 30.016, gain: terms[0].cost, retry: false, miss: (0., 0.),
+                id, version: 0, weight: 1., cost: 30.016, gain: terms[0].cost, retry: false,
             };
             for _ in 0..3 { h.observe(buy, 0., 0., 0); }
             let (mut retries, mut regular) = (0, false);

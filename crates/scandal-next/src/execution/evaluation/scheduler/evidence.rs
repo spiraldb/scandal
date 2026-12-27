@@ -360,7 +360,6 @@ impl File {
                 let hit = self.dictionary(d, i, buy.id, &mut state.0)?;
                 let seen = &mut state.2[buy.id.0 as usize];
                 seen.entries = true;
-                seen.residual = Some(buy.miss);
                 drop(state);
                 d.learning[&(buy.id, col, Kind::Dictionary)]
                     .observe(buy, hit, hit, now().saturating_sub(start));
@@ -414,8 +413,6 @@ impl File {
             }
         }
         let mut state = strip.state.lock();
-        let seen = &mut state.2[id.0 as usize];
-        if seen.generation == buy.version { seen.residual = Some(buy.miss) }
         let facts = self.proofs.load();
         let tests = &facts.as_ref().unwrap().1;
         for (_, _, reject) in tests {

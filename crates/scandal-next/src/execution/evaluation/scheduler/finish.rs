@@ -136,7 +136,7 @@ pub(super) struct Proof {
 }
 
 impl Proof {
-    pub fn miss(self, e: f64) -> f64 {
+    fn miss(self, e: f64) -> f64 {
         ((e - self.reject) / (1. - self.p)).clamp(0., 1.)
     }
 
