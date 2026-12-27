@@ -57,7 +57,7 @@ struct Device {
     wait_slot:Arc<AtomicBool>, wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
     notify:Arc<dyn Fn()+Send+Sync>, objects:Vec<crate::lattice::Object>,
     busy:AtomicBool, outstanding:Arc<AtomicU64>,
-    wants:Wants, link:Arc<Link>, flying:Arc<AtomicUsize>, capacity:usize, spent:[AtomicU64;2], landed:Arc<AtomicU64>,
+    wants:Wants, link:Arc<Link>, flying:Arc<AtomicUsize>, capacity:usize, spent:[AtomicU64;2], grown:Vec<[AtomicU64;2]>, landed:Arc<AtomicU64>,
     output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize,
     // When the host last took a batch, and the time between two.
     host:[AtomicU64;2],
@@ -92,6 +92,8 @@ impl Lattice {
             Arc::new(move || { mem.store(false,Release); io.store(false,Release); notify() })
         };
         let notify = config.notify.clone();
+        // The bytes that each column was read in, and those it takes decoded.
+        let grown = lattice.query.columns.iter().map(|_|Default::default()).collect();
         let device = Arc::new(Device {
             needed:AtomicU64::new(lattice.limit), until:AtomicU64::new(u64::MAX),
             active:groups.iter().map(|_|ArcSwapOption::empty()).collect(),
@@ -99,7 +101,7 @@ impl Lattice {
             boundaries:(0..=groups.len()).map(|_|AtomicUsize::new(0)).collect(),
             lattice,ordered,scan,workers,prefix,speculative,advice,records:records.clone(),groups,width,
             planning:Default::default(),front:Default::default(),history:Default::default(),
-            budget,wait_slot,wait_memory,wake,notify,objects:config.objects,capacity,spent:Default::default(),landed:Default::default(),link:Default::default(),
+            budget,wait_slot,wait_memory,wake,notify,objects:config.objects,capacity,spent:Default::default(),grown,landed:Default::default(),link:Default::default(),
             busy:Default::default(),outstanding:Default::default(),wants:Default::default(),flying:Default::default(),
             output:Default::default(),sequence:Default::default(),drain:Default::default(),host:Default::default(),
         });

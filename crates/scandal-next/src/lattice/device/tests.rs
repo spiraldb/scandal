@@ -426,13 +426,14 @@ fn retained_after_landing_and_oversized_handoff_runs_alone() {
     let (tx,rx) = mpsc::channel();
     let bank = scan::Bank::new(16,2,move |jobs|tx.send(jobs).unwrap());
     let bells = Arc::new(AtomicUsize::new(0));
-    let scan = small(bank.clone(),bells.clone(),&[4,4]);
+    let scan = small(bank.clone(),bells.clone(),&[4,4,4]);
     let mut a = scan.worker();
     assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
-    rx.try_recv().unwrap().pop().unwrap().take(2).complete(Ok(Bytes(vec![0].into())),3);
-    assert!(bank.budget().lock().unwrap().drawn()>=4*8);
+    for read in rx.try_iter().flatten() { read.take(2).complete(Ok(Bytes(vec![0].into())),3); }
+    assert!(bank.budget().lock().unwrap().drawn()>0);
     assert!(rx.try_recv().is_err());
     let before = bells.load(Relaxed);
+    assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
     assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
     assert!(bells.load(Relaxed)>before);
     assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
@@ -666,7 +667,7 @@ fn a_cursor_head_progresses_while_core_holds_the_bank() {
     let mut b = second.worker();
     assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
     let head = rx.try_recv().expect("the first handoff must run").pop().unwrap();
-    assert_eq!(bank.budget().lock().unwrap().drawn(),drawn+65);
+    assert_eq!(bank.budget().lock().unwrap().drawn(),drawn+2);
     head.take(1).complete(Ok(Bytes(vec![0].into())),2);
     assert!(matches!(advance(&mut b),Ok(Progress::Output(batch)) if batch.positions()==[0,1,2,3]));
     assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
@@ -701,7 +702,7 @@ fn shared_page_input_is_read_and_funded_once() {
     assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
     let mut jobs = rx.try_recv().unwrap();
     assert_eq!(jobs.len(),1);
-    assert_eq!(bank.budget().lock().unwrap().drawn(),101+2*2*4*8);
+    assert_eq!(bank.budget().lock().unwrap().drawn(),101);
     jobs.pop().unwrap().take(2).complete(Ok(Bytes(vec![0;101].into())),3);
     assert!(matches!(advance(&mut worker),Ok(Progress::Output(b)) if b.positions()==[0,1,2,3]));
     assert!(matches!(advance(&mut worker),Ok(Progress::Done)));
@@ -846,4 +847,20 @@ fn a_heap_starts_where_the_catalog_puts_the_best_keys() {
     }
     assert_eq!(out,[(7,3)]);
     assert!(scan.stats().reads<=2,"{} reads",scan.stats().reads);
+}
+
+/// Nothing is known of the first pages but their bytes. The next is charged what the first one grew to.
+#[test]
+fn a_page_is_charged_what_its_column_grew_by() {
+    let (tx,rx) = mpsc::channel();
+    let bank = scan::Bank::new(1024,2,move |jobs|tx.send(jobs).unwrap());
+    let scan = small(bank.clone(),Arc::default(),&[4,4,4]);
+    let mut worker = scan.worker();
+    for (charge,files) in [(2,2),(1+4*8,1)] {
+        assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+        assert_eq!(bank.budget().lock().unwrap().drawn(),charge);
+        for read in rx.try_iter().flatten() { read.take(2).complete(Ok(Bytes(vec![0].into())),3); }
+        for _ in 0..files { assert!(matches!(advance(&mut worker),Ok(Progress::Output(_)))); }
+    }
+    assert!(matches!(advance(&mut worker),Ok(Progress::Done)));
 }

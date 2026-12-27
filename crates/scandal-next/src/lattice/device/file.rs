@@ -122,11 +122,12 @@ impl File {
         users.end = users.end.min(self.through.load(Acquire));
         users
     }
-    fn install(&self,i:usize) -> VortexResult<usize> {
+    fn install(&self,d:&Device,i:usize) -> VortexResult<usize> {
         let span = &self.strips[i].0;
         let cols = &self.cols;
         let mut charge = 0;
         for (col,column) in cols.iter().enumerate() {
+            let [read,made] = d.grown[col].each_ref().map(|n|n.load(Relaxed) as usize);
             for j in covering(column,span) {
                 let page = &column.2[j];
                 if page.rows.start<span.start || page.value.get().is_some() { continue }
@@ -140,8 +141,8 @@ impl File {
                     let (args,new_bytes) = plan::keyed(spans,&mut self.keys.lock());
                     *input = Some((plan,args,new_bytes,plan::shared(cells,&mut self.made.lock())));
                 }
-                let (plan,_,new_bytes,_) = input.as_ref().unwrap();
-                charge += 2*(page.rows.end-page.rows.start) as usize*plan.dtype().element_size().unwrap_or(16)+new_bytes;
+                let new_bytes = input.as_ref().unwrap().2;
+                charge += new_bytes+(new_bytes as u128*made as u128/read.max(1) as u128) as usize;
             }
         }
         Ok(charge.max(1))
@@ -151,7 +152,7 @@ impl File {
         let tests = &lattice.query.conditions;
         let span = &self.strips[i].0;
         if i>=self.through.load(Acquire) { return Ok(()) }
-        let Some(grant) = d.fund(self.strip(i),self.at+span.start,self.install(i)?) else {
+        let Some(grant) = d.fund(self.strip(i),self.at+span.start,self.install(d,i)?) else {
             expose(self.g,goal,i,self.at+span.start);
             return Ok(())
         };
@@ -253,6 +254,8 @@ impl File {
                         continue
                     };
                     let elapsed = now().saturating_sub(start);
+                    let made = decoded.lock().as_ref().unwrap().1.nbytes() as u64;
+                    for (sum,n) in d.grown[col].iter().zip([new_bytes as u64,made]) { sum.fetch_add(n,Relaxed); }
                     d.records.page(lattice,col,n,&decoded,elapsed);
                     if !tests.is_empty() { seat.2.push((goal,n,0,elapsed)) }
                     page.land(decoded,|user| self.resume(push,user,col));
