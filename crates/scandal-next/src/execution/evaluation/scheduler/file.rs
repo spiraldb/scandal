@@ -595,7 +595,7 @@ impl File {
                         drop(slot);
                         let start = now();
                         input.refine(d, col, &rows, &self.scope)?;
-                        seat.2.push((goal, rows.len(), 0, rows.len(), now().saturating_sub(start)));
+                        seat.2.push((goal, rows.len(), 0, rows.len(), 1, now().saturating_sub(start)));
                         *self.inputs[col][i].lock() = Some(input);
                         fields.push(Want::Page(col, i, true));
                         continue;
@@ -675,7 +675,7 @@ impl File {
                     }
                     d.records.page(program, col, n, &decoded, elapsed);
                     if !tests.is_empty() {
-                        seat.2.push((goal, n, 0, n, elapsed))
+                        seat.2.push((goal, n, 0, n, 1, elapsed))
                     }
                     page.land(decoded, |user| self.resume(push, user, col));
                     // Elements at the edge of a page belong to its neighbour too.

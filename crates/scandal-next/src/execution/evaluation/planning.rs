@@ -31,14 +31,14 @@ impl Program {
             .collect()
     }
 
-    pub(super) fn publish_samples(&self, samples: &mut Vec<(Goal, u64, u64, u64, u64)>) {
+    pub(super) fn publish_samples(&self, samples: &mut Vec<Sample>) {
         if samples.is_empty() {
             return;
         }
         self.rates.rcu(|old| {
             let mut rates = Book::clone(old);
-            for &(goal, n, cut, full, elapsed) in samples.iter() {
-                rates.sample(goal, n, cut, full, elapsed);
+            for &(goal, n, cut, full, units, elapsed) in samples.iter() {
+                rates.sample(goal, n, cut, full, units, elapsed);
             }
             Arc::new(rates)
         });

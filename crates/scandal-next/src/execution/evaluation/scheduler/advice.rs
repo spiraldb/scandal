@@ -49,7 +49,9 @@ impl Program {
         let start = now();
         // A stable unary test on a whole page can serve both neighbours.
         let c = self.query.conditions.get(id);
-        let unary = |rows: &Range<u64>, array: &ArrayRef| {
+        let mut evaluated = 0;
+        let mut unary = |rows: &Range<u64>, array: &ArrayRef| {
+            evaluated += array.len() as u64;
             let mut ctx = self.ctx.clone();
             let ordinary = |array: &ArrayRef, ctx: &mut vortex_array::ExecutionCtx| {
                 let batch = c.input.build(array.len(), |_| Ok(array.clone()))?;
@@ -89,6 +91,7 @@ impl Program {
             let batch = c.input.build(under.len() as usize, |col| {
                 selected(&cols[col], span, under)
             })?;
+            evaluated = batch.len() as u64;
             under.try_intersect_by_rank(&c.filter(&batch, &mut self.ctx.clone())?)?
         };
         seat.2.push((
@@ -96,6 +99,7 @@ impl Program {
             under.len(),
             under.len() - hits.len(),
             span.end - span.start,
+            evaluated,
             now().saturating_sub(start),
         ));
         Ok(hits)

@@ -34,7 +34,7 @@ impl File {
         let book = program.rates.load();
         let link = d.io.link.estimate();
         let queued = d.outstanding();
-        let request = d.io.traffic.request_ns();
+        let request = d.io.traffic.request_ns() / d.workers as f64;
         let tests = &program.query.conditions;
         // A stream pays one exposed wait across its unvisited stretches.
         // A prefix or an explicit selection promises no subsequent visit.
@@ -46,10 +46,7 @@ impl File {
             !t.is_advice() && !t.must_follow().contains(&first)
         });
         let bounds = state.0.bounds().unwrap();
-        let cpu = |goal| {
-            let (setup, each) = book.recipe(goal).unwrap_or_default();
-            (setup, each * state.0.len() as f64)
-        };
+        let cpu = |goal| book.recipe(goal) / d.workers as f64;
         let mut terms = SmallVec::<[Term; 8]>::new();
         let mut offers = SmallVec::<[Offer; 4]>::new();
         let mut bills = SmallVec::<[Bill; 8]>::new();
@@ -59,17 +56,19 @@ impl File {
             let test = tests.get(id);
             let goal = Goal::Test(id);
             let guarded = test.must_follow().contains(&first);
-            let (setup, mut rows) = cpu(goal);
-            let mut work = Remaining { cpu_ns: setup, ..Default::default() };
+            let rows = cpu(goal) * state.0.len() as f64;
+            let mut work = Remaining::default();
             let mut owned = Bill::new();
             for &col in &test.input.columns {
                 let column = &self.cols[col];
                 let j = page_at(column, bounds.start);
                 if column.2[j].get().is_some() { continue }
                 let n = page_at(column, bounds.end - 1) + 1 - j;
-                let (setup, each) = cpu(Goal::Open(column.0));
-                work.cpu_ns += setup;
-                rows += each;
+                let decode = cpu(Goal::Open(column.0)) * n as f64;
+                if decode > 0. {
+                    work.cpu_ns += decode;
+                    owned.push((column.2.as_ptr() as usize, decode));
+                }
                 if let Some(input) = self.inputs[col][j].lock().as_ref() {
                     for (s, (a, slot)) in input.args.iter().enumerate() {
                         let key = Arc::as_ptr(slot) as usize;
@@ -120,7 +119,7 @@ impl File {
                     let mut bought = 0.;
                     let mut handling = 0.;
                     if !joined {
-                        step.cpu_ns = history.cpu;
+                        step.cpu_ns = history.cpu / d.workers as f64;
                         for (addr, cell) in args {
                             if cell.get().is_some() || cell.any_waiter(|_| true) { continue }
                             let bytes = f64::from(addr.span.len);

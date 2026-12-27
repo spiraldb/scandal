@@ -71,7 +71,7 @@ impl File {
                 && state
                     .1
                     .iter()
-                    .all(|&id| book.filter(Goal::Test(id), 0).2 == Some(0.))
+                    .all(|&id| book.filter(Goal::Test(id)).2 == Some(0.))
             {
                 // Every test has always left survivors. Offer the handoff
                 // together, but page counts still gate decoding.
