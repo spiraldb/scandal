@@ -8,6 +8,7 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{ColumnStatistics, Result};
+use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -17,6 +18,7 @@ use scandal_datafusion::{
 };
 use scandal_next::condition::ZoneTable;
 use scandal_next::plan::{Cell, Directory, Plan};
+use scandal_next::scan::Memory;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
@@ -51,6 +53,7 @@ impl NextTable {
                 .into_iter()
                 .map(|path| Location::Path(path.into()))
                 .collect(),
+            Memory::new(usize::MAX),
         )
         .await
     }
@@ -60,20 +63,26 @@ impl NextTable {
         state: &dyn Session,
         locations: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Self> {
+        let pool = &state.runtime_env().memory_pool;
+        let limit = match pool.memory_limit() {
+            MemoryLimit::Finite(n) => n,
+            _ => usize::MAX,
+        };
         Self::open_all(
             locations
                 .into_iter()
                 .map(|location| Location::parse(state, location.as_ref()))
                 .collect::<Result<_>>()?,
+            Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit),
         )
         .await
     }
 
-    async fn open_all(places: Vec<Location>) -> Result<Self> {
+    async fn open_all(places: Vec<Location>, bank: Arc<Memory>) -> Result<Self> {
         let session = default_scandal_session();
         let (files, roots) = Files::open(places, &session).await.map_err(to_df)?;
         let files = Arc::new(files);
-        let first = files.load(&roots[0], &session).await.map_err(to_df)?;
+        let first = files.load(&roots[0], &session, bank).await.map_err(to_df)?;
         let plan = Directory::from_first(Arc::clone(&first), roots).map_err(to_df)?;
         let schema = Arc::new(
             session

@@ -17,7 +17,9 @@ use scandal::kernel::RowSet;
 use scandal::kernel::group_by::PartialMerger;
 use scandal_next::condition::Advice;
 use scandal_next::plan::{Cell, Directory, Plan, Span};
-use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, TopK, Wanted, Worker};
+use scandal_next::scan::{
+    Config, LinkEstimate, Memory, Progress, Query, Scan, TopK, Wanted, Worker,
+};
 use scandal_next::seam::{Load, Object};
 use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
@@ -85,6 +87,14 @@ pub(super) struct Bound {
     pub(super) facts: Vec<OnceLock<Summary>>,
 }
 
+fn memory(context: cpp::duckdb_client_context) -> (usize, Arc<Memory>) {
+    let mut manager = 0;
+    // SAFETY: bind and global init hold a live DuckDB context.
+    let limit = unsafe { cpp::duckdb_vx_memory_limit(context, &raw mut manager) };
+    let bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+    (bytes, Memory::shared(manager, bytes))
+}
+
 impl Bound {
     pub fn bind(
         open: &NextOpen,
@@ -141,7 +151,8 @@ impl Bound {
         };
         // Only the schema footer was loaded here. Charge its bytes to the cache.
         let mut read = 0;
-        let first = Load::new(&roots[0], &session, &file.named()).run(|span| {
+        let first = Load::with_bank(&roots[0], &session, &file.named(), memory(context).1, || {})
+            .run(|span| {
             if file.interrupted() {
                 vortex_bail!("DuckDB query interrupted")
             }
@@ -425,12 +436,9 @@ impl Host {
         open: impl FnOnce(Config) -> VortexResult<Scan>,
         mut config: Config,
     ) -> VortexResult<Self> {
-        let mut manager = 0;
-        // SAFETY: the context is live during global init. Only the
-        // identity of its buffer manager crosses the call.
-        let limit = unsafe { cpp::duckdb_vx_memory_limit(context, &raw mut manager) };
-        config.memory = usize::try_from(limit).unwrap_or(usize::MAX);
-        config.bank = Some(scandal_next::scan::Memory::shared(manager, config.memory));
+        let (limit, bank) = memory(context);
+        config.memory = limit;
+        config.bank = Some(bank);
         let file = File {
             objects,
             start: Instant::now(),
