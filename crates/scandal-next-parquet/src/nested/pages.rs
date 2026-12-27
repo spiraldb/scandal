@@ -1,79 +1,50 @@
 //! A parent cut is legal only if no selected physical page straddles it.
 
-use std::ops::Range;
 use std::sync::Arc;
 
-use parquet::file::page_index::index_reader::{decode_column_index, decode_offset_index};
 use parquet::file::page_index::offset_index::PageLocation;
 use scandal_next::plan::{Buffer, Cell, ColumnPlan as Plan, Span, Step};
-use scandal_parquet::pages::PageRangePlanner;
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_err};
 
 use super::{Pack, Window};
 
 impl Pack {
     pub(super) fn refine(self: &Arc<Self>, coarse: VortexResult<Plan>) -> VortexResult<Plan> {
         let group = self.footer.metadata.row_group(self.group);
-        let mut inputs = Vec::with_capacity(self.leaves.len());
-        for &leaf in &self.leaves {
-            let Some(range) = group.column(leaf).offset_index_range() else {
+        let start = Span::trailer(self.footer.object, self.footer.len).offset;
+        let histograms = self.apart
+            && self.leaves.iter().all(|&i| {
+                let col = group.column(i);
+                [col.offset_index_range(), col.column_index_range()]
+                    .into_iter()
+                    .all(|range| range.is_some_and(|r| r.start >= start))
+            });
+        let mut offsets = vec![];
+        let mut columns = vec![];
+        for &i in &self.leaves {
+            let Some(index) = self.footer.offsets(self.group, i)? else {
                 return coarse;
             };
-            inputs.push(self.footer.need(&range)?);
-        }
-        let tail = Span::trailer(self.footer.object, self.footer.len);
-        let resident = |range: Range<u64>| range.start >= tail.offset;
-        let histograms = self.apart
-            && inputs.iter().all(|s| s.offset >= tail.offset)
-            && self.leaves.iter().all(|&leaf| {
-                group
-                    .column(leaf)
-                    .column_index_range()
-                    .is_some_and(resident)
-            });
-        if histograms {
-            for &leaf in &self.leaves {
-                inputs.push(
-                    self.footer.need(
-                        &group
-                            .column(leaf)
-                            .column_index_range()
-                            .unwrap_or_else(|| unreachable!("column index was requested")),
-                    )?,
-                );
+            offsets.push(index);
+            if histograms && let Some(column) = self.footer.column_index(self.group, i)? {
+                columns.push(column);
             }
         }
+        let indexes = Cell::read(offsets, |inputs| {
+            let pages: Arc<[Arc<[PageLocation]>]> = inputs
+                .map(|index| Arc::from(index.offsets.page_locations().as_slice()))
+                .collect();
+            let weight = pages.iter().map(|p| size_of_val(p.as_ref())).sum();
+            Ok(Step::Ready(pages, weight))
+        });
         let pack = Arc::clone(self);
-        let refine = Cell::read(inputs, move |mut inputs| {
-            let mut indexes = Vec::with_capacity(inputs.len());
-            let mut weight = 0;
-            for (input, chunk) in inputs.by_ref().take(pack.chunks.len()).zip(&pack.chunks) {
-                let index = decode_offset_index(&input.clone().into_bytes())
-                    .map_err(|e| vortex_err!("{e}"))?;
-                let pages = index.page_locations();
-                vortex_ensure!(
-                    PageRangePlanner::offset_index_is_sound(pages, chunk, pack.rows),
-                    "nested Parquet offset index contradicts its chunk"
-                );
-                weight += pages.len() * size_of::<PageLocation>();
-                indexes.push(Arc::from(pages.as_slice()));
+        let refine = Cell::read((indexes, columns), move |(indexes, columns)| {
+            if histograms
+                && let Some(plan) = pack.indexed(&indexes, &columns.collect::<Vec<_>>())?
+            {
+                return Ok(Step::Ready(Arc::new(plan), 0));
             }
-            let indexes: Arc<[Arc<[PageLocation]>]> = indexes.into();
-            if histograms {
-                let group = pack.footer.metadata.row_group(pack.group);
-                let columns = inputs
-                    .zip(&pack.leaves)
-                    .map(|(bytes, &i)| {
-                        decode_column_index(bytes, group.column(i).column_type())
-                            .map_err(|e| vortex_err!("{e}"))
-                    })
-                    .collect::<VortexResult<Vec<_>>>()?;
-                if let Some(plan) = pack.indexed(&indexes, &columns)? {
-                    return Ok(Step::Ready(Arc::new(plan), weight));
-                }
-            }
-            let plan = pack.paged(indexes)?;
-            Ok(Step::Ready(Arc::new(plan), weight))
+            Ok(Step::Ready(Arc::new(pack.paged(Arc::clone(&indexes))?), 0))
         });
         // Resident histograms describe both domains with no further I/O.
         if histograms {
@@ -117,9 +88,14 @@ impl Pack {
                         .transpose()?,
                 );
             } else if !prefix.is_empty() {
-                let dictionary = Cell::read(self.footer.need(&prefix)?, |bytes| {
-                    Ok(Step::Ready(bytes.clone().into_bytes(), bytes.len()))
-                });
+                let span = self.footer.need(&prefix)?;
+                let dictionary = Cell::read(span, |bytes| {
+                    Ok(Step::Ready(
+                        bytes::Bytes::copy_from_slice(bytes),
+                        bytes.len(),
+                    ))
+                })
+                .keyed_range::<bytes::Bytes>(span, self.footer.ordinal(self.group, self.leaves[i]));
                 dictionaries.push((prefix, dictionary));
             }
         }
