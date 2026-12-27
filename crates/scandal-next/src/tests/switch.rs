@@ -181,13 +181,11 @@ fn both_engines_fail_for_every_worker_when_the_host_fails() {
     for engine in [Engine::Present, Engine::Owner] {
         let bell = Arc::new(Bell::default());
         let case = Case::new(two_groups);
-        // A read that fails, and a read that the host lets go of.
         let error = until_error(&case.open(engine, &bell), |read| {
             read.complete(now(), Err(vortex_err!("bad read")));
             None
         });
         assert!(error.to_string().contains("bad read"), "{engine:?}: {error}");
-        until_error(&case.open(engine, &bell), |read| { drop(read); None });
         // A host that cancels.
         let scan = case.open(engine, &bell);
         let mut worker = scan.worker();

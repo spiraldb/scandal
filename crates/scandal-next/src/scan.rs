@@ -10,6 +10,7 @@ use rustc_hash::FxHashSet;
 use scandal::kernel::RowSet;
 use scandal::kernel::group_by::GroupScratch;
 use scandal::plan::FieldOrdinal;
+use scandal_next_core::cursor::Ask;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_err};
@@ -32,11 +33,9 @@ use crate::reads::{Flight, Reads, Waiter};
 use crate::resolve::{Slot, Wave};
 use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 
-mod bank;
 mod host;
 mod owner;
 
-pub use bank::Bank;
 pub use host::{Batch, Config, Engine, LinkEstimate, Lookahead, Progress, Query, Read, Scan, Stats, TopK, Wanted, Worker};
 
 /// The present engine's side of a [`Scan`].
@@ -64,6 +63,10 @@ pub(crate) struct Shared {
     pub query: BoundQuery,
     pub(crate) session: VortexSession,
     notify: Arc<dyn Fn() + Send + Sync>,
+    ask: Ask,
+    /// The most reads under way, and whether a worker found nothing to do, so that optional reads are worth it.
+    limit: usize,
+    stuck: AtomicBool,
     workers: AtomicUsize,
     pub memory: usize,
     ordered: bool,
@@ -207,6 +210,9 @@ impl Present {
     pub fn cancel(&self, error: VortexError) { self.0.enter(|shared| shared.end(Err(error))) }
 
     pub fn stats(&self) -> Stats { self.0.enter(|shared| shared.stats()) }
+
+    pub fn next_read(&self, now_ns: u64) -> Option<Read> { self.0.enter(|shared| shared.next_read(now_ns)) }
+    pub fn more_reads(&self) -> usize { self.0.enter(|shared| shared.ask.told(|| shared.more())) }
 }
 
 impl Drop for Present {
@@ -330,6 +336,9 @@ impl Shared {
             query: BoundQuery::default(),
             session: config.session,
             notify: config.notify,
+            ask: Ask::new(move || (config.reader)()),
+            limit: config.reads.max(1),
+            stuck: AtomicBool::new(false),
             workers: AtomicUsize::new(0),
             memory: config.memory,
             ordered: false,
@@ -461,6 +470,34 @@ impl Shared {
         self.unlock(state, vec![]);
     }
 
+    /// Not done, so what it was for is queued again.
+    pub fn back(&self, flight: Flight) {
+        self.reads.back(flight);
+        self.reads.settled();
+    }
+
+    /// Whether to wait for tasks that something has just arrived for, before what is only optional.
+    fn holds(&self) -> bool { !self.stuck.load(Acquire) && self.is_informed.load(Acquire) }
+
+    fn more(&self) -> usize { self.reads.more(self.limit, !self.holds()) }
+
+    pub fn changed(&self) { self.ask.changed(|| self.more()) }
+
+    fn next_read(self: &Arc<Self>, now_ns: u64) -> Option<Read> {
+        while self.more() > 0 {
+            let read = self.issue(&|| now_ns, 1, !self.holds(), &mut ExecutionCtx::new(self.session.clone())).pop();
+            if read.is_some() {
+                self.stuck.store(false, Release);
+                self.ask.used();
+                return read;
+            }
+            // A mixed run is left until those who were informed have looked at it.
+            if self.holds() { break }
+        }
+        self.ask.told(|| self.more());
+        None
+    }
+
     /// The next reads, up to `max`, if there are some queued. With `optional`, also those that no batch or
     /// refinement needs for sure.
     fn issue(self: &Arc<Self>, now_ns: Clock, max: usize, optional: bool, ctx: &mut ExecutionCtx) -> Vec<Read> {
@@ -487,6 +524,10 @@ impl Shared {
         }
         let started = now_ns();
         let progress = match self.claim(*next, holds)? {
+            Claim::Nothing(Progress::Idle) if max_reads == 0 => {
+                if self.reads.has_queued() { self.stuck.store(true, Release) }
+                return Ok(Progress::Idle);
+            }
             Claim::Nothing(Progress::Idle) if holds => return Ok(issued(self.issue(now_ns, max_reads, true, ctx), next).unwrap_or(Progress::Idle)),
             Claim::Nothing(progress) => return Ok(progress),
             Claim::Explore { at, task, grant, head } => {

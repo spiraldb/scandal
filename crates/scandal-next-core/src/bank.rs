@@ -17,8 +17,7 @@ pub(crate) use std::sync::atomic::AtomicUsize;
 // last owner may arrive outside either lock, including during unwind.
 #[derive(Default)]
 pub(crate) struct Balance {
-    drawn: AtomicUsize,
-    pub(crate) issued: AtomicUsize,
+    pub(crate) drawn: AtomicUsize,
     pub(crate) parked: crossbeam_queue::SegQueue<Weak<dyn Fn()+Send+Sync>>,
     #[cfg(feature="counts")]
     pub bytes: AtomicUsize,
@@ -55,7 +54,7 @@ impl<K: Kinds> Bank<K> {
 
     pub fn memory(&self) -> usize { self.memory }
     pub fn drawn(&self) -> usize { self.balance.drawn.load(Relaxed) }
-    pub fn taken(&self) -> usize { self.taken+self.balance.issued.load(Relaxed) }
+    pub fn taken(&self) -> usize { self.taken }
     pub fn set_memory(&mut self, bytes: usize) { self.memory = bytes; }
 
     pub fn audit(&self) -> Result<(), &'static str> {
@@ -129,22 +128,5 @@ impl<K: Kinds> Bank<K> {
             if let Some(scan) = route.upgrade() { reads.extend(scan.ask(now)); }
         }
         Self::submit(bank,reads);
-    }
-}
-
-impl<K: Kinds> Bank<K> {
-    /// Subscribe before retrying. A concurrent return either finds us
-    /// here or is already visible to that retry.
-    pub fn on_release(&self, wake:&Arc<dyn Fn()+Send+Sync>) {
-        self.balance.parked.push(Arc::downgrade(wake));
-    }
-
-    /// One reservation covers all the columns delivered together.
-    pub fn fund_handoff(&self, bytes:usize, required:bool) -> Option<impl FnOnce() + Send + Sync + use<K>> {
-        assert!(bytes > 0);
-        if !required && self.drawn()!=0 && bytes>self.available() { return None }
-        self.balance.draw(bytes);
-        let charge = crate::engine::credit::Charge::direct(&self.balance,bytes,false);
-        Some(move || drop(charge))
     }
 }

@@ -87,8 +87,9 @@ fn a_failure_wakes_whoever_waits_for_the_rest_too() {
             let reads = if matches!(progress, Progress::Idle) { scan.reads(1) } else { vec![] };
             assert!(!matches!(progress, Progress::Idle) || !reads.is_empty(), "stalled after {offsets:?}");
             for read in reads {
-                // Dropped, which fails it as well.
-                if read.span().object == METADATA { offsets.push(read.span().offset) } else { scan.serve(read) }
+                if read.span().object != METADATA { scan.serve(read); continue }
+                offsets.push(read.span().offset);
+                read.complete(scan.now(), Err(vortex_err!("bad disk")));
             }
             match progress {
                 Progress::Output(batch) => out.extend(values(&batch)),

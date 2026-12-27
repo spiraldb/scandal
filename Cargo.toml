@@ -10,7 +10,6 @@ members = [
     "crates/scandal-next-tablet",
     "crates/scandal-next-toy",
     "crates/scandal-next-core",
-    "crates/scandal-next-io",
     "crates/scandal-next-list",
     "crates/scandal-next-arrow",
     "crates/scandal-next-compare",

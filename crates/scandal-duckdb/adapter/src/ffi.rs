@@ -36,6 +36,7 @@ use crate::table_function::pushdown_projection_aggregates;
 use crate::table_function::pushdown_projection_expression;
 use crate::table_function::serialize;
 use crate::table_function::to_string;
+use crate::table_scan::Reader;
 use crate::table_scan::TableBindState;
 use crate::table_scan::TableGlobalState;
 use crate::table_scan::TableLocalState;
@@ -308,6 +309,17 @@ pub unsafe extern "C-unwind" fn duckdb_io_task_execute(
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_io_task_free(task: *mut c_void) {
     drop(unsafe { Box::from_raw(task.cast::<DuckDbReadTask>()) });
+}
+
+/// One read at most of a task on DuckDB's async pool.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_reader_step(reader: *mut c_void) -> bool {
+    unsafe { reader.cast::<Reader>().as_ref() }.vortex_expect("null pointer").step()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_reader_free(reader: *mut c_void) {
+    drop(unsafe { Box::from_raw(reader.cast::<Reader>()) });
 }
 
 /// Reads `count` UTF-8 strings given as parallel pointer and length arrays.

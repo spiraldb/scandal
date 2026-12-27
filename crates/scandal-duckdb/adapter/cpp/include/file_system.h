@@ -85,6 +85,27 @@ void duckdb_vx_async_tasks_push(duckdb_vx_async_tasks tasks, void *task, idx_t i
 void duckdb_io_task_execute(void *task, duckdb_vx_error *error_out);
 void duckdb_io_task_free(void *task);
 
+// The tasks that read for one scan on DuckDB's async pool, next to the tasks of the pipelines.
+// No scan waits for them as a whole: whoever needs what one has read is woken on its own.
+typedef struct duckdb_vx_readers_ *duckdb_vx_readers;
+
+// The readers of a scan in `context`, or null if DuckDB has no async threads. `threads` is how
+// many there are.
+duckdb_vx_readers duckdb_vx_readers_new(duckdb_client_context context, idx_t *threads);
+
+// Schedules `duckdb_reader_step(reader)`. DuckDB frees `reader` with `duckdb_reader_free`, whether
+// it ran or not.
+duckdb_state duckdb_vx_readers_schedule(duckdb_vx_readers readers, void *reader, duckdb_vx_error *error_out);
+
+// Drops those that have not begun a step and waits for the steps that run. No step begins later.
+void duckdb_vx_readers_end(duckdb_vx_readers readers);
+void duckdb_vx_readers_free(duckdb_vx_readers readers);
+
+// Implemented in Rust: one read at most. Returns whether to run it again, after the other tasks
+// that wait for the thread.
+bool duckdb_reader_step(void *reader);
+void duckdb_reader_free(void *reader);
+
 // The interrupt state of a DuckDB task, through which a parked task is rescheduled.
 typedef struct duckdb_vx_interrupt_ *duckdb_vx_interrupt;
 

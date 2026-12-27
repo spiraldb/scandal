@@ -16,11 +16,11 @@ crossbeam-queue = "0.3"
 async-trait = { workspace = true }
 datafusion = { workspace = true }
 futures = { workspace = true }
+object_store = { workspace = true }
 parking_lot = { workspace = true }
 scandal = { workspace = true }
 # Only its conversion of expressions.
 scandal-datafusion = { workspace = true }
-scandal-next-io = { path = "../scandal-next-io" }
 scandal-next = { path = "../scandal-next" }
 scandal-next-parquet = { path = "../scandal-next-parquet" }
 scandal-next-vortex = { path = "../scandal-next-vortex" }
@@ -33,12 +33,10 @@ vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-session = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = "1"
-
 [dev-dependencies]
 datafusion-physical-expr-common = { workspace = true }
 libc = "0.2"
+object_store = { workspace = true, features = ["fs"] }
 rustix = { version = "1", features = ["time"] }
 vortex-datafusion = { workspace = true }
 vortex-io = { workspace = true }

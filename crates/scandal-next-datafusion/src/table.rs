@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{ColumnStatistics, DataFusionError, Result};
+use datafusion::common::{ColumnStatistics, Result};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -16,15 +16,14 @@ use scandal_datafusion::{PushedPredicate, TranslatedFilter, default_scandal_sess
 use scandal_next::condition::ZoneTable;
 use scandal_next::plan::{Cell, Directory, Plan};
 use scandal_next::scan::Engine;
-use scandal_next::seam::load_many;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
 use crate::exec::NextExec;
-use crate::files::Files;
+use crate::files::{Files, Location};
 use crate::to_df;
 
-/// A table over local Parquet or Vortex files of one type.
+/// A table over Parquet or Vortex files of one type.
 #[derive(Clone)]
 pub struct NextTable(pub(crate) Arc<Inner>, bool, Option<Engine>);
 
@@ -42,16 +41,22 @@ impl fmt::Debug for NextTable {
 }
 
 impl NextTable {
-    /// Reads the first footer for the schema. Other files are checked when scanned.
+    /// A table over local files. Reads the first footer for the schema. Other files are checked when scanned.
     pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
-        let paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
+        Self::open_all(paths.into_iter().map(|path| Location::Path(path.into())).collect()).await
+    }
+
+    /// The same for anything that the session has an object store for.
+    pub async fn open_in(state: &dyn Session, locations: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Self> {
+        Self::open_all(locations.into_iter().map(|location| Location::parse(state, location.as_ref())).collect::<Result<_>>()?).await
+    }
+
+    async fn open_all(places: Vec<Location>) -> Result<Self> {
         let session = default_scandal_session();
-        let opening = tokio::task::spawn_blocking(move || {
-            let (files, roots) = Files::open(paths, &session)?;
-            let first = load_many(&roots[0], &session, &files.objects, 8, |span| files.read(span))?;
-            Ok((Arc::new(files), Directory::from_first(Arc::clone(&first), roots)?, session))
-        });
-        let (files, plan, session) = opening.await.map_err(|error| DataFusionError::External(Box::new(error)))?.map_err(to_df)?;
+        let (files, roots) = Files::open(places, &session).await.map_err(to_df)?;
+        let files = Arc::new(files);
+        let first = files.load(&roots[0], &session).await.map_err(to_df)?;
+        let plan = Directory::from_first(Arc::clone(&first), roots).map_err(to_df)?;
         let schema = Arc::new(session.arrow().to_arrow_schema(plan.dtype()).map_err(to_df)?);
         let columns = plan.is_dense().then(|| vec![OnceLock::new(); schema.fields().len()]);
         // Only a single file shares coordinates with the table. Publish

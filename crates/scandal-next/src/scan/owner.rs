@@ -7,9 +7,8 @@
 //!
 //! What it needs of the core and does not have:
 //!
-//! A bank submits its reads to one device, by name. A host that starts reads by number, where
-//! each scan numbers its objects for itself, gives no bank: its scan has a bank of its own, whose
-//! device is the queue that a step hands to the host.
+//! A bank submits its reads to one device, by name. Here that is the queue that a step hands to
+//! the host by number.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -27,7 +26,6 @@ use vortex_array::ArrayRef;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
-use super::bank::Bank as Shared;
 use super::host::{Batch, Config, Progress, Read, Stats};
 use crate::lattice::Lattice;
 use crate::plan::Span;
@@ -50,8 +48,6 @@ pub(super) struct Owner {
     /// The number by which the host knows each object.
     numbers: Arc<FxHashMap<Source, u32>>,
     notify: Arc<dyn Fn() + Send + Sync>,
-    /// The bank that other scans draw on too, if the host gave one.
-    shared: Option<Arc<Shared>>,
     link: Arc<Link>,
     /// The core's workers that no step has now. A host's workers come and go, these do not.
     seats: Mutex<Vec<Seat>>,
@@ -82,14 +78,12 @@ impl Owner {
         let workers = config.workers.clamp(1, 64);
         let link = Arc::new(Link::new(Estimate { latency_ns: config.link.latency_ns, bytes_per_s: config.link.bytes_per_s }));
         let issued = Arc::new(Mutex::new(VecDeque::new()));
-        let (queue, heard) = (Arc::clone(&issued), Arc::clone(&config.notify));
-        let bank = match &config.bank {
-            Some(shared) => Arc::clone(&shared.budget),
-            None => Arc::new(std::sync::Mutex::new(Bank::new(config.memory, config.reads.max(1), move |reads| {
-                queue.lock().extend(reads);
-                heard();
-            }))),
-        };
+        let (queue, heard, reader) = (Arc::clone(&issued), Arc::clone(&config.notify), Arc::clone(&config.reader));
+        let bank = Arc::new(std::sync::Mutex::new(Bank::new(config.memory, config.reads.max(1), move |reads| {
+            queue.lock().extend(reads);
+            heard();
+            reader();
+        })));
         let core = core::Config { workers, ordered, link: Arc::clone(&link), ..core::Config::default() };
         let mut scan = core::Scan::open(lattice, bank, core);
         #[cfg(feature = "counters")]
@@ -102,7 +96,6 @@ impl Owner {
             scan,
             numbers,
             notify: config.notify,
-            shared: config.bank,
             link,
             seats: Mutex::new((0..workers).rev().map(|id| (id, core::Worker::new(id))).collect()),
             woken: AtomicU64::new(0),
@@ -111,7 +104,6 @@ impl Owner {
             out: Mutex::default(),
             positions,
         });
-        if let Some(shared) = &owner.shared { shared.join(&owner) }
         Ok(owner)
     }
 
@@ -151,17 +143,12 @@ impl Owner {
         Some(seat)
     }
 
-    /// After every call into the core, which may have given back what a scan waits for: this one,
-    /// or any of those that share its bank.
-    fn signal(&self) {
-        match &self.shared {
-            Some(shared) => shared.wake(),
-            None => self.heard(),
-        }
-    }
+    /// Its bank has formed the reads already, unlike the other engines.
+    pub fn next_read(self: &Arc<Self>, now_ns: u64) -> Option<Read> { self.hand(&|| now_ns, 1)?.pop() }
+    pub fn more_reads(&self) -> usize { self.issued.lock().len() }
 
-    /// Whoever waits steps again if the core woke a worker or has output.
-    pub(super) fn heard(&self) {
+    /// After every call into the core. Whoever waits steps again if it woke a worker or has output.
+    fn signal(&self) {
         let woken = self.scan.take_wakes();
         self.woken.fetch_or(woken, Relaxed);
         if self.scan.take_host_wake() || woken != 0 { (self.notify)() }

@@ -12,6 +12,8 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/parallel/async_result.hpp"
 #include "duckdb/parallel/interrupt.hpp"
+#include "duckdb/parallel/task_executor.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
 #include <exception>
@@ -72,7 +74,66 @@ private:
     idx_t io_size;
 };
 
+class ReaderTask final : public BaseExecutorTask {
+public:
+    ReaderTask(TaskExecutor &executor, void *reader_p) : BaseExecutorTask(executor), reader(reader_p) {
+    }
+    ReaderTask(const ReaderTask &) = delete;
+    ReaderTask &operator=(const ReaderTask &) = delete;
+    ~ReaderTask() override {
+        duckdb_reader_free(reader);
+    }
+
+    TaskExecutionResult ExecuteTaskStep() override {
+        return duckdb_reader_step(reader) ? TaskExecutionResult::TASK_NOT_FINISHED
+                                          : TaskExecutionResult::TASK_FINISHED;
+    }
+
+    string TaskType() const override {
+        return "ScandalReader";
+    }
+
+private:
+    void *reader;
+};
+
 } // namespace
+
+extern "C" duckdb_vx_readers duckdb_vx_readers_new(duckdb_client_context client_context, idx_t *threads) {
+    try {
+        auto &context = *reinterpret_cast<ClientContext *>(client_context);
+        *threads = TaskScheduler::GetScheduler(context).NumberOfAsyncThreads();
+        return *threads == 0 ? nullptr
+                             : reinterpret_cast<duckdb_vx_readers>(new TaskExecutor(context, TaskSchedulerType::ASYNC));
+    } catch (...) {
+        *threads = 0;
+        return nullptr;
+    }
+}
+
+extern "C" duckdb_state duckdb_vx_readers_schedule(duckdb_vx_readers readers, void *reader, duckdb_vx_error *error_out) {
+    auto &executor = *reinterpret_cast<TaskExecutor *>(readers);
+    unique_ptr<BaseExecutorTask> task;
+    try {
+        task = make_uniq<ReaderTask>(executor, reader);
+    } catch (...) {
+        duckdb_reader_free(reader);
+    }
+    return TryWrap(error_out, [&] {
+        if (!task) {
+            throw OutOfMemoryException("no memory for a read task");
+        }
+        executor.ScheduleTask(std::move(task));
+    });
+}
+
+extern "C" void duckdb_vx_readers_end(duckdb_vx_readers readers) {
+    reinterpret_cast<TaskExecutor *>(readers)->CancelAndDrain();
+}
+
+extern "C" void duckdb_vx_readers_free(duckdb_vx_readers readers) {
+    delete reinterpret_cast<TaskExecutor *>(readers);
+}
 
 extern "C" duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_context,
                                                const char *path,

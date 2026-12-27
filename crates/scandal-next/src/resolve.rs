@@ -416,13 +416,28 @@ impl Slot {
     }
 
     /// The slot can finish between being pinned and taking its lock here.
-    pub fn issued(&self, span: Span) {
+    pub fn issued(&self, span: Span) -> bool {
         let mut state = self.state.lock();
         state.flying += span.len as usize;
-        if matches!(state.phase, Phase::Done | Phase::Idle) {
+        let late = matches!(state.phase, Phase::Done | Phase::Idle);
+        if late {
             let bytes = span.len as isize;
             self.reads.count(Tally { live: bytes, reserved: bytes, ..Default::default() });
         }
+        late
+    }
+
+    /// A read that [`Self::issued`] told of was not done. True if the bytes have to be queued again.
+    pub fn back(&self, span: Span, late: bool, tally: &mut Tally) -> bool {
+        let mut state = self.state.lock();
+        state.flying -= span.len as usize;
+        let waits = state.inputs.iter().chain(&state.likely).any(|dep| matches!(dep, Dep::Bytes { span: other, here: None, .. } if *other == span));
+        if late || !waits {
+            tally.live -= span.len as isize;
+            tally.reserved -= span.len as isize;
+        }
+        if !waits { tally.gone -= 1 }
+        waits
     }
 
     /// Takes in bytes that it asked for, and wakes its waiters if they were the last.

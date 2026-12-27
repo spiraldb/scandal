@@ -61,7 +61,7 @@ impl Idle {
                 match event.did {
                     Did::Look => idle.look += event.to - event.from,
                     Did::Output => idle.handed += 1,
-                    Did::Work | Did::Read => {}
+                    Did::Work => {}
                     Did::Sleep => {
                         let told = trace.notified.get(trace.notified.partition_point(|at| *at < event.from)).copied().unwrap_or(event.to).min(event.to);
                         let reads = read_in(event.from, told);

@@ -4,7 +4,7 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 #[cfg(feature = "_test-harness")]
 use std::thread::{self, ThreadId};
 use std::time::Instant;
@@ -15,11 +15,10 @@ use scandal::kernel::group_by::PartialMerger;
 use scandal::{FieldOrdinal, ScanSessionExt};
 use scandal::kernel::RowSet;
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
-use scandal::sync::WaitQueue;
 use scandal_next::condition::Advice;
 use scandal_next::plan::{Cell, Directory, Plan, Span};
-use scandal_next::seam::{Object, load_many};
-use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Read, Scan, TopK, Wanted, Worker};
+use scandal_next::seam::{Load, Object};
+use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, TopK, Wanted, Worker};
 use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
 use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
@@ -29,10 +28,11 @@ use vortex::session::VortexSession;
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexExpect, VortexResult, vortex_bail, vortex_err};
 
+use super::readers::{AsyncPool, Demand, Readers, Reading};
 use super::statistics::Summary;
 use crate::duckdb::{DataChunkRef, TableInitInput};
 use crate::native_io::{
-    ClientContextPtr, Device, DuckDbFileSystem, DuckDbReadTask, IoWait, MAX_READ_TASKS, NATIVE_IO_STATS,
+    ClientContextPtr, DuckDbFileSystem, IoWait, NATIVE_IO_STATS,
     Polled, SnapshotReader, Waiting, WorkerWaitState,
 };
 use crate::table_function::{ColumnAggregate, accepts_parallel, bind_output, write_aggregates};
@@ -113,13 +113,13 @@ impl Bound {
         // Both sides of the row-id join use these same file boundaries and handles.
         let file = File { objects, start: Instant::now(), context: ClientContextPtr(context) };
         // Only the schema footer was loaded here. Charge its bytes to the cache.
-        let read = AtomicUsize::new(0);
-        let first = load_many(&roots[0], &session, &file.named(), MAX_READ_TASKS, |span| {
+        let mut read = 0;
+        let first = Load::new(&roots[0], &session, &file.named()).run(|span| {
             if file.interrupted() { vortex_bail!("DuckDB query interrupted") }
-            read.fetch_add(span.len as usize, Relaxed);
+            read += span.len as usize;
             file.fetch(span)
         })?;
-        let weight = read.into_inner().max(1);
+        let weight = read.max(1);
         let mut snapshots = Vec::new();
         for (index, (_, identity)) in file.objects.iter().enumerate() {
             let snapshot = fs.snapshot(ObjectId(u32::try_from(index)?), identity)?
@@ -227,21 +227,16 @@ impl File {
         }).collect()
     }
 
-    fn now(&self) -> u64 {
+    pub(super) fn now(&self) -> u64 {
         u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    fn interrupted(&self) -> bool {
+    pub(super) fn interrupted(&self) -> bool {
         // SAFETY: only called within bind, execution or a DuckDB-owned task.
         unsafe { cpp::duckdb_vx_interrupted(self.context.0) }
     }
 
-    pub(crate) fn read(&self, read: Read) {
-        let result = self.fetch(read.span());
-        read.complete(self.now(), result);
-    }
-
-    fn fetch(&self, span: Span) -> VortexResult<ByteBuffer> {
+    pub(super) fn fetch(&self, span: Span) -> VortexResult<ByteBuffer> {
         let request = ByteRead::Range {
             byte_offset: span.offset, len_bytes: span.len, alignment: Alignment::new(64),
         };
@@ -278,15 +273,9 @@ pub(super) enum Output {
 
 pub(super) struct Host {
     pub output: Output,
-    pub scan: Scan,
-    file: Arc<File>,
-    /// The device of the query, which does the reads of the new engine. It goes after the scan.
-    device: Option<Arc<Device>>,
+    pub reading: Readers,
     snapshots: Arc<[(SnapshotReader, ObjectIdentity)]>,
     validated: OnceLock<VortexResult<()>>,
-    /// Where each worker waits, so that a ring wakes no other.
-    bells: Arc<[WaitQueue]>,
-    remote: bool,
 }
 
 pub(super) struct Local {
@@ -306,54 +295,41 @@ impl Host {
         context: cpp::duckdb_client_context, objects: Vec<(Arc<dyn ObjectReader>, ObjectIdentity)>, snapshots: Arc<[(SnapshotReader, ObjectIdentity)]>,
         remote: bool, output: Output, open: impl FnOnce(Config) -> VortexResult<Scan>, mut config: Config,
     ) -> VortexResult<Self> {
-        let use_device = config.engine != scandal_next::scan::Engine::Present;
         if let Some(budget) = config.session.scan_budget() {
             config.memory = budget.capacity_bytes();
-        } else if use_device {
+        } else if config.engine != scandal_next::scan::Engine::Present {
             // DuckDB does not count what a scan holds. A quarter of its `memory_limit` is left
-            // to the scans of a query until its buffer manager lends them their bytes.
+            // to a scan until its buffer manager lends it the bytes.
             // SAFETY: the context is live during global init.
             let limit = unsafe { cpp::duckdb_vx_memory_limit(context) };
             config.memory = usize::try_from(limit / 4).unwrap_or(usize::MAX);
         }
+        let file = File { objects, start: Instant::now(), context: ClientContextPtr(context) };
+        // Workers read local files themselves, so there are no more reads than workers. Those that
+        // take long go to DuckDB's async threads, if it has any.
+        config.reads = config.workers.max(1);
+        let mut pool = None;
         if remote {
             config.link = LinkEstimate::OBJECT_STORE;
+            // SAFETY: DuckDB destroys the global state that holds this host before it releases the context.
+            if let Some((tasks, threads)) = unsafe { AsyncPool::new(context) } {
+                pool = Some(tasks);
+                config.reads = threads;
+            }
         }
-        let file = Arc::new(File { objects, start: Instant::now(), context: ClientContextPtr(context) });
-        // This limits bank slots. Only the present engine hands reads to step.
-        config.reads = if remote { MAX_READ_TASKS } else { config.workers };
         config.objects = file.named();
-        let mut device = None;
-        if use_device {
-            // Idle workers read local files themselves. More readers have to earn their
-            // place, or they take the cores of the workers. Nobody else reads a remote file.
-            let cursor = config.engine == scandal_next::scan::Engine::Cursor;
-            let readers = if cursor && !remote { 1 } else { config.reads.max(1) };
-            let query = super::files::Query::current(context).map(super::files::Query::key);
-            // SAFETY: DuckDB destroys the global state that holds this host, and with it the
-            // device, before it releases the context of the query.
-            let of_query = unsafe { Device::of_query(query, context, config.session.clone(), config.reads.max(1), readers, config.memory) }?;
-            config.bank = Some(of_query.bank());
-            config.objects = snapshots.iter().map(|(snapshot, identity)| Object {
-                name: identity.location.as_bytes().to_vec(),
-                revision: snapshot.revision(),
-            }).collect();
-            device = Some(of_query);
-        }
-        let bells: Arc<[WaitQueue]> = (0..config.workers.max(1)).map(|_| WaitQueue::new()).collect();
-        let (all, one) = (bells.clone(), bells.clone());
-        config.notify = Arc::new(move || for bell in all.iter() { bell.notify_all(); });
+        let demand = Arc::new(Demand::new(config.workers.max(1), pool.is_some()));
+        let (all, one, more) = (demand.clone(), demand.clone(), demand.clone());
+        config.notify = Arc::new(move || for bell in &all.bells { bell.notify_all(); });
         // DuckDB runs a task again after each interrupt, until the pipeline ends for all.
-        config.ring = Some(Arc::new(move |seat| { one[seat].notify_all(); }));
-        Ok(Self { scan: open(config)?, output, file, device, bells, remote, snapshots, validated: OnceLock::new() })
+        config.ring = Some(Arc::new(move |seat| { one.bells[seat].notify_all(); }));
+        config.reader = Arc::new(move || more.rose());
+        Ok(Self { reading: Readers::new(Reading::new(open(config)?, file, demand, pool)), output, snapshots, validated: OnceLock::new() })
     }
-
-    /// The clock of the query's device, which every scan of its bank steps on.
-    fn now(&self) -> u64 { self.device.as_ref().map_or_else(|| self.file.now(), |device| device.now()) }
 
     pub fn local(&self) -> Local {
         Local {
-            worker: self.scan.worker(),
+            worker: self.reading.scan.worker(),
             reducing: false,
             wait: WorkerWaitState::default(),
             #[cfg(feature = "_test-harness")]
@@ -397,19 +373,21 @@ impl Host {
             NATIVE_IO_STATS.next_migrations.fetch_add(1, Relaxed);
         }
         drop(local.wait.withdraw());
-        let bell = &self.bells[local.worker.seat()];
+        let Reading { scan, file, demand, .. } = &**self.reading;
+        let bell = &demand.bells[local.worker.seat()];
         loop {
-            if self.file.interrupted() {
-                self.scan.cancel(vortex_err!("DuckDB query interrupted"));
+            if file.interrupted() {
+                scan.cancel(vortex_err!("DuckDB query interrupted"));
             }
             let epoch = bell.epoch();
-            let capacity = if self.remote { MAX_READ_TASKS } else { 1 };
-            match local.worker.step(|| self.now(), capacity) {
+            let progress = local.worker.step(|| file.now(), 0);
+            self.reading.keep_reading();
+            match progress {
                 Err(error) => return Polled::Ready(Some(Err(error))),
                 Ok(Progress::Done) => {
                     let result = self.validated.get_or_init(|| {
                         self.snapshots.iter().try_for_each(|(snapshot, _)| snapshot.validate())
-                            .inspect_err(|e| self.scan.cancel(e.clone()))
+                            .inspect_err(|e| scan.cancel(e.clone()))
                     });
                     return Polled::Ready(result.as_ref().err().cloned().map(Err))
                 }
@@ -434,30 +412,15 @@ impl Host {
                     }
                     return Polled::Ready(Some(Ok(batch.array)));
                 }
-                Ok(Progress::Continue) => {}
                 Ok(Progress::Idle) => {
-                    if self.device.as_ref().is_some_and(|device| device.try_read()) {
-                        continue;
-                    }
+                    // Without anything else to do it reads, unless tasks do and it can leave its thread.
+                    let leaves = self.reading.has_tasks() && matches!(waiting, Waiting::Park(_));
+                    if !leaves && self.reading.read_one() { continue }
                     if local.wait.wait(bell.waiter_at(epoch), waiting) {
                         return Polled::Blocked(IoWait::Parked);
                     }
                 }
-                Ok(Progress::Reads(reads)) if self.remote => {
-                    let tasks = reads.into_iter()
-                        .map(|read| DuckDbReadTask::next(self.file.clone(), read))
-                        .collect();
-                    NATIVE_IO_STATS.blocked_on_reads.fetch_add(1, Relaxed);
-                    return Polled::Blocked(IoWait::Reads(tasks));
-                }
-                Ok(Progress::Reads(reads)) => {
-                    if cfg!(any(test, feature = "_test-harness")) {
-                        NATIVE_IO_STATS.inline_reads.fetch_add(reads.len() as u64, Relaxed);
-                    }
-                    for read in reads {
-                        self.file.read(read);
-                    }
-                }
+                Ok(Progress::Continue | Progress::Reads(_)) => if !self.reading.has_tasks() { self.reading.read_one(); }
             }
         }
     }

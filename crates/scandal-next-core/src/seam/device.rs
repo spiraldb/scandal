@@ -65,8 +65,6 @@ impl<K: Kinds> Read<K> {
         let started = now.max(self.issued);
         Taken { read: self, started }
     }
-    /// False once nobody waits for the bytes. A reader drops such a read instead of taking it.
-    pub fn wanted(&self) -> bool { self.origin.as_ref().is_some_and(|route| route.wanted()) }
     pub fn span(&self) -> &Span { &self.span }
     pub fn name(&self) -> Name<'_> {
         let (object,revision) = self.file.bytes.split_at(self.file.split);
@@ -146,7 +144,6 @@ pub(crate) struct Reply<K: Kinds> {
 
 pub(crate) trait Route<K: Kinds>: Send + Sync {
     fn land(self: Arc<Self>, replies: Vec<Reply<K>>);
-    fn wanted(&self) -> bool { true }
     fn ask(self: Arc<Self>, _now: u64) -> Vec<Read<K>> { vec![] }
 }
 

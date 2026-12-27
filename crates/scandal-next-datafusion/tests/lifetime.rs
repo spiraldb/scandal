@@ -103,10 +103,9 @@ fn a_scan_can_move_to_another_runtime() {
     assert_eq!(second.block_on(drain(&mut stream)).unwrap(), 70_000);
 }
 
-/// A runtime that has shut down drops what it is given to run, with the reads of an engine that reads
-/// there. The scan then fails. One that reads elsewhere goes on. Neither hangs or loses rows silently.
+/// A runtime that has shut down drops what it is given to run. Whoever polls next elsewhere reads instead.
 #[test]
-fn a_read_that_never_runs_is_a_failure() {
+fn a_reader_that_never_runs_is_replaced() {
     let dir = TempDir::new().unwrap();
     let path = write(dir.path(), (0..70_000).collect(), 70_000);
     let (first, second) = (runtime(), runtime());
@@ -121,7 +120,7 @@ fn a_read_that_never_runs_is_a_failure() {
             None => drain(&mut stream).await,
         }
     });
-    assert!(end.is_err() || matches!(end, Ok(70_000)), "{end:?}");
+    assert!(matches!(end, Ok(70_000)), "{end:?}");
 }
 
 /// The sort knows `100 / b < 100` after the ones, and only the filter below it knows that `b` is not zero.

@@ -50,8 +50,6 @@ use scandal::operator::scan::InlineExecutor;
 use scandal::operator::scan::ScanWorker;
 use scandal::operator::scan::ScanWorkerProgress;
 use scandal::sync::{WaitRegistration, Waiter};
-use scandal_next::scan::Read;
-use crate::table_scan::NextFile;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
 use vortex::array::buffer::BufferHandle;
@@ -64,7 +62,6 @@ use vortex::error::vortex_err;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
-pub(crate) use self::file_system::device::Device;
 pub(crate) use self::file_system::{ClientContextPtr, DuckDbFileSystem, LocalFileIdentity, SnapshotReader};
 use crate::cpp;
 use crate::scan_v3::is_remote_path;
@@ -77,7 +74,7 @@ enum DrainOutcome<T> {
 }
 
 /// How many reads one blocked scan hands DuckDB at most.
-pub(crate) const MAX_READ_TASKS: usize = 64;
+const MAX_READ_TASKS: usize = 64;
 
 /// Maximum number of additional formable reads a remote `DuckDbReadTask` drains after its own.
 const MAX_CHAINED_READS: usize = 4;
@@ -623,7 +620,7 @@ impl DuckDbIo {
         let origin = thread::current().id();
         reads
             .map(|read| DuckDbReadTask {
-                read: Some(TaskRead::Scheduled(self.clone(), read)),
+                read: Some((self.clone(), read)),
                 origin,
             })
             .collect()
@@ -701,45 +698,27 @@ impl DuckDbIo {
     }
 }
 
-enum TaskRead {
-    Scheduled(DuckDbIo, (PhysicalRead, ReadCompletion)),
-    Next(Arc<NextFile>, Read),
-}
-
-/// DuckDB owns this read until it runs or discards the task. Dropping either
-/// kind of unexecuted read settles it as an error.
+/// DuckDB owns this read until it runs or discards the task. Dropping an
+/// unexecuted read settles it as an error.
 pub struct DuckDbReadTask {
-    read: Option<TaskRead>,
+    read: Option<(DuckDbIo, (PhysicalRead, ReadCompletion))>,
     origin: ThreadId,
 }
 
 impl DuckDbReadTask {
-    pub(crate) fn next(file: Arc<NextFile>, read: Read) -> Self {
-        Self { read: Some(TaskRead::Next(file, read)), origin: thread::current().id() }
-    }
-
     pub fn io_size(&self) -> u64 {
-        match &self.read {
-            Some(TaskRead::Scheduled(_, (read, _))) => read.read.len() as u64,
-            Some(TaskRead::Next(_, read)) => u64::from(read.span().len),
-            None => 0,
-        }
+        self.read.as_ref().map_or(0, |(_, (read, _))| read.read.len() as u64)
     }
 
     pub fn execute(&mut self) {
-        let Some(read) = self.read.take() else { return };
+        let Some((io, read)) = self.read.take() else { return };
         if thread::current().id() != self.origin {
             NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Ordering::Relaxed);
         }
-        match read {
-            TaskRead::Next(file, read) => file.read(read),
-            TaskRead::Scheduled(io, read) => {
-                io.perform(read);
-                for _ in 0..MAX_CHAINED_READS {
-                    if !io.perform_next() {
-                        break;
-                    }
-                }
+        io.perform(read);
+        for _ in 0..MAX_CHAINED_READS {
+            if !io.perform_next() {
+                break;
             }
         }
     }

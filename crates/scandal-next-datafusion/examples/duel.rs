@@ -21,13 +21,17 @@ mod record;
 mod same;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::common::Result;
 use datafusion::execution::SessionStateBuilder;
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
+use object_store::local::LocalFileSystem;
+use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use parking_lot::Mutex;
 use scandal_next::scan::Engine;
 use scandal_next_datafusion::{NextExec, NextTable, trace};
@@ -57,6 +61,8 @@ fn args() -> Args {
     args
 }
 
+type Slow = ThrottledStore<LocalFileSystem>;
+
 /// What the kernel has counted for the process: time in it and outside of it, sleeps, switches forced on a
 /// thread, and pages mapped at first touch.
 #[derive(Default, Clone, Copy)]
@@ -81,12 +87,17 @@ fn leaves(plan: &Arc<dyn ExecutionPlan>, out: &mut Vec<Arc<dyn ExecutionPlan>>) 
 }
 
 /// The one of the leaves that the case is about, and the whole plan.
-async fn plan(case: &Case, workers: usize) -> Result<(SessionContext, Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
+async fn plan(case: &Case, workers: usize, slow: Option<&Arc<Slow>>) -> Result<(SessionContext, Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>)> {
     let config = SessionConfig::new().with_target_partitions(workers);
     let state = scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_config(config).with_default_features());
     let ctx = SessionContext::new_with_state(state.build());
+    if let Some(slow) = slow { ctx.register_object_store(ObjectStoreUrl::parse("slow://disk")?.as_ref(), slow.clone()); }
     for (name, paths) in case.tables() {
-        ctx.register_table(name, Arc::new(NextTable::open(paths).await?.with_engine(Engine::Present)))?;
+        let table = match slow {
+            Some(_) => NextTable::open_in(&ctx.state(), paths.iter().map(|path| format!("slow://disk{}", path.display()))).await?,
+            None => NextTable::open(paths).await?,
+        };
+        ctx.register_table(name, Arc::new(table.with_engine(Engine::Present)))?;
     }
     let plan = ctx.sql(case.sql).await?.create_physical_plan().await?;
     let mut found = vec![];
@@ -183,7 +194,9 @@ fn median(samples: &[Sample], of: impl Fn(&Sample) -> u64) -> u64 {
 }
 
 async fn duel(case: &Case, args: &Args) -> Result<()> {
-    let (ctx, leaf, whole) = plan(case, args.workers).await?;
+    // A case with a delay reads from an object store that has it.
+    let slow = (case.delay_ns > 0 && !args.record).then(|| Arc::new(Slow::new(LocalFileSystem::new(), ThrottleConfig::default())));
+    let (ctx, leaf, whole) = plan(case, args.workers, slow.as_ref()).await?;
     let next = leaf.downcast_ref::<NextExec>().unwrap();
     if args.plan { println!("{}\n{}\n{}", case.name, DisplayableExecutionPlan::new(whole.as_ref()).indent(false), DisplayableExecutionPlan::new(leaf.as_ref()).indent(true)) }
     let mut tips = advice::pin(advice::capture(&ctx, whole, next).await?, case.name)?;
@@ -195,7 +208,7 @@ async fn duel(case: &Case, args: &Args) -> Result<()> {
     }
     if args.capture { for tip in &tips { println!("{} after {} filter {}: {:.300}", case.name, tip.after, tip.filter, tip.expr.to_string()) } }
     if args.record { return record::record(case, next, &tips) }
-    trace::delay_reads(case.delay_ns);
+    if let Some(slow) = &slow { slow.config_mut(|config| config.wait_get_per_call = Duration::from_nanos(case.delay_ns)) }
     let arms = [Engine::Present, Engine::Owner, Engine::Cursor];
     let mut samples = [vec![], vec![], vec![]];
     if args.rounds == 0 {
@@ -227,7 +240,6 @@ async fn duel(case: &Case, args: &Args) -> Result<()> {
         answers.push(run(case, next, &tips, engine, Mode::Check, &ctx).await?.answer);
         idle::print(case.name, ["first", "core", "cursor"][arm], args.workers, &samples[arm], heap, ideal.as_ref());
     }
-    trace::delay_reads(0);
     assert!(answers.iter().all(|a| a == &answers[0]),"{} DIFFERS {answers:?}",case.name);
     Ok(())
 }

@@ -30,9 +30,6 @@ use crate::DuckDbAllocator;
 use crate::cpp;
 use crate::duckdb::check_vx_error;
 
-#[path = "../device.rs"]
-pub(crate) mod device;
-
 /// The most exclusive non-local handles a query keeps open between reads.
 const MAX_IDLE_FILES: usize = 2048;
 const LOCAL_SHARDS: usize = 64;
@@ -77,13 +74,6 @@ pub(crate) struct LocalFileIdentity {
     pub(crate) mtime_us: i64,
     pub(crate) dev: u64,
     pub(crate) ino: u64,
-}
-
-impl LocalFileIdentity {
-    /// As the device compares it with the file that it opens by name.
-    pub(crate) fn revision(&self) -> Vec<u8> {
-        [self.dev.to_le_bytes(), self.ino.to_le_bytes(), self.len.to_le_bytes(), self.mtime_us.to_le_bytes()].concat()
-    }
 }
 
 #[derive(Default)]
@@ -454,17 +444,6 @@ impl SnapshotReader {
             vortex_bail!("object changed since bind: {}", reader.identity.location)
         }
         Ok(())
-    }
-
-    /// What a device that opens the file by name must find: the state of a local file, or the
-    /// tag of an object. Empty if the bind saw neither, and the device keeps to its first handle.
-    pub(crate) fn revision(&self) -> Vec<u8> {
-        match self {
-            Self::Pinned(_, revision) => revision.map(|id| id.revision()).unwrap_or_default(),
-            Self::Version(_, _, revision, _) => {
-                revision.validators().and_then(|v| v.etag()).unwrap_or_default().as_bytes().to_vec()
-            }
-        }
     }
 
     /// # Safety

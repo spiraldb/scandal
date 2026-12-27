@@ -21,7 +21,7 @@ pub(super) type Shared = (Arc<dyn AnyCell>,Mutex<Option<plan::Value>>);
 /// What a take can see. It collects the spans it lacks, and the take runs again when they are there.
 pub(crate) struct Arrived<'a> {
     read:&'a Read<'a>, ctx:&'a ExecutionCtx, shared:&'a [Arc<Shared>],
-    cells:RefCell<Vec<(Arc<dyn AnyCell>,plan::Value)>>, pub missing:RefCell<Vec<Span>>,
+    pub cells:RefCell<Vec<(Arc<dyn AnyCell>,plan::Value)>>, pub missing:RefCell<Vec<Span>>,
 }
 
 impl<'a> Arrived<'a> {

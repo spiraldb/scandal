@@ -160,5 +160,6 @@ fn a_read_may_be_dropped_by_a_panic() {
     let panic = catch_unwind(AssertUnwindSafe(|| { let _reads = reads; panic!("the device") })).unwrap_err();
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"the device"));
     armed.store(false, SeqCst);
-    assert!(error(&scan).unwrap().contains("was dropped"));
+    // It is wanted again.
+    assert_eq!(scan.reads(1).len(), 1);
 }

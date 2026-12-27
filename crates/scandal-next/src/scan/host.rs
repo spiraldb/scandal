@@ -9,12 +9,11 @@ use scandal_next_core::seam as core;
 use vortex_array::ArrayRef;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexError, VortexResult, vortex_ensure};
+use vortex_error::{VortexError, VortexResult};
 use vortex_session::VortexSession;
 
-use super::bank::Bank;
 use super::owner::Owner;
-use crate::lattice::{Lattice,cursor::device::{Cancel,Drive}};
+use crate::lattice::{Lattice,cursor::device::{self,Drive,Outside}};
 use crossbeam_queue::SegQueue;
 use super::{Present, PresentWorker};
 use crate::condition::Advice;
@@ -96,11 +95,9 @@ pub struct Config {
     pub workers: usize,
     /// Maximum rows in a cursor projection handed to the host.
     pub batch_rows: usize,
-    /// How many reads the host has under way at a time.
+    /// The most reads that the host can have under way at a time. How many there are is up to the
+    /// scan ([`Scan::more_reads`]).
     pub reads: usize,
-    /// The bank that the scan shares with others, on the new engine. With one, `memory` and
-    /// `reads` are the bank's, its device does the reads, and no step returns any.
-    pub bank: Option<Arc<Bank>>,
     /// The objects that spans number from 0, as a device knows them. The new engine reads by
     /// name and gives the host the number back; the present engine does not look at them.
     pub objects: Vec<Object>,
@@ -119,6 +116,9 @@ pub struct Config {
     /// The same for the one worker with this [`Worker::seat`], if a worker that saw [`Progress::Idle`]
     /// always steps again once it is called. Without it everyone is notified.
     pub ring: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    /// There are more reads to have than [`Scan::more_reads`] said, or [`Scan::next_read`] when it
+    /// had none. It is called like `notify`, and must not call back in either.
+    pub reader: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Config {
@@ -133,7 +133,6 @@ impl Config {
             workers: 1,
             batch_rows: usize::MAX,
             reads: 8,
-            bank: None,
             objects: vec![],
             memory: 1 << 30,
             lookahead: Lookahead::Adaptive,
@@ -141,6 +140,7 @@ impl Config {
             resident: None,
             notify: Arc::new(|| {}),
             ring: None,
+            reader: Arc::new(|| {}),
         }
     }
 }
@@ -165,7 +165,7 @@ pub enum Lookahead {
 
 pub enum Progress {
     Output(Batch),
-    /// To be done now, by anyone. Includes neighbours of the most urgent request.
+    /// What [`Scan::next_read`] had for a caller of [`Worker::step`] that can start reads itself.
     Reads(Vec<Read>),
     /// Did something. Call again.
     Continue,
@@ -199,10 +199,10 @@ impl Batch {
     }
 }
 
-/// One physical read, which the host has to do. It may cover several needs. Dropping it instead of
-/// completing it is the same as an error, so that nobody waits for it. Either may call
-/// [`Config::notify`], so not under a lock that this takes.
-#[must_use = "a read that is dropped has failed"]
+/// One physical read, which the host starts now. It may cover several needs. Dropped instead of
+/// completed, it was not done, and what it was to bring can be read again. A host that cannot read
+/// completes it with the error. Either may call back, so not under a lock that this takes.
+#[must_use = "a read that is dropped has to be asked for again"]
 pub struct Read {
     span: Span,
     of: Option<Of>,
@@ -212,10 +212,12 @@ pub struct Read {
 enum Of {
     Present(Flight, WeakHandle),
     Owner(core::Taken<recipes::Engine>, Arc<Owner>),
+    Cursor(device::Flight),
 }
 
 impl Read {
     pub(super) fn present(flight: Flight, scan: WeakHandle) -> Self { Self { span: flight.span, of: Some(Of::Present(flight, scan)) } }
+    fn cursor(flight: device::Flight) -> Self { Self { span: flight.span(), of: Some(Of::Cursor(flight)) } }
     pub(super) fn owner(span: Span, read: core::Taken<recipes::Engine>, scan: Arc<Owner>) -> Self { Self { span, of: Some(Of::Owner(read, scan)) } }
 
     pub fn span(&self) -> Span { self.span }
@@ -233,6 +235,7 @@ impl Read {
         match self.of.take() {
             Some(Of::Present(flight, scan)) => { scan.enter(|shared| shared.complete(flight, now_ns, result)); }
             Some(Of::Owner(read, scan)) => scan.complete(read, now_ns, result),
+            Some(Of::Cursor(read)) => read.land(now_ns, result),
             None => {}
         }
     }
@@ -241,11 +244,8 @@ impl Read {
 impl Drop for Read {
     fn drop(&mut self) {
         match self.of.take() {
-            Some(Of::Present(flight, scan)) => {
-                // Vortex may be set to panic wherever a message is made, and this may be a panic already.
-                let error = VortexError::external(format!("a read of {:?} was dropped", self.span));
-                scan.enter(|shared| shared.complete(flight, 0, Err(error)));
-            }
+            Some(Of::Present(flight, scan)) => { scan.enter(|shared| shared.back(flight)); }
+            Some(Of::Cursor(read)) => read.back(),
             Some(Of::Owner(read, scan)) => scan.dropped(read),
             None => {}
         }
@@ -300,7 +300,7 @@ pub struct Scan(Side);
 enum Side {
     Present(Present),
     Owner(Arc<Owner>),
-    Cursor(Arc<SegQueue<(usize,Box<Drive>)>>,Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>),
+    Cursor(Arc<SegQueue<(usize,Box<Drive>)>>,Arc<dyn Outside>),
 }
 
 /// The right of one thread at a time to work on a scan. Workers come and go while it runs. A worker
@@ -311,7 +311,7 @@ pub struct Worker(Hand);
 enum Hand {
     Present(PresentWorker),
     Owner(Arc<Owner>),
-    Cursor(Option<(usize,Box<Drive>)>,Arc<SegQueue<(usize,Box<Drive>)>>),
+    Cursor(Option<(usize,Box<Drive>)>,Arc<SegQueue<(usize,Box<Drive>)>>,Arc<dyn Outside>),
 }
 
 impl Scan {
@@ -346,12 +346,11 @@ impl Scan {
                 report(reason);
                 return Ok(Self(Side::Owner(Owner::open(lattice, ordered, positions, config)?)))
             }
-            vortex_ensure!(config.bank.is_some(), "cursor needs a device bank");
             lattice.batch = config.batch_rows.max(1) as u64;
             let notify = config.notify.clone();
             let ring = config.ring.take().unwrap_or_else(|| Arc::new(move |_| notify()));
-            let (workers, cancel, stats) = lattice.drive(config, ordered, move |seat| ring(seat))?;
-            return Ok(Self(Side::Cursor(Arc::new(workers), cancel, stats)))
+            let (workers, outside) = lattice.drive(config, ordered, move |seat| ring(seat))?;
+            return Ok(Self(Side::Cursor(Arc::new(workers), outside)))
         }
         Ok(Self(Side::Owner(Owner::open(lattice, ordered, positions, config)?)))
     }
@@ -360,9 +359,34 @@ impl Scan {
     pub fn worker(&self) -> Worker {
         Worker(match &self.0 {
             Side::Present(scan) => Hand::Present(scan.worker()),
-            Side::Cursor(seats,..) => Hand::Cursor(Some(seats.pop().expect("more partitions than seats")),seats.clone()),
+            Side::Cursor(seats,outside) => Hand::Cursor(Some(seats.pop().expect("more partitions than seats")),seats.clone(),outside.clone()),
             Side::Owner(scan) => Hand::Owner(Arc::clone(scan)),
         })
+    }
+
+    /// The host can start a read at this moment. This is where one is formed: from all that is
+    /// wanted now, with its neighbours, at the size that the link is worth. None if no more reads
+    /// should be under way than there are, or nothing is wanted. [`Config::reader`] is called once
+    /// there is one again. The time is on the clock of [`Worker::step`].
+    ///
+    /// A host asks after every step and every landing, or keeps [`Self::more_reads`] askers going.
+    pub fn next_read(&self, now_ns: u64) -> Option<Read> {
+        match &self.0 {
+            Side::Present(scan) => scan.next_read(now_ns),
+            Side::Cursor(_,outside) => outside.next_read(now_ns).map(Read::cursor),
+            Side::Owner(scan) => scan.next_read(now_ns),
+        }
+    }
+
+    /// How many more reads the scan would hand out now. It is a count, and nothing is set aside
+    /// for it. [`Config::reader`] is called once it is greater than what was last told, less the
+    /// reads taken since.
+    pub fn more_reads(&self) -> usize {
+        match &self.0 {
+            Side::Present(scan) => scan.more_reads(),
+            Side::Cursor(_,outside) => outside.more_reads(),
+            Side::Owner(scan) => scan.more_reads(),
+        }
     }
 
     /// Ends the scan for all workers, which get this error from now on, unless it has failed before. For
@@ -370,7 +394,7 @@ impl Scan {
     pub fn cancel(&self, error: VortexError) {
         match &self.0 {
             Side::Present(scan) => scan.cancel(error),
-            Side::Cursor(_,cancel,_) => cancel(error),
+            Side::Cursor(_,outside) => outside.cancel(error),
             Side::Owner(scan) => scan.cancel(error),
         }
     }
@@ -378,9 +402,15 @@ impl Scan {
     pub fn stats(&self) -> Stats {
         match &self.0 {
             Side::Present(scan) => scan.stats(),
-            Side::Cursor(_,_,stats) => stats(),
+            Side::Cursor(_,outside) => outside.stats(),
             Side::Owner(scan) => scan.stats(),
         }
+    }
+
+    /// Memory that a cursor holds.
+    #[cfg(test)]
+    pub(crate) fn drawn(&self) -> usize {
+        match &self.0 { Side::Cursor(_,outside) => outside.drawn(), _ => unreachable!("only of a cursor") }
     }
 
     #[cfg(test)]
@@ -401,7 +431,7 @@ impl Drop for Scan {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if let Hand::Cursor(step,seats) = &mut self.0 { seats.push(step.take().unwrap()) }
+        if let Hand::Cursor(step,seats,_) = &mut self.0 { seats.push(step.take().unwrap()) }
     }
 }
 
@@ -409,13 +439,13 @@ impl Worker {
     /// Whom [`Config::ring`] means. Only the cursor engine rings one worker.
     pub fn seat(&self) -> usize {
         match &self.0 {
-            Hand::Cursor(step,_) => step.as_ref().unwrap().0,
+            Hand::Cursor(step,..) => step.as_ref().unwrap().0,
             _ => 0,
         }
     }
 
-    /// Does one piece of work, which is never more than one batch. Reads are only returned up to
-    /// `max_reads`, which says how many this caller can start now. After an error, and after `Done`,
+    /// Does one piece of work, which is never more than one batch. With `max_reads` it asks for
+    /// reads before and after that, for a caller that can start so many now. After an error, and after `Done`,
     /// every call of every worker returns the same.
     ///
     /// The clock is read before and after work, to learn how fast this machine gets through bytes and
@@ -423,7 +453,14 @@ impl Worker {
     pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
         match &mut self.0 {
             Hand::Present(worker) => worker.step(now_ns, max_reads),
-            Hand::Cursor(step,_) => step.as_mut().unwrap().1(&now_ns),
+            Hand::Cursor(step,_,outside) => {
+                let read = || if max_reads == 0 { None } else { outside.next_read(now_ns()).map(|read| Progress::Reads(vec![Read::cursor(read)])) };
+                if let Some(read) = read() { return Ok(read) }
+                match step.as_mut().unwrap().1(&now_ns)? {
+                    Progress::Idle => Ok(read().unwrap_or(Progress::Idle)),
+                    progress => Ok(progress),
+                }
+            }
             Hand::Owner(scan) => scan.step(&now_ns, max_reads),
         }
     }

@@ -5,6 +5,7 @@
 
 mod files;
 mod next;
+mod readers;
 mod statistics;
 
 use std::sync::Arc;
@@ -48,7 +49,8 @@ use scandal::plan::{Emit, PartitionSequence, Plan, RowRestriction};
 use vortex::session::VortexSession;
 
 use self::files::BoundFiles;
-pub(crate) use self::next::{File as NextFile, PlanCache};
+pub(crate) use self::next::PlanCache;
+pub(crate) use self::readers::Reader;
 #[cfg(feature = "_extension")]
 pub use self::files::file_spec;
 pub(crate) use self::files::{FooterBinding, FooterVersion, LastFooter, cacheable_local_version};
@@ -192,7 +194,7 @@ impl TableGlobalState {
     pub(crate) fn cancel(&self) {
         match &self.engine {
             Engine::Metadata(_) => {}
-            Engine::Next(host) => host.scan.cancel(vortex_err!("DuckDB scan failed")),
+            Engine::Next(host) => host.reading.scan.cancel(vortex_err!("DuckDB scan failed")),
             Engine::Legacy { scan, .. } => scan.cancel(),
         }
     }
@@ -563,7 +565,7 @@ pub(crate) fn table_scan_scan(
             match &host.output {
                 next::Output::Scalar(state) => host.reduce(state, worker, waiting, chunk, local.output.ctx.as_mut().vortex_expect("aggregate context")),
                 next::Output::Rows(slot) => local.output.export(global, chunk, *slot, || host.next(worker, waiting, &global.session)),
-            }.inspect_err(|error| host.scan.cancel(error.clone()))
+            }.inspect_err(|error| host.reading.scan.cancel(error.clone()))
         }
         _ => vortex_bail!("DuckDB local worker does not belong to this scan"),
     }?;

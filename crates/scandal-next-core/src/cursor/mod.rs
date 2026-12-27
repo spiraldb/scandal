@@ -160,8 +160,8 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         }
     }
 
-    /// Whether anybody still waits for what a queued read would bring.
-    pub(super) fn ended(&self) -> bool { self.end.load(Acquire) != 0 }
+    /// Whether it finished or was cancelled. Nobody wants a read any more.
+    pub fn ended(&self) -> bool { self.end.load(Acquire) != 0 }
 
     /// Of a scan that has finished there is nothing left to cancel.
     pub fn cancel(&self) {
@@ -244,3 +244,7 @@ mod tests;
 
 mod reads;
 pub use reads::{Await,Input};
+mod ask;
+pub use ask::Ask;
+mod memory;
+pub use memory::Memory;

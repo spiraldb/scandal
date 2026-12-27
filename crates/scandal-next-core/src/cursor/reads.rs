@@ -1,8 +1,7 @@
 //! Byte slots hold their subscribers through the gap between two CPU turns.
-//! Only the issuer visits the device gate. A landing has the slots themselves.
+//! A landing has the slots themselves.
 use super::{Cursor, Slot, DONE, AtomicUsize};
-use crate::seam::{Buffer, Kinds, Name, Read, Reply, Route, Span};
-use crate::{Bank, Budget, Link};
+use crate::seam::Kinds;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, AcqRel};
@@ -62,66 +61,5 @@ impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> crate::Worker<A
         scan.run(id,|op,r,s,push| take(op,r,s,push,
             &|next,i,inputs,start| scan.after(next,i,inputs,start),
             &|next,i,gate| scan.after(Some(next),i,&[gate],|_|{})),last)
-    }
-}
-
-/// Where a read lands, and whether its scan still goes on.
-struct Landing<L,W>(L,W);
-
-impl<K: Kinds, L: Fn(Reply<K>) + Send + Sync, W: Fn() -> bool + Send + Sync> Route<K> for Landing<L,W> {
-    fn land(self: Arc<Self>, replies: Vec<Reply<K>>) {
-        for reply in replies { (self.0)(reply) }
-    }
-    fn wanted(&self) -> bool { (self.1)() }
-}
-
-impl<K: Kinds> Bank<K> {
-    /// The bank grants issue slots under its gate. A landing needs only the balance.
-    pub fn cursor_slots(&self) -> usize { self.slots() }
-
-    /// Reserve and issue together. Recheck after registering the
-    /// doorbell since landings need no bank lock.
-    pub fn issue_cursors<'a,T: Send + Sync + 'static,S: Send + 'static>(bank: &Budget<K>, scan:&Arc<Cursor<T,S,K>>, mut reads: Vec<(Name<'a>, Range<u64>, Vec<Input<K::Bytes>>)>,
-        now:u64, link:Arc<Link>, wake:&Arc<dyn Fn()+Send+Sync>, parked:&std::sync::atomic::AtomicBool,
-        issuing:impl FnOnce(usize,u64)->u64,
-        returned:impl Fn(u64) + Send + Sync + 'static)
-        -> Vec<(Name<'a>, Range<u64>, Vec<Input<K::Bytes>>)> {
-        let (balance,n) = {
-            let b = crate::engine::lock(bank);
-            if b.full() {
-                parked.store(true, std::sync::atomic::Ordering::Release);
-                b.on_release(wake);
-                if b.full() { return reads }
-                parked.store(false, std::sync::atomic::Ordering::Release);
-            }
-            let n = reads.len().min(b.slots()-b.taken());
-            b.balance.issued.fetch_add(n,AcqRel);
-            (b.balance.clone(),n)
-        };
-        let rest = reads.split_off(n);
-        let first = issuing(n,reads.iter().map(|(_,r,_)|r.end-r.start).sum());
-        let returned = Arc::new(returned);
-        let mut jobs = Vec::with_capacity(reads.len());
-        for (i, (name, bytes, slots)) in reads.into_iter().enumerate() {
-            let span = Span::new(name.source(), bytes);
-            let (balance, link, returned) = (balance.clone(), link.clone(), returned.clone());
-            let (waiting, scan) = (scan.clone(), scan.clone());
-            let route = Landing(move |reply: Reply<K>| {
-                let n = reply.span.len();
-                link.land(n, reply.issued, reply.started, reply.now);
-                balance.issued.fetch_sub(1,AcqRel);
-                balance.released();
-                let bytes = match reply.result { Ok(bytes) => bytes, Err(e) => { scan.fail(e); return returned(n) } };
-                for slot in &slots {
-                    let offset = reply.span.bytes.start;
-                    let cut = (slot.rows.start-offset) as usize..(slot.rows.end-offset) as usize;
-                    slot.land(bytes.slice(cut), |resume| resume());
-                }
-                returned(n);
-            }, move || !waiting.ended());
-            jobs.push(Read::issue(span, name.into(), now, first+i as u64, Arc::new(route)));
-        }
-        Bank::submit(bank, jobs);
-        rest
     }
 }
