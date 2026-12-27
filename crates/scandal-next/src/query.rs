@@ -90,7 +90,7 @@ impl BoundQuery {
                 let prune = !query.filter.as_ref().is_some_and(crate::condition::may_fail);
                 let (order, cut) = crate::execution::topn::Order::bind(request, root, prune)?;
                 top = Some(order);
-                (u64::MAX, vec![cut])
+                (u64::MAX, cut)
             }
             Wanted::All => (u64::MAX, vec![]),
             Wanted::First(rows) => (rows, vec![]),

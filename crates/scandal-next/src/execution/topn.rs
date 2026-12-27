@@ -43,7 +43,7 @@ pub(crate) struct Order {
 }
 
 impl Order {
-    pub fn bind(request: TopN, root: &DType, prune: bool) -> VortexResult<(Arc<Self>, Advice)> {
+    pub fn bind(request: TopN, root: &DType, prune: bool) -> VortexResult<(Arc<Self>, Vec<Advice>)> {
         vortex_ensure!(!request.keys.is_empty(), "Top-N needs a leading order key");
         vortex_ensure!(matches!(request.float_order, FloatOrder::TotalOrder
             | FloatOrder::ZerosEqual | FloatOrder::Canonical), "unordered float comparison");
@@ -53,9 +53,15 @@ impl Order {
         }
         let spec = RowEncoder::new(request.keys.iter().map(|k| RowSortField::new(k.descending, k.nulls_first)));
         let result = Arc::new(Self { request, spec, prune, bound: Default::default() });
-        let expr = bound_dynamic_expression(result.clone(),
-            result.request.keys.iter().map(|k| k.expr.clone()));
-        Ok((result, Advice::new(expr)?))
+        // The leading bound can reject a page before any trailing key
+        // is bought. Both predicates read the same published tuple.
+        let bound = |n| Advice::new(bound_dynamic_expression(result.clone(),
+            result.request.keys.iter().take(n).map(|k| k.expr.clone())));
+        let n = result.request.keys.len();
+        let mut cuts = vec![];
+        if n > 1 { cuts.push(bound(1)?) }
+        cuts.push(bound(n)?);
+        Ok((result, cuts))
     }
 
     pub fn k(&self) -> u64 {
@@ -94,7 +100,8 @@ impl DynamicExpressionSource for Order {
         let Some(cut) = bound.as_ref() else { return lit(true).bind(scope) };
         let mut tail = None;
         let mode = CompareMode::new(self.request.float_order);
-        for (i, (k, v)) in self.request.keys.iter().zip(&cut.values).enumerate().rev() {
+        let pairs = self.request.keys.iter().zip(&cut.values);
+        for (i, (k, v)) in pairs.take(scope.as_struct_fields().nfields()).enumerate().rev() {
             let x = col(input_field_name(i));
             let test = if v.is_null() {
                 let same = is_null(x.clone());

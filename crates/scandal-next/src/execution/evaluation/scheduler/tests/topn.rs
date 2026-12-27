@@ -402,3 +402,24 @@ fn idle_link_overlaps_the_last_key_and_eviction_cancels_an_unpulled_page() {
         assert_eq!(payload, if pull { vec![104, 106] } else { vec![106] });
     }
 }
+
+#[test]
+fn a_leading_cut_can_leave_the_trailing_key_unread() {
+    let ends = [1, 2, 3, 4, 5, 6];
+    let plan = table(vec![
+        ints([1, 2, 3, 4, 5, 1], &ends, 0),
+        ints([8, 7, 6, 5, 4, 3], &ends, 100),
+    ]);
+    let wanted = Wanted::TopN(TopN {
+        keys: ["a", "b"].map(|name| OrderKey {
+            expr: col(name).bind(plan.dtype()).unwrap(), descending: false, nulls_first: false,
+        }).into(),
+        limit: 1, offset: 0, complete: true, float_order: FloatOrder::TotalOrder,
+    });
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap();
+    let ask = Ask { workers: 1, plan, wanted, rows: None, filter: None, emit: Some(emit) };
+    let (rows, reads) = ask.reads(None).unwrap();
+    assert_eq!(rows, [vec![Some(3)]]);
+    // A leading tie needs the second key. A worse leading value cannot win.
+    assert_eq!(&reads[6..], &[100, 110]);
+}
