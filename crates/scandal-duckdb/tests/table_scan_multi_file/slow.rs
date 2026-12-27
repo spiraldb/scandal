@@ -16,7 +16,7 @@ unsafe extern "C" {
 }
 
 struct Slow {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     db: Database,
     server: FileServer,
     table: String,
@@ -50,7 +50,7 @@ fn slow() -> VortexResult<Option<Slow>> {
     let server = FileServer::start(dir.path().to_owned())?;
     let table = format!("next_parquet('http://{}/t.parquet')", server.addr);
     Ok(Some(Slow {
-        _dir: dir,
+        dir,
         db,
         server,
         table,
@@ -114,29 +114,37 @@ fn a_slow_read_holds_up_nothing_that_has_landed() -> VortexResult<()> {
     conn.query("SET threads=2")?;
     conn.query("SET async_threads=8")?;
     // The operator above takes rows as they come, so what the scan has handed over shows in its counter.
-    let sql = format!("SELECT count(id), sum(hash(id)) FROM {}", slow.table);
+    // Distinct objects cannot share a scan read. The first object's
+    // entire payload may share the held request, even across row groups.
+    let other = FileServer::start(slow.dir.path().to_owned())?;
+    let sql = format!(
+        "SELECT count(id), sum(hash(id)) FROM next_parquet(['http://{}/t.parquet', 'http://{}/t.parquet'])",
+        slow.server.addr, other.addr
+    );
     {
         let from = IO.next_rows.load(Relaxed);
         *slow.server.gate.held.lock().unwrap() = slow.groups[3].clone();
         thread::scope(|scope| {
             let query = scope.spawn(|| rows(conn, &sql).map(|rows| rows.len()));
             let start = Instant::now();
-            // Every other group, but for what shares a read with the held one.
-            while IO.next_rows.load(Relaxed) - from < ROWS / 2 && start.elapsed() < PATIENCE {
+            while (IO.next_rows.load(Relaxed) - from < ROWS
+                || slow.server.gate.blocked.load(SeqCst) == 0)
+                && start.elapsed() < PATIENCE
+            {
                 thread::sleep(Duration::from_millis(1))
             }
             let (seen, live) = (
                 IO.next_rows.load(Relaxed) - from,
-                slow.server.gate.live.load(SeqCst),
+                slow.server.gate.blocked.load(SeqCst),
             );
             *slow.server.gate.held.lock().unwrap() = 0..0;
             assert_eq!(query.join().unwrap().unwrap(), 1);
             assert!(
-                seen >= ROWS / 2 && live > 0,
+                seen >= ROWS && live > 0,
                 "{seen} rows while {live} reads were held"
             );
         });
-        assert_eq!(IO.next_rows.load(Relaxed) - from, ROWS);
+        assert_eq!(IO.next_rows.load(Relaxed) - from, 2 * ROWS);
     }
     Ok(())
 }
