@@ -805,3 +805,25 @@ fn successful_key_reads_expand_the_window_before_any_output() {
     assert_eq!(n, 32);
     assert!(peak > 2, "one head plus its initial bet, peak {peak}");
 }
+
+#[test]
+fn a_ranked_file_rejected_by_its_filter_never_opens_the_payload_layout() {
+    let source = table(vec![ints([1, 2], &[2], 0), ints([3, 4], &[2], 100)]);
+    let dtype = source.dtype().clone();
+    let fields = Children::new(move |i| {
+        assert_eq!(i, 0, "no row qualifies to use b");
+        source.field(i)
+    });
+    let plan = Arc::new(Plan::group(2, dtype, fields).unwrap());
+    let ask = Ask {
+        workers: 2,
+        wanted: top(plan.dtype(), "a", false, 1),
+        emit: Some(Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap()),
+        filter: Some(vortex_expr::lt(col("a"), vortex_expr::lit(0i64))),
+        rows: None,
+        plan,
+    };
+    let (rows, reads) = ask.reads(None).unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(reads, [0]);
+}

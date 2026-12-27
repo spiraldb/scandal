@@ -116,6 +116,16 @@ pub(in crate::execution) fn extrema(
 }
 
 impl Program {
+    // Ranking settles before projection. A field used only by the winners
+    // needs neither a layout nor evidence while we are comparing keys.
+    pub(super) fn winner_only(&self, i: usize) -> bool {
+        self.query.top.is_some()
+            && i < self.query.projected
+            && self.query.columns[i].path.len() == 1
+            && !self.query.columns[i].dtype.is_struct()
+            && !self.query.conditions.iter().any(|c| c.input.columns.contains(&i))
+    }
+
     /// Only share a partial that came from rows already in the final reduction.
     /// The choice of seat and the order of publication can only affect pruning.
     pub(super) fn publish_extrema(&self, acc: &AccumulatorSet) {
@@ -312,6 +322,9 @@ impl Program {
             // Columns below one field share the cells of a single visit.
             let mut tops = FxHashMap::<usize, Arc<ColumnPlan>>::default();
             for (i, field) in fields[..data].iter().enumerate() {
+                if self.winner_only(i) {
+                    continue;
+                }
                 let mut zones: Vec<_> = node.zone_cells(&field.path, true).collect();
                 if matches!(node.shape(), Shape::Struct { .. }) {
                     let (top, rest) = field.path.split_first().expect("column of the root");
@@ -424,10 +437,28 @@ impl Program {
             at.missing.replace(missing);
             return Ok(None);
         }
+        // Share the file's row groups across lazy fields. The normal page
+        // decoder descends only into children containing selected rows.
+        let groups = std::cell::OnceCell::new();
         let plans = parts
             .into_iter()
             .zip(fields)
-            .map(|(parts, field)| {
+            .enumerate()
+            .map(|(i, (parts, field))| {
+                if self.winner_only(i) {
+                    let (ends, nodes) = groups.get_or_init(|| {
+                        let (ends, nodes): (Vec<_>, Vec<_>) = nodes.iter()
+                            .filter(|(_, n)| matches!(n.shape(), Shape::Struct { .. }))
+                            .map(|(start, n)| (start + n.rows(), n.clone()))
+                            .unzip();
+                        (Arc::<[_]>::from(ends), Arc::<[_]>::from(nodes))
+                    });
+                    let nodes = nodes.clone();
+                    let ordinal = field.path[0].0;
+                    return ColumnPlan::lazy(field.dtype.clone(), ends.clone(), move |j| {
+                        nodes[j].field(ordinal)
+                    }).map(Arc::new);
+                }
                 let mut parts = parts
                     .into_iter()
                     .collect::<Option<Vec<_>>>()

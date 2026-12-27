@@ -361,6 +361,20 @@ impl File {
                         .0
                         .overlaps_range(page.rows.clone())
                 });
+                if !used && d.advice[col].is_none() {
+                    // No decode or advice to resume. Pay down the users here
+                    // instead of queuing one empty turn per projected page.
+                    for k in self.users(page) {
+                        self.projected(d, push, k);
+                    }
+                    continue;
+                }
+                if d.program.winner_only(col) {
+                    // Borrow any provisional slots before releasing the hint.
+                    let input = self.page_input(col, j, Some(&self.live_rows(page)))?;
+                    let previous = self.inputs[col][j].lock().replace(input);
+                    drop(previous);
+                }
                 self.payload(push, fields, col, j, used);
             }
         }
