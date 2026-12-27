@@ -4074,6 +4074,7 @@ dependencies = [
  "rustc-hash",
  "scandal",
  "scandal-next-core",
+ "scandal-next-list",
  "smallvec",
  "vortex-array",
  "vortex-buffer",
@@ -4124,6 +4125,14 @@ name = "scandal-next-io"
 version = "0.1.0"
 dependencies = [
  "scandal-next-core",
+]
+
+[[package]]
+name = "scandal-next-list"
+version = "0.1.0"
+dependencies = [
+ "scandal",
+ "vortex-mask",
 ]
 
 [[package]]
