@@ -23,13 +23,14 @@ use scandal_next::seam::{Load, Object};
 use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
 use vortex::array::arrays::{PrimitiveArray, StructArray};
-use vortex::array::{ArrayRef, ExecutionCtx, IntoArray, VortexSessionExecute};
+use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::dtype::FieldNames;
-use vortex::error::{VortexExpect, VortexResult, vortex_bail, vortex_err};
+use vortex::error::{VortexResult, vortex_bail, vortex_err};
 use vortex::session::VortexSession;
 
 use super::readers::{AsyncPool, Bells, Readers, Reading};
+use super::reduction::Reduction;
 use super::statistics::Summary;
 use super::{Engine, ReaderScan};
 use crate::duckdb::{DataChunkRef, TableInitInput};
@@ -243,11 +244,7 @@ impl Bound {
                     values: Mutex::new(Some(merger.finish()?)),
                 }));
             }
-            Output::Scalar(Mutex::new(Reduction {
-                active: 0,
-                merger: Some(merger),
-                columns: bind.aggregates().to_vec(),
-            }))
+            Output::Scalar(Reduction::new(merger, bind.aggregates().to_vec()))
         } else {
             Output::Rows(row_number)
         };
@@ -427,33 +424,8 @@ impl Metadata {
     }
 }
 
-pub(super) struct Reduction {
-    active: usize,
-    merger: Option<PartialMerger>,
-    columns: Vec<ColumnAggregate>,
-}
-
-/// Only an executing call can be between taking a partial and merging it.
-/// A parked or abandoned worker owns no contribution.
-struct Active<'a>(&'a Mutex<Reduction>);
-
-impl<'a> Active<'a> {
-    fn enter(shared: &'a Mutex<Reduction>) -> Option<Self> {
-        let mut state = shared.lock();
-        state.merger.as_ref()?;
-        state.active += 1;
-        Some(Self(shared))
-    }
-}
-
-impl Drop for Active<'_> {
-    fn drop(&mut self) {
-        self.0.lock().active -= 1;
-    }
-}
-
 pub(super) enum Output {
-    Scalar(Mutex<Reduction>),
+    Scalar(Reduction),
     Rows(Option<usize>),
 }
 
@@ -543,46 +515,6 @@ impl Host {
             wait: WorkerWaitState::default(),
             #[cfg(feature = "_test-harness")]
             thread: thread::current().id(),
-        }
-    }
-
-    pub fn reduce(
-        &self,
-        shared: &Mutex<Reduction>,
-        local: &mut Local,
-        waiting: Waiting<'_>,
-        chunk: &mut DataChunkRef,
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ReaderScan> {
-        let Some(active) = Active::enter(shared) else {
-            return Ok(ReaderScan::Finished);
-        };
-        loop {
-            match self.next(local, waiting, ctx.session()) {
-                Polled::Ready(Some(batch)) => {
-                    let array = batch?;
-                    shared
-                        .lock()
-                        .merger
-                        .as_mut()
-                        .vortex_expect("active reduction")
-                        .merge(&array, ctx)?;
-                }
-                Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
-                Polled::Ready(None) => {
-                    drop(active);
-                    let mut state = shared.lock();
-                    if state.active != 0 {
-                        return Ok(ReaderScan::Finished);
-                    }
-                    let Some(merger) = state.merger.take() else {
-                        return Ok(ReaderScan::Finished);
-                    };
-                    let values = merger.finish()?;
-                    write_aggregates(&state.columns, values, chunk)?;
-                    return Ok(ReaderScan::HaveMoreOutput);
-                }
-            }
         }
     }
 
@@ -681,28 +613,4 @@ impl Host {
             }
         }
     }
-}
-
-#[cfg(test)]
-#[test]
-fn an_abandoned_call_cannot_hold_the_last_partial() -> VortexResult<()> {
-    let shared = Mutex::new(Reduction {
-        active: 0,
-        merger: Some(PartialMerger::new(&[scandal::plan::AggRequest::row_count()], |_| true)?),
-        columns: vec![],
-    });
-    let last = Active::enter(&shared).vortex_expect("first call");
-    let fail = || -> VortexResult<()> {
-        let _call = Active::enter(&shared).vortex_expect("second call");
-        vortex_bail!("worker left before Done")
-    };
-    assert!(fail().is_err());
-    assert_eq!(shared.lock().active, 1);
-    drop(last);
-    let mut state = shared.lock();
-    assert_eq!(state.active, 0);
-    assert_eq!(state.merger.take().vortex_expect("last").finish()?.len(), 1);
-    drop(state);
-    assert!(Active::enter(&shared).is_none());
-    Ok(())
 }

@@ -6,6 +6,7 @@
 mod files;
 mod next;
 mod readers;
+mod reduction;
 mod statistics;
 
 use std::sync::Arc;
