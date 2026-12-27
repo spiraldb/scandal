@@ -28,13 +28,14 @@ pub(crate) struct Arrived<'a> {
     pub(crate) cells:RefCell<Vec<Arc<Shared>>>, pub missing:RefCell<Vec<Address>>,
     /// Of nodes that reach past the rows taken, so that a neighbour may need them.
     pub edges:RefCell<Vec<Address>>,
+    pub edge_cells:RefCell<Vec<Arc<Shared>>>,
     /// What the nodes visited hold.
     pub held:RefCell<Vec<Arc<dyn AnyCell>>>,
 }
 
 impl<'a> Arrived<'a> {
     pub fn new(read:&'a Read<'a>,ctx:&'a ExecutionCtx,scope:&'a Scope) -> Self {
-        Self { read,ctx,scope,cells:Default::default(),missing:Default::default(),edges:Default::default(),held:Default::default() }
+        Self { read,ctx,scope,cells:Default::default(),missing:Default::default(),edges:Default::default(),edge_cells:Default::default(),held:Default::default() }
     }
 
     pub fn hold<const R:bool>(&self,plan:&Plan<R>) { self.held.borrow_mut().extend(plan.held().iter().cloned()) }
@@ -86,9 +87,14 @@ impl<'a> Arrived<'a> {
             .map(|value|value.cloned())
     }
 
-    fn edge(&self,range:Range<u64>,rows:&RowSet,inputs:&[Need]) {
+    fn edge(&self,range:Range<u64>,rows:&RowSet,inputs:&[Need],whole:Option<&plan::Cell<ArrayRef>>) {
         let taken = rows.bounds().unwrap();
-        if range.start<taken.start || range.end>taken.end { needs(inputs,self.scope,&mut self.edges.borrow_mut(),&mut vec![]) }
+        if range.start<taken.start || range.end>taken.end {
+            needs(inputs,self.scope,&mut self.edges.borrow_mut(),&mut vec![]);
+            // A list can discover this leaf only after its offsets land.
+            // Keep the result alive across the handoff to the adjacent page.
+            if let Some(cell) = whole { self.edge_cells.borrow_mut().push(self.scope.intern(cell.erase())); }
+        }
     }
 
     pub fn plan(&self,cell:&crate::plan::Cell<Arc<ColumnPlan>>) -> VortexResult<Option<Arc<ColumnPlan>>> {
@@ -154,7 +160,7 @@ impl<'a> Arrived<'a> {
     /// The nodes that hold the selected rows, with their first rows. False if a layout is missing.
     fn parts(&self,plan:&Arc<ColumnPlan>,base:u64,rows:&RowSet,out:&mut Vec<(u64,Arc<ColumnPlan>)>) -> VortexResult<bool> {
         match plan.shape() {
-            Shape::Packed(cell) | Shape::Unopened(cell) => match { self.edge(base..base+plan.rows(),rows,&[Need::Value(cell.erase())]); self.plan(cell)? } {
+            Shape::Packed(cell) | Shape::Unopened(cell) => match { self.edge(base..base+plan.rows(),rows,&[Need::Value(cell.erase())],None); self.plan(cell)? } {
                 Some(plan) => self.parts(&plan,base,rows,out),
                 None => Ok(false),
             },
@@ -195,8 +201,13 @@ impl<'a> Arrived<'a> {
                 let (mut pieces,mut anywhere,mut count) = (vec![],true,0);
                 for (base,plan) in run {
                     let Shape::Leaf(leaf) = plan.shape() else { unreachable!("alike") };
-                    self.edge(*base..*base+plan.rows(),rows,leaf.inputs());
-                    let Some(opened) = (match leaf.codec().array_cell() { Some(cell) => self.value(&cell.erase())?, None => self.make(self.scope,leaf.inputs(),|args|leaf.open(args))? }) else { continue };
+                    let whole = leaf.codec().array_cell();
+                    self.edge(*base..*base+plan.rows(),rows,leaf.inputs(),whole);
+                    let opened = match whole {
+                        Some(cell) => self.value(&cell.erase())?,
+                        None => self.make(self.scope,leaf.inputs(),|args|leaf.open(args))?,
+                    };
+                    let Some(opened) = opened else { continue };
                     let mut span = *base..*base+plan.rows();
                     if leaf.cuts(Some(&opened))==Cuts::Anywhere {
                         let b = rows.bounds().unwrap();

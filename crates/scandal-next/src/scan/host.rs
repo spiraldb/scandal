@@ -214,7 +214,7 @@ impl Read {
 
     /// The object a cursor plan or its host named for this span.
     pub fn object(&self) -> Option<&Object> {
-        match self.of.as_ref()? { Of::Cursor(read) => read.object.as_deref(), Of::Bind(read) => read.object.as_deref(), _ => None }
+        match self.of.as_ref()? { Of::Cursor(read) => read.object(), Of::Bind(read) => read.object.as_deref(), _ => None }
     }
 
     pub fn span(&self) -> Span { self.span }

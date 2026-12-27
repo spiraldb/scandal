@@ -4,7 +4,7 @@ use super::*;
 use crate::plan::{AnyCell, Need, Retained};
 use std::sync::Weak;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Source {
     Named(Arc<Object>),
     Number(u32),
@@ -18,15 +18,24 @@ pub(crate) struct Address {
 }
 
 impl Address {
-    fn key(&self) -> (Source,u64,u32) { (self.source.clone(), self.span.offset, self.span.len) }
+    fn key(&self) -> (&Source,u64,u32) { (&self.source, self.span.offset, self.span.len) }
 }
 
 impl PartialEq for Address {
     fn eq(&self, other:&Self) -> bool {
-        self.span.offset == other.span.offset && self.span.len == other.span.len && self.source == other.source
+        self.key()==other.key()
     }
 }
 impl Eq for Address {}
+impl PartialOrd for Address {
+    fn partial_cmp(&self,other:&Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for Address {
+    fn cmp(&self,other:&Self) -> std::cmp::Ordering { self.key().cmp(&other.key()) }
+}
+impl std::hash::Hash for Address {
+    fn hash<H:std::hash::Hasher>(&self,state:&mut H) { self.key().hash(state) }
+}
 
 #[derive(Clone,Default)]
 pub(super) struct Sources(Option<Arc<FxHashMap<u32,Arc<Object>>>>);
@@ -47,7 +56,7 @@ impl Sources {
     }
 }
 
-type Keys = FxHashMap<(Source,u64,u32), Weak<Slot<Bytes,scandal_next_core::cursor::Resume>>>;
+type Keys = FxHashMap<Address, Weak<Slot<Bytes,scandal_next_core::cursor::Resume>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
 #[derive(Default)]
@@ -88,7 +97,7 @@ impl Scope {
                 match need {
                     Need::Value(child) => self.hold(vec![child.clone()]),
                     Need::Bytes(span) => {
-                        let key = self.bind(*span).key();
+                        let key = self.bind(*span);
                         self.keys.get_mut().entry(key).or_default();
                     }
                 }
@@ -144,7 +153,7 @@ impl Scope {
         Some(Bytes([read(&head)?.as_slice(),self.lend(&suffix)?.0.as_slice()].concat().into()))
     }
 
-    fn declared(&self,key:&(Source,u64,u32)) -> Option<parking_lot::MutexGuard<'_,Keys>> {
+    fn declared(&self,key:&Address) -> Option<parking_lot::MutexGuard<'_,Keys>> {
         if let Some(above) = &self.above && let Some(keys) = above.declared(key) { return Some(keys) }
         if self.held.is_empty() { return None }
         let keys = self.keys.lock();
@@ -156,9 +165,8 @@ impl Scope {
         let args = spans.into_iter().map(|s| {
             let addr = self.short(&s);
             let span = addr.span;
-            let key = addr.key();
-            let mut keys = self.above.as_ref().and_then(|a|a.declared(&key)).unwrap_or_else(||self.keys.lock());
-            let slot = keys.entry(key).or_default();
+            let mut keys = self.above.as_ref().and_then(|a|a.declared(&addr)).unwrap_or_else(||self.keys.lock());
+            let slot = keys.entry(addr.clone()).or_default();
             let value = slot.upgrade().unwrap_or_else(|| {
                 let cell = Arc::new(Slot::new(span.offset..span.offset+u64::from(span.len)));
                 match self.lend(&addr) {

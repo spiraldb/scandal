@@ -231,3 +231,22 @@ fn returning_a_parked_seat_passes_on_even_a_consumed_ring() {
         assert_eq!(finish(&scan,&mut b).unwrap(),[0]);
     }
 }
+
+#[test]
+fn adjacent_spans_of_one_revision_join_across_local_ordinals() {
+    let key = Object { name:b"same".to_vec(), revision:b"v2".to_vec() };
+    let plan = Arc::try_unwrap(table(vec![Arc::new(ColumnPlan::array(1,DType::from(PType::I64),
+        (Span { object:7,offset:0,len:1 },Span { object:9,offset:1,len:1 }),
+        |(a,b)|Ok(PrimitiveArray::from_iter([i64::from(a[0])+i64::from(b[0])]).into_array())))]))
+        .ok().unwrap().with_objects([(7,key.clone()),(9,key.clone())]).unwrap();
+    let emit = Path::project(plan.dtype(),vec![FieldOrdinal(0).into()]).unwrap();
+    let scan = scan::Scan::open(Arc::new(plan),Query { emit,rows:None,filter:None,ordered:true,wanted:Wanted::All },
+        Config { engine:scan::Engine::Cursor,..config() }).unwrap();
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+    let read = scan.next_read(1).unwrap();
+    assert_eq!(read.object(),Some(&key));
+    assert_eq!(read.span().len,2);
+    read.complete(2,Ok(vec![1,2].into()));
+    assert_eq!(finish(&scan,&mut worker).unwrap(),[0]);
+}

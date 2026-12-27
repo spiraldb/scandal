@@ -311,7 +311,9 @@ impl File {
                     let at = Arrived::new(&read,&lattice.ctx,&self.scope);
                     let decoded = lattice.decode_page(col,input.base,&input.plan,rows,&at)?;
                     let (missing,edges) = (at.missing.take(),at.edges.take());
+                    let edge_cells = at.edge_cells.take();
                     let Some(decoded) = decoded else {
+                        input.held.extend(edge_cells);
                         input.held.extend(at.cells.take());
                         input.args.extend(self.scope.keyed(missing).0);
                         *self.inputs[col][i].lock() = Some(input);
@@ -325,7 +327,7 @@ impl File {
                     if !tests.is_empty() { seat.2.push((goal,n,0,elapsed)) }
                     page.land(decoded,|user| self.resume(push,user,col));
                     // Elements at the edge of a page belong to its neighbour too.
-                    if !edges.is_empty() {
+                    if !edges.is_empty() || !edge_cells.is_empty() {
                         for near in [i.wrapping_sub(1),i+1] {
                             let Some(slot) = self.inputs[col].get(near) else { continue };
                             let mut slot = slot.lock();
@@ -335,6 +337,7 @@ impl File {
                                 *slot = Some(self.page_input(col,near)?);
                             }
                             if let Some(other) = slot.as_mut() {
+                                other.held.extend(edge_cells.iter().cloned());
                                 other.args.extend(input.args.iter().filter(|a|edges.contains(&a.0)).cloned());
                             }
                         }

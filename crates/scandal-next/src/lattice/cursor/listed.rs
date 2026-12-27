@@ -1,5 +1,7 @@
 //! What a list in a page reads.
 use super::*;
+use std::sync::atomic::{AtomicUsize,Ordering};
+use vortex_array::{IntoArray,arrays::PrimitiveArray};
 use super::device::tests::{Ask,ints,table};
 use crate::plan::{Children,Plan};
 use crate::scan::{Engine as Kind,Wanted};
@@ -69,4 +71,21 @@ fn an_unnest_reads_what_its_element_filter_keeps() {
     assert_eq!(run(99,Wanted::All),(vec![],vec![0,100,108,116]));
     // A limit counts elements, also within a row.
     assert_eq!(run(1,Wanted::First(3)).0,[row(1,22),row(2,23),row(2,24)]);
+}
+
+#[test]
+fn adjacent_lists_share_a_whole_element_decode_even_if_the_first_offset_is_late() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let dtype = DType::from(PType::I64);
+    let elements = ColumnPlan::array(12,dtype.clone(),Span { object:0,offset:100,len:1 },move |_| {
+        calls.fetch_add(1,Ordering::Relaxed);
+        Ok(PrimitiveArray::from_iter(0..12i64).into_array())
+    });
+    let lists = ColumnPlan::list(DType::List(Arc::new(dtype),NonNullable),
+        ints([0,0,3,5,8,8,12],&[3,7],0),Arc::new(elements),None).unwrap();
+    let plan = table(vec![Arc::new(lists)]);
+    let (rows,reads) = Ask { engine:Kind::Cursor,workers:1,plan,filter:None,rows:None,wanted:Wanted::All,emit:None }
+        .reads(Some(0)).unwrap();
+    assert_eq!((rows.len(),reads,count.load(Ordering::Relaxed)),(6,vec![0,6,100],1));
 }
