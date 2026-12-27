@@ -250,7 +250,15 @@ impl Search {
         let prices = &self.keys().prices;
         let cost = |walk: Walk| walk.work(n, k) * price(&prices[walk as usize]);
         let walk = match (cost(Walk::Merge), cost(Walk::Gallop)) {
-            (0., 0.) if Walk::Gallop.work(n, k) < Walk::Merge.work(n, k) => Walk::Gallop,
+            // Until both walks have a sample, price comparisons alike. An
+            // unmeasured walk is not free on a million-row run.
+            (0., _) | (_, 0.) => {
+                if Walk::Gallop.work(n, k) < Walk::Merge.work(n, k) {
+                    Walk::Gallop
+                } else {
+                    Walk::Merge
+                }
+            }
             (merge, gallop) if merge <= gallop => Walk::Merge,
             _ => Walk::Gallop,
         };
