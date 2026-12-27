@@ -201,6 +201,27 @@ mod models {
         });
     }
 
+    /// A previous count is stale. Between finding no read and going to sleep
+    /// we must either see the new want or have a wake pending.
+    #[test]
+    fn loom_none_subscribes_before_the_last_look() {
+        check(|| {
+            let wanted = Arc::new(AtomicUsize::new(0));
+            let called = Arc::new(AtomicUsize::new(0));
+            let bell = called.clone();
+            let ask = Arc::new(Ask::new(move || bell.store(1,Relaxed)));
+            assert_eq!(ask.told(||1),1);
+            let (writer,queue) = (ask.clone(),wanted.clone());
+            let t = thread::spawn(move || {
+                queue.store(1,Relaxed);
+                writer.changed(||queue.load(Relaxed));
+            });
+            let none = ask.told(||wanted.load(Relaxed))==0;
+            t.join().unwrap();
+            if none { assert_eq!(called.load(Relaxed),1) }
+        });
+    }
+
     /// Two askers were told of one read. One of them takes it, and it comes back unread.
     #[test]
     fn loom_a_read_that_comes_back_calls_who_was_told_none() {
