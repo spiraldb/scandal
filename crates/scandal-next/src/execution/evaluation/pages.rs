@@ -12,7 +12,7 @@ use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
-use vortex_array::IntoArray;
+use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::{vortex_bail, vortex_ensure};
 use vortex_functions::is_null::IsNull;
 
