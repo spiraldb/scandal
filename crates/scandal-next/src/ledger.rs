@@ -200,6 +200,22 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
 }
 
 impl<K: Eq + Hash + Copy> Rates<K> {
+    /// The first trial has no observation. A pending trial has zero return
+    /// until it finishes, so other stretches go straight to their exact test.
+    pub(crate) fn return_on(&self, goal:K, generation:Generation, path:&Path, kind:Kind) -> Option<f64> {
+        self.evidence.get(&(goal,path.clone(),kind)).filter(|e|e.generation==generation).map(|e|e.saved)
+    }
+
+    pub(crate) fn trial(&mut self, goal:K, generation:Generation, path:&Path, kind:Kind) -> bool {
+        let key = (goal,path.clone(),kind);
+        if self.evidence.get(&key).is_some_and(|e| e.generation>=generation) { return false }
+        self.evidence.insert(key,Experience { generation,..Default::default() });
+        true
+    }
+
+    pub(crate) fn width(&self, col:usize) -> Option<u64> { self.pages.get(&col).copied() }
+    pub(crate) fn record_width(&mut self, col:usize, width:u64) { self.pages.insert(col,width.max(1)); }
+
     pub(crate) fn rows(&self, goal: K) -> u64 {
         self.filters.get(&goal).map_or(0, |f| f.rows)
     }

@@ -131,7 +131,6 @@ fn sparse_selection_checks_full_length_before_selected_length() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: a Bloom filter above the groups"]
 fn file_bloom_can_exclude_all_groups_before_describing_them() -> VortexResult<()> {
     let ends = Ends::lengths([10, 20])?;
     let groups = concat(ends, each(|_: Part| panic!("visited an excluded group")));

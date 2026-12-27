@@ -2,6 +2,7 @@
 //! A page owns the inputs of all its nodes: values, flags and entries.
 use super::*;
 use device::Scope;
+use crate::ledger::Kind;
 use std::cell::RefCell;
 use crate::plan::{self, AnyCell, Cuts, Inputs, Input, Need, Piece, Plan, Step};
 use crate::fields::all_valid;
@@ -15,10 +16,10 @@ use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_array::arrays::{ChunkedArray, ConstantArray};
 use vortex_array::dtype::{DType,Nullability};
 use crate::condition::{InclusiveUpper,Zone};
-use vortex_error::{vortex_bail,vortex_ensure};
+use vortex_error::{vortex_bail,vortex_ensure,vortex_err};
 
 /// Tables on the rows they describe, by column.
-pub(super) type Found = Vec<(Range<u64>,Vec<(usize,Arc<dyn AnyCell>)>)>;
+pub(super) type Found = Vec<(Range<u64>,Vec<(usize,Kind,Arc<dyn AnyCell>)>)>;
 /// A cell that several pages use, and its value once one of them has made it.
 pub(super) type Shared = (Arc<dyn AnyCell>,Mutex<Option<plan::Value>>);
 
@@ -92,17 +93,17 @@ impl<'a> Arrived<'a> {
         if range.start<taken.start || range.end>taken.end { needs(inputs,self.scope,&mut self.edges.borrow_mut(),&mut vec![]) }
     }
 
-    fn plan(&self,cell:&crate::plan::Cell<Arc<ColumnPlan>>) -> VortexResult<Option<Arc<ColumnPlan>>> {
+    pub fn plan(&self,cell:&crate::plan::Cell<Arc<ColumnPlan>>) -> VortexResult<Option<Arc<ColumnPlan>>> {
         Ok(self.value(&cell.erase())?.map(|v|v.downcast_ref::<Arc<ColumnPlan>>().unwrap().clone()))
     }
 
     /// The column at a path below this one, or the flags of a struct. Zones count only where they
     /// speak of all its rows, and those below a validity never do.
-    fn reach(&self,plan:&Arc<ColumnPlan>,path:&[FieldOrdinal],dtype:&DType,mut zones:Option<&mut Vec<Arc<dyn AnyCell>>>)
+    fn reach(&self,plan:&Arc<ColumnPlan>,path:&[FieldOrdinal],dtype:&DType,mut zones:Option<&mut Vec<(Kind,Arc<dyn AnyCell>)>>)
         -> VortexResult<Option<Arc<ColumnPlan>>> {
         self.hold(plan);
         if let Some(zones) = &mut zones {
-            for (_,cell) in plan.zone_cells(path,false) { if !zones.iter().any(|c|Arc::ptr_eq(c,&cell)) { zones.push(cell) } }
+            for (kind,cell) in plan.zone_cells(path,true) { if !zones.iter().any(|(_,c)|Arc::ptr_eq(c,&cell)) { zones.push((kind,cell)) } }
         }
         let inner = plan.dtype().is_struct();
         match plan.shape() {
@@ -272,7 +273,7 @@ impl Lattice {
             // Columns below one field share the cells of a single visit.
             let mut tops = FxHashMap::<usize,Arc<ColumnPlan>>::default();
             for (i,field) in fields[..data].iter().enumerate() {
-                let mut zones:Vec<_> = node.zone_cells(&field.path,false).map(|(_,cell)|cell).collect();
+                let mut zones:Vec<_> = node.zone_cells(&field.path,true).collect();
                 if matches!(node.shape(),Shape::Struct { .. }) {
                     let (top,rest) = field.path.split_first().expect("column of the root");
                     if !tops.contains_key(&top.0) { tops.insert(top.0,node.field(top.0)?); }
@@ -291,14 +292,17 @@ impl Lattice {
                     };
                     parts[i].push(part);
                 }
-                cells.extend(zones.into_iter().map(|cell|(i,cell)));
+                let membership = self.query.conditions.iter().any(|c|
+                    c.input.columns.contains(&i) && c.membership().is_some());
+                cells.extend(zones.into_iter().filter(|(kind,_)| *kind!=Kind::Membership || membership)
+                    .map(|(kind,cell)|(i,kind,cell)));
             }
             if !cells.is_empty() { found.push((*start..start+node.rows(),cells)) }
         }
         if self.query.deletes { self.deleted(&nodes,plan.rows(),at,&mut parts[data],&mut found)? }
         let missing = at.missing.take();
         if !missing.is_empty() {
-            for (_,cells) in &mut found { cells.retain(|(i,_)|tested(*i)) }
+            for (_,cells) in &mut found { cells.retain(|(i,..)|tested(*i)) }
             if self.zone_inputs(plan.rows(),found,at,true)?.is_none() { return Ok(Some(Default::default())) }
             at.missing.replace(missing);
             return Ok(None)
@@ -314,12 +318,15 @@ impl Lattice {
             let field = &fields[i];
             let mut start = 0;
             // Every page of these opens the same leaf.
+            if let Shape::Dict { values,.. } = col.shape() {
+                at.held.borrow_mut().push(values.entries().erase());
+            }
             if own.is_none() { rows_of(&col,&mut at.held.borrow_mut())? }
             let ends = match own { Some(ends) => ends, None => ends(&col,&strips)? };
             let pages: Arc<[Page]> = ends.into_iter().map(|end|Slot::new(std::mem::replace(&mut start,end)..end)).collect();
             // A resident zone can supply an entire page before any
             // subscribers exist. Never buy evidence to synthesize values.
-            for (range,_,cell) in found.iter().flat_map(|(range,cells)|cells.iter().map(move |(j,cell)|(range,j,cell))).filter(|(_,j,_)|**j==i) {
+            for (range,_,cell) in found.iter().flat_map(|(range,cells)|cells.iter().filter(|(_,kind,_)|*kind!=Kind::Membership).map(move |(j,_,cell)|(range,j,cell))).filter(|(_,j,_)|**j==i) {
                 let mut spans = vec![];
                 needs(cell.inputs(),at.scope,&mut spans,&mut vec![]);
                 if !spans.is_empty() || field.dtype.is_struct() || *range!=(0..plan.rows()) && cell.ready().is_none() { continue }
@@ -347,9 +354,9 @@ impl Lattice {
                     }
                 }
             }
-            Ok((i,col,pages,OnceLock::new(),counts.column(i)))
+            Ok((i,col,pages,counts.column(i)))
         }).collect::<VortexResult<_>>()?;
-        for (_,cells) in &mut found { cells.retain(|(i,_)|tested(*i) || self.query.uses_zone(*i)) }
+        for (_,cells) in &mut found { cells.retain(|(i,..)|tested(*i) || self.query.uses_zone(*i)) }
         Ok(Some((cols,strips,found)))
     }
 
@@ -371,7 +378,7 @@ impl Lattice {
             if through<range.start {
                 let none = Zone { min:Some(false.into()),min_exact:true,max_exact:true,upper:Some(InclusiveUpper(false.into())),null_count:Some(0),..Default::default() };
                 let table = ZoneTable::from_zones(bool.clone(),[range.start-through].into(),&[none],&mut self.ctx.clone())?;
-                found.push((through..range.start,vec![(index,crate::plan::Cell::ready(table).erase())]));
+                found.push((through..range.start,vec![(index,Kind::ColumnZones,crate::plan::Cell::ready(table).erase())]));
                 parts.push(Some(Arc::new(ColumnPlan::flags(range.start-through,crate::plan::Cell::ready(RowSet::empty())))));
             }
             through = range.end;
@@ -379,7 +386,7 @@ impl Lattice {
             else if let Some((_,flags)) = all.pop() {
                 let mut zones = vec![];
                 parts.push(at.reach(&flags,&[],&bool,Some(&mut zones))?);
-                found.push((range,zones.into_iter().map(|cell|(index,cell)).collect()));
+                found.push((range,zones.into_iter().map(|(kind,cell)|(index,kind,cell)).collect()));
             }
         }
         Ok(())
@@ -389,26 +396,9 @@ impl Lattice {
         at.value(cell).ok()??.downcast().ok()
     }
 
-    pub(super) fn decode_page(&self,index:usize,column:&Column,plan:&ColumnPlan,selected:RowSet,at:&Arrived<'_>) -> VortexResult<Option<Decoded>> {
-        let mut ctx = self.ctx.clone();
-        let mut array = at.chunk(plan,0,&selected,&self.query.wanted(index),&mut ctx)?;
-        if let Shape::Dict { values,.. } = column.1.shape() {
-            if column.3.get().is_none() && let Some(value) = at.value(&values.entries().erase())? {
-                let _ = column.3.set(value.downcast().unwrap());
-            }
-            array = match array.zip(column.3.get()) {
-                Some((codes,dict)) => Some(dict.select(dict.checked(codes,&mut ctx)?)?),
-                None => None,
-            };
-        }
+    pub(super) fn decode_page(&self,index:usize,base:u64,plan:&ColumnPlan,selected:RowSet,at:&Arrived<'_>) -> VortexResult<Option<Decoded>> {
+        let array = at.chunk(plan,base,&selected,&self.query.wanted(index),&mut self.ctx.clone())?;
         Ok(array.map(|array|Mutex::new(Some((selected,array,None)))))
-    }
-}
-
-pub(super) fn codes(column:&Arc<ColumnPlan>) -> &Arc<ColumnPlan> {
-    match column.shape() {
-        Shape::Dict { codes,.. } => codes,
-        _ => column,
     }
 }
 
@@ -428,19 +418,27 @@ pub(super) fn needs(inputs:&[Need],scope:&Scope,spans:&mut Vec<Span>,cells:&mut 
 
 /// The nodes under a page, in the coordinates of the column. A lazy child is visited here only, and
 /// the later decode uses the same description.
-pub(super) fn page_inputs(plan:&Arc<ColumnPlan>,rows:Range<u64>,scope:&Scope,spans:&mut Vec<Span>,cells:&mut Vec<Arc<dyn AnyCell>>) -> VortexResult<Arc<ColumnPlan>> {
+pub(super) fn page_inputs(plan:&Arc<ColumnPlan>,rows:&RowSet,scope:&Scope,spans:&mut Vec<Span>,cells:&mut Vec<Arc<dyn AnyCell>>) -> VortexResult<Arc<ColumnPlan>> {
     vortex_ensure!(plan.objects().is_empty(),"unsupported cursor input: objects listed below a file");
     let own = |cell:Arc<dyn AnyCell>,spans:&mut Vec<Span>,cells:&mut Vec<_>| needs(&[Need::Value(cell)],scope,spans,cells);
     Ok(match plan.shape() {
         Shape::Concat { row_ends,.. } => {
-            let first = row_ends.partition_point(|&e|e<=rows.start);
+            let bounds = rows.bounds().unwrap();
+            let first = row_ends.partition_point(|&e|e<=bounds.start);
             let mut parts = vec![];
             for i in first..row_ends.len() {
                 let start = if i==0 { 0 } else { row_ends[i-1] };
-                if start>=rows.end { break }
-                parts.push(page_inputs(&plan.get(i)?,rows.start.max(start)-start..rows.end.min(row_ends[i])-start,scope,spans,cells)?);
+                if start>=bounds.end { break }
+                let local = rows.intersect(&RowSet::from_range(start..row_ends[i]));
+                if !local.is_empty() {
+                    let child = page_inputs(&plan.get(i)?,&local.shifted_back(start),scope,spans,cells)?;
+                    parts.push((i,child));
+                }
             }
-            Arc::new(ColumnPlan::lazy(plan.dtype().clone(),row_ends.clone(),move |i|Ok(parts[i-first].clone()))?)
+            Arc::new(ColumnPlan::lazy(plan.dtype().clone(),row_ends.clone(),move |i| {
+                let j = parts.binary_search_by_key(&i,|p|p.0).expect("selection only shrinks");
+                Ok(parts[j].1.clone())
+            })?)
         }
         Shape::Dict { codes,values } => {
             let codes = page_inputs(codes,rows,scope,spans,cells)?;
@@ -448,13 +446,13 @@ pub(super) fn page_inputs(plan:&Arc<ColumnPlan>,rows:Range<u64>,scope:&Scope,spa
             Arc::new(ColumnPlan::dict(codes,values.clone())?)
         }
         Shape::Validity { child,valid } => Arc::new(ColumnPlan::nullable(
-            page_inputs(child,rows.clone(),scope,spans,cells)?,page_inputs(valid,rows,scope,spans,cells)?)?),
+            page_inputs(child,rows,scope,spans,cells)?,page_inputs(valid,rows,scope,spans,cells)?)?),
         Shape::Leaf(leaf) => { needs(leaf.inputs(),scope,spans,cells); plan.clone() }
         Shape::Packed(cell) | Shape::Unopened(cell) => { own(cell.erase(),spans,cells); plan.clone() }
         // The elements are known when the offsets are here.
         Shape::List { offsets,elements,sizes } => {
-            let through = if sizes.is_some() { rows.end } else { rows.end+1 };
-            let offsets = page_inputs(offsets,rows.start..through,scope,spans,cells)?;
+            let at = if sizes.is_some() { rows.clone() } else { scandal_next_list::boundaries(rows).map_err(|e|vortex_err!("offsets: {e:?}"))? };
+            let offsets = page_inputs(offsets,&at,scope,spans,cells)?;
             let sizes = sizes.as_ref().map(|s|page_inputs(s,rows,scope,spans,cells)).transpose()?;
             Arc::new(ColumnPlan::list(plan.dtype().clone(),offsets,elements.clone(),sizes)?)
         }

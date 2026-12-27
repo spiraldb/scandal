@@ -85,7 +85,7 @@ pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> Vortex
         if wanted==under { parts.push(array); continue }
         let bounds = span.start.max(page.rows.start)..span.end.min(page.rows.end);
         let ranks = under.ranks();
-        device::records::add(&column.4,3,1);
+        device::records::add(&column.3,3,1);
         // Keep the dictionary visible to consumers of a row piece.
         // A slice around it would make them gather every entry first.
         let dict = array.as_opt::<Dict>();
@@ -93,7 +93,7 @@ pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> Vortex
         let part = codes.slice(ranks.before(bounds.start) as usize..ranks.before(bounds.end) as usize)?;
         let local = under.intersect(&RowSet::from_range(bounds));
         let part = if wanted==local { part } else {
-            device::records::add(&column.4,4,1);
+            device::records::add(&column.3,4,1);
             part.filter(local.subset_positional_mask(&wanted))?
         };
         parts.push(match dict {
@@ -102,6 +102,6 @@ pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> Vortex
         });
     }
     if parts.len()==1 { return Ok(parts.pop().unwrap()) }
-    device::records::add(&column.4,5,1);
+    device::records::add(&column.3,5,1);
     Ok(ChunkedArray::try_new(parts,column.1.dtype().clone())?.into_array())
 }

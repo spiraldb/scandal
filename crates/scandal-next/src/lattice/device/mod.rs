@@ -3,7 +3,7 @@
 use super::*;
 use planning::overlaps;
 type Host = (SegQueue<Box<Drive>>, Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>);
-use crate::plan::{Need, Plan};
+use crate::plan::Plan;
 use crate::scan::{Batch, Config, Progress, Stats};
 #[cfg(test)]
 use crate::scan::Query;
@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 
 type Op = (usize, Goal);
 type Scan = Cursor<Op, Seat, Engine>;
-type PlanInputs = Mutex<Option<(Arc<ColumnPlan>, Args, usize, Vec<Arc<pages::Shared>>)>>;
+type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId,RowSet,RowSet)>;
 
 pub(crate) type Drive = dyn FnMut(&dyn Fn()->u64) -> VortexResult<Progress> + Send;
@@ -41,7 +41,11 @@ type Grant = Arc<dyn Send+Sync>;
 type Path = VecDeque<(u64,Arc<AtomicU64>)>;
 type Expose<'a> = dyn Fn(usize,Goal,usize,u64)+'a;
 type SendWork<'a> = Push<'a,Op>;
-type Fields = Vec<(usize,usize,bool)>;
+enum Want {
+    Page(usize,usize,bool),
+    Proof(usize,usize),
+}
+type Fields = Vec<Want>;
 
 struct Device {
     lattice:Lattice, scan:Arc<Scan>, workers:usize, ordered:bool, prefix:bool, speculative:bool,
@@ -279,7 +283,7 @@ impl Device {
             let Some(file) = self.active[g].load_full() else { return Ok(()) };
             let mut fields = vec![];
             let units = file.run(self,goal,range,push,&expose,&mut fields,seat,now)?;
-            file.scope.offer(&self.wants,file.offer(fields,after));
+            file.scope.offer(&self.wants,file.offer(self,fields,after));
             let elapsed = (now().saturating_sub(begin)/units.max(1) as u64).max(1);
             if matches!(goal,Goal::Reduce(_)) { self.costs[1].fetch_min(elapsed,Relaxed); }
             if matches!(goal,Goal::Visible(_)) { self.costs[2].fetch_min(elapsed,Relaxed); }

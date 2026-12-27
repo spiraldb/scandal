@@ -2,21 +2,31 @@
 //! turn installs page inputs. The last handoff releases the file.
 use super::*;
 use pages::Arrived;
+use crate::ledger::Kind;
 use crate::plan::AnyCell;
 #[path="decide.rs"] mod decide;
 #[path="reduce.rs"] mod reduce;
 #[path="advice.rs"] mod advice;
 
+#[path="evidence.rs"] mod evidence;
+pub(super) use evidence::Inputs;
+
+struct Table {
+    range:Range<u64>, col:usize, kind:Kind, cell:Arc<dyn AnyCell>, args:Args,
+    installed:AtomicBool,
+}
+
 pub(super) struct File {
     g:usize, base:u64, end:u64, at:u64, rows:u64,
     cols:Vec<Column>, known:Arc<[Arc<[Page]>]>, strips:planning::Layout,
-    tables:Mutex<plan::Tables>, cold:Vec<(usize,Arc<dyn AnyCell>)>, args:Args, proofs:ArcSwapOption<(u64,Tests)>,
+    tables:Mutex<plan::Tables>, cold:Vec<Table>, proofs:ArcSwapOption<(u64,Tests)>,
     through:AtomicUsize, remaining:AtomicUsize,
     inputs:Vec<Vec<PlanInputs>>, retained:Vec<Vec<(AtomicUsize,Mutex<Option<Grant>>)> >,
     selected:Option<RowSet>, conditions:usize, pub(super) scope:plan::Scope,
 }
 pub(crate) struct Strip {
     decision:Decision, state:Mutex<Facts>,
+    trial:Mutex<Option<(ConditionId,usize)>>,
     missing:AtomicUsize, left:AtomicUsize,
     deferred:Mutex<Vec<(usize,Range<usize>)>>, grant:Mutex<Option<(Grant,Option<bool>)>>,
     mark:Arc<AtomicU64>, gate:AtomicUsize,
@@ -94,9 +104,13 @@ impl Device {
             }
             scope.hold(held);
         }
-        let mut spans = vec![];
-        for (_,cell) in &cold { pages::needs(cell.inputs(),&scope,&mut spans,&mut vec![]) }
-        args.extend(scope.keyed(spans).0);
+        let cold = cold.into_iter().map(|(range,i,kind,cell)| {
+            let mut spans = vec![];
+            pages::needs(cell.inputs(),&scope,&mut spans,&mut vec![]);
+            let inputs = scope.keyed(spans).0;
+            Table { range,col:i,kind,cell,args:inputs,installed:AtomicBool::new(false) }
+        }).collect();
+        let proofs = ArcSwapOption::from(Some(Arc::new((self.proof_version(),lattice.judge(&tables)?))));
         let strips:planning::Layout = strips.into_iter().map(|r|(r,OnceLock::new())).collect();
         let through = AtomicUsize::new(strips.len());
         let known:Arc<[_]> = cols.iter().take(lattice.query.projected).map(|c| c.2.clone()).collect();
@@ -104,10 +118,10 @@ impl Device {
             .map(|p| (AtomicUsize::new(overlaps(&strips,&p.rows).len()),Mutex::new(None))).collect()).collect();
         let inputs = cols.iter().map(|c| c.2.iter().map(|_|PlanInputs::default()).collect()).collect();
         let file = Arc::new(File { g,base,end,at,rows,cols,known,through,retained:users,inputs,tables:Mutex::new(tables),cold,
-            remaining:AtomicUsize::new(strips.len()),strips,proofs:ArcSwapOption::empty(),
-            selected:selected_rows,conditions:lattice.query.conditions.iter().count(),args,scope });
-        self.active[g].store(Some(file.clone()));
-        request(Goal::Entries,&file.args,&file.scope);
+            remaining:AtomicUsize::new(strips.len()),strips,proofs,
+            selected:selected_rows,conditions:lattice.query.conditions.iter().count(),scope });
+        self.active[g].store(Some(file));
+        self.begin_file(g,expose);
         Ok(())
     }
     fn fund(&self,strip:&Strip,start:u64,charge:usize) -> Option<Grant> {
@@ -137,7 +151,7 @@ impl File {
             Strip { decision:Decision::new(range,self.known.clone()),state:Mutex::new((live,vec![],vec![0;self.conditions],None)),
                 left:AtomicUsize::new(n),
                 grant:Default::default(),deferred:Default::default(),mark:Default::default(),
-                gate:Default::default(),missing:Default::default() }
+                gate:Default::default(),trial:Default::default(),missing:Default::default() }
         })
     }
     fn users(&self,page:&Page) -> Range<usize> {
@@ -155,16 +169,16 @@ impl File {
                 if page.rows.start<span.start || page.value.get().is_some() { continue }
                 let mut input = self.inputs[col][j].lock();
                 if input.is_none() {
-                    let (mut spans,mut cells) = (vec![],vec![]);
-                    let plan = pages::page_inputs(pages::codes(&column.1),page.rows.clone(),&self.scope,&mut spans,&mut cells)?;
-                    if column.3.get().is_none() && let Shape::Dict { values,.. } = column.1.shape() {
-                        pages::needs(&[Need::Value(values.entries().erase())],&self.scope,&mut spans,&mut cells);
-                    }
-                    let (args,new_bytes) = self.scope.keyed(spans);
-                    *input = Some((plan,args,new_bytes,self.scope.share(cells)));
+                    // One outer slot can stand for a whole chunk in a file of many groups.
+                    let (base,node) = match column.1.shape() {
+                        Shape::Concat { .. } => (page.rows.start,column.1.get(j)?),
+                        _ => (0,column.1.clone()),
+                    };
+                    let rows = RowSet::from_range(page.rows.start-base..page.rows.end-base);
+                    *input = Some(Inputs::new(node,base,&rows,&self.scope)?);
                 }
-                let (plan,_,new_bytes,_) = input.as_ref().unwrap();
-                charge += 2*(page.rows.end-page.rows.start) as usize*plan.dtype().element_size().unwrap_or(16)+new_bytes;
+                let input = input.as_ref().unwrap();
+                charge += 2*(page.rows.end-page.rows.start) as usize*input.plan.dtype().element_size().unwrap_or(16)+input.new_bytes;
             }
         }
         Ok(charge.max(1))
@@ -232,15 +246,6 @@ impl File {
         Ok(())
     }
 
-    pub(super) fn offer(&self,fields:Fields,after:&Await<'_,Op,Bytes>) -> (Args,u64) {
-        let mut pending = (vec![],0);
-        for (col,i,open) in fields {
-            let input = self.inputs[col][i].lock();
-            let Some((_,args,..)) = input.as_ref() else { assert!(!open); continue };
-            io::fetch(after,&mut pending,open.then_some((self.g,Goal::Open(self.cols[col].0))),i,args);
-        }
-        pending
-    }
     pub(super) fn run(&self,d:&Device,goal:Goal,range:Range<usize>,push:&SendWork<'_>,expose:&Expose<'_>,
         fields:&mut Fields,seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<usize> {
         let (lattice,cols) = (&d.lattice,&self.cols);
@@ -248,42 +253,42 @@ impl File {
         let units = range.len();
         for i in range {
             match goal {
-                Goal::Entries => {
-                    let read = |s|io::bytes(&self.args,s);
-                    let at = Arrived::new(&read,&lattice.ctx,&self.scope);
-                    let cold:Vec<_> = self.cold.iter().filter_map(|(i,cell)|Some((*i,lattice.table(cell,&at)?))).collect();
-                    if !cold.is_empty() { self.tables.lock().push((0..self.rows,cold)) }
-                    self.proofs.store(Some(Arc::new((d.proof_version(),lattice.judge(&self.tables.lock())?))));
-                    d.begin_file(self.g,expose)
-                }
+                Goal::Entries => self.apply_proof(d,push,fields,i)?,
                 Goal::Rank => if i<self.through.load(Acquire) { self.choose(d,push,fields,goal,i,None)? },
                 Goal::Visible(_) => return self.plan(d,i,expose,push,fields),
-                Goal::Open(col) => {
+                Goal::Field(key) | Goal::Open(key) => {
+                    let col = key;
                     let column = &cols[col];
                     let page = &column.2[i];
                     let selected = self.users(page).map(|j| self.strip(j).current(d,cols,seat,now).map(|r| r.intersect(&RowSet::from_range(page.rows.clone()))))
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
-                    let (plan,mut args,new_bytes,mut cells) = self.inputs[col][i].lock().take().unwrap();
+                    let mut input = self.inputs[col][i].lock().take().unwrap();
                     if rows.is_empty() {
                         page.land(Mutex::new(None), |user| self.resume(push,user,col));
                         continue
                     }
+                    if matches!(goal,Goal::Field(_)) {
+                        input.refine(d,col,&rows,&self.scope)?;
+                        *self.inputs[col][i].lock() = Some(input);
+                        fields.push(Want::Page(col,i,true));
+                        continue
+                    }
                     let n = rows.len();
                     let start = now();
-                    let read = |s|io::bytes(&args,s);
+                    let read = |s|io::bytes(&input.args,s);
                     let at = Arrived::new(&read,&lattice.ctx,&self.scope);
-                    let decoded = lattice.decode_page(col,column,&plan,rows,&at)?;
+                    let decoded = lattice.decode_page(col,input.base,&input.plan,rows,&at)?;
                     let (missing,edges) = (at.missing.take(),at.edges.take());
                     let Some(decoded) = decoded else {
                         for (cell,value) in at.made() {
                             let kept = self.scope.share(vec![cell]);
                             *kept[0].1.lock() = Some(value);
-                            cells.extend(kept);
+                            input.held.extend(kept);
                         }
-                        args.extend(self.scope.keyed(missing).0);
-                        *self.inputs[col][i].lock() = Some((plan,args,new_bytes,cells));
-                        fields.push((col,i,true));
+                        input.args.extend(self.scope.keyed(missing).0);
+                        *self.inputs[col][i].lock() = Some(input);
+                        fields.push(Want::Page(col,i,true));
                         continue
                     };
                     let elapsed = now().saturating_sub(start);
@@ -293,8 +298,8 @@ impl File {
                     // Elements at the edge of a page belong to its neighbour too.
                     if !edges.is_empty() {
                         for near in [i.wrapping_sub(1),i+1] {
-                            if let Some(input) = self.inputs[col].get(near) && let Some(input) = input.lock().as_mut() {
-                                input.1.extend(args.iter().filter(|a|edges.contains(&a.0)).cloned());
+                            if let Some(other) = self.inputs[col].get(near) && let Some(other) = other.lock().as_mut() {
+                                other.args.extend(input.args.iter().filter(|a|edges.contains(&a.0)).cloned());
                             }
                         }
                     }

@@ -1,3 +1,49 @@
+# Cursor evidence
+
+No new kind of evidence or test. Membership is a zone table with its declaring
+row range. The chosen test can buy a table, install it in the file proofs and
+choose again. One stretch tries an unknown source if even paying the exposed
+trip costs less than its possible saving. Later offers use the observed fraction
+decided for that condition, column and kind. A miss that decides nothing stops
+further paid trials for that generation, even if later groups would differ.
+
+A refinement changes the inputs of an open. Keep the same outer slot and use
+the selected children inside it. Price bytes still missing plus the part of a
+trip queued bytes cannot cover. Initially the live rows bound the possible
+saving. After the first index, estimate covered pages from its mean width.
+Uneven pages can fool that estimate. Admission still reserves the coarse size.
+
+Step 1, 6d3db8834 → this branch. DataFusion Parquet cursor, eight workers.
+Both compare binaries built with Ohm 1.100.0-18, defaults disabled, release,
+16 codegen units, LTO off. Medians of three alternating pairs in one quiet.sh
+session using short.py's run.invoke. All answer hashes matched within each query.
+
+| Query | Reads | Bytes | CPU ms | Wall ms |
+| --- | ---: | ---: | ---: | ---: |
+| C20 | 1141 → 1141 | 2073527812 → 2073527812 | 10360 → 10762 | 1278 → 1356 |
+| C23 | 597 → 589 | 451490361 → 458210825 | 1817 → 1869 | 629 → 629 |
+| C24 | 433 → 425 | 128429000 → 120256698 | 820 → 740 | 135 → 131 |
+| T6 | 239 → 262 | 48156947 → 48158902 | 303 → 297 | 53.3 → 53.8 |
+
+C24 saved 6.4% of bytes. C20 wall rose 6.1%. T6 spent 23 extra reads
+for 1,955 more bytes. An earlier T6 CPU regression prompted checking the
+smaller of page and survivor counts when estimating coverage.
+
+With SCANDAL_NEXT_ENGINE=cursor, all 29 cursor and four core tests passed,
+including 2,000 cases each for generated_cases, generated_cases_on_device and
+generated_heaps. All nine shares checks and four damaged-file tests passed.
+Three new range tests verified full and one-row scans at 0.1×, 1× and 10×
+local latency with identical reads and bytes across guesses, separated pages,
+Bloom exclusion, one trial across four groups keeping everything, and skipping
+both optional reads when a trip costs more than the chunk.
+
+Parquet differential passed 21 including the unchanged membership test.
+The documented list fallback still fails the leaves_opened assertion after
+returning the right count. exact_reads was ignored without its external fixture.
+No Loom, full workspace, or steps 2–3.
+
+<details><summary>Earlier D33 round</summary>
+
 # Incremental evidence (D33)
 
 A rejecting table now ends a scan while another read is still in flight. A proof that leaves every candidate alive can also withdraw the remaining requests for its filter column. This changes exploration only. A data batch still waits for all its inputs. An issued read may finish after the scan ends.
@@ -62,3 +108,5 @@ The randomized cases show a cost that the five studies miss. There are more step
 - All nine Loom models passed under the target-scoped loom flag and the log passed `scripts/check-loom-log.sh`. The new parking race explored four interleavings.
 - The reader build refused to share custom-labels even with both Ohm trust variables unset. The retry used those settings with `cargo +ohm -Zohm-defaults=no test --profile ci` and four build jobs. All eight Parquet tests passed, including 2,000 seeds each for single-file and multi-file differential tests.
 - The extended Vortex run was terminated by SIGTERM during the randomized comparisons. All six tests passed when the same Ohm-built test binary ran with the default counts of 300 flat and 60 nested files. The 2,000-case Vortex run is unverified.
+
+</details>
