@@ -628,6 +628,9 @@ impl Program {
     ) -> VortexResult<Option<Decoded>> {
         let mut ctx = self.ctx.clone();
         let mut wanted = self.query.wanted(index, self.limit);
+        wanted.lengths = matches!(self.query.columns[index].dtype, DType::Utf8(_) | DType::Binary(_))
+            && matches!(&self.query.projection, Some((_, Output::Project(expr)))
+                if self.query.columns[index].reads_byte_length(expr));
         let membership = self.membership.as_ref().filter(|_| index == 0);
         wanted.membership = membership.filter(|_| matches!(plan.shape(), Shape::List { .. }));
         // Select after the other tests have narrowed the page. The recipe

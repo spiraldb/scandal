@@ -142,14 +142,19 @@ impl<I: IntegerPType + AsPrimitive<u32>> DictionaryParts for DictExporter<I> {
     fn write_codes(&self, offset: usize, codes: &mut [u32]) -> VortexResult<()> {
         let src = &self.codes.as_slice::<I>()[offset..offset + codes.len()];
 
-        // A negative code becomes `usize::MAX`, so the bounds check below rejects it.
         let mut max_code = 0;
         match &self.nulls {
             None => {
-                for (dst, src) in codes.iter_mut().zip(src) {
-                    max_code = max_code.max(src.to_usize().unwrap_or(usize::MAX));
-                    *dst = src.as_();
+                // Reduce in the code width so narrow selections vectorize.
+                let mut largest = I::zero();
+                let mut negative = false;
+                for (dst, &code) in codes.iter_mut().zip(src) {
+                    largest = largest.max(code);
+                    negative |= code < I::zero();
+                    *dst = code.as_();
                 }
+                vortex_ensure!(!negative, "Negative dictionary code");
+                max_code = largest.to_usize().unwrap_or(usize::MAX);
             }
             Some((valid, slot)) => {
                 for (i, (dst, src)) in codes.iter_mut().zip(src).enumerate() {
@@ -251,6 +256,22 @@ mod tests {
         assert_eq!(codes, [1, 0, 1]);
         b.write_codes(0, &mut codes)?;
         assert_eq!(codes, [1, 1, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn negative_code_is_rejected_even_with_a_valid_maximum() -> VortexResult<()> {
+        // SAFETY: deliberately corrupt codes to test validation before DuckDB sees them.
+        let arr = unsafe {
+            DictArray::new_unchecked(
+                buffer![1i16, -1, 0].into_array(),
+                buffer![10i32, 20].into_array(),
+            )
+        };
+        let exporter = new_exporter(&arr, &ConversionCache::default())?;
+        let dict = exporter.as_dictionary().unwrap();
+        let mut codes = [0; 3];
+        assert!(dict.write_codes(0, &mut codes).is_err());
         Ok(())
     }
 

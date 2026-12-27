@@ -25,10 +25,11 @@ use datafusion::physical_plan::filter_pushdown::{
 };
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricValue, MetricsSet,
+    SplitMetrics,
 };
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::StatisticsArgs;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::stream::{BatchSplitStream, RecordBatchStreamAdapter};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::stream::try_unfold;
 use scandal::kernel::RowSet;
@@ -235,7 +236,13 @@ impl NextExec {
             task,
             self.partitions(),
             |mut config| {
-                config.batch_rows = task.session_config().batch_size();
+                // A projected RecordBatch can borrow the entire page. Keep
+                // short handoffs for limits and changing candidate sets.
+                if self.top_k.is_some() || !matches!(query.wanted, Wanted::All)
+                    || !matches!(query.emit, Emit::Project(_))
+                {
+                    config.batch_rows = task.session_config().batch_size();
+                }
                 config.top_k = self.top_k;
                 Scan::open(Arc::clone(&table.plan), query, config)
             },
@@ -775,10 +782,14 @@ impl ExecutionPlan for NextExec {
                 )))
             },
         );
-        Ok(Box::pin(cooperative(RecordBatchStreamAdapter::new(
-            self.schema(),
-            Box::pin(stream),
-        ))))
+        // Decode and convert a page once, then keep downstream expressions
+        // within the session working set. Arrow slices borrow the page buffers.
+        let rows = task.session_config().batch_size().max(1);
+        Ok(Box::pin(BatchSplitStream::new(
+            Box::pin(cooperative(RecordBatchStreamAdapter::new(self.schema(), Box::pin(stream)))),
+            rows,
+            SplitMetrics::new(&self.metrics, partition),
+        )))
     }
 }
 

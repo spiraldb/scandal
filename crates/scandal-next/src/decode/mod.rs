@@ -477,12 +477,12 @@ impl<'a, W> Arrived<'a, W> {
                 }
                 #[cfg(feature = "counters")]
                 crate::counters::codec();
-                let array = first.codec().decode_erased(&pieces, ctx)?;
+                let array = first.codec().decode_projected(&pieces, wanted.lengths, ctx)?;
                 vortex_ensure!(
                     array.dtype() == plan.dtype() && array.len() == count,
                     "invalid decoded page"
                 );
-                Some(if anywhere {
+                Some(if anywhere || wanted.lengths {
                     array
                 } else {
                     array.execute::<Canonical>(ctx)?.into_array()
