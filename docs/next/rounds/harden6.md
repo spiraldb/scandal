@@ -175,3 +175,25 @@ A wrapper around Value alone cannot enforce that lifetime.
   unlimited batch, eight reads, 1 GiB and local 100 µs / 3 GB/s or remote
   30 ms / 1 GB/s priors. ledger.rs caps the averaging denominator at 8.
   This is a first pass. No defaults changed.
+
+## Scaling baseline
+
+Program.rates clones three maps on every RCU update or retry in planning.rs
+and scheduler/evidence.rs. A temporary timer around those clones on SF1
+Vortex counted the following calls and aggregate elapsed microseconds.
+One run with tracing, including any descheduling inside a clone. Process
+CPU includes trace overhead. No comparison between builds is implied.
+
+| Query | Partitions | CPU ms | Clones | Entries copied | Clone µs |
+|---|---:|---:|---:|---:|---:|
+| Q1 | 1 | 541 | 25 | 222 | 81 |
+| Q1 | 4 | 521 | 94 | 911 | 276 |
+| Q1 | 8 | 605 | 184 | 1809 | 549 |
+| Q1 | 16 | 718 | 190 | 1862 | 527 |
+| Q6 | 1 | 113 | 19 | 137 | 32 |
+| Q6 | 4 | 141 | 24 | 147 | 50 |
+| Q6 | 8 | 148 | 23 | 144 | 52 |
+| Q6 | 16 | 173 | 19 | 128 | 49 |
+
+Cloning took under 0.6 ms in each run. This does not measure publication
+or reclamation. No concurrency changes or after measurements for this step.
