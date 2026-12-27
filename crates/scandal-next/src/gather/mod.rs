@@ -302,18 +302,7 @@ impl Gather {
                 Shape::Concat { .. } => self.plan.get(index)?,
                 _ => self.plan.clone(),
             };
-            vortex_ensure!(matches!(group.shape(), Shape::Struct { .. }), "expected a visible row group");
-            let scope = if group.held().is_empty() || Arc::ptr_eq(&group, &self.plan) {
-                scope.clone()
-            } else {
-                let mut child = Scope::below(&scope);
-                child.hold(group.held().to_vec());
-                Arc::new(child)
-            };
-            for (col, &field) in self.columns.iter().enumerate() {
-                let scope = Arc::new(Scope::below(&scope));
-                Block::schedule(self, &users, &scope, col, group.field(field)?, None, hits.clone());
-            }
+            Block::route(self, &users, &scope, group, hits)?;
         }
         (self.notify)();
         Ok(true)

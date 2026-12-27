@@ -137,7 +137,7 @@ impl ColumnPlan {
         Ok(Self::flags(rows, union))
     }
 
-    // Scan only. Remove with evidence::Visit, whose delete consumer
+    // Gather and the scan share this conversion. The delete consumer
     // takes a whole set. Program places the flag plan directly.
     pub(crate) fn delete_set(&self) -> VortexResult<Arc<dyn AnyCell>> {
         // The set backing Flags is already the answer. A fresh cell

@@ -27,12 +27,20 @@ pub(crate) struct Batch {
     pub blocks: Mutex<Vec<Arc<Block>>>,
     pub credit: Mutex<Option<Charge>>,
     columns: Vec<Mutex<Column>>,
+    missing: Mutex<Vec<u32>>,
 }
 
 /// The buffers themselves retain the credit through their last use.
 pub struct Delivery {
     pub id: u64,
     pub array: ArrayRef,
+    missing: Vec<u32>,
+    _ordinals: Charge,
+}
+
+impl Delivery {
+    /// Zero-based request ordinals omitted from the array, in ascending order.
+    pub fn missing(&self) -> &[u32] { &self.missing }
 }
 
 impl Batch {
@@ -46,7 +54,15 @@ impl Batch {
             id, left: (positions.len() * columns).into(), positions,
             output: Default::default(), admitted: false.into(), cancelled: false.into(),
             blocks: Default::default(), credit: Default::default(),
+            missing: Default::default(),
             columns: (0..columns).map(|_| Mutex::default()).collect(),
+        }
+    }
+
+    pub(super) fn exclude(self: &Arc<Self>, g: &Gather, ordinal: u32) {
+        self.missing.lock().push(ordinal);
+        if self.left.fetch_sub(g.columns.len(), AcqRel) == g.columns.len() {
+            g.ready.push(Ready::Batch(Arc::downgrade(self)));
         }
     }
 
@@ -69,6 +85,8 @@ impl Batch {
         let old = std::mem::take(&mut *self.blocks.lock());
         drop(old);
         let epoch = g.epoch.load(Acquire);
+        let mut missing = self.missing.lock().clone();
+        missing.sort_unstable();
         let mut inputs = vec![];
         let mut ctx = g.ctx.clone();
         let schema = g.plan.dtype().as_struct_fields();
@@ -77,10 +95,23 @@ impl Batch {
         for (&i, col) in g.columns.iter().zip(&self.columns) {
             let dtype = schema.field_by_index(i).unwrap();
             names.push(schema.names()[i].clone());
-            let Column { parts, indices, sources } = col.lock().clone();
+            let Column { parts, mut indices, mut sources } = col.lock().clone();
             let array = if parts.is_empty() {
                 lists::empty(&dtype)
             } else {
+                if !missing.is_empty() {
+                    let mut out = 0;
+                    let mut skip = missing.iter().copied().peekable();
+                    for i in 0..indices.len() {
+                        if skip.next_if_eq(&(i as u32)).is_none() {
+                            indices[out] = indices[i];
+                            sources[out] = sources[i];
+                            out += 1;
+                        }
+                    }
+                    indices.truncate(out);
+                    sources.truncate(out);
+                }
                 let parts = parts.into_iter().map(|(a, b)| {
                     inputs.extend(b.iter().cloned());
                     a
@@ -99,10 +130,15 @@ impl Batch {
             arrays.push(array);
         }
         let array = StructArray::try_new(
-            names.into(), arrays, self.positions.len(), Validity::NonNullable,
+            names.into(), arrays, self.positions.len() - missing.len(), Validity::NonNullable,
         )?.into_array();
-        let credit = self.credit.lock().take().unwrap_or_else(|| g.io.memory.empty());
+        let mut credit = self.credit.lock().take().unwrap_or_else(|| g.io.memory.empty());
         let job = Ready::Batch(Arc::downgrade(self));
+        let bytes = missing.capacity() * size_of::<u32>();
+        let Some(ordinals) = credit.split(bytes).or_else(|| g.storage(bytes, &job)) else {
+            g.park(job, epoch);
+            return Ok(());
+        };
         let Some((_, backing)) = backing::retain::<User>(credit, &array, &inputs, &[], |n| g.storage(n, &job)) else {
             g.park(job, epoch);
             return Ok(());
@@ -111,7 +147,7 @@ impl Batch {
             let retired = std::mem::take(&mut *col.lock());
             drop(retired);
         }
-        *self.output.lock() = Some(Delivery { id: self.id, array: backing::export(array, &backing)? });
+        *self.output.lock() = Some(Delivery { id: self.id, missing, _ordinals: ordinals, array: backing::export(array, &backing)? });
         (g.notify)();
         Ok(())
     }

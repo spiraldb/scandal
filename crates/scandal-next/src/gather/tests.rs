@@ -665,3 +665,55 @@ fn later_short_read_does_not_hide_a_wider_cached_range() {
     let bytes = g.scope.resident.as_ref().unwrap()(Span{object:0,offset:2,len:3}).unwrap();
     assert_eq!(bytes.as_slice(), &[2,3,4]);
 }
+
+#[test]
+fn delete_cell_precedes_payload_and_preserves_ordinal_holes() {
+    let (source, _) = fixture(1 << 20);
+    let deletes = Cell::read(Span { object: 0, offset: 99, len: 2 }, |bytes| {
+        let set = scandal::kernel::RowSet::from_indices(bytes.iter().copied().map(u64::from).collect())?;
+        Ok(Step::Ready(set, 16))
+    });
+    let plan = Plan::deleting(source.plan.clone(), deletes).unwrap();
+    let g = Gather::open(Arc::new(plan), vec![0], Config::new(scandal::session::new_scan_session())).unwrap();
+    g.announce(0, Arc::from([8, 2, 8, 4, 0])).unwrap();
+    g.announce(1, Arc::from([4, 8])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let r = g.next_read(0).unwrap();
+    assert_eq!(r.span().offset, 99);
+    assert!(g.next_read(0).is_none());
+    r.complete(1, Ok(vec![4, 8].into()));
+    while g.turn().unwrap() {}
+    while let Some(r) = g.next_read(1) {
+        assert_eq!(r.span().offset, 0);
+        land(r);
+    }
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(first)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&first, &g), [2, 0]);
+    assert_eq!(first.missing(), [0, 2, 3]);
+    let Poll::Ready(Some(second)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(second.array.len(), 0);
+    assert_eq!(second.missing(), [0, 1]);
+}
+
+
+#[test]
+fn local_delete_flags_under_a_file_delete_keep_physical_positions() {
+    let (source, _) = fixture(1 << 20);
+    let flags = ColumnPlan::resident(vortex_array::arrays::BoolArray::from_iter(
+        (0..12).map(|i| i == 2)).into_array());
+    let group = Plan::deletes(source.plan.clone(), flags).unwrap();
+    let file = Plan::concat(group.dtype().clone(), vec![source.plan.clone(), Arc::new(group)]).unwrap();
+    let set = scandal::kernel::RowSet::from_indices(vec![12]).unwrap();
+    let plan = Plan::deleting(Arc::new(file), Cell::ready(set)).unwrap();
+    let g = Gather::open(Arc::new(plan), vec![0], Config::new(scandal::session::new_scan_session())).unwrap();
+    g.announce(0, Arc::from([14, 2, 12, 13, 14])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    while let Some(r) = g.next_read(0) { land(r) }
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&batch, &g), [2, 1]);
+    assert_eq!(batch.missing(), [0, 2, 4]);
+}
