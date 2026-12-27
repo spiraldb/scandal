@@ -1,9 +1,28 @@
 # Direct gather
 
-One pinned visible file. Three scheduling concepts are ordered batches, blocks with waiting (batch, ordinal, lane) triples and a ready queue. The host lends addresses. The worker that completes a batch gathers duplicate lanes and retires scatter storage before delivery. To add deletes and residuals, check distinct group positions before payload and add a missing bit per excluded ordinal.
+I would use direct for sparse lookups. Scan shares more work over a long shuffle. Neither offers a hard memory cap.
 
-4f9323004 and 721546692 moved 1,753 lines into decode and reads including lists, net +107 Rust lines. Scan retains scheduling, urgency and cutoffs. The boundary improved, at the cost of a subscriber parameter and an Arc for traffic. No scan speed claim. 9486e7c9c applies the shared fixed-record change. Both sides cap priced gaps by spare credit after pending reads and decode.
+One pinned visible file, three scheduling concepts. Batches own output slots. Blocks carry waiting (batch, ordinal, lane) triples. Last arrivals enqueue ready blocks. The last worker gathers duplicates and releases scatter state before ordered delivery. To add deletes and residuals, test distinct group lanes before payload and mark excluded ordinals missing.
 
-Admit the head plus enough individual lanes to fill read seats. Extend the lead as the consumer drains. Reuse paid byte ranges on this root across admissions, evict under pressure and never reuse a masked decode for other lanes. Repeated setup and decode remain possible. Charge requests, maps, slots, selection and codec pieces, output and physical reads including gaps. Estimates are reservations, not allocator telemetry. Like scan, a head can borrow.
+673 production lines in gather, 54 in bench/race/direct.rs. Through scan has 527 in gather. 4f9323004 and 721546692 moved 1,753 lines into shared decode and reads, net +107. Scan keeps urgency and cutoffs and pays a subscriber parameter and an Arc for traffic. Cleaner boundary, no scan speed claim. Both use the scan side's link-priced fixed records, whole-page decision and flight credit.
 
-The adapter is bench/race/direct.rs. Use new binaries and fixtures under bench/race/repaired. Both 2,000-case mixed scan generators and the 2,000-seed gather oracle passed. The original scan at 7b10960e7 also exceeds the simulator's 300,000 active steps for seed 1992. An isolated diagnostic run with a larger ceiling verified all rows at 329,006 active steps.
+Admission starts with the head plus enough lanes to fill read seats. Delivery buys a longer lead. The host lends addresses. Keep paid ranges on this root until space is needed. Different lanes can still repeat setup and decode. Charge reads at pull, reserve maps, slots, selections, layouts and codec pieces, compact indirect results before scatter. Estimates miss allocator and codec internals. A committed head can borrow.
+
+## Direct / scan
+
+Ohm e5b3b356c / 4db74e479. Medians of three alternating rounds in one quiet session, 65,536 rows in batches of 1,024, all announced, eight workers, 64 MiB. Remote adds 30 ms at 1 GB/s. Decode measures array bytes including views before scatter. CPU includes verification.
+
+| File | First ms | k rows/s | Max gap ms | Read B/row | Decode B/row | CPU µs/row | Charged MiB | RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Parquet local | 2.8 / 9.0 | 1928 / 1583 | 5 / 13 | 11 / 11 | 632 / 169 | 1.29 / 0.71 | 13 / 13 | 46 / 47 |
+| Parquet remote | 63 / 70 | 528 / 630 | 31 / 13 | 15 / 11 | 632 / 169 | 1.31 / 0.75 | 14 / 13 | 46 / 48 |
+| Vortex local | 1.6 / 2.5 | 2179 / 2038 | 4 / 11 | 20 / 20 | 145 / 41 | 1.00 / 0.63 | 14 / 13 | 41 / 47 |
+| Vortex remote | 32 / 33 | 1114 / 1033 | 4 / 11 | 20 / 20 | 145 / 41 | 0.94 / 0.66 | 13 / 13 | 40 / 46 |
+| Lance local | 6.8 / 6.9 | 170 / 191 | 86 / 132 | 1026 / 1027 | 1024 / 1024 | 20.06 / 16.60 | 61 / 49 | 96 / 103 |
+| Lance remote | 73 / 75 | 76 / 122 | 151 / 166 | 6562 / 3826 | 1024 / 1024 | 7.21 / 4.68 | 64 / 75 | 143 / 134 |
+
+Lance remote took 482 / 174 reads. Eight ahead at 256 MiB reversed the result at 184 / 136 k rows/s. Cold 32-position Lance took 62 / 93 ms. In a separate paired session, 1,024 cold local Parquet positions took 65 / 406 ms at 68 / 88 MiB charged and 122 / 304 MiB RSS.
+
+One risk in scan (gather/mod.rs:144–162,308–311). A cancelled member of a live window may still fail its neighbours on a private page error. This is a reading of the code. Direct tests that case.
+
+009123f92 stops partial refunds waking waiters while the same head still owes credit. Simulator seed 1992 fell from 329,006 active steps on 7b10960e7 to 82,699 under the unchanged 300,000 ceiling. All 18 memory and wake models passed.
