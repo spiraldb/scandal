@@ -168,8 +168,6 @@ pub trait Requests: Sized {
     type More;
     /// The callback cannot return a second wave of requests.
     #[doc(hidden)]
-    const FIXED: bool = false;
-    #[doc(hidden)]
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout);
     #[doc(hidden)]
     fn bind<'a>(
@@ -186,7 +184,6 @@ impl<R: Request> Requests for R {
     type Layout = ();
     type Bound<'a> = R::Result<'a>;
     type More = std::convert::Infallible;
-    const FIXED: bool = true;
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) {
         out.push(self.need());
         (0, ())
@@ -255,7 +252,6 @@ impl Requests for Vec<Option<Span>> {
     type Layout = Self;
     type Bound<'a> = Sparse<'a>;
     type More = std::convert::Infallible;
-    const FIXED: bool = true;
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self) {
         out.extend(self.iter().flatten().copied().map(Need::Bytes));
         (0, self)
@@ -273,7 +269,6 @@ impl<R: Request, S: Requests> Requests for (R, S) {
     const OPTIONAL: u32 = S::OPTIONAL;
     type Bound<'a> = (R::Result<'a>, S::Bound<'a>);
     type More = S::More;
-    const FIXED: bool = S::FIXED;
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) {
         out.push(self.0.need());
         self.1.declare(out)
@@ -299,7 +294,6 @@ impl<R: Request, S: Requests> Requests for (Option<R>, S) {
     const OPTIONAL: u32 = S::OPTIONAL + 1;
     type Bound<'a> = (Option<R::Result<'a>>, S::Bound<'a>);
     type More = S::More;
-    const FIXED: bool = S::FIXED;
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) {
         let present = self.0.is_some();
         self.0.declare(out);

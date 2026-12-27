@@ -5,6 +5,7 @@ use std::sync::{Arc, Weak};
 
 use scandal::kernel::RowSet;
 use scandal::plan::Emit;
+use scandal_next_core::work::Charge;
 use vortex_array::ArrayRef;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
@@ -180,6 +181,29 @@ pub struct Read {
 enum Completion {
     Scan(scheduler::Flight, Weak<ScanState>),
     Bind(crate::seam::Bind),
+}
+
+// The physical backing owns the entire bill, including gaps. A slice
+// retained by a parser or a host can outlive the scan that read it.
+struct Paid {
+    data: ByteBuffer,
+    _credit: Charge,
+}
+impl AsRef<[u8]> for Paid {
+    fn as_ref(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+}
+
+pub(crate) fn paid(data: ByteBuffer, credit: Charge) -> ByteBuffer {
+    let alignment = data.alignment();
+    ByteBuffer::from_bytes_aligned(
+        bytes::Bytes::from_owner(Paid {
+            data,
+            _credit: credit,
+        }),
+        alignment,
+    )
 }
 
 impl Read {

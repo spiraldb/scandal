@@ -566,7 +566,7 @@ fn staggering_projection_pages_does_not_make_every_neighbour_urgent() {
     }
 }
 
-fn direct(bank: &Arc<Memory>, bell: Arc<AtomicUsize>) -> scan::Scan {
+fn direct_plan() -> Arc<Plan> {
     let col = ColumnPlan::array(
         8,
         DType::from(PType::U8),
@@ -582,7 +582,11 @@ fn direct(bank: &Arc<Memory>, bell: Arc<AtomicUsize>) -> scan::Scan {
             )
         },
     );
-    let plan = table(vec![Arc::new(col)]);
+    table(vec![Arc::new(col)])
+}
+
+fn direct(bank: &Arc<Memory>, bell: Arc<AtomicUsize>) -> scan::Scan {
+    let plan = direct_plan();
     let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
     scan::Scan::open(
         plan,
@@ -881,4 +885,111 @@ fn a_panicking_clock_ends_the_scan() {
     assert!(panic.is_err());
     assert!(worker.step(|| 1).is_err());
     assert!(scan.next_read(2).is_none());
+}
+
+#[test]
+fn an_underestimated_page_waits_for_its_turn_to_borrow() {
+    let bank = Memory::new(16);
+    let file = |offset| {
+        table(vec![Arc::new(ColumnPlan::array(
+            4,
+            DType::from(PType::U8),
+            Span {
+                object: 0,
+                offset,
+                len: 1,
+            },
+            |_| {
+                let backing = ByteBuffer::copy_from(vec![0; 4096]);
+                Ok(PrimitiveArray::new(
+                    backing.slice(1..5),
+                    vortex_array::validity::Validity::NonNullable,
+                )
+                .into_array())
+            },
+        ))])
+    };
+    let first = file(0);
+    let emit = Path::project(first.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
+    let plan = Plan::concat(first.dtype().clone(), vec![first, file(100)]).unwrap();
+    let scan = scan::Scan::open(
+        Arc::new(plan),
+        Query {
+            emit,
+            rows: None,
+            filter: None,
+            ordered: true,
+            wanted: Wanted::All,
+        },
+        Config {
+            bank: Some(bank.clone()),
+            workers: 2,
+            reads: 2,
+            ..config()
+        },
+    )
+    .unwrap();
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let mut active = reads(&scan);
+    active.sort_by_key(|r| r.span().offset);
+    assert_eq!(active.len(), 2);
+    active.pop().unwrap().complete(2, Ok(vec![0].into()));
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    assert_eq!(bank.debt(), 0);
+    assert!(bank.peak() <= 16);
+    active.pop().unwrap().complete(3, Ok(vec![0].into()));
+    for start in [0, 4] {
+        let Progress::Output(batch) = advance(&mut worker).unwrap() else {
+            panic!("missing output")
+        };
+        assert_eq!(batch.start, start);
+    }
+    assert!(matches!(advance(&mut worker), Ok(Progress::Done)));
+    assert_eq!(scan.stats().reads, 2);
+    assert_eq!(bank.drawn(), 0);
+}
+
+#[test]
+fn grouped_pieces_wait_for_another_borrower_before_publishing() {
+    let bank = Memory::new(8);
+    let plan = direct_plan();
+    let key = vortex_expr::col("a").bind(plan.dtype()).unwrap();
+    let emit = Emit::grouped_aggregate(vec![key], vec![AggRequest::row_count()]).unwrap();
+    let scan = scan::Scan::open(
+        plan,
+        Query {
+            emit,
+            rows: None,
+            filter: None,
+            ordered: false,
+            wanted: Wanted::All,
+        },
+        Config {
+            bank: Some(bank.clone()),
+            ..config()
+        },
+    )
+    .unwrap();
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let read = scan.next_read(1).unwrap();
+    let other = direct(&bank, Arc::default());
+    assert!(matches!(advance(&mut other.worker()), Ok(Progress::Idle)));
+    let loan = other.next_read(2).unwrap();
+    read.complete(3, Ok((0..8u8).collect::<Vec<_>>().into()));
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    assert_eq!(bank.peak(), 16);
+    drop(loan);
+    let mut groups = 0;
+    loop {
+        match advance(&mut worker).unwrap() {
+            Progress::Output(batch) => groups += batch.array.len(),
+            Progress::Done => break,
+            _ => panic!("lost a parked piece"),
+        }
+    }
+    assert_eq!(groups, 8);
+    assert_eq!(scan.stats().reads, 1);
+    assert_eq!(bank.drawn(), 0);
 }

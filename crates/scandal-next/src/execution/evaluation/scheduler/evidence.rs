@@ -7,6 +7,7 @@ pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) base: u64,
     pub(in crate::execution::evaluation::scheduler) args: Args,
     pub(super) new_bytes: usize,
+    pub(super) retry_bytes: usize,
     pub(super) held: Vec<Arc<pages::Shared>>,
     finer: Option<Cell<Arc<ColumnPlan>>>,
 }
@@ -44,6 +45,7 @@ impl Inputs {
             base,
             args,
             new_bytes,
+            retry_bytes: 0,
             held: scope.share(cells),
             finer,
         })

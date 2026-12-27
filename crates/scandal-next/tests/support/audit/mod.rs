@@ -131,9 +131,7 @@ impl<'a> Audit<'a> {
             Some(value) => (value, vec![]),
             None => {
                 let session = self.ctx.session().clone();
-                self.run(cell.inputs(), cell.likely(), |args| {
-                    cell.parse_in(args, Some(&session))
-                })?
+                self.run(cell.inputs(), |args| cell.parse_in(args, Some(&session)))?
             }
         };
         if let Some(tail) = value.downcast_ref::<Retained>() {
@@ -193,7 +191,6 @@ impl<'a> Audit<'a> {
     fn run(
         &mut self,
         needs: &[Need],
-        likely: &[Need],
         parse: impl Fn(&Inputs) -> VortexResult<Step<Value>>,
     ) -> VortexResult<(Value, Vec<Need>)> {
         let mut needs = needs.to_vec();
@@ -205,9 +202,6 @@ impl<'a> Audit<'a> {
             self.disjoint(&needs)?;
             match parse(&Inputs(&args))? {
                 Step::Ready(value, _) => {
-                    for hint in likely {
-                        self.input(hint)?;
-                    }
                     return Ok((value, needs));
                 }
                 Step::More(more) => {
@@ -283,7 +277,7 @@ impl<'a> Audit<'a> {
                 Ok(Rows::dense(array))
             }
             Shape::Leaf(leaf) => {
-                let (opened, _) = self.run(leaf.inputs(), &leaf.likely, |args| leaf.open(args))?;
+                let (opened, _) = self.run(leaf.inputs(), |args| leaf.open(args))?;
                 let piece = Piece {
                     opened,
                     rows: 0..plan.rows(),

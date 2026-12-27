@@ -195,12 +195,21 @@ impl Link {
     /// What a read costs before its first byte, and what the device can bring: at least what
     /// all reads bring together, and what one reader sees once its bytes come.
     pub fn estimate(&self) -> Estimate {
-        if self.told(3) == 0. {
+        let drain = self.told(3);
+        if drain == 0. {
             return self.prior;
         }
+        // When larger reads were no slower, the fit cannot identify a
+        // transfer rate. We still observed throughput across busy intervals.
+        let each = self.told(1);
+        let rate = if each > 0. {
+            drain.max(1. / each)
+        } else {
+            drain
+        };
         Estimate {
             latency_ns: self.told(0).round() as u64,
-            bytes_per_s: (self.told(3).max(1. / self.told(1)) * 1e9).round() as u64,
+            bytes_per_s: (rate * 1e9).round() as u64,
         }
     }
 }
@@ -293,6 +302,15 @@ mod tests {
         // Busy from 0 to 130. The sums halved at 5, which began a wave, and at 100.
         let t = link.totals.lock().unwrap();
         assert_eq!((t.from, t.to, t.before), (20, 130, 20));
+    }
+
+    #[test]
+    fn faster_large_reads_leave_only_the_observed_throughput() {
+        let link = Link::new(STORE);
+        link.land(2000, 0, 1000);
+        link.land(1000, 0, 2000);
+        assert_eq!(link.estimate().bytes_per_s, 1_500_000_000);
+        assert_eq!(link.estimate().round_trip_bytes(), 2250);
     }
 
     #[test]

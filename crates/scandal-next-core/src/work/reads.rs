@@ -42,15 +42,20 @@ impl<B, T> Slot<B, Resume<T>> {
     pub fn prune(&self, end: u64, flying: bool) -> bool {
         let mut users = self.users.lock().unwrap();
         let mut live = false;
+        let mut cancelled = Vec::new();
         for user in users.iter_mut() {
             if user.from < end {
                 live = true
             } else if let Some(cancel) = user.action.take() {
-                cancel(false)
+                cancelled.push(cancel)
             }
         }
         if !live && !flying {
             users.clear()
+        }
+        drop(users);
+        for cancel in cancelled {
+            cancel(false)
         }
         live
     }
@@ -172,4 +177,33 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static, K: Kinds> crate::Worke
         self.parked = result.is_pending();
         result
     }
+}
+
+#[cfg(all(test, not(loom)))]
+#[test]
+fn cancellation_can_inspect_subscribers() {
+    let slot = Arc::new(Slot::<(), Resume>::new(0..1));
+    let inspect = slot.clone();
+    slot.users.lock().unwrap().push(Resume {
+        waiting: None,
+        from: 1,
+        action: Some(Box::new(move |ok| {
+            assert!(!ok);
+            assert!(inspect.users.try_lock().is_ok());
+        })),
+    });
+    assert!(!slot.prune(1, true));
+    // A flight must still prevent a second maker.
+    let mut makers = vec![];
+    slot.require(
+        Resume {
+            waiting: None,
+            from: 0,
+            action: None,
+        },
+        &mut makers,
+        &(),
+        Resume::landed,
+    );
+    assert!(makers.is_empty());
 }

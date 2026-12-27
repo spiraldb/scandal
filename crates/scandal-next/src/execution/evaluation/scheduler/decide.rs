@@ -256,7 +256,11 @@ impl File {
                         )?
                         .execute::<Canonical>(&mut d.program.ctx.clone())?
                         .into_array();
-                    let (_, credit) = memory::retain(d.memory.empty(), &dense, held, &[]);
+                    let Some((_, credit)) =
+                        memory::retain(d.memory.empty(), &dense, held, &[], |_| None)
+                    else {
+                        continue;
+                    };
                     *held = credit;
                     *array = dense;
                     *under = wanted;

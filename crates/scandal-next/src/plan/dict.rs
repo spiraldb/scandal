@@ -89,33 +89,29 @@ impl ColumnPlan {
 
     /// One value in every row, with the zone that says so.
     pub fn constant(rows: u64, value: Scalar) -> Self {
-        let table = Cell::bind(
-            Cell::ready(value.clone()),
-            Vec::<Span>::new(),
-            move |value, session| {
-                let nan = value.dtype().is_float() && value.as_primitive().is_nan();
-                let known = (!value.is_null()).then(|| Scalar::clone(&value));
-                let count = |all: bool| Some(if all { rows } else { 0 });
-                let zone = Zone {
-                    upper: known.clone().map(InclusiveUpper),
-                    min: known,
-                    min_exact: true,
-                    max_exact: true,
-                    null_count: count(value.is_null()),
-                    nan_count: count(nan),
-                    ..Zone::default()
-                };
-                Ok(Step::Ready(
-                    ZoneTable::from_zones(
-                        value.dtype().clone(),
-                        [rows].into(),
-                        &[zone],
-                        &mut Self::context(session),
-                    )?,
-                    0,
-                ))
-            },
-        );
+        let table = Cell::bind(Cell::ready(value.clone()), move |value, session| {
+            let nan = value.dtype().is_float() && value.as_primitive().is_nan();
+            let known = (!value.is_null()).then(|| Scalar::clone(&value));
+            let count = |all: bool| Some(if all { rows } else { 0 });
+            let zone = Zone {
+                upper: known.clone().map(InclusiveUpper),
+                min: known,
+                min_exact: true,
+                max_exact: true,
+                null_count: count(value.is_null()),
+                nan_count: count(nan),
+                ..Zone::default()
+            };
+            Ok(Step::Ready(
+                ZoneTable::from_zones(
+                    value.dtype().clone(),
+                    [rows].into(),
+                    &[zone],
+                    &mut Self::context(session),
+                )?,
+                0,
+            ))
+        });
         Self::array(rows, value.dtype().clone(), Vec::<Span>::new(), move |_| {
             Ok(ConstantArray::new(value.clone(), rows as usize).into_array())
         })
@@ -143,37 +139,27 @@ impl ColumnPlan {
         let cell = match self.shape() {
             Shape::Leaf(leaf) => {
                 let leaf = leaf.clone();
-                let mode = if leaf.codec().fixed_inputs() {
-                    super::Mode::Fixed
-                } else {
-                    super::Mode::Extensible
-                };
-                Cell::recipe(
-                    leaf.inputs.to_vec(),
-                    leaf.likely.to_vec(),
-                    mode,
-                    move |inputs, session| {
-                        let opened = match leaf.open(inputs)? {
-                            Step::More(needs) => return Ok(Step::More(needs)),
-                            Step::Ready(opened, _) => opened,
-                        };
-                        let piece = Piece {
-                            opened,
-                            rows: 0..rows,
-                            mask: Mask::new_true(usize::try_from(rows)?),
-                        };
-                        let mut ctx = Self::context(session);
-                        let array = leaf.codec.decode_erased(&[piece], &mut ctx)?;
-                        vortex_ensure!(array.len() as u64 == rows, "wrong dictionary length");
-                        Dictionary::finish(array)
-                    },
-                )
+                Cell::recipe(leaf.inputs.to_vec(), move |inputs, session| {
+                    let opened = match leaf.open(inputs)? {
+                        Step::More(needs) => return Ok(Step::More(needs)),
+                        Step::Ready(opened, _) => opened,
+                    };
+                    let piece = Piece {
+                        opened,
+                        rows: 0..rows,
+                        mask: Mask::new_true(usize::try_from(rows)?),
+                    };
+                    let mut ctx = Self::context(session);
+                    let array = leaf.codec.decode_erased(&[piece], &mut ctx)?;
+                    vortex_ensure!(array.len() as u64 == rows, "wrong dictionary length");
+                    Dictionary::finish(array)
+                })
             }
             Shape::Concat { row_ends, .. } => {
                 let cells = (0..row_ends.len())
                     .map(|i| self.get(i)?.materialize())
                     .collect::<VortexResult<Vec<_>>>()?;
-                Cell::bind(cells, Vec::<Span>::new(), move |parts, _| {
+                Cell::bind(cells, move |parts, _| {
                     let arrays = parts.map(|d| d.array.as_ref().clone()).collect::<Vec<_>>();
                     let array = ChunkedArray::try_new(arrays, dtype.clone())?.into_array();
                     Dictionary::finish(array)
@@ -181,7 +167,6 @@ impl ColumnPlan {
             }
             Shape::Dict { codes, values } => Cell::bind(
                 (codes.materialize()?, values.materialize()?),
-                Vec::<Span>::new(),
                 |(codes, values), session| {
                     let mut ctx = Self::context(session);
                     let a =
@@ -212,7 +197,6 @@ impl ColumnPlan {
             }
             Shape::Validity { child, valid } => Cell::bind(
                 (child.materialize()?, valid.materialize()?),
-                Vec::<Span>::new(),
                 |(values, flags), session| {
                     let array = Self::mask(
                         values.array.as_ref().clone(),

@@ -60,10 +60,8 @@ impl Cell<Arc<Plan>> {
         + Sync
         + 'static,
     ) -> Self {
-        Self::bind_as(
+        Self::bind(
             (Span::trailer(object, size), None::<Span>),
-            Vec::<Span>::new(),
-            Mode::Extensible,
             move |args, _| parse(args),
         )
     }
@@ -83,19 +81,9 @@ impl Cell<ZoneTable> {
     }
 }
 
-enum Mode {
-    Fixed,
-    Extensible,
-}
-
 enum CellInner<T> {
     Ready(Arc<T>),
-    Read {
-        inputs: Vec<Need>,
-        likely: Vec<Need>,
-        mode: Mode,
-        parse: Parse<T>,
-    },
+    Read { inputs: Vec<Need>, parse: Parse<T> },
 }
 
 impl<T> Clone for Cell<T> {
@@ -137,42 +125,11 @@ impl<T: Send + Sync + 'static> Cell<T> {
         requests: R,
         parse: impl Fn(Bound<'_, R>) -> VortexResult<Step<T, R::More>> + Send + Sync + 'static,
     ) -> Self {
-        Self::read_likely(requests, Vec::<Span>::new(), parse)
+        Self::bind(requests, move |args, _| parse(args))
     }
 
-    /// Hints are independent of the required handles and never change their shape.
-    pub fn read_likely<R: Requests, L: Request>(
+    fn bind<R: Requests>(
         requests: R,
-        likely: Vec<L>,
-        parse: impl Fn(Bound<'_, R>) -> VortexResult<Step<T, R::More>> + Send + Sync + 'static,
-    ) -> Self {
-        Self::bind(requests, likely, move |args, _| parse(args))
-    }
-
-    fn bind<R: Requests, L: Request>(
-        requests: R,
-        likely: Vec<L>,
-        parse: impl Fn(Bound<'_, R>, Option<&VortexSession>) -> VortexResult<Step<T, R::More>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        Self::bind_as(
-            requests,
-            likely,
-            if R::FIXED {
-                Mode::Fixed
-            } else {
-                Mode::Extensible
-            },
-            parse,
-        )
-    }
-
-    fn bind_as<R: Requests, L: Request>(
-        requests: R,
-        likely: Vec<L>,
-        mode: Mode,
         parse: impl Fn(Bound<'_, R>, Option<&VortexSession>) -> VortexResult<Step<T, R::More>>
         + Send
         + Sync
@@ -180,8 +137,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
     ) -> Self {
         let mut inputs = SmallVec::new();
         let (layout, shape) = requests.declare(&mut inputs);
-        let likely = likely.into_iter().map(L::need).collect();
-        Self::recipe(inputs.into_vec(), likely, mode, move |inputs, session| {
+        Self::recipe(inputs.into_vec(), move |inputs, session| {
             erase::<_, R>(
                 parse(R::bind(inputs.0, layout, &shape, sealed::Key), session)?,
                 inputs.0.len(),
@@ -192,14 +148,10 @@ impl<T: Send + Sync + 'static> Cell<T> {
 
     fn recipe(
         inputs: Vec<Need>,
-        likely: Vec<Need>,
-        mode: Mode,
         parse: impl Fn(&Inputs, Option<&VortexSession>) -> VortexResult<Step<T>> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(CellInner::Read {
             inputs,
-            likely,
-            mode,
             parse: Box::new(parse),
         }))
     }
@@ -230,8 +182,6 @@ mod sealed {
 /// The engine's view of a cell. There are no others than [`Cell`].
 pub trait AnyCell: sealed::Sealed + Send + Sync {
     fn inputs(&self) -> &[Need];
-    fn likely(&self) -> &[Need];
-    fn fixed_inputs(&self) -> bool;
     fn ready(&self) -> Option<Value>;
     fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Value>> {
         self.parse_in(inputs, None)
@@ -248,18 +198,6 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
         match self {
             Self::Ready(_) => &[],
             Self::Read { inputs, .. } => inputs,
-        }
-    }
-    fn likely(&self) -> &[Need] {
-        match self {
-            Self::Ready(_) => &[],
-            Self::Read { likely, .. } => likely,
-        }
-    }
-    fn fixed_inputs(&self) -> bool {
-        match self {
-            Self::Ready(_) => true,
-            Self::Read { mode, .. } => matches!(mode, Mode::Fixed),
         }
     }
     fn ready(&self) -> Option<Value> {
@@ -394,32 +332,17 @@ pub struct Leaf {
     // One bit for each optional prefix, in the padding after part.
     pub(crate) layout: u32,
     pub(crate) inputs: SmallVec<[Need; 2]>,
-    /// What `open` will probably ask for next.
-    pub(crate) likely: SmallVec<[Need; 1]>,
     pub(crate) codec: Arc<dyn ErasedCodec>,
 }
 
 pub type Opened = Value;
 
-/// Cheap interior cuts in leaf-local row coordinates. An unopened leaf
-/// with no metadata uses Unknown. At lists strictly increasing interior
-/// ends, excluding zero and the length of the leaf.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Whether the decoder can cheaply restrict a leaf to an arbitrary row interval.
+/// Use Whole until the opened representation proves otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cuts {
-    Unknown,
     Anywhere,
-    At(Arc<[u64]>),
     Whole,
-}
-
-impl Cuts {
-    pub fn allows(&self, row: u64) -> bool {
-        match self {
-            Self::Anywhere => true,
-            Self::At(ends) => ends.binary_search(&row).is_ok(),
-            Self::Unknown | Self::Whole => false,
-        }
-    }
 }
 
 /// Plan interface for interpreters that supply the declared inputs in order.
@@ -430,9 +353,6 @@ pub trait ErasedCodec: Any + Send + Sync {
         None
     }
     fn output_type(&self) -> DType;
-    fn fixed_inputs(&self) -> bool {
-        false
-    }
     fn cuts(&self, _part: u32, _opened: Option<&Opened>) -> Cuts {
         Cuts::Whole
     }
@@ -484,7 +404,6 @@ pub trait Codec: Send + Sync + 'static {
             part,
             inputs,
             layout,
-            likely: SmallVec::new(),
             codec: self.clone(),
         }
     }
@@ -508,9 +427,6 @@ impl<'a, T: 'static> Run<'a, T> {
 impl<C: Codec> ErasedCodec for C {
     fn output_type(&self) -> DType {
         self.dtype()
-    }
-    fn fixed_inputs(&self) -> bool {
-        C::Inputs::FIXED
     }
     fn cuts(&self, part: u32, opened: Option<&Opened>) -> Cuts {
         Codec::cuts(
@@ -573,11 +489,6 @@ impl Leaf {
 
     pub fn open(&self, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         self.codec.open_erased(self.part, self.layout, inputs)
-    }
-
-    pub fn likely<R: Request>(mut self, request: R) -> Self {
-        self.likely.push(request.need());
-        self
     }
 }
 
@@ -703,7 +614,7 @@ impl<const R: bool> Plan<R> {
         let mut inputs = SmallVec::new();
         let (layout, shape) = requests.declare(&mut inputs);
         let expected = dtype.clone();
-        let array = Cell::recipe(inputs.to_vec(), vec![], Mode::Fixed, move |inputs, _| {
+        let array = Cell::recipe(inputs.to_vec(), move |inputs, _| {
             let array = read(Q::bind(inputs.0, layout, &shape, sealed::Key))?;
             vortex_ensure!(
                 array.len() as u64 == rows,
@@ -727,7 +638,6 @@ impl<const R: bool> Plan<R> {
                 part: 0,
                 inputs,
                 layout,
-                likely: SmallVec::new(),
                 codec,
             },
         )
