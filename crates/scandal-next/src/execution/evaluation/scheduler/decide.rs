@@ -92,6 +92,11 @@ impl File {
             return self.require(d, push, fields, i, Goal::Test(id), columns, &needed);
         }
         if d.top.is_some() {
+            if state.0.is_empty() || program.query.top.as_ref().unwrap().k() == 0 {
+                drop(state);
+                self.send(push, Goal::Rank, i..i + 1);
+                return Ok(());
+            }
             let keys = &program.query.conditions.iter().last().unwrap().input.columns;
             let live = state.0.clone();
             drop(state);
