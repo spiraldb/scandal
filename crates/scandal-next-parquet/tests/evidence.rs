@@ -195,10 +195,6 @@ fn a_missing_key_costs_only_the_filter() {
 }
 
 #[test]
-#[expect(
-    clippy::single_range_in_vec_init,
-    reason = "One interval, including its boundaries, is the input."
-)]
 fn an_unselective_equality_stops_buying_indexes() {
     let (file, meta) = file(4, true);
     let chunks: Vec<_> = meta
@@ -209,11 +205,29 @@ fn an_unselective_equality_stops_buying_indexes() {
             start..start + len
         })
         .collect();
-    let filter = meta.row_group(0).column(0);
-    let start = filter.bloom_filter_offset().unwrap() as u64;
-    let mut expected = vec![start..start + filter.bloom_filter_length().unwrap() as u64];
-    expected.extend(chunks);
-    assert_eq!(ranges(&file, None, Some(102), 100_000, 4 * GROUP), expected);
+    // At 100 us a 47-byte filter remains worth trying even after three
+    // misses on 4.8 MB chunks. At 600 us the first miss makes it lose,
+    // one retry earns credit immediately, then the last two go direct.
+    let expected = |filters| {
+        let mut reads = vec![];
+        for (i, chunk) in chunks.iter().enumerate() {
+            if i < filters {
+                let filter = meta.row_group(i).column(0);
+                let start = filter.bloom_filter_offset().unwrap() as u64;
+                reads.push(start..start + filter.bloom_filter_length().unwrap() as u64);
+            }
+            reads.push(chunk.clone());
+        }
+        reads
+    };
+    assert_eq!(
+        ranges(&file, None, Some(102), 100_000, 4 * GROUP),
+        expected(4)
+    );
+    assert_eq!(
+        ranges(&file, None, Some(102), 600_000, 4 * GROUP),
+        expected(2)
+    );
 }
 
 #[test]

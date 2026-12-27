@@ -716,7 +716,10 @@ fn large_file_does_not_reserve_megabytes_for_a_small_footer() {
 #[test]
 fn membership_can_exclude_a_key_inside_the_range_without_pages() {
     let session = scandal::session::new_scan_session();
-    let values = Int64Array::from_iter_values((0..100_000).map(|x| 2 * x));
+    // Keep the Bloom filter cheaper than opening the plain column so the
+    // scan has a reason to consult it even on a cold start.
+    let distinct = 600_000;
+    let values = Int64Array::from_iter_values((0..distinct).map(|x| 2 * x));
     let batch = RecordBatch::try_from_iter([("key", Arc::new(values) as ArrayRef)]).unwrap();
     let props = WriterProperties::builder()
         .set_dictionary_enabled(false)
