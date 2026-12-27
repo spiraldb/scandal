@@ -148,8 +148,7 @@ impl File {
             let ends = self.row_ends.clone();
             let ordinals = self.groups.clone();
             let footer = self.footer.clone();
-            let slot = footer.zones[field.0].get_or_init(Default::default).clone();
-            Cell::derived(slot, move || {
+            Cell::derived(footer.zones.clone(), field.0, move || {
                 stats::groups(&footer, field, Arc::clone(&ends), &ordinals)?
                     .ok_or_else(|| vortex_err!("missing column statistics"))
             })

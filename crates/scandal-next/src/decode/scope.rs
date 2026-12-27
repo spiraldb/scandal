@@ -109,7 +109,7 @@ pub(crate) struct Scope<W> {
     keys: Mutex<Keys<W>>,
     orders: Vec<SortKey>,
     made: smallvec::SmallVec<[MapLock<FxHashMap<Id, Weak<Shared>>>; 1]>,
-    held: OnceLock<Mutex<Vec<Arc<Shared>>>>,
+    held: OnceLock<Mutex<FxHashMap<usize, Arc<Shared>>>>,
     lent: Vec<Retained>,
     above: Option<Arc<Scope<W>>>,
 }
@@ -200,7 +200,10 @@ impl<W> Scope<W> {
 
     pub(crate) fn keep(&mut self, slots: Vec<Arc<Shared>>) {
         if !slots.is_empty() {
-            self.held.get_or_init(Mutex::default).lock().extend(slots);
+            let mut held = self.held.get_or_init(Mutex::default).lock();
+            for slot in slots {
+                held.entry(Arc::as_ptr(&slot) as usize).or_insert(slot);
+            }
         }
     }
 
@@ -219,8 +222,7 @@ impl<W> Scope<W> {
         }
         let shared = self.intern(cell.clone());
         let mut held = self.held.get_or_init(Mutex::default).lock();
-        if held.iter().any(|s| Arc::ptr_eq(s, &shared)) { return }
-        held.push(shared);
+        if held.insert(Arc::as_ptr(&shared) as usize, shared).is_some() { return }
         drop(held);
         if cell.recipe().is_some() { return }
         for need in cell.inputs() {
@@ -377,13 +379,16 @@ impl<W> Scope<W> {
 
     pub(crate) fn keyed(&self, spans: Vec<Address>) -> (Args<W>, usize) {
         let mut new_bytes = 0;
+        // A host loan can call back into the execution. Ask before
+        // locking any range map and release unused loans after unlocking.
+        let mut loans = std::iter::successors(Some(self), |s| s.above.as_deref())
+            .any(|s| s.resident.is_some())
+            .then(|| spans.iter().map(|a| self.lend(&self.short(a))).collect::<Vec<_>>());
         // One owner for the run unless an enclosing recipe declared
         // some of its keys. Keep the lock local to the column.
 
         let mut local = None;
-        let args = spans
-            .into_iter()
-            .map(|s| {
+        let args = spans.into_iter().enumerate().map(|(i, s)| {
                 let addr = self.short(&s);
                 let span = addr.span;
                 let mut enclosing = if addr.shared && self.above.is_some() {
@@ -401,7 +406,11 @@ impl<W> Scope<W> {
                 let slot = keys.entry(addr.clone()).or_default();
                 let value = slot.upgrade().unwrap_or_else(|| {
                     let cell = Arc::new(Slot::new(span.offset..span.offset + u64::from(span.len)));
-                    match self.lend(&addr) {
+                    let loan = match &mut loans {
+                        Some(ready) => ready[i].take(),
+                        None => self.lend(&addr),
+                    };
+                    match loan {
                         Some(bytes) => cell.land(Ok(bytes), |_| unreachable!()),
                         None => new_bytes += span.len as usize,
                     }

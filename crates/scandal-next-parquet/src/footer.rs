@@ -28,7 +28,7 @@ pub(crate) struct Footer {
 pub(crate) struct Parsed {
     pub metadata: Arc<ParquetMetaData>,
     pub schema: ParquetSchemaMap,
-    pub zones: Vec<OnceLock<Arc<OnceLock<Arc<ZoneTable>>>>>,
+    pub zones: Arc<[OnceLock<Arc<ZoneTable>>]>,
     payload: Option<ByteBuffer>,
 }
 
@@ -132,7 +132,7 @@ fn open_file(
         let weight = metadata.memory_size() + payload;
         let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &decode)?;
         Ok(Step::Ready(Parsed {
-            zones: vec![OnceLock::new(); schema.arrow_schema().fields().len()],
+            zones: vec![OnceLock::new(); schema.arrow_schema().fields().len()].into(),
             metadata, schema,
             payload: (payload > 0).then(|| ByteBuffer::copy_from(&last[..payload])),
         }, weight))

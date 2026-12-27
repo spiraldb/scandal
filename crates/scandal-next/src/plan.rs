@@ -84,7 +84,7 @@ impl Cell<ZoneTable> {
 }
 
 enum CellInner<T> {
-    Derived(Arc<std::sync::OnceLock<Arc<T>>>, Box<dyn Fn() -> VortexResult<T> + Send + Sync>),
+    Derived(Arc<[OnceLock<Arc<T>>]>, usize, Box<dyn Fn() -> VortexResult<T> + Send + Sync>),
     Ready(Arc<T>),
     Read { inputs: Vec<Need>, parse: Parse<T>, share: bool, key: Option<Box<crate::values::Recipe>> },
 }
@@ -183,8 +183,8 @@ impl<T: Send + Sync + 'static> Cell<T> {
 
     /// Lazily convert statistics into the parsed file's own slot. The
     /// closure belongs to the bind, only its physical answer survives.
-    pub fn derived(slot: Arc<std::sync::OnceLock<Arc<T>>>, make: impl Fn() -> VortexResult<T> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(CellInner::Derived(slot, Box::new(make))))
+    pub fn derived(slots: Arc<[OnceLock<Arc<T>>]>, field: usize, make: impl Fn() -> VortexResult<T> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(CellInner::Derived(slots, field, Box::new(make))))
     }
 
     /// Request cells discovered in an index, with access to the file's
@@ -208,7 +208,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
     /// Borrow a value supplied at construction without resolving anything.
     pub fn resident(&self) -> Option<&T> {
         match &*self.0 {
-            CellInner::Derived(slot, _) => slot.get().map(AsRef::as_ref),
+            CellInner::Derived(slots, field, _) => slots[*field].get().map(AsRef::as_ref),
             CellInner::Ready(value) => Some(value),
             CellInner::Read { .. } => None,
         }
@@ -258,7 +258,7 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
     }
     fn ready(&self) -> Option<Value> {
         match self {
-            Self::Derived(slot, _) => slot.get().map(|v| v.clone() as _),
+            Self::Derived(slots, field, _) => slots[*field].get().map(|v| v.clone() as _),
             Self::Ready(value) => Some(Arc::clone(value) as _),
             Self::Read { .. } => None,
         }
@@ -269,9 +269,9 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
         session: Option<&VortexSession>,
     ) -> VortexResult<Step<Value>> {
         Ok(match self {
-            Self::Derived(slot, make) => {
+            Self::Derived(slots, field, make) => {
                 let value = Arc::new(make()?);
-                Step::Ready(slot.get_or_init(|| value).clone() as _, 0)
+                Step::Ready(slots[*field].get_or_init(|| value).clone() as _, 0)
             }
             Self::Ready(value) => Step::Ready(Arc::clone(value) as _, 0),
             Self::Read { parse, .. } => match parse(inputs, session)? {

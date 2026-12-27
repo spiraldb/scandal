@@ -75,6 +75,25 @@ impl Version {
         Ok(Self::Local(meta.len(), meta.modified()?, id))
     }
 
+    fn revision(&self) -> Vec<u8> {
+        match self {
+            Version::Local(len, modified, id) => {
+                let changed = std::time::UNIX_EPOCH.checked_add(
+                    std::time::Duration::new(id[2], id[3] as u32));
+                let mature = |t: std::time::SystemTime| t.elapsed().is_ok_and(|age| age.as_secs() >= 1);
+                if cfg!(unix) && mature(*modified) && changed.is_some_and(mature) {
+                    format!("local:{len}:{modified:?}:{id:?}").into_bytes()
+                } else { vec![] }
+            }
+            Version::Store(m) => scandal::io::ObjectRevision::validated(
+                m.e_tag.as_deref(), m.version.as_deref(),
+            ).and_then(|revision| {
+                let v = revision.validators()?;
+                Some(format!("object:{:?}", (m.size, v.etag(), v.version())).into_bytes())
+            }).unwrap_or_default(),
+        }
+    }
+
     fn len(&self) -> u64 {
         match self {
             Self::Local(n, ..) => *n,
@@ -200,23 +219,7 @@ impl Files {
     }
 
     fn publish(&self, index: usize) {
-        let revision = match self.0.version(index).unwrap() {
-            Version::Local(len, modified, id) => {
-                let changed = std::time::UNIX_EPOCH.checked_add(
-                    std::time::Duration::new(id[2], id[3] as u32));
-                let mature = |t: std::time::SystemTime| t.elapsed().is_ok_and(|age| age.as_secs() >= 1);
-                if cfg!(unix) && mature(*modified) && changed.is_some_and(mature) {
-                    format!("local:{len}:{modified:?}:{id:?}").into_bytes()
-                } else { vec![] }
-            }
-            Version::Store(m) => scandal::io::ObjectRevision::validated(
-                m.e_tag.as_deref(), m.version.as_deref(),
-            ).and_then(|revision| {
-                let v = revision.validators()?;
-                Some(format!("object:{:?}", (m.size, v.etag(), v.version())).into_bytes())
-            }).unwrap_or_default(),
-        };
-        self.0.publish(index, revision);
+        self.0.publish(index, self.0.version(index).unwrap().revision());
     }
 
     pub(crate) async fn open_with(places: Vec<Location>, store: Arc<Store>) -> VortexResult<Arc<Self>> {
@@ -505,4 +508,36 @@ async fn truncation_on_a_held_handle_reports_the_revision_change() {
     File::create(path).unwrap();
     let error = files.read_local(span, &mut reader).unwrap_err();
     assert!(error.to_string().contains("changed since bind"), "{error}");
+}
+
+#[test]
+fn weak_validators_never_identify_reusable_bytes() {
+    let revision = |tag: &str, version: Option<&str>| {
+        Version::Store(ObjectMeta {
+            location: "one.parquet".into(),
+            last_modified: Default::default(),
+            size: 100,
+            e_tag: Some(tag.into()),
+            version: version.map(str::to_owned),
+        }).revision()
+    };
+    for tag in ["", " ", "*", " W/\"weak\""] {
+        assert!(revision(tag, None).is_empty());
+    }
+    assert!(!revision("strong", None).is_empty());
+    assert_ne!(revision("*", Some("a")), revision("*", Some("b")));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn both_local_clocks_must_have_advanced() {
+    let old = std::time::UNIX_EPOCH;
+    let now = std::time::SystemTime::now();
+    let version = |mtime, ctime: std::time::SystemTime| {
+        let t = ctime.duration_since(old).unwrap();
+        Version::Local(1, mtime, [1, 1, t.as_secs(), t.subsec_nanos().into()]).revision()
+    };
+    assert!(version(now, old).is_empty());
+    assert!(version(old, now).is_empty());
+    assert!(!version(old, old).is_empty());
 }

@@ -31,7 +31,7 @@ pub(crate) struct File {
 // lazy view with the session of the bind that will traverse it.
 struct Parsed {
     tail: vortex_buffer::ByteBuffer,
-    zones: OnceLock<Vec<OnceLock<Arc<OnceLock<Arc<scandal_next::condition::ZoneTable>>>>>>,
+    zones: OnceLock<Arc<[OnceLock<Arc<scandal_next::condition::ZoneTable>>]>>,
 }
 
 impl File {
@@ -97,10 +97,9 @@ impl File {
         let evidence = Evidence::Zones(Arc::new(move |path| {
             let &[field] = path else { return None };
             Some(zones.get(field.0)?.get_or_init(|| {
-                let slots = file.parsed.zones.get_or_init(|| vec![OnceLock::new(); zones.len()]);
-                let slot = slots[field.0].get_or_init(Default::default).clone();
+                let slots = file.parsed.zones.get_or_init(|| vec![OnceLock::new(); zones.len()].into());
                 let file = file.clone();
-                Cell::derived(slot, move || {
+                Cell::derived(slots.clone(), field.0, move || {
                     stats::file(&file, field)?.ok_or_else(|| vortex_err!("missing column statistics"))
                 })
             }).clone())

@@ -128,7 +128,8 @@ fn a_slow_read_holds_up_neither_the_others_nor_the_order() -> VortexResult<()> {
 fn required_failures_keep_the_kind_source_and_cause() {
     let session = new_scan_session();
     let files = objects(2);
-    let bad = Cell::<u8>::read(part(1, 20, 2), |_| Err(vortex_err!("bad magic")));
+    let bad = Cell::<u8>::read(part(1, 20, 2), |_| Err(vortex_err!("bad magic")))
+        .keyed_range::<u8>(part(1, 20, 2), 0);
     let root = Cell::<()>::read(bad, |_| panic!("failed input ran its parent"));
     for (reply, expected) in [
         (Ok(ByteBuffer::zeroed(2)), "bad magic"),
@@ -136,6 +137,7 @@ fn required_failures_keep_the_kind_source_and_cause() {
         (Err(vortex_err!("disk error")), "disk error"),
     ] {
         let error = Load::new(&root, &session, &files)
+            .with_store(Some(Store::new(1024)), Estimate::LOCAL_DISK, || 0, Default::default())
             .run(|_| reply.clone(), || unreachable!())
             .unwrap_err()
             .to_string();
