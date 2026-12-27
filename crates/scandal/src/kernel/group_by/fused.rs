@@ -406,14 +406,14 @@ impl<W: Word> Inputs<W> {
             let rows = &slots.rows[start..start + size];
             // Fixed widths keep the input pointers in registers.
             match inputs.as_slice() {
-                a @ [_] => Self::scatter(rows, a, sums),
-                a @ [_, _] => Self::scatter(rows, a, sums),
-                a @ [_, _, _] => Self::scatter(rows, a, sums),
-                a @ [_, _, _, _] => Self::scatter(rows, a, sums),
-                a @ [_, _, _, _, _] => Self::scatter(rows, a, sums),
-                a @ [_, _, _, _, _, _] => Self::scatter(rows, a, sums),
-                a @ [_, _, _, _, _, _, _] => Self::scatter(rows, a, sums),
-                a @ [_, _, _, _, _, _, _, _] => Self::scatter(rows, a, sums),
+                &[a] => Self::scatter(rows, &[a], sums),
+                &[a, b] => Self::scatter(rows, &[a, b], sums),
+                &[a, b, c] => Self::scatter(rows, &[a, b, c], sums),
+                &[a, b, c, d] => Self::scatter(rows, &[a, b, c, d], sums),
+                &[a, b, c, d, e] => Self::scatter(rows, &[a, b, c, d, e], sums),
+                &[a, b, c, d, e, f] => Self::scatter(rows, &[a, b, c, d, e, f], sums),
+                &[a, b, c, d, e, f, g] => Self::scatter(rows, &[a, b, c, d, e, f, g], sums),
+                &[a, b, c, d, e, f, g, h] => Self::scatter(rows, &[a, b, c, d, e, f, g, h], sums),
                 _ => {
                     for (i, &id) in rows.iter().enumerate() {
                         let start = id as usize * width;
