@@ -22,7 +22,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column};
 use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{ExecutionPlan, displayable};
+use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
@@ -378,5 +378,205 @@ async fn computed_projection_pushes_with_dynamic_filter_limit_and_residual() {
             run_formatted(&oracle, inexact_limit_sql).await,
             "{inexact_limit_sql}"
         );
+
+        // Hash-join dynamic filter remapping through pushed projection (`emit=project`):
+        // - without limit, with outer limit, with nulls (`IS NOT DISTINCT FROM`), renamed &
+        //   reordered columns, same column projected twice, computed join key left out, and
+        //   mixed plain + computed join keys across two joins.
+        let full_plan = ours
+            .sql("SELECT x > 10 AS cmp, k FROM p")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let _ = collect(Arc::clone(&full_plan), ours.task_ctx())
+            .await
+            .unwrap();
+        let full_stats = probe_scan(&full_plan, "emit=project")
+            .downcast_ref::<NextExec>()
+            .unwrap()
+            .stats()
+            .unwrap();
+        assert_eq!(full_stats.files_visited, 3);
+
+        let projected_cases: &[(&str, bool)] = &[
+            (
+                "SELECT b.bv, p_sub.cmp, p_sub.key_alias \
+                 FROM b JOIN (SELECT x > 100 AS cmp, k AS key_alias FROM p) p_sub \
+                 ON b.bk = p_sub.key_alias \
+                 ORDER BY p_sub.key_alias",
+                true,
+            ),
+            (
+                "SELECT b.bv, p_sub.k1, p_sub.cmp, p_sub.k2 \
+                 FROM b JOIN (SELECT k AS k1, x > 100 AS cmp, k AS k2 FROM p) p_sub \
+                 ON b.bk = p_sub.k2 \
+                 ORDER BY p_sub.k1",
+                true,
+            ),
+            (
+                "SELECT b.bv, p_sub.cmp, p_sub.key_alias \
+                 FROM b JOIN (SELECT x > 100 AS cmp, k AS key_alias FROM p) p_sub \
+                 ON b.bk = p_sub.key_alias \
+                 ORDER BY p_sub.key_alias LIMIT 2",
+                true,
+            ),
+            (
+                "SELECT b.bk, b.bv, count(*) AS n, count(p_sub.cmp) AS non_null_cmp \
+                 FROM b JOIN (SELECT x > 100 AS cmp, k AS key_alias FROM p) p_sub \
+                 ON b.bk IS NOT DISTINCT FROM p_sub.key_alias \
+                 GROUP BY b.bk, b.bv ORDER BY b.bk NULLS FIRST",
+                false,
+            ),
+            (
+                "SELECT b.bk, p_sub.shifted \
+                 FROM b JOIN (SELECT k + x AS shifted FROM p) p_sub \
+                 ON b.bk = p_sub.shifted \
+                 ORDER BY b.bk",
+                false,
+            ),
+            (
+                "SELECT b.bv, p_sub.cmp, p_sub.key_alias \
+                 FROM b \
+                 JOIN (SELECT x > 100 AS cmp, k AS key_alias FROM p) p_sub \
+                 ON b.bk = p_sub.key_alias \
+                 JOIN (VALUES (true), (false)) AS c(ck) \
+                 ON p_sub.cmp = c.ck \
+                 ORDER BY p_sub.key_alias",
+                true,
+            ),
+        ];
+
+        for &(sql, expect_pruned) in projected_cases {
+            let plan = ours
+                .sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let text = displayable(plan.as_ref()).indent(false).to_string();
+            assert!(text.contains("emit=project"), "{sql}\n{text}");
+            if expect_pruned {
+                assert!(
+                    text.lines().any(|line| line.contains("emit=project")
+                        && line.contains("dynamic=[DynamicFilter")),
+                    "expected dynamic filter on projected scan for {sql}:\n{text}"
+                );
+            } else if sql.contains("p_sub.shifted") {
+                assert!(
+                    !text.lines().any(|line| line.contains("emit=project")
+                        && line.contains("dynamic=[DynamicFilter")),
+                    "computed join key must not attach dynamic filter to table column for {sql}:\n{text}"
+                );
+            }
+
+            let batches = collect(Arc::clone(&plan), ours.task_ctx()).await.unwrap();
+            let actual = pretty_format_batches(&batches).unwrap().to_string();
+            let expected = run_formatted(&oracle, sql).await;
+            assert_eq!(
+                actual, expected,
+                "mismatch on {partitions} partitions for:\n{sql}"
+            );
+
+            if expect_pruned {
+                let stats = probe_scan(&plan, "emit=project")
+                    .downcast_ref::<NextExec>()
+                    .unwrap()
+                    .stats()
+                    .unwrap();
+                assert!(
+                    stats.reads < full_stats.reads && stats.bytes_read < full_stats.bytes_read,
+                    "expected row groups/files skipped for {sql}: {stats:?} vs full {full_stats:?}"
+                );
+                assert!(
+                    stats.rows_decoded.iter().sum::<u64>() < 32_000,
+                    "expected most row groups skipped for {sql}, decoded {:?}",
+                    stats.rows_decoded
+                );
+            }
+        }
+
+        // Unnest with a hash join: dynamic filter arrives on parent key `k` and skips groups/files,
+        // while a dynamic filter on the unnested element `elem` is left out.
+        let full_unnest_plan = ours
+            .sql("SELECT k, unnest(xs) AS elem FROM p")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let _ = collect(Arc::clone(&full_unnest_plan), ours.task_ctx())
+            .await
+            .unwrap();
+        let full_unnest_stats = probe_scan(&full_unnest_plan, "emit=unnest")
+            .downcast_ref::<NextExec>()
+            .unwrap()
+            .stats()
+            .unwrap();
+
+        let unnest_cases: &[(&str, bool)] = &[
+            (
+                "SELECT b.bv, u.elem, u.k_alias, u.k_dup \
+                 FROM b JOIN (SELECT unnest(xs) AS elem, k AS k_alias, k AS k_dup FROM p) u \
+                 ON b.bk = u.k_alias \
+                 ORDER BY u.k_alias, u.elem NULLS FIRST",
+                true,
+            ),
+            (
+                "SELECT keys.ek, count(*) \
+                 FROM (VALUES (1), (3)) AS keys(ek) \
+                 JOIN (SELECT k, unnest(xs) AS elem FROM p WHERE k >= 95990) u \
+                 ON keys.ek = u.elem \
+                 GROUP BY keys.ek ORDER BY keys.ek",
+                false,
+            ),
+        ];
+
+        for &(sql, expect_dynamic_on_parent) in unnest_cases {
+            let plan = ours
+                .sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let text = displayable(plan.as_ref()).indent(false).to_string();
+            assert!(text.contains("emit=unnest"), "{sql}\n{text}");
+            let has_dyn = text.lines().any(|line| {
+                line.contains("emit=unnest") && line.contains("dynamic=[DynamicFilter")
+            });
+            assert_eq!(
+                has_dyn, expect_dynamic_on_parent,
+                "unexpected dynamic filter attachment for {sql}:\n{text}"
+            );
+
+            let batches = collect(Arc::clone(&plan), ours.task_ctx()).await.unwrap();
+            let actual = pretty_format_batches(&batches).unwrap().to_string();
+            let expected = run_formatted(&oracle, sql).await;
+            assert_eq!(
+                actual, expected,
+                "unnest mismatch on {partitions} partitions:\n{sql}"
+            );
+
+            if expect_dynamic_on_parent {
+                let stats = probe_scan(&plan, "emit=unnest")
+                    .downcast_ref::<NextExec>()
+                    .unwrap()
+                    .stats()
+                    .unwrap();
+                assert!(
+                    stats.reads < full_unnest_stats.reads
+                        && stats.bytes_read < full_unnest_stats.bytes_read,
+                    "expected row groups/files skipped on unnest join: {stats:?} vs full {full_unnest_stats:?}"
+                );
+                assert!(
+                    stats.rows_decoded.iter().sum::<u64>() < 32_000,
+                    "expected most row groups skipped on unnest join, decoded {:?}",
+                    stats.rows_decoded
+                );
+            }
+        }
     }
 }

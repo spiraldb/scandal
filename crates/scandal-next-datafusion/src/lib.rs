@@ -50,9 +50,27 @@ pub fn register_rules_with_aggregates(
     mut builder: SessionStateBuilder,
     enabled: bool,
 ) -> SessionStateBuilder {
-    builder = builder.with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
-    builder =
-        builder.with_physical_optimizer_rule(Arc::new(ScandalUnnestRule::<NextExec>::default()));
+    let mut rules = builder
+        .physical_optimizers()
+        .take()
+        .unwrap_or_default()
+        .rules;
+    rules.extend(
+        builder
+            .physical_optimizer_rules()
+            .take()
+            .into_iter()
+            .flatten(),
+    );
+    rules.retain(|rule| rule.name() != "scandal_unnest_pushdown");
+    let before = rules
+        .iter()
+        .position(|rule| matches!(rule.name(), "PushdownSort" | "FilterPushdown(Post)"))
+        .unwrap_or(rules.len());
+    rules.insert(before, Arc::new(ScandalUnnestRule::<NextExec>::default()));
+    builder = builder
+        .with_physical_optimizer_rules(rules)
+        .with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
     if enabled {
         builder = builder.with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
         builder = builder
