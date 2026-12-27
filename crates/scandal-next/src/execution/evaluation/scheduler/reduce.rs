@@ -1,10 +1,12 @@
 //! Handoff, grouped pieces and retirement of the last page user.
 use super::*;
+use scandal::kernel::project::Evaluated;
 use vortex_array::{
     arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt},
     dtype::NativePType,
     match_each_native_ptype,
 };
+use vortex_array::{ArrayEq, EqMode};
 use vortex_mask::Mask;
 
 impl File {
@@ -121,7 +123,7 @@ impl File {
             // Fund the result once. No prefix may be visible if we have
             // to discard this attempt and repeat the piece.
             let op = (self.g, Goal::Reduce(index, count));
-            let fund = |array: &ArrayRef| d.output_credit(op, array, &inputs, park);
+
             let mut ctx = program.ctx.clone();
             let mut saved = 0;
             match out {
@@ -144,7 +146,7 @@ impl File {
                     let array =
                         eval_grouped_partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
                     let elapsed = now().saturating_sub(started);
-                    let Some(credit) = fund(&array) else {
+                    let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                         return Ok(false);
                     };
                     d.records.group(array.len(), elapsed);
@@ -153,8 +155,32 @@ impl File {
                 }
                 Output::Project(expr) => {
                     let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
-                    let array = crate::recipes::apply(&batch, expr, &mut ctx)?;
-                    let Some(credit) = fund(&array) else {
+                    let mut resume = Some(park);
+                    let array = crate::recipes::apply_with(&batch, expr, &mut ctx, &mut |child, ctx| {
+                        for col in &input.columns {
+                            let column = &cols[*col];
+                            for j in covering(column, &span) {
+                                let Some(page) = column.2[j].get() else {continue};
+                                let mut page = page.lock();
+                                let Some((_, source, _, held, values)) = page.as_mut() else {continue};
+                                if !child.depth_first_traversal().any(|a| source.depth_first_traversal().any(|b| a.array_eq(&b,EqMode::Ptr))) { continue; }
+                                if let Some(v) = values.iter().find(|v| v.matches(child)) {
+                                    inputs.extend_from_slice(held);
+                                    return Ok(v.clone());
+                                }
+                                let v = Evaluated::new(child, ctx)?;
+                                if resume.is_some() && let Some(paid) = d.output_credit(op, v.result(), held, || resume.take().unwrap()()) {
+                                    inputs.extend_from_slice(&paid);
+                                    held.extend(paid);
+                                    values.push(v.clone());
+                                }
+                                return Ok(v);
+                            }
+                        }
+                        Evaluated::new(child, ctx)
+                    })?;
+                    let Some(park) = resume else { return Ok(false); };
+                    let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                         return Ok(false);
                     };
                     d.enqueue(
@@ -178,7 +204,7 @@ impl File {
                             array =
                                 array.slice(0..array.len().min(d.tail.load(Acquire) as usize))?;
                         }
-                        let Some(credit) = fund(&array) else {
+                        let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                             return Ok(false);
                         };
                         for start in (0..array.len()).step_by(program.batch as usize) {

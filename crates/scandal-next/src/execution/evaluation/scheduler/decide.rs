@@ -177,7 +177,7 @@ impl File {
                     }
                     let Some(slot) = page.get() else { continue };
                     let mut value = slot.lock();
-                    let Some((under, array, _, held)) = value.as_mut() else {
+                    let Some((under, array, _, held, _)) = value.as_mut() else {
                         continue;
                     };
                     let wanted = under.intersect(&state.0);

@@ -83,7 +83,7 @@ pub(super) fn select(
         }
         let (under, array) = {
             let value = page.get().unwrap().lock();
-            let (rows, array, _, held) = value.as_ref().unwrap();
+            let (rows, array, _, held, _) = value.as_ref().unwrap();
             keep(held);
             (rows.clone(), array.clone())
         };

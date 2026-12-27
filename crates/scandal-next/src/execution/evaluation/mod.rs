@@ -43,6 +43,7 @@ type Decoded = Mutex<
         ArrayRef,
         Option<(ConditionId, RowSet)>,
         Vec<scheduler::Backing>,
+        Vec<scandal::kernel::project::Evaluated>,
     )>,
 >;
 type User = (Option<ConditionId>, usize);

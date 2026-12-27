@@ -624,7 +624,7 @@ impl File {
                     let args = std::mem::take(&mut input.args);
                     let made = {
                         let mut value = decoded.lock();
-                        let (_, array, _, held) = value.as_mut().unwrap();
+                        let (_, array, _, held, _) = value.as_mut().unwrap();
                         let Some((made, buffers)) =
                             memory::retain(credit, array, &[], &args, |n| {
                                 d.decode(op, i, n, || {

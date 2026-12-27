@@ -1,3 +1,4 @@
+use vortex_array::arrays::{Dict, Struct, dict::DictArraySlotsExt, struct_::StructArrayExt};
 use super::*;
 use crate::condition::ZONE_TRIALS;
 use crate::plan::{Cell, Evidence};
@@ -559,4 +560,34 @@ fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
         assert!(matches!(advance(&mut worker), Ok(Progress::Done)));
         assert_eq!(ZONE_TRIALS.get() - trials, 1);
     }
+}
+
+#[test]
+fn projection_shares_cast_dictionary_values() {
+    let codes = ints((0..4096).map(|i| i%256), &[4096], 0);
+    let entries = ints(0..256, &[256], 9000);
+    let plan = table(vec![Arc::new(ColumnPlan::dict(codes,entries).unwrap())]);
+    let cast = vortex_expr::cast(vortex_expr::col("a"), DType::Primitive(PType::F64, NonNullable));
+    let expr = vortex_expr::pack([("v",cast)], NonNullable);
+    let query = Query { rows:None, ordered:false, filter:None, wanted:Wanted::All, emit:Emit::Project(expr.bind(plan.dtype()).unwrap()) };
+    let config = Config { workers:8, batch_rows:512, objects: vec![Object { name: vec![1], revision: vec![] }], ..Config::new(scandal::session::new_scan_session()) };
+    let scan = scan::Scan::open(plan,query,config).unwrap();
+    let mut worker=scan.worker();
+    let mut values=vec![];
+    loop {
+        match advance(&mut worker).unwrap() {
+            Progress::Output(batch) => {
+                let field = batch.array.as_opt::<Struct>().unwrap().unmasked_field(0).clone();
+                values.push(field.as_opt::<Dict>().unwrap().values().clone());
+            }
+            Progress::Idle => for read in reads(&scan) {
+                let len = read.span().len;
+                read.complete(2, Ok(vec![0;len as usize].into()));
+            },
+            Progress::Done => break,
+            _ => unreachable!()
+        }
+    }
+    assert_eq!(values.len(),8);
+    assert!(values.iter().all(|v| ArrayRef::ptr_eq(v,&values[0])));
 }

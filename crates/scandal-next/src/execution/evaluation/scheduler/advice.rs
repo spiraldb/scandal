@@ -61,7 +61,7 @@ impl Program {
                     continue;
                 }
                 let mut value = page.get().unwrap().lock();
-                let (rows, array, cache, _) = value.as_mut().unwrap();
+                let (rows, array, cache, _, _) = value.as_mut().unwrap();
                 if cache.as_ref().is_none_or(|(key, _)| *key != id) {
                     let batch = c.input.build(rows.len() as usize, |_| Ok(array.clone()))?;
                     let mask = c.filter(&batch, &mut self.ctx.clone())?;
