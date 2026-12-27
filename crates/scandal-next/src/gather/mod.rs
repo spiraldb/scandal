@@ -71,8 +71,6 @@ pub struct Gather {
     delivered: AtomicU64,
     decoded: AtomicU64,
     packed: AtomicU64,
-    inputs: AtomicU64,
-    records: AtomicU64,
 }
 
 impl Drop for Gather {
@@ -117,7 +115,7 @@ impl Gather {
                 ended: false.into(),
                 failure: Default::default(),
                 future: Default::default(), prefix: 0.into(), waves: 0.into(), covered: 0.into(), output_bytes: 0.into(), delivered: 0.into(),
-                decoded: 0.into(), packed: 0.into(), inputs: 0.into(), records: 0.into(),
+                decoded: 0.into(), packed: 0.into(),
             }
         }))
     }
@@ -193,10 +191,10 @@ impl Gather {
             (self.output_bytes.load(Relaxed) as usize).div_ceil(done)
         };
         let packed = self.packed.load(Relaxed) as usize;
-        let inputs = self.inputs.load(Relaxed) as usize;
-        let values = packed.div_ceil(done.max(1));
-        // Destination indices, selection, ranks and take indices.
-        let marks = width + self.columns.len() * size_of::<[u64; 4]>();
+        // Only the output and its scatter map survive a full wave.
+        // Source arrays and slot tables are temporary, like codec scratch.
+        let marks = size_of::<Hit>() + self.columns.len() * (size_of::<u32>() + size_of::<u64>());
+        let estimate = marks.saturating_add(width);
         // The first prefix buys a sample without delaying a lookup.
         // For each subsequent pass, estimate how much input and decode
         // the head would share with the backlog at observed block size.
@@ -210,17 +208,12 @@ impl Gather {
         let covered = self.covered.load(Relaxed) as usize / waves;
         let file = (self.plan.rows() as usize).saturating_mul(self.columns.len()).max(1);
         let shared = excess.saturating_mul(covered.min(file)) / file;
-        // Indices and packed sources coexist with the output. Input
-        // slots for shared pages are a cost per pass, not per row.
-        let slots = inputs.saturating_mul(block::PER_INPUT) / waves;
-        let estimate = marks + values + self.columns.len() * size_of::<Hit>()
-            + (self.records.load(Relaxed) as usize).div_ceil(done.max(1));
         let backlog = q.iter().map(|b| b.positions.len()).sum::<usize>();
         let capacity = self.io.memory.capacity().max(1);
         // The packed backlog competes with one pass worth of work.
         // Stop extending the lead when the first delivery would have
         // to wait for more bytes than the prefix saves.
-        let extra = (shared / values.max(1)).min(backlog.saturating_mul(shared) / capacity);
+        let extra = (shared / width.max(1)).min(backlog.saturating_mul(shared) / capacity);
         let mut lead = head.positions.len().saturating_add(self.depth.max((self.prefix.load(Relaxed) as usize).saturating_add(extra)));
         // Prefer sharing a decode among known subscribers to holding
         // reproducible bytes for an unannounced one.
@@ -233,16 +226,15 @@ impl Gather {
         self.make_room(rows.saturating_mul(estimate));
         let q = self.order.lock();
         if q.front().is_none_or(|b| b.admitted.load(Acquire)) { return Ok(false) }
-        let mut working = self.io.memory.available().saturating_sub(self.headroom()).saturating_sub(slots);
+        let mut working = self.io.memory.available();
         for batch in q.iter() {
-            // Reserve indices now. Allow space for both the source and
-            // compacted result without billing the read before its pull.
+            // Charge the map now and the actual array at publication.
             let rows = batch.positions.len();
-            let estimate = rows * estimate;
+            let estimate = rows.saturating_mul(estimate);
             if !users.is_empty() && (rows > lead || estimate > working) { break }
             lead = lead.saturating_sub(rows);
             working = working.saturating_sub(estimate);
-            let cost = rows * (marks + size_of::<Hit>()) + batch.unfunded;
+            let cost = rows * marks + batch.unfunded;
             let mut credit = self.io.memory.empty();
             if !credit.extend(cost) {
                 if !users.is_empty() { break }
@@ -529,10 +521,7 @@ impl Driver for Gather {
     fn scattered(&self) -> bool { true }
     fn pack_ranges(&self) -> bool { self.ended.load(Acquire) }
     fn decode_room(&self) -> usize {
-        // A landing may have to hold the selected records and their
-        // coalesced source simultaneously.
-        let useful = self.io.bytes.load(Relaxed) as usize;
-        self.headroom().saturating_add(useful)
+        self.headroom()
     }
     fn demand(&self) -> usize {
         if self.failure.get().is_some() { return 0 }

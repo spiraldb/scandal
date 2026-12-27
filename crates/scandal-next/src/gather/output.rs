@@ -1,16 +1,14 @@
 //! Each output column has one destination per input ordinal. Keep a
 //! single reference to a decoded array per batch using it.
 use super::*;
-use crate::decode::{backing::{self, Backing}, lists};
+use crate::decode::{backing, lists};
 use scandal_next_core::work::Charge;
 use std::sync::atomic::AtomicUsize;
 use vortex_array::{ArrayRef, IntoArray, match_each_native_ptype, builtins::ArrayBuiltins, arrays::{ChunkedArray, Primitive, PrimitiveArray, StructArray, VarBinViewArray}, builders::{ArrayBuilder, VarBinViewBuilder}, validity::Validity};
 
-type Value = (ArrayRef, Arc<Vec<Backing>>);
-
 #[derive(Default)]
 struct Column {
-    parts: Vec<Value>,
+    parts: Vec<ArrayRef>,
     sources: Vec<u32>,
     indices: Vec<u64>,
 }
@@ -66,7 +64,7 @@ impl Batch {
         }
     }
 
-    pub(super) fn put(&self, col: usize, value: &Value, hits: &[Hit]) {
+    pub(super) fn put(&self, col: usize, value: &ArrayRef, hits: &[Hit]) {
         let mut dest = self.columns[col].lock();
         if dest.indices.is_empty() {
             dest.sources.resize(self.positions.len(), 0);
@@ -87,7 +85,6 @@ impl Batch {
         let epoch = g.epoch.load(Acquire);
         let mut missing = self.missing.lock().clone();
         missing.sort_unstable();
-        let mut inputs = vec![];
         let mut ctx = g.ctx.clone();
         let schema = g.plan.dtype().as_struct_fields();
         let mut arrays = vec![];
@@ -122,7 +119,7 @@ impl Batch {
                 if matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
                     let mut out = VarBinViewBuilder::with_capacity_in(
                         dtype.clone(), indices.len(), ctx.allocator().clone());
-                    let values = parts.iter().map(|p| p.0.clone().execute::<VarBinViewArray>(&mut ctx))
+                    let values = parts.iter().map(|p| p.clone().execute::<VarBinViewArray>(&mut ctx))
                         .collect::<VortexResult<Vec<_>>>()?;
                     let views = values.iter().map(|a| a.resolved_views()).collect::<Vec<_>>();
                     for (source, lane) in sources.into_iter().zip(indices) {
@@ -136,17 +133,14 @@ impl Batch {
                     out.finish_into_varbinview().into_array()
                 } else if let DType::Primitive(ptype, vortex_array::dtype::Nullability::NonNullable) = dtype {
                     match_each_native_ptype!(ptype, |T| {
-                        let owners = parts.iter().map(|p| p.0.as_opt::<Primitive>().unwrap()).collect::<Vec<_>>();
+                        let owners = parts.iter().map(|p| p.as_opt::<Primitive>().unwrap()).collect::<Vec<_>>();
                         let slices = owners.iter().map(|a| a.as_slice::<T>())
                             .collect::<Vec<_>>();
                         PrimitiveArray::from_iter(sources.into_iter().zip(indices)
                             .map(|(s, i)| slices[s as usize][i as usize])).into_array()
                     })
                 } else {
-                    let parts = parts.iter().map(|(a, b)| {
-                        inputs.extend(b.iter().cloned());
-                        a.clone()
-                    }).collect::<Vec<_>>();
+                    let parts = parts.clone();
                     let taken = if parts.len() == 1 {
                         parts[0].clone().take(PrimitiveArray::from_iter(indices).into_array())?
                     } else if dtype.is_primitive() || dtype.is_boolean() || dtype.is_decimal() {
@@ -181,7 +175,7 @@ impl Batch {
             g.park(job, epoch);
             return Ok(());
         };
-        let Some((_, backing)) = backing::retain::<User>(credit, &array, &inputs, &[], |n| g.storage(n, &job)) else {
+        let Some((_, backing)) = backing::retain::<User>(credit, &array, &[], &[], |n| g.storage(n, &job)) else {
             g.park(job, epoch);
             return Ok(());
         };
