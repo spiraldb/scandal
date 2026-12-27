@@ -13,13 +13,14 @@ pub(in crate::kernel::group_by) fn ordered_sum(
     let [req] = aggs else { return Ok(None) };
     let Some(expr) = req.input() else { return Ok(None) };
     if !expr.dtype().is_decimal()
-        || !matches!(SlotSum::classify(req, expr.dtype()), Some(SlotSum::SumV2 { .. }))
+        || !matches!(SlotSum::classify(req, expr.dtype()), Some(SlotSum::SumV2 { .. } | SlotSum::Nullable { .. }))
     {
         return Ok(None);
     }
     if runs.is_some() && !expr.is_root() && expr.pure_field_path().is_none() {
         return Ok(None);
     }
+    let plain = output_dtype(req)?.is_decimal();
     let dt = sums::decimal_sum_out_dtype(&output_dtype(req)?)?;
     if dt.precision() < 19 { return Ok(None); }
     let mut inputs = Inputs::<i64>::default();
@@ -59,9 +60,9 @@ pub(in crate::kernel::group_by) fn ordered_sum(
             }),
             _ => return Ok(None),
         }
-        populated(sums, dt)?
+        populated(sums, dt, plain)?
     } else if matches!(column.source, Source::Values) {
-        populated(&column.values, dt)?
+        populated(&column.values, dt, plain)?
     } else {
         let mut values = Vec::with_capacity(n);
         let mut buffers = vec![[0; BLOCK]; inputs.columns.len()];
@@ -73,14 +74,14 @@ pub(in crate::kernel::group_by) fn ordered_sum(
             }
             values.extend_from_slice(&buffers[index][..size]);
         }
-        populated(&values, dt)?
+        populated(&values, dt, plain)?
     };
     Ok(Some(sum))
 }
 
 /// The input consists entirely of i64 values and precision is at least
 /// 19. Widen once into the declared storage, with no per-row precision test.
-fn populated(values: &[i64], dt: DecimalDType) -> VortexResult<ArrayRef> {
+fn populated(values: &[i64], dt: DecimalDType, plain: bool) -> VortexResult<ArrayRef> {
     let width = dt.canonical_values_type();
     let bytes = match width {
         DecimalType::I128 => values.iter().copied().map(i128::from).collect::<Buffer<_>>().into_byte_buffer(),
@@ -88,8 +89,9 @@ fn populated(values: &[i64], dt: DecimalDType) -> VortexResult<ArrayRef> {
         _ => vortex_bail!("expected wide decimal partial"),
     };
     let sum = DecimalArray::try_new_handle_from_trusted_values(
-        BufferHandle::new_host(bytes), width, dt, Validity::NonNullable,
+        BufferHandle::new_host(bytes), width, dt, if plain { Validity::AllValid } else { Validity::NonNullable },
     )?;
+    if plain { return Ok(sum.into_array()); }
     let no = ConstantArray::new(Scalar::from(false), values.len()).into_array();
     Ok(StructArray::try_new(
         FieldNames::from(["sum", "is_overflow", "is_empty"]),

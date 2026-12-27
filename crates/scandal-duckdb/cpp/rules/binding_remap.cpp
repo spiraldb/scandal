@@ -8,8 +8,8 @@
 
 namespace duckdb {
 
-AggBindingRemapper::AggBindingRemapper(vector<BindingRemap> remaps, vector<ColumnRemap> col_remaps)
-    : remaps_(std::move(remaps)), col_remaps_(std::move(col_remaps)) {
+AggBindingRemapper::AggBindingRemapper(vector<ColumnRemap> col_remaps)
+    : col_remaps_(std::move(col_remaps)) {
 }
 
 void AggBindingRemapper::Apply(LogicalOperator &root) {
@@ -23,22 +23,6 @@ unique_ptr<Expression> AggBindingRemapper::VisitReplace(BoundColumnRefExpression
         if (binding == r.from) {
             return make_uniq<BoundColumnRefExpression>(
                 expr.GetAlias(), expr.GetReturnType(), r.to, expr.Depth());
-        }
-    }
-    for (const auto &r : remaps_) {
-        if (binding.table_index == r.old_group_index) {
-            return make_uniq<BoundColumnRefExpression>(
-                expr.GetAlias(),
-                expr.GetReturnType(),
-                ColumnBinding(r.new_proj_index, binding.column_index),
-                expr.Depth());
-        }
-        if (binding.table_index == r.old_agg_index) {
-            return make_uniq<BoundColumnRefExpression>(
-                expr.GetAlias(),
-                expr.GetReturnType(),
-                ColumnBinding(r.new_proj_index, ProjectionIndex(r.group_count + binding.column_index)),
-                expr.Depth());
         }
     }
     return nullptr;

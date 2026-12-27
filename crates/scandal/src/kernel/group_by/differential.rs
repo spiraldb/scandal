@@ -50,6 +50,11 @@ fn check_keys(keys: &[ArrayRef], values: ArrayRef, rows: &[&[u32]]) -> VortexRes
             Mean::combined().bind(PairOptions(skip, NumericalAggregateOpts::include_nans())),
         ),
     ];
+    // The SQL host binds BIGINT sums wide. In particular the temporal
+    // case below deliberately overflows i64 before cancellation.
+    if !matches!(values.dtype(), DType::Primitive(PType::I64, _)) {
+        aggs.push(AggRequest::expr(v.clone(), crate::plan::NullableSum.bind(skip)));
+    }
     if values.dtype().is_signed_int() {
         aggs.push(AggRequest::expr(v.clone(), IntegerSum.bind(SumWidth::Wide)));
     }

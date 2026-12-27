@@ -108,11 +108,15 @@ impl AggRequest {
     /// Explicit ordering or compensated summation must be handled at binding.
     #[must_use]
     pub fn is_floating_sum(&self) -> bool {
-        (self.func.is::<Sum>() || self.func.is::<SumV2>() || self.func.is::<Combined<Mean>>())
+        (self.is_checked_sum() || self.func.is::<Combined<Mean>>())
             && self
                 .input
                 .as_ref()
                 .is_some_and(|input| input.dtype().is_float())
+    }
+
+    pub(crate) fn is_checked_sum(&self) -> bool {
+        self.func.is::<Sum>() || self.func.is::<SumV2>() || self.func.is::<super::NullableSum>()
     }
 
     /// A partial may precede earlier decoded rows only for functions known
@@ -127,15 +131,14 @@ impl AggRequest {
             || self.func.is::<TotalOrderFloatExtremum>()
             // With signed values or decimals an early overflow can be
             // irreversible even when the sum in physical order fits.
-            || ((self.func.is::<Sum>() || self.func.is::<SumV2>())
-                && self.input_dtype().is_unsigned_int())
+            || (self.is_checked_sum() && self.input_dtype().is_unsigned_int())
     }
 
     /// Vortex partials normally merge in input order. Regrouping even
     /// adjacent inputs can hide a transient overflow or change rounding in
     /// a sum (including the sum inside Mean). Those need a separate proof.
     pub(crate) fn permits_concatenated_partials(&self) -> bool {
-        if self.func.is::<Sum>() || self.func.is::<SumV2>() || self.func.is::<Combined<Mean>>() {
+        if self.is_checked_sum() || self.func.is::<Combined<Mean>>() {
             return self.input_dtype().is_unsigned_int();
         }
         self.partial_dtype().is_some()
@@ -228,6 +231,7 @@ impl AggRequest {
         } else {
             self.func
                 .as_opt::<SumV2>()
+                .or_else(|| self.func.as_opt::<super::NullableSum>())
                 .or_else(|| self.func.as_opt::<Sum>())
                 .copied()
         }
@@ -251,6 +255,9 @@ impl AggRequest {
         }
         if !has_values {
             return None;
+        }
+        if self.func.is::<super::NullableSum>() {
+            return Some(sum.clone().into_nullable());
         }
         SumV2::partial_from_sum(sum.clone(), false).ok()
     }
@@ -320,6 +327,18 @@ impl AggRequest {
             return None;
         }
 
+        if self.func.is::<super::NullableSum>() {
+            let dtype = self.partial_dtype()?;
+            if st.null_count == Some(zone_rows) {
+                return Some(Scalar::null(dtype));
+            }
+            if st.is_exact_constant() {
+                let value = multiply_constant_sum_scalar(st.min.as_ref()?, zone_rows, &dtype)?;
+                // A null product signals overflow. Leave it for the checked reducer.
+                return (!value.is_null()).then_some(value);
+            }
+            return None;
+        }
         let is_sum_v2 = self.func.is::<SumV2>();
         if let Some(opts) = self
             .func

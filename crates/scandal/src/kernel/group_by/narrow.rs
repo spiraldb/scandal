@@ -64,7 +64,7 @@ impl Slots<'_> {
     pub(super) fn populated(&self, kind: SlotSum, sum: ArrayRef) -> VortexResult<ArrayRef> {
         let n = self.active.len();
         let out = match kind {
-            SlotSum::Wide | SlotSum::CheckedInteger => return Ok(sum),
+            SlotSum::Wide | SlotSum::CheckedInteger | SlotSum::Nullable { .. } => return Ok(sum),
             SlotSum::Mean { .. } => {
                 let counts = PrimitiveArray::from_iter(self.active.iter().map(|&s| self.counts[s]));
                 StructArray::try_new(

@@ -461,7 +461,7 @@ impl AggregateEmit {
     pub fn accepts_parallel(req: &AggRequest, exact_rows: Option<u64>) -> bool {
         req.func().is::<DistinctCount>()
             || req.is_floating_sum()
-            || (req.func().is::<SumV2>()
+            || ((req.func().is::<SumV2>() || req.func().is::<scandal::plan::NullableSum>())
                 && Self::can_merge_decimal(exact_rows)
                 && req.input().is_some_and(
                     |inp| matches!(inp.dtype(), DType::Decimal(dec, _) if dec.precision() <= 66),
@@ -484,6 +484,13 @@ impl AggregateEmit {
                         .map_err(vortex_to_df_err)
                 })
                 .collect::<DFResult<Vec<_>>>()?;
+            for req in &mut requests {
+                if let Some(opts) = req.func().as_opt::<SumV2>()
+                    && let Some(input) = req.input()
+                {
+                    *req = AggRequest::expr(input.clone(), scandal::plan::NullableSum.bind(*opts));
+                }
+            }
             Emit::grouped_aggregate(bound_keys, requests).map_err(vortex_to_df_err)
         }
     }

@@ -19,6 +19,8 @@ mod dictionary;
 mod domain;
 pub use dictionary::DictionaryCoverage;
 mod integer_sum;
+mod nullable_sum;
+pub use nullable_sum::NullableSum;
 pub use integer_sum::{IntegerSum, SumWidth};
 mod format_compute;
 mod list;

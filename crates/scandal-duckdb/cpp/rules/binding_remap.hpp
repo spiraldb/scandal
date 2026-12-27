@@ -12,12 +12,6 @@ namespace duckdb {
 
 using LogicalOperatorPtr = unique_ptr<LogicalOperator>;
 
-struct BindingRemap {
-    TableIndex old_group_index;
-    TableIndex old_agg_index;
-    TableIndex new_proj_index;
-    idx_t group_count;
-};
 
 struct ColumnRemap {
     ColumnBinding from;
@@ -26,7 +20,7 @@ struct ColumnRemap {
 
 class AggBindingRemapper final : public LogicalOperatorVisitor {
 public:
-    AggBindingRemapper(vector<BindingRemap> remaps, vector<ColumnRemap> col_remaps);
+    AggBindingRemapper(vector<ColumnRemap> col_remaps);
 
     void Apply(LogicalOperator &root);
 
@@ -34,7 +28,6 @@ protected:
     unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &expr, unique_ptr<Expression> *) override;
 
 private:
-    vector<BindingRemap> remaps_;
     vector<ColumnRemap> col_remaps_;
 };
 

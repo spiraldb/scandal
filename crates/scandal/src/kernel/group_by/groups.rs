@@ -71,7 +71,7 @@ fn unwrap_group_by_widened(req: &AggRequest) -> Option<&BoundExpression> {
         Some(
             FastAggKind::CountExpr
             | FastAggKind::NullCount
-            | FastAggKind::Sum(SlotSum::SumV2 { .. } | SlotSum::Mean { .. }),
+            | FastAggKind::Sum(SlotSum::SumV2 { .. } | SlotSum::Nullable { .. } | SlotSum::Mean { .. }),
         ) => Some(inner),
         _ => None,
     }
@@ -230,7 +230,7 @@ impl Slots<'_> {
                 false
             } else {
                 match (&kind, &input) {
-                    (Some(FastAggKind::Sum(SlotSum::SumV2 { .. })), Some(arr))
+                    (Some(FastAggKind::Sum(SlotSum::SumV2 { .. } | SlotSum::Nullable { .. })), Some(arr))
                         if (arr.dtype().is_float() || widen_to_f64)
                             && arr.dtype().is_nullable() =>
                     {
