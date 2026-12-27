@@ -764,3 +764,23 @@ fn only_addressed_files_open_and_local_numbers_do_not_alias() {
     assert_eq!(reads, [32, 32]);
     assert!(g.stats().peak_bytes <= 1 << 20);
 }
+
+#[test]
+fn text_scatter_preserves_nulls_and_repeated_long_values() {
+    let long = "shared text".repeat(20);
+    let chunks = [None, Some(long.as_str())].map(|s|
+        ColumnPlan::resident(VarBinViewArray::from_iter_nullable_str([s]).into_array()));
+    let col = ColumnPlan::concat(chunks[0].dtype().clone(), chunks.to_vec()).unwrap();
+    let g = one_column(Arc::new(col), Config::new(scandal::session::new_scan_session()));
+    g.announce(1, Arc::from([1, 0, 1])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    let ctx = &mut g.ctx.clone();
+    let a = batch.array.execute::<StructArray>(ctx).unwrap();
+    let text = a.unmasked_field(0).clone().execute::<VarBinViewArray>(ctx).unwrap();
+    assert!(text.is_invalid(1, ctx).unwrap());
+    for i in [0, 2] {
+        assert_eq!(text.bytes_at(i).as_slice(), long.as_bytes());
+    }
+}

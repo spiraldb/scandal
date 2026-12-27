@@ -4,7 +4,7 @@ use super::*;
 use crate::decode::{backing::{self, Backing}, lists};
 use scandal_next_core::work::Charge;
 use std::sync::atomic::AtomicUsize;
-use vortex_array::{ArrayRef, IntoArray, builtins::ArrayBuiltins, arrays::{PrimitiveArray, StructArray}, validity::Validity};
+use vortex_array::{ArrayRef, IntoArray, builtins::ArrayBuiltins, arrays::{ChunkedArray, PrimitiveArray, StructArray, VarBinViewArray}, builders::{ArrayBuilder, VarBinViewBuilder}, validity::Validity};
 
 type Value = (ArrayRef, Arc<Vec<Backing>>);
 
@@ -118,14 +118,42 @@ impl Batch {
                 }).collect::<Vec<_>>();
                 // The destination already knows its source and lane. A
                 // chunked take would sort them back into source order.
-                let lanes = PrimitiveArray::from_iter(indices).into_array();
-                let taken = if parts.len() == 1 {
-                    parts[0].clone().take(lanes)?
+                if matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
+                    let mut out = VarBinViewBuilder::with_capacity_in(
+                        dtype.clone(), indices.len(), ctx.allocator().clone());
+                    let values = parts.into_iter().map(|p| p.execute::<VarBinViewArray>(&mut ctx))
+                        .collect::<VortexResult<Vec<_>>>()?;
+                    let views = values.iter().map(|a| a.resolved_views()).collect::<Vec<_>>();
+                    for (source, lane) in sources.into_iter().zip(indices) {
+                        let (s, i) = (source as usize, lane as usize);
+                        if dtype.is_nullable() && values[s].is_invalid(i, &mut ctx)? {
+                            out.append_null();
+                        } else {
+                            out.append_value(views[s].bytes(i));
+                        }
+                    }
+                    out.finish_into_varbinview().into_array()
                 } else {
-                    PrimitiveArray::from_iter(sources).into_array().interleave(parts, lanes)?
-                };
-                // A take can create new indirections, including constant children.
-                block::compact(taken, &mut ctx)?
+                    let taken = if parts.len() == 1 {
+                        parts[0].clone().take(PrimitiveArray::from_iter(indices).into_array())?
+                    } else if dtype.is_primitive() || dtype.is_boolean() || dtype.is_decimal() {
+                        PrimitiveArray::from_iter(sources).into_array().interleave(
+                            parts, PrimitiveArray::from_iter(indices).into_array())?
+                    } else {
+                        // Nested types have no interleave kernel.
+                        let mut end = 0;
+                        let offsets = parts.iter().map(|part| {
+                            let start = end;
+                            end += part.len() as u64;
+                            start
+                        }).collect::<Vec<_>>();
+                        let lanes = indices.into_iter().zip(sources)
+                            .map(|(i, s)| i + offsets[s as usize]);
+                        ChunkedArray::try_new(parts, dtype)?.into_array()
+                            .take(PrimitiveArray::from_iter(lanes).into_array())?
+                    };
+                    block::compact(taken, &mut ctx)?
+                }
             };
             arrays.push(array);
         }
