@@ -7,6 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+#[cfg(target_os = "linux")]
+use {
+    rustix::io::{ReadWriteFlags, preadv2},
+    std::io::IoSliceMut,
+    std::os::unix::fs::FileExt,
+    vortex_buffer::ByteBufferMut,
+};
+
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -198,9 +206,30 @@ struct Entry {
     pinned: OnceLock<(Opened, Object, u64)>,
 }
 
-/// Owned by one blocking reader, never by a plan or a queued task.
+/// One descriptor per reader. A short inline read travels with its prefix.
 #[derive(Default)]
-pub(crate) struct LocalReader(Option<(u32, File)>);
+pub(crate) struct LocalReader {
+    handle: Option<(u32, Arc<File>)>,
+    #[cfg(target_os = "linux")]
+    eligible: bool,
+    #[cfg(target_os = "linux")]
+    partial: Option<(ByteBufferMut, usize)>,
+}
+
+impl LocalReader {
+    /// Only these filesystems can check the pinned inode locally.
+    pub fn lend(&self) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        if self.eligible {
+            return Some(Self {
+                handle: self.handle.clone(),
+                eligible: true,
+                partial: None,
+            });
+        }
+        None
+    }
+}
 
 pub struct Files {
     files: Vec<Entry>,
@@ -255,16 +284,39 @@ impl Files {
     }
 
     pub(crate) fn read_local(&self, span: Span, reader: &mut LocalReader) -> VortexResult<ByteBuffer> {
+        Ok(self.try_local(span, reader, true)?.expect("blocking read"))
+    }
+
+    // None hands the same read, descriptor and any prefix to the blocking pool.
+    pub(crate) fn try_local(
+        &self,
+        span: Span,
+        reader: &mut LocalReader,
+        blocking: bool,
+    ) -> VortexResult<Option<ByteBuffer>> {
         let entry = &self.files[span.object as usize];
         let Location::Path(path) = &entry.location else {
             vortex_bail!("a file of an object store")
         };
-        if reader.0.as_ref().is_none_or(|(id, _)| *id != span.object) {
-            reader.0 = None;
+        if reader.handle.as_ref().is_none_or(|(id, _)| *id != span.object) {
+            reader.handle = None;
+            if !blocking {
+                return Ok(None);
+            }
             let file = File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
-            reader.0 = Some((span.object, file));
+            #[cfg(target_os = "linux")]
+            {
+                // Linux magic.h. Remote and stacked filesystems can revalidate
+                // attributes through a server even after a cache hit.
+                reader.eligible = rustix::fs::fstatfs(&file)
+                    .is_ok_and(|s| matches!(s.f_type, 0xef53 | 0x58465342));
+            }
+            reader.handle = Some((span.object, Arc::new(file)));
         }
-        let (_, local) = reader.0.as_ref().expect("open local file");
+        let (_, local) = reader.handle.as_ref().expect("open local file");
+        if !blocking && (span.len == 0 || entry.pinned.get().is_none()) {
+            return Ok(None);
+        }
         let (file, object, _) = match entry.pinned.get() {
             Some(pin) => {
                 if span.len == 0 {
@@ -281,21 +333,46 @@ impl Files {
             }
         };
         if span.len == 0 {
-            return Ok(ByteBuffer::empty());
+            return Ok(Some(ByteBuffer::empty()));
         }
         let len = span.len as usize;
+        let alignment = file.format.alignment();
+        #[cfg(target_os = "linux")]
+        if !blocking {
+            if !reader.eligible {
+                return Ok(None);
+            }
+            let mut buf = ByteBufferMut::zeroed_aligned(len, alignment);
+            let n = preadv2(
+                local.as_ref(),
+                &mut [IoSliceMut::new(buf.as_mut_slice())],
+                span.offset,
+                ReadWriteFlags::NOWAIT,
+            ).unwrap_or(0);
+            reader.partial = Some((buf, n));
+            if n < len {
+                return Ok(None);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if !blocking {
+            return Ok(None);
+        }
+        let result: VortexResult<_> = (|| {
+            #[cfg(target_os = "linux")]
+            if let Some((mut buf, n)) = reader.partial.take() {
+                if n < len {
+                    local.read_exact_at(&mut buf.as_mut_slice()[n..], span.offset + n as u64)?;
+                }
+                return Ok(buf.freeze());
+            }
+            LocalFileDriver::read_at(local, span.offset, len, alignment).map_err(Into::into)
+        })();
         file.reads.fetch_add(1, Relaxed);
         file.bytes_read.fetch_add(len as u64, Relaxed);
-        let result = LocalFileDriver::read_at(
-            local,
-            span.offset,
-            len,
-            file.format.alignment(),
-        );
-        // The descriptor pins the inode. Check its version after the read
-        // so neither a different reopen nor an in-place edit can escape.
+        // Only a full NOWAIT hit on an eligible inode can reach this on a poller.
         check(path, &local.metadata()?, object)?;
-        Ok(result?)
+        result.map(Some)
     }
 
     /// For the threads of the runtime.
@@ -381,12 +458,35 @@ impl Files {
 
     /// Local files may change while they are open. A store says so itself with each read.
     pub(crate) async fn validate(self: &Arc<Self>) -> VortexResult<()> {
+        self.validate_for(None).await
+    }
+
+    // The blocking task must not return an open descriptor into a shared
+    // future. Its last poller could have left before the task finishes.
+    pub(crate) async fn validate_for(
+        self: &Arc<Self>,
+        slot: Option<Arc<parking_lot::Mutex<Option<LocalReader>>>>,
+    ) -> VortexResult<()> {
         if !self.files.iter().any(|entry| matches!(entry.location, Location::Path(_))) {
             return Ok(());
         }
         loop {
             let files = Arc::clone(self);
-            match runtime()?.spawn_blocking(move || files.check_local()).await {
+            let slot = slot.clone();
+            match runtime()?.spawn_blocking(move || {
+                // Only a single file has an unambiguous first descriptor.
+                if cfg!(target_os = "linux") && files.len() == 1 && let Some(slot) = slot {
+                    let mut reader = LocalReader::default();
+                    files.read_local(Span { object: 0, offset: 0, len: 0 }, &mut reader)?;
+                    if let Some(checked) = reader.lend()
+                        && let Some(active) = slot.lock().as_mut()
+                    {
+                        *active = checked;
+                    }
+                    return Ok(());
+                }
+                files.check_local()
+            }).await {
                 Ok(result) => return result,
                 // A partition can move to another runtime after this one shuts down.
                 Err(e) if e.is_cancelled() => tokio::task::yield_now().await,
@@ -477,7 +577,7 @@ async fn idle_directory_entries_hold_no_descriptors() {
         .filter_map(|f| std::fs::read_link(f.ok()?.path()).ok())
         .filter(|p| p.starts_with(dir.path()))
         .count();
-    let mut readers = [const { LocalReader(None) }; 4];
+    let mut readers = std::array::from_fn::<_, 4, _>(|_| LocalReader::default());
     for object in 0..3000 {
         let span = Span { object, offset: 0, len: 4 };
         let reader = &mut readers[object as usize % 4];
@@ -513,10 +613,36 @@ async fn consecutive_reads_keep_the_descriptor_and_detect_in_place_changes() {
     let span = Span { object: 0, offset: 0, len: 1 };
     files.read_local(span, &mut reader).unwrap();
     // The positional read leaves the cursor alone. A reopen would reset it.
-    std::io::Seek::seek(&mut reader.0.as_mut().unwrap().1, std::io::SeekFrom::Start(2)).unwrap();
+    std::io::Seek::seek(&mut reader.handle.as_ref().unwrap().1.as_ref(), std::io::SeekFrom::Start(2)).unwrap();
     files.read_local(span, &mut reader).unwrap();
-    assert_eq!(std::io::Seek::stream_position(&mut reader.0.as_mut().unwrap().1).unwrap(), 2);
+    assert_eq!(std::io::Seek::stream_position(&mut reader.handle.as_ref().unwrap().1.as_ref()).unwrap(), 2);
     std::fs::write(path, b"abcd").unwrap();
     let error = files.read_local(span, &mut reader).unwrap_err();
     assert!(error.to_string().contains("changed"), "{error}");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn a_short_inline_read_resumes_on_the_same_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file.parquet");
+    std::fs::write(&path, b"abcd").unwrap();
+    let files = Files::open(vec![Location::Path(path.clone())]).await.unwrap();
+    let mut reader = LocalReader::default();
+    let span = Span { object: 0, offset: 0, len: 4 };
+    assert!(files.try_local(span, &mut reader, false).unwrap().is_none());
+    assert!(reader.handle.is_none());
+    files.read_local(span, &mut reader).unwrap();
+    let mut buf = ByteBufferMut::zeroed_aligned(4, Format::Parquet.alignment());
+    // Distinguish a resumed prefix from a repeated read.
+    buf.as_mut_slice()[..2].copy_from_slice(b"AB");
+    reader.partial = Some((buf, 2));
+    assert_eq!(files.read_local(span, &mut reader).unwrap().as_slice(), b"ABcd");
+    assert!(reader.partial.is_none());
+    if let Some(mut inline) = reader.lend() {
+        std::fs::write(path, b"abcde").unwrap();
+        let result = files.try_local(span, &mut inline, false)
+            .and_then(|hit| hit.map_or_else(|| files.read_local(span, &mut inline), Ok));
+        assert!(result.unwrap_err().to_string().contains("changed"));
+    }
 }
