@@ -417,26 +417,36 @@ fn a_group_can_only_recheck_advice_on_its_keys() {
 
 #[test]
 fn a_wide_test_page_can_feed_independent_output_pages() {
-    for (workers, page, n, ordered, wanted, lengths) in [
-        (4, 8, 32, false, Wanted::All, vec![8; 4]),
-        (2, 8, 64, false, Wanted::All, vec![8; 8]),
-        (1, 8, 64, true, Wanted::First(19), vec![8, 8, 3]),
-        (128, 1, 9, false, Wanted::All, vec![8, 1]),
+    for (workers, strip, page, batch, n, ordered, wanted, pieces, lengths) in [
+        (4, 128, 8, 8, 32, false, Wanted::All, 4, vec![8; 4]),
+        (2, 128, 8, 8, 64, false, Wanted::All, 2, vec![8; 8]),
+        (1, 128, 8, 8, 64, true, Wanted::First(19), 1, vec![8, 8, 3]),
+        (128, 128, 1, 8, 9, false, Wanted::All, 2, vec![8, 1]),
+        (8, 16, 2, 8, 128, false, Wanted::All, 16, vec![8; 16]),
+        (8, 72, 9, 9, 72, false, Wanted::All, 8, vec![9; 8]),
+        (128, 128, 16384, 1, 16384, false, Wanted::All, 128, vec![1; 16384]),
     ] {
-        let x = ints(0..128, &[128], 0);
-        let y = ints(
-            0..128,
-            &(page..=128).step_by(page as usize).collect::<Vec<_>>(),
-            256,
-        );
-        let plan = table(vec![x, y]);
+        PIECES.set(0);
+        let total = u64::max(n, strip);
+        let col = |step, offset| {
+            let ends = (step..=total).step_by(step as usize).collect::<Vec<_>>();
+            ints(0..total as i64, &ends, offset)
+        };
+        let x = col(strip, 0);
+        let y = col(page, 2 * total);
+        let mut columns = vec![x, y];
+        if page == 9 {
+            columns.push(ints(0..72, &[0,8,8,16,24,32,40,48,56,64,72], 4 * total));
+        }
+        let fields = (1..columns.len()).map(|i| FieldOrdinal(i).into()).collect();
+        let plan = table(columns);
         let filter = vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(n as i64));
         let query = Query {
             rows: None,
             ordered,
             wanted,
             filter: Some(filter.bind(plan.dtype()).unwrap()),
-            emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
+            emit: Path::project(plan.dtype(), fields).unwrap(),
         };
         let config = Config {
             workers,
@@ -444,7 +454,7 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
                 name: vec![1],
                 revision: vec![],
             }],
-            batch_rows: 8,
+            batch_rows: batch,
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(plan, query, config).unwrap();
@@ -465,6 +475,7 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
                 }
             }
         }
+        assert_eq!(PIECES.get(), pieces);
         if !ordered {
             out.sort_unstable();
         }
@@ -473,7 +484,7 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
             out.into_iter().flatten().collect::<Vec<_>>(),
             (0..lengths.iter().sum::<usize>() as u64).collect::<Vec<_>>()
         );
-        if page == 8 {
+        if page == batch as u64 {
             assert_eq!(scan.stats().column_work[0][5], 0);
         }
     }

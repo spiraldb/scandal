@@ -751,6 +751,8 @@ impl File {
                         continue;
                     }
                     let pieces = self.pieces(d, i, &live);
+                    #[cfg(test)]
+                    super::tests::PIECES.set(super::tests::PIECES.get() + pieces);
                     // A parked piece can outlive its original work range.
                     if pieces > 1 {
                         self.strip(i).left.store(pieces, Release);
