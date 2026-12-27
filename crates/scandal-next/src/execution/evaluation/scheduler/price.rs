@@ -153,7 +153,7 @@ impl File {
                     let left = table.left.load(Relaxed);
                     offer(Next::Map(index, None), table.kind, &table.args, left, joined);
                     if !hint && !joined && left > 0 && input.finer.is_none() && !d.prefix
-                        && d.reads > 1 && d.workers > 1 && self.selected.is_none()
+                        && d.reads > 1 && self.selected.is_none()
                     {
                         offer(Next::Map(index, Some(j)), table.kind, &table.args, left, false);
                     }

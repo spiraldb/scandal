@@ -47,6 +47,12 @@ fn small_keys() -> vortex_expr::Expression {
 }
 
 fn remote(plan: Arc<Plan>, filter: vortex_expr::Expression, slots: usize) -> scan::Scan {
+    remote_with_workers(plan, filter, slots, slots)
+}
+
+fn remote_with_workers(
+    plan: Arc<Plan>, filter: vortex_expr::Expression, slots: usize, workers: usize,
+) -> scan::Scan {
     let query = Query {
         rows: None,
         filter: Some(filter.bind(plan.dtype()).unwrap()),
@@ -55,7 +61,7 @@ fn remote(plan: Arc<Plan>, filter: vortex_expr::Expression, slots: usize) -> sca
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
     };
     let config = Config {
-        workers: slots,
+        workers,
         reads: slots,
         memory: 1 << 30,
         link: LinkEstimate::OBJECT_STORE,
@@ -68,6 +74,14 @@ fn first_wave(scan: scan::Scan) -> Vec<u64> {
     let mut worker = scan.worker();
     assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
     reads(&scan).iter().map(|r| r.span().offset).collect()
+}
+
+#[test]
+fn one_worker_can_overlap_a_proof_and_a_page() {
+    let scan = remote_with_workers(table(vec![pages(0)]), small_keys(), 2, 1);
+    let first = first_wave(scan);
+    // Before the first landing only one read may be issued.
+    assert_eq!(first[0], 100, "{first:?}");
 }
 
 #[test]
