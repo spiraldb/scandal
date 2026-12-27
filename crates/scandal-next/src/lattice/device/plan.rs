@@ -212,7 +212,9 @@ impl Lattice {
             if live.is_empty() { return Ok(None) }
             cold.retain(|(range,i,kind,_)| self.query.uses_zone(*i) && *kind!=Kind::Membership || proofs.iter().any(|(id,accept,_)| {
                 let test = self.query.conditions.get(*id);
-                test.is_usable() && test.input.columns.contains(i) && (*kind!=Kind::Membership || test.membership().is_some())
+                // The bound may first become usable after the footer.
+                // Keeping its recipe does not subscribe to the bytes.
+                test.input.columns.contains(i) && (*kind!=Kind::Membership || test.membership().is_some())
                     && live.difference(accept).overlaps_range(range.clone())
             }));
         }

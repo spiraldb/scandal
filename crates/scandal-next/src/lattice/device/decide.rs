@@ -21,19 +21,6 @@ impl File {
         let Strip {decision:strip,state,..} = self.strip(i);
         let mut state = state.lock();
         if strip.decided().is_some() { return Ok(()) }
-        // When every remaining test has always left survivors,
-        // offer the whole handoff together. Its page counts
-        // still decide when decoding may start.
-        let book = lattice.rates.load();
-        if matches!(goal,Goal::Visible(_)) && !state.0.is_empty() && !state.1.is_empty() {
-            let whole = self.cold.is_empty() && !d.speculative && state.1.iter().all(|&id|book.filter(Goal::Test(id),0).2==Some(0.));
-            for (col,c) in cols.iter().enumerate() {
-                if !whole && !d.advice.get(col).is_some_and(Option::is_some) { continue }
-                for j in covering(c,&strip.rows) {
-                    if state.0.overlaps_range(c.2[j].rows.clone()) { fields.push(Want::Page(col,j,false)) }
-                }
-            }
-        }
         if let Some(hits) = hits { state.0 = state.0.intersect(&hits); }
         if !state.0.is_empty() && !state.1.is_empty() {
             // An infallible test may spare the delete read. Price the actual blob,
@@ -49,14 +36,29 @@ impl File {
             } else { 0. };
             let near = |id:&ConditionId| { let cost = bytes(id); cost==0. || cost<deletes };
             let best = lattice.choose_test(strip,&state,cols,near);
-            let id = state.1.remove(best);
-            let needed = state.0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
-            drop(state);
-            if let Some(index) = self.proof(d,id,&needed) {
+            // A proof for any pending test can remove the rows that would
+            // need the next read. Price it before offering even the keys
+            // of a moving bound. A resident test gets the first chance.
+            if !self.cold.is_empty() && bytes(&state.1[best])>0.
+                && let Some((id,index)) = self.proof(d,&state) {
                 *self.strip(i).trial.lock() = Some((id,index));
                 fields.push(Want::Proof(i,index));
                 return Ok(())
             }
+            let book = lattice.rates.load();
+            if matches!(goal,Goal::Visible(_)) && self.cold.is_empty() && !d.speculative
+                && state.1.iter().all(|&id|book.filter(Goal::Test(id),0).2==Some(0.)) {
+                // Every test has always left survivors. Offer the handoff
+                // together, but page counts still gate decoding.
+                for (col,c) in cols.iter().enumerate() {
+                    for j in covering(c,&strip.rows) {
+                        if state.0.overlaps_range(c.2[j].rows.clone()) { fields.push(Want::Page(col,j,false)) }
+                    }
+                }
+            }
+            let id = state.1.remove(best);
+            let needed = state.0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
+            drop(state);
             let mut need = vec![];
             for &col in &lattice.query.conditions.get(id).input.columns {
                 for j in covering(&cols[col],&strip.rows) {

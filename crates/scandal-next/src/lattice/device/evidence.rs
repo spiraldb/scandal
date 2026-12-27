@@ -146,44 +146,51 @@ impl File {
 }
 
 impl File {
-    /// Compare the evidence for the chosen test with the inputs it could spare.
-    /// Only one stretch buys the first observation of a kind on this column.
-    pub(super) fn proof(&self,d:&Device,id:ConditionId,needed:&RowSet) -> Option<usize> {
-        if self.cold.is_empty() || needed.is_empty() { return None }
+    /// Compare proofs independently of the order of exact tests. A map
+    /// can spare every input of its test, including other columns.
+    pub(super) fn proof(&self,d:&Device,state:&Facts) -> Option<(ConditionId,usize)> {
         let lattice = &d.lattice;
-        let test = lattice.query.conditions.get(id);
         let book = lattice.rates.load();
         let wait = d.wait_bytes() as f64;
-        let goal = Goal::Test(id);
-        let generation = test.generation();
-        let (index,_,trial) = self.cold.iter().enumerate().filter_map(|(index,table)| {
-            let Table { range,col,kind,args,installed,.. } = table;
-            if installed.load(Acquire) { return None }
-            if !test.input.columns.contains(col) || *kind==Kind::Membership && test.membership().is_none()
-                || !needed.overlaps_range(range.clone()) { return None }
-            let path = &lattice.query.columns[*col].path;
-            let rate = book.return_on(goal,generation,path,*kind);
-            let cost = Inputs::unread(args);
-            let mut shared = false;
-            let coarse:f64 = covering(&self.cols[*col],range)
-                .filter(|&j|needed.overlaps_range(self.cols[*col].2[j].rows.clone()))
-                .filter_map(|j| {
-                    let page = self.inputs[*col][j].lock();
-                    let inputs = &page.as_ref()?.args;
-                    shared |= args.iter().all(|(_,a)|inputs.iter().any(|(_,b)|Arc::ptr_eq(a,b)));
-                    Some(Inputs::unread(inputs))
-                }).sum();
-            // A vocabulary that the page itself needs is already a required
-            // read. Let it rule out the codes before asking for them.
-            if shared && coarse>cost { return Some((index,f64::INFINITY,false)) }
-            // For an untried source use the upper bound on avoidable work once.
-            let saved = rate.map_or(coarse,|p|p*(coarse+wait));
-            let cost = if cost==0. { 0. } else { cost+wait };
-            (coarse>0. && saved>cost).then_some((index,saved/cost,rate.is_none()))
-        }).max_by(|a,b|a.1.total_cmp(&b.1))?;
+        let facts = self.proofs.load();
+        let tests = &facts.as_ref().unwrap().1;
+        let (id,index,_,trial) = state.1.iter().filter_map(|&id| {
+            let test = lattice.query.conditions.get(id);
+            if test.can_fail() { return None }
+            let needed = state.0.difference(&tests[id.0 as usize].1);
+            let goal = Goal::Test(id);
+            let generation = test.generation();
+            self.cold.iter().enumerate().filter_map(|(index,table)| {
+                let Table { range,col,kind,args,installed,.. } = table;
+                if installed.load(Acquire) { return None }
+                if !test.input.columns.contains(col) || *kind==Kind::Membership && test.membership().is_none()
+                    || !needed.overlaps_range(range.clone()) { return None }
+                let path = &lattice.query.columns[*col].path;
+                let rate = book.return_on(goal,generation,path,*kind);
+                let cost = Inputs::unread(args);
+                let mut shared = false;
+                let coarse:f64 = test.input.columns.iter().map(|&c| covering(&self.cols[c],range)
+                    .filter(|&j|needed.overlaps_range(self.cols[c].2[j].rows.clone()))
+                    .filter_map(|j| {
+                        let page = self.inputs[c][j].lock();
+                        let inputs = &page.as_ref()?.args;
+                        shared |= args.iter().all(|(_,a)|inputs.iter().any(|(_,b)|Arc::ptr_eq(a,b)));
+                        Some(Inputs::unread(inputs))
+                    }).sum::<f64>()).sum();
+                // A vocabulary that the page itself needs is already a required
+                // read. Let it rule out the codes before asking for them.
+                if shared && coarse>cost { return Some((id,index,f64::INFINITY,false)) }
+                // For an untried source use the upper bound on avoidable work once.
+                let saved = rate.map_or(coarse,|p|p*(coarse+wait));
+                let cost = if cost==0. { 0. } else { cost+wait };
+                (coarse>0. && saved>cost).then_some((id,index,saved/cost,rate.is_none()))
+            }).max_by(|a,b|a.2.total_cmp(&b.2))
+        }).max_by(|a,b|a.2.total_cmp(&b.2))?;
         if trial {
             let Table { col,kind,.. } = &self.cold[index];
             let path = &lattice.query.columns[*col].path;
+            let goal = Goal::Test(id);
+            let generation = lattice.query.conditions.get(id).generation();
             let mut won = false;
             lattice.rates.rcu(|old| {
                 let mut book = Book::clone(old);
@@ -192,7 +199,7 @@ impl File {
             });
             if !won { return None }
         }
-        Some(index)
+        Some((id,index))
     }
 
     pub(super) fn apply_proof(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize) -> VortexResult<()> {
@@ -223,7 +230,7 @@ impl File {
         let (_,accept,reject) = &tests[id.0 as usize];
         let decided = before.len()-before.difference(reject).difference(accept).len();
         for (_,_,reject) in tests { state.0 = state.0.difference(reject) }
-        if !state.0.difference(accept).is_empty() { state.1.push(id) }
+        if state.0.difference(accept).is_empty() { state.1.retain(|&other|other!=id) }
         drop(state);
         lattice.rates.rcu(|old| {
             let mut book = Book::clone(old);

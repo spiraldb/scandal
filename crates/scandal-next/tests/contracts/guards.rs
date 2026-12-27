@@ -1,5 +1,8 @@
 //! A failed optional proof, a guarded expression, and a required error.
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use super::*;
+use scandal_next::plan::{Span, Step};
+use scandal_next::scan::LinkEstimate;
 use vortex_error::vortex_err;
 use vortex_expr::or;
 
@@ -40,4 +43,86 @@ fn both_delete_wrappers_guard_the_test() {
     let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
     let (rows, _) = run(plan, emit, Some(gt(ratio, lit(1i64))), Wanted::All);
     assert_eq!(rows, vec![vec![Scalar::from(1i64)], vec![Scalar::from(2i64)]]);
+}
+
+/// A map on the second test rules out the first page of *both* columns.
+/// The key is projected, so an early offer would spend its bytes even
+/// if the map wins the race with the other filter.
+#[test]
+fn a_map_for_the_second_test_saves_both_inputs() {
+    let dtype = ints([0]).dtype().clone();
+    let mut file = vec![10u8, 0]; // minimum key in each page
+    let mut column = |values: [u8; 8]| {
+        let pages = values.chunks_exact(4).map(|values| {
+            let span = Span { object: 0, offset: file.len() as u64, len: 4 };
+            file.extend_from_slice(values);
+            Arc::new(Plan::array(4, dtype.clone(), span, |bytes| {
+                Ok(PrimitiveArray::from_iter(bytes.iter().copied().map(i64::from)).into_array())
+            }))
+        }).collect();
+        ColumnPlan::concat(dtype.clone(), pages).unwrap()
+    };
+    let a = column([1, 2, 3, 4, 5, 6, 7, 8]);
+    let b = column([10, 11, 12, 13, 0, 1, 2, 3]);
+    let map = Cell::read(Span { object: 0, offset: 0, len: 2 }, move |bytes| {
+        let zones: Vec<_> = bytes.iter().map(|&n| Zone { min: Some(i64::from(n).into()), ..Default::default() }).collect();
+        let table = ZoneTable::from_zones(dtype.clone(), [4, 8].into(), &zones, &mut ExecutionCtx::new(SESSION.clone()))?;
+        Ok(Step::Ready(table, 0))
+    });
+    let plan = group(vec![Arc::new(a), Arc::new(b.with_evidence(Evidence::zones(map)))]);
+    let query = Query {
+        rows: None, ordered: false,
+        filter: Some(lt("a", 8).bind(plan.dtype()).unwrap()),
+        wanted: Wanted::Candidates(vec![Advice::new(lt("b", 2).bind(plan.dtype()).unwrap()).unwrap()]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
+    };
+    let setup = image::Setup {
+        sources: image::one(b"pages"),
+        link: Some(LinkEstimate { latency_ns: 0, ..LinkEstimate::LOCAL_DISK }),
+        ..Default::default()
+    };
+    let answer = image::scan(plan, query, &SESSION, setup, |_, r| {
+        Ok(ByteBuffer::copy_from(&file[r.start as usize..r.end as usize]))
+    }).unwrap();
+    assert_eq!(answer.batches.iter().flat_map(|b| b.positions()).collect::<Vec<_>>(), [4, 5]);
+    assert_eq!(answer.bytes, 2 + 4 + 4);
+}
+
+/// The bound did not exist when the file was described. Its first
+/// handoff makes the second page provably useless.
+#[test]
+fn a_late_bound_can_still_buy_the_map() {
+    let dtype = ints([0]).dtype().clone();
+    let bound = Arc::new(AtomicBool::new(false));
+    let published = bound.clone();
+    let expr = dynamic(CompareOperator::Lt, move || published.load(Relaxed).then(|| 4i64.into()),
+        dtype.clone(), true, col("a"));
+    let pages = [0, 4, 8, 12].map(|offset| Arc::new(Plan::array(4, dtype.clone(),
+        Span { object: 0, offset, len: 4 }, |bytes| {
+            Ok(PrimitiveArray::from_iter(bytes.iter().copied().map(i64::from)).into_array())
+        })));
+    let map = Cell::read(Span { object: 0, offset: 16, len: 1 }, move |bytes| {
+        let zones = [Zone::default(), Zone { min: Some(i64::from(bytes[0]).into()), ..Default::default() }];
+        let table = ZoneTable::from_zones(dtype.clone(), [4, 16].into(), &zones, &mut ExecutionCtx::new(SESSION.clone()))?;
+        Ok(Step::Ready(table, 0))
+    });
+    let column = ColumnPlan::concat(pages[0].dtype().clone(), pages.into()).unwrap();
+    let plan = group(vec![Arc::new(column.with_evidence(Evidence::zones(map)))]);
+    let query = Query {
+        rows: None, ordered: false, filter: None,
+        wanted: Wanted::Candidates(vec![Advice::new(expr.bind(plan.dtype()).unwrap()).unwrap()]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let mut publish = |_: &scandal_next::scan::Batch| bound.store(true, Relaxed);
+    let setup = image::Setup {
+        sources: image::one(b"pages"),
+        link: Some(LinkEstimate { latency_ns: 0, ..LinkEstimate::LOCAL_DISK }),
+        seen: Some(&mut publish),
+        ..Default::default()
+    };
+    let file: Vec<u8> = (0..16).chain([4]).collect();
+    let answer = image::scan(plan, query, &SESSION, setup, |_, r| {
+        Ok(ByteBuffer::copy_from(&file[r.start as usize..r.end as usize]))
+    }).unwrap();
+    assert!(answer.bytes <= 4 + 4 + 1, "read {} bytes", answer.bytes);
 }
