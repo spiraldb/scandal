@@ -197,8 +197,11 @@ fn plain_lengths_respect_slices_and_validate_selected_strings() -> VortexResult<
         ParquetPage::try_new(data, ty, len)
     };
     let mut lengths = |array: ArrayRef| -> VortexResult<_> {
-        let values = ParquetPage::byte_length(array.as_opt::<ParquetPage>().unwrap(), &mut ctx)?
-            .expect("PLAIN length kernel");
+        let page = array
+            .as_opt::<ParquetPage>()
+            .ok_or_else(|| vortex_err!("expected Parquet page"))?;
+        let values = ParquetPage::byte_length(page, &mut ctx)?
+            .ok_or_else(|| vortex_err!("missing PLAIN length kernel"))?;
         Ok(values
             .execute::<PrimitiveArray>(&mut ctx)?
             .as_slice::<u64>()
