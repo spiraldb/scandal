@@ -233,7 +233,7 @@ pub(super) struct Case {
     /// The first row that the last test fails on. The rows are those before it.
     pub fails:Option<u64>,
 }
-pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
+pub(super) fn case(seed:usize,expand:bool,pick:&mut dyn FnMut(u64)->u64) -> Case {
     let n = 1+pick(137);
     let int = DType::Primitive(PType::I64,NonNullable);
     let null = int.as_nullable();
@@ -291,7 +291,9 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     };
 
     let given = (pick(2)==0).then(||share(n,pick));
-    let high = [0,1,n/2,n-1,n,pick(n)][seed%6] as i64;
+    // Give the element tests parents to work on even when the general generator
+    // would eliminate the whole input before expansion.
+    let high = if expand { n } else { [0,1,n/2,n-1,n,pick(n)][seed%6] } as i64;
     let low = pick(n+1) as i64;
     let mut kept:Vec<_> = (0..n as usize).filter(|&i|!gone[i] && !(split && top[i]) && given.as_ref().is_none_or(|g|g[i])).collect();
     let sa = || vortex_expr::get_item("a",col("s"));
@@ -300,21 +302,27 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     kept.retain(|&i|y[i].unwrap()<high);
     let mut also = |test,pass:&dyn Fn(usize)->bool| { filter = and(filter.clone(),test); kept.retain(|&i|pass(i)) };
     let sees = |i:usize|!ns[i] && !nb[i];
-    if pick(3)==0 { also(lt(col("x"),lit(low)),&|i|x[i].is_some_and(|x|x<low)) }
-    if pick(3)==0 { also(lt(col("y"),col("x")),&|i|x[i].is_some_and(|x|y[i].unwrap()<x)) }
-    if pick(4)==0 { also(lt(sa(),lit(low)),&|i|!ns[i] && a[i].unwrap()<low) }
-    if pick(4)==0 { also(vortex_expr::is_not_null(col("s")),&|i|!ns[i]) }
-    if pick(4)==0 { also(vortex_expr::not(vortex_expr::is_not_null(sc())),&|i|!sees(i) || c[i].is_none()) }
+    if !expand {
+        if pick(3)==0 { also(lt(col("x"),lit(low)),&|i|x[i].is_some_and(|x|x<low)) }
+        if pick(3)==0 { also(lt(col("y"),col("x")),&|i|x[i].is_some_and(|x|y[i].unwrap()<x)) }
+        if pick(4)==0 { also(lt(sa(),lit(low)),&|i|!ns[i] && a[i].unwrap()<low) }
+        if pick(4)==0 { also(vortex_expr::is_not_null(col("s")),&|i|!ns[i]) }
+        if pick(4)==0 { also(vortex_expr::not(vortex_expr::is_not_null(sc())),&|i|!sees(i) || c[i].is_none()) }
+    }
     let tm = || vortex_expr::get_item("m",col("t"));
     let least = pick(9) as i64;
     let any = |list,e| in_list(lit(true),list_transform(list,Lambda::new(["e"],vortex_expr::gt(e,lit(least))).unwrap()));
+    if expand && pick(2)==0 {
+        // A sibling must see the original list even if UNNEST filters its elements.
+        also(vortex_expr::is_not_null(col("l")),&|i|l[i].is_some());
+    }
     if pick(6)==0 { also(vortex_expr::gt(list_length(col("l")),lit(2u64)),&|i|l[i].as_ref().is_some_and(|l|l.len()>2)) }
     if pick(6)==0 { also(any(col("l"),var("e")),&|i|l[i].iter().flatten().any(|e|e.0>Some(least))) }
     if pick(6)==0 { also(any(tm(),vortex_expr::get_item("q",var("e"))),&|i|!nt[i] && m[i].iter().flatten().any(|e|e.1>least)) }
     // A quotient that fails at one value of y, behind a test that keeps the value away from it, or not.
     let mut fails = None;
     let by = |op,a,b|vortex_expr::binary(op,a,b);
-    let unnested = pick(3)==0;
+    let unnested = expand || pick(3)==0;
     if !unnested && pick(3)==0 {
         let zero = pick(n) as i64;
         if pick(3)!=0 { also(vortex_expr::gt(col("y"),lit(zero)),&|i|y[i].unwrap()>zero) }
@@ -429,7 +437,7 @@ fn generated_cases() {
             (state>>32)%n
         };
         let workers = [1,2,8,32][seed%4];
-        let case = case(seed,&mut pick);
+        let case = case(seed,false,&mut pick);
         let query = Query { rows:case.given,filter:Some(case.filter),emit:case.emit,ordered:false,wanted:Wanted::All };
         let mut l = Lattice::new(case.plan,query,session.clone()).unwrap();
         l.sources = vec![crate::lattice::Object { name:vec![0],revision:vec![] }];

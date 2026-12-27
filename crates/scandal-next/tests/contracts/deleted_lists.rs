@@ -133,6 +133,13 @@ fn the_lists_of_the_selected_rows_read_their_elements_only() {
 }
 
 #[test]
+fn offsets_under_a_null_list_cannot_request_elements() {
+    // The first element page belongs entirely to a null list with nonempty offsets.
+    let (table, lists) = Table::plain(&[4, 2], 4, Some(&[false, true]));
+    assert_eq!(table.lists(None, false).unwrap(), (lists, vec![0, 1, 1, 0, 1]));
+}
+
+#[test]
 fn a_condition_on_a_list_is_true_of_the_right_rows() {
     let (table, lists) = Table::plain(&[2, 0, 3, 0, 0, 1, 4, 2], 5, None);
     let long = compare(CompareOperator::Gte, list_length(col("l")), lit(2u64));

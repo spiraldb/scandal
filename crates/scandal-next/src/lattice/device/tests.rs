@@ -187,7 +187,12 @@ fn bound_between_decodes_tightens_settled_rows() {
 }
 
 #[test]
-fn generated_cases_on_device() {
+fn generated_cases_on_device() { check_cases(false) }
+
+#[test]
+fn generated_unnest() { check_cases(true) }
+
+fn check_cases(expand:bool) {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64,|s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
     'seeds: for seed in 0..cases {
@@ -199,8 +204,12 @@ fn generated_cases_on_device() {
         let slots = 1+pick(4) as usize;
         let workers = [1,2,8,128][seed%4];
         let ordered = seed%3 != 0;
-        let case = case(seed,&mut pick);
-        let limit = if seed%5 < 3 { pick(case.n+1) } else { u64::MAX };
+        let case = case(seed,expand,&mut pick);
+        // Cut inside a passing list, exactly before a possible failure, or after it.
+        let limit = if expand {
+            let n = case.rows.len() as u64;
+            [pick(n+1),n,n+1,u64::MAX][pick(4) as usize]
+        } else if seed%5 < 3 { pick(case.n+1) } else { u64::MAX };
         let wanted = if limit == u64::MAX { Wanted::All } else { Wanted::First(limit) };
         let unnested = matches!(case.emit,Emit::Unnest(_));
         let query = Query { rows:case.given,filter:Some(case.filter),ordered,wanted,emit:case.emit };
@@ -785,7 +794,7 @@ fn generated_heaps() {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             (state>>32)%n
         };
-        let case = case(seed,&mut pick);
+        let case = case(seed,false,&mut pick);
         // A bound may hide the failure or not.
         if case.fails.is_some() { continue }
         let (k,descending) = (1+pick(9),pick(2)==0);
