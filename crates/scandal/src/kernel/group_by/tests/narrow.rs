@@ -1,3 +1,4 @@
+use std::time::Instant;
 use crate::kernel::decimal::{WIDE_CALLS, arithmetic};
 use vortex_array::dtype::i256;
 use vortex_array::scalar::NumericOperator;
@@ -183,6 +184,50 @@ fn nullable_sum_keeps_zero_and_rejects_prefix_overflow() -> VortexResult<()> {
         let mut acc = AccumulatorSet::try_new(&[sum])?;
         acc.merge_planned_partial(0, &field.execute_scalar(0, &mut ctx)?)?;
         assert_eq!(acc.finish()?.remove(0).as_primitive().typed_value::<i64>(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "local kernel timings, run in release mode"]
+fn dictionary_group_cost() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let mut scratch = GroupScratch::default();
+    let n = 1 << 18;
+    for width in [64u32, 8192, 65536] {
+        let codes = PrimitiveArray::from_iter((0..n).map(|i| {
+            (i as u32).wrapping_mul(0x9e37_79b9) % width
+        }));
+        let keys = DictArray::try_new(codes.into_array(), PrimitiveArray::from_iter(0..width).into_array())?;
+        let codes = PrimitiveArray::from_iter((0..n).map(|i| (i % 251) as u8));
+        let vals = PrimitiveArray::from_iter(-125i16..=125);
+        let dict = DictArray::try_new(codes.into_array(), vals.into_array())?.into_array();
+        let flat = dict.clone().execute::<PrimitiveArray>(&mut ctx)?.into_array();
+        let mut reference = None;
+        for (layout, values) in [("flat", flat), ("dict", dict)] {
+            let batch = StructArray::try_new(group_by_field_names(1, 1),
+                [keys.clone().into_array(), values], n, Validity::NonNullable)?.into_array();
+            let key = [get_item("k0", root()).bind(batch.dtype())?];
+            let value = get_item("a0", root()).bind(batch.dtype())?;
+            let requests = [AggRequest::row_count(), AggRequest::expr(value, Sum.bind(Default::default()))];
+            for columns in 1..=2 {
+                let mut run = || eval_grouped_partials(&batch, &key, &requests[..columns], &mut scratch, &mut ctx);
+                let result = run()?;
+                let start = Instant::now();
+                for _ in 0..32 {
+                    std::hint::black_box(run()?);
+                }
+                let ns = start.elapsed().as_nanos() as f64 / (32 * n) as f64;
+                println!("{layout} groups={width} measures={columns} {ns:.2} ns/row");
+                assert_eq!(result.len(), width as usize);
+                if columns == 2 {
+                    let result = result.execute::<StructArray>(&mut ctx)?;
+                    let sums = result.unmasked_field(2).clone().execute::<PrimitiveArray>(&mut ctx)?;
+                    let sums = sums.as_slice::<i64>();
+                    assert_eq!(reference.get_or_insert_with(|| sums.to_vec()).as_slice(), sums);
+                }
+            }
+        }
     }
     Ok(())
 }
