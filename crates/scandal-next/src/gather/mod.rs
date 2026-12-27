@@ -1,0 +1,247 @@
+//! Pull requested lanes from a pinned, visible file. A worker owns a block
+//! for one turn. Decoding and delivery never hold the announcement lock.
+mod block;
+mod output;
+#[cfg(test)]
+mod tests;
+
+use crate::decode::scope::Scope;
+use crate::plan::{Plan, Shape, Span};
+use crate::reads::{Driver, Flight, Reads};
+use crate::scan::Config;
+use block::{Block, Hit};
+use crossbeam_queue::SegQueue;
+pub use output::Delivery;
+use output::Batch;
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
+use scandal_next_core::{Estimate, Link, work::Memory};
+use std::collections::VecDeque;
+use std::sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering::*}};
+use std::task::Poll;
+use vortex_array::{ExecutionCtx, dtype::DType};
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexError, VortexResult, vortex_ensure};
+
+type User = Weak<Block>;
+
+pub struct Gather {
+    plan: Arc<Plan>,
+    columns: Vec<usize>,
+    ctx: ExecutionCtx,
+    scope: Scope<User>,
+    io: Reads<User>,
+    depth: usize,
+    notify: Arc<dyn Fn() + Send + Sync>,
+    order: Mutex<VecDeque<Arc<Batch>>>,
+    ready: SegQueue<User>,
+    ended: AtomicBool,
+    failure: Mutex<Option<VortexError>>,
+    decoded: AtomicU64,
+}
+
+impl Gather {
+    pub fn open(plan: Arc<Plan>, columns: Vec<usize>, config: Config) -> VortexResult<Arc<Self>> {
+        vortex_ensure!(!columns.is_empty() && plan.dtype().is_struct(), "expected projected fields");
+        let fields = plan.dtype().as_struct_fields();
+        vortex_ensure!(columns.iter().all(|&i| i < fields.names().len()), "unknown field");
+        let mut scope = Scope::default();
+        scope.resident = config.resident;
+        scope.names.add(config.objects.into_iter().enumerate().map(|(i, o)| (i as u32, o)));
+        scope.list(plan.objects());
+        scope.hold(plan.held().to_vec());
+        let memory = config.bank.unwrap_or_else(|| Memory::new(config.memory));
+        let link = Arc::new(Link::new(Estimate {
+            latency_ns: config.link.latency_ns,
+            bytes_per_s: config.link.bytes_per_s,
+        }));
+        Ok(Arc::new_cyclic(|weak: &Weak<Self>| {
+            let weak = weak.clone();
+            let wake = Arc::new(move || {
+                if let Some(g) = weak.upgrade() {
+                    g.io.blocked.store(false, Release);
+                    g.changed();
+                    (g.notify)();
+                }
+            });
+            Self {
+                plan, columns, scope,
+                ctx: ExecutionCtx::new(config.session),
+                io: Reads::new(memory, wake, link, config.reader, Arc::default()),
+                depth: config.reads.max(1),
+                notify: config.notify,
+                order: Default::default(),
+                ready: Default::default(),
+                ended: false.into(),
+                failure: Mutex::default(),
+                decoded: 0.into(),
+            }
+        }))
+    }
+
+    /// Positions are lent until cancellation or handoff. IDs identify live batches.
+    pub fn announce(&self, id: u64, positions: Arc<[u64]>) -> VortexResult<()> {
+        vortex_ensure!(positions.iter().all(|&r| r < self.plan.rows()), "position outside file");
+        vortex_ensure!(positions.len() <= u32::MAX as usize, "batch too large");
+        let mut order = self.order.lock();
+        vortex_ensure!(!self.ended.load(Acquire), "input closed");
+        vortex_ensure!(!order.iter().any(|b| b.id == id), "duplicate batch id");
+        order.push_back(Arc::new(Batch::new(id, positions, self.columns.len())));
+        drop(order);
+        (self.notify)();
+        Ok(())
+    }
+
+    pub fn end(&self) {
+        self.ended.store(true, Release);
+        (self.notify)();
+    }
+
+    pub fn cancel(&self, id: u64) {
+        let mut q = self.order.lock();
+        if let Some(i) = q.iter().position(|b| b.id == id) {
+            let batch = q.remove(i).unwrap();
+            batch.cancelled.store(true, Release);
+            drop(q);
+            drop(batch);
+            self.io.blocked.store(false, Release);
+            self.changed();
+            (self.notify)();
+        }
+    }
+
+    fn admit(self: &Arc<Self>) -> VortexResult<bool> {
+        let mut q = self.order.lock();
+        let Some(head) = q.front() else { return Ok(false) };
+        if head.admitted.load(Acquire) { return Ok(false) }
+        let mut users = vec![];
+        let mut groups = FxHashMap::<usize, Vec<Hit>>::default();
+        let fields = self.plan.dtype().as_struct_fields();
+        let width = self.columns.iter().map(|&i| {
+            width(&fields.field_by_index(i).unwrap()) + size_of::<Hit>() + size_of::<u64>()
+        }).sum::<usize>();
+        for batch in q.iter_mut() {
+            let bytes = batch.positions.len() * width;
+            // Leave room for decoded inputs while the output positions are live.
+            if !users.is_empty() && bytes * 2 > self.io.memory.available() { break }
+            let Some(credit) = self.io.memory.take(bytes, users.is_empty(), &self.io.wake, || {}) else { break };
+            *batch.credit.lock() = Some(credit);
+            batch.admitted.store(true, Release);
+            users.push(Arc::downgrade(batch));
+        }
+        drop(q);
+        if users.is_empty() { return Ok(false) }
+        let users: Arc<[_]> = users.into();
+        for (i, user) in users.iter().enumerate() {
+            let Some(batch) = user.upgrade() else { continue };
+            for (j, &row) in batch.positions.iter().enumerate() {
+                let (group, lane) = match self.plan.shape() {
+                    Shape::Concat { row_ends, .. } => locate(row_ends, row),
+                    _ => (0, row),
+                };
+                groups.entry(group).or_default().push(Hit {
+                    batch: i as u32, ordinal: j as u32, lane,
+                });
+            }
+        }
+        for (index, hits) in groups {
+            let group = match self.plan.shape() {
+                Shape::Concat { .. } => self.plan.get(index)?,
+                _ => self.plan.clone(),
+            };
+            vortex_ensure!(matches!(group.shape(), Shape::Struct { .. }), "expected a visible row group");
+            for (col, &field) in self.columns.iter().enumerate() {
+                Block::schedule(self, &users, col, group.field(field)?, hits.clone());
+            }
+        }
+        (self.notify)();
+        Ok(true)
+    }
+
+    pub fn turn(self: &Arc<Self>) -> VortexResult<bool> {
+        if let Some(e) = self.failure.lock().clone() { return Err(e) }
+        let result = loop {
+            match self.ready.pop() {
+                None => break self.admit(),
+                Some(w) => if let Some(block) = w.upgrade() {
+                    break block.run(self).map(|()| true)
+                },
+            }
+        };
+        if let Err(e) = &result {
+            *self.failure.lock() = Some(e.clone());
+            (self.notify)();
+        }
+        result
+    }
+
+    pub fn pop(&self) -> VortexResult<Poll<Option<Delivery>>> {
+        if let Some(e) = self.failure.lock().clone() { return Err(e) }
+        let mut q = self.order.lock();
+        let Some(head) = q.front() else {
+            return Ok(if self.ended.load(Acquire) { Poll::Ready(None) } else { Poll::Pending });
+        };
+        if !head.admitted.load(Acquire) || head.left.load(Acquire) != 0 {
+            return Ok(Poll::Pending);
+        }
+        let batch = q.pop_front().unwrap();
+        drop(q);
+        let result = batch.finish(self)?;
+        self.io.memory.handoff(&self.io.wake);
+        (self.notify)();
+        Ok(Poll::Ready(Some(result)))
+    }
+
+    pub fn decoded(&self) -> u64 { self.decoded.load(Relaxed) }
+    pub fn next_read(self: &Arc<Self>, now: u64) -> Option<Read> {
+        Driver::next_read(self, now).map(|f| Read(Some(f)))
+    }
+    pub fn more_reads(&self) -> usize { self.io.ask.arm(|| self.more()) }
+}
+
+fn locate(ends: &[u64], row: u64) -> (usize, u64) {
+    let i = ends.partition_point(|&end| end <= row);
+    (i, row - i.checked_sub(1).map_or(0, |p| ends[p]))
+}
+
+fn width(dtype: &DType) -> usize {
+    match dtype {
+        DType::Primitive(p, _) => p.byte_width(),
+        DType::FixedSizeList(child, n, _) => *n as usize * width(child),
+        _ => size_of::<u128>(),
+    }
+}
+
+impl Driver for Gather {
+    type User = User;
+    fn reads(&self) -> &Reads<User> { &self.io }
+    fn landed(user: User) { Block::landed(user) }
+    fn demand(&self) -> usize {
+        let flying = self.io.link.flying();
+        if self.io.memory.debt() != 0 {
+            return usize::from(flying == 0 && self.ready.is_empty());
+        }
+        self.depth.saturating_sub(flying)
+    }
+    fn gap_limit(&self) -> impl Fn(u32) -> u64 {
+        let gap = self.io.link.scatter_gap(self.depth);
+        move |_| gap
+    }
+    fn priority(&self) -> impl Fn(&User) -> bool {
+        |u| u.strong_count() > 0
+    }
+}
+
+pub struct Read(Option<Flight<Gather>>);
+impl Read {
+    pub fn span(&self) -> Span { self.0.as_ref().unwrap().span() }
+    pub fn complete(mut self, now: u64, data: VortexResult<ByteBuffer>) {
+        self.0.take().unwrap().land(now, data)
+    }
+}
+impl Drop for Read {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() { f.back() }
+    }
+}
+
