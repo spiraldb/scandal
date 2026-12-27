@@ -2,7 +2,7 @@ use super::*;
 use crate::condition::ZONE_TRIALS;
 use crate::plan::{Cell, Evidence};
 use crate::scan::LinkEstimate;
-use vortex_array::arrays::{Dict, DictArray, ListView, ListViewArray, RunEnd, Struct,
+use vortex_array::arrays::{Dict, DictArray, ListView, ListViewArray, RunEnd, Struct, VarBinArray, VarBinView,
     dict::DictArraySlotsExt, listview::ListViewArraySlotsExt, struct_::StructArrayExt};
 use vortex_array::validity::Validity;
 use vortex_expr::{Lambda, var};
@@ -625,5 +625,35 @@ fn projection_shares_encoded_values() {
         assert_eq!(values.len(), 8);
         assert_eq!(values[0].len(), 256);
         assert!(values.iter().all(|v| ArrayRef::ptr_eq(v, &values[0])));
+    }
+}
+
+#[test]
+fn one_take_shares_prepared_string_views_across_vectors() {
+    let strings = VarBinArray::from_strs(vec!["a", "b", "c", "d", "e"]).into_array();
+    let plan = table(vec![ColumnPlan::resident(strings)]);
+    let query = Query {
+        rows: None,
+        ordered: true,
+        filter: None,
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let config = Config {
+        workers: 1,
+        batch_rows: 2,
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(plan, query, config).unwrap();
+    let mut worker = scan.worker();
+    let mut fields = vec![];
+    while let Progress::Output(batch) = advance(&mut worker).unwrap() {
+        fields.push(batch.array.as_opt::<Struct>().unwrap().unmasked_field(0).clone());
+    }
+    assert_eq!(fields.iter().map(|a| a.len()).collect::<Vec<_>>(), [2, 2, 1]);
+    for pair in fields.windows(2) {
+        let left = pair[0].as_opt::<VarBinView>().unwrap();
+        let right = pair[1].as_opt::<VarBinView>().unwrap();
+        assert_eq!(left.views().as_ptr_range().end, right.views().as_ptr());
     }
 }

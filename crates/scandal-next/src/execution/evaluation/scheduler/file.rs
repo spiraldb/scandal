@@ -761,6 +761,8 @@ impl File {
                     // A parked piece can outlive its original work range.
                     if pieces > 1 {
                         self.strip(i).left.store(pieces, Release);
+                    } else if self.strip(i).spans.get().is_some() {
+                        self.compact(d, i, &live, Some(program.batch), &mut vec![])?;
                     }
                     self.send(push, Goal::Reduce(i, pieces), 0..pieces);
                 }

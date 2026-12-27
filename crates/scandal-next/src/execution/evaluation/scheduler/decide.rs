@@ -1,7 +1,12 @@
 //! A prefix joins decisions in order. Each settled page then waits
 //! only for its inputs. Ordered output has its own independent join.
 use super::*;
-use vortex_array::{Canonical, IntoArray, arrays::PrimitiveArray};
+use vortex_array::{
+    Canonical, IntoArray,
+    arrays::{Chunked, Constant, Dict, PrimitiveArray},
+    dtype::DType,
+};
+
 impl File {
     pub(super) fn send(&self, push: &SendWork<'_>, op: Goal, r: Range<usize>) {
         push((self.g, op), r, 1)
@@ -114,6 +119,78 @@ impl File {
         self.settle(d, push, fields, i, state)
     }
 
+    // Only this stretch uses these pages. Return old charges to the
+    // caller so refunds run outside both the page and decision locks.
+    pub(super) fn compact(
+        &self,
+        d: &Scheduler,
+        i: usize,
+        live: &RowSet,
+        batch: Option<u64>,
+        replaced: &mut Vec<(Vec<Backing>, ArrayRef)>,
+    ) -> VortexResult<()> {
+        let strip = &self.strip(i).decision.rows;
+        for column in &self.cols[..self.known.len()] {
+            for j in covering(column, strip) {
+                let page = &column.2[j];
+                if page.rows.start < strip.start || page.rows.end > strip.end {
+                    continue;
+                }
+                let Some(slot) = page.get() else { continue };
+                let mut value = slot.lock();
+                let Some(PageData { rows: under, array, held, ranks, .. }) = value.as_mut() else {
+                    continue;
+                };
+                let wanted = under.intersect(live);
+                let compact = if let Some(batch) = batch {
+                    // A single take exports several vectors from this page.
+                    // Keep directly exportable encodings and shared domains intact.
+                    if wanted.len() <= batch
+                        || !matches!(
+                            array.dtype(),
+                            DType::Utf8(_) | DType::Binary(_) | DType::Decimal(..)
+                        )
+                        || array.is_canonical() || array.is::<Constant>()
+                        || array.is::<Dict>() || array.is::<Chunked>()
+                    {
+                        continue;
+                    }
+                    if wanted.len() == under.len() {
+                        array.clone()
+                    } else {
+                        array.filter(under.subset_positional_mask(&wanted))?
+                    }
+                } else {
+                    if wanted.len() == under.len() || !array.dtype().is_primitive() {
+                        continue;
+                    }
+                    let mask = under.subset_positional_mask(&wanted);
+                    // A contiguous filter can be a view pinning the entire page.
+                    // Gather that run explicitly. Otherwise pass the bitmap through.
+                    match (mask.first(), mask.last()) {
+                        (Some(a), Some(b)) if b - a + 1 == mask.true_count() => {
+                            array.take(PrimitiveArray::from_iter(a as u64..=b as u64).into_array())?
+                        }
+                        _ => array.filter(mask)?,
+                    }
+                };
+                let dense = compact.execute::<Canonical>(&mut d.program.ctx.clone())?.into_array();
+                let Some((_, credit)) =
+                    memory::retain(d.memory.empty(), &dense, held, &[], |_| None)
+                else {
+                    continue;
+                };
+                replaced.push((
+                    std::mem::replace(held, credit),
+                    std::mem::replace(array, dense),
+                ));
+                *under = wanted;
+                *ranks = None;
+            }
+        }
+        Ok(())
+    }
+
     fn settle(
         &self,
         d: &Scheduler,
@@ -174,44 +251,7 @@ impl File {
         // Compact an exclusively owned projected test page before waiting
         // for other columns. Keep the original addresses for later selections.
         if !state.0.is_empty() && state.0.len() < strip.rows.end - strip.rows.start {
-            for column in &cols[..projected] {
-                for j in covering(column, &strip.rows) {
-                    let page = &column.2[j];
-                    if page.rows.start < strip.rows.start || page.rows.end > strip.rows.end {
-                        continue;
-                    }
-                    let Some(slot) = page.get() else { continue };
-                    let mut value = slot.lock();
-                    let Some(PageData { rows: under, array, held, ranks, .. }) = value.as_mut() else {
-                        continue;
-                    };
-                    let wanted = under.intersect(&state.0);
-                    if wanted.len() == under.len() || !array.dtype().is_primitive() {
-                        continue;
-                    }
-                    let mask = under.subset_positional_mask(&wanted);
-                    // A contiguous filter can be a view pinning the entire page.
-                    // Gather that run explicitly. Otherwise pass the bitmap through.
-                    let compact = match (mask.first(), mask.last()) {
-                        (Some(a), Some(b)) if b - a + 1 == mask.true_count() => {
-                            array.take(PrimitiveArray::from_iter(a as u64..=b as u64).into_array())?
-                        }
-                        _ => array.filter(mask)?,
-                    };
-                    let dense = compact.execute::<Canonical>(&mut d.program.ctx.clone())?.into_array();
-                    let Some((_, credit)) =
-                        memory::retain(d.memory.empty(), &dense, held, &[], |_| None)
-                    else {
-                        continue;
-                    };
-                    replaced.push((
-                        std::mem::replace(held, credit),
-                        std::mem::replace(array, dense),
-                    ));
-                    *under = wanted;
-                    *ranks = None;
-                }
-            }
+            self.compact(d, i, &state.0, None, &mut replaced)?;
         }
         if first.is_some() {
             let n: usize = d
