@@ -192,3 +192,43 @@ fn shares_match_source() {
         );
     }
 }
+
+#[derive(Debug)]
+struct Lifetime {
+    _token: Arc<()>,
+}
+
+impl vortex_session::SessionVar for Lifetime {
+    fn as_any(&self) -> &dyn std::any::Any { self }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+}
+
+#[test]
+fn store_keeps_the_layout_bytes_but_releases_the_session() -> VortexResult<()> {
+    let batch = RecordBatch::try_from_iter([("x", Arc::new(arrow_array::Int64Array::from_iter_values(0..32)) as arrow_array::ArrayRef)])?;
+    let file = write(&mut Rng(5), &batch, &session())?;
+    let store = scandal_next::values::Store::new(1 << 20);
+    let mut reads = 0;
+    for _ in 0..2 {
+        let token = Arc::new(());
+        {
+            let session = session();
+            session.register(Lifetime { _token: token.clone() });
+            let root = open(0, file.len() as u64, &session);
+            let plan = scandal_next::seam::Load::new(&root, &session,
+                &[scandal_next::plan::Object { name: vec![0], revision: vec![1] }])
+                .with_store(Some(store.clone()), scandal_next::scan::LinkEstimate::LOCAL_DISK,
+                    || 0, Default::default())
+                .run(|span| {
+                    reads += 1;
+                    let at = span.offset as usize;
+                    Ok(vortex_buffer::ByteBuffer::copy_from(&file[at..at + span.len as usize]))
+                }, || unreachable!())?;
+            assert_eq!(plan.rows(), 32);
+            let _ = plan.resident_zones(scandal::plan::FieldOrdinal(0), &session);
+        }
+        assert_eq!(Arc::strong_count(&token), 1);
+        assert_eq!(reads, 1);
+    }
+    Ok(())
+}
