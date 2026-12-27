@@ -8,7 +8,6 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{ColumnStatistics, Result};
-use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -64,10 +63,7 @@ impl NextTable {
         locations: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Self> {
         let pool = &state.runtime_env().memory_pool;
-        let limit = match pool.memory_limit() {
-            MemoryLimit::Finite(n) => n,
-            _ => usize::MAX,
-        };
+        let limit = crate::host::memory_limit(pool.memory_limit());
         Self::open_all(
             locations
                 .into_iter()

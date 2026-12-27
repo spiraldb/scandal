@@ -151,31 +151,28 @@ impl Bound {
             start: Instant::now(),
             context: ClientContextPtr(context),
         };
-        let mut read = 0;
         let latch = Arc::new(Latch::default());
         let wake = Arc::clone(&latch);
-        let first = Load::with_bank(&root, &session, &[entry.name(0)], memory(context).1, move || {
+        let load = Load::with_bank(&root, &session, &[entry.name(0)], memory(context).1, move || {
             wake.wake_by_ref()
-        })
-        .run(
-            |span| {
-                if file.interrupted() {
-                    vortex_bail!("DuckDB query interrupted")
-                }
-                read += span.len as usize;
-                file.fetch(span)
-            },
-            || latch.wait_for_bind(|| file.interrupted()),
-        )?;
-        let weight = read.max(1);
-        if let (Some(cache), Some((key, version))) = (cache, miss) {
-            if file.fs.plan_revision(ObjectId(0), &key.2)?.as_ref() != Some(&version) {
-                vortex_bail!("file changed while reading its footer: {}", key.2)
+        });
+        let read = |span| {
+            if file.interrupted() {
+                vortex_bail!("DuckDB query interrupted")
             }
-            cache
-                .0
-                .replace(key, (version, Arc::clone(&first)), weight, CacheTier::Data);
-        }
+            file.fetch(span)
+        };
+        let wait = || latch.wait_for_bind(|| file.interrupted());
+        let first = if let (Some(cache), Some((key, version))) = (cache, miss) {
+            load.run_cached(read, wait, |plan, weight| {
+                if file.fs.plan_revision(ObjectId(0), &key.2)?.as_ref() != Some(&version) {
+                    vortex_bail!("file changed while reading its footer: {}", key.2)
+                }
+                Ok(cache.0.insert(key, (version, Arc::clone(plan)), weight, CacheTier::Data))
+            })?
+        } else {
+            load.run(read, wait)?
+        };
         let estimated_rows = first.rows().saturating_mul(input.paths.len() as u64);
         let directory = Arc::clone(&files);
         let plan = Directory::discover(Arc::clone(&first), input.paths.len(), move |index| {

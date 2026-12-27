@@ -235,3 +235,32 @@ fn a_synchronous_bind_waits_for_the_other_borrower() -> VortexResult<()> {
     assert_eq!(bank.drawn(), 0);
     Ok(())
 }
+
+#[test]
+fn only_cache_admission_transfers_the_footer_charge() -> VortexResult<()> {
+    let root = Cell::read(part(0, 0, 10), |bytes| Ok(Step::Ready(bytes.slice_unaligned(2..3), 0)));
+    for accepted in [true, false] {
+        let bank = Memory::new(8);
+        let mut resident = None;
+        let load = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), || {});
+        let bound = load.run_cached(
+            |_| Ok(ByteBuffer::zeroed(10)),
+            || unreachable!(),
+            |view, weight| {
+                assert_eq!((bank.drawn(), weight), (10, 10));
+                if accepted {
+                    resident = Some(view.clone());
+                }
+                Ok(accepted)
+            },
+        )?;
+        assert_eq!(bank.drawn(), if accepted { 0 } else { 10 });
+        drop(bound);
+        assert_eq!(bank.drawn(), 0);
+        if let Some(view) = resident {
+            assert_eq!(view.len(), 1);
+            assert_eq!(Arc::strong_count(&bank), 1);
+        }
+    }
+    Ok(())
+}

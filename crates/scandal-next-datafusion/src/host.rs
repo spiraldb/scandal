@@ -57,6 +57,14 @@ struct Readers {
     queue: ReaderQueue,
 }
 
+pub(crate) fn memory_limit(limit: MemoryLimit) -> usize {
+    match limit {
+        MemoryLimit::Finite(bytes) => bytes,
+        MemoryLimit::Infinite => usize::MAX,
+        MemoryLimit::Unknown => Config::DEFAULT_MEMORY,
+    }
+}
+
 impl Host {
     /// `workers` is how many partitions step the scan at a time.
     pub fn start(
@@ -76,9 +84,6 @@ impl Host {
             objects: files.objects.clone(),
             ..Config::new(session.clone())
         };
-        if let MemoryLimit::Finite(bytes) = task.memory_pool().memory_limit() {
-            config.memory = bytes
-        }
         // Metadata prefetch is a planning option. Neither transport
         // advertises a hard read limit. The scan measures demand.
         config.reads = usize::MAX;
@@ -87,9 +92,7 @@ impl Host {
             config.link = LinkEstimate::OBJECT_STORE
         }
         let pool = task.memory_pool();
-        if matches!(pool.memory_limit(), MemoryLimit::Infinite) {
-            config.memory = usize::MAX
-        }
+        config.memory = memory_limit(pool.memory_limit());
         let id = Arc::as_ptr(pool).cast::<()>() as usize;
         config.bank = Some(scandal_next::scan::Memory::shared(id, config.memory));
         let scan = open(config)?;
