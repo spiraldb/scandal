@@ -11,6 +11,10 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::schema::types::ColumnPath;
 use vortex_expr::{col, eq, lit};
 
+use scandal::plan::FieldOrdinal;
+use scandal_next::fields::Path;
+use scandal_next::scan::{Config, Query, Scan, Wanted};
+use scandal_next_parquet::open_projected;
 use super::project;
 use crate::common::{Rng, concat, expected};
 
@@ -58,6 +62,26 @@ fn point_pages() {
             let reference = reader.with_projection(mask).with_batch_size(rows).build().unwrap().next().unwrap().unwrap();
             let want = expected(&reference.slice(point, 1), None, &[1], &session);
             assert_eq!(concat(out, &want, &session).as_ref(), want.as_ref());
+            // One read can bridge from the selected pages of x to the dictionary
+            // of y. Check every byte of that gap against a run with no latency.
+            let spans = if stats.bytes_bridged == 0 { spans } else {
+                let mut rng = Rng(7);
+                let cell = open_projected(0, file.len() as u64, &session, leaves.clone());
+                let plan = crate::common::resolve(&cell, &file, &mut rng, &session).unwrap();
+                let query = Query { rows:None, filter:Some(predicate.clone().bind(plan.dtype()).unwrap()),
+                    emit:Path::project(plan.dtype(),vec![FieldOrdinal(1).into()]).unwrap(), ordered:true, wanted:Wanted::All };
+                let mut config = Config::new(session.clone());
+                config.link.latency_ns = 0;
+                let scan = Scan::open(plan,query,config).unwrap();
+                let mut exact = vec![];
+                crate::common::drive(|s|exact.push(s),&mut rng,&scan,std::slice::from_ref(&file)).unwrap();
+                assert_eq!(scan.stats().bytes_bridged,0);
+                assert_eq!(scan.stats().bytes_read + stats.bytes_bridged,stats.bytes_read);
+                for s in &exact {
+                    assert!(spans.iter().any(|r|r.offset<=s.offset && s.offset+u64::from(s.len)<=r.offset+u64::from(r.len)));
+                }
+                exact
+            };
             let mut pages = vec![];
             for i in [1, 2] {
                 let column = meta.row_group(0).column(i);
@@ -83,7 +107,7 @@ fn point_pages() {
                 assert_eq!(at, end);
                 pages.push((read, total));
             }
-            eprintln!("indexed={indexed} dict={dictionary} leaves={leaves:?} pages={pages:?} reads={} bytes={} bridged={}",
+            eprintln!("indexed={indexed} dict={dictionary} leaves={leaves:?} selected_pages={pages:?} reads={} bytes={} bridged={}",
                 stats.reads, stats.bytes_read, stats.bytes_bridged);
             let x = if !leaves.contains(&1) { 0 } else if indexed { 2 } else { 40 };
             assert_eq!(pages, [(x, 40), (if indexed { 1 } else { 20 }, 20)]);
