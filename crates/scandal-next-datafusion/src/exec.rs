@@ -306,8 +306,12 @@ impl NextExec {
             self.partitions(),
             engine,
             |mut config| {
-                config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS);
-                if config.engine == Engine::Present {
+                let batch = task.session_config().batch_size();
+                config.batch_rows = batch.max(Config::SPLIT_ROWS);
+                if config.engine == Engine::Cursor {
+                    let share = table.plan.rows().div_ceil(config.workers.max(1) as u64);
+                    config.batch_rows = config.batch_rows.min(share as usize).max(batch);
+                } else {
                     let take = self
                         .exact_rows()
                         .unwrap_or(0)
