@@ -579,16 +579,14 @@ fn measured_demand_can_cover_later_footers_with_one_worker() {
         }
         std::iter::from_fn(|| scan.next_read(clock.load(Relaxed))).collect::<Vec<_>>()
     };
-    // The first footer and page give us a wait and a decode sample.
-    for offset in [0, 100] {
-        let mut first = drain();
-        assert_eq!(first.len(), 1);
-        let read = first.pop().unwrap();
-        assert_eq!(read.span().offset, offset);
-        let now = clock.fetch_add(30_000_000, Relaxed) + 30_000_000;
-        read.complete(now, Ok(vec![0].into()));
-    }
+    // The first footer gives both a wait and a CPU sample.
+    let mut first = drain();
+    assert_eq!(first.len(), 1);
+    let read = first.pop().unwrap();
+    assert_eq!(read.span().offset, 0);
+    let now = clock.fetch_add(30_000_000, Relaxed) + 30_000_000;
+    read.complete(now, Ok(vec![0].into()));
     let mut next: Vec<_> = drain().iter().map(|read| read.span().offset).collect();
     next.sort_unstable();
-    assert_eq!(next, [10, 20, 30]);
+    assert_eq!(next, [10, 20, 30, 100]);
 }

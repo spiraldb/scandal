@@ -626,26 +626,26 @@ impl Scheduler {
                     self.scan.nudge();
                 };
                 if matches!(goal, Goal::Describe) {
-                    return self.describe(g, &expose, after);
+                    self.describe(g, &expose, after)?;
+                } else if let Some(file) = self.active[g].load_full() {
+                    let mut fields = vec![];
+                    file.run(
+                        self,
+                        goal,
+                        range,
+                        after,
+                        push,
+                        &expose,
+                        &mut fields,
+                        seat,
+                        now,
+                    )?;
+                    if !fields.is_empty() {
+                        self.offer(file.offer(self, fields, after))
+                    }
                 }
-                let Some(file) = self.active[g].load_full() else {
-                    return Ok(());
-                };
-                let mut fields = vec![];
-                file.run(
-                    self,
-                    goal,
-                    range,
-                    after,
-                    push,
-                    &expose,
-                    &mut fields,
-                    seat,
-                    now,
-                )?;
-                if !fields.is_empty() {
-                    self.offer(file.offer(self, fields, after))
-                }
+                // The reads include file descriptions, so their work
+                // must contribute to CPU per landing too.
                 let took = now().saturating_sub(begin);
                 if !matches!(goal, Goal::Visible(_) | Goal::Entries) {
                     self.spent[0].fetch_add(took, Relaxed);
