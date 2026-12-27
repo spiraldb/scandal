@@ -415,7 +415,7 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
             AggRequest::top_field(
                 schema,
                 FieldOrdinal(2),
-                if grouped && seed % 2 == 0 {
+                if grouped && seed.is_multiple_of(2) {
                     scandal::plan::NullableSum.bind(Default::default())
                 } else {
                     Sum.bind(Default::default())
