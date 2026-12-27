@@ -705,3 +705,30 @@ fn measured_demand_can_cover_later_footers_with_one_worker() {
     // for the waiting worker. CPU alone would admit all eight.
     assert_eq!(next, [100, 200, 300, 400, 1000]);
 }
+
+#[test]
+fn a_transfer_limit_does_not_split_the_next_cpu_refill() {
+    let plan = table(vec![ints(0..9, &(1..=9).collect::<Vec<_>>(), 0)]);
+    let query = Query {
+        rows: None, filter: None, ordered: false, wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let scan = scan::Scan::open(plan, query, Config {
+        workers: 1, reads: 8,
+        link: LinkEstimate { latency_ns: 3_000_000, bytes_per_s: 1000 },
+        ..Config::new(scandal::session::new_scan_session())
+    }).unwrap();
+    let mut worker = scan.worker();
+    let clock = AtomicU64::new(1);
+    let mut pull = || loop {
+        let progress = worker.step(|| clock.fetch_add(1000, Relaxed)).unwrap();
+        if let Some(read) = scan.next_read(clock.load(Relaxed)) { break read }
+        assert!(matches!(progress, Progress::Continue | Progress::Output(_)));
+    };
+    let first = pull();
+    assert_eq!(first.span().len, 1);
+    first.complete(clock.fetch_add(4_000_000, Relaxed) + 4_000_000, Ok(vec![0].into()));
+    // A four-transfer wait does not mean four pages. All eight neighbours
+    // fit one request and the worker can prepare them before that pull.
+    assert_eq!(pull().span(), Span { object: 0, offset: 2, len: 15 });
+}

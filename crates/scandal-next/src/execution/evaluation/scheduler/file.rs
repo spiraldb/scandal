@@ -439,7 +439,7 @@ impl File {
     ) -> VortexResult<()> {
         let (program, goal) = (&d.program, Goal::Visible(0));
         let tests = &program.query.conditions;
-        let more = if d.speculative { 1 } else { d.need().max(1) };
+        let more = if d.speculative { 1 } else { d.refill(false).max(1) };
 
         let mut room = d.io.memory.available();
         for i in start..self.strips.len() {
