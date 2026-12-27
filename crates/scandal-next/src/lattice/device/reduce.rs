@@ -145,6 +145,7 @@ impl File {
         let (_,ahead) = self.strip(i).grant.lock().take().unwrap();
         strip.claim.get().unwrap().deliver();
         self.strip(i).mark.store(u64::MAX,Release);
+        if d.speculative { d.outstanding.fetch_sub(1,Release); }
         // A stretch pruned without making a bet says nothing about a wider window.
         if ahead==Some(true) || !strip.decided().unwrap().is_empty() {
             d.resize_window(ahead.is_some() && state.lock().0.is_empty());

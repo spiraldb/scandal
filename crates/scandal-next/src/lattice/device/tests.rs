@@ -845,3 +845,18 @@ impl Ask {
 }
 
 mod feed;
+
+#[test]
+fn delayed_delivery_only_exempts_its_page_dependencies() {
+    let mut path:super::Path = (0..10_000).map(|i|(i,Arc::new(AtomicU64::new(0)))).collect();
+    assert_eq!(Device::exposure(&mut path,10_000,10_000),Some((false,10_000)));
+    // The first two pages overlap, the second ends just after a retired strip.
+    path[0].1.store(2,Release);
+    path[1].1.store(3,Release);
+    path[2].1.store(u64::MAX,Release);
+    assert_eq!(Device::exposure(&mut path,2,9999),Some((true,9997)));
+    assert_eq!(Device::exposure(&mut path,3,9999),Some((false,9997)));
+    for (_,mark) in &path { mark.store(u64::MAX,Release); }
+    assert_eq!(Device::exposure(&mut path,10_000,0),None);
+    assert_eq!(path.len(),9999);
+}

@@ -147,7 +147,7 @@ impl Device {
         Ok(())
     }
     fn fund(&self,strip:&Strip,start:u64,charge:usize) -> Option<Grant> {
-        let required = self.exposure(&self.history.lock(),start).0;
+        let required = Self::exposure(&mut self.history.lock(),start,0)?.0;
         let grant = self.memory.fund(charge,required).or_else(|| {
             self.wait_memory.store(true,Release);
             self.memory.on_release(&self.wake);
@@ -155,7 +155,9 @@ impl Device {
         })?;
         self.wait_memory.store(false,Release);
         *strip.grant.lock() = Some((grant.clone(),(self.speculative && !required).then_some(false)));
-        self.history.lock().push_back((start,strip.mark.clone()));
+        let mut path = self.history.lock();
+        if self.speculative { self.outstanding.fetch_add(1,Relaxed); }
+        path.push_back((start,strip.mark.clone()));
         Some(grant)
     }
 }
@@ -265,7 +267,7 @@ impl File {
             drop(state);
             self.choose(d,push,fields,goal,i,None)?;
             if self.visits.get().is_some() { break }
-            if i+1<self.strips.len() && (i+1-start>=more || !d.admit(self.at+span.end,None)) {
+            if i+1<self.strips.len() && (i+1-start>=more || !matches!(d.admit(self.at+span.end,None),Admission::Ready)) {
                 expose(self.g,goal,i+1,self.at+span.end);
                 break
             }

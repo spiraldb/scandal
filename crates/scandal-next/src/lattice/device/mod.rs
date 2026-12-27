@@ -81,6 +81,9 @@ pub(super) use file::Strip;
 
 type Grant = Arc<dyn Send+Sync>;
 type Path = VecDeque<(u64,Arc<AtomicU64>)>;
+
+enum Admission { Ready, Blocked, Retry }
+
 type Expose<'a> = dyn Fn(usize,Goal,usize,u64)+'a;
 type SendWork<'a> = Push<'a,Op>;
 #[derive(Clone)]
@@ -98,7 +101,8 @@ struct Device {
     advice:Vec<Option<ConditionId>>, records:Arc<Records>,
     groups:Vec<plan::Group>, active:Vec<ArcSwapOption<File>>, boundaries:Vec<AtomicUsize>,
     opening:Vec<Mutex<Option<(Arc<Plan>,Args,Scope)>>>, planning:AtomicUsize,
-    front:SegQueue<(u64,Option<usize>,scandal_next_core::cursor::Resume)>, history:Mutex<Path>, width:AtomicUsize,
+    front:SegQueue<(u64,Option<usize>,scandal_next_core::cursor::Resume)>,
+    history:Mutex<Path>, outstanding:AtomicUsize, width:AtomicUsize,
     needed:AtomicU64, until:AtomicU64, memory:Arc<Memory>, tail:AtomicU64,  catalog:crate::condition::Facts,
     wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
     notify:Arc<dyn Fn()+Send+Sync>,
@@ -151,7 +155,7 @@ impl Lattice {
             opening:groups.iter().map(|_|Mutex::default()).collect(),
             boundaries:(0..=groups.len()).map(|_|AtomicUsize::new(0)).collect(),
             lattice,ordered,scan,workers,prefix,speculative,advice,records:records.clone(),groups,width,
-            planning:Default::default(),front:Default::default(),history:Default::default(),
+            planning:Default::default(),front:Default::default(),history:Default::default(),outstanding:Default::default(),
             tail:Default::default(), catalog,
             memory:Memory::new(config.memory),wait_memory,wake,notify,reads:config.reads.max(1),grown,link,
             ask:Ask::new(move || reader()),spent:Default::default(),landed:Default::default(),wants:Default::default(),
@@ -192,43 +196,53 @@ impl Drop for Device {
 impl Device {
     fn proof_version(&self) -> u64 { self.lattice.query.conditions.iter().map(|c|c.generation()).sum() }
 
-    fn exposure(&self, path:&Path, start:u64) -> (bool,usize) {
-        let (mut through,mut ahead) = (0,0usize);
-        for (at,mark) in path {
+    // Only the first delivery and its dependencies can bypass the window.
+    // No page crosses a file boundary. Count the independent suffix at
+    // handoffs so a delayed head never makes us walk all later files.
+    fn exposure(path:&mut Path, start:u64, mut ahead:usize) -> Option<(bool,usize)> {
+        // A slow head can hide a whole directory of retired strips. Pay
+        // for one here. If another follows, give the caller its turn back.
+        if path.front().is_some_and(|(_,p)| p.load(Acquire)==u64::MAX) { path.pop_front(); }
+        let mut through = 0;
+        for (at,mark) in path.iter() {
+            if through!=0 && *at>=through { break }
             let end = mark.load(Acquire);
-            if end==u64::MAX { continue }
-            // Before settlement the first candidate is the bet.
-            // A decided handoff and its dependencies cost no window.
-            if *at<through || through==0 && ahead==0 && end>0 {
-                through = through.max(end);
-            } else {
-                ahead += 1;
-                if !self.speculative { break }
+            if end==u64::MAX {
+                if through==0 { return None }
+                continue
             }
+            if through==0 && end==0 { return Some((false,ahead)) }
+            through = through.max(end);
+            ahead = ahead.saturating_sub(1);
         }
-        (through>start || through==0 && ahead==0,ahead)
+        Some((through==0 || through>start,ahead))
     }
     fn heap(&self) -> bool { self.lattice.order.is_some() && !self.ordered && !self.prefix }
-    fn admit(&self,start:u64,file:Option<usize>) -> bool {
+    fn admit(&self,start:u64,file:Option<usize>) -> Admission {
         let mut path = self.history.lock();
-        while path.front().is_some_and(|(_,p)| p.load(Acquire)==u64::MAX) { path.pop_front(); }
-        let (head,ahead) = self.exposure(&path,start);
+        let Some((head,ahead)) = Self::exposure(&mut path,start,self.outstanding.load(Acquire)) else {
+            return Admission::Retry
+        };
+        let first = path.front().map(|p|p.0);
+        drop(path);
         let row_file = self.planning.load(Acquire);
         let lead = file.unwrap_or_default().saturating_sub(row_file);
-        if start>=self.until.load(Acquire) || head && lead==0 { return true }
+        if start>=self.until.load(Acquire) || head && lead==0 { return Admission::Ready }
         // Without catalog evidence a heap still needs the descriptions
         // after a bound arrives. They occupy reader capacity, no row bets.
         if lead>0 && self.heap() && self.catalog.is_empty() {
-            return lead<=self.reads && !self.wait_memory.load(Acquire)
+            return if lead<=self.reads && !self.wait_memory.load(Acquire) { Admission::Ready } else { Admission::Blocked }
         }
         if self.prefix {
-            let from = path.front().map_or(self.groups[row_file].2,|p|p.0);
+            let from = first.unwrap_or(self.groups[row_file].2);
             let book = self.lattice.rates.load();
             let survive = self.lattice.query.conditions.iter().map(|c|book.filter(Goal::Test(c.id()),0))
                 .filter(|(_,_,seen)|!self.lattice.query.deletes || seen.is_some()).map(|(_,cut,_)|1.-cut).product::<f64>();
-            if start.saturating_sub(from) as f64*survive >= self.needed.load(Acquire) as f64 { return false }
+            if start.saturating_sub(from) as f64*survive >= self.needed.load(Acquire) as f64 { return Admission::Blocked }
         }
-        lead<self.workers && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
+        if lead<self.workers && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire) {
+            Admission::Ready
+        } else { Admission::Blocked }
     }
     // 1. Worker ns per completed turn and per landed read.
     fn cover(&self) -> (u64,u64) {
@@ -265,8 +279,11 @@ impl Device {
         }
         for _ in 0..self.front.len() {
             let Some((start,file,gate)) = self.front.pop() else { break };
-            if self.admit(start,file) { gate.landed(); return true }
-            self.front.push((start,file,gate));
+            match self.admit(start,file) {
+                Admission::Ready => { gate.landed(); return true }
+                Admission::Blocked => self.front.push((start,file,gate)),
+                Admission::Retry => { self.front.push((start,file,gate)); return true }
+            }
         }
         false
     }
