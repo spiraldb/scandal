@@ -485,3 +485,36 @@ fn bind_opens_only_the_schema_file() -> VortexResult<()> {
     assert_eq!(peak, 1);
     Ok(())
 }
+
+#[test]
+fn merge_partial_filters_distinct_and_empty_groups() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=2")?;
+    let path = dir.path().join("measures.parquet");
+    let path = path.display();
+    conn.query(&format!(
+        "COPY (SELECT (i%3)::INT k, i%5=0 keep, (i%11)::INT d,
+         CASE WHEN i%3<>0 THEN i::INT END x, (i-5)::DECIMAL(12,3) p,
+         (i%8/2)::DOUBLE f, (i*100000000000000)::BIGINT y FROM range(50000) t(i))
+         TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 2048)"
+    ))?;
+    for query in [
+        "SELECT k, avg(x), avg(y), avg(p), avg(f), sum(y), sum(x), sum(f), count(x) FROM @ GROUP BY k ORDER BY k",
+        "SELECT k, avg(x) FILTER (WHERE keep), count(*) FILTER (WHERE keep), count(DISTINCT d), sum(x) FROM @ GROUP BY k ORDER BY k",
+        "SELECT avg(p), count(*), sum(p) FROM @",
+        "SELECT count(*) FILTER (WHERE keep), avg(x) FILTER (WHERE keep), count(DISTINCT d) FROM @ WHERE k=4",
+    ] {
+        let native = query.replace('@', &format!("read_parquet('{path}')"));
+        let next = query.replace('@', &format!("next_parquet('{path}')"));
+        let result = |sql: &str| rows(&conn, &format!("SELECT COLUMNS(*)::VARCHAR FROM ({sql})"));
+        check_rows(&result(&native)?, &result(&next)?, query);
+        if !query.contains("k=4") {
+            let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {next}"))?);
+            assert!(plan.contains("scandal_merge_avg") && !plan.contains("struct_extract"), "{plan}");
+        }
+    }
+    Ok(())
+}

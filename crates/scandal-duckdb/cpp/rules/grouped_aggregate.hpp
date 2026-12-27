@@ -7,7 +7,7 @@
 
 namespace duckdb {
 
-void RegisterAverageFinalizer(DatabaseInstance &db);
+void RegisterMergeAggregates(DatabaseInstance &db);
 
 struct AggregateInput {
     const LogicalProjection *projection = nullptr;
@@ -19,8 +19,7 @@ struct AggregateInput {
 };
 
 bool TryPushdownGroupedAggregate(ClientContext &context,
-                                 Optimizer &optimizer,
                                  LogicalOperatorPtr &op,
-                                 vector<BindingRemap> &remaps, bool before_split);
+                                 bool before_split);
 
 } // namespace duckdb

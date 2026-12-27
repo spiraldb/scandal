@@ -12,9 +12,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ::vortex::array::ArrayRef;
-use ::vortex::array::arrays::ConstantArray;
-use ::vortex::scalar::Scalar;
-use ::vortex::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
 use ::vortex::array::ExecutionCtx;
 use ::vortex::array::IntoArray as _;
 use ::vortex::array::VortexSessionExecute as _;
@@ -213,8 +210,7 @@ pub(crate) struct TableGlobalState {
     cache: Arc<ConversionCache>,
     max_threads: u64,
     session: VortexSession,
-    decimal_sums: Vec<usize>,
-    plain_partials: bool,
+    sums: Vec<usize>,
     cleanup: Option<fn()>,
 }
 
@@ -283,7 +279,7 @@ pub(crate) fn table_scan_init_global(
             .collect::<VortexResult<Vec<_>>>()?;
         &projected
     };
-    let decimal_sums = table
+    let sums = table
         .bind
         .grouped_agg()
         .iter()
@@ -291,7 +287,8 @@ pub(crate) fn table_scan_init_global(
             g.measures.iter().enumerate().filter_map(|(i, m)| {
                 matches!(
                     m,
-                    crate::table_function::GroupedMeasure::WideSum(_)
+                    crate::table_function::GroupedMeasure::Sum(_)
+                        | crate::table_function::GroupedMeasure::WideSum(_)
                         | crate::table_function::GroupedMeasure::DecimalSum(_)
                 )
                 .then_some(g.keys.len() + i)
@@ -310,8 +307,7 @@ pub(crate) fn table_scan_init_global(
                 engine,
                 cache: Arc::default(),
                 session: table.bind.session.clone(),
-                decimal_sums,
-                plain_partials: table.bind.plain_partials(),
+                sums,
                 cleanup: table.cleanup,
             });
         }
@@ -483,8 +479,7 @@ pub(crate) fn table_scan_init_global(
         cache: Arc::new(ConversionCache::default()),
         max_threads,
         session: table.bind.session.clone(),
-        decimal_sums,
-        plain_partials: table.bind.plain_partials(),
+        sums,
         cleanup: table.cleanup,
     })
 }
@@ -692,10 +687,8 @@ impl Output {
                 .ctx
                 .take()
                 .unwrap_or_else(|| global.session.create_execution_ctx());
-            let array = if global.plain_partials {
-                export_partials(array, &mut ctx)?
-            } else if !global.decimal_sums.is_empty() {
-                export_decimal_sums(array, &global.decimal_sums, &mut ctx)?
+            let array = if !global.sums.is_empty() {
+                export_sums(array, &global.sums, &mut ctx)?
             } else {
                 array
             };
@@ -717,49 +710,11 @@ impl Output {
     }
 }
 
-/// DuckDB merges nullable DECIMAL(38, scale) states. SumV2 keeps
-/// emptiness separate, while wide integers carry an extra digit.
-// Keys and counts pass through. Keep the validity of each sum on its
-// column and append the mean denominators in measure order.
-fn export_partials(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-    let batch = array.execute::<StructArray>(ctx)?;
-    let mut fields = batch.into_data_parts().fields;
-    let mut counts = Vec::new();
-    for col in &mut fields {
-        if !col.dtype().is_struct() {
-            continue;
-        }
-        let state = col.clone().execute::<StructArray>(ctx)?;
-        let sum = state.unmasked_field(0).clone();
-        *col = if state.dtype().as_struct_fields().names().len() == 2 {
-            let n = state.unmasked_field(1).clone();
-            counts.push(n.clone());
-            if n.as_opt::<Constant>().is_some_and(|c| c.scalar().as_primitive().typed_value::<u64>() == Some(1)) {
-                sum
-            } else {
-                sum.mask(n.compare(
-                    ConstantArray::new(Scalar::from(0u64), n.len()).into_array(),
-                    CompareOperator::Gt, CompareMode::new(FloatOrder::Canonical),
-                )?)?
-            }
-        } else {
-            let empty = state.unmasked_field(2);
-            if empty.as_opt::<Constant>().is_some_and(|c| c.scalar().as_bool().value() == Some(false)) {
-                sum
-            } else {
-                sum.mask(empty.not()?)?
-            }
-        };
-    }
-    Ok(StructArray::try_from_iter(fields.into_iter().chain(counts).enumerate()
-        .map(|(i, col)| (format!("p{i}"), col)))?.into_array())
-}
-
 #[expect(
     clippy::cognitive_complexity,
     reason = "The export checks each physical sum width before dispatch."
 )]
-fn export_decimal_sums(
+fn export_sums(
     mut array: ArrayRef,
     sums: &[usize],
     ctx: &mut ExecutionCtx,
@@ -809,10 +764,14 @@ fn export_decimal_sums(
                     .true_count()
                     != 0
                 {
-                    vortex_bail!("decimal sum overflow");
+                    vortex_bail!("grouped sum overflow");
                 }
             }
             let sum = state.unmasked_field(0).clone();
+            if !sum.dtype().is_decimal() {
+                out_fields.push(if clear(2) { sum } else { sum.mask(state.unmasked_field(2).not()?)? });
+                continue;
+            }
             let dec = sum
                 .dtype()
                 .as_decimal_opt()
@@ -904,7 +863,7 @@ mod tests {
     use ::vortex::scalar::Scalar;
 
     #[test]
-    fn populated_decimal_sums_keep_their_buffer_without_a_mask() -> VortexResult<()> {
+    fn populated_sums_keep_their_buffer_without_a_mask() -> VortexResult<()> {
         let mut ctx = crate::SESSION.create_execution_ctx();
         let sum = DecimalArray::from_iter([-12i128, 41], DecimalDType::new(25, 2));
         let original = sum.buffer::<i128>();
@@ -917,7 +876,7 @@ mod tests {
         )?
         .into_array();
         let batch = StructArray::from_fields(&[("s", state)])?.into_array();
-        let out = export_decimal_sums(batch, &[0], &mut ctx)?.execute::<StructArray>(&mut ctx)?;
+        let out = export_sums(batch, &[0], &mut ctx)?.execute::<StructArray>(&mut ctx)?;
         let field = out.unmasked_field(0);
         assert_eq!(
             field.dtype().as_decimal_opt(),
@@ -962,7 +921,7 @@ mod tests {
         .into_array();
         let sliced = SliceArray::try_new(table, 1..4)?.into_array();
 
-        let narrowed = export_decimal_sums(sliced, &[0], &mut ctx)?;
+        let narrowed = export_sums(sliced, &[0], &mut ctx)?;
         assert!(narrowed.as_opt::<Slice>().is_some());
         let struct_arr = narrowed.execute::<StructArray>(&mut ctx)?;
         assert_eq!(struct_arr.len(), 3);

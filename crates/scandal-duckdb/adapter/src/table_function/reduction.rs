@@ -69,12 +69,6 @@ impl BindState {
         self.reduction.as_ref()?.grouped.as_ref()
     }
 
-    pub(crate) fn plain_partials(&self) -> bool {
-        self.reduction.as_ref().is_some_and(|r| {
-            r.description.measures.iter().any(|m| m.kind == "merge_mean")
-        })
-    }
-
     pub(crate) fn aggregate_rows(&self) -> Option<Range<u64>> {
         let desc = &self.reduction.as_ref()?.description;
         Some(desc.start..desc.end?)
@@ -136,7 +130,7 @@ impl Reduction {
                 }
                 (Some(expr), None) => {
                     let Some(measure) = GroupedMeasure::bind(
-                        if spec.kind == "merge_mean" { "mean" } else { &spec.kind },
+                        &spec.kind,
                         decode(expr)?,
                         &bind.dtype,
                         keys.is_empty(),

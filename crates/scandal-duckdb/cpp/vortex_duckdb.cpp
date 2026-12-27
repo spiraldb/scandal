@@ -115,7 +115,7 @@ extern "C" duckdb_state duckdb_vx_optimizer_extension_register(duckdb_database f
             config.AddExtensionOption(option, "Push aggregates into Scandal scans", LogicalType::BOOLEAN,
                                       Value::BOOLEAN(true));
         }
-        RegisterAverageFinalizer(*wrapper.database->instance);
+        RegisterMergeAggregates(*wrapper.database->instance);
         config.GetCallbackManager().Register(VortexOptimizerExtension());
     } catch (const std::exception &e) {
         ErrorData data(e);

@@ -45,10 +45,10 @@ pub enum GroupedMeasure {
     Count(Expression),
     Min(Expression),
     Max(Expression),
-    /// Emits Vortex `SumV2` partial struct `{sum, is_overflow, is_empty}`.
+    /// Nullable grouped sum.
     Sum(Expression),
     DecimalSum(Expression),
-    /// Emits Vortex `Mean` partial struct `{sum, count}`.
+    /// Scalar only. Grouped means are a sum followed by a count.
     Mean(Expression),
     /// Emits Vortex `IntegerSum(SumWidth::Wide)` (`Decimal(39, 0)`, narrowed to
     /// `Decimal(38, 0)` on export) for overflow-free `AVG(BIGINT)`.
@@ -86,7 +86,7 @@ impl GroupedMeasure {
             // SumV2 emits {sum, is_overflow, is_empty}; restrict to widths that
             // cannot overflow i64 within a single batch (plus f32/f64).
             "mean" if scalar && dtype.is_signed_int() => GroupedMeasure::Mean(vx_expr),
-            "sum" | "mean" => {
+            "sum" | "mean" if scalar || kind == "sum" => {
                 if !matches!(
                     dtype,
                     DType::Primitive(
@@ -104,7 +104,7 @@ impl GroupedMeasure {
             }
             // Overflow-free i128 sum for grouped AVG(BIGINT).
             "wide_sum" => {
-                if !matches!(dtype, DType::Primitive(PType::I64, _)) {
+                if !matches!(dtype, DType::Primitive(PType::I32 | PType::I64, _)) {
                     return Ok(None);
                 }
                 GroupedMeasure::WideSum(vx_expr)
