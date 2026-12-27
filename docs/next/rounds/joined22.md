@@ -37,6 +37,25 @@ metadata-only and missing inputs.
 * Deterministic, threaded and naive simulator oracles each passed 2,000 cases.
   Parquet level files and random nested cases passed 2,000 each.
 
+## Final coverage
+
+|Gate|Result with targeted reruns|
+|---|---|
+|Workspace fmt and both CI Clippy commands|Pass|
+|All features|2,448 passed, 47 ignored|
+|Scandal without defaults|1,051 passed, 20 ignored|
+|DuckDB serial|399 passed, 3 ignored|
+|Doc tests|14 passed|
+|Loom and CI log checks|8 scandal, 1 next, 19 core passed|
+|Generators|2,000 cases per configurable campaign or more|
+
+The interruption stopped six tests with 419 still unstarted. Combined logs cover the
+2,447 nonignored tests in list.json plus the map regression. The four scan failures,
+two Bloom expectations, three map errors and tablet range expectation passed on rerun.
+Two DuckDB plan assertions expected sum_no_overflow even for DECIMAL(38) partials
+and dedicated count and average merges. All three aggregate_bounds tests passed
+with the actual operators and SQL answer checks. No full second gate.
+
 ## Eight workers
 
 All 780 answers matched the stored cursor hashes (65 queries × two hosts × two formats ×
