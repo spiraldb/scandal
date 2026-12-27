@@ -590,3 +590,23 @@ fn cancellation_during_a_private_decode_does_not_fail_a_shared_block() {
     assert_eq!(out.id,1);
     assert_eq!(values(&out,&g),[39]);
 }
+
+#[test]
+fn known_future_prefers_the_soonest_page_and_discards_a_dead_one() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(1, Arc::from([0, 3, 6])).unwrap();
+    g.announce(2, Arc::from([1; 16])).unwrap();
+    g.announce(3, Arc::from([4; 16])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    while let Some(r) = g.next_read(0) { land(r) }
+    while g.turn().unwrap() {}
+    assert_eq!(g.cached.load(Relaxed), 6);
+    g.make_room(g.io.memory.available()+1);
+    assert_eq!(g.cached.load(Relaxed), 3);
+    drop(g.pop().unwrap());
+    while g.turn().unwrap() {}
+    assert!(g.next_read(1).is_none());
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&out,&g), [1; 16]);
+}

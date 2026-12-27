@@ -29,7 +29,7 @@ type User = Weak<Block>;
 
 // Only on this pinned plan, whose object numbers never change. The
 // underlying paid allocation owns the credit, even across evictions.
-type Recent = BTreeMap<(u32, u64), (Retained, Charge)>;
+type Recent = BTreeMap<(u32, u64), (Retained, Charge, usize)>;
 
 // Scatter can finish many batches on one landing. Let the same
 // workers compact them independently before the consumer polls.
@@ -57,6 +57,9 @@ pub struct Gather {
     cached: AtomicU64,
     ended: AtomicBool,
     failure: Mutex<Option<VortexError>>,
+    future: arc_swap::ArcSwap<Vec<Weak<Batch>>>,
+    waves: AtomicU64,
+    covered: AtomicU64,
     delivered: AtomicU64,
     decoded: AtomicU64,
     packed: AtomicU64,
@@ -86,7 +89,7 @@ impl Gather {
         let host = config.resident;
         scope.resident = Some(Arc::new(move |span| {
             let loan = retained.lock().range(..=(span.object, span.offset)).next_back()
-                .and_then(|(_, (r, _))| r.lend(span));
+                .and_then(|(_, (r, ..))| r.lend(span));
             loan.or_else(|| host.as_ref()?(span))
         }));
         scope.names.add(config.objects.into_iter().enumerate().map(|(i, o)| (i as u32, o)));
@@ -114,7 +117,7 @@ impl Gather {
                 ready: Default::default(), parked: Default::default(), epoch: 0.into(), cached: 0.into(),
                 ended: false.into(),
                 failure: Mutex::default(),
-                delivered: 0.into(),
+                future: Default::default(), waves: 0.into(), covered: 0.into(), delivered: 0.into(),
                 decoded: 0.into(), packed: 0.into(), inputs: 0.into(),
             }
         }))
@@ -186,17 +189,30 @@ impl Gather {
         let packed = self.packed.load(Relaxed) as usize;
         let inputs = self.inputs.load(Relaxed) as usize;
         let values = packed.div_ceil(done.max(1)).max(width);
-        let slots = (inputs * block::PER_INPUT).div_ceil(done.max(1));
-        let estimate = marks + values + values + self.columns.len() * size_of::<Hit>() + slots;
-        // Repeating a sparse decode costs the bytes behind its views
-        // again. Allow that many bytes of extra lead, bounded by credit.
-        // With no history only fill the host's read seats past the head.
-        let waste = (self.decoded() as usize).saturating_sub(packed);
-        // Limit extra lead to the share of the announced backlog whose
-        // output could replace that waste in the bank.
-        let backlog = head.positions.len().saturating_mul(q.len());
-        let room = self.io.memory.capacity().max(1);
-        let extra = (waste / estimate).min(backlog.saturating_mul(waste) / room);
+        // The first prefix buys a sample without delaying a lookup.
+        // For each subsequent pass, estimate how much input and decode
+        // the head would share with the backlog at observed block size.
+        let waves = self.waves.load(Relaxed).max(1) as usize;
+        let issued = &self.io.traffic.issued;
+        let wire = issued[1].load(Relaxed) as usize;
+        let setup = (issued[0].load(Relaxed) as usize)
+            .saturating_mul(self.io.link.scatter_gap(self.depth) as usize);
+        let excess = (self.decoded() as usize).saturating_sub(packed)
+            .saturating_add(wire.saturating_sub(packed)).saturating_add(setup) / waves;
+        let covered = self.covered.load(Relaxed) as usize / waves;
+        let file = (self.plan.rows() as usize).saturating_mul(self.columns.len()).max(1);
+        let shared = excess.saturating_mul(covered.min(file)) / file;
+        // Indices and packed sources coexist with the output. Input
+        // slots for shared pages are a cost per pass, not per row.
+        let slots = inputs.saturating_mul(block::PER_INPUT) / done.max(1);
+        let estimate = marks + values + self.columns.len() * size_of::<Hit>()
+            + slots.saturating_mul(file.saturating_sub(covered)) / file;
+        let backlog = q.iter().map(|b| b.positions.len()).sum::<usize>();
+        let capacity = self.io.memory.capacity().max(1);
+        // The packed backlog competes with one pass worth of work.
+        // Stop extending the lead when the first delivery would have
+        // to wait for more bytes than the prefix saves.
+        let extra = (shared / values.max(1)).min(backlog.saturating_mul(shared) / capacity);
         let mut lead = head.positions.len().saturating_add(self.depth.max(done + extra));
         // Prefer sharing a decode among known subscribers to holding
         // reproducible bytes for an unannounced one.
@@ -223,6 +239,10 @@ impl Gather {
             *batch.credit.lock() = Some(credit);
             batch.admitted.store(true, Release);
             users.push(Arc::downgrade(batch));
+        }
+        if !users.is_empty() {
+            self.waves.fetch_add(1, Relaxed);
+            self.future.store(Arc::new(q.iter().skip(users.len()).map(Arc::downgrade).collect()));
         }
         drop(q);
         if users.is_empty() { return Ok(false) }
@@ -361,6 +381,27 @@ impl Gather {
         }
     }
 
+    fn keep(&self, span: Span, bytes: &ByteBuffer, next: usize) {
+        let mut credit = self.io.memory.empty();
+        if !credit.extend(size_of::<((u32, u64), Retained, Charge, usize)>()) { return }
+        let entry = Retained { object: span.object, offset: span.offset, bytes: bytes.clone() };
+        let old = {
+            let mut recent = self.recent.lock();
+            let key = (span.object, span.offset);
+            if let Some((existing, _, priority)) = recent.get_mut(&key)
+                && existing.bytes.len() >= bytes.len()
+            {
+                *priority = next;
+                return;
+            }
+            let old = recent.insert(key, (entry, credit, next));
+            self.cached.fetch_add(bytes.len() as u64, Relaxed);
+            if let Some((r, ..)) = &old { self.cached.fetch_sub(r.bytes.len() as u64, Relaxed); }
+            old
+        };
+        drop(old);
+    }
+
     fn clear_recent(&self) {
         let old = {
             let mut recent = self.recent.lock();
@@ -374,7 +415,8 @@ impl Gather {
         while self.io.memory.available() < need {
             let old = {
                 let mut recent = self.recent.lock();
-                let Some((_, entry)) = recent.pop_first() else { break };
+                let Some(key) = recent.iter().max_by_key(|(_, v)| v.2).map(|(k, _)| *k) else { break };
+                let entry = recent.remove(&key).unwrap();
                 self.cached.fetch_sub(entry.0.bytes.len() as u64, Relaxed);
                 entry
             };
@@ -448,23 +490,7 @@ impl Driver for Gather {
     type User = User;
     fn reads(&self) -> &Reads<User> { &self.io }
     fn remember(&self, span: Span, bytes: &ByteBuffer) {
-        let order = self.order.lock();
-        if self.ended.load(Acquire) && order.back().is_none_or(|b| b.admitted.load(Acquire)) {
-            return;
-        }
-        let mut credit = self.io.memory.empty();
-        if credit.extend(size_of::<((u32, u64), Retained, Charge)>()) {
-            let entry = Retained { object: span.object, offset: span.offset, bytes: bytes.clone() };
-            let old = {
-                let mut recent = self.recent.lock();
-                let old = recent.insert((span.object, span.offset), (entry, credit));
-                self.cached.fetch_add(bytes.len() as u64, Relaxed);
-                if let Some((r, _)) = &old { self.cached.fetch_sub(r.bytes.len() as u64, Relaxed); }
-                old
-            };
-            drop(order);
-            drop(old);
-        }
+        if !self.ended.load(Acquire) { self.keep(span, bytes, usize::MAX) }
     }
     fn landed(user: User) { Block::landed(user) }
     fn scattered(&self) -> bool { true }
