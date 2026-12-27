@@ -23,7 +23,6 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use crate::column::{Blocks, Column, Payloads};
 
 const ZSTD_VECTOR_SIZE: u64 = 2048;
-const MAX_CHAIN_HOPS: usize = 65_536;
 
 #[derive(Clone, Copy)]
 struct VectorMeta {
@@ -85,7 +84,7 @@ impl VectorMeta {
             let _ = blocks.block_payload(block)?;
             return Ok(None);
         }
-        for _ in 0..=MAX_CHAIN_HOPS {
+        for _ in 0..=allowed.len() {
             if out.is_none() && !blocks.contains(block) {
                 return Ok(Some(block));
             }
