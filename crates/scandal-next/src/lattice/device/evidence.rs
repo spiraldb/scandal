@@ -12,6 +12,13 @@ pub(in crate::lattice::cursor::device) struct Inputs {
 }
 
 impl Inputs {
+    // A keyed span can still be waiting for its first subscriber.
+    // Admission charges its maker once. Pricing counts any unlanded bytes.
+    fn unread(args:&Args) -> f64 {
+        args.iter().filter(|(_,s)|s.value.get().is_none())
+            .map(|(s,_)|u64::from(s.len)).sum::<u64>() as f64
+    }
+
     pub(super) fn new(node:Arc<ColumnPlan>,base:u64,rows:&RowSet,scope:&Scope) -> VortexResult<Self> {
         let (mut spans,mut cells) = (vec![],vec![]);
         let plan = pages::page_inputs(&node,rows,scope,&mut spans,&mut cells)?;
@@ -57,6 +64,27 @@ impl Device {
 }
 
 impl File {
+    // Until a refinement states its ends, the selected count is the lower
+    // bound on coverage. Then visit whichever is fewer, pages or live rows.
+    fn coverage(span:&Range<u64>,live:&RowSet,width:u64) -> u64 {
+        if width==1 { return live.len() }
+        let n = span.end-span.start;
+        if n.div_ceil(width)<=live.len() {
+            return (0..n.div_ceil(width)).map(|i| {
+                let start = span.start+i*width;
+                let end = start.saturating_add(width).min(span.end);
+                if live.overlaps_range(start..end) { end-start } else { 0 }
+            }).sum()
+        }
+        let (mut covered,mut through) = (0,0);
+        live.visit_runs(|run| {
+            let first = ((run.start-span.start)/width*width).max(through);
+            through = (run.end-span.start).div_ceil(width).saturating_mul(width).min(n);
+            covered += through.saturating_sub(first);
+        });
+        covered
+    }
+
     pub(in crate::lattice::cursor::device) fn offer(&self,d:&Device,fields:Fields,after:&Await<'_,Op,Bytes>) -> (Args,u64) {
         let mut pending = (vec![],0);
         for want in fields {
@@ -89,18 +117,13 @@ impl File {
             if !live.is_empty() && live.len()<n {
                 let mut spans = vec![];
                 pages::needs(cell.erase().inputs(),&self.scope,&mut spans,&mut vec![]);
-                let (index,bytes) = self.scope.keyed(spans);
+                let index = self.scope.keyed(spans).0;
+                let bytes = Inputs::unread(&index);
                 let width = d.lattice.ledger.rates.load().width(col).unwrap_or(1);
-                let mut covered = 0;
-                let mut through = 0;
-                live.visit_runs(|run| {
-                    let first = ((run.start-page.rows.start)/width*width).max(through);
-                    through = (run.end-page.rows.start).div_ceil(width).saturating_mul(width).min(n);
-                    covered += through.saturating_sub(first);
-                });
-                let saved = input.new_bytes as f64*((n-covered) as f64/n as f64);
-                let wait = if index.iter().any(|(_,s)|s.value.get().is_none()) { d.wait_bytes() } else { 0 };
-                if saved>bytes as f64+wait as f64 {
+                let covered = Self::coverage(&page.rows,&live,width);
+                let saved = Inputs::unread(&input.args)*((n-covered) as f64/n as f64);
+                let wait = if bytes>0. { d.wait_bytes() } else { 0 };
+                if saved>bytes+wait as f64 {
                     input.args = index;
                     goal = Goal::Field(key);
                 }
@@ -121,8 +144,6 @@ impl File {
         let test = lattice.query.conditions.get(id);
         let book = lattice.ledger.rates.load();
         let wait = d.wait_bytes() as f64;
-        let price = |args:&Args|args.iter().filter(|(_,s)|s.value.get().is_none())
-            .map(|(s,_)|u64::from(s.len)).sum::<u64>() as f64;
         let goal = Goal::Test(id);
         let generation = test.generation();
         let (index,_,trial) = self.cold.iter().enumerate().filter_map(|(index,table)| {
@@ -132,10 +153,10 @@ impl File {
                 || !needed.overlaps_range(range.clone()) { return None }
             let path = &lattice.query.columns[*col].path;
             let rate = book.return_on(goal,generation,path,*kind);
-            let cost = price(args);
+            let cost = Inputs::unread(args);
             let coarse:f64 = covering(&self.cols[*col],range)
                 .filter(|&j|needed.overlaps_range(self.cols[*col].2[j].rows.clone()))
-                .filter_map(|j|Some(price(&self.inputs[*col][j].lock().as_ref()?.args))).sum();
+                .filter_map(|j|Some(Inputs::unread(&self.inputs[*col][j].lock().as_ref()?.args))).sum();
             // For an untried source use the upper bound on avoidable work once.
             let saved = rate.map_or(coarse,|p|p*(coarse+wait));
             let cost = if cost==0. { 0. } else { cost+wait };

@@ -1,12 +1,35 @@
 # Cursor evidence
 
-Baseline 6d3db8834. The cursor discarded membership in column discovery and subscribed
-to coarse bytes before asking how many rows survived. Membership already fits a zone
-table and Condition::prove. Refinement changes the inputs of an open, without changing
-which rows are true. Keep the outer slot and its subscribers, and use the finer plan
-inside that open.
+No new kind of evidence or test. Membership is a zone table with its declaring
+row range. The chosen test can buy a table, install it in the file proofs and
+choose again. One stretch tries an unknown source if even paying the exposed
+trip costs less than its possible saving. Later offers use the observed fraction
+decided for that condition, column and kind. A miss that decides nothing stops
+further paid trials for that generation, even if later groups would differ.
 
-The unchanged membership regression and a separate exact Bloom range check pass. The damaged index regression and exact sparse and full ranges pass at 0.1×, 1× and 10× local trip latency. Measurements pending.
+A refinement changes the inputs of an open. Keep the same outer slot and use
+the selected children inside it. Price bytes still missing plus the part of a
+trip queued bytes cannot cover. Initially the live rows bound the possible
+saving. After the first index, estimate covered pages from its mean width.
+Uneven pages can fool that estimate. Admission still reserves the coarse size.
+
+Step 1, 6d3db8834 → this branch. DataFusion Parquet cursor, eight workers.
+Both compare binaries built with Ohm 1.100.0-18, defaults disabled, release,
+16 codegen units, LTO off. Medians of three alternating pairs in one quiet.sh
+session using short.py's run.invoke. All answer hashes matched within each query.
+
+| Query | Reads | Bytes | CPU ms | Wall ms |
+| --- | ---: | ---: | ---: | ---: |
+| C20 | 1141 → 1141 | 2073527812 → 2073527812 | 10360 → 10762 | 1278 → 1356 |
+| C23 | 597 → 589 | 451490361 → 458210825 | 1817 → 1869 | 629 → 629 |
+| C24 | 433 → 425 | 128429000 → 120256698 | 820 → 740 | 135 → 131 |
+| T6 | 239 → 262 | 48156947 → 48158902 | 303 → 297 | 53.3 → 53.8 |
+
+C24 saved 6.4% of bytes. C20 wall rose 6.1%. T6 spent 23 extra reads
+for 1,955 more bytes. An earlier T6 CPU regression prompted checking the
+smaller of page and survivor counts when estimating coverage.
+
+Final checks pending.
 
 <details><summary>Earlier D33 round</summary>
 
