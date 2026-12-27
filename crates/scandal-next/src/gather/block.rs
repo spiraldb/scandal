@@ -85,7 +85,10 @@ impl Block {
         let _lookup = g.storage(work.args.len() * size_of::<(&Address, &Arc<Input>)>());
         let args: FxHashMap<_, _> = work.args.iter().map(|(a, s)| (a, s)).collect();
         let read = |a: &_| args.get(a)?.get().cloned().map(|result| result.map(|b| b.0));
-        let bill = |n| g.storage(n);
+        let bill = |n| {
+            g.expansion.fetch_max(n as u64, Relaxed);
+            g.storage(n)
+        };
         let mut at = Arrived::new(&read, &g.ctx, &work.scope);
         at.storage = Some(&bill);
         let result = work.decode(g, &at);
@@ -196,7 +199,8 @@ impl Work {
     fn scatter(mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {
         g.decoded.fetch_add(array.nbytes() as u64, Relaxed);
         // A sparse take can still reference the entire page.
-        g.make_room(array.nbytes() as usize);
+        g.expansion.fetch_max(array.nbytes() as u64, Relaxed);
+        g.make_room(g.headroom());
         let memory = &g.io.memory;
         let (_, backing) = backing::retain(memory.empty(), &array, &[], &self.args);
         // Resolve dictionary references before keeping even one lane.

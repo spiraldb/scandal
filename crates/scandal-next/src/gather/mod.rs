@@ -44,6 +44,8 @@ pub struct Gather {
     scope: Arc<Scope<User>>,
     io: Reads<User>,
     depth: usize,
+    workers: usize,
+    expansion: AtomicU64,
     notify: Arc<dyn Fn() + Send + Sync>,
     order: Mutex<VecDeque<Arc<Batch>>>,
     ready: SegQueue<Ready>,
@@ -96,7 +98,7 @@ impl Gather {
                 plan, columns, recent, scope: Arc::new(scope),
                 ctx: ExecutionCtx::new(config.session),
                 io: Reads::new(memory, wake, link, config.reader, Arc::default()),
-                depth: config.reads.max(1),
+                depth: config.reads.max(1), workers: config.workers.max(1), expansion: 0.into(),
                 notify: config.notify,
                 order: Default::default(),
                 ready: Default::default(),
@@ -285,6 +287,10 @@ impl Gather {
         Ok(Poll::Ready(Some(result)))
     }
 
+    fn headroom(&self) -> usize {
+        (self.expansion.load(Relaxed) as usize).saturating_mul(self.workers)
+    }
+
     fn make_room(&self, need: usize) {
         if self.io.memory.available() < need {
             let mut recent = self.recent.lock();
@@ -307,7 +313,7 @@ impl Gather {
         if pending != 0 {
             let price = self.io.link.scatter_gap(self.depth) as usize;
             let gaps = pending.min(self.depth).saturating_mul(price);
-            self.make_room((self.io.bytes.load(Relaxed) as usize).saturating_add(gaps));
+            self.make_room((self.io.bytes.load(Relaxed) as usize).saturating_add(gaps).saturating_add(self.headroom()));
         }
         Driver::next_read(self, now).map(|f| Read(Some(f)))
     }
@@ -349,7 +355,7 @@ impl Driver for Gather {
         let free = self.io.memory.available();
         // Drain ready inputs first under pressure. Leave the reads
         // already flying their own size to expand on landing.
-        if free == 0 || free <= self.io.traffic.flying.load(Relaxed)
+        if free <= self.headroom().saturating_add(self.io.traffic.flying.load(Relaxed))
             || (free as u64 <= self.io.bytes.load(Relaxed) && !self.ready.is_empty())
         {
             return usize::from(flying == 0 && self.ready.is_empty());
