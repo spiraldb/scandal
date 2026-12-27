@@ -147,7 +147,9 @@ void plan_topn(LogicalOperator &plan, bool before) {
         ApplyLimit(plan.Cast<LogicalLimit>(), before);
     } else if (plan.type == LogicalOperatorType::LOGICAL_TOP_N) {
         auto &top = plan.Cast<LogicalTopN>();
-        ApplyOrder(top, top.orders, top.limit, top.offset, before);
+        if (ApplyOrder(top, top.orders, top.limit, top.offset, before) && !before) {
+            top.dynamic_filter.reset();
+        }
     }
     for (auto &child : plan.children) {
         plan_topn(*child, before);

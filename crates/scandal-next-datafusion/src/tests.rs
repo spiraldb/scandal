@@ -150,6 +150,7 @@ async fn topn_preserves_winner_order_across_files() {
         let text = displayable(plan.as_ref()).indent(false).to_string();
         assert_eq!(text.contains("top_n="), pushed, "{text}");
         assert!(text.contains("SortExec"), "{text}");
+        if pushed { assert!(!text.contains("dynamic=["), "{text}"); }
     }
     let plan = ctx
         .sql("SELECT * FROM t WHERE k < 130000 ORDER BY k DESC LIMIT 10")

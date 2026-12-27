@@ -553,7 +553,7 @@ impl ExecutionPlan for NextExec {
         let answer = vec![PushedDown::No; result.parent_filters.len()];
         let answer = FilterPushdownPropagation::with_parent_pushdown_result(answer);
         // They apply after the limit, and here they would come before it.
-        if self.limit.is_some()
+        if self.limit.is_some() || self.top_n.is_some()
             || matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_))
         {
             return Ok(answer);

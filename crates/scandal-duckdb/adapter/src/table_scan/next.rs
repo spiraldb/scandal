@@ -199,15 +199,15 @@ impl Bound {
         // A limit hint recorded on the original GET counts rows, never states.
         let limit = limit.filter(|_| !bind.has_reduction());
         // DuckDB still checks advisory predicates. An unsupported hint is safe to discard.
-        let wanted = match (&bind.top_n, advisory.and_then(|expr| Advice::new(expr).ok())) {
-            (Some(top), _) if limit.is_none() => Wanted::TopN(top.clone()),
-            (_, Some(advice)) => {
-                if cfg!(any(test, feature = "_test-harness")) {
-                    NATIVE_IO_STATS.next_advice.fetch_add(1, Relaxed);
-                }
-                Wanted::Candidates(vec![advice])
+        let wanted = if let Some(top) = &bind.top_n && limit.is_none() {
+            Wanted::TopN(top.clone())
+        } else if let Some(advice) = advisory.and_then(|expr| Advice::new(expr).ok()) {
+            if cfg!(any(test, feature = "_test-harness")) {
+                NATIVE_IO_STATS.next_advice.fetch_add(1, Relaxed);
             }
-            (_, None) => limit.map_or(Wanted::All, Wanted::First),
+            Wanted::Candidates(vec![advice])
+        } else {
+            limit.map_or(Wanted::All, Wanted::First)
         };
         let context = input.client_context();
         if let Some(query) = self.query {

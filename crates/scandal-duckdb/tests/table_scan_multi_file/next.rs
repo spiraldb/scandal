@@ -84,7 +84,10 @@ fn compare(db: &Database, format: &str, args: &str, native: &str) -> VortexResul
                 *count -= start;
             }
             eprintln!("{case} {source} {} {delta:?}", actual.len());
-            if source == &new && matches!(case, "top" | "join") && format == "parquet" {
+            if source == &new && case == "top" && format == "parquet" {
+                assert_eq!((delta[4], delta[6]), (0, 11));
+            }
+            if source == &new && case == "join" && format == "parquet" {
                 assert!(delta[4] > 0, "missing {case} advice for {source}");
             }
             check_rows(&expected, &actual, &sql.replace('@', source));
