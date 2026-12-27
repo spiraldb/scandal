@@ -17,7 +17,16 @@ pub(super) type Group = (usize, Range<u64>, u64, Arc<Scope>);
 
 pub(super) type Cold = Vec<(Range<u64>, usize, Kind, Arc<dyn AnyCell>)>;
 
-pub(super) type Tables = Vec<(Range<u64>, Vec<(usize, Arc<ZoneTable>)>)>;
+type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>)>);
+
+/// Every new table adds independent evidence. Keep the prefix already
+/// considered by each conjunct, including inconclusive answers.
+#[derive(Default)]
+pub(in crate::execution::evaluation) struct Tables {
+    pub(super) bounds: Vec<Bounds>,
+    through: Vec<(u64, usize)>,
+    answers: Arc<(u64, Tests)>,
+}
 
 impl Program {
     /// The files, or the groups of the only one, with their addresses and where they stand in the
@@ -156,7 +165,7 @@ impl Program {
         at: &Arrived<'_>,
         early: bool,
     ) -> VortexResult<Option<(Tables, Cold)>> {
-        let (mut tables, mut cold) = (vec![], vec![]);
+        let (mut tables, mut cold) = (Tables::default(), vec![]);
         for (range, cells) in found {
             let whole = range == (0..rows);
             let mut warm = vec![];
@@ -180,13 +189,14 @@ impl Program {
                 }
             }
             if !warm.is_empty() {
-                tables.push((range, warm))
+                tables.bounds.push((range, warm))
             }
         }
         // The footer can already settle a test, or another test can
         // reject the entire file. Never subscribe to a map for those rows.
         if early || !cold.is_empty() {
-            let proofs = self.judge(&tables)?;
+            let answers = self.judge(&mut tables)?;
+            let proofs = &answers.1;
             let live = proofs
                 .iter()
                 .fold(RowSet::from_range(0..rows), |rows, (_, _, reject)| {
@@ -214,7 +224,7 @@ impl Program {
     pub(super) fn answer(
         &self,
         rows: u64,
-        tables: &Tables,
+        tables: &mut Tables,
         cols: &[Column],
         at: &Arrived<'_>,
     ) -> VortexResult<Option<ArrayRef>> {
@@ -224,6 +234,7 @@ impl Program {
         if rows == 0
             || self
                 .judge(tables)?
+                .1
                 .iter()
                 .any(|(_, accept, _)| accept.len() != rows)
         {
@@ -241,6 +252,7 @@ impl Program {
                 return Ok(None);
             }
             let Some(zone) = tables
+                .bounds
                 .iter()
                 .filter(|(r, _)| *r == (0..rows))
                 .flat_map(|(_, t)| t)
@@ -304,7 +316,7 @@ impl Program {
             }
             // The table of the file, or else those of its parts one after the other.
             let mut through = 0;
-            for (range, tables) in tables {
+            for (range, tables) in &tables.bounds {
                 let table = tables
                     .iter()
                     .find(|(i, _)| *self.query.columns[*i].path == [field]);
@@ -364,28 +376,40 @@ impl Program {
         ))
     }
 
-    pub(super) fn judge(&self, tables: &Tables) -> VortexResult<Tests> {
+    pub(super) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<(u64, Tests)>> {
         let mut ctx = self.ctx.clone();
-        self.query
-            .conditions
-            .iter()
-            .map(|c| {
-                let (mut accept, mut reject) = (RowSet::empty(), RowSet::empty());
-                for (range, tables) in tables {
-                    let zones: Vec<_> = tables
-                        .iter()
-                        .filter(|(i, _)| c.input.columns.contains(i))
-                        .map(|(i, table)| (&self.query.columns[*i].path, &**table))
-                        .collect();
-                    if zones.is_empty() {
-                        continue;
-                    }
-                    let proof = c.prove(0..range.end - range.start, &zones, &mut ctx)?;
-                    accept = accept.union(&proof.accept.shifted_forward(range.start)?);
-                    reject = reject.union(&proof.reject.shifted_forward(range.start)?);
+        let (version, answers) = Arc::make_mut(&mut tables.answers);
+        *version = 0;
+        for (i, c) in self.query.conditions.iter().enumerate() {
+            // Sample before taking the snapshot so a concurrent change
+            // can cause an extra refresh but never hide a newer bound.
+            let generation = c.generation();
+            *version += generation;
+            if i == answers.len() {
+                tables.through.push((generation, 0));
+                answers.push((c.id(), RowSet::empty(), RowSet::empty()));
+            }
+            let (seen, through) = &mut tables.through[i];
+            let (_, accept, reject) = &mut answers[i];
+            if *seen != generation {
+                (*seen, *through) = (generation, 0);
+                (*accept, *reject) = (RowSet::empty(), RowSet::empty());
+            }
+            for (range, tables) in &tables.bounds[*through..] {
+                let zones: Vec<_> = tables
+                    .iter()
+                    .filter(|(i, _)| c.input.columns.contains(i))
+                    .map(|(i, table)| (&self.query.columns[*i].path, &**table))
+                    .collect();
+                if zones.is_empty() {
+                    continue;
                 }
-                Ok((c.id(), accept, reject))
-            })
-            .collect()
+                let proof = c.prove(0..range.end - range.start, &zones, &mut ctx)?;
+                *accept = accept.union(&proof.accept.shifted_forward(range.start)?);
+                *reject = reject.union(&proof.reject.shifted_forward(range.start)?);
+            }
+            *through = tables.bounds.len();
+        }
+        Ok(tables.answers.clone())
     }
 }

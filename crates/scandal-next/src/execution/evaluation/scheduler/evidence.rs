@@ -513,12 +513,11 @@ impl File {
                 let at = Arrived::new(&read, &program.ctx, &self.scope);
                 let mut decided = 0;
                 if let Some(table) = program.table(cell, &at) {
-                    tables.push((range.clone(), vec![(*col, table)]));
-                    let version = d.proof_version();
-                    let next = program.judge(&tables)?;
-                    let (_, accept, reject) = &next[id.0 as usize];
+                    tables.bounds.push((range.clone(), vec![(*col, table)]));
+                    let next = program.judge(&mut tables)?;
+                    let (_, accept, reject) = &next.1[id.0 as usize];
                     decided = before.len() - before.difference(reject).difference(accept).len();
-                    self.proofs.store(Some(Arc::new((version, next))));
+                    self.proofs.store(Some(next));
                 }
                 installed.store(true, Release);
                 drop(tables);

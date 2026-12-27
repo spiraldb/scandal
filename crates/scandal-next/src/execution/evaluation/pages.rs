@@ -795,15 +795,16 @@ impl Program {
                     };
                     parts[i].push(part);
                 }
-                let membership = self
-                    .query
-                    .conditions
-                    .iter()
-                    .any(|c| c.input.columns.contains(&i) && c.membership().is_some());
+                let membership = || {
+                    self.query
+                        .conditions
+                        .iter()
+                        .any(|c| c.input.columns.contains(&i) && c.membership().is_some())
+                };
                 cells.extend(
                     zones
                         .into_iter()
-                        .filter(|(kind, _)| *kind != Kind::Membership || membership)
+                        .filter(|(kind, _)| *kind != Kind::Membership || membership())
                         .map(|(kind, cell)| (i, kind, cell)),
                 );
             }

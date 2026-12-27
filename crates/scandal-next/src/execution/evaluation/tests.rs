@@ -741,6 +741,23 @@ pub(super) fn case(seed: usize, expand: bool, pick: &mut dyn FnMut(u64) -> u64) 
     };
     let sees = |i: usize| !ns[i] && !nb[i];
     if !expand {
+        if seed.is_multiple_of(5) {
+            let negated = seed.is_multiple_of(2);
+            let count = if seed.is_multiple_of(125) { 32768 } else { 32 };
+            let mut keys: Vec<_> = (0..count).map(|j| Scalar::from(2_i64 * (j / 2))).collect();
+            if seed.is_multiple_of(3) {
+                keys.reverse()
+            }
+            let expr = in_list(col("x"), lit(Scalar::list(int.clone(), keys, NonNullable)));
+            also(
+                if negated {
+                    vortex_expr::not(expr)
+                } else {
+                    expr
+                },
+                &|i| x[i].is_some_and(|v| negated != (v < count && v % 2 == 0)),
+            );
+        }
         if pick(3) == 0 {
             also(lt(col("x"), lit(low)), &|i| x[i].is_some_and(|x| x < low))
         }

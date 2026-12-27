@@ -144,7 +144,7 @@ impl Scheduler {
             }
         };
         let (mut rows, mut cols, mut strips, mut tables, mut cold) =
-            (0, vec![], vec![0..0], vec![], vec![]);
+            (0, vec![], vec![0..0], plan::Tables::default(), vec![]);
         if !skip {
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
             let read = |s: &Address| io::bytes(&args, s);
@@ -190,10 +190,11 @@ impl Scheduler {
             if missing.is_empty()
                 && let Some((c, s, found)) = layout
                 && !s.is_empty()
-                && let Some((t, more)) = program.zone_inputs(root.rows(), found, &seen, false)?
+                && let Some((mut t, more)) =
+                    program.zone_inputs(root.rows(), found, &seen, false)?
             {
                 match if !self.prefix && selected_rows.is_none() {
-                    program.answer(root.rows(), &t, &c, &seen)?
+                    program.answer(root.rows(), &mut t, &c, &seen)?
                 } else {
                     None
                 } {
@@ -263,10 +264,7 @@ impl Scheduler {
                 }
             })
             .collect();
-        let proofs = ArcSwapOption::from(Some(Arc::new((
-            self.proof_version(),
-            program.judge(&tables)?,
-        ))));
+        let proofs = ArcSwapOption::from(Some(program.judge(&mut tables)?));
         let strips: planning::Layout = strips.into_iter().map(|r| (r, OnceLock::new())).collect();
         let through = AtomicUsize::new(strips.len());
         let known: Arc<[_]> = cols
@@ -454,7 +452,8 @@ impl File {
             // The same resident evidence can exclude a different set of pages after a delivery.
             let mut proofs = self.proofs.load_full().unwrap();
             if proofs.0 != version {
-                proofs = Arc::new((version, program.judge(&self.tables.lock())?));
+                let mut tables = self.tables.lock();
+                proofs = program.judge(&mut tables)?;
                 self.proofs.store(Some(proofs.clone()));
             }
             let mut state = self.strip(i).state.lock();

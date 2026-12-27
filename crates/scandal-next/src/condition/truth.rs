@@ -11,10 +11,10 @@ use vortex_array::scalar_fn::builtin::{
 };
 use vortex_functions::between::Between;
 use vortex_functions::is_null::IsNull;
-use vortex_functions::list_contains::{InList, ListContains, PreparedSet};
+use vortex_functions::list_contains::InList;
 
-use super::Condition;
 use super::domain::{Domain, NAN, NULL, VALUE};
+use super::{Condition, Proofs};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Truth(u8);
@@ -24,7 +24,7 @@ impl Truth {
     pub const YES: Self = Self(1);
     pub const NO: Self = Self(2);
     pub const BOTH: Self = Self(3);
-    const NULL: Self = Self(4);
+    pub(super) const NULL: Self = Self(4);
     const ANY: Self = Self(7);
 
     pub fn boolean(pass: bool) -> Self {
@@ -66,12 +66,13 @@ impl Truth {
 impl Condition {
     pub(super) fn truth(
         &self,
+        p: &Proofs,
         expr: &BoundExpression,
         inputs: &[Domain],
         watch: Option<usize>,
     ) -> (Truth, bool) {
         let column = |e: &BoundExpression| self.fields.iter().position(|f| f.matches(e));
-        let child = |i| self.truth(expr.child(i), inputs, watch);
+        let child = |i| self.truth(p, expr.child(i), inputs, watch);
         let term = |e: &BoundExpression| {
             column(e)
                 .map(|i| inputs[i].clone())
@@ -130,35 +131,11 @@ impl Condition {
             depends =
                 watch.is_some_and(|i| expr.children().iter().any(|e| self.fields[i].matches(e)));
             compare(&a, cmp.operator(), cmp.compare_mode().float_order(), &b)
-        } else if let Some((mode, j)) = expr
-            .as_opt::<InList>()
-            .map(|m| (m, 1))
-            .or_else(|| expr.as_opt::<ListContains>().map(|m| (m, 0)))
-            && let Some(i) = column(expr.child(1 - j))
-            && let Some(list) = expr
-                .child(j)
-                .as_opt::<Literal>()
-                .or_else(|| expr.child(j).as_opt::<PreparedSet>().map(|s| s.list()))
-            && let Some(entries) = list.as_list_opt().and_then(|l| l.elements())
+        } else if let Some(keys) = p.sets.iter().find(|set| set.matches(expr))
+            && let Some(i) = column(expr.child(usize::from(!expr.is::<InList>())))
         {
             depends = watch == Some(i);
-            let needle = &inputs[i];
-            let sql = expr.is::<InList>();
-            let mut t = if needle.kinds & NULL != 0 && (sql || !entries.is_empty()) {
-                Truth::NULL
-            } else {
-                Truth::EMPTY
-            };
-            if needle.kinds & !NULL != 0 || t == Truth::EMPTY {
-                let eq = |v| compare(needle, Op::Eq, mode.float_order(), &Domain::point(v));
-                t = t.union(
-                    entries
-                        .into_iter()
-                        .filter(|v| sql || !v.is_null())
-                        .fold(Truth::NO, |t, v| t.or(eq(v))),
-                );
-            }
-            t
+            keys.truth(&inputs[i])
         } else if let Some(value) = expr.as_opt::<Literal>().and_then(|s| s.as_bool_opt()) {
             value.value().map_or(Truth::NULL, Truth::boolean)
         } else {
