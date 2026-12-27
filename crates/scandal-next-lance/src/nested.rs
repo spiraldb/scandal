@@ -77,7 +77,7 @@ impl Parts {
             1 => values.pop().vortex_expect("one value"),
             _ => Arc::new(Plan::concat(values[0].dtype().clone(), values)?),
         };
-        let values = match dictionary {
+        let values = match dictionary.filter(|_| items != 0) {
             Some(table) => Arc::new(Plan::dict(values, table)?),
             None => values,
         };
@@ -158,7 +158,7 @@ impl Pages {
             });
             children.push(Arc::new(Plan::packed(rows, dtype.clone(), child)));
         }
-        let flags = if flags.is_empty() {
+        let flags = if list || !root.is_nullable() {
             None
         } else {
             Some(Arc::new(Plan::concat(DType::Bool(NonNullable), flags)?))
@@ -245,6 +245,34 @@ mod tests {
                 .value(),
             Some(false)
         );
+        Ok(())
+    }
+    #[test]
+    fn empty_dictionary_list_needs_no_codes() -> VortexResult<()> {
+        let data = strings();
+        let dict = Arc::new(Plan::concat(data.dtype.clone(), vec![])?);
+        let parts = Parts::new(
+            &data,
+            1,
+            &[
+                RepDefLayer::RepdefAllValidItem as i32,
+                RepDefLayer::RepdefEmptyableList as i32,
+            ],
+            Some(vec![1]),
+            Some(vec![1]),
+            vec![],
+            Some(dict),
+        )?;
+        assert_eq!(parts.values.rows(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn nullable_parent_without_pages_still_has_validity() -> VortexResult<()> {
+        let column = ColumnInfo::new(0, Arc::from([]), vec![], Default::default());
+        let root = DType::Struct(Default::default(), Nullable);
+        let (_, validity, _) = strings().nested(&column, &root)?;
+        assert_eq!(validity.map(|v| v.rows()), Some(0));
         Ok(())
     }
 }
