@@ -1,15 +1,15 @@
 # Evidence and Top-N
 
-**Cursor.** Wait is one trip less queued bytes. A cold proof gets one
-trial at the full unread bytes of the current stretch. Later credit is
-the fraction decided (accept or reject) × (unread bytes + wait).
-Cost is map bytes + wait. Decode and test CPU inform test order but
-earn no credit here. At 30 ms the initial trip is 30 MB against one stretch's inputs.
-Declining the map admits the keys. The queue does not bypass a bought map.
+**Cursor.** Waiting costs one trip in bytes minus queued bytes. At 30 ms
+the initial estimate is 30 MB. A cold map gets one trial assuming it can
+save all unread inputs of the current stretch. Later the fraction of rows
+decided (accept or reject) multiplies those bytes plus the wait. This must
+beat map bytes plus wait. Decode CPU affects test order only.
 
-Cursor can now overlap a trial with the exact read it would start anyway.
-It prices later undecided pages under that map at the first page's unread
-size. A prefix, serial reader or unresolved refinement gets no such credit.
+The first stretch could decline a map that covers the whole file. An empty
+queue never bypasses a purchased map. Cursor now overlaps a trial with the
+next exact read if later live pages can pay for the map at that page's
+unread size. Prefixes, serial readers and pending refinements get no credit.
 Parquet offset indexes retain their separate covered-page calculation.
 
 Ohm release, eight partitions, local fixtures and simulated 30 ms, raw runs
@@ -26,8 +26,8 @@ include the opening GET and exclude HEAD. The semi-join alone goes from
 | T6 / T14 | 47 / 96 → 47 / 95 | 34.60 / 43.88 unchanged | 115 / 185 → 114 / 172 |
 
 Both forms return 73 rows and decode 46 → 8 key blocks (local 9 / 14 → 8).
-The trace starts the 6,260-byte map alongside the first key block. Neither
-non-pruning control shows a material slowdown. On 10M hits C19 varies
+The trace starts the 6,260-byte map alongside the first key block. Both
+non-pruning controls stay within 4% of baseline. On 10M hits C19 varies
 (13.76–17.26 → 15.57 MB, paired median 17.24 before). C20 reads 171.65 →
 172.08 MB. C23 on Vortex reads 347 → 341 MB. Parquet already opens
 eight key blocks for both forms. At 30 ms Parquet C19/C20/T6/T14 hold
