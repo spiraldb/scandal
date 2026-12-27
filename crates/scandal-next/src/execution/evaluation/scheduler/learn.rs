@@ -95,15 +95,20 @@ impl History {
         }
     }
 
+    fn retry_price(self) -> f64 {
+        // Discovery spends potential saving once. Repeating it requires
+        // evidence of a return. At k consecutive losses the next trial
+        // costs the next odd credit, earned at the observed hit rate.
+        let rate = if self.trials == 0. { 1. } else { self.p() };
+        (2. * self.failed as f64 + 1.) / rate
+    }
+
     fn decline(&mut self, cost: f64, gain: f64) -> Option<bool> {
         if self.pending || self.buyers != 0 || gain <= cost || cost <= 0. {
             return None;
         }
         self.credit += ((gain - cost) / cost).min(1.);
-        // k consecutive failed purchases have consumed k² credits.
-        // Credit is potential saving. Only the share of opportunities
-        // predicted to hit can repay a new experiment.
-        if self.credit * self.p() < 2. * self.failed as f64 + 1. {
+        if self.credit < self.retry_price() {
             return Some(false);
         }
         self.credit = 0.;
@@ -153,7 +158,7 @@ impl Learn {
     pub fn withdraw(&self, buy: Purchase) {
         self.update(buy.version, |h| {
             h.release(buy);
-            if buy.retry { h.credit = (2. * h.failed as f64 + 1.) / h.p(); }
+            if buy.retry { h.credit = h.retry_price(); }
             Some(true)
         });
     }
@@ -203,7 +208,7 @@ mod tests {
         let mut b = purchase();
         b.gain = 1.25;
         b.retry = true;
-        for _ in 0..7 { assert!(!s.decline(b)) }
+        for _ in 0..3 { assert!(!s.decline(b)) }
         assert!(s.decline(b));
         assert!(!s.decline(b));
         s.withdraw(b);
