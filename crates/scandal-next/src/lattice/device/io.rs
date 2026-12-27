@@ -122,6 +122,8 @@ impl Device {
 
     fn settle(&self) {
         self.link.settle();
+        // A landing can admit queued work even if no slot completes a turn.
+        if !self.front.is_empty() && self.need()>self.wants.count.load(Acquire) { self.scan.nudge() }
         self.changed()
     }
 
