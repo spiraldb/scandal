@@ -4,10 +4,9 @@ use super::*;
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Children, SortKey};
 use pages::{Arrived, Found};
-use scandal::plan::AggRequest;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::{
-    ExecutionCtx, IntoArray,
+    IntoArray,
     arrays::{ConstantArray, StructArray},
     validity::Validity,
 };
@@ -24,32 +23,12 @@ type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>)>);
 #[derive(Default)]
 pub(in crate::execution::evaluation) struct Tables {
     pub(super) bounds: Vec<Bounds>,
-    pub(super) through: Vec<(u64, usize)>,
+    through: Vec<(u64, usize)>,
     pub(super) answers: Arc<Answers>,
     pub(super) catalog_versions: Vec<u64>,
 }
 
 impl Tables {
-    pub(in crate::execution::evaluation) fn accepts_non_deleted(
-        &self,
-        program: &Program,
-        rows: u64,
-    ) -> bool {
-        let skip = usize::from(program.query.deletes);
-        let answers = &self.answers.1;
-        program
-            .query
-            .conditions
-            .iter()
-            .enumerate()
-            .skip(skip)
-            .all(|(i, c)| {
-                answers.get(i).is_some_and(|(_, acc, _)| {
-                    self.through[i].0 == c.generation() && acc.len() == rows
-                })
-            })
-    }
-
     pub(in crate::execution::evaluation) fn declare(
         &mut self,
         program: &Program,
@@ -281,31 +260,16 @@ impl Program {
         let Some(Output::Aggregate { keys, requests, .. }) = self.query.aggregate() else {
             return Ok(None);
         };
-        if rows == 0 {
-            return Ok(None);
-        }
-        let proofs = &self.judge(tables)?.1;
-        let skip = usize::from(self.query.deletes);
-        if proofs[skip..]
-            .iter()
-            .any(|(_, accept, _)| accept.len() != rows)
+        if rows == 0
+            || self
+                .judge(tables)?
+                .1
+                .iter()
+                .any(|(_, accept, _)| accept.len() != rows)
         {
             return Ok(None);
         }
         let mut ctx = self.ctx.clone();
-        if skip == 1 && proofs[0].1.len() != rows {
-            if !keys.is_empty() || !requests.iter().all(AggRequest::is_row_count) {
-                return Ok(None);
-            }
-            let Some(deleted) = self.deleted_rows(rows, tables, &mut ctx) else {
-                return Ok(None);
-            };
-            let mut state = AccumulatorSet::try_new(requests)?;
-            state.add_row_count(rows - deleted)?;
-            return state
-                .flush_partials(group_by_field_names(0, requests.len()))
-                .map(Some);
-        }
         let names = group_by_field_names(keys.len(), requests.len());
         let mut columns = vec![];
         for key in keys {
@@ -444,35 +408,6 @@ impl Program {
         Ok(Some(
             StructArray::try_new(names, columns, 1, Validity::NonNullable)?.into_array(),
         ))
-    }
-
-    fn deleted_rows(&self, rows: u64, tables: &Tables, ctx: &mut ExecutionCtx) -> Option<u64> {
-        let col = self.query.columns.len() - 1;
-        let mut through = 0;
-        let mut total = 0u64;
-        for (range, bounds) in &tables.bounds {
-            if range.start != through {
-                continue;
-            }
-            let len = range.end - range.start;
-            let mut candidates = bounds
-                .iter()
-                .filter(|(i, t)| *i == col && t.dtype().is_boolean() && t.covers(len));
-            let Some((_, first)) = candidates.next() else {
-                continue;
-            };
-            let mut part = first.exact_bool_sum(len, ctx);
-            for (_, other) in candidates {
-                match (part, other.exact_bool_sum(len, ctx)) {
-                    (Some(a), Some(b)) if a != b => return None,
-                    (None, some) => part = some,
-                    _ => {}
-                }
-            }
-            total = total.checked_add(part?)?;
-            through = range.end;
-        }
-        (through == rows && total <= rows).then_some(total)
     }
 
     pub(super) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<Answers>> {

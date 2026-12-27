@@ -35,7 +35,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
 use vortex_error::vortex_err;
-use vortex_expr::{gt, is_not_null, lit, not};
+use vortex_expr::{gt, lit};
 use vortex_session::VortexSession;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -790,40 +790,12 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         "expected 0 reads, got {reads:?}"
     );
 
-    // Filter proven for some fragments only (`derived IS NULL`):
-    // Drop `derived` from fragment 0 so fragment 0 has constant NULL `derived` (proven true by constant zone!),
-    // while fragments 1 and 2 have `derived = key_id * 3` (non-null, opened to evaluate).
+    // Drop `derived` from fragment 0 so fragment 0 has constant NULL `derived`,
+    // while fragments 1 and 2 have `derived = key_id * 3` (non-null).
     let mut partial_null = with_deletes.clone();
     Arc::make_mut(&mut partial_null.fragments)[0].files.pop();
     let (table, paths) = listing(&root, &partial_null, &session)?;
     let files = read_files(&paths)?;
-    let is_derived_null = not(is_not_null(table.column(derived)?));
-    let (states, reads) = image::reduce(
-        Arc::clone(&table.plan),
-        &session,
-        &files,
-        |i| paths[i].as_bytes().to_vec(),
-        vec![AggRequest::row_count()],
-        Some(is_derived_null.clone()),
-    );
-    let frag0_live = keys[..30].iter().filter(|&&x| x % 3 != 0).count() as u64;
-    assert_eq!(states, vec![frag0_live.into()]);
-    assert_eq!(
-        reads[paths.iter().position(|p| p == &frag0_del).unwrap()],
-        0,
-        "proven fragment 0 must not read its deletion file"
-    );
-    let frag0_data = format!("data/{}", partial_null.fragments[0].files[0].path);
-    assert_eq!(
-        reads[paths.iter().position(|p| p == &frag0_data).unwrap()],
-        0,
-        "proven fragment 0 must not read its data file"
-    );
-    let frag2_data = format!("data/{}", partial_null.fragments[2].files[1].path);
-    assert!(
-        reads[paths.iter().position(|p| p == &frag2_data).unwrap()] > 0,
-        "unproven fragment 2 must open data"
-    );
 
     // COUNT(nullable_col `derived`) over `partial_null` must read deletes on non-null fragments and match row count.
     let count_derived = AggRequest::expr(
@@ -882,10 +854,14 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
             .with_evidence(scandal_next::plan::Evidence::zones(
                 scandal_next::plan::Cell::ready(extra_zone),
             ));
-    let frag0 = frag0_table.plan.get(0)?;
+    let frag0 = Arc::try_unwrap(frag0_table.plan.get(0)?).unwrap();
+    let objects = frag0.objects().to_vec();
     let stacked = Arc::new(
-        scandal_next::plan::Plan::deletes(Arc::clone(&frag0), Arc::new(extra_flags))?
-            .with_objects(frag0.objects().to_vec())?,
+        scandal_next::plan::Plan::deletes(
+            Arc::new(frag0.with_objects([])?),
+            Arc::new(extra_flags),
+        )?
+        .with_objects(objects)?,
     );
     let (states, reads) = image::reduce(
         Arc::clone(&stacked),

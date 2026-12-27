@@ -297,28 +297,15 @@ impl ZoneTable {
         if !self.dtype.is_boolean() || !self.covers(rows) {
             return None;
         }
-        let u64_ty = DType::Primitive(
-            vortex_array::dtype::PType::U64,
-            vortex_array::dtype::Nullability::NonNullable,
-        );
+        let ty = Scalar::from(0u64).dtype().clone();
         let mut total = 0u64;
         for i in 0..self.row_ends.len() {
             let len = self.zone_len(i);
-            if len == 0 {
-                continue;
+            if len > 0 {
+                let sum = self.claim(i, ctx).ok()?.sum?.cast(&ty).ok()?;
+                let n = sum.as_primitive().as_::<u64>()?;
+                total = (n <= len).then(|| total.checked_add(n))??;
             }
-            let n = self
-                .claim(i, ctx)
-                .ok()?
-                .sum?
-                .cast(&u64_ty)
-                .ok()?
-                .as_primitive()
-                .as_::<u64>()?;
-            if n > len {
-                return None;
-            }
-            total = total.checked_add(n)?;
         }
         (total <= rows).then_some(total)
     }

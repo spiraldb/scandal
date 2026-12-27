@@ -4,7 +4,7 @@ use super::*;
 #[path = "memory.rs"]
 pub(super) mod memory;
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, Directory};
+use crate::plan::AnyCell;
 use pages::Arrived;
 use vortex_array::{IntoArray, arrays::RunEnd};
 #[path = "advice.rs"]
@@ -150,33 +150,36 @@ impl Scheduler {
             let read = |s: &Address| io::bytes(&args, s);
             scope.list(root.objects());
             let mut seen = Arrived::new(&read, &program.ctx, &scope);
-            let row_count_only = program.query.projected == 0
-                && program.order.is_none()
-                && !self.prefix
-                && selected_rows.is_none()
-                && matches!(
-                    program.query.aggregate(),
-                    Some(Output::Aggregate { keys, requests })
-                        if keys.is_empty() && requests.iter().all(scandal::plan::AggRequest::is_row_count)
-                );
-            let span_len = end - base;
-            while let Shape::Unopened(cell) = root.shape()
-                && (root.rows() == Directory::STRIDE
-                    || !(row_count_only && tables.accepts_non_deleted(program, span_len)))
-                && let Some(value) = seen.value(&cell.erase())?
-            {
-                root = root.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
-                if !root.objects().is_empty() {
-                    drop(seen);
-                    scope.list(root.objects());
-                    seen = Arrived::new(&read, &program.ctx, &scope);
+            let mut partial = None;
+            loop {
+                if !self.prefix
+                    && selected_rows.is_none()
+                    && program.query.conditions.len() == usize::from(program.query.deletes)
+                    && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
+                    && keys.is_empty()
+                    && requests.iter().all(scandal::plan::AggRequest::is_row_count)
+                    && let Some(a) = root.scalar_partial(requests, &mut program.ctx.clone())
+                {
+                    partial = Some(a);
+                    break;
                 }
-            }
-            if root.rows() > 0 && root.rows() < span_len {
-                let actual = RowSet::from_range(0..root.rows());
-                for (_, acc, rej) in &mut Arc::make_mut(&mut tables.answers).1 {
-                    *acc = acc.intersect(&actual);
-                    *rej = rej.intersect(&actual);
+                if let Shape::Unopened(cell) = root.shape()
+                    && let Some(v) = seen.value(&cell.erase())?
+                {
+                    root = root.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                    if !root.objects().is_empty() {
+                        drop(seen);
+                        scope.list(root.objects());
+                        seen = Arrived::new(&read, &program.ctx, &scope);
+                    }
+                } else if let Shape::Deletes { child, deleted } = root.shape()
+                    && let Shape::Unopened(cell) = child.shape()
+                    && let Some(v) = seen.value(&cell.erase())?
+                {
+                    let inner = child.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                    root = Arc::new(Plan::deletes(inner, deleted.clone())?);
+                } else {
+                    break;
                 }
             }
             // A dense unfiltered prefix needs only the groups through
@@ -200,12 +203,12 @@ impl Scheduler {
                     seen = Arrived::new(&read, &program.ctx, &scope);
                 }
             }
-            let layout = if seen.missing.borrow().is_empty() && root.rows() > 0 {
+            let layout = if partial.is_none() && seen.missing.borrow().is_empty() && root.rows() > 0
+            {
                 program.columns_of(&root, &seen, &self.records, &mut tables)?
             } else {
                 None
             };
-            let mut partial = None;
             let (missing, held) = (seen.missing.take(), seen.held.take());
             if missing.is_empty()
                 && let Some((c, s, found)) = layout
@@ -649,10 +652,7 @@ impl File {
                             && col < self.known.len()
                             && (n > program.batch || self.retained[col][i].load(Relaxed) > 1)
                         {
-                            *array = runs
-                                .into_owned()
-                                .to_dict(&mut program.ctx.clone())?
-                                .into_array();
+                            *array = runs.into_owned().to_dict(&mut program.ctx.clone())?.into_array();
                         }
                         let Some((made, buffers)) =
                             memory::retain(credit, array, &[], &args, |n| {

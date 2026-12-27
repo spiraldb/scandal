@@ -981,7 +981,10 @@ impl Directory {
 
     /// Reuse the file opened for schema inference. The scan resolves the other
     /// footer cells as it reaches them, checking their type on refinement.
-    pub fn from_first(first: Arc<Plan>, files: Vec<Cell<Arc<Plan>>>) -> VortexResult<Arc<Plan>> {
+    pub fn from_first(
+        first: Arc<Plan>,
+        files: Vec<Cell<Arc<Plan>>>,
+    ) -> VortexResult<Arc<Plan>> {
         Self::discover(first, files.len(), move |i| Some(files[i].clone()))
     }
 
@@ -1123,24 +1126,19 @@ impl Plan {
 
     /// Exact surviving row count certified by resident metadata, without opening leaves or files.
     pub fn resident_rows(&self, session: &VortexSession) -> Option<u64> {
-        if self.is_dense() {
-            return Some(self.rows);
-        }
         match &self.shape {
-            Shape::Struct { .. } => Some(self.rows),
+            _ if self.is_dense() => Some(self.rows),
             Shape::Concat {
-                children: Children::Resident(nodes),
+                children: Children::Resident(n),
                 ..
-            } => nodes
+            } => n
                 .iter()
-                .try_fold(0u64, |acc, n| acc.checked_add(n.resident_rows(session)?)),
-            Shape::Deletes { child, deleted } => {
-                if !child.is_dense() {
-                    return None;
-                }
+                .try_fold(0u64, |a, c| a.checked_add(c.resident_rows(session)?)),
+            Shape::Deletes { child, deleted }
+                if child.is_dense() || matches!(child.shape, Shape::Unopened(_)) =>
+            {
                 let mut ctx = ExecutionCtx::new(session.clone());
-                let gone = deleted.resident_deleted_rows(&mut ctx)?;
-                self.rows.checked_sub(gone)
+                self.rows.checked_sub(deleted.resident_bool_sum(&mut ctx)?)
             }
             _ => None,
         }
@@ -1148,43 +1146,30 @@ impl Plan {
 }
 
 impl ColumnPlan {
-    fn resident_deleted_rows(&self, ctx: &mut ExecutionCtx) -> Option<u64> {
+    fn resident_bool_sum(&self, ctx: &mut ExecutionCtx) -> Option<u64> {
         if self.rows == 0 {
             return Some(0);
         }
         let mut found = None;
         for offer in self.evidence() {
-            let Evidence::Zones(get) = offer else {
-                continue;
-            };
-            let Some(cell) = get(&[]) else {
-                continue;
-            };
-            let Ok(table) = crate::seam::load(&cell, ctx.session(), |_| {
-                Err(vortex_err!("nonresident statistics"))
-            }) else {
-                continue;
-            };
-            if let Some(n) = table.exact_bool_sum(self.rows, ctx) {
-                if found.is_some_and(|prev| prev != n) {
-                    return None;
-                }
-                found = Some(n);
+            if let Evidence::Zones(get) = offer
+                && let Some(c) = get(&[])
+                && let Ok(t) = crate::seam::load(&c, ctx.session(), |_| Err(vortex_err!("")))
+                && let Some(n) = t.exact_bool_sum(self.rows, ctx)
+                && found.replace(n).is_some_and(|prev| prev != n)
+            {
+                return None;
             }
         }
-        if found.is_some() {
-            return found;
-        }
-        if let Shape::Concat {
-            children: Children::Resident(nodes),
-            ..
-        } = &self.shape
-        {
-            return nodes.iter().try_fold(0u64, |acc, n| {
-                acc.checked_add(n.resident_deleted_rows(ctx)?)
-            });
-        }
-        None
+        found.or_else(|| match &self.shape {
+            Shape::Concat {
+                children: Children::Resident(n),
+                ..
+            } => n
+                .iter()
+                .try_fold(0u64, |a, c| a.checked_add(c.resident_bool_sum(ctx)?)),
+            _ => None,
+        })
     }
 }
 

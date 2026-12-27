@@ -8,7 +8,7 @@ use crate::fields::Path as FieldPath;
 #[derive(Default)]
 pub(super) struct Catalog {
     facts: CatalogFacts,
-    runs: Vec<(Search, RowSet, RowSet)>,
+    runs: Vec<(Search, RowSet)>,
 }
 
 impl Catalog {
@@ -41,11 +41,8 @@ impl Catalog {
         {
             search.declare(c, rows.clone(), key);
             if let Some(proof) = search.zones(c, rows.clone(), table, &mut ctx)? {
-                self.runs.push((
-                    search,
-                    RowSet::from_range(rows).difference(&proof.reject),
-                    proof.accept,
-                ));
+                self.runs
+                    .push((search, RowSet::from_range(rows).difference(&proof.reject)));
                 return Ok(());
             }
         }
@@ -63,27 +60,7 @@ impl Catalog {
         tables: &mut plan::Tables,
     ) -> VortexResult<bool> {
         let mut ctx = program.ctx.clone();
-        let len = rows.end - rows.start;
-        let (_, answers, searches) = Arc::make_mut(&mut tables.answers);
-        let mut record_accept = |i: usize, generation: u64, accepted: bool| {
-            if accepted {
-                while answers.len() <= i {
-                    let id = program
-                        .query
-                        .conditions
-                        .iter()
-                        .nth(answers.len())
-                        .unwrap()
-                        .id();
-                    tables.through.push((0, 0));
-                    answers.push((id, RowSet::empty(), RowSet::empty()));
-                }
-                tables.through[i].0 = generation;
-                answers[i].1 = RowSet::from_range(0..len);
-            } else if i < answers.len() {
-                answers[i].1 = RowSet::empty();
-            }
-        };
+        let searches = &mut Arc::make_mut(&mut tables.answers).2;
         for (i, c) in program.query.conditions.iter().enumerate() {
             let generation = c.generation();
             if i == searches.len() {
@@ -99,38 +76,28 @@ impl Catalog {
                 continue;
             }
             if let Some(search) = &mut searches[i] {
-                for (run, live, accepted) in &self.runs {
-                    if search.inherit(run, &rows) {
-                        if !live.overlaps_range(rows.clone()) {
-                            return Ok(true);
-                        }
-                        record_accept(
-                            i,
-                            generation,
-                            accepted.intersect(&RowSet::from_range(rows.clone())).len() == len,
-                        );
+                for (run, live) in &self.runs {
+                    if search.inherit(run, &rows) && !live.overlaps_range(rows.clone()) {
+                        return Ok(true);
                     }
                 }
                 if self.facts.is_empty() {
                     continue;
                 }
-                if let Some((skip, accept)) = search.catalog(c, &self.facts, rows.clone()) {
+                if let Some(skip) = search.catalog(c, &self.facts, rows.clone()) {
                     if skip {
                         return Ok(true);
                     }
-                    record_accept(i, generation, accept);
                     continue;
                 }
             }
-            if self.facts.is_empty() {
-                record_accept(i, generation, false);
-                continue;
-            }
-            let proof = c.judge(&self.facts, rows.clone(), false, &mut ctx)?;
-            if proof.reject.len() == len {
+            if c.judge(&self.facts, rows.clone(), false, &mut ctx)?
+                .reject
+                .len()
+                == rows.end - rows.start
+            {
                 return Ok(true);
             }
-            record_accept(i, generation, proof.accept.len() == len);
         }
         Ok(false)
     }

@@ -159,19 +159,15 @@ impl Plan {
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> Option<ArrayRef> {
-        if !self.is_dense() {
-            if !requests.iter().all(AggRequest::is_row_count) {
-                return None;
-            }
-            let live = self.resident_rows(ctx.session())?;
-            let mut state = AccumulatorSet::try_new(requests).ok()?;
-            state.add_row_count(live).ok()?;
-            return state
-                .flush_partials(group_by_field_names(0, requests.len()))
-                .ok();
-        }
+        let rows = if self.is_dense() {
+            self.rows()
+        } else if requests.iter().all(AggRequest::is_row_count) {
+            self.resident_rows(ctx.session())?
+        } else {
+            return None;
+        };
         let mut state = AccumulatorSet::try_new(requests).ok()?;
-        state.add_row_count(self.rows()).ok()?;
+        state.add_row_count(rows).ok()?;
         let mut fields = std::collections::BTreeMap::new();
         for (slot, req) in requests.iter().enumerate() {
             if req.is_row_count() {

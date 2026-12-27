@@ -116,7 +116,26 @@ pub fn for_file(
         return Ok(Some(Arc::new(flags)));
     }
     if positions.is_empty() {
-        return Ok(None);
+        let mut flags = ColumnPlan::flags(rows, Cell::ready(RowSet::empty()));
+        if rows > 0 {
+            let zone = Zone {
+                min: Some(false.into()),
+                upper: Some(InclusiveUpper(false.into())),
+                min_exact: true,
+                max_exact: true,
+                null_count: Some(0),
+                sum: Some(0u64.into()),
+                ..Zone::default()
+            };
+            let table = ZoneTable::from_zones(
+                DType::Bool(Nullability::NonNullable),
+                [rows].into(),
+                &[zone],
+                &mut session.create_execution_ctx(),
+            )?;
+            flags = flags.with_evidence(Evidence::zones(Cell::ready(table)));
+        }
+        return Ok(Some(Arc::new(flags)));
     }
     let path = data.path.clone();
     let set = Cell::read(positions, move |inputs| {

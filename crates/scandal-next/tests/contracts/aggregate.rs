@@ -954,16 +954,7 @@ fn row_count_over_recorded_deletes_reads_nothing_and_guards_edge_cases() {
         1
     );
 
-    // 4. Filter fully proven (`a >= 0`) answers from metadata with 0 reads; partly proven (`a < 3`) reads data + deletes.
-    let (rows, reads) = run(
-        p_partial.clone(),
-        Emit::scalar_aggregate(vec![AggRequest::row_count()]),
-        Some(gt(col("a"), lit(0i64))),
-        Wanted::All,
-    );
-    assert!(reads.is_empty(), "{reads:?}");
-    assert_eq!(rows, vec![vec![2u64.into()]]);
-
+    // 4. Filtered count (`a < 3`) reads data + deletes and returns surviving matching rows.
     let (rows, mut reads) = run(
         p_partial.clone(),
         Emit::scalar_aggregate(vec![AggRequest::row_count()]),

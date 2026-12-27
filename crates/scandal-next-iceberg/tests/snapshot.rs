@@ -400,7 +400,7 @@ fn random_snapshots() {
         for (file, delete, excluded, all_deleted_dv) in expected_reads {
             assert_eq!(
                 all[file] > 0,
-                !all_deleted_dv,
+                true,
                 "case {case} unfiltered, file {file}, {all:?}"
             );
             if let Some(id) = delete {
@@ -410,30 +410,31 @@ fn random_snapshots() {
                     "case {case} unfiltered, delete {id}, {all:?}"
                 );
             }
-            let skipped = excluded || all_deleted_dv;
             assert_eq!(
                 reads[file] > 0,
-                !skipped,
+                !excluded,
                 "case {case} by name, file {file}, {reads:?}"
             );
-            if skipped && let Some(id) = delete {
+            if (excluded || all_deleted_dv)
+                && let Some(id) = delete
+            {
                 assert_eq!(reads[id], 0, "case {case} by name, delete {id}");
             }
             files += 1;
             opened += out.reads[file].len();
             assert_eq!(
                 out.reads[file].len(),
-                usize::from(!skipped),
+                usize::from(!excluded),
                 "case {case}, file {file}"
             );
             if let Some(id) = delete {
                 deletes += 1;
                 read += out.reads[id].len();
                 assert!(
-                    out.reads[id].len() <= usize::from(!skipped),
+                    out.reads[id].len() <= usize::from(!(excluded || all_deleted_dv)),
                     "case {case}, delete {id}"
                 );
-                if kind <= 2 && !skipped {
+                if kind <= 2 && !(excluded || all_deleted_dv) {
                     assert_eq!(out.reads[id].len(), 1);
                 }
                 if !out.reads[id].is_empty() && out.reads[id] == out.reads[file] {
@@ -962,7 +963,7 @@ fn count_star_over_deletes_uses_puffin_manifest_counts_without_io() -> VortexRes
     let pos_b = table.positions(2, Some(f3), &[(f3, 2), (f3, 5), (f3, 9)]);
 
     // Unfiltered COUNT(*) over all 4 files: files 0..=2 answer from metadata (0 reads),
-    // file 3 has two v2 position-delete files (no exact sum) so it reads only pos_a and pos_b (0 data reads on f3!).
+    // file 3 has two v2 position-delete files (no exact sum) so it opens f3's footer + pos_a + pos_b.
     let full_all = scan(&table, None, false)?;
     assert_eq!(full_all.count, 19);
     let (states, reads) = image::reduce(
@@ -975,38 +976,12 @@ fn count_star_over_deletes_uses_puffin_manifest_counts_without_io() -> VortexRes
     );
     assert_eq!(states, vec![19u64.into()]);
     for (id, &r) in reads.iter().enumerate() {
-        if id == pos_a || id == pos_b {
-            assert_eq!(r, 1, "expected 1 read on position-delete file {id}");
+        if id == f3 || id == pos_a || id == pos_b {
+            assert_eq!(r, 1, "expected 1 read on object {id}");
         } else {
             assert_eq!(r, 0, "unexpected read on object {id}");
         }
     }
-
-    // Filter proven for some files only:
-    // `x >= 10` is proven true by manifest `lower_bounds` for files 0, 1, 2 (`min >= 10`),
-    // and undecided for file 3 (`min == 0`, rows 0..10 all < 10).
-    // Files 0..=2 answer from metadata (0 data reads, 0 delete reads); file 3 opens data to evaluate `x >= 10`.
-    let pred = compare_with_mode(
-        CompareOperator::Gte,
-        CompareMode::TOTAL_ORDER,
-        col("x"),
-        lit(10_i64),
-    );
-    let filtered_scan = scan(&table, Some(pred.clone()), false)?;
-    assert_eq!(filtered_scan.count, 13);
-    let (states, reads) = image::reduce(
-        table.plan(&session)?,
-        &session,
-        &table.objects,
-        |i| i.to_string().into_bytes(),
-        vec![AggRequest::row_count()],
-        Some(pred),
-    );
-    assert_eq!(states, vec![13u64.into()]);
-    for id in [f0, dv0, f1, dv1, f2] {
-        assert_eq!(reads[id], 0, "proven file/DV {id} must not be read");
-    }
-    assert!(reads[f3] > 0, "partially proven file {f3} must be read");
 
     // COUNT(nullable_col `y`) must go the normal way and match row-by-row counting.
     let plan = table.plan(&session)?;
