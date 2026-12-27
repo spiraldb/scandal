@@ -153,6 +153,15 @@ impl Host {
         let runtime =
             Handle::try_current().map_err(|_| vortex_err!("a scan needs a Tokio runtime"))?;
         let mut tasks = self.readers.tasks.lock();
+        // A blocking call may finish after the last partition aborted
+        // the tasks. Check under the same lock as abort_all.
+        if self.partitions.load(SeqCst) == 0 {
+            drop(tasks);
+            drop(batch);
+            // A new partition may have seen these reserved calls.
+            self.progress.notify_waiters();
+            return Ok(());
+        }
         while tasks.try_join_next().is_some() {}
         for queued in batch {
             let reader = Reader::new(self, queued);
@@ -409,8 +418,16 @@ fn queued_directory_readers_leave_demand_in_the_scan() {
             assert_eq!(host.scan.stats().reads, 0);
             assert!(host.scan.more_reads() > 0);
         }
+        drop(partition);
         release.send(()).unwrap();
         busy.await.unwrap();
+        let mut abandoned = std::mem::take(&mut *host.readers.tasks.lock());
+        while abandoned.join_next().await.is_some() {}
+        // A completion already running when abort_all was called now
+        // tries to replenish demand. Nobody is consuming it yet.
+        host.keep_reading().unwrap();
+        assert!(host.readers.tasks.lock().is_empty());
+        let mut partition = host.partition();
         let mut rows = 0;
         while let Some(n) = partition.next(|batch| Ok(batch.array.len())).await.unwrap() {
             rows += n;
