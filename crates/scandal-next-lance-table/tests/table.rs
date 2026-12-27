@@ -35,7 +35,7 @@ use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
 use vortex_error::vortex_err;
-use vortex_expr::{gt, lit};
+use vortex_expr::{gt, is_not_null, lit, not};
 use vortex_session::VortexSession;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -754,5 +754,165 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
                 }),
         );
     }
+
+    // Mixed fragment states in one table:
+    // - fragment 0: partial deletes (10 of 30 deleted)
+    // - fragment 1: all deleted (30 of 30 deleted)
+    // - fragment 2: none deleted (deletion_file = None, 0 of 30 deleted)
+    // Compare COUNT(*) (0 reads) against a row scan that reads partial deletes.
+    let mut mixed = with_deletes.clone();
+    {
+        let frags = Arc::make_mut(&mut mixed.fragments);
+        frags[1].deletion_file.as_mut().unwrap().num_deleted_rows = Some(30);
+        frags[2].deletion_file = None;
+    }
+    let scanned_mixed = scan(&root, &mixed, &[], None)?;
+    let expected_mixed = keys[..30].iter().filter(|&&x| x % 3 != 0).count() + 30;
+    assert_eq!(scanned_mixed.count, expected_mixed);
+    let frag0_del = relative_deletion_file_path(
+        mixed.fragments[0].id,
+        mixed.fragments[0].deletion_file.as_ref().unwrap(),
+    );
+    assert_eq!(scanned_mixed.reads.get(&frag0_del), Some(&1));
+    let (table, paths) = listing(&root, &mixed, &session)?;
+    let files = read_files(&paths)?;
+    let (states, reads) = image::reduce(
+        Arc::clone(&table.plan),
+        &session,
+        &files,
+        |i| paths[i].as_bytes().to_vec(),
+        vec![AggRequest::row_count()],
+        None,
+    );
+    assert_eq!(states, vec![(expected_mixed as u64).into()]);
+    assert!(
+        reads.iter().all(|&n| n == 0),
+        "expected 0 reads, got {reads:?}"
+    );
+
+    // Filter proven for some fragments only (`derived IS NULL`):
+    // Drop `derived` from fragment 0 so fragment 0 has constant NULL `derived` (proven true by constant zone!),
+    // while fragments 1 and 2 have `derived = key_id * 3` (non-null, opened to evaluate).
+    let mut partial_null = with_deletes.clone();
+    Arc::make_mut(&mut partial_null.fragments)[0].files.pop();
+    let (table, paths) = listing(&root, &partial_null, &session)?;
+    let files = read_files(&paths)?;
+    let is_derived_null = not(is_not_null(table.column(derived)?));
+    let (states, reads) = image::reduce(
+        Arc::clone(&table.plan),
+        &session,
+        &files,
+        |i| paths[i].as_bytes().to_vec(),
+        vec![AggRequest::row_count()],
+        Some(is_derived_null.clone()),
+    );
+    let frag0_live = keys[..30].iter().filter(|&&x| x % 3 != 0).count() as u64;
+    assert_eq!(states, vec![frag0_live.into()]);
+    assert_eq!(
+        reads[paths.iter().position(|p| p == &frag0_del).unwrap()],
+        0,
+        "proven fragment 0 must not read its deletion file"
+    );
+    let frag0_data = format!("data/{}", partial_null.fragments[0].files[0].path);
+    assert_eq!(
+        reads[paths.iter().position(|p| p == &frag0_data).unwrap()],
+        0,
+        "proven fragment 0 must not read its data file"
+    );
+    let frag2_data = format!("data/{}", partial_null.fragments[2].files[1].path);
+    assert!(
+        reads[paths.iter().position(|p| p == &frag2_data).unwrap()] > 0,
+        "unproven fragment 2 must open data"
+    );
+
+    // COUNT(nullable_col `derived`) over `partial_null` must read deletes on non-null fragments and match row count.
+    let count_derived = AggRequest::expr(
+        table.column(derived)?.bind(table.plan.dtype())?,
+        vortex_array::aggregate_fn::fns::count::Count.bind(Default::default()),
+    );
+    let (states, reads) = image::reduce(
+        Arc::clone(&table.plan),
+        &session,
+        &files,
+        |i| paths[i].as_bytes().to_vec(),
+        vec![count_derived],
+        None,
+    );
+    let scanned_derived = scan(&root, &partial_null, &[derived], None)?;
+    let expected_non_null = scanned_derived.columns[0]
+        .iter()
+        .filter(|v| v.is_some())
+        .count() as u64;
+    assert_eq!(states, vec![expected_non_null.into()]);
+    let frag1_del = relative_deletion_file_path(
+        partial_null.fragments[1].id,
+        partial_null.fragments[1].deletion_file.as_ref().unwrap(),
+    );
+    assert_eq!(
+        reads[paths.iter().position(|p| p == &frag1_del).unwrap()],
+        1
+    );
+
+    // Two overlapping delete sources stacked on one Lance fragment (deleting row 2 in both):
+    // must not double-subtract sums and must match a scan that reads both delete sources.
+    let (frag0_table, frag0_paths) = {
+        let mut one = with_deletes.clone();
+        Arc::make_mut(&mut one.fragments).truncate(1);
+        listing(&root, &one, &session)?
+    };
+    let frag0_files = read_files(&frag0_paths)?;
+    let extra_zone = scandal_next::condition::ZoneTable::from_zones(
+        vortex_array::dtype::DType::Bool(vortex_array::dtype::Nullability::NonNullable),
+        [30].into(),
+        &[scandal_next::condition::Zone {
+            min: Some(false.into()),
+            upper: Some(scandal_next::condition::InclusiveUpper(true.into())),
+            min_exact: true,
+            max_exact: true,
+            null_count: Some(0),
+            sum: Some(3u64.into()),
+            ..Default::default()
+        }],
+        &mut session.create_execution_ctx(),
+    )?;
+    // Row index 2 has key 3 (already deleted by `% 3 == 0`), rows 0 and 1 have keys 1 and 2 (newly deleted).
+    let extra_set = scandal::kernel::RowSet::from_indices(vec![0, 1, 2])?;
+    let extra_flags =
+        scandal_next::plan::ColumnPlan::flags(30, scandal_next::plan::Cell::ready(extra_set))
+            .with_evidence(scandal_next::plan::Evidence::zones(
+                scandal_next::plan::Cell::ready(extra_zone),
+            ));
+    let frag0 = frag0_table.plan.get(0)?;
+    let stacked = Arc::new(
+        scandal_next::plan::Plan::deletes(Arc::clone(&frag0), Arc::new(extra_flags))?
+            .with_objects(frag0.objects().to_vec())?,
+    );
+    let (states, reads) = image::reduce(
+        Arc::clone(&stacked),
+        &session,
+        &frag0_files,
+        |i| frag0_paths[i].as_bytes().to_vec(),
+        vec![AggRequest::row_count()],
+        None,
+    );
+    let expected_stacked = (0..30usize)
+        .filter(|&i| keys[i] % 3 != 0 && ![0, 1, 2].contains(&i))
+        .count() as u64;
+    assert_eq!(states, vec![expected_stacked.into()]);
+    assert_eq!(
+        reads[frag0_paths.iter().position(|p| p == &frag0_del).unwrap()],
+        1,
+        "overlapping delete sources must read the deletion file"
+    );
+
+    // Invalid num_deleted_rows > physical_rows is rejected as an error, never a wrong answer.
+    let mut bad_manifest = with_deletes.clone();
+    Arc::make_mut(&mut bad_manifest.fragments)[0]
+        .deletion_file
+        .as_mut()
+        .unwrap()
+        .num_deleted_rows = Some(31);
+    assert!(listing(&root, &bad_manifest, &session).is_err());
+
     Ok(())
 }

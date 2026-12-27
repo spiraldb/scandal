@@ -292,6 +292,37 @@ impl ZoneTable {
         self.row_ends.last().copied().unwrap_or(0) == rows
     }
 
+    /// Exact total of `true` entries certified by non-negative zone sums covering `0..rows`.
+    pub(crate) fn exact_bool_sum(&self, rows: u64, ctx: &mut ExecutionCtx) -> Option<u64> {
+        if !self.dtype.is_boolean() || !self.covers(rows) {
+            return None;
+        }
+        let u64_ty = DType::Primitive(
+            vortex_array::dtype::PType::U64,
+            vortex_array::dtype::Nullability::NonNullable,
+        );
+        let mut total = 0u64;
+        for i in 0..self.row_ends.len() {
+            let len = self.zone_len(i);
+            if len == 0 {
+                continue;
+            }
+            let n = self
+                .claim(i, ctx)
+                .ok()?
+                .sum?
+                .cast(&u64_ty)
+                .ok()?
+                .as_primitive()
+                .as_::<u64>()?;
+            if n > len {
+                return None;
+            }
+            total = total.checked_add(n)?;
+        }
+        (total <= rows).then_some(total)
+    }
+
     pub fn row_ends(&self) -> &Arc<[u64]> {
         &self.row_ends
     }

@@ -142,7 +142,7 @@ impl Search {
         c: &Condition,
         facts: &Facts,
         rows: Range<u64>,
-    ) -> Option<bool> {
+    ) -> Option<(bool, bool)> {
         if facts.indexes(&c.fields[0].path, &rows).next().is_some() {
             return None;
         }
@@ -155,9 +155,12 @@ impl Search {
         }
         let len = rows.end - rows.start;
         let slice = self.keys().overlap(d, self.window(&(0..len)), false);
-        let skip = self.decision(d, !slice.is_empty()) == Some(false);
+        let outcome = self.decision(d, !slice.is_empty());
         self.restrict(len, slice);
-        Some(skip)
+        Some((
+            outcome == Some(false),
+            !c.is_advice() && outcome == Some(true),
+        ))
     }
 
     fn decision(&self, d: &Domain, hit: bool) -> Option<bool> {

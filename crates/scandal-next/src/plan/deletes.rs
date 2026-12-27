@@ -102,11 +102,7 @@ impl Plan {
     }
 
     #[track_caller]
-    fn deletes_exact(
-        child: Arc<Self>,
-        deleted: Arc<ColumnPlan>,
-        rows: u64,
-    ) -> VortexResult<Self> {
+    fn deletes_exact(child: Arc<Self>, deleted: Arc<ColumnPlan>, rows: u64) -> VortexResult<Self> {
         deleted.check(
             &DType::Bool(Nullability::NonNullable),
             rows..=rows,

@@ -24,12 +24,32 @@ type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>)>);
 #[derive(Default)]
 pub(in crate::execution::evaluation) struct Tables {
     pub(super) bounds: Vec<Bounds>,
-    through: Vec<(u64, usize)>,
+    pub(super) through: Vec<(u64, usize)>,
     pub(super) answers: Arc<Answers>,
     pub(super) catalog_versions: Vec<u64>,
 }
 
 impl Tables {
+    pub(in crate::execution::evaluation) fn accepts_non_deleted(
+        &self,
+        program: &Program,
+        rows: u64,
+    ) -> bool {
+        let skip = usize::from(program.query.deletes);
+        let answers = &self.answers.1;
+        program
+            .query
+            .conditions
+            .iter()
+            .enumerate()
+            .skip(skip)
+            .all(|(i, c)| {
+                answers.get(i).is_some_and(|(_, acc, _)| {
+                    self.through[i].0 == c.generation() && acc.len() == rows
+                })
+            })
+    }
+
     pub(in crate::execution::evaluation) fn declare(
         &mut self,
         program: &Program,
@@ -434,34 +454,22 @@ impl Program {
             if range.start != through {
                 continue;
             }
-            let mut tables = bounds
+            let len = range.end - range.start;
+            let mut candidates = bounds
                 .iter()
-                .filter(|(i, t)| *i == col && t.dtype().is_boolean() && t.covers(range.end - range.start));
-            let (_, table) = tables.next()?;
-            if tables.next().is_some() {
+                .filter(|(i, t)| *i == col && t.dtype().is_boolean() && t.covers(len));
+            let Some((_, first)) = candidates.next() else {
                 continue;
-            }
-            let mut part = 0u64;
-            for i in 0..table.row_ends().len() {
-                let len = table.zone_len(i);
-                if len == 0 {
-                    continue;
+            };
+            let mut part = first.exact_bool_sum(len, ctx);
+            for (_, other) in candidates {
+                match (part, other.exact_bool_sum(len, ctx)) {
+                    (Some(a), Some(b)) if a != b => return None,
+                    (None, some) => part = some,
+                    _ => {}
                 }
-                let sum = table.claim(i, ctx).ok()?.sum?;
-                let n = sum
-                    .cast(&vortex_array::dtype::DType::Primitive(
-                        vortex_array::dtype::PType::U64,
-                        vortex_array::dtype::Nullability::NonNullable,
-                    ))
-                    .ok()?
-                    .as_primitive()
-                    .as_::<u64>()?;
-                if n > len {
-                    return None;
-                }
-                part = part.checked_add(n)?;
             }
-            total = total.checked_add(part)?;
+            total = total.checked_add(part?)?;
             through = range.end;
         }
         (through == rows && total <= rows).then_some(total)

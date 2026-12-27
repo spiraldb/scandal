@@ -756,19 +756,30 @@ impl Program {
                 .iter()
                 .any(|c| c.input.columns.contains(&i))
         };
+        let row_count_ready = self.query.projected == 0
+            && self.order.is_none()
+            && matches!(
+                self.query.aggregate(),
+                Some(Output::Aggregate { keys, requests })
+                    if keys.is_empty() && requests.iter().all(AggRequest::is_row_count)
+            )
+            && tables.accepts_non_deleted(self, plan.rows());
         let mut nodes = vec![];
         let complete = visit(
             plan,
             0,
             at,
-            data > 0 || self.order.is_some(),
+            !row_count_ready && (data > 0 || self.order.is_some()),
             &mut nodes,
         )?;
         for (_, node) in &nodes {
             at.hold(node)
         }
         vortex_ensure!(
-            nodes.len() <= 1 || nodes[1..].iter().all(|(_, n)| n.objects().is_empty()),
+            nodes.len() <= 1
+                || nodes[1..]
+                    .iter()
+                    .all(|(_, n)| n.objects().is_empty() || n.objects() == plan.objects()),
             "unsupported scan input: objects listed below a file"
         );
         let mut parts = vec![vec![]; fields.len()];
@@ -787,81 +798,94 @@ impl Program {
             for (i, field) in fields[..data].iter().enumerate() {
                 let mut zones: Vec<_> = node.zone_cells(&field.path, true).collect();
                 if matches!(node.shape(), Shape::Struct { .. }) {
-                    let (top, rest) = field.path.split_first().expect("column of the root");
-                    if let std::collections::hash_map::Entry::Vacant(slot) = tops.entry(top.0) {
-                        slot.insert(node.field(top.0)?);
-                    }
-                    let plan = &tops[&top.0];
-                    // Preserve the bound input type while supplying just the mask.
-                    // Struct validity already has its own column in the input.
-                    let placeholder = |dtype: &DType| {
-                        ColumnPlan::resident(
-                            ConstantArray::new(Scalar::default_value(dtype), node.rows() as usize)
-                                .into_array(),
-                        )
-                    };
-                    let part = if rest.is_empty()
-                        && let Some(answer) = self.extremum(i, plan)
-                    {
-                        at.reach(&answer, rest, field.column_dtype(), Some(&mut zones))?
-                    } else if rest.is_empty()
-                        && !tested(i)
-                        && let Shape::List {
-                            offsets,
-                            elements,
-                            sizes,
-                        } = plan.shape()
-                        && let Shape::Dict { codes, values } = elements.shape()
-                        && !values.dtype().is_nullable()
-                        && values.rows() != u64::MAX
-                        && let Some((_, Output::Project(expr))) = &self.query.projection
-                        && field.element_nulls_only(expr)
-                    {
-                        // Null codes are the only source of nulls. Keep the domain
-                        // length for checking codes, without opening its values.
-                        let entries = ColumnPlan::resident(
+                    if row_count_ready {
+                        parts[i].push(Some(ColumnPlan::resident(
                             ConstantArray::new(
-                                Scalar::default_value(values.dtype()),
-                                values.rows() as usize,
+                                Scalar::default_value(field.column_dtype()),
+                                node.rows() as usize,
                             )
                             .into_array(),
-                        );
-                        let elements = Arc::new(ColumnPlan::dict(codes.clone(), entries)?);
-                        Some(Arc::new(ColumnPlan::list(
-                            plan.dtype().clone(),
-                            offsets.clone(),
-                            elements,
-                            sizes.clone(),
-                        )?))
-                    } else if !rest.is_empty() && !tested(i) && self.only_validity(i) {
-                        Some(placeholder(field.column_dtype()))
-                    } else if rest.is_empty()
-                        && !field.dtype.is_struct()
-                        && self.only_validity(i)
-                        && let Shape::Validity { child, valid } = plan.shape()
-                    {
-                        // Keep evidence on the nullable column when only its mask will be read.
-                        at.hold(plan);
-                        zones.extend(plan.zone_cells(rest, true));
-                        Some(Arc::new(ColumnPlan::nullable(
-                            placeholder(child.dtype()),
-                            valid.clone(),
-                        )?))
-                    } else if rest.is_empty()
-                        && !tested(i)
-                        && !self.query.conditions.is_empty()
-                        && !plan.dtype().is_struct()
-                        && matches!(plan.shape(), Shape::Unopened(_))
-                    {
-                        // The layout can require the entire payload. Only selected
-                        // rows need it. Decode resolves it like any packed page.
-                        at.hold(plan);
-                        zones.extend(plan.zone_cells(rest, true));
-                        Some(plan.clone())
+                        )));
                     } else {
-                        at.reach(plan, rest, field.column_dtype(), Some(&mut zones))?
-                    };
-                    parts[i].push(part);
+                        let (top, rest) = field.path.split_first().expect("column of the root");
+                        if let std::collections::hash_map::Entry::Vacant(slot) = tops.entry(top.0) {
+                            slot.insert(node.field(top.0)?);
+                        }
+                        let plan = &tops[&top.0];
+                        // Preserve the bound input type while supplying just the mask.
+                        // Struct validity already has its own column in the input.
+                        let placeholder = |dtype: &DType| {
+                            ColumnPlan::resident(
+                                ConstantArray::new(
+                                    Scalar::default_value(dtype),
+                                    node.rows() as usize,
+                                )
+                                .into_array(),
+                            )
+                        };
+                        let part = if rest.is_empty()
+                            && let Some(answer) = self.extremum(i, plan)
+                        {
+                            at.reach(&answer, rest, field.column_dtype(), Some(&mut zones))?
+                        } else if rest.is_empty()
+                            && !tested(i)
+                            && let Shape::List {
+                                offsets,
+                                elements,
+                                sizes,
+                            } = plan.shape()
+                            && let Shape::Dict { codes, values } = elements.shape()
+                            && !values.dtype().is_nullable()
+                            && values.rows() != u64::MAX
+                            && let Some((_, Output::Project(expr))) = &self.query.projection
+                            && field.element_nulls_only(expr)
+                        {
+                            // Null codes are the only source of nulls. Keep the domain
+                            // length for checking codes, without opening its values.
+                            let entries = ColumnPlan::resident(
+                                ConstantArray::new(
+                                    Scalar::default_value(values.dtype()),
+                                    values.rows() as usize,
+                                )
+                                .into_array(),
+                            );
+                            let elements = Arc::new(ColumnPlan::dict(codes.clone(), entries)?);
+                            Some(Arc::new(ColumnPlan::list(
+                                plan.dtype().clone(),
+                                offsets.clone(),
+                                elements,
+                                sizes.clone(),
+                            )?))
+                        } else if !rest.is_empty() && !tested(i) && self.only_validity(i) {
+                            Some(placeholder(field.column_dtype()))
+                        } else if rest.is_empty()
+                            && !field.dtype.is_struct()
+                            && self.only_validity(i)
+                            && let Shape::Validity { child, valid } = plan.shape()
+                        {
+                            // Keep evidence on the nullable column when only its mask will be read.
+                            at.hold(plan);
+                            zones.extend(plan.zone_cells(rest, true));
+                            Some(Arc::new(ColumnPlan::nullable(
+                                placeholder(child.dtype()),
+                                valid.clone(),
+                            )?))
+                        } else if rest.is_empty()
+                            && !tested(i)
+                            && !self.query.conditions.is_empty()
+                            && !plan.dtype().is_struct()
+                            && matches!(plan.shape(), Shape::Unopened(_))
+                        {
+                            // The layout can require the entire payload. Only selected
+                            // rows need it. Decode resolves it like any packed page.
+                            at.hold(plan);
+                            zones.extend(plan.zone_cells(rest, true));
+                            Some(plan.clone())
+                        } else {
+                            at.reach(plan, rest, field.column_dtype(), Some(&mut zones))?
+                        };
+                        parts[i].push(part);
+                    }
                 }
                 let membership = || {
                     self.query
@@ -910,7 +934,15 @@ impl Program {
                     .into_iter()
                     .collect::<Option<Vec<_>>>()
                     .expect("nothing is missing");
-                Ok(if parts.len() == 1 {
+                Ok(if parts.is_empty() {
+                    ColumnPlan::resident(
+                        ConstantArray::new(
+                            Scalar::default_value(field.column_dtype()),
+                            plan.rows() as usize,
+                        )
+                        .into_array(),
+                    )
+                } else if parts.len() == 1 {
                     parts.pop().unwrap()
                 } else {
                     Arc::new(ColumnPlan::concat(field.column_dtype().clone(), parts)?)
@@ -998,10 +1030,7 @@ impl Program {
                             let rows = RowSet::from_range(page.rows.clone());
                             let array =
                                 ConstantArray::new(value.clone(), rows.len() as usize).into_array();
-                            page.land(
-                                decoded(rows, array),
-                                |_| unreachable!(),
-                            );
+                            page.land(decoded(rows, array), |_| unreachable!());
                         }
                     }
                 }

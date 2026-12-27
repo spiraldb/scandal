@@ -4,7 +4,7 @@ use super::*;
 #[path = "memory.rs"]
 pub(super) mod memory;
 use crate::ledger::Kind;
-use crate::plan::AnyCell;
+use crate::plan::{AnyCell, Directory};
 use pages::Arrived;
 use vortex_array::{IntoArray, arrays::RunEnd};
 #[path = "advice.rs"]
@@ -150,7 +150,19 @@ impl Scheduler {
             let read = |s: &Address| io::bytes(&args, s);
             scope.list(root.objects());
             let mut seen = Arrived::new(&read, &program.ctx, &scope);
+            let row_count_only = program.query.projected == 0
+                && program.order.is_none()
+                && !self.prefix
+                && selected_rows.is_none()
+                && matches!(
+                    program.query.aggregate(),
+                    Some(Output::Aggregate { keys, requests })
+                        if keys.is_empty() && requests.iter().all(scandal::plan::AggRequest::is_row_count)
+                );
+            let span_len = end - base;
             while let Shape::Unopened(cell) = root.shape()
+                && (root.rows() == Directory::STRIDE
+                    || !(row_count_only && tables.accepts_non_deleted(program, span_len)))
                 && let Some(value) = seen.value(&cell.erase())?
             {
                 root = root.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
@@ -158,6 +170,13 @@ impl Scheduler {
                     drop(seen);
                     scope.list(root.objects());
                     seen = Arrived::new(&read, &program.ctx, &scope);
+                }
+            }
+            if root.rows() > 0 && root.rows() < span_len {
+                let actual = RowSet::from_range(0..root.rows());
+                for (_, acc, rej) in &mut Arc::make_mut(&mut tables.answers).1 {
+                    *acc = acc.intersect(&actual);
+                    *rej = rej.intersect(&actual);
                 }
             }
             // A dense unfiltered prefix needs only the groups through
@@ -630,7 +649,10 @@ impl File {
                             && col < self.known.len()
                             && (n > program.batch || self.retained[col][i].load(Relaxed) > 1)
                         {
-                            *array = runs.into_owned().to_dict(&mut program.ctx.clone())?.into_array();
+                            *array = runs
+                                .into_owned()
+                                .to_dict(&mut program.ctx.clone())?
+                                .into_array();
                         }
                         let Some((made, buffers)) =
                             memory::retain(credit, array, &[], &args, |n| {

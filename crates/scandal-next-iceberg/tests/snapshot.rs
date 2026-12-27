@@ -250,7 +250,13 @@ fn footer_rejects_every_group() -> VortexResult<()> {
 #[test]
 fn invalid_delete_is_required_only_for_surviving_files() -> VortexResult<()> {
     let mut table = Table::default();
-    table.data(&[(5, None, 13, 1), (6, None, 13, 1)], 2, false, false, false);
+    table.data(
+        &[(5, None, 13, 1), (6, None, 13, 1)],
+        2,
+        false,
+        false,
+        false,
+    );
     let dv = table.vector(0, 1, &[0]);
     table.objects[dv][12] ^= 1;
     let skipped = scan(&table, Some(lt(col("x"), lit(3_i64))), true)?;
@@ -882,5 +888,163 @@ fn widened_columns_keep_exact_group_zones_and_drop_inexact_bounds() -> VortexRes
         assert!(!overlaps(&spans, group_span(g, 3)));
     }
     assert!(overlaps(&spans, group_span(3, 3)));
+    Ok(())
+}
+
+#[test]
+fn count_star_over_deletes_uses_puffin_manifest_counts_without_io() -> VortexResult<()> {
+    let session = new_scan_session();
+    let mut table = Table::default();
+    // File 0: 10 rows (part=1, x in 10..20), partial Puffin DV deleting 3 rows -> 7 live.
+    let f0 = table.data(
+        &(10..20)
+            .map(|x| (x, Some(x as i32), 13, 1))
+            .collect::<Vec<_>>(),
+        5,
+        false,
+        false,
+        true,
+    );
+    let dv0 = table.vector(f0, 1, &[1, 4, 8]);
+    // File 1: 8 rows (part=1, x in 20..28), all 8 rows deleted via Puffin DV -> 0 live.
+    let f1 = table.data(
+        &(20..28).map(|x| (x, None, 13, 1)).collect::<Vec<_>>(),
+        4,
+        false,
+        false,
+        true,
+    );
+    let dv1 = table.vector(f1, 1, &(0..8).collect::<Vec<_>>());
+    // File 2: 6 rows (part=1, x in 30..36), none deleted -> 6 live.
+    let f2 = table.data(
+        &(30..36).map(|x| (x, Some(1), 13, 1)).collect::<Vec<_>>(),
+        6,
+        false,
+        false,
+        true,
+    );
+
+    // Compare COUNT(*) against a full scan that reads the deletes when partial.
+    let full = scan(&table, None, false)?;
+    assert_eq!(full.count, 13);
+    assert_eq!(full.reads[dv0].len(), 1);
+    let (states, reads) = image::reduce(
+        table.plan(&session)?,
+        &session,
+        &table.objects,
+        |i| i.to_string().into_bytes(),
+        vec![AggRequest::row_count()],
+        None,
+    );
+    assert_eq!(states, vec![13u64.into()]);
+    assert_eq!(
+        reads,
+        vec![0; table.objects.len()],
+        "expected 0 reads on data and Puffin DVs"
+    );
+    assert_eq!(
+        (reads[f0], reads[dv0], reads[f1], reads[dv1], reads[f2]),
+        (0, 0, 0, 0, 0)
+    );
+
+    // Add File 3 (part=2, x in 0..10) with two overlapping v2 Parquet position-delete sources
+    // (row 2 deleted in both: 10 - |{0,2} U {2,5,9}| = 6 live rows).
+    let f3 = table.data(
+        &(0..10)
+            .map(|x| (x, if x % 2 == 0 { Some(7) } else { None }, 13, 2))
+            .collect::<Vec<_>>(),
+        5,
+        false,
+        false,
+        true,
+    );
+    let pos_a = table.positions(2, Some(f3), &[(f3, 0), (f3, 2)]);
+    let pos_b = table.positions(2, Some(f3), &[(f3, 2), (f3, 5), (f3, 9)]);
+
+    // Unfiltered COUNT(*) over all 4 files: files 0..=2 answer from metadata (0 reads),
+    // file 3 has two v2 position-delete files (no exact sum) so it reads only pos_a and pos_b (0 data reads on f3!).
+    let full_all = scan(&table, None, false)?;
+    assert_eq!(full_all.count, 19);
+    let (states, reads) = image::reduce(
+        table.plan(&session)?,
+        &session,
+        &table.objects,
+        |i| i.to_string().into_bytes(),
+        vec![AggRequest::row_count()],
+        None,
+    );
+    assert_eq!(states, vec![19u64.into()]);
+    for (id, &r) in reads.iter().enumerate() {
+        if id == pos_a || id == pos_b {
+            assert_eq!(r, 1, "expected 1 read on position-delete file {id}");
+        } else {
+            assert_eq!(r, 0, "unexpected read on object {id}");
+        }
+    }
+
+    // Filter proven for some files only:
+    // `x >= 10` is proven true by manifest `lower_bounds` for files 0, 1, 2 (`min >= 10`),
+    // and undecided for file 3 (`min == 0`, rows 0..10 all < 10).
+    // Files 0..=2 answer from metadata (0 data reads, 0 delete reads); file 3 opens data to evaluate `x >= 10`.
+    let pred = compare_with_mode(
+        CompareOperator::Gte,
+        CompareMode::TOTAL_ORDER,
+        col("x"),
+        lit(10_i64),
+    );
+    let filtered_scan = scan(&table, Some(pred.clone()), false)?;
+    assert_eq!(filtered_scan.count, 13);
+    let (states, reads) = image::reduce(
+        table.plan(&session)?,
+        &session,
+        &table.objects,
+        |i| i.to_string().into_bytes(),
+        vec![AggRequest::row_count()],
+        Some(pred),
+    );
+    assert_eq!(states, vec![13u64.into()]);
+    for id in [f0, dv0, f1, dv1, f2] {
+        assert_eq!(reads[id], 0, "proven file/DV {id} must not be read");
+    }
+    assert!(reads[f3] > 0, "partially proven file {f3} must be read");
+
+    // COUNT(nullable_col `y`) must go the normal way and match row-by-row counting.
+    let plan = table.plan(&session)?;
+    let count_y = AggRequest::top_field(
+        plan.dtype(),
+        FieldOrdinal(1),
+        vortex_array::aggregate_fn::fns::count::Count.bind(Default::default()),
+    )?;
+    let (states, reads) = image::reduce(
+        plan,
+        &session,
+        &table.objects,
+        |i| i.to_string().into_bytes(),
+        vec![count_y],
+        None,
+    );
+    let projected = scan(&table, None, true)?;
+    let expected_y = projected.rows.iter().filter(|r| r.1.is_some()).count() as u64;
+    assert_eq!(states, vec![expected_y.into()]);
+    assert_eq!(reads[dv0], 1);
+    assert!(reads[f0] > 0 && reads[f2] > 0 && reads[f3] > 0);
+
+    // Invalid recorded Puffin DV count (negative or > data.row_count) is rejected as an error, never a wrong answer.
+    for bad_count in [-1_i64, 100_i64] {
+        let mut corrupt = Table::default();
+        corrupt.data(
+            &[(1, None, 13, 1), (2, None, 13, 1)],
+            2,
+            false,
+            false,
+            false,
+        );
+        corrupt.vector(0, 1, &[0]);
+        corrupt.deletes[0]["data_file"]["record_count"] = json!(bad_count);
+        assert!(
+            corrupt.plan(&session).is_err(),
+            "bad count {bad_count} must fail"
+        );
+    }
     Ok(())
 }

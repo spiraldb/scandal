@@ -981,10 +981,7 @@ impl Directory {
 
     /// Reuse the file opened for schema inference. The scan resolves the other
     /// footer cells as it reaches them, checking their type on refinement.
-    pub fn from_first(
-        first: Arc<Plan>,
-        files: Vec<Cell<Arc<Plan>>>,
-    ) -> VortexResult<Arc<Plan>> {
+    pub fn from_first(first: Arc<Plan>, files: Vec<Cell<Arc<Plan>>>) -> VortexResult<Arc<Plan>> {
         Self::discover(first, files.len(), move |i| Some(files[i].clone()))
     }
 
@@ -1155,49 +1152,37 @@ impl ColumnPlan {
         if self.rows == 0 {
             return Some(0);
         }
-        if let Some(table) = self.evidence().iter().find_map(|offer| {
+        let mut found = None;
+        for offer in self.evidence() {
             let Evidence::Zones(get) = offer else {
-                return None;
+                continue;
             };
-            let cell = get(&[])?;
-            let table = crate::seam::load(&cell, ctx.session(), |_| {
+            let Some(cell) = get(&[]) else {
+                continue;
+            };
+            let Ok(table) = crate::seam::load(&cell, ctx.session(), |_| {
                 Err(vortex_err!("nonresident statistics"))
-            })
-            .ok()?;
-            (table.dtype().is_boolean() && table.covers(self.rows)).then_some(table)
-        }) {
-            let mut total = 0u64;
-            for i in 0..table.row_ends().len() {
-                let len = table.zone_len(i);
-                if len == 0 {
-                    continue;
-                }
-                let sum = table.claim(i, ctx).ok()?.sum?;
-                let n = sum
-                    .cast(&DType::Primitive(
-                        vortex_array::dtype::PType::U64,
-                        Nullability::NonNullable,
-                    ))
-                    .ok()?
-                    .as_primitive()
-                    .as_::<u64>()?;
-                if n > len {
+            }) else {
+                continue;
+            };
+            if let Some(n) = table.exact_bool_sum(self.rows, ctx) {
+                if found.is_some_and(|prev| prev != n) {
                     return None;
                 }
-                total = total.checked_add(n)?;
+                found = Some(n);
             }
-            if total <= self.rows {
-                return Some(total);
-            }
+        }
+        if found.is_some() {
+            return found;
         }
         if let Shape::Concat {
             children: Children::Resident(nodes),
             ..
         } = &self.shape
         {
-            return nodes
-                .iter()
-                .try_fold(0u64, |acc, n| acc.checked_add(n.resident_deleted_rows(ctx)?));
+            return nodes.iter().try_fold(0u64, |acc, n| {
+                acc.checked_add(n.resident_deleted_rows(ctx)?)
+            });
         }
         None
     }
