@@ -356,7 +356,8 @@ fn empty_files_before_between_and_after() {
         job.take(2).complete(Ok(Bytes(vec![0].into())),3);
     });
     for sizes in [&[0,4,0,3,0][..],&[0],&[]] {
-        let mut worker = small(bank.clone(),Arc::default(),sizes).worker();
+        let scan = small(bank.clone(),Arc::default(),sizes);
+        let mut worker = scan.worker();
         let mut rows = vec![];
         loop {
             match advance(&mut worker).unwrap() {
@@ -402,7 +403,7 @@ fn the_end_returns_memory_and_reads_that_no_reader_took() {
         match how {
             // The worker exists, and may never be polled again.
             "cancelled" => scan.cancel(vortex_err!("enough")),
-            _ => { drop(scan); drop(std::mem::replace(&mut worker,small(bank.clone(),Arc::default(),&[]).worker())); }
+            _ => drop(scan),
         }
         assert!(!reads[0].wanted(),"{how}");
         assert_eq!(held(),(false,1),"{how}");
@@ -410,7 +411,7 @@ fn the_end_returns_memory_and_reads_that_no_reader_took() {
         assert_eq!(held(),(false,0),"{how}");
         for _ in 0..2 {
             match how {
-                "abandoned" => assert!(matches!(advance(&mut worker),Ok(Progress::Done))),
+                "abandoned" => assert!(matches!(advance(&mut worker),Err(e) if e.to_string().contains("dropped"))),
                 _ => assert!(matches!(advance(&mut worker),Err(e) if e.to_string().contains("enough"))),
             }
         }
@@ -480,28 +481,60 @@ fn bound_after_settlement_suppresses_payload_read() {
 
 #[test]
 fn two_scans_share_one_device_slot() {
-    let (tx,rx) = mpsc::channel();
-    let bank = scan::Bank::new(1024,1,move |jobs|tx.send(jobs).unwrap());
-    let bells = Arc::new(AtomicUsize::new(0));
-    let a = small(bank.clone(),Arc::default(),&[4]);
-    let b = small(bank.clone(),bells.clone(),&[4]);
-    let (mut a,mut b) = (a.worker(),b.worker());
-    assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
-    let read = rx.try_recv().unwrap().pop().unwrap();
-    assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
-    assert!(rx.try_recv().is_err());
-    assert_eq!(bank.budget().lock().unwrap().taken(),1);
-    let before = bells.load(Relaxed);
-    read.take(2).complete(Ok(Bytes(vec![0].into())),3);
-    assert!(bells.load(Relaxed)>before);
-    assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
-    rx.try_recv().unwrap().pop().unwrap().take(4).complete(Ok(Bytes(vec![0].into())),5);
-    for worker in [&mut a,&mut b] {
-        assert!(matches!(advance(worker),Ok(Progress::Output(_))));
-        assert!(matches!(advance(worker),Ok(Progress::Done)));
+    for outcome in ["complete","cancel","drop"] {
+        let (tx,rx) = mpsc::channel();
+        let bank = scan::Bank::new(1024,1,move |jobs|tx.send(jobs).unwrap());
+        let bells = Arc::new(AtomicUsize::new(0));
+        let first = small(bank.clone(),Arc::default(),&[4]);
+        let b = small(bank.clone(),bells.clone(),&[4]);
+        let (mut a,mut b) = (first.worker(),b.worker());
+        assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
+        let read = rx.try_recv().unwrap().pop().unwrap();
+        assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(bank.budget().lock().unwrap().taken(),1);
+        let before = bells.load(Relaxed);
+        match outcome {
+            "complete" => read.take(2).complete(Ok(Bytes(vec![0].into())),3),
+            "cancel" => {
+                first.cancel(vortex_err!("enough"));
+                assert!(!read.wanted());
+                drop(read);
+            }
+            _ => drop(read.take(2)),
+        }
+        assert!(bells.load(Relaxed)>before);
+        assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
+        rx.try_recv().unwrap().pop().unwrap().take(4).complete(Ok(Bytes(vec![0].into())),5);
+        if outcome!="complete" { assert!(advance(&mut a).is_err()); }
+        for worker in [&mut a,&mut b].into_iter().skip(usize::from(outcome!="complete")) {
+            assert!(matches!(advance(worker),Ok(Progress::Output(_))));
+            assert!(matches!(advance(worker),Ok(Progress::Done)));
+        }
+        let budget = bank.budget().lock().unwrap();
+        assert_eq!((budget.taken(),budget.drawn()),(0,0));
     }
-    let budget = bank.budget().lock().unwrap();
-    assert_eq!((budget.taken(),budget.drawn()),(0,0));
+}
+
+#[test]
+fn rejecting_a_wave_can_wake_a_peer_without_reentering_the_device() {
+    let peer = Arc::new(Mutex::new(None::<scan::Worker>));
+    let waiting = peer.clone();
+    let busy = Mutex::new(());
+    let bank = scan::Bank::new(1024,1,move |reads| {
+        let _guard = busy.try_lock().expect("recursive submission");
+        drop(reads);
+        let worker = waiting.lock().take();
+        if let Some(mut worker) = worker {
+            assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+        }
+    });
+    let first = small(bank.clone(),Arc::default(),&[4]);
+    let second = small(bank.clone(),Arc::default(),&[4]);
+    *peer.lock() = Some(second.worker());
+    assert!(advance(&mut first.worker()).is_err());
+    assert!(advance(&mut second.worker()).is_err());
+    assert_eq!(bank.budget().lock().unwrap().taken(),0);
 }
 
 #[test]
@@ -817,8 +850,13 @@ fn a_heap_starts_where_the_catalog_puts_the_best_keys() {
     let plan = Arc::new(plan).with_catalog(move |_|Some(crate::plan::Cell::ready(parts.clone()))).unwrap();
     let query = Query { rows:None,filter:None,ordered:false,wanted:Wanted::Candidates(vec![Advice::new(expr.bind(&schema).unwrap()).unwrap()]),
         emit:Path::project(&schema,vec![FieldOrdinal(0).into()]).unwrap() };
+    let (sent,reads) = mpsc::channel();
+    let at_issue = bound.clone();
     let config = Config { engine:scan::Engine::Cursor,workers:1,
-        bank:Some(scan::Bank::new(4096,1,|jobs|for job in jobs { job.take(0).complete(Ok(Bytes(vec![0].into())),0) })),
+        bank:Some(scan::Bank::new(4096,1,move |jobs|for job in jobs {
+            sent.send((job.span().bytes.clone(),at_issue.load(Relaxed))).unwrap();
+            job.take(0).complete(Ok(Bytes(vec![0].into())),0)
+        })),
         objects:vec![Object { name:vec![0],revision:vec![] }],
         top_k:Some(scan::TopK { field:FieldOrdinal(0),descending:false,fetch:3 }),
         ..Config::new(scandal::session::new_scan_session()) };
@@ -837,5 +875,9 @@ fn a_heap_starts_where_the_catalog_puts_the_best_keys() {
         }
     }
     assert_eq!(out,[(7,3)]);
+    // One idle seat may already have asked for the runner-up. Once the
+    // heap publishes its bound every remaining group is excluded.
+    let issued:Vec<_> = reads.try_iter().collect();
+    assert!(issued == [(7..8,-1)] || issued == [(7..8,-1),(6..7,-1)], "{issued:?}");
     assert!(scan.stats().reads<=2,"{} reads",scan.stats().reads);
 }

@@ -374,6 +374,14 @@ impl Scan {
     }
 }
 
+impl Drop for Scan {
+    fn drop(&mut self) {
+        if let Side::Cursor(_,cancel,..) = &self.0 {
+            cancel(VortexError::external("scan dropped"));
+        }
+    }
+}
+
 impl Drop for Worker {
     fn drop(&mut self) {
         if let Hand::Cursor(step,seats,_) = &mut self.0 && let Some(step) = step.take() { seats.push(step) }

@@ -71,7 +71,6 @@ fn dictionary_with_packed_values() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: a reduction over no rows emits no state"]
 fn empty_root_scalar() {
     let p = group(&["a"], vec![ColumnPlan::resident(PrimitiveArray::from_iter([] as [i64;0]).into_array())]);
     let emit = Emit::scalar_aggregate(vec![AggRequest::row_count()]);
@@ -81,7 +80,6 @@ fn empty_root_scalar() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: it reads a map that costs more than the page"]
 fn one_survivor_cold_index() {
     let a = PrimitiveArray::from_iter(0..8i64).into_array();
     let t = ZoneTable::from_zones(a.dtype().clone(),[8].into(),

@@ -240,7 +240,6 @@ fn a_worker_outlives_its_scan(engine: Engine) {
 #[test]
 fn a_worker_of_the_first_engine_fails_without_its_scan() { a_worker_outlives_its_scan(Engine::Present) }
 #[test]
-#[ignore = "gap of the cursor: a dropped scan does not end its workers"]
 fn a_worker_of_the_cursor_fails_without_its_scan() { a_worker_outlives_its_scan(Engine::Cursor) }
 
 #[test]
@@ -252,4 +251,14 @@ fn a_read_of_an_object_that_the_host_did_not_name_fails_on_the_cursor() {
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
     let error = until_error(&scan, Some);
     assert!(error.to_string().contains("object 2"), "{error}");
+}
+
+#[test]
+fn cancellation_after_done_leaves_every_seat_done() {
+    let scan = Case { seats: 2, ..Case::new(two_groups) }.open(Engine::Cursor, &Arc::default());
+    let mut worker = scan.worker();
+    while !matches!(worker.step(now, 0).unwrap(), Progress::Done) {}
+    scan.cancel(vortex_err!("late"));
+    assert!(matches!(worker.step(now, 0), Ok(Progress::Done)));
+    assert!(matches!(scan.worker().step(now, 0), Ok(Progress::Done)));
 }

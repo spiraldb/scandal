@@ -25,7 +25,6 @@ fn lists(elements:Arc<ColumnPlan>, offsets:&[i64]) -> Arc<Plan> {
 }
 
 #[test]
-#[ignore = "gap of the cursor: a reduction over no rows emits no state"]
 fn limited_reductions_admit_only_exact_visible_rows() {
     let z = Zone { min:Some(1i64.into()),upper:Some(InclusiveUpper(4i64.into())),max_exact:true,null_count:Some(0),..Default::default() };
     let stats = ZoneTable::from_zones(ints([0]).dtype().clone(),vec![4].into(),&[z],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
@@ -45,7 +44,6 @@ fn limited_reductions_admit_only_exact_visible_rows() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: a reduction over no rows emits no state"]
 fn reduction_ignores_moving_advice_and_enforces_exact_filter() {
     let p = group(vec![zoned()]);
     let expr = dynamic(CompareOperator::Lt, || Some(0i64.into()),ints([1]).dtype().clone(),true,col("a"));

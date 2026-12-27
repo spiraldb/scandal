@@ -39,8 +39,13 @@ impl File {
             let mut ctx = lattice.ctx.clone();
             match out {
                 Output::Aggregate { keys,requests,.. } if keys.is_empty() => {
-                    if seat.0.is_none() { seat.0 = Some(AccumulatorSet::try_new(requests)?) }
-                    seat.0.as_mut().unwrap().accumulate_batch(&batch,&mut ctx)?;
+                    // Reserve the batch when it first has rows. At the end a zero
+                    // sequence then proves that even undrained seats are empty.
+                    let (_,acc) = match &mut seat.0 {
+                        Some(state) => state,
+                        slot => slot.insert((d.sequence.fetch_add(1,Relaxed),AccumulatorSet::try_new(requests)?)),
+                    };
+                    acc.accumulate_batch(&batch,&mut ctx)?;
                 }
                 Output::Aggregate { keys,requests,.. } => {
                     let started = now();

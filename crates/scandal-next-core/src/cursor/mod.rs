@@ -125,11 +125,17 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
     }
 
     /// The host checks the same first cause before handing over queued output.
-    pub fn failure(&self) -> Option<&Failure<K>> { self.cause.get() }
+    pub fn failure(&self) -> Option<&Failure<K>> {
+        // Only the winner of close publishes a result. A concurrent failure
+        // may have prepared its cause just before the last take retired.
+        if self.end.load(Acquire)==CANCELLED { self.cause.get() } else { None }
+    }
 
     pub fn fail(&self, cause:Failure<K>) {
+        if self.ended() { return }
         let _ = self.cause.set(cause);
-        self.cancel()
+        self.close(CANCELLED);
+        while self.pop().is_some() {}
     }
 
     fn retire(&self) {
@@ -164,10 +170,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
 
     /// Of a scan that has finished there is nothing left to cancel.
     pub fn cancel(&self) {
-        if self.end.load(Acquire) == DONE { return }
-        let _ = self.cause.set(Failure::Cancelled);
-        self.close(CANCELLED);
-        while self.pop().is_some() {}
+        self.fail(Failure::Cancelled)
     }
 
     fn finish(&self, run: &Run<T>, n: usize, last: impl FnOnce(&T, &Push<'_,T>)) {

@@ -35,7 +35,7 @@ type Decision = Stretch<RowSet,Decoded,User>;
 use device::records::Counts;
 type Column = (usize,Arc<ColumnPlan>,Arc<[Page]>,OnceLock<Arc<Dictionary>>,Counts);
 use device::Strip;
-type Seat = (Option<AccumulatorSet>,scandal::kernel::group_by::GroupScratch,Vec<(Goal,u64,u64,u64)>);
+type Seat = (Option<(u64,AccumulatorSet)>,scandal::kernel::group_by::GroupScratch,Vec<(Goal,u64,u64,u64)>);
 
 impl Lattice {
     /// Image host. Reads complete in the issuing call, on the same device path.

@@ -100,7 +100,7 @@ impl Lattice {
             Arc::new(move || { mem.store(false,Release); io.store(false,Release); notify() })
         };
         let notify = config.notify.clone();
-        let device = Arc::new(Device {
+        let device = Device {
             needed:AtomicU64::new(lattice.limit), until:AtomicU64::new(u64::MAX),
             active:groups.iter().map(|_|ArcSwapOption::empty()).collect(),
             opening:groups.iter().map(|_|Mutex::default()).collect(),
@@ -111,31 +111,48 @@ impl Lattice {
             busy:Default::default(),outstanding:Default::default(),wants:Default::default(),flying:Default::default(),
             output:Default::default(),sequence:Default::default(),drain:Default::default(),
             host_gap:AtomicU64::new(1),last_host:Default::default(),
-        });
+        };
         let seats = SegQueue::<Box<Drive>>::new();
         let scan = device.scan.clone();
-        // The scan ends by letting go of the device. A step holds on to it until it returns.
-        let root = Arc::new(ArcSwapOption::new(Some(device)));
-        for _ in 0..workers {
+        // Work may have finished while the host is still draining batches.
+        // The first host end (Done or error) releases the device for every seat.
+        let root = Arc::new(ArcSwapOption::new(Some(Arc::new(Ok::<_,VortexError>(device)))));
+        let close = {
             let (root,scan) = (root.clone(),scan.clone());
+            Arc::new(move |error:Option<VortexError>| {
+                if let Some(e) = &error { scan.fail(Failure::Format(e.clone())) }
+                let result = match scan.failure() {
+                    Some(Failure::Format(cause)) => Some(cause.clone()),
+                    Some(e) => Some(vortex_err!("cursor failed: {e:?}")),
+                    None => error,
+                };
+                root.rcu(|old| match old.as_deref() {
+                    Some(Ok(_)) => result.clone().map(|e|Arc::new(Err(e))),
+                    _ => old.clone(),
+                });
+            })
+        };
+        for _ in 0..workers {
+            let (root,close) = (root.clone(),close.clone());
             let mut worker = scan.seat().unwrap();
             let mut role = None;
             seats.push(Box::new(move |now| {
-                let step = root.load().as_ref().map(|d|d.poll(&mut worker,&mut role,now));
-                match step {
-                    Some(Ok(Progress::Done)) => root.store(None),
-                    Some(Err(e)) => { scan.fail(Failure::Format(e)); root.store(None) }
-                    Some(step) => return step,
-                    None => (),
-                }
-                match scan.failure() {
-                    None => Ok(Progress::Done),
-                    Some(Failure::Format(cause)) => Err(cause.clone()),
-                    Some(e) => Err(vortex_err!("cursor failed: {e:?}")),
+                loop {
+                    let active = root.load();
+                    let device = match active.as_deref() {
+                        None => return Ok(Progress::Done),
+                        Some(Err(error)) => return Err(error.clone()),
+                        Some(Ok(device)) => device,
+                    };
+                    match device.poll(&mut worker,&mut role,now) {
+                        Ok(Progress::Done) => close(None),
+                        Err(error) => close(Some(error)),
+                        step => return step,
+                    }
                 }
             }));
         }
-        Ok((seats,Arc::new(move |e| { scan.fail(Failure::Format(e)); root.store(None) }),Arc::new(move || records.snapshot())))
+        Ok((seats,Arc::new(move |e|close(Some(e))),Arc::new(move || records.snapshot())))
     }
 }
 
@@ -279,13 +296,20 @@ impl Device {
     }
     fn finish(&self) -> VortexResult<Progress> {
         if let Some((out,_)) = self.output.pop() { return Ok(Progress::Output(out)) }
+        let Some(Output::Aggregate { keys, requests }) = self.lattice.query.aggregate() else { return Ok(Progress::Done) };
+        if !keys.is_empty() { return Ok(Progress::Done) }
         loop {
             let i = self.drain.fetch_add(1,Relaxed);
-            if i>=self.workers { return Ok(Progress::Done) }
-            if let Some(mut acc) = self.scan.drain(i).0 {
-                let names = group_by_field_names(0,acc.export_partials()?.len());
-                return Ok(Progress::Output(Batch {start:0,rows:RowSet::empty(),array:acc.flush_partials(names)?,
-                    sequence:self.sequence.fetch_add(1,Relaxed)}))
+            if i>=self.workers {
+                if i==self.workers && self.sequence.load(Relaxed)==0 {
+                    let array = self.lattice.query.empty_group()?.unwrap();
+                    return Ok(Progress::Output(Batch {start:0,rows:RowSet::empty(),array,sequence:0}))
+                }
+                return Ok(Progress::Done)
+            }
+            if let Some((sequence,mut acc)) = self.scan.drain(i).0 {
+                let array = acc.flush_partials(group_by_field_names(0,requests.len()))?;
+                return Ok(Progress::Output(Batch {start:0,rows:RowSet::empty(),array,sequence}))
             }
         }
     }

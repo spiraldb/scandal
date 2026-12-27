@@ -133,8 +133,9 @@ mod models {
             t.join().unwrap();
             let end = scan.end.load(Acquire);
             assert!(matches!(end, DONE | CANCELLED));
-            scan.cancel();
+            scan.fail(Failure::Format("late".into()));
             assert_eq!(scan.end.load(Acquire),end);
+            assert_eq!(scan.failure().is_some(),end==CANCELLED);
         });
     }
 

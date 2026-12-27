@@ -25,6 +25,16 @@ pub(crate) struct Strip {
 impl Device {
     pub(super) fn describe(&self,g:usize,expose:&Expose<'_>,after:&Await<'_,Op,Bytes>) -> VortexResult<()> {
         let lattice = &self.lattice;
+        // A dense catalog may settle the whole reduction before we visit a group.
+        if g==0 && !self.prefix && lattice.query.rows.is_none() && lattice.query.conditions.is_empty()
+            && let Some(Output::Aggregate { keys, requests }) = lattice.query.aggregate()
+            && keys.is_empty() && let Some(answer) = lattice.plan.scalar_partial(requests,&mut lattice.ctx.clone()) {
+            let all = Stretch::<()>::new(0..lattice.plan.rows(),Arc::default());
+            all.settle((),|_,_|unreachable!());
+            self.scan.delivered(&all);
+            self.enqueue(0,RowSet::empty(),answer,None);
+            return Ok(())
+        }
         let (file,Range { start:base,end },at) = self.groups[g].clone();
         let request = |goal,args:&Args,scope:&plan::Scope| {
             let mut pending = (vec![],0);
@@ -71,12 +81,13 @@ impl Device {
             if !missing.is_empty() {
                 let wave = scope.keyed(missing).0;
                 args.extend(wave.iter().cloned());
-                request(Goal::Describe,&wave,&scope);
-                *self.opening[g].lock() = Some((root,args,scope));
+                let mut opening = self.opening[g].lock();
+                *opening = Some((root,args,scope));
+                request(Goal::Describe,&wave,&opening.as_ref().unwrap().2);
                 return Ok(())
             }
             if let Some((c,s,found)) = layout && !s.is_empty() && let Some((t,more)) = lattice.zone_inputs(root.rows(),found,&seen,false)? {
-                match if selected_rows.is_none() { lattice.answer(root.rows(),&t)? } else { None } {
+                match if !self.prefix && selected_rows.is_none() { lattice.answer(root.rows(),&t)? } else { None } {
                     Some(answer) => self.enqueue(base,RowSet::empty(),answer,None),
                     None => (rows,cols,strips,tables,cold) = (root.rows(),c,s,t,more),
                 }

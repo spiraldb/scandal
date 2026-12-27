@@ -132,7 +132,6 @@ fn distinct_needs_proof_that_every_entry_occurs() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: a reduction over no rows emits no state"]
 fn empty_scalar_still_emits_a_state() {
     let p = group(vec![ints([1,2])]);
     let (rows,_) = run(p,Emit::scalar_aggregate(vec![AggRequest::row_count()]),Some(lt("a",0)),Wanted::All);
@@ -181,7 +180,6 @@ fn no_map_for_counts_already_proved_by_the_schema() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: a reduction over no rows emits no state"]
 fn an_empty_scalar_over_multiple_groups_still_emits_zero() {
     let g = group(vec![ints([1,2])]);
     let p = Arc::new(Plan::concat(g.dtype().clone(),vec![g.clone(),g]).unwrap());
@@ -291,7 +289,6 @@ fn grouping_keeps_separate_dictionary_domains_for_the_code_kernel() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: aggregate before opening groups"]
 fn file_statistics_need_no_group_visits() {
     let dtype = group(vec![ints([1])]).dtype().clone();
     let t = ZoneTable::from_zones(ints([1]).dtype().clone(),[4,8].into(),&[
@@ -311,7 +308,6 @@ fn file_statistics_need_no_group_visits() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: it reads a map that no test or measure uses"]
 fn an_unpriced_second_wave_cannot_answer_a_measure() {
     let stats = table(Zone { max_exact:true,..claim(1) });
     let map = Cell::read(None::<Span>,move |part| Ok(match part {
