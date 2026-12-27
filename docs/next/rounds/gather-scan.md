@@ -1,12 +1,16 @@
 # Gather through Scan
 
-Open one pinned plan and projection. The host lends immutable root positions and drives ordinary reads and worker turns. An announcement wakes workers. End closes input.
-Three pieces sit above Scan. A queue seals a prefix, a running window owns one unordered scan, and a completed window maps each requested ordinal to an Arrow part and row.
-First serve the oldest batch alone. Then amortize sorting and opening over as many announced batches as fit with the measured row width, another copy for scanning and the position maps.
-Sort pairs of position and ordinal once. Scan distinct positions, compact text views, then merge surviving positions with the pairs. Interleave one batch on demand. A stalled consumer pins at most one window in the engine.
-A fourth piece lends paid physical buffers to later scans on this handle. Keep at most as much as remains free and drop them for head credit. Named objects bypass it.
-The first cut accepts nonempty valid positions. Cancelling a member of a sealed union skips delivery. Cancelling its last member retires the scan. For filters use Query.filter and the existing delete mask, then return an explicit missing bit for unmatched ordinals.
+Four pieces add 514 lines in `gather` and 46 net Rust lines elsewhere, excluding tests and the shared fixed-record change (9414c0468). No format edits.
+
+- A queue borrows immutable root positions. Serve the oldest request alone, then seal as many announced batches as fit with the observed row width, a second copy for scanning and the position maps.
+- A window sorts (position, ordinal) pairs and runs one unordered Scan on distinct positions. The host drives ordinary reads, worker turns and wakes on one pinned plan. Later arrivals wait.
+- A completed window merges compact Arrow parts with the pairs. Interleave on demand in request order, including repeats. A stalled consumer pins at most one window inside Gather. Delivered batches carry their charges.
+- A map lends physical buffers on this handle. They keep their original read charge. Leave as much free as retained, skip named objects and evict to fit known demand. Each scan still plans and decodes again.
+
+A cancelled member of a sealed union skips delivery. Cancelling the last retires the scan. Required failure stops further pulls.
+The prototype takes nonempty valid addresses. To add visibility, pass residuals to `Query.filter`, keep the scan's delete mask and mark unmatched ordinals missing.
 
 ## Checks
 
-The shared harness in /mnt/nvme/sn/bench/race checks every value including vector lanes. The scan tests also cover reversed completions, read failure, cancelled tickets, duplicate positions, late arrivals, warm reuse and wakes on refund.
+The harness in `/mnt/nvme/sn/bench/race/repaired` checks every value, including all vector lanes. Post-restart Ohm tests passed (106 scan, 13 core, 2,000 existing generated cases).
+A separate 32-seed gather oracle interleaved announcements, cancellations, reordered and dropped reads and held outputs. It stayed within 64 KiB and returned all credit.
