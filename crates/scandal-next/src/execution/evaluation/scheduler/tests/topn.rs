@@ -823,3 +823,20 @@ fn the_full_bound_is_only_evaluated_by_ranking() {
     assert_eq!(out, [vec![Some(0)]]);
     assert_eq!(FULL.get(), 0);
 }
+
+#[test]
+fn dense_winners_release_the_discarded_suffix() {
+    let plan = table(vec![ints(0..8192, &[8192], 0), ints(0..8192, &[8192], 20000)]);
+    let wanted = top(plan.dtype(), "a", false, 5000);
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap();
+    let batches = Ask { workers: 1, plan, wanted, rows: None, filter: None, emit: Some(emit) }
+        .batches().unwrap();
+    assert_eq!(batches.iter().map(|b| b.rows.len()).sum::<u64>(), 5000);
+    for batch in batches {
+        for node in batch.array.depth_first_traversal() {
+            for buffer in node.buffers() {
+                assert!(buffer.backing_capacity() < 8192 * 8, "held {}", buffer.backing_capacity());
+            }
+        }
+    }
+}

@@ -93,7 +93,7 @@ impl File {
         // can share the same backing. Explicit positions
         // can retain pages extending beyond the decision interval.
         let discarded = (extent.end - extent.start).saturating_sub(live.len());
-        let detach = live.len() < discarded || program.query.rows.is_some();
+        let detach = self.ranked || live.len() < discarded || program.query.rows.is_some();
         let (input, out) = program.query.projection.as_ref().unwrap();
         let rows = if let Some(spans) = self.strip(index).spans.get() {
             live.intersect(&RowSet::from_range(spans[i].clone()))
