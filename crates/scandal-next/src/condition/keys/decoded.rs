@@ -4,12 +4,13 @@ use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use scandal::kernel::gallop::Walk;
+use scandal::kernel::gallop::{Walk, sequence_mask};
 use vortex_array::arrays::{Constant, Dict, PrimitiveArray, VarBinViewArray};
 use vortex_array::scalar::{Scalar, ScalarValue};
 use vortex_array::{ArrayRef, ExecutionCtx, match_each_integer_ptype};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
+use vortex_sequence::Sequence;
 
 use super::{Search, Values};
 use crate::plan::{NullsOrder, SortDirection};
@@ -44,6 +45,22 @@ impl Search {
         ordinary: impl FnOnce(&mut ExecutionCtx) -> VortexResult<Mask>,
     ) -> VortexResult<Mask> {
         let keys = self.keys();
+        // A sequence has no null rows and its endpoints cannot wrap.
+        // Compare kernels already handle ranges on this encoding.
+        if let Values::Integers(values) = &keys.values
+            && let Some(sequence) = array.as_opt::<Sequence>()
+            && let Some(base) = sequence.base().as_i128()
+            && let Some(step) = sequence.multiplier().as_i128()
+        {
+            if self.negated && keys.null {
+                return Ok(Mask::new_false(array.len()));
+            }
+            let window = self.window(rows);
+            let mask = match_each_integer_ptype!(values.ptype(), |I| {
+                sequence_mask(base, step, array.len(), &values.as_slice::<I>()[window])
+            });
+            return Ok(if self.negated { !mask } else { mask });
+        }
         let trial = matches!(&keys.values, Values::Integers(a)
             if keys.entries.saturating_mul(size_of::<Scalar>()) <= array.len().saturating_mul(a.ptype().byte_width()))
             && !keys.empty

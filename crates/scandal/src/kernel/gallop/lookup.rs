@@ -1,8 +1,35 @@
 //! Intersect two sorted streams. Key ordinals run in row order, including
 //! for descending input. On equality consume rows, so ties are never lost.
 use std::cmp::Ordering;
+use vortex_mask::Mask;
 
 use super::ZoneGallop;
+
+/// Intersect a validated integer progression with ascending distinct keys.
+/// Endpoints and differences of any two machine integers fit in i128.
+pub fn sequence_mask<T: Copy + Into<i128>>(base: i128, step: i128, len: usize, keys: &[T]) -> Mask {
+    if len == 0 {
+        return Mask::new_false(0);
+    }
+    let last = base + step * (len - 1) as i128;
+    let lo = keys.partition_point(|&x| x.into() < base.min(last));
+    let hi = keys.partition_point(|&x| x.into() <= base.max(last));
+    if lo == hi {
+        return Mask::new_false(len);
+    }
+    if step == 0 {
+        return Mask::new_true(len);
+    }
+    let hits = keys[lo..hi].iter().filter_map(|&key| {
+        let distance = key.into() - base;
+        (distance % step == 0).then(|| (distance / step) as usize)
+    });
+    if step < 0 {
+        Mask::from_indices(len, hits.rev())
+    } else {
+        Mask::from_indices(len, hits)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Walk {

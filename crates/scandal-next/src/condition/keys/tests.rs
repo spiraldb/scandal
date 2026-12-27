@@ -9,6 +9,7 @@ use vortex_array::{IntoArray, VortexSessionExecute};
 use vortex_error::VortexResult;
 use vortex_expr::{col, lit, not};
 use vortex_functions::expr::in_list;
+use vortex_sequence::Sequence;
 
 use super::{Domain, Keys};
 use crate::condition::{Conditions, InclusiveUpper, Zone, ZoneTable};
@@ -177,6 +178,46 @@ fn equal_prefix_does_not_settle_a_struct_key() -> VortexResult<()> {
             keys.truth(&Domain::point(x)).decision(),
             Some(expected.value(i))
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn sequence_positions_match_materialized_rows() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = session.create_execution_ctx();
+    for (base, step) in [(i64::MAX, -3), (i64::MIN, 3), (-5, 0), (5, -2)] {
+        let seq = Sequence::try_new_typed(base, step, Nullable, 17)?.into_array();
+        let values =
+            PrimitiveArray::from_option_iter((0..17).map(|i| Some(base + step * i))).into_array();
+        let rows = StructArray::try_from_iter([("x", values)])?.into_array();
+        let dtype = seq.dtype().clone();
+        for null in [false, true] {
+            let mut keys = [i64::MIN, i64::MAX, base, base + step * 16, 0, -1, 1]
+                .map(|v| Scalar::primitive(v, Nullable))
+                .to_vec();
+            if null {
+                keys.push(Scalar::null(dtype.clone()));
+            }
+            let expr = in_list(
+                col("x"),
+                lit(Scalar::list(Arc::new(dtype.clone()), keys, NonNullable)),
+            );
+            for test in [expr.clone(), not(expr)] {
+                let bound = test.bind(rows.dtype())?;
+                let tests = Conditions::compile(rows.dtype(), Some(&bound), &[], &session)?;
+                let c = tests.iter().next().unwrap();
+                let expected = c.filter(&rows, &mut ctx)?;
+                let actual = c.search().unwrap().filter(
+                    &(0..17),
+                    &seq,
+                    &mut ctx,
+                    &|| panic!("sequence materialized"),
+                    |_| panic!("ordinary membership"),
+                )?;
+                assert_eq!(actual, expected);
+            }
+        }
     }
     Ok(())
 }

@@ -3,7 +3,7 @@
 //! Advances a persistent zone cursor monotonically across sorted probe keys without ever
 //! resetting back to zone `0`. Handles null-only zones cleanly under explicit `SortOrder`.
 mod lookup;
-pub use lookup::Walk;
+pub use lookup::{Walk, sequence_mask};
 
 #[cfg(feature = "probe")]
 use std::ops::Range;
