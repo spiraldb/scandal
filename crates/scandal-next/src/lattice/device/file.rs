@@ -147,9 +147,11 @@ impl File {
         }
         Ok(charge.max(1))
     }
-    fn plan(&self,d:&Device,i:usize,expose:&Expose<'_>,push:&SendWork<'_>,fields:&mut Fields) -> VortexResult<()> {
+    fn plan(&self,d:&Device,start:usize,expose:&Expose<'_>,push:&SendWork<'_>,fields:&mut Fields) -> VortexResult<()> {
         let (lattice,cols,goal) = (&d.lattice,&self.cols,Goal::Visible(0));
         let tests = &lattice.query.conditions;
+        let more = if d.speculative { 1 } else { d.need(d.link.mean_ns()).max(1) };
+        for i in start..self.strips.len() {
         let span = &self.strips[i].0;
         if i>=self.through.load(Acquire) { return Ok(()) }
         let Some(grant) = d.fund(self.strip(i),self.at+span.start,self.install(d,i)?) else {
@@ -165,9 +167,9 @@ impl File {
                 *self.retained[col][j].1.lock() = Some(grant.clone());
             }
         }
-        // Another worker may take the next stretch from here.
+        // Publish the refill together.
         if i+1==self.strips.len() { d.advance(self.g+1,expose) }
-        else { expose(self.g,goal,i+1,self.at+span.end) }
+
         let version = d.proof_version();
         // The same resident evidence can exclude a different set of pages after a delivery.
         let mut proofs = self.proofs.load_full().unwrap();
@@ -183,6 +185,11 @@ impl File {
         }
         drop(state);
         self.choose(d,push,fields,goal,i,None);
+        if i+1<self.strips.len() && (i+1-start>=more || !d.admit(self.at+span.end,None)) {
+            expose(self.g,goal,i+1,self.at+span.end);
+            break
+        }
+        }
         Ok(())
     }
 

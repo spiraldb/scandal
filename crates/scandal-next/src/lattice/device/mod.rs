@@ -18,7 +18,7 @@ use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 
 mod io;
 use io::{Args, Wants};
-use scandal_next_core::{Link,stage::{Role,Marks}};
+use scandal_next_core::Link;
 use std::collections::VecDeque;
 
 type Op = (usize, Goal);
@@ -42,7 +42,7 @@ type Expose<'a> = dyn Fn(usize,Goal,usize,u64)+'a;
 type SendWork<'a> = Push<'a,Op>;
 type Fields = Vec<(usize,usize,bool)>;
 /// What a worker did last, what it costs it to take up work, and the time and units it has not told the others of.
-type Habit = (Option<Role>,u64,[u64;2]);
+type Habit = (u64,[u64;2]);
 
 /// The first sample as it is, then each new one counts as much as all before it.
 fn halfway(mean:u64,ns:u64) -> u64 { if mean==0 { ns } else { mean.midpoint(ns) } }
@@ -172,46 +172,42 @@ impl Device {
         }
         lead<self.workers && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
     }
-    /// How long all workers would be busy with what is runnable and what `bytes` will bring.
-    /// Before anything has been measured one offer is enough.
-    fn cover(&self,bytes:u64) -> u64 {
-        let [spent,units] = self.spent.each_ref().map(|n|u128::from(n.load(Relaxed)));
-        let landed = u128::from(self.landed.load(Relaxed));
-        let stock = self.scan.stock() as u128;
-        if units==0 || spent==0 || landed==0 { return if bytes==0 && stock==0 { 0 } else { u64::MAX } }
-        ((stock*spent/units + u128::from(bytes)*spent/landed)/self.workers as u128) as u64
+    /// Ready work has already been bought. Reserve the next turn for each
+    /// consumer, then cover the time until a replacement can land.
+    fn cover(&self) -> (u64,u64) {
+        let [spent,units] = self.spent.each_ref().map(|n|n.load(Relaxed));
+        let unit = spent.checked_div(units).unwrap_or(0);
+        let read = spent.checked_div(self.landed.load(Relaxed)).unwrap_or(0);
+        (unit,read)
     }
-    /// Whether one more read is worth starting now, and the row whose stretch needs it most.
-    /// It is while workers would run dry before a read that starts now could land.
-    fn need(&self,now:u64,movement:u64) -> Option<u64> {
-        let start = self.wants.0.lock().iter().map(|w|w.0).min()?;
-        let pending = self.flying.load(Acquire)+self.scan.stock();
-        (pending<self.workers || self.cover(self.outstanding.load(Relaxed))<self.link.wait_ns(now)+movement).then_some(start)
+
+    fn need(&self,wait:u64) -> usize {
+        let (unit,read) = self.cover();
+        let ready = self.scan.stock();
+        let deficit = self.workers.saturating_sub(ready);
+        let reserve = ready.saturating_sub(self.workers) as u64;
+        let uncovered = wait.saturating_mul(self.workers as u64).saturating_sub(reserve.saturating_mul(unit));
+        let extra = if read==0 { 0 } else { uncovered.div_ceil(read) as usize };
+        deficit.saturating_add(extra).saturating_sub(self.flying.load(Acquire))
     }
-    /// Whoever would sleep plans. A busy worker does before what is wanted runs dry.
-    fn schedule(&self,idle:bool,(role,movement,_):&mut Habit,polled:u64) -> bool {
-        let need = self.need(polled,*movement);
-        if need.is_none() && self.front.is_empty() { return false }
-        let plan = self.lattice.ledger.rates.load().recipe(Goal::Visible(0),0.).map_or(0,|(begun,each)|(begun+each) as u64);
-        let wait = self.link.wait_ns(polled)+*movement;
-        let coming = self.outstanding.load(Relaxed);
-        let marks = |cover_ns,low_ns| Marks { cover_ns,low_ns,high_ns:low_ns+*movement };
-        let short = self.flying.load(Acquire)+self.scan.stock()+self.wants.0.lock().len()<self.workers;
-        let wanted = if short { marks(0,u64::MAX-*movement) } else { marks(self.cover(self.wants.1.load(Relaxed)+coming),wait+plan) };
-        // Not before the host has taken two: it may want nothing until the end.
-        let cpu = Marks::new(self.output.len() as u64,self.workers,self.host[1].load(Relaxed),0,*movement);
-        let can_issue = need.is_some() && !self.wait_slot.load(Acquire);
-        if idle && can_issue && self.issue(polled) { return true }
-        *role = Role::choose(role.filter(|_|!idle),[(Role::Explore,(!self.front.is_empty()).then_some(wanted)),
-            (Role::Io,can_issue.then_some(marks(self.cover(coming),wait))),(Role::Cpu,(!idle).then_some(cpu))]);
-        if *role==Some(Role::Explore) {
-            for _ in 0..self.front.len() {
-                let Some((start,file,gate)) = self.front.pop() else { break };
-                if self.admit(start,file) { gate.land((),|f|f()); return true }
-                self.front.push((start,file,gate));
-            }
+
+    fn schedule(&self,idle:bool,(movement,_):&mut Habit,polled:u64) -> bool {
+        let wanted = self.wants.1.load(Relaxed)>0;
+        if !wanted && self.front.is_empty() { return false }
+        let wait = self.link.wait_ns(polled).saturating_add(*movement);
+        let more = self.need(wait);
+        if wanted && more>0 && !self.wait_slot.load(Acquire) && self.issue(polled,more,*movement) { return true }
+        if self.front.is_empty() { return false }
+        if !idle || self.flying.load(Acquire)>0 || wanted {
+            let plan = self.lattice.ledger.rates.load().recipe(Goal::Visible(0),0.).map_or(0,|(begun,each)|(begun+each) as u64);
+            if self.need(wait.saturating_add(plan))<=self.wants.0.lock().len() { return false }
         }
-        *role!=Some(Role::Cpu) && can_issue && self.issue(polled)
+        for _ in 0..self.front.len() {
+            let Some((start,file,gate)) = self.front.pop() else { break };
+            if self.admit(start,file) { gate.land((),|f|f()); return true }
+            self.front.push((start,file,gate));
+        }
+        false
     }
     fn rank(&self,rows:&mut RowSet,end:u64) -> bool {
         if !self.prefix { return false }
@@ -251,7 +247,7 @@ impl Device {
         }
         if self.schedule(!self.scan.available(),role,polled) { return Ok(Progress::Continue) }
         let polled = now();
-        let (_,movement,own) = role;
+        let (movement,own) = role;
         let result = worker.run_io(|&(g,goal),range,seat,push,after,delay| {
             let begin = now();
             *movement = halfway(*movement,begin.saturating_sub(polled));
