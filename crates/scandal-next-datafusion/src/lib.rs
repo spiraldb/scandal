@@ -62,7 +62,16 @@ pub fn register_rules_with_aggregates(
             .into_iter()
             .flatten(),
     );
-    rules.retain(|rule| rule.name() != "scandal_unnest_pushdown");
+    rules.retain(|rule| {
+        !matches!(
+            rule.name(),
+            "scandal_unnest_pushdown"
+                | "scandal_topk_late_materialize_probe"
+                | "scandal_aggregate_pushdown"
+                | "scandal_topk_zone_order"
+                | "scandal_scalar_inputs"
+        )
+    });
     let before = rules
         .iter()
         .position(|rule| matches!(rule.name(), "PushdownSort" | "FilterPushdown(Post)"))
@@ -72,7 +81,6 @@ pub fn register_rules_with_aggregates(
         .with_physical_optimizer_rules(rules)
         .with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
     if enabled {
-        builder = builder.with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
         builder = builder
             .with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<NextExec>::default()));
     }

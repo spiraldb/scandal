@@ -26,7 +26,9 @@ use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
-use scandal_next_datafusion::{NextExec, NextTable, register_rules};
+use scandal_next_datafusion::{
+    NextExec, NextTable, register_rules, register_rules_with_aggregates,
+};
 use tempfile::TempDir;
 
 fn probe_batch(from: i64, rows: i64) -> RecordBatch {
@@ -578,5 +580,22 @@ async fn computed_projection_pushes_with_dynamic_filter_limit_and_residual() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn topk_rule_is_registered_at_most_once() {
+    for (enabled, repeats) in [(false, 1), (true, 1), (true, 2)] {
+        let mut builder = SessionStateBuilder::new().with_default_features();
+        for _ in 0..repeats {
+            builder = register_rules_with_aggregates(builder, enabled);
+        }
+        let state = builder.build();
+        let count = state
+            .physical_optimizers()
+            .iter()
+            .filter(|rule| rule.name() == "scandal_topk_late_materialize_probe")
+            .count();
+        assert_eq!(count, 1, "enabled={enabled}, repeats={repeats}");
     }
 }
