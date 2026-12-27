@@ -15,6 +15,8 @@ mod reduce;
 
 #[path = "evidence.rs"]
 mod evidence;
+#[path = "price.rs"]
+mod price;
 pub(super) use evidence::Inputs;
 
 #[path = "order.rs"]
@@ -466,9 +468,7 @@ impl File {
                 let page = &cols[col].2[j];
                 let mut used = false;
                 for k in self.users(page) {
-                    used |= self
-                        .strip(k)
-                        .current(d, cols, seat, now)?
+                    used |= self.current(d, k, seat, now)?
                         .overlaps_range(page.rows.clone());
                 }
                 self.payload(push, fields, col, j, used);
@@ -512,8 +512,7 @@ impl File {
                     let selected = self
                         .users(page)
                         .map(|j| {
-                            self.strip(j)
-                                .current(d, cols, seat, now)
+                            self.current(d, j, seat, now)
                                 .map(|r| r.intersect(&RowSet::from_range(page.rows.clone())))
                         })
                         .collect::<VortexResult<Vec<_>>>()?;
@@ -675,7 +674,7 @@ impl File {
                     }
                 }
                 Goal::Groups => {
-                    let live = self.strip(i).current(d, cols, seat, now)?;
+                    let live = self.current(d, i, seat, now)?;
                     let pieces = self.pieces(d, live.len()) as usize;
                     self.send(push, Goal::Reduce(i, pieces), 0..pieces);
                 }

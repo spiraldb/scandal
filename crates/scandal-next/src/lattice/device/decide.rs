@@ -56,70 +56,11 @@ impl File {
             state.0 = state.0.intersect(&hits);
         }
         if !state.0.is_empty() && !state.1.is_empty() {
-            // An infallible test may spare the delete read. Price the actual blob,
-            // since its decoded flags can be much smaller than its position list.
-            let bytes = |id: &ConditionId| {
-                lattice
-                    .query
-                    .conditions
-                    .get(*id)
-                    .input
-                    .columns
-                    .iter()
-                    .map(|&col| {
-                        covering(&cols[col], &strip.rows)
-                            .map(|j| {
-                                let page = &cols[col].2[j];
-                                if page.get().is_some() {
-                                    return 0.;
-                                }
-                                self.inputs[col][j].lock().as_ref().map_or(0., |input| {
-                                    Inputs::unread(&input.args)
-                                        / self.users(page).count().max(1) as f64
-                                })
-                            })
-                            .sum::<f64>()
-                    })
-                    .sum::<f64>()
+            let Some(best) = self.pick(d, i, &state, Some(fields)) else {
+                return Ok(());
             };
-            let deletes = if lattice.query.deletes
-                && state.1.len() > 1
-                && state.1.contains(&ConditionId(0))
-            {
-                bytes(&ConditionId(0))
-            } else {
-                0.
-            };
-            let near = |id: &ConditionId| {
-                let cost = bytes(id);
-                cost == 0. || cost < deletes
-            };
-            let (setup, each) = d.link.price().unwrap_or_default();
-            let best = lattice.choose_test(strip, &state, cols, near, |col, j| {
-                self.inputs[col][j].lock().as_ref().map_or(0., |input| {
-                    input
-                        .args
-                        .iter()
-                        .filter(|(_, cell)| cell.get().is_none())
-                        .map(|(s, _)| setup + each * f64::from(s.span.len))
-                        .sum()
-                })
-            });
             let id = state.1[best];
-            // A proof for any pending test can remove the rows that would
-            // need the next read. Price it before offering even the keys
-            // of a moving bound. A resident test gets the first chance.
-            if !self.cold.is_empty()
-                && bytes(&id) > 0.
-                && let Some(index) = self.proof(d, &state, id, fields)
-            {
-                *self.strip(i).trial.lock() = Some(index);
-                fields.push(Want::Proof(i, index));
-                return Ok(());
-            }
-            if self.dictionary(d, i, id, &mut state.0, fields)? {
-                return Ok(());
-            }
+            self.dictionary(d, i, id, &mut state.0)?;
             let book = lattice.rates.load();
             if matches!(goal, Goal::Visible(_))
                 && self.cold.is_empty()

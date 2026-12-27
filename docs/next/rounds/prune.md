@@ -1,16 +1,32 @@
-# Evidence and Top-N
+# Pruning
 
-**Cursor.** Waiting costs one trip in bytes minus queued bytes. At 30 ms
-the initial estimate is 30 MB. A cold map gets one trial assuming it can
-save all unread inputs of the current stretch. Later the fraction of rows
-decided (accept or reject) multiplies those bytes plus the wait. This must
-beat map bytes plus wait. Decode CPU affects test order only.
+**Cursor review point.** `File::pick` chooses the greatest expected saving
+in nanoseconds among legal exact tests (including deletes), dictionaries,
+zone maps and membership tests. `Estimate::cost_ns` adds transfer time,
+uncovered wait after queued bytes and measured CPU. Exact work saves other
+evaluations on rejection and reads on empty stretches. The offset index
+uses the same price when live coverage is known. It locates rows and
+cannot settle a predicate.
 
-The first stretch could decline a map that covers the whole file. An empty
-queue never bypasses a purchased map. Cursor now overlaps a trial with the
-next exact read if later live pages can pay for the map at that page's
-unread size. Prefixes, serial readers and pending refinements get no credit.
-Parquet offset indexes retain their separate covered-page calculation.
+A cold map starts at the upper bound. Stretches share one purchase per
+map. Other files can try concurrently until a result arrives. The observed
+fraction decided for that condition, generation, path and kind prices both
+serial and overlapping reads. Overlap gives up credit for the first page.
+Later pages follow visit order and use the sampled direct stream size,
+excluding shared dictionary entries. Required continuations get slots
+before speculative pages at pull time.
+
+All four reviewer cases reproduced. The second-file failure depends on
+the return and wait. A pending trial also used to report zero return.
+Counting eleven rejections alone misses possible acceptances. A check of
+free slots at planning time would race the next pull. The four corrected
+cases and descending visit order are in `device/tests/proof.rs`.
+
+Limits at review: page sizes are samples. CPU samples cover opening and
+testing, with no separate charge for parsing optional metadata. The
+many-file and query comparisons await review.
+
+## Earlier measurements at b46d02c76
 
 Ohm release, eight partitions, local fixtures and simulated 30 ms, raw runs
 in `/mnt/nvme/sn/bench/prune`. SF1 Vortex, three alternating pairs. Medians
@@ -36,10 +52,9 @@ same 44 spans for C19 and 107 for a broad range (simulated pulls).
 Local DuckDB C19/C20/C23 request 13/286/340 MB against 13/285/342.
 
 **DataFusion.** The sort chooses its schema before consuming any rows. After
-the sort an early scan would have to reread the input. The rule samples the
-first open file, group and block per deferred column, charging up to k
-distinct blocks per column, eight bytes per input position and one data trip
-(also a footer trip for a directory). Skew or early cuts can fool the sample.
+the sort an early scan would have to reread the input. The old estimate misses dictionary inputs,
+mixes memory with storage and ignores filter statistics. Its link is a
+prior. The owner assigns the replacement decision to Scandal.
 Projected filter columns stay with the keys. The second scan uses exact
 winning positions. Both share the bound table and first parsed footer.
 Cursor retires later files. Keeping their scopes through the sort needs
