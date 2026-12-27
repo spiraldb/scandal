@@ -48,8 +48,8 @@ A grouped SQL sum is a nullable column. Empty groups yield NULL and
 checked overflow fails the batch. DataFusion keeps wrapping integer sums.
 DuckDB receives wide integer sums as HUGEINT (Vortex requires i256
 storage at precision 39). AVG requests the sum and the count separately.
-DuckDB's optimizer sometimes replaces AVG itself when the query also
-asks for the same SUM. In that case its own division projection remains.
+DuckDB's optimizer can expand scalar DECIMAL AVG to SUM and COUNT
+even when neither is explicitly requested. In that case its own division projection remains.
 An explicit FILTER can mask the argument before grouping when both CASE
 branches are safe. The previous rule declined these filters altogether.
 

@@ -498,12 +498,15 @@ fn merge_partial_filters_distinct_and_empty_groups() -> VortexResult<()> {
     conn.query(&format!(
         "COPY (SELECT (i%3)::INT k, i%5=0 keep, (i%11)::INT d,
          CASE WHEN i%3<>0 THEN i::INT END x, (i-5)::DECIMAL(12,3) p,
-         (i%8/2)::DOUBLE f, (i*100000000000000)::BIGINT y FROM range(50000) t(i))
+         (i%8/2)::DOUBLE f, (i*100000000000000)::BIGINT y,
+         CASE WHEN i=1 THEN 'NaN'::DOUBLE WHEN i=2 THEN 'Infinity'::DOUBLE ELSE 1 END z
+         FROM range(50000) t(i))
          TO '{path}' (FORMAT parquet, ROW_GROUP_SIZE 2048)"
     ))?;
     for query in [
         "SELECT k, avg(x), avg(y), avg(p), avg(f), sum(y), sum(x), sum(f), count(x) FROM @ GROUP BY k ORDER BY k",
         "SELECT k, avg(x) FILTER (WHERE keep), count(*) FILTER (WHERE keep), count(DISTINCT d), sum(x) FROM @ GROUP BY k ORDER BY k",
+        "SELECT k, avg(z), count(DISTINCT d) FILTER (WHERE keep), count(*) FROM @ GROUP BY k ORDER BY k",
         "SELECT avg(p), count(*), sum(x) FROM @",
         "SELECT count(*) FILTER (WHERE keep), avg(x) FILTER (WHERE keep), count(DISTINCT d) FROM @ WHERE k=4",
     ] {
@@ -513,7 +516,11 @@ fn merge_partial_filters_distinct_and_empty_groups() -> VortexResult<()> {
         check_rows(&result(&native)?, &result(&next)?, query);
         if !query.contains("k=4") {
             let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {next}"))?);
-            assert!(plan.contains("scandal_merge_avg") && !plan.contains("struct_extract"), "{plan}");
+            // DuckDB can expand a scalar decimal AVG to a SUM and a COUNT
+            // before the extension sees the logical aggregate.
+            let scalar = !query.contains("GROUP BY") && plan.contains("Aggregations:");
+            assert!(scalar || plan.contains("scandal_merge_avg"), "{plan}");
+            assert!(!plan.contains("struct_extract"), "{plan}");
         }
     }
     Ok(())
