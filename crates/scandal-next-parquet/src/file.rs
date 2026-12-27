@@ -331,7 +331,7 @@ fn column_chunk(
 }
 
 #[derive(Debug)]
-struct Bloom(ParquetBloom);
+struct Bloom(Arc<ParquetBloom>);
 
 impl Membership for Bloom {
     fn excludes(&self, clause: &MembershipClause) -> bool {
@@ -354,8 +354,11 @@ fn bloom(chunk: &Chunk, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
     let dtype = chunk.dtype.clone();
     let rows = chunk.rows;
     let session = footer.session.clone();
-    Some(Cell::read(span, move |bytes| {
+    let parsed = Cell::read(span, move |bytes| {
         let filter = ParquetBloom::decode(bytes, Arc::clone(&descriptor))?;
+        Ok(Step::Ready(filter, bytes.len()))
+    }).keyed_range::<ParquetBloom>(span, chunk.ordinal());
+    Some(Cell::read(parsed, move |filter| {
         let table = ZoneTable::try_new(
             dtype.clone(),
             [rows].into(),
@@ -364,7 +367,7 @@ fn bloom(chunk: &Chunk, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
         )?;
         Ok(Step::Ready(
             table.with_membership(Bloom(filter)),
-            bytes.len(),
+            0,
         ))
     }))
 }

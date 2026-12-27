@@ -285,3 +285,14 @@ fn second_sparse_scan_reads_only_the_selected_page() {
     assert_eq!(cold[0], meta.row_group(0).column(0).offset_index_range().unwrap());
     assert_eq!(run(), cold[1..]);
 }
+
+#[test]
+fn cached_filter_proves_absence_without_a_read() {
+    let (file, meta) = file(1, false);
+    let store = scandal_next::values::Store::new(1 << 20);
+    let run = || ranges_with(&file, None, Some(101), 100_000, 0, Some(store.clone()));
+    let column = meta.row_group(0).column(0);
+    let start = column.bloom_filter_offset().unwrap() as u64;
+    assert_eq!(run(), [start..start + column.bloom_filter_length().unwrap() as u64]);
+    assert!(run().is_empty());
+}
