@@ -38,7 +38,9 @@ impl Device {
         let (gap,trip) = (link.gap(),link.price().map_or(u64::MAX,|_|link.gap()));
         // An indivisible page also sets a lower bound.
         let biggest = all.iter().map(|(s,_)|u64::from(s.len)).max().unwrap_or(0);
-        let share = trip.max(biggest);
+        // Beyond one read for each worker, smaller ones bring nothing sooner.
+        let flight = volume+outstanding.load(Acquire);
+        let share = flight.div_ceil(self.workers as u64).max(trip).max(biggest);
         let mut jobs:Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
         let mut rest = vec![];
         for (span,slot) in all {
