@@ -8,7 +8,7 @@ use super::Plan;
 
 /// An object as a device knows it: what it is called, and which of its revisions is read. The
 /// same name and revision are the same bytes, in any scan.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Object {
     pub name: Vec<u8>,
     pub revision: Vec<u8>,

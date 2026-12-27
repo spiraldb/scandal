@@ -2,7 +2,41 @@
 //! slots. Its last row handoff drops the directory for the whole group.
 use super::*;
 use planning::overlaps;
-type Host = (SegQueue<Box<Drive>>, Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>);
+type Host = (SegQueue<(usize,Box<Drive>)>, Arc<Outside>);
+
+/// The scan may still be cancelled after the last take, while the host drains output.
+/// Only the first terminal result survives the device.
+pub(crate) struct Outside {
+    root: ArcSwapOption<VortexResult<Arc<Device>>>,
+    records: Arc<Records>,
+}
+
+impl Outside {
+    pub fn next_read(&self,now:u64) -> Option<Flight> {
+        self.root.load().as_deref()?.as_ref().ok()?.next_read(now)
+    }
+    pub fn more_reads(&self) -> usize {
+        self.root.load().as_deref().and_then(|r|r.as_ref().ok()).map_or(0,|d|d.ask.told(||d.more()))
+    }
+    pub fn cancel(&self,e:VortexError) { self.close(Some(e)) }
+    fn close(&self,error:Option<VortexError>) {
+        self.root.rcu(|old| {
+            let Some(Ok(d)) = old.as_deref() else { return old.clone() };
+            if let Some(e) = &error { d.scan.fail(Failure::Format(e.clone())) }
+            let cause = match d.scan.failure() {
+                Some(Failure::Format(e)) => Some(e.clone()),
+                Some(e) => Some(vortex_err!("cursor failed: {e:?}")),
+                None => error.clone(),
+            };
+            cause.map(|e|Arc::new(Err(e)))
+        });
+    }
+    pub fn stats(&self) -> Stats { self.records.snapshot() }
+    #[cfg(test)]
+    pub fn drawn(&self) -> usize {
+        self.root.load().as_deref().and_then(|r|r.as_ref().ok()).map_or(0,|d|d.memory.drawn())
+    }
+}
 use crate::plan::Plan;
 use crate::scan::{Batch, Config, Progress, Stats};
 #[cfg(test)]
@@ -18,7 +52,8 @@ use vortex_error::{VortexError, VortexResult, vortex_err};
 
 mod io;
 use io::{Args, Wants};
-use scandal_next_core::{Estimate,Link,stage::{Role,Marks}};
+pub(crate) use io::Flight;
+use scandal_next_core::{Estimate,Link,cursor::{Ask,Memory},stage::{Role,Marks}};
 use std::collections::VecDeque;
 
 type Op = (usize, Goal);
@@ -27,7 +62,6 @@ type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId,RowSet,RowSet)>;
 
 pub(crate) type Drive = dyn FnMut(&dyn Fn()->u64) -> VortexResult<Progress> + Send;
-pub(crate) type Cancel = dyn Fn(VortexError) + Send + Sync;
 
 mod file;
 mod plan;
@@ -53,29 +87,29 @@ struct Device {
     groups:Vec<plan::Group>, active:Vec<ArcSwapOption<File>>, boundaries:Vec<AtomicUsize>,
     opening:Vec<Mutex<Option<(Arc<Plan>,Args,plan::Scope)>>>, planning:AtomicUsize,
     front:SegQueue<(u64,Option<usize>,Input<()>)>, history:Mutex<Path>, width:AtomicUsize,
-    needed:AtomicU64, until:AtomicU64, tail:AtomicU64, budget:scandal_next_core::Budget<Engine>,
-    wait_slot:Arc<AtomicBool>, wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
-    notify:Arc<dyn Fn()+Send+Sync>, scope:Arc<plan::Scope>, named:bool,
-    /// What the table knows of its files before any of them is opened.
-    catalog:crate::condition::Facts,
-    busy:AtomicBool, outstanding:Arc<AtomicU64>,
-    wants:Wants, link:Arc<Link>, flying:Arc<AtomicUsize>, capacity:usize, readers:Option<Arc<AtomicUsize>>, costs:Arc<[AtomicU64;3]>,
+    needed:AtomicU64, until:AtomicU64, memory:Arc<Memory>, tail:AtomicU64, scope:Arc<plan::Scope>, catalog:crate::condition::Facts,
+    wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
+    notify:Arc<dyn Fn()+Send+Sync>,
+    /// What is wanted, how many reads the host says it can have under way, and those that are.
+    wants:Wants, reads:usize, flying:AtomicUsize, outstanding:AtomicU64, link:Link,
+    /// A worker found nothing to do since the last offer, so whatever is wanted is worth a read.
+    ask:Ask, stuck:AtomicBool, costs:Arc<[AtomicU64;3]>,
     output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize, host_gap:AtomicU64, last_host:AtomicU64,
 }
 impl Lattice {
-    pub(crate) fn drive(self, config:Config, ordered:bool, named:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
+    pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
         let mut lattice = self;
         if let Some(heap) = config.top_k { lattice.top_k(heap) }
         // The host's objects, under those that the table lists. A host that starts reads itself
         // knows an object by its number, as the format does.
         let mut scope = plan::Scope::default();
-        if named { scope.names.add((0..).zip(config.objects)) }
+        scope.names.add((0..).zip(config.objects));
         let mut catalog = crate::condition::Facts::default();
-        let groups = lattice.enter(ordered,named,&mut scope,&mut catalog)?;
+        let groups = lattice.enter(ordered,&mut scope,&mut catalog)?;
         if !lattice.plan.is_dense() { lattice.query.drop_deleted()? }
         lattice.query.unnest(&lattice.plan.dtype().clone(),&mut lattice.ctx.clone())?;
-        let bank = config.bank.ok_or_else(|| vortex_err!("a cursor needs a bank"))?;
-        let budget = bank.budget().clone();
+
+
         let costs = Arc::new(std::array::from_fn::<_,3,_>(|_| AtomicU64::new(u64::MAX)));
         let grain = costs.clone();
         let tests = &lattice.query.conditions;
@@ -91,74 +125,54 @@ impl Lattice {
             .with_grain(move |(_,goal)| if matches!(goal,Goal::Reduce(_)) {
                 grain[0].load(Relaxed).saturating_mul(10).div_ceil(grain[1].load(Relaxed)) as usize
             } else { 1 }));
-        let capacity = budget.lock().unwrap().slots();
-        let readers = bank.readers.clone();
         let records = Arc::new(Records::new(lattice.query.columns.len()));
-        let link = Arc::new(Link::new(Estimate { latency_ns:config.link.latency_ns,bytes_per_s:config.link.bytes_per_s }));
+        let link = Link::new(Estimate { latency_ns:config.link.latency_ns,bytes_per_s:config.link.bytes_per_s });
         let wait_memory = Arc::new(AtomicBool::new(false));
-        let wait_slot = Arc::new(AtomicBool::new(false));
         let wake:Arc<dyn Fn()+Send+Sync> = {
-            let (mem,io,notify) = (wait_memory.clone(),wait_slot.clone(),config.notify.clone());
-            Arc::new(move || { mem.store(false,Release); io.store(false,Release); notify() })
+            let (mem,notify) = (wait_memory.clone(),config.notify.clone());
+            Arc::new(move || { mem.store(false,Release); notify() })
         };
-        let notify = config.notify.clone();
-        let device = Device {
-            needed:AtomicU64::new(lattice.limit), until:AtomicU64::new(u64::MAX),tail:Default::default(),
+        let (notify,reader) = (config.notify.clone(),config.reader.clone());
+        let device = Arc::new(Device {
+            needed:AtomicU64::new(lattice.limit), until:AtomicU64::new(u64::MAX),
             active:groups.iter().map(|_|ArcSwapOption::empty()).collect(),
             opening:groups.iter().map(|_|Mutex::default()).collect(),
             boundaries:(0..=groups.len()).map(|_|AtomicUsize::new(0)).collect(),
             lattice,ordered,scan,workers,prefix,speculative,advice,records:records.clone(),groups,width,
             planning:Default::default(),front:Default::default(),history:Default::default(),
-            budget,wait_slot,wait_memory,wake,notify,scope:Arc::new(scope),named,catalog,capacity,readers,costs,link,
-            busy:Default::default(),outstanding:Default::default(),wants:Default::default(),flying:Default::default(),
+            tail:Default::default(), scope:Arc::new(scope),catalog,
+            memory:Memory::new(config.memory),wait_memory,wake,notify,reads:config.reads.max(1),costs,link,
+            ask:Ask::new(move || reader()),stuck:Default::default(),outstanding:Default::default(),wants:Default::default(),flying:Default::default(),
             output:Default::default(),sequence:Default::default(),drain:Default::default(),
             host_gap:AtomicU64::new(1),last_host:Default::default(),
-        };
-        let seats = SegQueue::<Box<Drive>>::new();
+        });
+        let seats = SegQueue::<(usize,Box<Drive>)>::new();
         let scan = device.scan.clone();
-        // Work may have finished while the host is still draining batches.
-        // The first host end (Done or error) releases the device for every seat.
-        let root = Arc::new(ArcSwapOption::new(Some(Arc::new(Ok::<_,VortexError>(device)))));
-        let close = {
-            let (root,scan) = (root.clone(),scan.clone());
-            Arc::new(move |error:Option<VortexError>| {
-                if let Some(e) = &error { scan.fail(Failure::Format(e.clone())) }
-                let result = match scan.failure() {
-                    Some(Failure::Format(cause)) => Some(cause.clone()),
-                    Some(e) => Some(vortex_err!("cursor failed: {e:?}")),
-                    None => error,
-                };
-                root.rcu(|old| match old.as_deref() {
-                    Some(Ok(_)) => result.clone().map(|e|Arc::new(Err(e))),
-                    _ => old.clone(),
-                });
-            })
-        };
-        for _ in 0..workers {
-            let (root,close) = (root.clone(),close.clone());
+        // The scan ends by letting go of the device. A step holds on to it until it returns.
+        let outside = Arc::new(Outside { root:ArcSwapOption::new(Some(Arc::new(Ok(device)))), records });
+        for seat in 0..workers {
+            let outside = outside.clone();
             let mut worker = scan.seat().unwrap();
             let mut role = None;
-            seats.push(Box::new(move |now| {
-                loop {
-                    let active = root.load();
-                    let device = match active.as_deref() {
-                        None => return Ok(Progress::Done),
-                        Some(Err(error)) => return Err(error.clone()),
-                        Some(Ok(device)) => device,
-                    };
-                    match device.poll(&mut worker,&mut role,now) {
-                        Ok(Progress::Done) => close(None),
-                        Err(error) => close(Some(error)),
-                        step => return step,
-                    }
+            seats.push((seat,Box::new(move |now| loop {
+                let active = outside.root.load();
+                let device = match active.as_deref() {
+                    None => return Ok(Progress::Done),
+                    Some(Err(e)) => return Err(e.clone()),
+                    Some(Ok(device)) => device,
+                };
+                match device.poll(&mut worker,&mut role,now) {
+                    Ok(Progress::Done) => outside.close(None),
+                    Err(e) => outside.cancel(e),
+                    step => return step,
                 }
-            }));
+            })));
         }
-        Ok((seats,Arc::new(move |e|close(Some(e))),Arc::new(move || records.snapshot())))
+        Ok((seats,outside))
     }
 }
 
-/// Every worker has left, or the scan has ended. Reads that wait for a reader are not worth one.
+/// Every worker has left, or the scan has ended. Nothing that is still wanted is read.
 impl Drop for Device {
     fn drop(&mut self) { self.scan.cancel() }
 }
@@ -196,27 +210,26 @@ impl Device {
                 .filter(|(_,_,seen)|!self.lattice.query.deletes || seen.is_some()).map(|(_,cut,_)|1.-cut).product::<f64>();
             if start.saturating_sub(from) as f64*survive >= self.needed.load(Acquire) as f64 { return false }
         }
-        lead<self.slots() && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
+        lead<self.reads && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
     }
-    fn schedule(&self,idle:bool,role:&mut Option<Role>,polled:u64) -> bool {
-        let bytes = self.wants.1.load(Relaxed);
-        if bytes==0 && self.front.is_empty() { return false }
-        let flights = self.flying.load(Acquire);
-        let wait = self.link.mean_ns(self.slots()).max(1);
+    /// Cover of what is wanted and of what is under way, and whether a worker may plan further.
+    fn marks(&self,bytes:u64,flights:usize,idle:bool) -> (Marks,Marks,bool) {
+        let wait = self.link.mean_ns(self.reads).max(1);
         let movement = self.costs[0].load(Relaxed).min(wait);
         let plan = self.costs[2].load(Relaxed).min(wait);
         let mut wanted = Marks::new(1,1,plan,wait,movement);
         wanted.cover_ns = bytes.saturating_mul(1_000_000_000)/self.link.estimate().bytes_per_s.max(1);
-        let io = Marks::new(flights as u64+self.scan.stock().min(self.slots()) as u64,self.workers,wait.div_ceil(self.slots() as u64),wait,movement);
+        let io = Marks::new(flights as u64+self.scan.stock().min(self.reads) as u64,self.workers,wait.div_ceil(self.reads as u64),wait,movement);
+        let can_plan = !self.front.is_empty() && flights+self.wants.offers.load(Acquire)<self.reads && (idle || io.below_low());
+        (wanted,io,can_plan)
+    }
+    fn schedule(&self,idle:bool,role:&mut Option<Role>) -> bool {
+        let bytes = self.wants.bytes.load(Acquire);
+        if bytes==0 && self.front.is_empty() { return false }
+        let (wanted,_,can_plan) = self.marks(bytes,self.flying.load(Acquire),idle);
+        let movement = self.costs[0].load(Relaxed);
         let cpu = Marks::new(self.output.len() as u64,self.workers,self.host_gap.load(Relaxed),0,movement);
-        let can_issue = bytes!=0 && flights<self.slots() && !self.wait_slot.load(Acquire);
-        let can_plan = !self.front.is_empty() && flights+self.wants.0.len()<self.slots() && (idle || io.below_low());
-        // Keep the neighbours of an offer together while a flight
-        // covers the next planning turn. An idle worker may still issue.
-        let refill = can_plan && flights>0 && wanted.below_low();
-        *role = Role::choose(*role,[(Role::Explore,can_plan.then_some(wanted)),(Role::Io,(can_issue && !refill).then_some(io)),
-            (Role::Cpu,(!idle).then_some(cpu))]);
-        if *role==Some(Role::Io) && self.issue(polled) { return true }
+        *role = Role::choose(*role,[(Role::Explore,can_plan.then_some(wanted)),(Role::Io,None),(Role::Cpu,(!idle).then_some(cpu))]);
         if can_plan && (*role==Some(Role::Explore) || idle) {
           for _ in 0..self.front.len() {
             let Some((start,file,gate)) = self.front.pop() else { break };
@@ -224,7 +237,11 @@ impl Device {
             self.front.push((start,file,gate));
           }
         }
-        idle && can_issue && self.issue(polled)
+        if bytes!=0 {
+            if idle { self.stuck.store(true,Release) }
+            self.changed()
+        }
+        false
     }
     /// `places` has the row of each occurrence, if a row can put out any other number than one.
     fn rank(&self,rows:&mut RowSet,places:Option<&[usize]>,end:u64) -> bool {
@@ -265,9 +282,10 @@ impl Device {
         if let Some(out) = self.output.pop() {
             let prev = self.last_host.swap(polled,Relaxed);
             if prev>0 && polled>prev { self.host_gap.store(polled-prev,Relaxed) }
+            worker.leave();
             return Ok(Progress::Output(out.0))
         }
-        if self.schedule(!self.scan.available(),role,polled) { return Ok(Progress::Continue) }
+        if self.schedule(!self.scan.available(),role) { return Ok(Progress::Continue) }
         let polled = now();
         let result = worker.run_io(|&(g,goal),range,seat,push,after,delay| {
             let begin = now();
@@ -278,12 +296,13 @@ impl Device {
                 let gate = Arc::new(Slot::new(start..start));
                 delay((g,op),i,gate.clone());
                 self.front.push((start,(op==Goal::Describe).then_some(g),gate));
+                self.scan.nudge();
             };
             if goal==Goal::Describe { return self.describe(g,&expose,after) }
             let Some(file) = self.active[g].load_full() else { return Ok(()) };
             let mut fields = vec![];
             let units = file.run(self,goal,range,push,&expose,&mut fields,seat,now)?;
-            file.scope.offer(&self.wants,file.offer(self,fields,after));
+            file.scope.offer(self,g,file.offer(self,fields,after));
             let elapsed = (now().saturating_sub(begin)/units.max(1) as u64).max(1);
             if matches!(goal,Goal::Reduce(_)) { self.costs[1].fetch_min(elapsed,Relaxed); }
             if matches!(goal,Goal::Visible(_)) { self.costs[2].fetch_min(elapsed,Relaxed); }
@@ -294,7 +313,7 @@ impl Device {
         });
         if self.scan.failure().is_some() { return Ok(Progress::Done) }
         match result {
-            Poll::Pending if self.schedule(true,role,now()) => Ok(Progress::Continue),
+            Poll::Pending if self.schedule(true,role) => Ok(Progress::Continue),
             Poll::Pending => Ok(Progress::Idle),
             Poll::Ready(Err(_)) => Ok(Progress::Done),
             Poll::Ready(Ok(true)) => Ok(Progress::Continue),

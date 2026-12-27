@@ -10,7 +10,7 @@ schema and count once, at the root. A shared cell is a recipe, never a cache.
 
 | File fact | Write | Failure or limit |
 |---|---|---|
-| Object | `File { object, len }` names one host slot. The host uses `File::config(session, bank, &[(file, name, revision)])?` in object order from zero. | The host must reject conflicting lengths and stale bytes. |
+| Object | `File { object, len }` names one host slot. The host uses `File::config(session, &[(file, name, revision)])?` in object order from zero. | The host must reject conflicting lengths and stale bytes. |
 | Location | `file.bytes(a..b)?` returns `Bytes`. Empty binds locally. | Reversed, past EOF or over u32 bytes fails. |
 | Literal | `known(x)` for a value implementing `Literal`. | Spans and child plans do not implement it. |
 | Computation | `parse(input, f)` or `parse((a,b), move \|(x,y)\| ...)`. Return a VortexResult. Bytes bind as ByteBuffer, cells as Arc. | Missing or mistyped operands fail compilation. Cycles fail on resolution. Callbacks are synchronous and take just the declared inputs. |
@@ -85,7 +85,7 @@ frozen and it offers one read slot. Every read completes before the next step.
 use std::sync::Arc;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::scan::{Bank, Progress, Query, Scan, Wanted};
+use scandal_next::scan::{Progress, Query, Scan, Wanted};
 use scandal_next_format::{Col, Exact, File, Rows, parse, structure};
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_array::arrays::{PrimitiveArray, StructArray};
@@ -119,23 +119,21 @@ fn main() -> VortexResult<()> {
         emit: Path::project(&schema, vec![FieldOrdinal(0).into()])?,
     };
     let session = scandal::session::new_scan_session();
-    let (send, flying) = std::sync::mpsc::channel();
-    let bank = Bank::new(1 << 20, 8, move |reads| send.send(reads).unwrap());
-    let config = File::config(session.clone(), bank, &[(file, b"toy", b"v1")])?;
+    let config = File::config(session.clone(), &[(file, b"toy", b"v1")])?;
     let scan = Scan::open(Arc::new(plan), query, config)?;
     let mut ctx = ExecutionCtx::new(session);
     let mut output = vec![];
     let mut worker = scan.worker();
     let (mut requests, mut bytes) = (0, 0u64);
     loop {
-        match worker.step(|| 0, 1)? {
-            Progress::Idle => for read in flying.try_recv().expect("idle with no reads") {
-                let read = read.take(0);
-                let span = read.span().bytes.start as usize..read.span().bytes.end as usize;
+        match worker.step(|| 0, 0)? {
+            Progress::Idle => while let Some(read) = scan.next_read(0) {
+                let s = read.span();
+                let span = s.offset as usize..s.offset as usize + s.len as usize;
                 requests += 1;
                 bytes += span.len() as u64;
-                assert_eq!(read.name().object, b"toy");
-                read.complete(Ok(scandal_next::seam::Bytes(ByteBuffer::copy_from(&data[span]))), 0);
+                assert_eq!(read.object().unwrap().name, b"toy");
+                read.complete(0, Ok(ByteBuffer::copy_from(&data[span])));
             },
             Progress::Output(batch) => {
                 let array = batch.array.execute::<StructArray>(&mut ctx)?;
@@ -144,7 +142,7 @@ fn main() -> VortexResult<()> {
                 }
             }
             Progress::Continue => {}
-            Progress::Reads(_) => unreachable!("the bank has the reads"),
+            Progress::Reads(_) => unreachable!("step asked for no reads"),
             Progress::Done => break,
         }
     }
@@ -155,7 +153,7 @@ fn main() -> VortexResult<()> {
 }
 ```
 
-The bank sets the memory in bytes and the reads in flight. The host can set
+Config sets the memory in bytes and the reads in flight. The host can set
 `config.workers` and `config.link` (latency_ns and bytes_per_s).
 The first trailer read includes up to 64 KiB of suffix. With a free slot and too few bytes in
 flight, the scan can fetch projected bytes before a filter settles.

@@ -206,7 +206,7 @@ impl NextExec {
         let table = &self.table.0;
         let query = self.query(rows)?;
         let engine = self.table.engine();
-        Host::start(Arc::clone(&table.files), &table.session, self.partitions(), engine, |mut config| {
+        Host::start(Arc::clone(&table.files), &table.session, task, self.partitions(), engine, |mut config| {
             // Export a full region of compressed rows once. Split the
             // resulting Arrow buffers at the task's batch boundary.
             let take = self.exact_rows().unwrap_or(0).div_ceil(2*self.partitions() as u64);

@@ -1,6 +1,7 @@
 #[derive(Clone, Copy, Debug)]
 pub struct Marks {
     pub cover_ns: u64,
+    pub gap_ns: u64,
     pub low_ns: u64,
     pub high_ns: u64,
 }
@@ -13,6 +14,7 @@ impl Marks {
         let low_ns = gap_ns.saturating_mul(workers as u64).saturating_add(flight_ns);
         Self {
             cover_ns: stock.saturating_mul(gap_ns),
+            gap_ns,
             low_ns,
             high_ns: low_ns.saturating_add(move_ns.saturating_mul(500)),
         }

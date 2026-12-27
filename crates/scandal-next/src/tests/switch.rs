@@ -8,7 +8,7 @@ use std::time::Duration;
 use vortex_error::VortexError;
 
 use super::*;
-use crate::seam::{self, Object};
+use crate::seam::Object;
 
 /// What a host hears through `notify`, with what the wait for it needs.
 #[derive(Default)]
@@ -28,19 +28,6 @@ impl Bell {
     }
 }
 
-/// A device that hands each read to `with` at once.
-fn device(with: impl Fn(seam::core::Taken<seam::Engine>) + Send + Sync + 'static) -> Arc<Bank> {
-    Bank::new(1 << 20, 8, move |reads| reads.into_iter().for_each(|read| with(read.take(now()))))
-}
-
-fn answered() -> Arc<Bank> {
-    device(|read| {
-        let span = read.span();
-        let bytes = answer(Span { object: u32::from(read.name().object[0]), offset: span.bytes.start, len: (span.bytes.end - span.bytes.start) as u32 });
-        read.complete(Ok(seam::Bytes(bytes)), now());
-    })
-}
-
 struct Case {
     plan: fn() -> Plan,
     filter: Option<Expression>,
@@ -58,9 +45,7 @@ impl Case {
         Self { plan, filter: None, rows: None, projection: vec![0, 1, 2], ordered: true, limit: None, seats: 1, workers: 1 }
     }
 
-    fn open(&self, engine: Engine, bell: &Arc<Bell>) -> Scan { self.open_on(engine, bell, answered()) }
-
-    fn open_on(&self, engine: Engine, bell: &Arc<Bell>, bank: Arc<Bank>) -> Scan {
+    fn open(&self, engine: Engine, bell: &Arc<Bell>) -> Scan {
         let plan = (self.plan)();
         let projection = self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect();
         let query = Query {
@@ -73,7 +58,6 @@ impl Case {
         let bell = Arc::clone(bell);
         let config = Config {
             engine,
-            bank: (engine == Engine::Cursor).then_some(bank),
             workers: self.seats,
             reads: 4,
             // Object `field` holds column `field`.
@@ -195,15 +179,9 @@ fn until_error(scan: &Scan, fail: impl Fn(Read) -> Option<Read>) -> VortexError 
 #[test]
 fn both_engines_fail_for_every_worker_when_the_host_fails() {
     let (case, bell) = (Case { seats: 2, ..Case::new(two_groups) }, Arc::new(Bell::default()));
-    let present = |fail: fn(Read) -> Option<Read>| until_error(&case.open(Engine::Present, &bell), fail);
-    let cursor = |fail: fn(seam::core::Taken<seam::Engine>)| until_error(&case.open_on(Engine::Cursor, &bell, device(fail)), Some);
-    // A read that fails, and a read that the host lets go of.
-    let bad = [present(|read| { read.complete(now(), Err(vortex_err!("bad read"))); None }),
-        cursor(|read| read.complete(Err(vortex_err!("bad read")), now()))];
-    for error in bad { assert!(error.to_string().contains("bad read"), "{error}") }
-    present(|read| { drop(read); None });
-    cursor(drop);
     for engine in [Engine::Present, Engine::Cursor] {
+        let error = until_error(&case.open(engine, &bell), |read| { read.complete(now(),Err(vortex_err!("bad read"))); None });
+        assert!(error.to_string().contains("bad read"), "{error}");
         let scan = case.open(engine, &bell);
         let mut worker = scan.worker();
         scan.cancel(vortex_err!("enough"));
@@ -247,7 +225,7 @@ fn a_read_of_an_object_that_the_host_did_not_name_fails_on_the_cursor() {
     let plan = two_groups();
     let query = Query { rows: None, filter: None, emit: Path::project(plan.dtype(), vec![FieldOrdinal(2).into()]).unwrap(), ordered: true, wanted: Wanted::All };
     let objects = (0..2u8).map(|field| Object { name: vec![field], revision: vec![] }).collect();
-    let config = Config { engine: Engine::Cursor, bank: Some(answered()), objects, workers: 2, ..Config::new(session()) };
+    let config = Config { engine: Engine::Cursor, objects, workers: 2, ..Config::new(session()) };
     let scan = Scan::open(Arc::new(plan), query, config).unwrap();
     let error = until_error(&scan, Some);
     assert!(error.to_string().contains("object 2"), "{error}");
@@ -257,7 +235,7 @@ fn a_read_of_an_object_that_the_host_did_not_name_fails_on_the_cursor() {
 fn cancellation_after_done_leaves_every_seat_done() {
     let scan = Case { seats: 2, ..Case::new(two_groups) }.open(Engine::Cursor, &Arc::default());
     let mut worker = scan.worker();
-    while !matches!(worker.step(now, 0).unwrap(), Progress::Done) {}
+    while !matches!(worker.step(now, 0).unwrap(), Progress::Done) { while let Some(read) = scan.next_read(now()) { serve(read,now()) } }
     scan.cancel(vortex_err!("late"));
     assert!(matches!(worker.step(now, 0), Ok(Progress::Done)));
     assert!(matches!(scan.worker().step(now, 0), Ok(Progress::Done)));

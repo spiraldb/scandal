@@ -3,12 +3,7 @@ use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
 
-mod device;
-mod id;
 
-pub use device::{Read, Taken};
-pub(crate) use device::{Route, Reply};
-pub use id::{Name, Source, Span};
 
 /// The types a core never looks into. Written by the engine, on a unit type.
 pub trait Kinds: Copy + Debug + Send + Sync + 'static {
@@ -50,10 +45,6 @@ impl Buffer for Arc<[u8]> {
 #[derive(Clone, Debug)]
 pub enum Failure<K: Kinds> {
     Format(K::Error),
-    /// The device gave fewer or more bytes than the span.
-    Short(Span),
-    /// The device let go of a read.
-    Dropped(Span),
     /// All work ended with rows open.
     Lost(Range<u64>),
     Cancelled,

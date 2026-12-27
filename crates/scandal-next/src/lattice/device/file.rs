@@ -49,7 +49,7 @@ impl Device {
         let request = |goal,args:&Args,scope:&plan::Scope| {
             let mut pending = (vec![],0);
             io::fetch(after,&mut pending,Some((g,goal)),0,args);
-            scope.offer(&self.wants,pending);
+            scope.offer(self,g,pending);
         };
         let selected_rows = lattice.query.rows.as_ref().map(|set|
             set.intersect(&RowSet::from_range(base..end)).shifted_back(base));
@@ -76,11 +76,11 @@ impl Device {
         if !skip {
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
             let read = |s|io::bytes(&args,s);
-            if self.named { scope.names.add(root.objects().iter().cloned()) }
+            scope.names.add(root.objects().iter().cloned());
             let mut seen = Arrived::new(&read,&lattice.ctx,&scope);
             while let Shape::Unopened(cell) = root.shape() && let Some(value) = seen.value(&cell.erase())? {
                 root = root.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
-                if self.named && !root.objects().is_empty() {
+                if !root.objects().is_empty() {
                     drop(seen);
                     scope.names.add(root.objects().iter().cloned());
                     seen = Arrived::new(&read,&lattice.ctx,&scope);
@@ -146,15 +146,12 @@ impl Device {
     }
     fn fund(&self,strip:&Strip,start:u64,charge:usize) -> Option<Grant> {
         let required = self.exposure(&self.history.lock(),start).0;
-        let bank = self.budget.lock().unwrap();
-        let grant = bank.fund_handoff(charge,required).or_else(|| {
+        let grant = self.memory.fund(charge,required).or_else(|| {
             self.wait_memory.store(true,Release);
-            bank.on_release(&self.wake);
-            bank.fund_handoff(charge,required)
+            self.memory.on_release(&self.wake);
+            self.memory.fund(charge,required)
         })?;
         self.wait_memory.store(false,Release);
-        drop(bank);
-        let grant:Grant = Arc::new(grant);
         *strip.grant.lock() = Some((grant.clone(),(self.speculative && !required).then_some(false)));
         self.history.lock().push_back((start,strip.mark.clone()));
         Some(grant)
@@ -211,7 +208,7 @@ impl File {
         for i in start..stop {
             if i>=self.through.load(Acquire) { break }
             let span = &self.strips[i].0;
-            if i>start && (i-start+d.flying.load(Acquire)+d.wants.0.len()>=d.slots() ||
+            if i>start && (i-start+d.flying.load(Acquire)+d.wants.offers.load(Acquire)>=d.reads ||
                 !d.admit(self.at+span.start,None)) {
                 expose(self.g,goal,i,self.at+span.start);
                 break

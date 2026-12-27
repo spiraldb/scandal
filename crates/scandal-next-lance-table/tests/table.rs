@@ -124,7 +124,7 @@ fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, 
 /// the name that its fragment lists it under. The columns and the number of rows.
 fn by_name(root: &Path, plan: Arc<Plan>, query: Query, columns: usize, session: &VortexSession) -> Result<(Vec<Vec<Option<i64>>>, usize)> {
     let answer = image::scan(plan, query, session, Default::default(), |name, span| {
-        let file = File::open(root.join(std::str::from_utf8(name.object).unwrap())).map_err(|e| vortex_err!("{e}"))?;
+        let file = File::open(root.join(std::str::from_utf8(name.name.as_slice()).unwrap())).map_err(|e| vortex_err!("{e}"))?;
         let mut bytes = vec![0; (span.end - span.start) as usize];
         file.read_exact_at(&mut bytes, span.start).map_err(|e| vortex_err!("{e}"))?;
         Ok(ByteBuffer::copy_from(&bytes))

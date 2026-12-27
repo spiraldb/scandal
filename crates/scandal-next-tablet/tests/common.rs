@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use scandal::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::fields::Path;
-use scandal_next::scan::{Bank, LinkEstimate, Progress, Query, Scan, Wanted};
-use scandal_next::seam::Bytes;
+use scandal_next::scan::{LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next_format::File;
 use scandal_next_tablet::{MAGIC, plan, schema};
 use vortex_array::arrays::StructArray;
@@ -165,9 +164,7 @@ fn scan(data: &[u8], filter: Option<Expression>, fields: Option<&[usize]>, link:
         },
     };
     let session = scandal::session::new_scan_session();
-    let (send, flying) = std::sync::mpsc::channel();
-    let bank = Bank::new(1 << 30, 128, move |packet| send.send(packet).unwrap());
-    let mut config = File::config(session.clone(), bank, &[(file, b"tablet", b"v1")])?;
+    let mut config = File::config(session.clone(), &[(file, b"tablet", b"v1")])?;
     config.link = link;
     let scan = Scan::open(Arc::new(plan(file)?), query, config)?;
     let mut ctx = ExecutionCtx::new(session);
@@ -177,14 +174,14 @@ fn scan(data: &[u8], filter: Option<Expression>, fields: Option<&[usize]>, link:
     let (mut rows, mut reads, mut bytes) = (vec![], 0, 0);
     let mut worker = scan.worker();
     loop {
-        match worker.step(|| 0, 1)? {
-            Progress::Idle => for read in flying.try_recv().expect("idle with no reads") {
-                let read = read.take(0);
-                let span = read.span().bytes.start as usize..read.span().bytes.end as usize;
+        match worker.step(|| 0, 0)? {
+            Progress::Idle => while let Some(read) = scan.next_read(0) {
+                let s = read.span();
+                let span = s.offset as usize..s.offset as usize + s.len as usize;
                 if std::env::var_os("TABLET_TRACE").is_some() { println!("  read {span:?} ({})", span.len()); }
                 reads += 1;
                 bytes += span.len() as u64;
-                read.complete(Ok(Bytes(ByteBuffer::copy_from(&data[span.clone()]))), 0);
+                read.complete(0, Ok(ByteBuffer::copy_from(&data[span.clone()])));
                 spans.push(span);
             },
             Progress::Output(batch) => {
@@ -209,7 +206,7 @@ fn scan(data: &[u8], filter: Option<Expression>, fields: Option<&[usize]>, link:
                 }
             }
             Progress::Continue => {}
-            Progress::Reads(_) => unreachable!("a scan with a bank hands out no reads"),
+            Progress::Reads(_) => unreachable!("step asked for no reads"),
             Progress::Done => break,
         }
     }

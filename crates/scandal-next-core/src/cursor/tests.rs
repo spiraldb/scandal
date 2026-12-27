@@ -160,6 +160,69 @@ mod models {
     }
 
     #[test]
+    fn loom_leaving_seat_passes_its_ring_on() {
+        check(|| {
+            let rung = Arc::new(AtomicUsize::new(0));
+            let bells = rung.clone();
+            let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![(),()], move |seat| { bells.fetch_or(1<<seat,Relaxed); }, (),0..1,1,0));
+            let mut leaver = scan.seat().unwrap();
+            let parent = scan.pop().unwrap();
+            for seat in 0..2 { assert!(scan.run(seat,|_,_,_,_| Ok(()),|_,_| {}).is_pending()) }
+            let s = scan.clone();
+            let t = thread::spawn(move || s.finish(&parent,1,|_,push| push((),0..1,1)));
+            leaver.leave();
+            t.join().unwrap();
+            assert!(scan.available());
+            assert_ne!(rung.load(Acquire)&2,0);
+        });
+    }
+
+    /// A host learns how many reads it could have. What is wanted grows before, while or after it
+    /// looks, and then it was told so or it is called.
+    #[test]
+    fn loom_ask_hears_of_every_rise() {
+        check(|| {
+            let wanted = Arc::new(AtomicUsize::new(0));
+            let called = Arc::new(AtomicUsize::new(0));
+            let bell = called.clone();
+            let ask = Arc::new(Ask::new(move || { bell.fetch_add(1,Relaxed); }));
+            assert_eq!(ask.told(||0),0);
+            let threads:Vec<_> = (0..2).map(|_| {
+                let (ask,wanted) = (ask.clone(),wanted.clone());
+                thread::spawn(move || {
+                    wanted.fetch_add(1,Relaxed);
+                    ask.changed(|| wanted.load(Relaxed));
+                })
+            }).collect();
+            let seen = called.load(Relaxed);
+            let told = ask.told(|| wanted.load(Relaxed));
+            for t in threads { t.join().unwrap() }
+            assert!(told==2 || called.load(Relaxed)>seen,"told {told} of 2 and never called");
+        });
+    }
+
+    /// Two askers were told of one read. One of them takes it, and it comes back unread.
+    #[test]
+    fn loom_a_read_that_comes_back_calls_who_was_told_none() {
+        check(|| {
+            let wanted = Arc::new(AtomicUsize::new(1));
+            let called = Arc::new(AtomicUsize::new(0));
+            let bell = called.clone();
+            let ask = Arc::new(Ask::new(move || { bell.fetch_add(1,Relaxed); }));
+            let (a,w) = (ask.clone(),wanted.clone());
+            let t = thread::spawn(move || {
+                if w.fetch_update(AcqRel,Acquire,|n|n.checked_sub(1)).is_err() { return false }
+                w.fetch_add(1,Relaxed);
+                a.changed(|| w.load(Relaxed));
+                true
+            });
+            let told = ask.told(|| wanted.load(Relaxed));
+            t.join().unwrap();
+            assert!(told==1 || called.load(Relaxed)==1);
+        });
+    }
+
+    #[test]
     fn loom_sleep_publish() {
         check(|| {
             let bell = Arc::new(AtomicUsize::new(0));
@@ -195,10 +258,10 @@ fn missing_rows_and_failed_take_are_terminal() {
 
 #[cfg(not(all(loom,feature="loom")))]
 #[test]
-fn abandoned_delivery_refunds_the_bank() {
-    let bank = crate::Bank::<Toy>::new(100,1,|_|unreachable!());
+fn abandoned_delivery_refunds_the_memory() {
+    let bank = Memory::new(100);
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _refund = bank.fund_handoff(100,false).unwrap();
+        let _refund = bank.fund(100,false).unwrap();
         assert_eq!(bank.drawn(),100);
         panic!("failed handoff")
     }));

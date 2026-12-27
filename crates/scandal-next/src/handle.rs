@@ -26,6 +26,7 @@ impl Handle {
         let unwinding = Unwinding(&self.0);
         let result = run(&self.0);
         self.0.ready_woken();
+        self.0.changed();
         std::mem::forget(unwinding);
         result
     }

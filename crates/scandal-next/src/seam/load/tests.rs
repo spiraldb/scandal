@@ -1,13 +1,12 @@
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::time::Duration;
 
 use scandal::session::new_scan_session;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::{Cell, Span, Step};
-use crate::seam::{Object, load, load_many};
+use crate::seam::{Load, Object, load};
 
 fn part(object: u32, offset: u64, len: u32) -> Span { Span { object, offset, len } }
 
@@ -58,30 +57,25 @@ fn more_keeps_previous_inputs_and_only_reads_the_missing_union() -> VortexResult
 }
 
 #[test]
-fn a_busy_device_slot_does_not_block_refill_or_reorder_the_table() -> VortexResult<()> {
+fn a_slow_read_holds_up_neither_the_others_nor_the_order() -> VortexResult<()> {
     let roots = (0..9).map(|i| Cell::read(part(i, 4, 1), |b| Ok(Step::Ready(b[0], 1)))).collect::<Vec<_>>();
     let root = Cell::read(roots, |parts| Ok(Step::Ready(parts.map(|p| *p).collect::<Vec<_>>(), 9)));
-    let (send, recv) = mpsc::channel();
-    let recv = Mutex::new(recv);
-    let active = AtomicUsize::new(0);
-    let peak = AtomicUsize::new(0);
-    let calls = AtomicUsize::new(0);
-    let result = load_many(&root, &new_scan_session(), &objects(9), 3, |s| {
-        let live = active.fetch_add(1, SeqCst) + 1;
-        peak.fetch_max(live, SeqCst);
-        let n = calls.fetch_add(1, SeqCst);
-        if n < 2 {
-            recv.lock().unwrap().recv_timeout(Duration::from_secs(5)).map_err(|_| vortex_err!("no refill"))?;
-        } else if n == 3 {
-            send.send(()).unwrap();
-            send.send(()).unwrap();
-        }
-        active.fetch_sub(1, SeqCst);
-        Ok(ByteBuffer::from(vec![s.object as u8]))
-    })?;
-    assert_eq!(peak.load(SeqCst), 3);
-    assert_eq!(calls.load(SeqCst), 9);
-    assert_eq!(*result, (0..9).collect::<Vec<_>>());
+    let mut bind = Load::new(&root, &new_scan_session(), &objects(9));
+    assert!(bind.next_read().is_none(), "nothing is known before the first step");
+    assert!(bind.step()?.is_none());
+    let slow = bind.next_read().unwrap();
+    let mut calls = 1;
+    loop {
+        // What is under way is not asked for again.
+        assert!(bind.step()?.is_none());
+        let Some(span) = bind.next_read() else { break };
+        assert_ne!(span, slow);
+        calls += 1;
+        bind.land(span, Ok(ByteBuffer::from(vec![span.object as u8])))?;
+    }
+    bind.land(slow, Ok(ByteBuffer::from(vec![slow.object as u8])))?;
+    assert_eq!(calls, 9);
+    assert_eq!(*bind.step()?.unwrap(), (0..9).collect::<Vec<_>>());
     Ok(())
 }
 
@@ -96,7 +90,7 @@ fn required_failures_keep_the_kind_source_and_cause() {
         (Ok(ByteBuffer::zeroed(1)), "short read"),
         (Err(vortex_err!("disk error")), "disk error"),
     ] {
-        let error = load_many(&root, &session, &files, 2, |_| reply.clone()).unwrap_err().to_string();
+        let error = Load::new(&root, &session, &files).run(|_| reply.clone()).unwrap_err().to_string();
         assert!(error.contains(expected) && error.contains("part-1"), "{error}");
     }
 }
@@ -106,7 +100,7 @@ fn empty_more_and_panics_are_named_failures() {
     let empty = Cell::<()>::read(vec![part(0, 0, 1)], |_| Ok(Step::More(vec![])));
     let panic = Cell::<()>::read(part(0, 0, 1), |_| panic!("parser"));
     for (root, kind) in [(empty, "named nothing"), (panic, "panicked")] {
-        let error = load_many(&root, &new_scan_session(), &objects(1), 1, |_| Ok(ByteBuffer::zeroed(1)))
+        let error = Load::new(&root, &new_scan_session(), &objects(1)).run(|_| Ok(ByteBuffer::zeroed(1)))
             .unwrap_err().to_string();
         assert!(error.contains(kind) && error.contains("part-0"), "{error}");
     }
@@ -123,8 +117,8 @@ fn more_can_use_another_revision_but_cannot_read_an_unknown_source() -> VortexRe
     });
     let session = new_scan_session();
     let read = |s: Span| Ok(ByteBuffer::from(vec![s.object as u8]));
-    assert_eq!(*load_many(&root, &session, &files, 2, read)?, (0, 1));
-    let error = load_many(&root, &session, &files[..1], 2, read).unwrap_err().to_string();
+    assert_eq!(*Load::new(&root, &session, &files).run(read)?, (0, 1));
+    let error = Load::new(&root, &session, &files[..1]).run(read).unwrap_err().to_string();
     assert!(error.contains("unknown object 1"), "{error}");
     Ok(())
 }

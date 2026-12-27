@@ -15,7 +15,7 @@ use planning::{selected,covering};
 use pages::page_at;
 pub(crate) use pages::Arrived;
 use arc_swap::ArcSwapOption;
-use scandal_next_core::{Bank,Worker};
+use scandal_next_core::Worker;
 use scandal_next_core::seam::Failure;
 use crate::plan::{ColumnPlan,Span};
 use parking_lot::Mutex;
@@ -53,16 +53,16 @@ impl Lattice {
         config.workers = workers;
         if let Some((memory,reads)) = budget { config.memory = memory; config.reads = reads; }
         config.objects = self.sources.clone();
-        let objects = config.objects.clone();
-        config.bank = Some(crate::scan::Bank::new(config.memory,config.reads,move |jobs| {
-            for job in jobs {
-                let name = job.name();
-                let object = objects.iter().position(|o| o.name==name.object && o.revision==name.revision).unwrap();
-                let bytes = read(Span { object:object as _,offset:job.span().bytes.start,len:job.span().len().try_into().unwrap() });
-                job.take(0).complete(Ok(Bytes(bytes)),0);
-            }
-        }));
-        Ok(self.drive(config,false,true,ring)?.0.into_iter().collect())
+        let (seats,outside) = self.drive(config,false,ring)?;
+        let read = Arc::new(read);
+        Ok(seats.into_iter().map(|(_,mut step)| {
+            let (outside,read) = (outside.clone(),read.clone());
+            Box::new(move |now:&dyn Fn()->u64| {
+                let progress = step(now);
+                while let Some(flight) = outside.next_read(now()) { let bytes = read(flight.span()); flight.land(now(),Ok(bytes)) }
+                progress
+            }) as Box<device::Drive>
+        }).collect())
     }
 }
 

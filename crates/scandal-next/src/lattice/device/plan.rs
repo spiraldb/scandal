@@ -50,14 +50,14 @@ impl Scope {
     }
 
     // A held input uses the names of its declaration, even if a file shadows them.
-    pub(super) fn offer(&self,queue:&Wants,(mut args,page):(Args,u64)) {
+    pub(super) fn offer(&self,device:&Device,g:usize,(mut args,page):(Args,u64)) {
         if let Some(parent) = &self.above && !self.names.same(&parent.names) {
             let keys = parent.keys.lock();
             let inherited = args.extract_if(..,|(s,slot)| keys.get(s).is_some_and(|k|k.as_ptr()==Arc::as_ptr(slot))).collect();
             drop(keys);
-            io::offer(queue,&parent.names,(inherited,page));
+            device.offer(g,&parent.names,(inherited,page));
         }
-        io::offer(queue,&self.names,(args,page));
+        device.offer(g,&self.names,(args,page));
     }
 
     /// The part that nobody lends: a span can end in bytes that came with a node.
@@ -118,11 +118,11 @@ pub(super) type Tables = Vec<(Range<u64>, Vec<(usize, Arc<ZoneTable>)>)>;
 impl Lattice {
     /// The files, or the groups of the only one, with their addresses and where they stand in the
     /// order of visits. A heap takes those with the best known keys first.
-    pub(super) fn enter(&mut self,ordered:bool,named:bool,scope:&mut Scope,catalog:&mut crate::condition::Facts) -> VortexResult<Vec<Group>> {
+    pub(super) fn enter(&mut self,ordered:bool,scope:&mut Scope,catalog:&mut crate::condition::Facts) -> VortexResult<Vec<Group>> {
         let mut keys = None;
         // A catalog over one file or directory adds no rows of its own.
         while let Shape::Concat { row_ends,.. } = self.plan.shape() {
-            if named { scope.names.add(self.plan.objects().iter().cloned()) }
+            scope.names.add(self.plan.objects().iter().cloned());
             scope.hold(self.plan.held().to_vec());
             let tested = |i:&usize|self.query.conditions.iter().any(|c|c.input.columns.contains(i));
             for column in (0..self.query.columns.len()).filter(tested).map(|i|&self.query.columns[i]) {
@@ -149,7 +149,7 @@ impl Lattice {
             for node in nodes.iter() {
                 match node.shape() {
                     Shape::Concat { row_ends,.. } if !node.is_dense() => {
-                        if named { scope.names.add(node.objects().iter().cloned()) }
+                        scope.names.add(node.objects().iter().cloned());
                         scope.hold(node.held().to_vec());
                         for (i,end) in row_ends.iter().enumerate() { ends.push(start+end); files.push((node.clone(),Some(i))) }
                     }
@@ -300,22 +300,18 @@ impl Lattice {
     }
 }
 #[derive(Clone,Default)]
-pub struct Sources(pub(crate) Option<Arc<rustc_hash::FxHashMap<u32,Object>>>);
+pub struct Sources(pub(crate) Option<Arc<rustc_hash::FxHashMap<u32,Arc<Object>>>>);
 
 impl Sources {
     pub(crate) fn add(&mut self, objects:impl IntoIterator<Item=(u32,Object)>) {
         let mut objects = objects.into_iter().peekable();
-        if self.0.is_none() || objects.peek().is_some() {
-            Arc::make_mut(self.0.get_or_insert_with(Default::default)).extend(objects);
+        if objects.peek().is_some() {
+            Arc::make_mut(self.0.get_or_insert_with(Default::default)).extend(objects.map(|(n,o)|(n,Arc::new(o))));
         }
     }
 
 
-    pub(crate) fn object(&self, n:u32) -> Option<&Object> { self.0.as_ref()?.get(&n) }
-
-    pub(crate) fn number(&self, name:scandal_next_core::seam::Name<'_>) -> Option<u32> {
-        self.0.as_ref()?.iter().find(|(_,o)| o.name == name.object && o.revision == name.revision).map(|(n,_)| *n)
-    }
+    pub(crate) fn object(&self, n:u32) -> Option<&Arc<Object>> { self.0.as_ref()?.get(&n) }
 
     pub(crate) fn same(&self, other:&Self) -> bool {
         match (&self.0,&other.0) { (Some(a),Some(b)) => Arc::ptr_eq(a,b), (None,None) => true, _ => false }

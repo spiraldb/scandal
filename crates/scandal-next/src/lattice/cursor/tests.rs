@@ -1,6 +1,6 @@
 use super::*;
 use crate::condition::{Advice, Zone, InclusiveUpper};
-use crate::plan::{Plan, Children, Cell, Evidence, Span, Step};
+use crate::plan::{Plan, Children, Cell, Codec, Cuts, Evidence, Opening, Run, Span, Step};
 use crate::scan::{Query, Wanted};
 use crate::lattice::Engine;
 use crossbeam_queue::SegQueue;
@@ -96,11 +96,52 @@ pub(super) fn marked(flags:&[bool]) -> RowSet {
 }
 
 /// A column of any shape over the same values, each part with ends of its own.
+/// Leaves of one codec, which decodes consecutive ones in one call. A part is its first row.
+struct Joined { values:Vec<i64>, codes:bool, whole:bool }
+
+impl Codec for Joined {
+    type Inputs = Span;
+    type Opened = u32;
+    fn dtype(&self) -> DType { DType::Primitive(if self.codes { PType::U8 } else { PType::I64 },NonNullable) }
+    fn cuts(&self,_:u32,_:Option<&u32>) -> Cuts { if self.whole { Cuts::Whole } else { Cuts::Anywhere } }
+    fn open(&self,part:u32,_:&ByteBuffer) -> VortexResult<Opening<Self>> { Ok(Step::Ready(part,0)) }
+    fn decode(&self,run:Run<'_,u32>,_:&mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let rows = run.iter().flat_map(|p| {
+            let from = u64::from(*p.opened);
+            (from+p.rows.start..from+p.rows.end).enumerate().filter(|&(i,_)|p.mask.value(i)).map(|(_,row)|self.values[row as usize]).collect::<Vec<_>>()
+        });
+        Ok(if self.codes { PrimitiveArray::from_iter(rows.map(|v|v as u8)).into_array() } else { PrimitiveArray::from_iter(rows).into_array() })
+    }
+}
+
+/// One page of several leaves, or of several dictionaries over the same entries.
+fn joined(values:&[i64],pick:&mut dyn FnMut(u64)->u64) -> VortexResult<ColumnPlan> {
+    let codes = pick(2)==0;
+    let mut table = values.to_vec();
+    table.sort_unstable();
+    table.dedup();
+    let values = values.iter().map(|v|if codes { table.binary_search(v).unwrap() as i64 } else { *v }).collect::<Vec<_>>();
+    let mut span = || Span { object:0,offset:1+pick(1<<32),len:1 };
+    let entries = Arc::new(Plan::array(table.len() as u64,DType::Primitive(PType::I64,NonNullable),span(),
+        move |_|Ok(PrimitiveArray::from_iter(table.clone()).into_array())));
+    let n = values.len();
+    let spans:[_;3] = std::array::from_fn(|_|span());
+    let codec = Arc::new(Joined { values,codes,whole:pick(2)==0 });
+    let mut ends:Vec<_> = (0..2).map(|_|pick(n as u64) as usize).chain([0,n]).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    let parts = ends.windows(2).zip(spans).map(|(w,span)| {
+        let leaf = Arc::new(ColumnPlan::leaf((w[1]-w[0]) as u64,codec.leaf(w[0] as u32,span)));
+        Ok(if codes { Arc::new(ColumnPlan::dict(leaf,entries.clone())?) } else { leaf })
+    }).collect::<VortexResult<_>>()?;
+    ColumnPlan::concat(DType::Primitive(PType::I64,NonNullable),parts)
+}
+
 fn shape(values:Vec<Option<i64>>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u64)->u64) -> Arc<ColumnPlan> {
     let n = values.len() as u64;
     let spans:[_;2] = std::array::from_fn(|_|Span { object:0,offset:1+pick(1<<32),len:1 });
     let number = matches!(dtype,DType::Primitive(PType::I64,_));
-    let plan = match if depth==0 { 0 } else { pick(8) } {
+    let plan = match if depth==0 { 0 } else { pick(9) } {
         1 | 2 if n>1 => {
             let mut parts = vec![];
             let mut left = &values[..];
@@ -125,6 +166,7 @@ fn shape(values:Vec<Option<i64>>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u6
             let entries = Plan::array(table.len() as u64,dtype.as_nonnullable(),spans[0],move |_|Ok(PrimitiveArray::from_iter(table.clone()).into_array()));
             ColumnPlan::dict(shape(codes,&DType::Primitive(PType::U8,dtype.nullability()),depth-1,pick),Arc::new(entries))
         }
+        8 if n>0 && number && !dtype.is_nullable() => joined(&values.iter().map(|v|v.unwrap()).collect::<Vec<_>>(),pick),
         k @ (6 | 7) => {
             let [first,second] = spans;
             let inner = shape(values,dtype,depth-1,pick);

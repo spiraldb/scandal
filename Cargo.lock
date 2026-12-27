@@ -6689,13 +6689,13 @@ dependencies = [
  "datafusion-physical-expr-common 56.0.0",
  "futures",
  "libc",
+ "object_store 0.14.2",
  "parking_lot 0.12.5",
  "parquet",
  "rustix",
  "scandal",
  "scandal-datafusion",
  "scandal-next",
- "scandal-next-io",
  "scandal-next-parquet",
  "scandal-next-vortex",
  "scandal-tokio",
@@ -6770,14 +6770,6 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-session",
-]
-
-[[package]]
-name = "scandal-next-io"
-version = "0.1.0"
-dependencies = [
- "loom",
- "scandal-next-core",
 ]
 
 [[package]]

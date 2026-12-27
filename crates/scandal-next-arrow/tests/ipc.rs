@@ -44,7 +44,7 @@ fn run(column: arrow_array::ArrayRef) {
     let sources = vec![Object { name: b"file".to_vec(), revision: b"1".to_vec() }];
     let setup = image::Setup { sources, pick: Some(&mut |n| n-1), ..Default::default() };
     let result = image::scan(plan, scan, &session, setup, |name, s| {
-        assert_eq!((name.object, name.revision), (&b"file"[..], &b"1"[..]));
+        assert_eq!((name.name.as_slice(), name.revision.as_slice()), (&b"file"[..], &b"1"[..]));
         Ok(bytes[s.start as usize..s.end as usize].to_vec().into())
     }).unwrap();
     let mut out = vec![];

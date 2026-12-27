@@ -34,10 +34,10 @@ impl Records {
         #[cfg(any(test,feature="counters"))]
         if let Some(&(_,n,cut,ns)) = _seat.2.last() { self.sample(4,cut); self.sample(10,n); self.sample(11,ns) }
     }
-    pub(super) fn issue(&self,n:usize,bytes:u64,bridged:u64) -> u64 {
+    pub(super) fn issue(&self,bytes:u64,bridged:u64) {
         if bridged>0 { self.issued[2].fetch_add(bridged,Relaxed); }
         self.issued[1].fetch_add(bytes,Relaxed);
-        self.issued[0].fetch_add(n as u64,Relaxed)
+        self.issued[0].fetch_add(1,Relaxed);
     }
     pub(super) fn group(&self,n:usize,ns:u64) { self.sample(6,1); self.sample(7,n as u64); self.sample(8,ns) }
     pub(super) fn handoff(&self,ns:u64) { self.sample(9,ns) }

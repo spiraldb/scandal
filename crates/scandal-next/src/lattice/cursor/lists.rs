@@ -72,19 +72,19 @@ impl Arrived<'_> {
         for (i,name) in schema.names().iter().enumerate() {
             let wanted = below(&wanted.masks,&Field::Name(name.clone()));
             fields.push(if wanted.is_empty() { Some(unread(&schema.field_by_index(i).unwrap(),count)) }
-                else { self.chunk(&*plan.field(i)?,base,rows,&wanted.into(),ctx)? });
+                else { self.chunk(&plan.field(i)?,base,rows,&wanted.into(),ctx)? });
         }
         let Some(fields) = fields.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
         Ok(Some(StructArray::try_new(schema.names().clone(),fields,count as usize,Validity::NonNullable)?.into_array()))
     }
 
-    fn elements(&self,plan:&ColumnPlan,rows:&RowSet,wanted:Vec<FieldMask>,ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+    fn elements(&self,plan:&Arc<ColumnPlan>,rows:&RowSet,wanted:Vec<FieldMask>,ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
         if wanted.is_empty() { return Ok(Some(unread(plan.dtype(),rows.len()))) }
         self.chunk(plan,0,rows,&wanted.into(),ctx)
     }
 
     /// The flags hide what the offsets of a null list say.
-    pub(super) fn lists(&self,plan:&ColumnPlan,valid:Option<&ColumnPlan>,base:u64,rows:&RowSet,wanted:&Wanted<'_>,ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
+    pub(super) fn lists(&self,plan:&ColumnPlan,valid:Option<&Arc<ColumnPlan>>,base:u64,rows:&RowSet,wanted:&Wanted<'_>,ctx:&mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
         let Shape::List { offsets,elements,sizes } = plan.shape() else { unreachable!() };
         let own = rows.intersect(&RowSet::from_range(base..base+plan.rows())).shifted_back(base);
         let at = if sizes.is_some() { own.clone() } else { boundaries(&own).map_err(|e|vortex_err!("offsets: {e:?}"))? };

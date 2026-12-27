@@ -142,7 +142,7 @@ fn run_plan(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expres
             pick: if at_once { None } else { Some(&mut pick) }, ..Default::default() };
         counters::start(|| 0);
         let mut answer = image::scan(plan.clone(), query, session, setup, |name, span| {
-            assert_eq!(name.object, b"file");
+            assert_eq!(name.name.as_slice(), b"file");
             landed.push(span.clone());
             Ok(ByteBuffer::from(file.slice(span.start as usize..span.end as usize)))
         })?;

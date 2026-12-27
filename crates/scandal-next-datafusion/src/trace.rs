@@ -1,26 +1,25 @@
 //! What the experiment of docs/next/duel.md needs to see of the host, for either engine alike.
 //! Nothing is kept unless [`start`] was called.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Instant;
 
 use crossbeam_queue::SegQueue;
 
-use crate::device::desk;
-
 static ON: AtomicBool = AtomicBool::new(false);
-static DELAY: AtomicU64 = AtomicU64::new(0);
 static LANES: SegQueue<Vec<Event>> = SegQueue::new();
 static READS: SegQueue<(u64,u64,usize)> = SegQueue::new();
 static NOTIFIED: SegQueue<u64> = SegQueue::new();
 
-/// Nanoseconds on the clock of the device.
-pub fn now() -> u64 { desk().now() }
-
-/// Every read from a file takes this much longer, and none is answered from the page cache.
-pub fn delay_reads(ns: u64) { DELAY.store(ns, Relaxed) }
+/// The clock of every scan: nanoseconds since the first look at it.
+pub fn now() -> u64 {
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(STARTED.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Did { Work, Output, Look, Read, Sleep }
+pub enum Did { Work, Output, Look, Sleep }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Event { pub did: Did, pub from: u64, pub to: u64, pub why: &'static str }
@@ -44,15 +43,13 @@ pub(crate) fn is_on() -> bool { ON.load(Relaxed) }
 pub(crate) fn lane(events: Vec<Event>) { if !events.is_empty() { LANES.push(events) } }
 pub(crate) fn notified() { if is_on() { let at = now(); NOTIFIED.push(at) } }
 
-/// Whether the page cache may answer.
-pub(crate) fn is_near() -> bool { DELAY.load(Relaxed) == 0 }
+/// A read of so many bytes that began `from` has ended.
+pub(crate) fn landed(from: u64, len: usize) { if is_on() { READS.push((from, now(), len)) } }
 
 pub(crate) fn read<T>(len: usize, read: impl FnOnce() -> T) -> T {
-    let (on, delay) = (is_on(), DELAY.load(Relaxed));
-    let from = if on { now() } else { 0 };
-    if delay > 0 { std::thread::sleep(std::time::Duration::from_nanos(delay)) }
+    let from = if is_on() { now() } else { 0 };
     let value = read();
-    if on { let to = now(); READS.push((from, to, len)) }
+    landed(from, len);
     value
 }
 

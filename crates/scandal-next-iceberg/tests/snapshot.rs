@@ -100,7 +100,7 @@ fn by_name(table: &Table, filter: Option<Expression>, project: bool) -> VortexRe
     };
     let mut reads = vec![0; table.objects.len()];
     let answer = image::scan(plan, query, &session, Default::default(), |name, span| {
-        let id: usize = std::str::from_utf8(name.object).unwrap().parse().unwrap();
+        let id: usize = std::str::from_utf8(name.name.as_slice()).unwrap().parse().unwrap();
         reads[id] += 1;
         Ok(ByteBuffer::copy_from(&table.objects[id][span.start as usize..span.end as usize]))
     })?;

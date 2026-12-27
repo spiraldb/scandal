@@ -213,9 +213,13 @@ fn every_worker_gets_the_first_failure_for_ever() {
 
     let scan = open(flat(0, 1000, [100; 3], false), Setup { workers: 2, ..Default::default() });
     scan.until_idle();
-    drop(scan.reads(8));
-    while scan.step().is_ok() {}
-    fails(&scan, "was dropped");
+    // Whatever the host lets go of can be read again.
+    let spans = |reads: &[Read]| reads.iter().map(Read::span).collect::<Vec<_>>();
+    let first = spans(&scan.reads(8));
+    let again = scan.reads(8);
+    assert_eq!(spans(&again), first);
+    again.into_iter().for_each(|read| scan.serve(read));
+    same(run(&scan), expect(1000, &[0, 1, 2], |_| true));
 }
 
 /// It may fail to convert the last batch when the scan is done with it.

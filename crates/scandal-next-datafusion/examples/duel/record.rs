@@ -101,7 +101,7 @@ impl Reader<'_> {
             for need in &wave {
                 match need {
                     Need::Bytes(span) => {
-                        inputs.push(Input::Bytes(self.files.read(*span)?));
+                        inputs.push(Input::Bytes(self.files.read_blocking(*span)?));
                         spans.push((span.object, span.offset, u64::from(span.len)));
                     }
                     Need::Value(cell) => {

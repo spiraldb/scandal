@@ -1,17 +1,16 @@
 //! One bind-time value, read before there is a scan: the footer of a file or the listing of a table.
-//! It asks for the whole dependency graph at once, joins adjacent bytes, and refills the free read
-//! slots as replies arrive.
+//! A host steps it, asks for each read when it can start one, and hands over what lands. Nothing
+//! here waits or runs on its own.
 
-use std::cell::RefCell;
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, mpsc};
-use std::thread;
+use std::sync::Arc;
 
 use rustc_hash::FxHashSet;
 use vortex_array::ExecutionCtx;
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
 use super::Object;
@@ -21,68 +20,19 @@ use crate::plan::{AnyCell, Cell, Need, Span, Value};
 #[cfg(test)]
 mod tests;
 
-type Reply = (Span, VortexResult<ByteBuffer>);
-
-/// Load an individual cell with a synchronous reader of numbered spans.
+/// Load an individual cell with a synchronous reader of numbered spans, one read at a time.
 pub fn load<T: Send + Sync + 'static>(
-    root: &Cell<T>, session: &VortexSession, mut read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
+    root: &Cell<T>, session: &VortexSession, read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
 ) -> VortexResult<Arc<T>> {
-    Bind::new(root.erase(), None).run(session, 1, |spans| Ok(spans.into_iter().map(|span| fetch(span, &mut read)).collect()))
+    Load::new(root, session, &[]).run(read)
 }
 
-/// Open a table over the host's pinned objects. The host supplies the number
-/// of simultaneous blocking reads it accepts. All calls end inside this bind.
-pub fn load_many<T: Send + Sync + 'static>(
-    root: &Cell<T>, session: &VortexSession, objects: &[Object], slots: usize,
-    read: impl Fn(Span) -> VortexResult<ByteBuffer> + Sync,
-) -> VortexResult<Arc<T>> {
-    vortex_ensure!(slots > 0, "bind needs a read slot");
-    let bind = Bind::new(root.erase(), Some(objects));
-    thread::scope(|scope| {
-        let (send, replies) = mpsc::channel();
-        let mut idle = Vec::new();
-        let mut workers = Vec::<mpsc::Sender<Span>>::new();
-        bind.run(session, slots, |spans| {
-            // A single outstanding read needs no helper thread.
-            if workers.len() == idle.len() && spans.len() == 1 {
-                return Ok(spans.into_iter().map(|span| fetch(span, &read)).collect())
-            }
-            for span in spans {
-                let worker = match idle.pop() {
-                    Some(worker) => worker,
-                    None => {
-                        let id = workers.len();
-                        let (tx, rx) = mpsc::channel();
-                        let (read, send) = (&read, send.clone());
-                        thread::Builder::new().spawn_scoped(scope, move || {
-                            while let Ok(span) = rx.recv() {
-                                if send.send((id, fetch(span, read))).is_err() { break }
-                            }
-                        })?;
-                        workers.push(tx);
-                        id
-                    }
-                };
-                workers[worker].send(span).map_err(|_| vortex_err!("bind reader left"))?;
-            }
-            let first = replies.recv().map_err(|_| vortex_err!("bind readers left"))?;
-            Ok(std::iter::once(first).chain(replies.try_iter()).map(|(worker, reply)| {
-                idle.push(worker);
-                reply
-            }).collect())
-        })
-    })
+/// A value on its way, with every cell that it needs.
+pub struct Load<T> {
+    cells: Vec<Arc<dyn AnyCell>>, objects: Vec<Object>, ctx: ExecutionCtx, landed: Landed, made: Vec<(Arc<dyn AnyCell>, Value)>,
+    /// What the last step lacked, and what the host reads now.
+    wanted: Vec<Span>, flying: Vec<Span>, value: PhantomData<fn() -> T>,
 }
-
-fn fetch(span: Span, read: impl FnOnce(Span) -> VortexResult<ByteBuffer>) -> Reply {
-    let result = catch_unwind(AssertUnwindSafe(|| read(span))).unwrap_or_else(|_| Err(vortex_err!("reader panicked")));
-    (span, result.and_then(|bytes| {
-        vortex_ensure!(bytes.len() == span.len as usize, "short read of {} bytes", bytes.len());
-        Ok(bytes)
-    }))
-}
-
-struct Bind<'a> { cells: Vec<Arc<dyn AnyCell>>, objects: Option<&'a [Object]> }
 
 /// What has landed, without overlaps.
 #[derive(Default)]
@@ -125,8 +75,9 @@ fn union(mut missing: Vec<Span>, known: &[Span]) -> Vec<Span> {
     out
 }
 
-impl<'a> Bind<'a> {
-    fn new(root: Arc<dyn AnyCell>, objects: Option<&'a [Object]>) -> Self {
+impl<T: Send + Sync + 'static> Load<T> {
+    /// `objects` are those that the spans count. Without any, spans are not checked and errors name none.
+    pub fn new(root: &Cell<T>, session: &VortexSession, objects: &[Object]) -> Self {
         // Children first, so that a failure is the failure of the cell that made it.
         fn visit(cell: Arc<dyn AnyCell>, seen: &mut FxHashSet<usize>, cells: &mut Vec<Arc<dyn AnyCell>>) {
             if !seen.insert(Arc::as_ptr(&cell).cast::<()>() as usize) { return }
@@ -136,45 +87,65 @@ impl<'a> Bind<'a> {
             cells.push(cell);
         }
         let mut cells = vec![];
-        visit(root, &mut FxHashSet::default(), &mut cells);
-        Self { cells, objects }
-    }
-
-    fn name(&self, object: Option<u32>) -> String {
-        object.and_then(|i| self.objects?.get(i as usize)).map_or_else(|| "bind".into(), |o| String::from_utf8_lossy(&o.name).into_owned())
-    }
-
-    fn run<T: Send + Sync + 'static>(
-        &self, session: &VortexSession, slots: usize, mut exchange: impl FnMut(Vec<Span>) -> VortexResult<Vec<Reply>>,
-    ) -> VortexResult<Arc<T>> {
-        let ctx = ExecutionCtx::new(session.clone());
-        let landed = RefCell::new(Landed::default());
-        let read = |span| landed.borrow().get(span);
-        let scope = Default::default();
-        let seen = Arrived::new(&read, &ctx, &scope);
-        let mut flying = Vec::<Span>::new();
-        loop {
-            let mut root: Option<Value> = None;
-            let mut missing = vec![];
-            for cell in &self.cells {
-                let object = cell.inputs().iter().find_map(|need| match need { Need::Bytes(span) => Some(span.object), Need::Value(_) => None });
-                root = catch_unwind(AssertUnwindSafe(|| seen.value(cell))).unwrap_or_else(|_| Err(vortex_err!("a parser panicked")))
-                    .map_err(|e| vortex_err!("{}: {e}", self.name(object)))?;
-                missing.extend(seen.missing.take());
-            }
-            if let Some(value) = root { return value.downcast().map_err(|_| vortex_err!("wrong bind result type")) }
-            if let Some(objects) = self.objects && let Some(span) = missing.iter().find(|span| span.object as usize >= objects.len()) {
-                vortex_bail!("unknown object {}", span.object)
-            }
-            let known: Vec<_> = landed.borrow().0.iter().map(|(span, _)| *span).chain(flying.iter().copied()).collect();
-            let mut wave = union(missing, &known);
-            wave.truncate(slots - flying.len());
-            flying.extend(&wave);
-            for (span, result) in exchange(wave)? {
-                flying.retain(|s| *s != span);
-                let bytes = result.map_err(|e| vortex_err!("{} {span:?}: {e}", self.name(Some(span.object))))?;
-                landed.borrow_mut().0.push((span, bytes));
-            }
+        visit(root.erase(), &mut FxHashSet::default(), &mut cells);
+        Self {
+            cells, objects: objects.to_vec(), ctx: ExecutionCtx::new(session.clone()), landed: Landed::default(), made: vec![],
+            wanted: vec![], flying: vec![], value: PhantomData,
         }
+    }
+
+    /// Parses what has landed. Without a value there is a read to ask for or one to wait for.
+    pub fn step(&mut self) -> VortexResult<Option<Arc<T>>> {
+        let (landed, mut root, mut missing) = (&self.landed, None, vec![]);
+        let read = |span| landed.get(span);
+        let scope = Default::default();
+        let seen = Arrived::new(&read, &self.ctx, &scope);
+        *seen.cells.borrow_mut() = std::mem::take(&mut self.made);
+        for cell in &self.cells {
+            root = catch_unwind(AssertUnwindSafe(|| seen.value(cell))).unwrap_or_else(|_| Err(vortex_err!("a parser panicked"))).map_err(|e| {
+                let object = cell.inputs().iter().find_map(|need| match need { Need::Bytes(span) => Some(span.object), Need::Value(_) => None });
+                self.named(object, "", e)
+            })?;
+            missing.extend(seen.missing.take());
+        }
+        self.made = seen.cells.take();
+        if let Some(value) = root { return value.downcast().map(Some).map_err(|_| vortex_err!("wrong bind result type")) }
+        if !self.objects.is_empty() && let Some(span) = missing.iter().find(|span| span.object as usize >= self.objects.len()) {
+            vortex_bail!("unknown object {}", span.object)
+        }
+        let known: Vec<_> = self.landed.0.iter().map(|(span, _)| *span).chain(self.flying.iter().copied()).collect();
+        self.wanted = union(missing, &known);
+        self.wanted.reverse();
+        Ok(None)
+    }
+
+    /// The next read, for a host that can start one now.
+    pub fn next_read(&mut self) -> Option<Span> {
+        let span = self.wanted.pop()?;
+        self.flying.push(span);
+        Some(span)
+    }
+
+    /// The host has done a read that it was given.
+    pub fn land(&mut self, span: Span, result: VortexResult<ByteBuffer>) -> VortexResult<()> {
+        self.flying.retain(|s| *s != span);
+        let bytes = result.and_then(|bytes| {
+            if bytes.len() == span.len as usize { Ok(bytes) } else { Err(vortex_err!("short read of {} bytes", bytes.len())) }
+        }).map_err(|e| self.named(Some(span.object), &format!(" {span:?}"), e))?;
+        self.landed.0.push((span, bytes));
+        Ok(())
+    }
+
+    /// To the end on this thread, for a host that reads where it stands.
+    pub fn run(mut self, mut read: impl FnMut(Span) -> VortexResult<ByteBuffer>) -> VortexResult<Arc<T>> {
+        loop {
+            if let Some(value) = self.step()? { return Ok(value) }
+            while let Some(span) = self.next_read() { self.land(span, read(span))? }
+        }
+    }
+
+    fn named(&self, object: Option<u32>, place: &str, e: VortexError) -> VortexError {
+        let name = object.and_then(|i| self.objects.get(i as usize)).map_or_else(|| "bind".into(), |o| String::from_utf8_lossy(&o.name).into_owned());
+        vortex_err!("{name}{place}: {e}")
     }
 }

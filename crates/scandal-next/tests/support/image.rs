@@ -5,9 +5,8 @@ use std::sync::Arc;
 
 use scandal::plan::{AggRequest, Emit};
 use scandal_next::plan::Plan;
-use scandal_next::scan::{Bank, Batch, Config, Engine, LinkEstimate, Progress, Query, Scan, TopK, Wanted};
-use scandal_next::seam::core::Name;
-use scandal_next::seam::{Bytes, Object};
+use scandal_next::scan::{Batch, Config, Engine, LinkEstimate, Progress, Query, Scan, TopK, Wanted};
+use scandal_next::seam::Object;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -38,17 +37,16 @@ pub struct Answer { pub batches: Vec<Batch>, pub reads: u64, pub bytes: u64 }
 
 pub fn scan(
     plan: Arc<Plan>, query: Query, session: &VortexSession, mut setup: Setup<'_>,
-    mut fetch: impl FnMut(Name<'_>, Range<u64>) -> VortexResult<ByteBuffer>,
+    mut fetch: impl FnMut(&Object, Range<u64>) -> VortexResult<ByteBuffer>,
 ) -> VortexResult<Answer> {
-    let (send, reads) = std::sync::mpsc::channel();
     let mut config = Config::new(session.clone());
     config.engine = Engine::Cursor;
+    config.reads = 128;
     config.workers = setup.workers.max(1);
     if setup.batch > 0 { config.batch_rows = setup.batch }
     config.top_k = setup.top_k;
     if let Some(link) = setup.link { config.link = link }
     config.objects = std::mem::take(&mut setup.sources);
-    config.bank = Some(Bank::new(1 << 30, 128, move |packet| { let _ = send.send(packet); }));
     let workers = config.workers;
     let scan = Scan::open(plan, query, config)?;
     let mut workers: Vec<_> = (0..workers).map(|_| scan.worker()).collect();
@@ -66,16 +64,18 @@ pub fn scan(
                 Progress::Continue => moved = true,
                 Progress::Idle => {}
                 Progress::Done => done += 1,
-                Progress::Reads(_) => unreachable!("a scan with a bank hands out no reads"),
+                Progress::Reads(_) => unreachable!("step asked for no reads"),
             }
-            flying.extend(reads.try_iter().flatten());
+            flying.extend(std::iter::from_fn(||scan.next_read(0)));
             while !flying.is_empty() {
                 let next = match &mut setup.pick { Some(pick) => pick(flying.len()), None => 0 };
-                let read = flying.swap_remove(next).take(0);
-                let span = read.span().bytes.clone();
+                let read = flying.swap_remove(next);
+                let s = read.span();
+                let span = s.offset..s.offset+u64::from(s.len);
                 (answer.reads, answer.bytes) = (answer.reads + 1, answer.bytes + (span.end - span.start));
-                let bytes = fetch(read.name(), span).map(Bytes);
-                read.complete(bytes, 0);
+                let o = read.object().expect("named file");
+                let bytes = fetch(o,span);
+                read.complete(0, bytes);
                 moved = true;
                 // The others land after more steps, if the test chooses the order.
                 if setup.pick.is_some() { break }
@@ -96,7 +96,7 @@ pub fn reduce(plan: Arc<Plan>, session: &VortexSession, files: &[impl AsRef<[u8]
     let mut reads = vec![0; files.len()];
     let setup = Setup { sources: sources.clone(), pick: Some(&mut |n| n - 1), ..Default::default() };
     let out = scan(plan, query, session, setup, |name, span| {
-        let i = sources.iter().position(|o| o.name == name.object && o.revision == name.revision)
+        let i = sources.iter().position(|o| o == name)
             .expect("object outside the test snapshot");
         reads[i] += 1;
         Ok(ByteBuffer::copy_from(&files[i].as_ref()[span.start as usize..span.end as usize]))

@@ -101,6 +101,8 @@ pub struct Flight {
     pub at: u64,
     pub span: Span,
     members: Vec<Member>,
+    /// What [`Slot::issued`] said of each.
+    late: Vec<bool>,
     /// Alive for as long as their bytes are on the way. Those take up the link whether anybody still
     /// wants them or not, and whoever asks for a shared value next should not have to read it again.
     _slots: Vec<Arc<Slot>>,
@@ -293,12 +295,36 @@ impl Reads {
             // Before the runs leave the queue, or it would look as if nothing were on its way.
             self.flights.fetch_add(1, SeqCst);
             let members: Vec<_> = runs.into_iter().flat_map(|id| self.unqueue(inner, id).members).collect();
-            for (member, slot) in members.iter().zip(&slots) {
-                slot.issued(member.span);
-            }
-            flights.push(Flight { at, span, members, _slots: slots, issued: now });
+            let late = members.iter().zip(&slots).map(|(member, slot)| slot.issued(member.span)).collect();
+            flights.push(Flight { at, span, members, late, _slots: slots, issued: now });
         }
         flights
+    }
+
+    /// A read that was not done. What a slot still waits for is queued again. The caller then calls
+    /// [`Self::settled`].
+    pub fn back(&self, flight: Flight) {
+        let mut tally = Tally::default();
+        let left: Vec<_> = flight.members.into_iter().zip(flight.late).filter_map(|(member, late)| {
+            if !member.slot.upgrade()?.back(member.span, late, &mut tally) { return None }
+            let urgency = member.urgency().unwrap_or(Urgency { class: Class::Speculative, at: flight.at });
+            Some((member, urgency))
+        }).collect();
+        self.count(tally);
+        let mut inner = lock(&self.inner, Operation::Register);
+        if !inner.closed {
+            join(left).into_iter().for_each(|run| self.queue(&mut inner, run));
+        }
+    }
+
+    /// Reads that a host could have now, at most as many as `reads` leave room for. Without
+    /// `optional` only if the first is required.
+    pub fn more(&self, reads: usize, optional: bool) -> usize {
+        let queued = self.queued.load(SeqCst);
+        let more = queued.min(reads.saturating_sub(self.flights.load(SeqCst)));
+        if more == 0 || optional { return more }
+        let required = lock(&self.inner, Operation::Other).queue.first().is_some_and(|(urgency, _)| urgency.class == Class::Required);
+        if required { more } else { 0 }
     }
 
     /// Queues again what is still wanted of a run.

@@ -46,7 +46,6 @@ impl Query {
     }
 
     /// What tells this query from every other that runs now.
-    pub(super) fn key(self) -> (u64, u64) { (self.connection, self.active) }
 
     pub(super) fn validate(self, context: cpp::duckdb_client_context) -> VortexResult<()> {
         if Some(self) != Self::current(context) {

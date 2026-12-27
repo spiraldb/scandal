@@ -124,6 +124,9 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         }
     }
 
+    /// One seat can do what no operation says, such as fill the room that a read left.
+    pub fn nudge(&self) { self.wake(false) }
+
     /// The host checks the same first cause before handing over queued output.
     pub fn failure(&self) -> Option<&Failure<K>> {
         // Only the winner of close publishes a result. A concurrent failure
@@ -165,8 +168,8 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         }
     }
 
-    /// Whether anybody still waits for what a queued read would bring.
-    pub(super) fn ended(&self) -> bool { self.end.load(Acquire) != 0 }
+    /// Whether it finished or was cancelled. Nobody wants a read any more.
+    pub fn ended(&self) -> bool { self.end.load(Acquire) != 0 }
 
     /// Of a scan that has finished there is nothing left to cancel.
     pub fn cancel(&self) {
@@ -246,3 +249,7 @@ mod tests;
 
 mod reads;
 pub use reads::{Await,Input};
+mod ask;
+pub use ask::Ask;
+mod memory;
+pub use memory::Memory;

@@ -1,11 +1,19 @@
-//! One worker sorts the complete offers, including all the columns of
-//! the last stretch, before it spends the next free device slots.
+//! What is wanted stays as it was asked for until the host can start a read. Only then are
+//! neighbours joined, across all the columns of the last stretch, and one read is formed.
 use super::*;
-use scandal_next_core::seam::Name;
+use scandal_next_core::seam::Buffer;
+use std::collections::BTreeMap;
+use std::sync::Weak;
 
 pub(super) type Args = Vec<(Span, Input<Bytes>)>;
-/// What an offer lacks, the size of its page, and the objects that its spans number.
-pub(super) type Wants = (SegQueue<(Args,u64,Sources)>,AtomicU64);
+
+/// Every want by place. The bytes and the offers can be read without the lock.
+#[derive(Default)]
+pub(super) struct Wants { queue:Mutex<Queue>, pub bytes:AtomicU64, pub offers:AtomicUsize }
+/// The pieces, and the largest page or piece among those that came since it was last empty.
+type Queue = (BTreeMap<(Span,Option<Arc<Object>>),Vec<Piece>>,u64);
+/// The first row of the group that wants it, and where it lands.
+type Piece = (u64,Input<Bytes>);
 
 pub(super) fn fetch(after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:&mut (Args,u64), op:Option<Op>, i:usize, args:&Args) {
     let inputs:Vec<_> = args.iter().map(|(_,cell)| cell.clone()).collect();
@@ -25,93 +33,143 @@ pub(super) fn bytes(args:&Args, span:Span) -> Option<ByteBuffer> {
     args.iter().find(|(s,_)| *s==span)?.1.value.get().map(|b|b.0.clone())
 }
 
-pub(super) fn offer(queue:&Wants,names:&Sources,(args,page):(Args,u64)) {
-    if args.is_empty() { return }
-    let mut names = names.clone();
-    if names.0.is_none() { for (s,_) in &args {
-        // What nobody lists goes by its number.
-        names.add([(s.object,Object { name:s.object.to_le_bytes().to_vec(),revision:vec![] })]) }
+/// One read under way. The host has it, and only it can settle it.
+pub(crate) struct Flight { device:Weak<Device>, pieces:Vec<(Span,Piece)>, span:Span, pub object:Option<Arc<Object>>, start:u64 }
+
+impl Flight {
+    pub fn span(&self) -> Span { self.span }
+
+    pub fn land(self,now:u64,result:VortexResult<ByteBuffer>) {
+        // Of a scan that has ended nothing is left but the bytes.
+        let Some(d) = self.device.upgrade() else { return };
+        let Self { pieces,span,start,.. } = self;
+        let n = u64::from(span.len);
+        let result = result.and_then(|b| if b.len() as u64==n { Ok(b) } else { Err(vortex_err!("read of {span:?} returned {} bytes",b.len())) });
+        let bytes = match result { Ok(b) => Bytes(b), Err(e) => { d.scan.fail(Failure::Format(e)); return d.settle(n) } };
+        d.link.land(n,start,start,now);
+        for (s,(_,slot)) in pieces {
+            let at = (s.offset-span.offset) as usize;
+            slot.land(bytes.slice(at..at+s.len as usize),|resume| resume());
+        }
+        d.settle(n)
     }
-    queue.1.fetch_add(args.iter().map(|(s,_)|u64::from(s.len)).sum(),Relaxed);
-    queue.0.push((args,page,names));
+
+    /// The host let go of it. What it was to bring is wanted again.
+    pub fn back(self) {
+        let Some(d) = self.device.upgrade() else { return };
+        d.wants.add(self.pieces,0,|_|self.object.clone());
+        d.settle(u64::from(self.span.len))
+    }
+}
+
+impl Wants {
+    fn add(&self,args:Vec<(Span,Piece)>,page:u64,name:impl Fn(u32)->Option<Arc<Object>>) {
+        let mut queue = self.queue.lock();
+        self.bytes.fetch_add(args.iter().map(|(s,_)|u64::from(s.len)).sum(),AcqRel);
+        self.offers.fetch_add(1,AcqRel);
+        queue.1 = args.iter().map(|(s,_)|u64::from(s.len)).max().unwrap_or(0).max(page).max(queue.1);
+        for (span,piece) in args { queue.0.entry((span,name(span.object))).or_default().push(piece) }
+    }
 }
 
 impl Device {
-    /// One ready piece per consumer, one wave being read and one queued
-    /// for refill. A smaller target never revokes reads.
-    pub(super) fn slots(&self) -> usize {
-        self.readers.as_ref().map_or(self.capacity, |depth|
-            self.capacity.min(self.workers.saturating_add(depth.load(Relaxed).saturating_mul(2))))
+    pub(super) fn offer(&self,g:usize,names:&Sources,(args,page):(Args,u64)) {
+        if args.is_empty() { return }
+        if names.0.is_some() && let Some((span,_)) = args.iter().find(|(s,_)|names.object(s.object).is_none()) {
+            self.scan.fail(Failure::Format(vortex_err!("object {} is listed by no node",span.object)));
+            return
+        }
+        let base = self.groups[g].2;
+        self.stuck.store(false,Release);
+        self.wants.add(args.into_iter().map(|(s,slot)|(s,(base,slot))).collect(),page,|i|names.object(i).cloned());
+        self.changed()
     }
 
-    pub(super) fn issue(&self,now:u64) -> bool {
-        let slots = self.slots();
-        let Self { wait_slot:parked,wants,flying,link,busy,outstanding,scan,records,notify,.. } = self;
-        if parked.load(Acquire) || wants.0.is_empty() || flying.load(Acquire)>=slots || busy.swap(true,AcqRel) { return false }
-        let free = slots.saturating_sub(flying.load(Acquire));
-        let mut page = 0;
-        let mut names:Vec<Sources> = vec![];
-        let mut all:Vec<_> = (0..wants.0.len()).map_while(|_|wants.0.pop()).flat_map(|(args,n,listed)| {
-            page = page.max(n);
-            let i = names.iter().position(|l|l.same(&listed)).unwrap_or(names.len());
-            if i==names.len() { names.push(listed) }
-            args.into_iter().map(move |(s,slot)|(i,s,slot))
-        }).collect();
-        all.sort_unstable_by_key(|p| (p.1,p.0));
-        let volume:u64 = all.iter().map(|(_,s,_)|u64::from(s.len)).sum();
-        let trip = link.estimate().round_trip_bytes();
-        // An indivisible page also sets a lower bound on a slot.
-        let biggest = all.iter().map(|(_,s,_)|u64::from(s.len)).max().unwrap_or(0);
-        let flight = volume + outstanding.load(Acquire);
-        // Spread the bytes over the readers that can run together.
-        // Queued replacements and ready CPU work add no transfer lanes.
-        let lanes = self.readers.as_ref().map_or(slots, |n| n.load(Relaxed).clamp(1, slots));
-        let share = flight.max(trip).div_ceil(lanes as u64).max(biggest).max(page);
-        let mut jobs:Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
-        // Only the prefix accepted by the bank counts toward physical work.
-        let mut bridged = Vec::new();
-        let mut rest:Vec<Args> = vec![vec![];names.len()];
-        for (i,span,slot) in all {
-            let Some(object) = names[i].object(span.object) else {
-                scan.fail(Failure::Format(vortex_err!("object {} is listed by no node",span.object)));
-                busy.store(false,Release);
-                return true
-            };
-            let name = Name { object:&object.name,revision:&object.revision };
-            let end = span.offset+u64::from(span.len);
-            let count = jobs.len();
-            if let Some((prev,bytes,pieces)) = jobs.last_mut()
-                && *prev==name && end-bytes.start <= share && span.offset.saturating_sub(bytes.end)<trip.min(span.len as u64).max(1) {
-                if span.offset > bytes.end {
-                    bridged.resize(count,0u64);
-                    bridged[count-1] += span.offset-bytes.end;
-                }
-                bytes.end = end.max(bytes.end);
-                pieces.push(slot);
-            } else if jobs.len()<free {
-                jobs.push((name,span.offset..end,vec![slot]));
-            } else { rest[i].push((span,slot)); }
+    fn settle(&self,n:u64) {
+        self.outstanding.fetch_sub(n,AcqRel);
+        self.flying.fetch_sub(1,AcqRel);
+        self.changed()
+    }
+
+    /// Bytes that one read may bring. All the bytes are spread over the reads that can run
+    /// together, but a round trip or an indivisible page is worth one read.
+    fn share(&self,page:u64,trip:u64) -> u64 {
+        let flight = self.wants.bytes.load(Acquire)+self.outstanding.load(Acquire);
+        flight.max(trip).div_ceil(self.reads as u64).max(page).min(u32::MAX.into())
+    }
+
+    /// How many more reads are worth having now. Nothing is joined or promised for it.
+    pub(super) fn more(&self) -> usize {
+        let bytes = self.wants.bytes.load(Acquire);
+        let flights = self.flying.load(Acquire);
+        if bytes==0 || flights>=self.reads || self.scan.ended() { return 0 }
+        let idle = !self.scan.available();
+        let (wanted,io,can_plan) = self.marks(bytes,flights,idle);
+        // Keep the neighbours of an offer together while a flight covers the next planning
+        // turn. A worker that had nothing else to do says so.
+        let refill = can_plan && flights>0 && wanted.below_low();
+        let stuck = self.stuck.load(Acquire);
+        if !stuck && (refill || !idle && !io.below_low()) { return 0 }
+        let pieces = bytes.div_ceil(self.share(1,self.link.estimate().round_trip_bytes()).max(1));
+        let short = io.low_ns.saturating_sub(io.cover_ns).div_ceil(io.gap_ns.max(1)).max(1);
+        (self.reads-flights).min(pieces.min(short).try_into().unwrap_or(usize::MAX))
+    }
+
+    /// After anything that `more` looks at.
+    pub(super) fn changed(&self) { self.ask.changed(|| self.more()) }
+
+    /// The host can start a read now, and has one more to come if it was told of several.
+    pub(super) fn next_read(self:&Arc<Self>,now:u64) -> Option<Flight> {
+        loop {
+            let (dead,flight) = self.form(now);
+            // Whoever waited for them has nothing left to do with them.
+            for slot in dead { slot.land(Bytes(ByteBuffer::empty()),|resume| resume()) }
+            if flight.is_some() { self.ask.used(); return flight }
+            if self.ask.told(|| self.more())==0 { return None }
         }
-        let (active,notify) = (flying.clone(),notify.clone());
-        let count = jobs.len();
-        let balance = outstanding.clone();
-        let refused = Bank::issue_cursors(&self.budget,scan,jobs,now,link.clone(),&self.wake,parked,|n,bytes| {
-            outstanding.fetch_add(bytes,AcqRel);
-            flying.fetch_add(n,AcqRel);
-            records.issue(n,bytes,bridged.iter().take(n).sum())
-        },move |n| {
-            balance.fetch_sub(n,AcqRel);
-            active.fetch_sub(1,AcqRel);
-            notify();
+    }
+
+    /// The first place that is wanted, with its neighbours, and what a met limit made useless.
+    fn form(self:&Arc<Self>,now:u64) -> (Vec<Input<Bytes>>,Option<Flight>) {
+        let mut dead = vec![];
+        if self.more()==0 { return (dead,None) }
+        let trip = self.link.estimate().round_trip_bytes();
+        let until = self.until.load(Acquire);
+        let mut queue = self.wants.queue.lock();
+        // Others may have taken what was left, or the last flight.
+        if self.scan.ended() || self.flying.load(Acquire)>=self.reads { return (dead,None) }
+        let share = self.share(queue.1,trip);
+        let (mut taken,mut bytes,mut pieces) = (None::<Range<u64>>,0,vec![]);
+        let mut object = 0;
+        let mut name = None;
+        let mut bridged = 0;
+        while let Some(next) = queue.0.first_entry() {
+            let span = next.key().0;
+            let (from,to) = (span.offset,span.offset+u64::from(span.len));
+            let useful = next.get().iter().any(|(base,_)|*base<until);
+            if useful && let Some(run) = &taken && (span.object!=object || name!=next.key().1 || to.max(run.end)-run.start>share
+                || from.saturating_sub(run.end)>=trip.min(span.len.into()).max(1)) { break }
+            let ((_,source),slots) = next.remove_entry();
+            bytes += slots.len() as u64*u64::from(span.len);
+            if !useful { dead.extend(slots.into_iter().map(|(_,slot)|slot)); continue }
+            object = span.object;
+            name = source;
+            let run = taken.get_or_insert(from..to);
+            bridged += from.saturating_sub(run.end);
+            run.end = run.end.max(to);
+            pieces.extend(slots.into_iter().map(|piece|(span,piece)));
+        }
+        if queue.0.is_empty() { queue.1 = 0 }
+        self.wants.offers.store(usize::from(!queue.0.is_empty()),Release);
+        let flight = taken.map(|run| {
+            // Under way before it is no longer wanted, so that nobody sees it nowhere.
+            let len = run.end-run.start;
+            self.flying.fetch_add(1,AcqRel);
+            self.outstanding.fetch_add(len,AcqRel);
+            self.records.issue(len,bridged);
+            Flight { object:name,device:Arc::downgrade(self),pieces,span:Span { object,offset:run.start,len:len as u32 },start:now }
         });
-        let sent = refused.len()<count;
-        for (name,_,pieces) in refused {
-            let (i,object) = names.iter().enumerate().find_map(|(i,l)|Some((i,l.number(name)?))).unwrap();
-            rest[i].extend(pieces.into_iter().map(|p|(Span { object,offset:p.rows.start,len:(p.rows.end-p.rows.start) as u32 },p)));
-        }
-        wants.1.fetch_sub(volume,Relaxed);
-        for (names,rest) in names.iter().zip(rest) { offer(wants,names,(rest,page)) }
-        busy.store(false,Release);
-        sent
+        self.wants.bytes.fetch_sub(bytes,AcqRel);
+        (dead,flight)
     }
 }

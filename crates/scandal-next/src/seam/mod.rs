@@ -6,7 +6,7 @@ use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::VortexError;
 
 mod load;
-pub use load::{load, load_many};
+pub use load::{load, Load};
 pub use crate::plan::Object;
 pub use scandal_next_core::seam as core;
 

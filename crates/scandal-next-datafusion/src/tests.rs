@@ -23,10 +23,10 @@ use futures::StreamExt;
 use parquet::arrow::ArrowWriter;
 use tempfile::TempDir;
 
-use scandal_next::scan::{Bank, Config, Engine, Progress, Scan};
 use crate::NextTable;
-use crate::device::desk;
 use crate::exec::NextExec;
+
+mod reads;
 
 /// The rows were scanned, and one partition could not convert its share.
 #[tokio::test]
@@ -47,31 +47,6 @@ async fn every_partition_hears_of_a_failed_export() {
     let mut streams = [0, 1].map(|p| exec.execute(p, Arc::clone(&task)).unwrap());
     assert!(streams[0].next().await.unwrap().is_err());
     assert!(streams[1].next().await.unwrap().is_err());
-}
-
-/// The bytes of a cancelled scan are nobody's, so the device does not fetch them.
-#[tokio::test]
-async fn a_queued_read_of_a_cancelled_scan_is_dropped() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("t.parquet");
-    let batch = RecordBatch::try_from_iter([("b", Arc::new(Int64Array::from_iter_values(0..70_000)) as ArrayRef)]).unwrap();
-    let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-    let exec = NextExec::try_new(NextTable::open([path]).await.unwrap(), vec![0], vec![], None, 1).unwrap();
-    for cancel in [false, true] {
-        let (plan, query, session) = exec.asks().unwrap();
-        let (send, queued) = std::sync::mpsc::channel();
-        let bank = Bank::new(1 << 20, 8, move |reads| send.send(reads).unwrap());
-        let config = Config { engine: Engine::Cursor, workers: 1, bank: Some(Arc::clone(&bank)), objects: exec.files().objects.clone(), ..Config::new(session) };
-        let scan = Scan::open(plan, query, config).unwrap();
-        let mut worker = scan.worker();
-        while !matches!(worker.step(|| 1, 0).unwrap(), Progress::Idle) {}
-        let read = queued.recv().unwrap().pop().unwrap();
-        if cancel { scan.cancel(vortex_error::vortex_err!("enough")) }
-        let Ok(transfer) = desk().read(read, false) else { panic!("only a helper declines") };
-        assert_eq!(transfer.is_none(), cancel);
-    }
 }
 
 /// A filtered key alone fits the byte budget for a broadcast join, even though the
