@@ -289,7 +289,12 @@ impl Scheduler {
         // the missing bytes against a request at the host's read depth.
         let scatter = self.program.query.rows.is_some();
         let gap = if scatter {
-            self.link.scatter_gap(self.reads)
+            // Same credit rule as the direct driver. One copy in flight
+            // and one decoded. Only the spare bytes can pay for gaps.
+            let pending = self.wants.bytes.load(Relaxed) as usize;
+            let spare = self.memory.available().saturating_sub(pending.saturating_mul(2));
+            let per_gap = spare / self.wants.count.load(Relaxed).max(1);
+            self.link.scatter_gap(self.reads).min(per_gap as u64)
         } else {
             self.gap()
         };
