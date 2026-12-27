@@ -39,3 +39,29 @@ columns and link. The shared-map test sees the first exact page and
 map in flight together, then just one new judgment. DataFusion's
 winner-order and strategy test, 2,000 worker cases and all three Loom
 log checks passed. Full integration and the 65 queries are deferred.
+
+## Hardening and evidence
+
+45ce4d8f6 merged 1d2c953a9. 3151457ab merged 5c8056102. Keep the
+last-piece count across a credit wait. One picker handles exact work,
+maps, dictionaries and late advice. Deferred winners use the same
+link cost. The old format wrapper and its two Parquet accessors are gone.
+
+T3, T6, T10 and C19–23, eight workers, e2415d91a → merged. All 32
+answer hashes matched. One sample per cell, Ohm debug DataFusion and
+release DuckDB. Discarded duplicate Vortex runs after correcting the
+DataFusion format selector.
+
+| Host and format | Reads | MB | C23 MB |
+|---|---:|---:|---:|
+| DataFusion Vortex | 7846 → 7988 | 6866 → 6911 | 319 → 371 |
+| DataFusion Parquet | 8408 → 8324 | 8299 → 8331 | 346 → 345 |
+| DuckDB Vortex | 7185 → 7212 | 6876 → 6879 | 360 → 328 |
+| DuckDB Parquet | 7693 → 8022 | 8260 → 8332 | 313 → 349 |
+
+Per-query counts in `/mnt/nvme/sn/bench/j15plan/pairs/joined15-counts.csv`.
+
+Targeted scan, ledger, host and format checks passed, including 17
+core Loom models and 2,000 cases per scan generator, mixed layout
+and simulator host. Parquet's external-fixture exact_reads stayed
+ignored. No full suites or macro run.
