@@ -150,7 +150,7 @@ impl ColumnPlan {
                         mask: Mask::new_true(usize::try_from(rows)?),
                     };
                     let mut ctx = Self::context(session);
-                    let array = leaf.codec.decode_erased(&[piece], false, &mut ctx)?;
+                    let array = leaf.codec.decode_erased(&[piece], &mut ctx)?;
                     vortex_ensure!(array.len() as u64 == rows, "wrong dictionary length");
                     Dictionary::finish(array)
                 })

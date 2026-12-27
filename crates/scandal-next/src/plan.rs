@@ -362,7 +362,12 @@ pub trait ErasedCodec: Any + Send + Sync {
     /// the result until the last batch that needs it is done.
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>>;
     /// Selected rows of consecutive leaves as one array.
-    fn decode_erased(&self, run: &[Piece], lengths: bool, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+    fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.decode_projected(run, false, ctx)
+    }
+    fn decode_projected(
+        &self, run: &[Piece], lengths: bool, ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef>;
 }
 
 pub struct Piece<T = Opened> {
@@ -452,7 +457,7 @@ impl<C: Codec> ErasedCodec for C {
             },
         )
     }
-    fn decode_erased(&self, run: &[Piece], lengths: bool, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode_projected(&self, run: &[Piece], lengths: bool, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let array = self.decode(Run(run, PhantomData, lengths), ctx)?;
         let expected = self.dtype();
         vortex_ensure!(
@@ -518,7 +523,7 @@ impl ErasedCodec for Whole {
     fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         self.array.erase().parse(inputs)
     }
-    fn decode_erased(&self, run: &[Piece], lengths: bool, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn decode_projected(&self, run: &[Piece], lengths: bool, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let run = Run(run, PhantomData::<ArrayRef>, lengths);
         let mut pieces = run.iter();
         let select = |piece: Piece<&ArrayRef>| {
