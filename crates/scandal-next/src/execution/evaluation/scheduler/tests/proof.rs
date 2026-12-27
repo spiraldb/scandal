@@ -202,33 +202,19 @@ fn a_descending_visit_can_save_the_physically_earlier_pages() {
         &mut ExecutionCtx::new(session.clone()),
     )
     .unwrap();
-    let bound = dynamic(
-        CompareOperator::Gte,
-        || None,
-        keys.dtype().clone(),
-        true,
-        vortex_expr::col("b"),
-    );
     let keys = keys.with_evidence(Evidence::zones(Cell::ready(map)));
     let plan = table(vec![pages(0), Arc::new(keys)]);
     let query = Query {
         rows: None,
         filter: Some(small_keys().bind(plan.dtype()).unwrap()),
         ordered: false,
-        wanted: Wanted::Candidates(vec![
-            Advice::new(bound.bind(plan.dtype()).unwrap()).unwrap(),
-        ]),
+        wanted: top(plan.dtype(), "b", true, 1),
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
     };
     let config = Config {
         workers: 4,
         reads: 4,
         link: LinkEstimate::OBJECT_STORE,
-        top_k: Some(scan::TopK {
-            field: FieldOrdinal(1),
-            descending: true,
-            fetch: 1,
-        }),
         ..Config::new(session)
     };
     let first = first_wave(scan::Scan::open(plan, query, config).unwrap());

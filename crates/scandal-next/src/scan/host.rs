@@ -49,17 +49,7 @@ pub enum Wanted {
 }
 
 pub type Lend = Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>;
-/// Priority and initial delivery size for a host heap. The host still
-/// owns the ordering, tie breaks, null placement and final limit.
-#[derive(Clone, Copy)]
-pub struct TopK {
-    pub field: scandal::FieldOrdinal,
-    pub descending: bool,
-    pub fetch: u64,
-}
-
 pub struct Config {
-    pub top_k: Option<TopK>,
     pub session: VortexSession,
     /// Maximum number of live worker handles.
     pub workers: usize,
@@ -103,7 +93,6 @@ impl Config {
     pub fn new(session: VortexSession) -> Self {
         Self {
             session,
-            top_k: None,
             workers: 1,
             batch_rows: usize::MAX,
             reads: 8,

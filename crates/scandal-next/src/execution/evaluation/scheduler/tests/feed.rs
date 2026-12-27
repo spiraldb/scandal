@@ -289,29 +289,17 @@ fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
             })
             .collect();
         let plan = crate::plan::Directory::plan(root.clone(), files);
-        let expr = dynamic(
-            CompareOperator::Lte,
-            || None,
-            dtype.clone(),
-            true,
-            vortex_expr::col("x"),
-        );
         let query = Query {
             rows: None,
             filter: None,
             ordered: false,
-            wanted: Wanted::Candidates(vec![Advice::new(expr.bind(&root).unwrap()).unwrap()]),
+            wanted: top(&root, "x", false, 6),
             emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
         };
         let config = Config {
             workers: 4,
             reads: 4,
             memory: 3,
-            top_k: Some(scan::TopK {
-                field: FieldOrdinal(0),
-                descending: false,
-                fetch: 1,
-            }),
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],

@@ -52,7 +52,6 @@ pub struct Program {
     extrema: Vec<arc_swap::ArcSwapOption<vortex_array::scalar::Scalar>>,
     limit: u64,
     order: Vec<VisitKey>,
-    fetch: Option<u64>,
     // Clone the pristine kernel snapshot for each planner turn.
     ctx: ExecutionCtx,
     rates: ArcSwap<Book>,
@@ -72,19 +71,10 @@ impl Program {
             extrema,
             limit,
             order: vec![],
-            fetch: None,
             ctx: ExecutionCtx::new(session),
             rates: Default::default(),
             batch: u64::MAX,
         })
     }
 
-    fn top_k(&mut self, heap: scan::TopK) {
-        if heap.fetch > 0 && self.query.conditions.iter().any(|c| c.is_advice())
-            && let Some(col) = self.query.columns.iter().position(|f| f.path[..] == [heap.field])
-        {
-            self.order.push(VisitKey { col, descending: heap.descending, nulls_first: false });
-            self.fetch = Some(heap.fetch);
-        }
-    }
 }

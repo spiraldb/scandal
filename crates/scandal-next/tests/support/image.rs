@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use scandal::plan::{AggRequest, Emit};
 use scandal_next::plan::Plan;
-use scandal_next::scan::{Batch, Config, LinkEstimate, Progress, Query, Scan, TopK, Wanted};
+use scandal_next::scan::{Batch, Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next::seam::Object;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::StructArray;
@@ -23,7 +23,6 @@ pub struct Setup<'a> {
     pub workers: usize,
     /// No limit if zero.
     pub batch: usize,
-    pub top_k: Option<TopK>,
     pub link: Option<LinkEstimate>,
     /// Which of so many reads lands next. Without it each lands before the next step.
     pub pick: Option<&'a mut dyn FnMut(usize) -> usize>,
@@ -57,7 +56,6 @@ pub fn scan(
     if setup.batch > 0 {
         config.batch_rows = setup.batch
     }
-    config.top_k = setup.top_k;
     if let Some(link) = setup.link {
         config.link = link
     }

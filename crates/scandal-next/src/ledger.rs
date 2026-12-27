@@ -65,10 +65,6 @@ impl<K: Eq + Hash + Copy> Rates<K> {
         self.pages.insert(col, width.max(1));
     }
 
-    pub(crate) fn rows(&self, goal: K) -> u64 {
-        self.filters.get(&goal).map_or(0, |f| f.rows)
-    }
-
     pub(crate) fn recipe(&self, goal: K) -> Option<(f64, f64)> {
         self.filters.get(&goal)?.work.price()
     }

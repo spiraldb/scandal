@@ -83,7 +83,6 @@ impl Drop for Gather {
 
 impl Gather {
     pub fn open(plan: Arc<Plan>, columns: Vec<usize>, config: Config) -> VortexResult<Arc<Self>> {
-        vortex_ensure!(config.top_k.is_none(), "top-k requires a scan");
         let (memory, link) = config.resources();
         let workers = config.workers.max(1);
         let notify = match config.ring {

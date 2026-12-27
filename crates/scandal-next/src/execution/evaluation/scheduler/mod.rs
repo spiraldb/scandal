@@ -198,8 +198,6 @@ impl Program {
                     col, descending: key.descending, nulls_first: key.nulls_first,
                 });
             }
-        } else if let Some(heap) = config.top_k {
-            program.top_k(heap)
         }
         // The host's objects, under those that the table lists. A host that starts reads itself
         // knows an object by its number, as the format does.
