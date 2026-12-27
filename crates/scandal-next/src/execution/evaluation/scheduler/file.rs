@@ -591,7 +591,20 @@ impl File {
                     let mut input = slot.take().unwrap();
                     drop(slot);
                     let start = now();
-                    let read = |s: &Address| io::bytes(&input.args, s);
+                    // A refinement can expose one input per selected row.
+                    // Decode normally visits them in declaration order. Check
+                    // the address every time since cells can skip or reuse one.
+                    let next = std::cell::Cell::new(0usize);
+                    let read = |s: &Address| {
+                        let i = next.get();
+                        if let Some((key, slot)) = input.args.get(i)
+                            && key == s
+                        {
+                            next.set(i + 1);
+                            return slot.get().map(|b| b.clone().map(|b| b.0));
+                        }
+                        io::bytes(&input.args, s)
+                    };
                     let at = Arrived::new(&read, &program.ctx, &self.scope);
                     let decoded = program.decode_page(col, input.base, &input.plan, rows, &at)?;
                     let (missing, edges) = (at.missing.take(), at.edges.take());
