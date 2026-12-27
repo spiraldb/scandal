@@ -406,3 +406,52 @@ fn a_group_can_only_recheck_advice_on_its_keys() {
     }
     assert_eq!(groups, 2);
 }
+
+#[test]
+fn a_wide_test_page_can_feed_independent_output_pages() {
+    let x = ints(0..32, &[32], 0);
+    let y = ints(0..32, &[8, 16, 24, 32], 64);
+    let plan = table(vec![x, y]);
+    let filter = vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit(1i64));
+    let query = Query {
+        rows: None,
+        ordered: false,
+        wanted: Wanted::All,
+        filter: Some(filter.bind(plan.dtype()).unwrap()),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
+    };
+    let config = Config {
+        workers: 4,
+        objects: vec![Object {
+            name: vec![1],
+            revision: vec![],
+        }],
+        batch_rows: 8,
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(plan, query, config).unwrap();
+    let mut worker = scan.worker();
+    let mut out = vec![];
+    loop {
+        match advance(&mut worker).unwrap() {
+            Progress::Output(batch) => {
+                let positions = batch.positions();
+                assert_eq!(
+                    positions.first().unwrap() / 8,
+                    positions.last().unwrap() / 8
+                );
+                out.extend(positions);
+            }
+            Progress::Done => break,
+            Progress::Idle => {
+                let read = scan.next_read(1).unwrap();
+                let len = read.span().len;
+                read.complete(2, Ok(vec![0; len as usize].into()));
+            }
+            _ => panic!("projection stalled"),
+        }
+    }
+    out.sort_unstable();
+    assert_eq!(out, (2..32).collect::<Vec<_>>());
+    assert_eq!(scan.stats().pages_decoded, 5);
+}

@@ -8,7 +8,23 @@ use vortex_array::{
 use vortex_mask::Mask;
 
 impl File {
-    pub(super) fn pieces(&self, d: &Scheduler, n: u64) -> u64 {
+    // Keep the test stretch and its page owners. A wide projection may
+    // still have several independently decodable inputs. One column's
+    // boundaries suffice. Taking their union can make tiny fragments.
+    fn output_pages(&self, rows: &Range<u64>) -> &[Page] {
+        self.known
+            .iter()
+            .map(|pages| {
+                let first = pages.partition_point(|p| p.rows.end <= rows.start);
+                let end = pages.partition_point(|p| p.rows.start < rows.end);
+                &pages[first..end]
+            })
+            .max_by_key(|pages| pages.len())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn pieces(&self, d: &Scheduler, index: usize, live: &RowSet) -> u64 {
+        let n = live.len();
         match d.program.query.aggregate() {
             Some(Output::Aggregate { keys, .. }) if !keys.is_empty() => {
                 // 10. Each extra partial buys a shorter critical path, but also one more
@@ -29,6 +45,20 @@ impl File {
                         left <= ready.max(work / k as f64) + handoff
                     })
                     .map_or(seats, |k| k - 1)
+            }
+            // Split the tail before assembly. Slicing the assembled result can
+            // make every consumer open every child of the same chunked array.
+            None if d.workers > 1
+                && !d.ordered
+                && !d.prefix
+                && !d.heap()
+                && !live.is_empty()
+                && matches!(d.program.query.projection, Some((_, Output::Project(_))))
+                && d.scan.stock() < d.workers =>
+            {
+                self.output_pages(&self.strips[index].0)
+                    .len()
+                    .clamp(1, d.workers) as u64
             }
             _ => 1,
         }
@@ -57,6 +87,15 @@ impl File {
                 rows
             } else if count == 1 {
                 live
+            } else if matches!(out, Output::Project(_)) {
+                let pages = self.output_pages(&self.strips[index].0);
+                let cut = |k: usize| k * pages.len() / count;
+                let span = pages[cut(i)].rows.start..pages[cut(i + 1) - 1].rows.end;
+                let part = live.intersect(&RowSet::from_range(span));
+                if part.is_empty() {
+                    return Ok(());
+                }
+                part
             } else {
                 let cut = |k: usize| (k as u128 * live.len() as u128 / count as u128) as u64;
                 live.delivery_prefix(cut(i + 1), false)

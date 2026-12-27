@@ -707,7 +707,7 @@ impl File {
                 }
                 Goal::Groups => {
                     let live = self.strip(i).current(d, cols, seat, now)?;
-                    let pieces = self.pieces(d, live.len()) as usize;
+                    let pieces = self.pieces(d, i, &live) as usize;
                     self.send(push, Goal::Reduce(i, pieces), 0..pieces);
                 }
                 Goal::Reduce(index, count) => self.reduce(d, seat, now, index, i, count)?,
