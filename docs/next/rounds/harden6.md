@@ -165,3 +165,13 @@ charge, with an owner contract for foreign buffers and mutable state, even
 when this changes format and accumulator APIs? That would let aliases share
 one charge, transfer it to a cache, and refund on the actual last drop.
 A wrapper around Value alone cannot enforce that lifetime.
+
+## Plan defaults, initial inventory
+
+* policy.rs sets 16 KiB runs, 32768 batch rows, 65536 split rows,
+  1/32 trial share and ten rows per entry. plan.rs uses the run size
+  for both fixed-stride and variable-size grouping. The 40-bit object
+  stride is an address encoding constraint. Config starts with one worker,
+  unlimited batch, eight reads, 1 GiB and local 100 µs / 3 GB/s or remote
+  30 ms / 1 GB/s priors. ledger.rs caps the averaging denominator at 8.
+  This is a first pass. No defaults changed.
