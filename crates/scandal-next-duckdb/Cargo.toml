@@ -19,7 +19,7 @@ vortex-session = { workspace = true }
 
 [dev-dependencies]
 arrow-cast.workspace = true
-scandal-next = { path = "../scandal-next", features = ["audit"] }
+scandal-next = { path = "../scandal-next", features = ["audit", "counters"] }
 arrow-array = { workspace = true }
 arrow-row = { workspace = true }
 arrow-schema = { workspace = true }
