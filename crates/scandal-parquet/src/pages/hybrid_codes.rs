@@ -370,7 +370,7 @@ impl<'a> SelectedCodes<'a> {
 }
 
 impl HybridRleDecoder {
-    #[inline]
+    #[inline(always)]
     fn read_run<'a>(
         input: &mut &'a [u8],
         width: usize,
@@ -753,16 +753,24 @@ impl HybridRleDecoder {
         let mut max_code = 0u32;
         while !output.is_empty() {
             let (run, n) = Self::read_run(&mut input, width, output.len())?;
-            let (head, rest) = output.split_at_mut(n);
-            output = rest;
             let mut packed = match run {
                 Run::Repeated(value) => {
                     max_code = max_code.max(value);
-                    head.fill(MaybeUninit::new(value));
+                    // One vector store for short runs. The next run writes
+                    // over any extra lanes before exposing the output.
+                    const LANES: usize = 256 / u32::BITS as usize;
+                    if n <= LANES && output.len() >= LANES {
+                        output[..LANES].fill(MaybeUninit::new(value));
+                    } else {
+                        output[..n].fill(MaybeUninit::new(value));
+                    }
+                    output = &mut output[n..];
                     continue;
                 }
                 Run::Packed(bytes) => bytes,
             };
+            let (head, rest) = output.split_at_mut(n);
+            output = rest;
             let (blocks, tail) = head.as_chunks_mut::<32>();
             let block_bytes = width * 4;
             #[cfg(target_arch = "x86_64")]
