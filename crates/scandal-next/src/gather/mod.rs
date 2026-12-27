@@ -98,6 +98,7 @@ impl Gather {
         vortex_ensure!(positions.iter().all(|&r| r < self.plan.rows()), "position outside file");
         vortex_ensure!(positions.len() <= u32::MAX as usize, "batch too large");
         let mut order = self.order.lock();
+        if let Some(e) = self.failure.lock().clone() { return Err(e) }
         vortex_ensure!(!self.ended.load(Acquire), "input closed");
         vortex_ensure!(!order.iter().any(|b| b.id == id), "duplicate batch id");
         order.push_back(Arc::new(Batch::new(id, positions, self)));
@@ -210,9 +211,16 @@ impl Gather {
                 },
             }
         };
-        if let Err(e) = &result {
-            *self.failure.lock() = Some(e.clone());
+        if let Err(e) = result {
+            let mut q = self.order.lock();
+            let error = self.failure.lock().get_or_insert(e).clone();
+            self.ended.store(true, Release);
+            q.clear();
+            self.recent.lock().clear();
+            drop(q);
+            self.io.memory.handoff(&self.io.wake);
             (self.notify)();
+            return Err(error);
         }
         self.changed();
         result
@@ -276,9 +284,8 @@ impl Driver for Gather {
     type User = User;
     fn reads(&self) -> &Reads<User> { &self.io }
     fn remember(&self, span: Span, bytes: &ByteBuffer) {
-        if self.ended.load(Acquire)
-            && self.order.lock().back().is_none_or(|b| b.admitted.load(Acquire))
-        {
+        let order = self.order.lock();
+        if self.ended.load(Acquire) && order.back().is_none_or(|b| b.admitted.load(Acquire)) {
             return;
         }
         let mut credit = self.io.memory.empty();

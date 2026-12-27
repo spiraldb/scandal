@@ -173,6 +173,8 @@ fn a_short_read_fails_the_live_user() {
     g.next_read(0).unwrap().complete(1, Ok(ByteBuffer::empty()));
     assert!(g.turn().is_err());
     assert!(g.pop().is_err());
+    assert!(g.announce(1, Arc::from([1])).is_err());
+    assert_eq!(g.io.memory.drawn(), 0);
 }
 
 #[test]
@@ -242,4 +244,22 @@ fn reservations_follow_waiters_then_the_delivered_allocation() {
     assert!(g.io.memory.peak() > waiting);
     drop(batch);
     assert_eq!(g.io.memory.drawn(), 0);
+}
+
+#[test]
+fn failure_of_a_cancelled_page_leaves_its_neighbour_live() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(1, Arc::from([0])).unwrap();
+    g.announce(2, Arc::from([4])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let old = g.next_read(0).unwrap();
+    let live = g.next_read(0).unwrap();
+    g.cancel(1);
+    old.complete(1, Err(VortexError::external("cancelled page")));
+    land(live);
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+    assert_eq!((out.id, values(&out, &g)), (2, vec![4]));
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
 }
