@@ -313,6 +313,11 @@ impl Lattice {
                 }) else {
                     continue;
                 };
+                if let Some(value) = self.winning_extremum(slot, req, table, &mut ctx) {
+                    state.merge_partial(slot, &value)?;
+                    through = range.end;
+                    continue;
+                }
                 let ends = table.row_ends();
                 let known: Option<Vec<_>> = (0..ends.len())
                     .filter(|&i| table.zone_len(i) > 0)
