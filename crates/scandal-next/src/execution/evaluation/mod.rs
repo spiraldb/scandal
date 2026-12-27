@@ -60,7 +60,7 @@ type Page = Slot<Decoded, User>;
 #[derive(Clone, Default)]
 struct Seen {
     generation: u64,
-    residual: Option<f64>,
+    residual: Option<(f64, f64)>,
     entries: bool,
     credited: Vec<(usize, crate::ledger::Kind)>,
 }

@@ -50,7 +50,7 @@ impl File {
         let bounds = state.0.bounds().unwrap();
         let cpu = |goal| {
             let (setup, each) = book.recipe(goal).unwrap_or_default();
-            setup + each * state.0.len() as f64
+            (setup, each * state.0.len() as f64)
         };
         let mut terms = SmallVec::<[Term; 8]>::new();
         let mut offers = vec![];
@@ -61,14 +61,17 @@ impl File {
             let test = tests.get(id);
             let goal = Goal::Test(id);
             let guarded = test.must_follow().contains(&first);
-            let mut work = Remaining { cpu_ns: cpu(goal), ..Default::default() };
+            let (setup, mut rows) = cpu(goal);
+            let mut work = Remaining { cpu_ns: setup, ..Default::default() };
             let mut owned = Bill::new();
             for &col in &test.input.columns {
                 let column = &self.cols[col];
                 let j = page_at(column, bounds.start);
                 if column.2[j].get().is_some() { continue }
                 let n = page_at(column, bounds.end - 1) + 1 - j;
-                work.cpu_ns += cpu(Goal::Open(column.0));
+                let (setup, each) = cpu(Goal::Open(column.0));
+                work.cpu_ns += setup;
+                rows += each;
                 if let Some(input) = self.inputs[col][j].lock().as_ref() {
                     for (s, (a, slot)) in input.args.iter().enumerate() {
                         let key = Arc::as_ptr(slot) as usize;
@@ -91,11 +94,11 @@ impl File {
             }
             let (cut, empty) = book.rejection(goal);
             let hint = test.is_advice() && required && work.bytes > 0.;
-            work.cpu_ns *= visits;
+            work.cpu_ns = (work.cpu_ns + rows) * visits;
             let exact = per_visit(work, link, queued, visits, visits);
             let seen = &state.2[id.0 as usize];
-            let reject = seen.residual.unwrap_or(if work.bytes > 0. { empty } else { cut });
-            let term = Term { cost: exact, guarded, reject, omitted: hint };
+            let (reject, cut) = seen.residual.unwrap_or((empty, cut));
+            let term = Term { cost: (exact - rows).max(0.), cpu: rows, cut, guarded, reject, omitted: hint };
             if !hint {
                 for &(key, _) in &owned { shared |= !slots.insert(key) }
             }
@@ -164,7 +167,7 @@ impl File {
                             Next::Values(_) => state.0.len() as f64 / width,
                         },
                         cost: (proof.step + proof.residual - exact).max(0.),
-                        gain: proof.residual, retry: false, miss: proof.miss(reject),
+                        gain: proof.residual, retry: false, miss: (proof.miss(reject), proof.miss(cut)),
                     };
                     offers.push(Offer { k, next, proof, key, buy, joined });
                 };
@@ -306,12 +309,12 @@ mod tests {
             learning.insert(key, Learn::default());
             let h = &learning[&key];
             let terms = [
-                Term { cost: if advice { 0.3 } else { 130. }, reject: 0.5, omitted: advice, guarded: false },
+                Term { cost: if advice { 0.3 } else { 130. }, reject: 0.5, omitted: advice, ..Default::default() },
                 Term { cost: if behind { 40. } else { 100. }, reject: f64::from(behind), ..Default::default() },
             ];
             let plan = Finish::new(&terms, &[], 30.);
             let buy = Purchase {
-                id, version: 0, weight: 1., cost: 30.016, gain: terms[0].cost, retry: false, miss: 0.,
+                id, version: 0, weight: 1., cost: 30.016, gain: terms[0].cost, retry: false, miss: (0., 0.),
             };
             for _ in 0..3 { h.observe(buy, 0., 0., 0); }
             let (mut retries, mut regular) = (0, false);

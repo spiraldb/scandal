@@ -7,19 +7,25 @@ use smallvec::SmallVec;
 pub(super) struct Term {
     pub cost: f64,
     pub reject: f64,
+    pub cpu: f64,
+    pub cut: f64,
     pub guarded: bool,
     pub omitted: bool,
 }
 
 impl Term {
     fn before(self, b: Self) -> bool {
-        self.reject > 0. && (b.reject == 0. || self.cost * b.reject < b.cost * self.reject)
+        // Compare both continuations. Every rejected row saves its
+        // evaluation, but only a cleared page saves a transfer or setup.
+        self.reject * b.cost + self.cut * b.cpu > b.reject * self.cost + b.cut * self.cpu
     }
 
     fn then(self, next: Self) -> Self {
         Self {
             cost: self.cost + (1. - self.reject) * next.cost,
             reject: self.reject + (1. - self.reject) * next.reject,
+            cpu: self.cpu + (1. - self.cut) * next.cpu,
+            cut: self.cut + (1. - self.cut) * next.cut,
             ..self
         }
     }
@@ -53,7 +59,7 @@ impl<'a> Finish<'a> {
             let mut order = self.order.clone();
             order.retain(|&mut j| j != i);
             if !t.omitted {
-                let pos = order.partition_point(|&j| !t.before(self.terms[j]));
+                let pos = order.iter().rposition(|&j| !t.before(self.terms[j])).map_or(0, |j| j + 1);
                 order.insert(pos, i);
             }
             return order;
@@ -73,13 +79,13 @@ impl<'a> Finish<'a> {
                 blocks.push((start, t));
                 order.push(i);
             } else if self.guarded {
-                let b = blocks.partition_point(|&(_, a)| !t.before(a));
+                let b = blocks.iter().rposition(|&(_, a)| !t.before(a)).map_or(0, |j| j + 1);
                 let pos = blocks.get(b).map_or(order.len(), |v| v.0);
                 for (index, _) in &mut blocks[b..] { *index += 1 }
                 blocks.insert(b, (pos, t));
                 order.insert(pos, i);
             } else {
-                let pos = order.partition_point(|&j| !t.before(self.terms[j]));
+                let pos = order.iter().rposition(|&j| !t.before(self.terms[j])).map_or(0, |j| j + 1);
                 order.insert(pos, i);
             }
         }
@@ -101,7 +107,7 @@ impl<'a> Finish<'a> {
             }
             sum = sum.then(t);
         }
-        sum.cost
+        sum.cost + sum.cpu
     }
 
     pub fn base(&self) -> (usize, f64) {
@@ -111,7 +117,8 @@ impl<'a> Finish<'a> {
     /// The read has a buyer. The only extra wait is what we could
     /// have spent running a ready test before joining it.
     pub fn exposed(&self, ready: bool) -> f64 {
-        if ready { self.terms[self.order[0]].cost.min(self.wait) } else { 0. }
+        let t = self.terms[self.order[0]];
+        if ready { (t.cost + t.cpu).min(self.wait) } else { 0. }
     }
 
     fn changed(&self, i: usize, t: Term) -> f64 {
@@ -134,13 +141,15 @@ impl Proof {
     }
 
     pub fn after(self, plan: &Finish, i: usize) -> f64 {
-        let e = plan.terms[i].reject;
+        let t = plan.terms[i];
         // The fallback is sampled only where earlier evidence missed.
         // It cannot bound the rejection of the evidence itself.
         let reject = self.reject;
         let miss = Term {
-            cost: self.residual,
-            reject: self.miss(e),
+            cost: (self.residual - t.cpu).max(0.),
+            cpu: t.cpu,
+            reject: self.miss(t.reject),
+            cut: self.miss(t.cut),
             ..Default::default()
         };
         let mut q = self.step + (1. - self.p) * plan.changed(i, miss);
@@ -157,6 +166,17 @@ mod tests {
 
     fn term(cost: f64, reject: f64) -> Term {
         Term { cost, reject, ..Default::default() }
+    }
+
+    #[test]
+    fn a_partial_cut_spares_row_work_even_when_both_pages_survive() {
+        let mut terms = [
+            Term { cpu: 100., cut: 0.25, ..term(1., 0.) },
+            Term { cpu: 100., cut: 0.75, ..term(1000., 0.) },
+        ];
+        assert_eq!(Finish::new(&terms, &[], 0.).base(), (1, 1126.));
+        terms[0].reject = 0.25;
+        assert_eq!(Finish::new(&terms, &[], 0.).base(), (0, 926.));
     }
 
     #[test]
