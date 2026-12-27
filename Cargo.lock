@@ -6789,7 +6789,6 @@ dependencies = [
  "scandal-lance-file",
  "scandal-next",
  "scandal-tokio",
- "smallvec",
  "tokio",
  "vortex-array",
  "vortex-arrow",
