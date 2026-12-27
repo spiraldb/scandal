@@ -316,7 +316,7 @@ fn waiting_for(plan: Plan, columns: usize) -> (Scan, Arc<Marks>, [Worker; 2], Ve
     let mark = Arc::clone(&marks);
     let notify = Arc::new(move || { *mark.heard.lock().unwrap() = [true; 2]; mark.changed.notify_all(); });
     let query = Query { rows: None, filter: None, emit: crate::fields::Path::project(plan.dtype(), (0..columns).map(|field| FieldOrdinal(field).into()).collect()).unwrap(), ordered: false, wanted: Wanted::All };
-    let scan = Scan::open(Arc::new(plan), query, Config { notify, ..Config::new(super::session()) }).unwrap();
+    let scan = Scan::open(Arc::new(plan), query, Config { workers: 2, notify, ..Config::new(super::session()) }).unwrap();
     let mut workers = [scan.worker(), scan.worker()];
     while !matches!(workers[1].step(|| 0, 0).unwrap(), Progress::Idle) {}
     let mut reads = vec![];
@@ -372,16 +372,22 @@ fn loom_all_workers_end() {
     }).join().unwrap());
 }
 
-/// The read is lost while one worker waits for it and another leaves.
+/// A reader gives the read back while one worker waits and another leaves.
 #[test]
-fn loom_a_dropped_read_fails_the_scan() {
+fn loom_a_dropped_read_can_be_taken_again() {
     model(|| large(|| {
         let (scan, marks, [mut worker, other], read) = waiting();
-        let io = large(move || { drop(other); drop(read) });
-        assert!(marks.drive(0, &mut worker).is_err());
-        io.join().unwrap();
-        assert!(worker.step(|| 0, 1).is_err());
-        drop(scan);
+        let io = large(move || {
+            drop(other);
+            let span = read.span();
+            drop(read);
+            let retry = scan.next_read(1).unwrap();
+            assert_eq!(retry.span(), span);
+            super::serve(retry, 2);
+            scan
+        });
+        assert_eq!(marks.drive(0, &mut worker).unwrap(), 16);
+        drop(io.join().unwrap());
     }).join().unwrap());
 }
 
@@ -394,7 +400,7 @@ fn loom_a_failure_is_told_before_the_other_read_completes() {
             waiting_for(super::structure(columns.into()), 2)
         };
         let (lost, late) = (reads.pop().unwrap(), reads.pop().unwrap());
-        let io = large(move || drop(lost));
+        let io = large(move || lost.complete(1, Err(vortex_err!("failed read"))));
         assert!(marks.drive(0, &mut worker).is_err());
         io.join().unwrap();
         drop((late, scan));
