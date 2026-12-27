@@ -16,6 +16,7 @@ vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-session = { workspace = true }
+zstd = "0.14.5"
 
 [dev-dependencies]
 arrow-cast.workspace = true

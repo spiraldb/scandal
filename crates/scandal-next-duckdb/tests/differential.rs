@@ -397,16 +397,62 @@ fn oracle(file: Bytes, session: &VortexSession) -> Option<vortex_array::ArrayRef
 }
 
 #[test]
-fn zstd_blocks_are_not_uncompressed_string_overflows() {
+fn zstd_forced_long_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("zstd.duckdb");
+    let exported = dir.path().join("zstd.parquet");
+    let sql = format!(
+        "ATTACH '{}' AS db; \
+         PRAGMA force_compression='zstd'; \
+         CREATE TABLE db.t AS \
+         SELECT i, \
+           CASE WHEN i % 10 = 0 THEN NULL \
+                WHEN i % 10 = 1 THEN '' \
+                WHEN i % 100 = 2 THEN repeat('z', 300000) || i::VARCHAR \
+                ELSE repeat('a', 5000) || i::VARCHAR END AS s \
+         FROM range(5000) t(i); \
+         DELETE FROM db.t WHERE i % 7 = 0; \
+         CHECKPOINT db; \
+         COPY (SELECT * FROM db.t) TO '{}' (FORMAT PARQUET);",
+        file.display(),
+        exported.display()
+    );
+    duckdb(dir.path(), &sql);
+    let file = bytes::Bytes::from(std::fs::read(&file).unwrap());
+    let exported = bytes::Bytes::from(std::fs::read(&exported).unwrap());
+    let session = scandal::session::new_scan_session();
+    let whole = oracle(exported, &session).unwrap();
+    let cell = scandal_next_duckdb::open(0, "t", &session);
+    let rows = scandal_next::audit::file(cell, &file, &session).unwrap();
+    assert_eq!(rows.len(), whole.len());
+    assert_eq!(
+        first_difference(&arrow(rows, &session), &arrow(whole, &session)),
+        None
+    );
+
+    let mut rng = Rng(1);
+    let filter = vortex_expr::eq(
+        vortex_expr::get_item("i", vortex_expr::root()),
+        vortex_expr::lit(43i64),
+    );
+    let got = scan(&mut rng, &file, Some(&filter), &[0, 1], &session).unwrap();
+    assert_eq!(got.batches.iter().map(|b| b.len()).sum::<usize>(), 1);
+}
+
+#[test]
+fn zstd_strings_match_duckdb() {
     let dir = tempfile::tempdir().unwrap();
     let session = scandal::session::new_scan_session();
     let mut rng = Rng(779);
-    let (file, _, _) = write(&mut rng, dir.path());
+    let (file, exported, _) = write(&mut rng, dir.path());
+    let whole = oracle(exported, &session).unwrap();
     let cell = scandal_next_duckdb::open(0, "t", &session);
-    let error = scandal_next::audit::file(cell, &file, &session).unwrap_err();
-    assert!(error.to_string().contains("compression Zstd"), "{error}");
-    let error = scan(&mut rng, &file, None, &[0], &session).err().unwrap();
-    assert!(error.to_string().contains("compression Zstd"), "{error}");
+    let rows = scandal_next::audit::file(cell, &file, &session).unwrap();
+    assert_eq!(rows.len(), whole.len());
+    assert_eq!(
+        first_difference(&arrow(rows, &session), &arrow(whole, &session)),
+        None
+    );
 }
 
 #[test]
@@ -420,8 +466,8 @@ fn matches_duckdb() {
     let session = scandal::session::new_scan_session();
     let (first, count) = (env("SCANDAL_SEED", 0), env("SCANDAL_CASE_COUNT", 60));
     let dir = tempfile::tempdir().unwrap();
-    let (mut selected, mut skipped, mut zstd, mut twice, mut read) = (0, 0, 0, 0, 0);
-    let mut refused_files = 0;
+    let (mut selected, mut skipped, zstd, mut twice, mut read) = (0, 0, 0, 0, 0);
+    let refused_files = 0;
     for seed in first..first + count {
         let mut rng = Rng(seed);
         let (file, exported, sql) = write(&mut rng, dir.path());
@@ -443,7 +489,6 @@ fn matches_duckdb() {
                     );
                 }
             }
-            Err(e) if e.to_string().contains("compression Zstd") => refused_files += 1,
             Err(e) => panic!("seed {seed}: {e}\n{sql}"),
         }
         let Some(whole) = whole else { continue };
@@ -480,11 +525,6 @@ fn matches_duckdb() {
 
             let got = match scan(&mut rng, &file, filter.as_ref(), &projection, &session) {
                 Ok(got) => got,
-                // DuckDB picks it for some long strings. The decoders do not know it.
-                Err(error) if error.to_string().contains("compression Zstd") => {
-                    zstd += 1;
-                    continue;
-                }
                 Err(error) => panic!("{error}\n{context}"),
             };
             let stats = got.stats;

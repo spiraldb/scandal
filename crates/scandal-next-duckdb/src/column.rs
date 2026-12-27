@@ -23,6 +23,7 @@ use vortex_error::VortexResult;
 use crate::overflow;
 use crate::table::Table;
 use crate::validity::Half;
+use crate::zstd as zstd_col;
 
 pub(crate) type Blocks = Vec<Cell<ByteBuffer>>;
 
@@ -134,6 +135,8 @@ impl Column {
                 && !segment.overflow_blocks.is_empty()
             {
                 Plan::unopened(rows, dtype, overflow::refine(&column, part, inputs))
+            } else if segment.compression == DuckDbCompression::Zstd {
+                Plan::unopened(rows, dtype, zstd_col::refine(&column, part, inputs))
             } else if matches!(
                 segment.compression,
                 DuckDbCompression::Dictionary | DuckDbCompression::DictFsst
