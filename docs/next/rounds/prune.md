@@ -42,10 +42,11 @@ and use the same link price on bytes they can avoid.
 
 ## Merged comparison
 
-DataFusion on cfdf6253d and 666cb1340 (includes harden at 9252eae4a).
+DataFusion on cfdf6253d → 666cb1340 (includes harden at 9252eae4a).
 The projection split is unchanged. Ohm release, local and simulated 30 ms
-at 100 MiB/s, one and eight workers. Open through collection, including
-footers. Count local reads or remote GETs. SQL and raw results live in
+at 100 MiB/s with 3 MiB burst, one and eight workers. Open through
+collection, including footers and HEAD time. Reads count local calls or
+remote GETs. SQL, logs and per-cell `pairs.csv` live under
 `/mnt/nvme/sn/bench/prune/paired`.
 
 SF1 for TPC-H and the original 32 keys, 10M hits for ClickBench.
@@ -76,3 +77,16 @@ and none elsewhere, with keys inside every file's range.
   at 76 → 85 ms. A separate control merging only joined15 and harden
   gave 398 → 363 GETs and local 84 → 86 ms against this branch.
   Local directory reads moved to the blocking pool in harden.
+* Small local Parquet indexes add calls. T19 at one worker went from
+  445 to 611 reads for 64.53 → 64.51 MB and 365 → 377 ms in five pairs.
+* Parquet C19 at one worker and 30 ms decoded 17 → 31 pages and read
+  6.94 → 8.87 MB in 224 → 239 ms. Harden alone also decoded 31.
+* Parquet C21 there took 1910 → 2034 ms despite 149.87 → 148.58 MB.
+  A counters run showed the change of filter order. URL decoding covered
+  1.37 → 3.94M rows and SearchPhrase 10 → 7.02M. Pricing unread inputs
+  by the chance of skipping a whole stretch misses some CPU saved by
+  thinning one. The CPU loss did not repeat against harden alone.
+* Local eight-worker Vortex C22 decoded 462 → 503 pages, 338 → 368 MB
+  for 130 → 127 ms. Remote one-worker Vortex C23 fetched fewer bytes
+  but split the same ten winners into 493 → 673 GETs. The first scan
+  used 303 → 261 reads. Both trades persisted against harden alone.
