@@ -114,7 +114,6 @@ fn by_name(table: &Table, filter: Option<Expression>, project: bool) -> VortexRe
 }
 
 #[test]
-#[ignore = "gap of the cursor: a cell held above several files is read for each"]
 fn shared_positions_and_empty_projection() -> VortexResult<()> {
     let mut table = Table::default();
     for part in [1, 1, 2] {
@@ -198,7 +197,6 @@ fn many_groups_beyond_the_tail() -> VortexResult<()> {
 }
 
 #[test]
-#[ignore = "gap of the cursor: objects that a plan lists"]
 fn random_snapshots() {
     let mut state = 123456789_u64;
     let mut pick = |n: u64| {
@@ -330,4 +328,23 @@ fn exact_uses_logical_fields_and_live_rows() -> VortexResult<()> {
     assert_eq!(IntegerSum::wide_value(&v[2])?, Some(5));
     assert_eq!(IntegerSum::wide_value(&v[3])?, Some(54));
     Ok(())
+}
+
+#[path = "../../scandal-next/tests/support/shares.rs"]
+mod shares;
+
+#[test]
+fn shares_match_the_older_core() {
+    let session = new_scan_session();
+    let mut table = Table::default();
+    for part in [1, 2, 3] {
+        let rows = (0..3000_i64).map(|x| ((x * 7919 + i64::from(part)) % 9001, (x % 5 != 0).then_some(x as i32), 13, part));
+        table.data(&rows.collect::<Vec<_>>(), 700, part == 2, false, false);
+    }
+    table.positions(1, None, &(0..900).map(|i| (0, i * 3)).collect::<Vec<_>>());
+    table.vector(1, 2, &(1000..2000).collect::<Vec<_>>());
+    let files: Vec<_> = table.objects.iter().enumerate()
+        .map(|(i, bytes)| (scandal_next::plan::Object { name: i.to_string().into_bytes(), revision: vec![] }, bytes)).collect();
+    let key = table.plan(&session).unwrap().dtype().as_struct_fields().names()[0].to_string();
+    shares::check(|| table.plan(&session).unwrap(), &files, &session, &key, &[0, 1, 2, 3]);
 }

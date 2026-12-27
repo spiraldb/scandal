@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use vortex_array::ExecutionCtx;
-use vortex_error::{VortexResult, vortex_ensure};
+use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use crate::condition::{ConditionId, ZoneTable};
@@ -49,13 +49,6 @@ impl Lattice {
         if self.query.expands() { return Some("unnest") }
         if self.query.conditions.iter().any(|c| c.can_fail()) { return Some("fallible test") }
         self.query.columns.iter().any(|f| f.dtype.is_list() || f.dtype.is_fixed_size_list()).then_some("list")
-    }
-
-    /// The device knows an object by the number that the host gave it. A plan may only repeat that.
-    fn listed(&self, plan: &Plan) -> VortexResult<()> {
-        let known = plan.objects().iter().all(|(n, object)| self.sources.get(*n as usize) == Some(object));
-        vortex_ensure!(known, "the cursor has no objects that a plan lists yet");
-        Ok(())
     }
 
     /// Prefer the best rows for the host's heap on an unordered scan, once it can give a bound.

@@ -36,7 +36,11 @@ impl File {
         }
         if let Some(hits) = hits { state.0 = state.0.intersect(&hits); }
         if !state.0.is_empty() && !state.1.is_empty() {
-            let best = lattice.choose_test(strip,&state,cols);
+            // A test that waits for no read may spare the others theirs.
+            let near = |id:&ConditionId| lattice.query.conditions.get(*id).input.columns.iter().all(|&col|
+                covering(&cols[col],&strip.rows).all(|j| cols[col].2[j].value.get().is_some()
+                    || self.inputs[col][j].lock().as_ref().is_some_and(|input|input.1.is_empty())));
+            let best = lattice.choose_test(strip,&state,cols,near);
             let id = state.1.remove(best);
             let needed = state.0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
             drop(state);

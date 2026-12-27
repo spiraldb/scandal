@@ -1,6 +1,7 @@
 //! What a file states of its columns, and how a page of one is made.
 //! A page owns the inputs of all its nodes: values, flags and entries.
 use super::*;
+use device::Scope;
 use std::cell::RefCell;
 use crate::plan::{self, AnyCell, Cuts, Inputs, Input, Need, Piece, Plan, Step};
 use crate::fields::all_valid;
@@ -19,20 +20,29 @@ pub(super) type Shared = (Arc<dyn AnyCell>,Mutex<Option<plan::Value>>);
 
 /// What a take can see. It collects the spans it lacks, and the take runs again when they are there.
 pub(crate) struct Arrived<'a> {
-    read:&'a Read<'a>, ctx:&'a ExecutionCtx, shared:&'a [Arc<Shared>],
+    read:&'a Read<'a>, ctx:&'a ExecutionCtx, pub scope:&'a Scope,
     cells:RefCell<Vec<(Arc<dyn AnyCell>,plan::Value)>>, pub missing:RefCell<Vec<Span>>,
+    /// What the nodes visited hold.
+    pub held:RefCell<Vec<Arc<dyn AnyCell>>>,
 }
 
 impl<'a> Arrived<'a> {
-    pub fn new(read:&'a Read<'a>,ctx:&'a ExecutionCtx,shared:&'a [Arc<Shared>]) -> Self {
-        Self { read,ctx,shared,cells:Default::default(),missing:Default::default() }
+    pub fn new(read:&'a Read<'a>,ctx:&'a ExecutionCtx,scope:&'a Scope) -> Self {
+        Self { read,ctx,scope,cells:Default::default(),missing:Default::default(),held:Default::default() }
+    }
+
+    pub fn hold<const R:bool>(&self,plan:&Plan<R>) { self.held.borrow_mut().extend(plan.held().iter().cloned()) }
+
+    fn lend(&self,span:Span) -> Option<Bytes> {
+        self.scope.lend(span).or_else(|| self.held.borrow().iter().find_map(|c|c.ready()?.downcast_ref::<plan::Retained>()?.lend(span)).map(Bytes))
     }
 
     fn inputs(&self,needs:&[Need],args:&mut Vec<Input>) -> VortexResult<bool> {
         let mut all = true;
         for need in needs {
             let input = match need {
-                Need::Bytes(span) => (self.read)(*span).map(|b|Bytes(b).input())
+                Need::Bytes(span) => (self.read)(*span).map(Bytes).or_else(||self.lend(*span))
+                    .or_else(||self.scope.extend(*span,|s|(self.read)(s))).map(|b|b.input())
                     .or_else(|| { self.missing.borrow_mut().push(*span); None }),
                 Need::Value(cell) => self.value(cell)?.map(Input::Value),
             };
@@ -57,7 +67,7 @@ impl<'a> Arrived<'a> {
     pub fn value(&self,cell:&Arc<dyn AnyCell>) -> VortexResult<Option<plan::Value>> {
         if let Some(value) = cell.ready() { return Ok(Some(value)) }
         let make = || self.make(cell.inputs(),|args|cell.parse_in(args,Some(self.ctx.session())));
-        if let Some(shared) = self.shared.iter().find(|s|Arc::ptr_eq(&s.0,cell)) {
+        if let Some(shared) = self.scope.find(cell) {
             let mut value = shared.1.lock();
             if value.is_none() { *value = make()?; }
             return Ok(value.clone())
@@ -76,6 +86,7 @@ impl<'a> Arrived<'a> {
     /// speak of all its rows, and those below a validity never do.
     fn reach(&self,plan:&Arc<ColumnPlan>,path:&[FieldOrdinal],dtype:&DType,mut zones:Option<&mut Vec<Arc<dyn AnyCell>>>)
         -> VortexResult<Option<Arc<ColumnPlan>>> {
+        self.hold(plan);
         if let Some(zones) = &mut zones {
             for (_,cell) in plan.zone_cells(path,false) { if !zones.iter().any(|c|Arc::ptr_eq(c,&cell)) { zones.push(cell) } }
         }
@@ -89,6 +100,8 @@ impl<'a> Arrived<'a> {
                 Some(finer) => self.reach(&finer,path,dtype,zones),
                 None => Ok(None),
             },
+            // A single part speaks of all the rows too.
+            Shape::Concat { row_ends,.. } if row_ends.len()==1 => self.reach(&plan.get(0)?,path,dtype,zones),
             Shape::Concat { row_ends,.. } if inner => {
                 let parts = (0..row_ends.len()).map(|i|self.reach(&plan.get(i)?,path,dtype,None)).collect::<VortexResult<Vec<_>>>()?;
                 parts.into_iter().collect::<Option<_>>().map(|parts|ColumnPlan::concat(dtype.clone(),parts).map(Arc::new)).transpose()
@@ -163,6 +176,16 @@ fn free(plan:&ColumnPlan) -> bool {
     matches!(plan.shape(),Shape::Leaf(leaf) if leaf.cuts(None)==Cuts::Anywhere && leaf.inputs().iter().all(|n|matches!(n,Need::Value(_))))
 }
 
+/// The cells of leaves that stand under several pages.
+fn rows_of(plan:&ColumnPlan,cells:&mut Vec<Arc<dyn AnyCell>>) -> VortexResult<()> {
+    match plan.shape() {
+        Shape::Concat { row_ends,.. } => for i in 0..row_ends.len() { rows_of(&*plan.get(i)?,cells)? },
+        Shape::Leaf(leaf) => cells.extend(leaf.inputs().iter().filter_map(|n|match n { Need::Value(c) => Some(c.clone()), Need::Bytes(_) => None })),
+        _ => (),
+    }
+    Ok(())
+}
+
 /// The ends that the values state, and those of the grid where they state none.
 fn ends(plan:&ColumnPlan,grid:&[Range<u64>]) -> VortexResult<Vec<u64>> {
     Ok(match plan.shape() {
@@ -189,14 +212,15 @@ fn visit(plan:&Arc<Plan>,start:u64,nodes:&mut Vec<(u64,Arc<Plan>)>) -> VortexRes
 }
 
 impl Lattice {
-    /// None if a layout is still missing.
+    /// None if a layout is still missing. No stretch if what is at hand excludes every row.
     pub(super) fn columns_of(&self, plan: &Arc<Plan>, at:&Arrived<'_>, counts:&device::records::Records) -> VortexResult<Option<(Vec<Column>,Vec<Range<u64>>,Found)>> {
         let fields = &self.query.columns;
         let data = fields.len()-self.query.deletes as usize;
         let tested = |i| self.query.conditions.iter().any(|c|c.input.columns.contains(&i));
         let mut nodes = vec![];
         visit(plan,0,&mut nodes)?;
-        for (_,node) in &nodes { self.listed(node)? }
+        for (_,node) in &nodes { at.hold(node) }
+        vortex_ensure!(nodes[1..].iter().all(|(_,n)|n.objects().is_empty()),"unsupported cursor input: objects listed below a file");
         let mut parts = vec![vec![];fields.len()];
         let mut found:Found = vec![];
         for (start,node) in &nodes {
@@ -215,7 +239,13 @@ impl Lattice {
             if !cells.is_empty() { found.push((*start..start+node.rows(),cells)) }
         }
         if self.query.deletes { self.deleted(&nodes,plan.rows(),at,&mut parts[data],&mut found)? }
-        if !at.missing.borrow().is_empty() { return Ok(None) }
+        let missing = at.missing.take();
+        if !missing.is_empty() {
+            for (_,cells) in &mut found { cells.retain(|(i,_)|tested(*i)) }
+            if self.zone_inputs(plan.rows(),found,at,true)?.is_none() { return Ok(Some(Default::default())) }
+            at.missing.replace(missing);
+            return Ok(None)
+        }
         let plans = parts.into_iter().zip(fields).map(|(parts,field)| {
             let mut parts = parts.into_iter().collect::<Option<Vec<_>>>().expect("nothing is missing");
             Ok(if parts.len()==1 { parts.pop().unwrap() } else { Arc::new(ColumnPlan::concat(field.column_dtype().clone(),parts)?) })
@@ -226,13 +256,15 @@ impl Lattice {
         let cols = plans.into_iter().zip(own).enumerate().map(|(i,(col,own))| {
             let field = &fields[i];
             let mut start = 0;
+            // Every page of these opens the same leaf.
+            if own.is_none() { rows_of(&col,&mut at.held.borrow_mut())? }
             let ends = match own { Some(ends) => ends, None => ends(&col,&strips)? };
             let pages: Arc<[Page]> = ends.into_iter().map(|end|Slot::new(std::mem::replace(&mut start,end)..end)).collect();
             // A resident zone can supply an entire page before any
             // subscribers exist. Never buy evidence to synthesize values.
             for (range,_,cell) in found.iter().flat_map(|(range,cells)|cells.iter().map(move |(j,cell)|(range,j,cell))).filter(|(_,j,_)|**j==i) {
                 let mut spans = vec![];
-                needs(cell.inputs(),&mut spans,&mut vec![]);
+                needs(cell.inputs(),at.scope,&mut spans,&mut vec![]);
                 if !spans.is_empty() || field.dtype.is_struct() || *range!=(0..plan.rows()) && cell.ready().is_none() { continue }
                 let Some(table) = self.table(cell,at) else { continue };
                 if !table.dtype().eq_ignore_nullability(&field.dtype) { continue }
@@ -256,7 +288,7 @@ impl Lattice {
             }
             Ok((i,col,pages,OnceLock::new(),counts.column(i)))
         }).collect::<VortexResult<_>>()?;
-        for (_,cells) in &mut found { cells.retain(|(i,_)|tested(*i)) }
+        for (_,cells) in &mut found { cells.retain(|(i,_)|tested(*i) || self.query.uses_zone(*i)) }
         Ok(Some((cols,strips,found)))
     }
 
@@ -313,13 +345,14 @@ pub(super) fn codes(column:&Arc<ColumnPlan>) -> &Arc<ColumnPlan> {
     }
 }
 
-pub(super) fn needs(inputs:&[Need],spans:&mut Vec<Span>,cells:&mut Vec<Arc<dyn AnyCell>>) {
+pub(super) fn needs(inputs:&[Need],scope:&Scope,spans:&mut Vec<Span>,cells:&mut Vec<Arc<dyn AnyCell>>) {
     for input in inputs {
         match input {
             Need::Bytes(span) => spans.push(*span),
             Need::Value(cell) if cell.ready().is_none() && !cells.iter().any(|c|Arc::ptr_eq(c,cell)) => {
                 cells.push(cell.clone());
-                needs(cell.inputs(),spans,cells);
+                // A value at hand asks for nothing more.
+                if scope.find(cell).is_none_or(|s|s.1.try_lock().is_none_or(|v|v.is_none())) { needs(cell.inputs(),scope,spans,cells); }
             }
             Need::Value(_) => (),
         }
@@ -328,8 +361,9 @@ pub(super) fn needs(inputs:&[Need],spans:&mut Vec<Span>,cells:&mut Vec<Arc<dyn A
 
 /// The nodes under a page, in the coordinates of the column. A lazy child is visited here only, and
 /// the later decode uses the same description.
-pub(super) fn page_inputs(plan:&Arc<ColumnPlan>,rows:Range<u64>,spans:&mut Vec<Span>,cells:&mut Vec<Arc<dyn AnyCell>>) -> VortexResult<Arc<ColumnPlan>> {
-    let own = |cell:Arc<dyn AnyCell>,spans:&mut Vec<Span>,cells:&mut Vec<_>| needs(&[Need::Value(cell)],spans,cells);
+pub(super) fn page_inputs(plan:&Arc<ColumnPlan>,rows:Range<u64>,scope:&Scope,spans:&mut Vec<Span>,cells:&mut Vec<Arc<dyn AnyCell>>) -> VortexResult<Arc<ColumnPlan>> {
+    vortex_ensure!(plan.objects().is_empty(),"unsupported cursor input: objects listed below a file");
+    let own = |cell:Arc<dyn AnyCell>,spans:&mut Vec<Span>,cells:&mut Vec<_>| needs(&[Need::Value(cell)],scope,spans,cells);
     Ok(match plan.shape() {
         Shape::Concat { row_ends,.. } => {
             let first = row_ends.partition_point(|&e|e<=rows.start);
@@ -337,18 +371,18 @@ pub(super) fn page_inputs(plan:&Arc<ColumnPlan>,rows:Range<u64>,spans:&mut Vec<S
             for i in first..row_ends.len() {
                 let start = if i==0 { 0 } else { row_ends[i-1] };
                 if start>=rows.end { break }
-                parts.push(page_inputs(&plan.get(i)?,rows.start.max(start)-start..rows.end.min(row_ends[i])-start,spans,cells)?);
+                parts.push(page_inputs(&plan.get(i)?,rows.start.max(start)-start..rows.end.min(row_ends[i])-start,scope,spans,cells)?);
             }
             Arc::new(ColumnPlan::lazy(plan.dtype().clone(),row_ends.clone(),move |i|Ok(parts[i-first].clone()))?)
         }
         Shape::Dict { codes,values } => {
-            let codes = page_inputs(codes,rows,spans,cells)?;
+            let codes = page_inputs(codes,rows,scope,spans,cells)?;
             own(values.entries().erase(),spans,cells);
             Arc::new(ColumnPlan::dict(codes,values.clone())?)
         }
         Shape::Validity { child,valid } => Arc::new(ColumnPlan::nullable(
-            page_inputs(child,rows.clone(),spans,cells)?,page_inputs(valid,rows,spans,cells)?)?),
-        Shape::Leaf(leaf) => { needs(leaf.inputs(),spans,cells); plan.clone() }
+            page_inputs(child,rows.clone(),scope,spans,cells)?,page_inputs(valid,rows,scope,spans,cells)?)?),
+        Shape::Leaf(leaf) => { needs(leaf.inputs(),scope,spans,cells); plan.clone() }
         Shape::Packed(cell) | Shape::Unopened(cell) => { own(cell.erase(),spans,cells); plan.clone() }
         _ => vortex_bail!("unsupported cursor input: {plan:?} in a page"),
     })

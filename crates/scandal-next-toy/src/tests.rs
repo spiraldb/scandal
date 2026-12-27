@@ -210,3 +210,16 @@ fn footer_larger_than_initial_suffix() -> VortexResult<()> {
         input.into_iter().map(|r| r.1).collect::<Vec<_>>());
     Ok(())
 }
+
+#[path = "../../scandal-next/tests/support/shares.rs"]
+mod shares;
+
+#[test]
+fn shares_match_the_older_core() -> VortexResult<()> {
+    let data = write(&rows(), true, &[]);
+    let names = [0, 1].map(|i: u8| scandal_next::plan::Object { name: vec![i], revision: vec![] });
+    let files: Vec<_> = names.into_iter().zip(&data).collect();
+    let key = schema().as_struct_fields().names()[0].to_string();
+    shares::check(|| Arc::new(file(data[0].len() as u64).unwrap()), &files, &scandal::session::new_scan_session(), &key, &[0, 1]);
+    Ok(())
+}

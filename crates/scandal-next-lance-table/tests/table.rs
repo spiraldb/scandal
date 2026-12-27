@@ -183,7 +183,6 @@ async fn write(root: &Path, keys: &[i64], size: usize, modulus: i64) -> Result<M
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "gap of the cursor: objects that a plan lists"]
 async fn random_tables() -> Result<()> {
     let mut state = 17_u64;
     let mut random = || {
@@ -257,7 +256,6 @@ async fn random_tables() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "gap of the cursor: objects that a plan lists"]
 async fn shared_footer_and_delete_across_batches() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("large.lance");
@@ -289,7 +287,6 @@ async fn shared_footer_and_delete_across_batches() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "gap of the cursor: objects that a plan lists"]
 async fn nullability_changes_without_rewriting_data() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("evolved.lance");
@@ -323,7 +320,6 @@ async fn nullability_changes_without_rewriting_data() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "gap of the cursor: objects that a plan lists"]
 async fn manifest_columns_share_one_tail_read() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("small.lance");
@@ -362,5 +358,26 @@ async fn exact_renamed_column_after_deletes() -> Result<()> {
     assert_eq!(actual, v);
     assert_eq!(v[..2], [3i64.into(), 5i64.into()]);
     assert_eq!(IntegerSum::wide_value(&v[2])?, Some(18));
+    Ok(())
+}
+
+#[path = "../../scandal-next/tests/support/shares.rs"]
+mod shares;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shares_match_the_older_core() -> Result<()> {
+    let session = new_scan_session();
+    for modulus in [2, 101] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("events.lance");
+        let keys: Vec<_> = (0..9000).map(|x| x * 7919 % 9001).collect();
+        let mut manifest = write(&root, &keys, 3000, modulus).await?;
+        // The last field of the first fragment is absent.
+        Arc::make_mut(&mut manifest.fragments)[0].files.pop();
+        let (table, paths) = listing(&root, &manifest, &session)?;
+        let files = paths.iter().map(|path| Ok((scandal_next::plan::Object { name: path.clone().into_bytes(), revision: vec![] }, fs::read(root.join(path))?)))
+            .collect::<Result<Vec<_>>>()?;
+        shares::check(|| Arc::clone(&table.plan), &files, &session, "key_id", &[0, 1, 2]);
+    }
     Ok(())
 }

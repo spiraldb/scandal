@@ -102,3 +102,22 @@ fn a_filter_and_a_projection_return_the_rows_of_the_present_engine() {
     }
     println!("{queries} queries, {selected} selective: {total:?} {baseline:?}");
 }
+
+#[path = "../../scandal-next/tests/support/shares.rs"]
+mod shares;
+
+#[test]
+fn shares_match_the_older_core() {
+    use arrow_array::{ArrayRef, Float64Array, Int64Array, StringArray};
+    let session = session();
+    let batch = RecordBatch::try_from_iter([
+        ("k", Arc::new(Int64Array::from_iter_values((0..9000).map(|x| x * 7919 % 9001))) as ArrayRef),
+        ("s", Arc::new(StringArray::from_iter((0..9000).map(|x| (x % 5 != 0).then(|| format!("text {}", x % 700)))))),
+        ("d", Arc::new(Float64Array::from_iter_values((0..9000).map(|x| f64::from(x) / 3.0)))),
+    ]).unwrap();
+    for seed in 0..6 {
+        let file = write(&mut Rng(seed), &batch, &session).unwrap();
+        let plan = common::resolve(&open(0, file.len() as u64, &session), &file, &mut Rng(0), &session).unwrap();
+        shares::check(|| Arc::clone(&plan), &shares::file(&file), &session, "k", &[0, 1, 2]);
+    }
+}

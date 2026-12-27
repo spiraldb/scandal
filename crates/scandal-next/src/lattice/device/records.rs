@@ -45,6 +45,7 @@ impl Records {
         #[cfg(any(test,feature="counters"))] {
             self.sample(2+_l.query.conditions.iter().any(|c|c.is_advice() && c.is_usable()) as usize,_rows);
             let c = &self.pages[_col];
+            #[cfg(feature="counters")] crate::counters::recipe();
             add(c,0,1); add(c,1,_rows); add(c,2,_value.lock().as_ref().unwrap().1.nbytes() as u64); add(c,6,_elapsed);
         }
     }

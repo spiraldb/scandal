@@ -150,7 +150,8 @@ impl<'a> Bind<'a> {
         let ctx = ExecutionCtx::new(session.clone());
         let landed = RefCell::new(Landed::default());
         let read = |span| landed.borrow().get(span);
-        let seen = Arrived::new(&read, &ctx, &[]);
+        let scope = Default::default();
+        let seen = Arrived::new(&read, &ctx, &scope);
         let mut flying = Vec::<Span>::new();
         loop {
             let mut root: Option<Value> = None;

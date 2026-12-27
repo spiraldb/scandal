@@ -16,8 +16,6 @@ use scandal_lance_file::schema_dtype;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Directory, Object, Plan, Span, Step};
 use scandal_next_lance::open_columns;
-use vortex_array::IntoArray;
-use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -143,10 +141,7 @@ fn fragment(
             Plan::unopened(rows, ty, refine)
         } else {
             vortex_ensure!(ty.is_nullable(), "missing required Lance field {id}");
-            let null = Scalar::null(ty.clone());
-            let values = ColumnPlan::resident(ConstantArray::new(null, 1).into_array());
-            let codes = ColumnPlan::resident(ConstantArray::new(0u8, rows as usize).into_array());
-            ColumnPlan::dict(codes, values)?
+            ColumnPlan::constant(rows, Scalar::null(ty.clone()))
         };
         Ok(Arc::new(plan))
     });

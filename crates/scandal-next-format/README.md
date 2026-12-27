@@ -149,8 +149,8 @@ fn main() -> VortexResult<()> {
         }
     }
     assert_eq!(output, [7, 3]);
-    // The cursor reads the values again. It does not use the suffix that came with the count.
-    assert_eq!((requests, bytes), (2, data.len() as u64 + 12));
+    // The trailer already supplied the values.
+    assert_eq!((requests, bytes), (1, data.len() as u64));
     Ok(())
 }
 ```

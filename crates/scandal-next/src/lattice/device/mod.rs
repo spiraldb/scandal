@@ -7,6 +7,8 @@ use crate::plan::{Need, Plan};
 use crate::scan::{Batch, Config, Progress, Stats};
 #[cfg(test)]
 use crate::scan::Query;
+use crate::plan::Object;
+use plan::Sources;
 use crossbeam_queue::SegQueue;
 use rustc_hash::FxHashMap;
 use scandal::kernel::group_by::eval_grouped_partials;
@@ -34,6 +36,7 @@ mod plan;
 pub(super) mod records;
 use records::Records;
 use file::File;
+pub(crate) use plan::Scope;
 pub(super) use file::Strip;
 
 type Grant = Arc<dyn Send+Sync>;
@@ -46,24 +49,28 @@ struct Device {
     lattice:Lattice, scan:Arc<Scan>, workers:usize, ordered:bool, prefix:bool, speculative:bool,
     advice:Vec<Option<ConditionId>>, records:Arc<Records>,
     groups:Vec<plan::Group>, active:Vec<ArcSwapOption<File>>, boundaries:Vec<AtomicUsize>,
-    opening:Vec<Mutex<Option<(Arc<Plan>,Args)>>>, planning:AtomicUsize,
+    opening:Vec<Mutex<Option<(Arc<Plan>,Args,plan::Scope)>>>, planning:AtomicUsize,
     front:SegQueue<(u64,Option<usize>,Input<()>)>, history:Mutex<Path>, width:AtomicUsize,
     needed:AtomicU64, until:AtomicU64, budget:scandal_next_core::Budget<Engine>,
     wait_slot:Arc<AtomicBool>, wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
-    notify:Arc<dyn Fn()+Send+Sync>, objects:Vec<crate::lattice::Object>,
+    notify:Arc<dyn Fn()+Send+Sync>, scope:Arc<plan::Scope>, named:bool,
+    /// What the table knows of its files before any of them is opened.
+    catalog:crate::condition::Facts,
     busy:AtomicBool, outstanding:Arc<AtomicU64>,
     wants:Wants, link:Arc<Link>, flying:Arc<AtomicUsize>, capacity:usize, readers:Option<Arc<AtomicUsize>>, costs:Arc<[AtomicU64;3]>,
     output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize, host_gap:AtomicU64, last_host:AtomicU64,
 }
 impl Lattice {
-    pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
+    pub(crate) fn drive(self, config:Config, ordered:bool, named:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
         let mut lattice = self;
         if let Some(heap) = config.top_k { lattice.top_k(heap) }
-        if let Some(reason) = lattice.gap() {
-            return Err(vortex_err!("the cursor has no {reason} yet"))
-        }
-        lattice.sources = config.objects.clone();
-        let groups = lattice.enter(ordered)?;
+        if let Some(reason) = lattice.gap() { return Err(vortex_err!("the cursor has no {reason} yet")) }
+        // The host's objects, under those that the table lists. A host that starts reads itself
+        // knows an object by its number, as the format does.
+        let mut scope = plan::Scope::default();
+        if named { scope.names.add((0..).zip(config.objects)) }
+        let mut catalog = crate::condition::Facts::default();
+        let groups = lattice.enter(ordered,named,&mut scope,&mut catalog)?;
         if !lattice.plan.is_dense() { lattice.query.drop_deleted()? }
         let bank = config.bank.ok_or_else(|| vortex_err!("a cursor needs a bank"))?;
         let budget = bank.budget().clone();
@@ -100,7 +107,7 @@ impl Lattice {
             boundaries:(0..=groups.len()).map(|_|AtomicUsize::new(0)).collect(),
             lattice,ordered,scan,workers,prefix,speculative,advice,records:records.clone(),groups,width,
             planning:Default::default(),front:Default::default(),history:Default::default(),
-            budget,wait_slot,wait_memory,wake,notify,objects:config.objects,capacity,readers,costs,link,
+            budget,wait_slot,wait_memory,wake,notify,scope:Arc::new(scope),named,catalog,capacity,readers,costs,link,
             busy:Default::default(),outstanding:Default::default(),wants:Default::default(),flying:Default::default(),
             output:Default::default(),sequence:Default::default(),drain:Default::default(),
             host_gap:AtomicU64::new(1),last_host:Default::default(),
@@ -252,7 +259,7 @@ impl Device {
             let Some(file) = self.active[g].load_full() else { return Ok(()) };
             let mut fields = vec![];
             let units = file.run(self,goal,range,push,&expose,&mut fields,seat,now)?;
-            io::offer(&self.wants,file.offer(fields,after));
+            file.scope.offer(&self.wants,file.offer(fields,after));
             let elapsed = (now().saturating_sub(begin)/units.max(1) as u64).max(1);
             if matches!(goal,Goal::Reduce(_)) { self.costs[1].fetch_min(elapsed,Relaxed); }
             if matches!(goal,Goal::Visible(_)) { self.costs[2].fetch_min(elapsed,Relaxed); }

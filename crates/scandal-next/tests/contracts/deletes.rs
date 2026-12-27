@@ -160,7 +160,6 @@ fn a_part_of_the_flags_that_is_resident_costs_no_read() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: a cell held above several files is read for each"]
 fn one_source_of_positions_serves_two_files() {
     let gone = bytes_of(&[2, 4, 7]);
     for at_once in [true, false] {
@@ -291,7 +290,6 @@ fn found(plan: Plan, files: &[(&[u8], &[u8])], opened: usize, at_once: bool) -> 
 fn ints(rows: std::ops::Range<i32>) -> Vec<u8> { rows.flat_map(i32::to_le_bytes).collect() }
 
 #[test]
-#[ignore = "gap of the cursor: objects that a plan lists"]
 fn a_manifest_brings_the_files_it_names() {
     let (a, b) = (ints(0..4), ints(4..8));
     // The manifest is the names of two files, one byte each. The scan knows the manifest only.
@@ -313,7 +311,6 @@ fn a_manifest_brings_the_files_it_names() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: objects that a plan lists"]
 fn the_nearest_listing_says_what_a_number_is() {
     let (a, b, gone) = (ints(0..4), ints(4..8), bytes_of(&[2, 4, 7]));
     let files: [(&[u8], &[u8]); 5] = [(b"data", b""), (b"gone", &gone), (b"a", &a), (b"b", &b), (b"other", b"")];
@@ -336,7 +333,6 @@ fn the_nearest_listing_says_what_a_number_is() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: objects that a plan lists"]
 fn a_relisted_number_does_not_inherit_another_files_tail() {
     let child = group_in(0,0);
     let child = Plan::concat(root(),vec![child]).unwrap().with_objects([(0,object(b"other"))]).unwrap();

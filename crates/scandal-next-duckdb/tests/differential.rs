@@ -519,3 +519,20 @@ fn exact_prefixes_limits_and_deleted_extrema() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[path = "../../scandal-next/tests/support/shares.rs"]
+mod shares;
+
+#[test]
+fn shares_match_the_older_core() {
+    let session = scandal::session::new_scan_session();
+    for compression in ["uncompressed", "auto"] {
+        let dir = tempfile::tempdir().unwrap();
+        duckdb(dir.path(), &format!("SET force_compression = '{compression}'; ATTACH 'f.duckdb' AS f (ROW_GROUP_SIZE 4096);
+            CREATE TABLE f.t AS SELECT i * 7919 % 9001 AS k, CASE WHEN i % 5 <> 0 THEN 'text ' || i % 700 END AS s, i / 3.0 AS d FROM range(9000) r(i);
+            CHECKPOINT f; DELETE FROM f.t WHERE k % 3 = 0; CHECKPOINT f; DETACH f;"));
+        let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
+        let plan = load(&scandal_next_duckdb::open(0, "t", &session), &file, &session).unwrap().0;
+        shares::check(|| Arc::clone(&plan), &shares::file(&file), &session, "k", &[0, 1, 2]);
+    }
+}

@@ -172,7 +172,7 @@ impl ZoneTable {
         })
     }
 
-    pub(super) fn zone_len(&self, i: usize) -> u64 {
+    pub(crate) fn zone_len(&self, i: usize) -> u64 {
         self.row_ends[i] - i.checked_sub(1).map_or(0, |prev| self.row_ends[prev])
     }
 

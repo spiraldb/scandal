@@ -35,7 +35,7 @@ fn measures(p:&Plan) -> Emit {
 }
 
 #[test]
-#[ignore = "gap of the cursor: aggregates from zones"]
+#[ignore = "gap of the cursor: pricing a map for a reduction"]
 fn buy_only_a_profitable_table_and_emit_exact_states() {
     for cost in [32,65536] {
         let stats = table(Zone { min_exact:true,max_exact:true,sum:Some(10i64.into()),..claim(1) });
@@ -63,7 +63,7 @@ fn partial_filter_or_deletes_invalidate_whole_answers() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: aggregates from zones"]
+#[ignore = "gap of the cursor: partial extrema across zones"]
 fn each_measure_uses_only_its_unanswered_pages() {
     let pages = Arc::new(Plan::concat(ints([0]).dtype().clone(),vec![Arc::new(data(0,1)),Arc::new(data(5000,10))]).unwrap()
         .with_evidence(Evidence::zones(Cell::ready(ZoneTable::from_zones(ints([0]).dtype().clone(),
@@ -81,7 +81,7 @@ fn each_measure_uses_only_its_unanswered_pages() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: aggregates from zones"]
+#[ignore = "gap of the cursor: extrema across groups"]
 fn a_row_extremum_can_rule_out_a_later_group() {
     for max in [false,true] {
         let base = if max { -10 } else { 10 };
@@ -96,7 +96,7 @@ fn a_row_extremum_can_rule_out_a_later_group() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: aggregates from zones"]
+#[ignore = "gap of the cursor: grouped aggregates from zones"]
 fn a_constant_key_and_an_exact_measure_make_one_group() {
     let a = data(0,1).with_evidence(Evidence::zones(Cell::ready(table(Zone { min_exact:true,max_exact:true,..claim(1) }))));
     let z = Zone { min:Some(7i64.into()),upper:Some(InclusiveUpper(7i64.into())),null_count:Some(0),..Default::default() };
@@ -114,7 +114,7 @@ fn a_constant_key_and_an_exact_measure_make_one_group() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: aggregates from zones"]
+#[ignore = "gap of the cursor: distinct from dictionary statistics"]
 fn distinct_needs_proof_that_every_entry_occurs() {
     for used in [1u64,2] {
         let codes = Plan::array(4,ints([0]).dtype().clone(),Span { object:0,offset:0,len:4096 },move |_|
@@ -154,7 +154,6 @@ fn unnest_limits_elements_after_the_element_filter() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: aggregates from zones"]
 fn whole_sum_survives_another_columns_shorter_zones() {
     let a = data(0,1).with_evidence(Evidence::zones(Cell::ready(table(Zone { sum:Some(10i64.into()),..claim(1) }))));
     let zones = ZoneTable::from_zones(ints([0]).dtype().clone(),vec![2,4].into(),
@@ -171,7 +170,6 @@ fn whole_sum_survives_another_columns_shorter_zones() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: aggregates from zones"]
 fn no_map_for_counts_already_proved_by_the_schema() {
     let cell = Cell::read(Span { object:0,offset:10000,len:20 },move |_| Ok(Step::Ready(table(claim(1)),0)));
     let p = group(vec![Arc::new(data(0,1).with_evidence(Evidence::zones(cell)))]);
@@ -192,7 +190,7 @@ fn an_empty_scalar_over_multiple_groups_still_emits_zero() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: aggregates from zones"]
+#[ignore = "gap of the cursor: mixed computed and settled measures"]
 fn a_computed_measure_does_not_open_an_already_settled_field() {
     let map = table(Zone { min_exact:true,max_exact:true,..claim(1) });
     let a = ColumnPlan::unopened(4,ints([0]).dtype().clone(),Cell::read(Span { object:0,offset:0,len:4096 },
@@ -220,7 +218,6 @@ fn checked_sum_needs_a_safe_prefix_and_float_sums_need_rows() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: aggregates from zones"]
 fn decimal_sum_and_nullable_text_extrema_preserve_the_partial_types() {
     let dtype = DType::Decimal(DecimalDType::new(9,2),Nullability::Nullable);
     let value = Scalar::decimal(DecimalValue::I128(123),DecimalDType::new(19,2),Nullability::Nullable);
@@ -294,7 +291,7 @@ fn grouping_keeps_separate_dictionary_domains_for_the_code_kernel() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: aggregates from zones"]
+#[ignore = "gap of the cursor: aggregate before opening groups"]
 fn file_statistics_need_no_group_visits() {
     let dtype = group(vec![ints([1])]).dtype().clone();
     let t = ZoneTable::from_zones(ints([1]).dtype().clone(),[4,8].into(),&[

@@ -8,9 +8,11 @@ use scandal::plan::Emit;
 use vortex_array::ArrayRef;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexError, VortexResult};
+use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
+use scandal_next_core::seam as core;
+use crate::seam as seam;
 use super::bank::Bank;
 use crate::lattice::{Lattice,cursor::device::{Cancel,Drive}};
 use crossbeam_queue::SegQueue;
@@ -56,7 +58,7 @@ pub enum Wanted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
     Present,
-    /// Needs a [`Bank`], whose device does the reads.
+    /// Prototype cursor. A host without a bank gets the reads from [`Worker::step`].
     Cursor,
 }
 
@@ -194,29 +196,43 @@ impl Batch {
 #[must_use = "a read that is dropped has failed"]
 pub struct Read {
     span: Span,
-    of: Option<(Flight, WeakHandle)>,
+    of: Option<Of>,
+}
+
+/// The engine's side of a read that is under way.
+enum Of {
+    Present(Flight, WeakHandle),
+    Cursor(core::Taken<seam::Engine>),
 }
 
 impl Read {
-    pub(super) fn new(flight: Flight, scan: WeakHandle) -> Self { Self { span: flight.span, of: Some((flight, scan)) } }
+    pub(super) fn new(flight: Flight, scan: WeakHandle) -> Self { Self { span: flight.span, of: Some(Of::Present(flight, scan)) } }
 
     pub fn span(&self) -> Span { self.span }
 
     /// The batch that it was issued for.
-    pub(super) fn at(&self) -> Option<u64> { self.of.as_ref().map(|(flight, _)| flight.at) }
+    pub(super) fn at(&self) -> Option<u64> { match &self.of { Some(Of::Present(flight, _)) => Some(flight.at), _ => None } }
 
     /// From any thread. The time is on the clock that is given to [`Worker::step`].
     pub fn complete(mut self, now_ns: u64, result: VortexResult<ByteBuffer>) {
-        if let Some((flight, scan)) = self.of.take() { scan.enter(|shared| shared.complete(flight, now_ns, result)); }
+        match self.of.take() {
+            Some(Of::Present(flight, scan)) => { scan.enter(|shared| shared.complete(flight, now_ns, result)); }
+            Some(Of::Cursor(read)) => read.complete(result.map(seam::Bytes), now_ns),
+            None => {}
+        }
     }
 }
 
 impl Drop for Read {
     fn drop(&mut self) {
-        if let Some((flight, scan)) = self.of.take() {
-            // Vortex may be set to panic wherever a message is made, and this may be a panic already.
-            let error = VortexError::external(format!("a read of {:?} was dropped", self.span));
-            scan.enter(|shared| shared.complete(flight, 0, Err(error)));
+        match self.of.take() {
+            Some(Of::Present(flight, scan)) => {
+                // Vortex may be set to panic wherever a message is made, and this may be a panic already.
+                let error = VortexError::external(format!("a read of {:?} was dropped", self.span));
+                scan.enter(|shared| shared.complete(flight, 0, Err(error)));
+            }
+            // Dropped, a taken read fails its scan.
+            Some(Of::Cursor(_)) | None => {}
         }
     }
 }
@@ -268,7 +284,20 @@ pub struct Scan(Side);
 
 enum Side {
     Present(Present),
-    Cursor(Arc<SegQueue<Box<Drive>>>,Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>),
+    Cursor(Arc<SegQueue<Box<Drive>>>,Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>,Arc<Handed>),
+}
+
+/// Reads that a cursor issued for a host that gave no bank. A step hands them out, as reads. With a bank it stays empty.
+type Handed = SegQueue<core::Read<seam::Engine>>;
+
+/// Without a bank an object goes by its number. Reads that nobody waits for any more are dropped.
+fn hand(issued: &Handed, now_ns: u64, max: usize) -> Option<Vec<Read>> {
+    let reads: Vec<_> = std::iter::from_fn(|| issued.pop()).filter(|read| read.wanted()).take(max).map(|read| {
+        let object = u32::from_le_bytes(read.name().object.try_into().expect("a number"));
+        let span = Span { object, offset: read.span().bytes.start, len: read.span().len() as u32 };
+        Read { span, of: Some(Of::Cursor(read.take(now_ns))) }
+    }).collect();
+    (!reads.is_empty()).then_some(reads)
 }
 
 /// The right of one thread at a time to work on a scan. Workers come and go while it runs. A worker
@@ -278,7 +307,7 @@ pub struct Worker(Hand);
 
 enum Hand {
     Present(PresentWorker),
-    Cursor(Option<Box<Drive>>,Arc<SegQueue<Box<Drive>>>),
+    Cursor(Option<Box<Drive>>,Arc<SegQueue<Box<Drive>>>,Arc<Handed>),
 }
 
 impl Scan {
@@ -291,23 +320,32 @@ impl Scan {
     }
 
     /// Fails if the engine cannot run the query. Once a worker has started, errors end the scan.
-    pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
+    pub fn open(plan: Arc<Plan>, query: Query, mut config: Config) -> VortexResult<Self> {
         if config.engine == Engine::Present {
             return Ok(Self(Side::Present(Present::open(plan, query, config)?)))
         }
         let ordered = query.ordered;
         let mut lattice = Lattice::new(plan, query, config.session.clone())?;
+        let (handed, named) = (Arc::new(Handed::default()), config.bank.is_some());
+        if !named {
+            let (queue, heard) = (Arc::downgrade(&handed), config.notify.clone());
+            config.bank = Some(Bank::new(config.memory, config.reads, move |reads| {
+                let Some(queue) = queue.upgrade() else { return };
+                for read in reads { queue.push(read) }
+                heard();
+            }));
+        }
         lattice.batch = config.batch_rows.max(1) as u64;
         let notify = config.notify.clone();
-        let (workers, cancel, stats) = lattice.drive(config, ordered, move |_| notify())?;
-        Ok(Self(Side::Cursor(Arc::new(workers), cancel, stats)))
+        let (workers, cancel, stats) = lattice.drive(config, ordered, named, move |_| notify())?;
+        Ok(Self(Side::Cursor(Arc::new(workers), cancel, stats, handed)))
     }
 
     /// One for each thread, or each partition, that is to work on it.
     pub fn worker(&self) -> Worker {
         Worker(match &self.0 {
             Side::Present(scan) => Hand::Present(scan.worker()),
-            Side::Cursor(seats,..) => Hand::Cursor(Some(seats.pop().expect("more partitions than seats")),seats.clone()),
+            Side::Cursor(seats,_,_,handed) => Hand::Cursor(seats.pop(),seats.clone(),handed.clone()),
         })
     }
 
@@ -316,14 +354,14 @@ impl Scan {
     pub fn cancel(&self, error: VortexError) {
         match &self.0 {
             Side::Present(scan) => scan.cancel(error),
-            Side::Cursor(_,cancel,_) => cancel(error),
+            Side::Cursor(_,cancel,..) => cancel(error),
         }
     }
 
     pub fn stats(&self) -> Stats {
         match &self.0 {
             Side::Present(scan) => scan.stats(),
-            Side::Cursor(_,_,stats) => stats(),
+            Side::Cursor(_,_,stats,_) => stats(),
         }
     }
 
@@ -338,7 +376,7 @@ impl Scan {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if let Hand::Cursor(step,seats) = &mut self.0 { seats.push(step.take().unwrap()) }
+        if let Hand::Cursor(step,seats,_) = &mut self.0 && let Some(step) = step.take() { seats.push(step) }
     }
 }
 
@@ -352,7 +390,16 @@ impl Worker {
     pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
         match &mut self.0 {
             Hand::Present(worker) => worker.step(now_ns, max_reads),
-            Hand::Cursor(step,_) => step.as_mut().unwrap()(&now_ns),
+            Hand::Cursor(step,seats,handed) => {
+                if let Some(reads) = hand(handed, now_ns(), max_reads) { return Ok(Progress::Reads(reads)) }
+                if step.is_none() { *step = seats.pop() }
+                let step = step.as_mut().ok_or_else(|| vortex_err!("more workers step a cursor than it has seats"))?;
+                match step(&now_ns)? {
+                    // The step may have issued what everyone waits for.
+                    Progress::Idle => Ok(hand(handed, now_ns(), max_reads).map_or(Progress::Idle, Progress::Reads)),
+                    progress => Ok(progress),
+                }
+            }
         }
     }
 
