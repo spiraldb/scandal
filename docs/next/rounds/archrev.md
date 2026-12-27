@@ -45,7 +45,7 @@ Its injected error failed the scan (Z18–23). The test that passes cancels a la
 Rank closes the suffix, but the queue labels every piece with the group's start. It still passes
 `base < until` (D/decide.rs:84–94, D/mod.rs:254–265, D/io.rs:65–73,108–131,36–38).
 Even a speculative fetch with no continuation counts against completion (D/evidence.rs:108–117,
-C/reads.rs:15–32). Give each subscription a revocable interest tied to its actual strip or shared page.
+C/reads.rs:15–32). Tie each subscription to its actual strip or shared page so that it can be revoked.
 At pull, discard the last unwanted one, retire its wait, promote surviving shared demand, retry only live
 members on drop. Cancel explicitly instead of landing fake empty bytes (D/io.rs:47–52,92–99).
 Defer speculative errors to required use under a prefix (J90). Should host-io.md:15–16 distinguish those?
@@ -78,7 +78,8 @@ Trim neighbours to fit, never borrow to bridge. Skip blocked seeds, register and
 and on head change (C/memory.rs:27–40, D/reduce.rs:145–155). A dropped flight refunds and reoffers.
 On success transfer the charge to the buffer through the last slice (seam/mod.rs:31–50). Before decode
 reserve predicted *additional* storage once at the page maker, reconcile actual retained allocations,
-and transfer credit through aliases or explicitly to the host. Zero-copy mustn't pay twice. Currently
+and transfer credit through aliases or explicitly to the host. Zero-copy mustn't pay twice.
+A prediction controls admission only. A hard decode limit needs a declared upper bound or a fallible budgeted allocator before allocation (plan.rs:335–344, D/file.rs:303–320). Currently
 the grant follows the first strip, crossing users and queued output, then falls off at pop even if arrays
 survive (D/file.rs:222–229, D/reduce.rs:28–32,135–146, D/mod.rs:292–296, H:172–184).
 Charge resident-only work too. Use shared host credit for concurrent scans or call these per-scan limits
@@ -95,7 +96,7 @@ core Pending without a producer (Z6, C/reads.rs:15–32,56–63). Make registeri
 in the same operation or cancel on unwind. Hide Slot.value and route every completion through land
 (C/coverage.rs:55–59,68–87). This was a direct core API probe. I saw no adapter do it.
 
-**M · Key subdecodes too.** Two lists, offsets [0,1,2] at 0, two elements at 100, project both.
+**M · Key nested decodes too.** Two lists, offsets [0,1,2] at 0, two elements at 100, project both.
 Two reads, two rows, **two calls** to the offsets array decoder promised once (Z25, plan.rs:502–512).
 The element miss restarts offsets. Only cells are carried across that retry (P/lists.rs:87–124,
 P/pages.rs:196–218, D/file.rs:303–316). Give a whole leaf its own result slot in scope. For a selective
@@ -137,7 +138,7 @@ the gate itself so a forgotten push cannot strand a live wait (C/reads.rs:54–6
 
 **M · Fix choice before feed.** Exact test wins first, only then may its map compete. Advice keys
 can already be offered (D/decide.rs:25–34,49–60, D/evidence.rs:149–183, P/planning.rs:25–53).
-T47,54 shows V-C23 at 672/667 MB vs base 372/439. In X20–38 LIKE left six and the bound left zero.
+T47,54 shows V-C23 at 671.8/666.9 MB vs base 371.6/438.5. In X20–38 LIKE left six and the bound left zero.
 Take X's cross-test comparison including recipes for pending bounds. Learn once over the selected map
 range. X52–60 gives C23 867→392 MB, C24 150→77 with equal hashes **against 705b388d8**, no combined
 result. Still 183 vs 130 URL pages and 12.4 MB gaps in winning files (X40–50). Price distinct avoidable
@@ -148,7 +149,8 @@ but no savable bytes. Currently unlanded counts again, even for refinement (D/ev
 uncovered worker time divided by work per landing, clips by slots and subtracts flights. But W is configured,
 stock counts runs, a single run can feed several seats, claimed pieces disappear, planning is excluded, and the
 same deficit then counts spans and stretches (C/mod.rs:80–85,205–215, D/file.rs:212–218,248–252).
-A single worker drove the 128-seat example. Poll takes output, tries planning then takes FIFO, with
+Delay is completed mean wait alone (K:129–132), despite R61's age and movement terms (T10–12).
+A single worker drove the 128-seat memory example. Poll takes output, tries planning then takes FIFO, with
 no persistent role (D/mod.rs:285–331, P/mod.rs:45). Where are J35–38,58–62's claims and host backlog?
 Keep one rule per stage. Refill if its usable work will drain before replenishment. Include already
 claimed production once at expected arrival. Reserve the next turn for each active consumer, only
@@ -158,7 +160,7 @@ until idle or the saving pays for moving. Reading stays a host pull. T7–9 supp
 speculation. Fold it into one regret window, since any first generation currently lifts it (D/mod.rs:179,231–235).
 S · J13–15 would start a second test on idle. The strip has one missing count and one trial (D/file.rs:27–32,
 340–367, D/decide.rs:51–73). Keep one exact test until a second can independently pay and retire.
-S · Derive queued work from the same range union. Queue length counts keys, bytes count subscribers,
+S · Derive queued work from the same range union. Queue length counts keys, bytes sum queued pieces,
 and wait_bytes subtracts that sum from a physical trip (D/io.rs:55–60,123–142, D/evidence.rs:69–73).
 
 **S · Feed rules 5–8.** Publish a refill together, stop at cancellable boundaries. Pull one as above. Bridge
@@ -203,7 +205,7 @@ one, yielding each loop with several cursor partitions (F/host.rs:22,181–196,2
 
 ## Who gets surprised
 
-- **M · Format.** Input type silently chooses payload vs metadata, guards become packed. Listings below a file are rejected. Show these at declaration (`crates/scandal-next-format/src/routes.rs`:44–51,70–96,119–123, P/pages.rs:340,514). Both SQL hosts fetch by local number despite H:214–219. Resolve or reject shadowing before indexing (F/host.rs:125–135, F/files.rs:181–185, U/next.rs:237–244, U/readers.rs:90–95). SQL reachability untested.
+- **M · Format.** Input type silently chooses payload vs metadata, guards become packed. Listings below a file are rejected. Show these at declaration (`crates/scandal-next-format/src/routes.rs`:44–51,70–96,119–123, P/pages.rs:340,514). Both SQL hosts fetch by local number despite H:214–219. Resolve or reject shadowing before indexing (F/host.rs:125–135, F/files.rs:181–185, U/next.rs:237–244, U/readers.rs:90–95). SQL reachability untested. DuckDB uses the handle index as revision. Keep this identity scan-local (U/next.rs:218–225, plan/objects.rs:9–10).
 - **M · Host.** Arm before step, latch even during the call, no callback reentry. An excess worker can panic in seat() before step can report exhaustion. Return Option at acquisition (H:105–114,331–336,406–430). Mixed DataFusion queues a formed local span on the blocking pool. Dispatch by resource before pulling. Distinguish an already attempted NOWAIT suffix (F/files.rs:148–151,181–185,206–213, F/host.rs:92–108,123–135).
 - **S · 10,000 files.** One schema footer still means all opens or HEADs via try_join_all and retained handles. Even are_local walks every local file per reader. DuckDB snapshots all too (F/table.rs:54–59, F/files.rs:99–115,131–146, F/host.rs:93,123, U/next.rs:92–127). Cache locality, page the directory, bound opens independently, preserve revisions. Group arrays are eager, footer lead capped at workers, planning advances in order (D/plan.rs:163–181, D/mod.rs:136–139,211, D/file.rs:71,232).
 - **M · Object storage.** Revision includes last_modified but GET checks tag, version and size. With neither validator a same-size rewrite can pass. Require pinned versions or an immutable-source contract (F/files.rs:111–114,191–202). S · Equal-sized samples imply zero fitted setup even remotely (K:48–55,139–142,215–222). Keep uncertainty until size varies. P-top ×1 still reads 85 vs 62 MB at added latency (T72–74).
@@ -235,7 +237,7 @@ one, yielding each loop with several cursor partitions (F/host.rs:22,181–196,2
 |25|held L|Both hosts pass supported project, aggregate and unnest programs (F/exec.rs:161–169, U/next.rs:145, U/../table_function/init.rs:259–278).|
 |26|partly S|Goals and polling are explicit and synchronous. Should blocked transitions also be visible instead of boxed resumes and bit protocols (lattice.rs:20–24, C/reads.rs:9–31, D/decide.rs:6–12)?|
 |27|broken M|May correctness rely on callers pairing leave, minting disjoint stretches and returning the right bind span (H:400–403, C/coverage.rs:18–41, seam/load.rs:123–136)?|
-|28|partly S|Does removing terms on mean results suffice while delayed P-top regresses and C23 still reads extra early pages (T10–12,72–74, X40–50)?|
+|28|partly S|Do T's omission trials suffice while delayed P-top regresses and C23 still reads extra early pages (T10–12,72–74, X40–50)?|
 |29|held L|Paired SQL and replays on Parquet and Vortex, answer checks (T33–54).|
 |30|broken M|Are per-scan serialization points acceptable without a 128-worker contention result (D/io.rs:108–143, D/mod.rs:198, K:98, J98)?|
 |31|partly S|Do shrinking unclaimed prefixes count when stretches follow the fewest pages and an expensive single decode stays whole (J4–5,79, P/planning.rs:9–16, P/pages.rs:203–216, C/mod.rs:207–215)?|
