@@ -813,6 +813,39 @@ fn measured_demand_can_cover_later_footers_with_one_worker() {
 }
 
 #[test]
+fn a_dense_filter_shares_the_dictionary_across_output_batches() {
+    let entries = PrimitiveArray::from_iter(0..256i64).into_array();
+    let codes = PrimitiveArray::from_iter((0..4096u32).map(|i| i % 256)).into_array();
+    let plan = table(vec![
+        ColumnPlan::resident(PrimitiveArray::from_iter(0..4096i64).into_array()),
+        ColumnPlan::resident(DictArray::try_new(codes, entries.clone()).unwrap().into_array()),
+    ]);
+    let filter = vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(4095i64));
+    let query = Query {
+        rows: None,
+        ordered: true,
+        filter: Some(filter.bind(plan.dtype()).unwrap()),
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
+    };
+    let config = Config {
+        batch_rows: 512,
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(plan, query, config).unwrap();
+    let mut worker = scan.worker();
+    let mut rows = 0;
+    while let Progress::Output(batch) = advance(&mut worker).unwrap() {
+        let fields = batch.array.as_opt::<Struct>().unwrap();
+        let field = fields.unmasked_field(0);
+        let dict = field.as_opt::<Dict>().unwrap();
+        assert!(ArrayRef::ptr_eq(dict.values(), &entries));
+        rows += field.len();
+    }
+    assert_eq!(rows, 4095);
+}
+
+#[test]
 fn a_contiguous_projection_releases_unused_page_buffers() {
     let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
     let entries = PrimitiveArray::from_iter(0..8192i64).into_array();
