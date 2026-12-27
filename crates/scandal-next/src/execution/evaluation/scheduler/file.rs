@@ -6,6 +6,7 @@ pub(super) mod memory;
 use crate::ledger::Kind;
 use crate::plan::AnyCell;
 use pages::Arrived;
+use vortex_array::{IntoArray, arrays::VarBinView};
 #[path = "advice.rs"]
 mod advice;
 #[path = "decide.rs"]
@@ -618,9 +619,17 @@ impl File {
                         continue;
                     };
                     let elapsed = now().saturating_sub(start);
+                    d.records.page(program, col, n, &decoded, elapsed);
                     let made = {
                         let mut value = decoded.lock();
                         let (_, array, _, held) = value.as_mut().unwrap();
+                        // A position scan may keep a few views into every decoded
+                        // string page. Drop unused backing before publishing them.
+                        if program.query.rows.is_some()
+                            && array.is::<VarBinView>()
+                        {
+                            *array = array.clone().downcast::<VarBinView>().compact_buffers(&mut program.ctx.clone())?.into_array();
+                        }
                         let (made, buffers) = memory::retain(credit, array, &[], &input.args);
                         *held = buffers;
                         made as u64
@@ -628,7 +637,6 @@ impl File {
                     for (sum, n) in d.grown[col].iter().zip([bytes, made]) {
                         sum.fetch_add(n, Relaxed);
                     }
-                    d.records.page(program, col, n, &decoded, elapsed);
                     if !tests.is_empty() {
                         seat.2.push((goal, n, 0, elapsed))
                     }

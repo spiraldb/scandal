@@ -182,7 +182,12 @@ impl Gather {
         let first = head.saturating_mul(per_row);
         let metadata = q.requests.len() * size_of::<Request>();
         vortex_ensure!(first.saturating_add(metadata) <= self.config.memory, "batch exceeds gather budget");
-        if self.bank.available() < first {
+        let demand = q.requests.iter().map(|r| r.rows.len()).sum::<usize>();
+        // A known reuse within one scan also saves decode and planning.
+        // Prefer that to keeping bytes for an unknown future request.
+        if first > self.bank.available() || (q.measured.is_some()
+            && demand.saturating_mul(per_row + width) > self.bank.available())
+        {
             self.resident.lock().clear();
         }
         let Some(mut credit) = self.bank.take(first, false, &self.config.notify, || {}) else {
