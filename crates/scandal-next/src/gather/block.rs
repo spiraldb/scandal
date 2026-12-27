@@ -254,7 +254,7 @@ impl Work {
                 let Some(value) = at.value(&cell.erase())? else { return Ok(None) };
                 let file = plan.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
                 vortex_ensure!(self.hits.iter().all(|h| h.lane < file.rows()), "position outside opened file");
-                // Descendants retain the footer and its charge through their last turn.
+                // Descendants retain the footer through their last turn.
                 let mut scope = Scope::below(&self.scope);
                 scope.keep(self.cells.clone());
                 scope.keep(at.cells.take());

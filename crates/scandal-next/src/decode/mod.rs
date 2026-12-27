@@ -195,7 +195,7 @@ impl<'a, W> Arrived<'a, W> {
                 let mut made = None;
                 let start = cost.as_ref().map(|_| (owner.clock)());
                 self.parsing.set(needs.iter().find_map(|n| match n {
-                    Need::Bytes(s) => Some(s.object), Need::Value(child) => child.recipe().map(|r| r.object),
+                    Need::Bytes(s) => Some(s.object), Need::Value(child) => child.recipe().map(|(object, _)| object),
                 }));
                 let value = shared.1.try_make(|| {
                     match cell.parse_in(&Inputs(&args), Some(self.ctx.session()))? {

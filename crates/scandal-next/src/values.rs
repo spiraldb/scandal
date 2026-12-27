@@ -21,7 +21,6 @@ use crate::plan::{Object, Value};
 /// in the declaring scope, before comparing keys.
 #[derive(Clone, Copy, Hash, PartialEq, Eq, Ord, PartialOrd)]
 pub struct Recipe {
-    pub(crate) object: u32,
     pub(crate) offset: u64,
     pub(crate) len: u64,
     codec: TypeId,
@@ -130,8 +129,8 @@ impl Store {
 }
 
 impl Recipe {
-    pub(crate) fn file<C: 'static, T: 'static>(object: u32, len: u64, part: usize) -> Self {
-        Self { object, offset: 0, len, codec: TypeId::of::<C>(), result: TypeId::of::<T>(), part }
+    pub(crate) fn file<C: 'static, T: 'static>(len: u64, part: usize) -> Self {
+        Self { offset: 0, len, codec: TypeId::of::<C>(), result: TypeId::of::<T>(), part }
     }
 }
 
@@ -187,7 +186,7 @@ mod models {
     fn insertion_racing_with_drop() {
         loom::model(|| {
             let store = Store::new(size_of::<(Key, Entry)>() + 2);
-            let key = |id| (Arc::new(Object {name: vec![id], revision: vec![]}), Recipe::file::<(), u32>(0, 1, 0));
+            let key = |id| (Arc::new(Object {name: vec![id], revision: vec![]}), Recipe::file::<(), u32>(1, 0));
             store.insert(key(0), Arc::new(0), 1, 1.);
             let held = store.get(&key(0)).unwrap();
             let retired = Arc::downgrade(&held);
@@ -219,7 +218,7 @@ mod tests {
         let store = Store::with_workers(usize::MAX, workers);
         let keys: Vec<_> = (0..10_000usize).map(|i| {
             let file = Object { name: i.to_le_bytes().to_vec(), revision: vec![1] };
-            let key = (Arc::new(file), Recipe::file::<(), usize>(0, 1, 0));
+            let key = (Arc::new(file), Recipe::file::<(), usize>(1, 0));
             store.insert(key.clone(), Arc::new(i), 1, 1.);
             key
         }).collect();
@@ -253,7 +252,7 @@ mod tests {
     fn a_single_budget_spans_all_shards() {
         let size = size_of::<(Key, Entry)>();
         let store = Store::with_workers(4 * size, 16);
-        let key = |part| (Arc::new(Object { name: vec![], revision: vec![] }), Recipe::file::<(), usize>(0, 1, part));
+        let key = |part| (Arc::new(Object { name: vec![], revision: vec![] }), Recipe::file::<(), usize>(1, part));
         let other = (1..).find(|&n| shard(&key(n), 16) != shard(&key(0), 16)).unwrap();
         store.insert(key(0), Arc::new(0), size, 1.);
         store.insert(key(other), Arc::new(1), size, 2.);
@@ -273,7 +272,7 @@ mod tests {
     fn reuse_and_remake_cost_per_byte_compete_with_new_arrivals() {
         let size = size_of::<(Key, Entry)>();
         let store = Store::new(4 * size);
-        let key = |part| (Arc::new(Object {name: vec![], revision: vec![]}), Recipe::file::<(), usize>(0, 1, part));
+        let key = |part| (Arc::new(Object {name: vec![], revision: vec![]}), Recipe::file::<(), usize>(1, part));
         let put = |part, cost| store.insert(key(part), Arc::new(part), size, cost);
         put(0, 2.);
         put(1, 3.);

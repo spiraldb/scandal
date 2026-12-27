@@ -152,9 +152,10 @@ fn exercise(seed: usize, with_deletes: bool) {
             let footer = Cell::read(Span { object: 0, offset: 4_000_000, len: 3 },
                 move |_| Ok(Step::Ready(plan.clone(), 3))).keyed::<Trailer>(0, 4_000_003, 0);
             config.store = Some(Store::new(usize::MAX));
-            config.objects = vec![crate::plan::Object { name: vec![0], revision: vec![1] }];
+            let objects = vec![crate::plan::Object { name: vec![0], revision: vec![1] }];
+            config.objects = objects.clone().into();
             if seed % 3 == 1 {
-                let bound = Load::new(&footer, g.ctx.session(), &config.objects)
+                let bound = Load::new(&footer, g.ctx.session(), &objects)
                     .with_store(config.store.clone(), Estimate::LOCAL_DISK, || 0, Default::default())
                     .run(|_| Ok(vec![12, 13, 14].into()), || unreachable!()).unwrap();
                 assert!(Arc::ptr_eq(&file, &bound));
@@ -329,7 +330,7 @@ fn published_layout_survives_a_tiny_gather_budget() {
     for _ in 0..2 {
         let mut config = Config::new(scandal::session::new_scan_session());
         config.store = Some(store.clone());
-        config.objects = vec![Object { name: vec![0], revision: vec![1] }];
+        config.objects = vec![Object { name: vec![0], revision: vec![1] }].into();
         config.memory = 1;
         let g = Gather::open(plan.clone(), vec![0], config).unwrap();
         g.announce(0, Arc::from([1])).unwrap();

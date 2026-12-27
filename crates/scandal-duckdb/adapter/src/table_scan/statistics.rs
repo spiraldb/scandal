@@ -62,7 +62,7 @@ impl TableBindState {
             && let Some(slot) = file.facts.get(field.0)
         {
             let summary = slot.get_or_init(|| {
-                let Some((_, table)) = file.plan.resident_zones(field, &self.bind.session)
+                let Some(table) = file.plan.resident_zones(field, &self.bind.session)
                 else {
                     return Summary::default();
                 };

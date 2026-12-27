@@ -106,7 +106,7 @@ fn ranges_with(
     let mut config = Config::new(session);
     config.link.latency_ns = latency;
     config.store = store;
-    config.objects = vec![scandal_next::plan::Object { name: vec![1], revision: vec![1] }];
+    config.objects = vec![scandal_next::plan::Object { name: vec![1], revision: vec![1] }].into();
     config.reads = 1;
     let scan = Scan::open(plan, query, config).unwrap();
     let mut reads = vec![];

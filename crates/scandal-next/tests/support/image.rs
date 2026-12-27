@@ -61,7 +61,7 @@ pub fn scan(
     if let Some(link) = setup.link {
         config.link = link
     }
-    config.objects = std::mem::take(&mut setup.sources);
+    config.objects = std::mem::take(&mut setup.sources).into();
     let workers = config.workers;
     let scan = Scan::open(plan, query, config)?;
     let mut workers: Vec<_> = (0..workers).map(|_| scan.worker()).collect();

@@ -46,9 +46,12 @@ impl<L, V: Eq> Files<L, V> {
 
     pub fn span(&self, read: &Read) -> VortexResult<Span> {
         let span = read.span();
-        if let Some(pin) = self.pinned.get(span.object as usize).and_then(|p| p.get())
-            && read.object() == Some(pin.as_ref()) { return Ok(span) }
-        read.span_in(&self.objects)
+        if let Some(object) = read.object()
+            && self.pinned.get(span.object as usize).and_then(|p| p.get()).map(AsRef::as_ref) != Some(object)
+        {
+            vortex_bail!("unopened revision of {:?}", object.name);
+        }
+        Ok(span)
     }
 
     pub fn version(&self, index: usize) -> Option<&V> {

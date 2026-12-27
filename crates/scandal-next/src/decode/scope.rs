@@ -55,36 +55,54 @@ impl std::hash::Hash for Address {
     }
 }
 
+/// Numbered objects, either already listed or pinned on first open.
 #[derive(Clone, Default)]
-pub(crate) struct Sources {
-    names: Option<Arc<FxHashMap<u32, Arc<Object>>>>,
-    pub(crate) pinned: crate::files::Pins,
+pub enum Sources {
+    #[default]
+    Numbered,
+    Listed(Arc<FxHashMap<u32, Arc<Object>>>),
+    Pinned(crate::files::Pins),
+}
+
+impl FromIterator<Object> for Sources {
+    fn from_iter<I: IntoIterator<Item = Object>>(objects: I) -> Self {
+        let mut names = Self::default();
+        names.add((0..).zip(objects));
+        names
+    }
+}
+
+impl From<Vec<Object>> for Sources {
+    fn from(objects: Vec<Object>) -> Self {
+        objects.into_iter().collect()
+    }
 }
 
 impl Sources {
     pub(crate) fn add(&mut self, objects: impl IntoIterator<Item = (u32, Object)>) {
         let mut objects = objects.into_iter().peekable();
-        if objects.peek().is_some() {
-            Arc::make_mut(self.names.get_or_insert_with(Default::default))
-                .extend(objects.map(|(n, o)| (n, Arc::new(o))));
-        }
+        if objects.peek().is_none() { return }
+        if !matches!(self, Self::Listed(_)) { *self = Self::Listed(Default::default()) }
+        let Self::Listed(names) = self else { unreachable!() };
+        Arc::make_mut(names).extend(objects.map(|(n, o)| (n, Arc::new(o))));
     }
 
     pub(crate) fn source(&self, id: u32) -> Source {
-        if let Some(pin) = self.pinned.get(id as usize).and_then(|p| p.get()) {
-            return Source::named(pin.clone(), id);
-        }
-        self.original(id)
-    }
-
-    fn original(&self, id: u32) -> Source {
-        match &self.names {
-            None => Source::Number(id),
-            Some(names) => names
-                .get(&id)
-                .cloned()
-                .map_or(Source::Missing(id), |o| Source::named(o, id)),
-        }
+        let object = match self {
+            Self::Numbered => return Source::Number(id),
+            Self::Pinned(pins) => match pins.get(id as usize) {
+                Some(slot) => match slot.get() {
+                    Some(pin) => pin,
+                    None => return Source::Number(id),
+                },
+                None => return Source::Missing(id),
+            },
+            Self::Listed(names) => match names.get(&id) {
+                Some(object) => object,
+                None => return Source::Missing(id),
+            },
+        };
+        Source::named(object.clone(), id)
     }
 }
 
@@ -143,8 +161,7 @@ impl<W> Scope<W> {
         scope.clock = config.clock;
         scope.link = Some(link);
         scope.resident = config.resident.take();
-        scope.names.pinned = std::mem::take(&mut config.pinned);
-        scope.names.add((0..).zip(std::mem::take(&mut config.objects)));
+        scope.names = std::mem::take(&mut config.objects);
         scope
     }
 
@@ -187,7 +204,6 @@ impl<W> Scope<W> {
         if self.held.get().is_some() || !self.lent.is_empty() {
             *self = Self::below(&Arc::new(std::mem::take(self)));
         }
-        self.names.pinned = Default::default();
         self.names.add(objects.iter().cloned());
     }
 
@@ -197,7 +213,7 @@ impl<W> Scope<W> {
             span,
             // Discovery opens a handle for this ordinal, even for the
             // same path twice. Only subsequent byte ranges use its pin.
-            source: if span.len == 0 && !self.names.pinned.is_empty() {
+            source: if span.len == 0 && matches!(self.names, Sources::Pinned(_)) {
                 Source::Number(span.object)
             } else { self.names.source(span.object) },
         }
@@ -250,11 +266,9 @@ impl<W> Scope<W> {
 
     pub(super) fn key(&self, cell: &Arc<dyn AnyCell>) -> Option<crate::values::Key> {
         self.store.as_ref()?;
-        let mut recipe = cell.recipe()?;
-        if let Some(pin) = self.names.pinned.get(recipe.object as usize) { pin.get()?; }
-        let Source::Named(object, _) = self.names.source(recipe.object) else { return None };
+        let (number, recipe) = cell.recipe()?;
+        let Source::Named(object, _) = self.names.source(number) else { return None };
         if object.revision.is_empty() { return None }
-        recipe.object = 0;
         Some((object, recipe))
     }
 
@@ -264,9 +278,8 @@ impl<W> Scope<W> {
     }
 
     fn id(&self, cell: &Arc<dyn AnyCell>) -> Id {
-        if let Some(mut recipe) = cell.recipe() {
-            let source = self.names.source(recipe.object);
-            recipe.object = 0;
+        if let Some((number, recipe)) = cell.recipe() {
+            let source = self.names.source(number);
             Id::Physical(source, recipe)
         } else {
             Id::Local(Arc::as_ptr(cell).cast::<()>() as usize)
@@ -445,9 +458,9 @@ impl Source {
 fn distinct_handles_share_ranges_and_decodes_only_with_a_revision() {
     for revision in [vec![], vec![1]] {
         let mut scope = Scope::<()>::default();
-        scope.names.pinned = (0..2).map(|_| OnceLock::from(Arc::new(Object {
+        scope.names = Sources::Pinned((0..2).map(|_| OnceLock::from(Arc::new(Object {
             name: vec![1], revision: revision.clone(),
-        }))).collect();
+        }))).collect());
         let get = |object| {
             let span = Span { object, offset: 0, len: 10 };
             let cell = crate::plan::Cell::read(span, |_| Ok(crate::plan::Step::Ready(1u32, 0)))

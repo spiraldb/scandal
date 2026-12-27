@@ -18,6 +18,7 @@ use crate::execution::{
 };
 use crate::plan::{Plan, Span};
 use crate::seam::Object;
+pub use crate::decode::scope::Sources;
 
 /// Expressions are bound to the type of the plan that it is used on.
 pub struct Query {
@@ -67,9 +68,8 @@ pub struct Config {
     /// scan ([`Scan::more_reads`]).
     pub reads: usize,
     /// Objects numbered from zero. The scan identifies reads by name and revision.
-    pub objects: Vec<Object>,
+    pub objects: Sources,
     pub store: Option<Arc<crate::values::Store>>,
-    pub pinned: crate::files::Pins,
     pub clock: fn() -> u64,
     /// Private byte limit when the host supplies no shared bank.
     pub memory: usize,
@@ -108,8 +108,8 @@ impl Config {
             workers: 1,
             batch_rows: usize::MAX,
             reads: 8,
-            objects: vec![],
-            store: None, pinned: Default::default(), clock: || 0,
+            objects: Sources::default(),
+            store: None, clock: || 0,
             memory: Self::DEFAULT_MEMORY,
             bank: None,
             link: LinkEstimate::LOCAL_DISK,

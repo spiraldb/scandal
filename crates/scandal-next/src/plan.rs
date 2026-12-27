@@ -86,7 +86,7 @@ impl Cell<ZoneTable> {
 enum CellInner<T> {
     Derived(Arc<[OnceLock<Arc<T>>]>, usize, Box<dyn Fn() -> VortexResult<T> + Send + Sync>),
     Ready(Arc<T>),
-    Read { inputs: Vec<Need>, parse: Parse<T>, share: bool, key: Option<Box<crate::values::Recipe>> },
+    Read { inputs: Vec<Need>, parse: Parse<T>, share: bool, key: Option<Box<(u32, crate::values::Recipe)>> },
 }
 
 impl<T> Clone for Cell<T> {
@@ -165,7 +165,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
     /// before cloning the recipe. A ready value needs no key.
     pub fn keyed<C: 'static>(mut self, object: u32, len: u64, part: usize) -> Self {
         if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing") {
-            *key = Some(Box::new(crate::values::Recipe::file::<C,T>(object, len, part)));
+            *key = Some(Box::new((object, crate::values::Recipe::file::<C,T>(len, part))));
         }
         self
     }
@@ -174,9 +174,9 @@ impl<T: Send + Sync + 'static> Cell<T> {
     /// part to distinguish different interpretations of the same bytes.
     pub fn keyed_range<C: 'static>(mut self, span: Span, part: usize) -> Self {
         if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing") {
-            let mut recipe = crate::values::Recipe::file::<C, T>(span.object, span.len.into(), part);
+            let mut recipe = crate::values::Recipe::file::<C, T>(span.len.into(), part);
             recipe.offset = span.offset;
-            *key = Some(Box::new(recipe));
+            *key = Some(Box::new((span.object, recipe)));
         }
         self
     }
@@ -228,7 +228,7 @@ mod sealed {
 
 /// The engine's view of a cell. There are no others than [`Cell`].
 pub trait AnyCell: sealed::Sealed + Send + Sync {
-    fn recipe(&self) -> Option<crate::values::Recipe>;
+    fn recipe(&self) -> Option<(u32, crate::values::Recipe)>;
     fn indexed(&self) -> bool;
     fn inputs(&self) -> &[Need];
     fn ready(&self) -> Option<Value>;
@@ -243,7 +243,7 @@ pub trait AnyCell: sealed::Sealed + Send + Sync {
 }
 
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
-    fn recipe(&self) -> Option<crate::values::Recipe> {
+    fn recipe(&self) -> Option<(u32, crate::values::Recipe)> {
         match self {
             Self::Read { key, .. } => key.as_deref().copied(),
             _ => None,
@@ -979,7 +979,8 @@ impl Plan {
 
     /// Reuse whole-table zones converted by a host optimizer. The lookup
     /// must return only already published cells for this snapshot.
-    pub fn with_catalog(
+    #[cfg(test)]
+    pub(crate) fn with_catalog(
         self: Arc<Self>,
         lookup: impl Fn(usize) -> Option<Cell<ZoneTable>> + Send + Sync + 'static,
     ) -> VortexResult<Arc<Self>> {
@@ -1165,12 +1166,11 @@ impl<const R: bool> fmt::Debug for Plan<R> {
 
 impl Plan {
     /// A planner may convert resident metadata but must never issue an optional read.
-    /// Return the source cell too, so a host can reuse the conversion for this snapshot.
     pub fn resident_zones(
         &self,
         field: FieldOrdinal,
         session: &VortexSession,
-    ) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
+    ) -> Option<Arc<ZoneTable>> {
         self.evidence().iter().find_map(|offer| {
             let Evidence::Zones(get) = offer else {
                 return None;
@@ -1179,7 +1179,7 @@ impl Plan {
             let table = crate::seam::Load::new(&cell, session, &[])
                 .run(|_| Err(vortex_err!("nonresident statistics")), || unreachable!())
             .ok()?;
-            table.covers(self.rows()).then_some((cell, table))
+            table.covers(self.rows()).then_some(table)
         })
     }
 }

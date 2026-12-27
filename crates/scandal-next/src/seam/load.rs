@@ -189,7 +189,7 @@ impl<T: Send + Sync + 'static> Load<T> {
         self.scope.store = store;
         self.scope.link = Some(Arc::new(scandal_next_core::Link::new(link)));
         self.scope.clock = clock;
-        self.scope.names.pinned = pinned;
+        if !pinned.is_empty() { self.scope.names = crate::scan::Sources::Pinned(pinned); }
         self
     }
 

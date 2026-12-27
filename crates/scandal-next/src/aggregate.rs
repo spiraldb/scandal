@@ -181,7 +181,6 @@ impl Plan {
                 .entry(field.0)
                 .or_insert_with(|| self.resident_zones(field, ctx.session()))
                 .as_ref()?
-                .1
                 .as_ref();
             if !table.dtype().eq_ignore_nullability(&req.input_dtype()) {
                 return None;

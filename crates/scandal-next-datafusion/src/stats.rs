@@ -62,7 +62,7 @@ impl NextTable {
                 let Some(dtype) = dtype.as_struct_fields().field_by_index(field.0) else {
                     return Default::default();
                 };
-                let Some((_, table)) = self.0.plan.resident_zones(
+                let Some(table) = self.0.plan.resident_zones(
                     field, &self.0.session,
                 )
                 else {
@@ -98,7 +98,7 @@ impl NextTable {
         field: &Field,
         ctx: &mut ExecutionCtx,
     ) -> ColumnStatistics {
-        if let Some((_, table)) = plan.resident_zones(
+        if let Some(table) = plan.resident_zones(
             FieldOrdinal(index), &self.0.session,
         ) {
             return Self::summarize(&table, field, ctx);
@@ -218,7 +218,6 @@ mod tests {
                 .plan
                 .resident_zones(FieldOrdinal(0), &table.0.session)
                 .unwrap()
-                .1
         };
         let first = bounds();
         assert_eq!(first.row_ends().as_ref(), &[2, 4]);

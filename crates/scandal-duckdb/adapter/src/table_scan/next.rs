@@ -224,7 +224,7 @@ impl Bound {
         let plan = self.plan.clone();
         let mut config = Config {
             workers: input.max_threads(),
-            store: self.store.clone(), pinned: self.files.list.pinned.clone(), clock: now,
+            store: self.store.clone(), objects: scandal_next::scan::Sources::Pinned(self.files.list.pinned.clone()), clock: now,
             ..Config::new(bind.session.clone())
         };
         if let Some((name, descending, _, fetch)) = &bind.topk_zone_order

@@ -79,7 +79,7 @@ impl Host {
         let mut config = Config {
             notify,
             workers,
-            store: Some(files.1.clone()), pinned: files.0.pinned.clone(), clock: now,
+            store: Some(files.1.clone()), objects: scandal_next::scan::Sources::Pinned(files.0.pinned.clone()), clock: now,
             ..Config::new(session.clone())
         };
         // Metadata prefetch is a planning option. Neither transport
