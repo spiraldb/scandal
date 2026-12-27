@@ -66,6 +66,9 @@ reads. Replay bytes changed under 0.3% at 8/32/64. No general CPU win.
 
 Logs, temporary probes and replay harness in `/mnt/nvme/sn/bench/scale`.
 base/after are clean, instr/post counted, rpair/dfpair/last alternate.
-All six SQL answers hashed identically across runs. Cursor suites, four
-generators ×2,000, core/list, 6,250 repository executions and the 10,000-file
-checks passed (total CPU grew as files^0.90–1.06).
+Each SQL answer hashed identically across builds and worker counts.
+Passed 418 library/integration, 51 forced cursor, four generators ×2,000,
+25 core/list, 6,250 repository executions, 46 DataFusion, 383 serial DuckDB
+and 38 Loom with log checks including both new wake races. Existing ignores
+stayed in place. Five directory checks passed at 10,000 files. Total CPU
+grew as files^0.90–1.06. Opening and final revision checks still visit files.
