@@ -165,8 +165,10 @@ impl Block {
             return Ok(());
         }
         let Some(inputs) = result? else { return Ok(()) };
-        let waiter = Arc::new((Arc::downgrade(&self), work.hits.chunk_by(|a, b| a.batch == b.batch)
-            .map(|same| work.users[same[0].batch as usize].clone()).collect::<Box<[_]>>()));
+        // The wave already owns the weak references. Record only the
+        // batch indices interested in this particular block.
+        let waiter = Arc::new((Arc::downgrade(&self), work.users.clone(), work.hits.chunk_by(|a, b| a.batch == b.batch)
+            .map(|same| same[0].batch).collect::<Box<[_]>>()));
         *self.work.lock() = Some(work);
         self.left.store(inputs.len(), Release);
         let mut makers = vec![];
@@ -174,7 +176,8 @@ impl Block {
             input.1.require(Arc::clone(&waiter), &mut makers, input, Self::landed);
         }
         // Cancellation may have crossed this worker turn.
-        for user in &waiter.1 {
+        for &i in &waiter.2 {
+            let user = &waiter.1[i as usize];
             if !live(user) {
                 self.withdraw(user.as_ptr());
             }

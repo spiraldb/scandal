@@ -27,7 +27,7 @@ use vortex_error::{VortexError, VortexResult, vortex_ensure};
 
 // Slot waiters can test urgency under the pull queue without taking
 // ownership of a block or acquiring the announcement lock.
-type User = Arc<(Weak<Block>, Box<[Weak<Batch>]>)>;
+type User = Arc<(Weak<Block>, Arc<[Weak<Batch>]>, Box<[u32]>)>;
 
 // Only store spans in the pinned root namespace. Files may rebind numbers. The
 // underlying paid allocation owns the credit, even across evictions.
@@ -193,7 +193,7 @@ impl Gather {
         let packed = self.packed.load(Relaxed) as usize;
         // Only the output and its scatter map survive a full wave.
         // Source arrays and slot tables are temporary, like codec scratch.
-        let marks = size_of::<Hit>() + self.columns.len() * (size_of::<u32>() + size_of::<u64>());
+        let marks = self.columns.len() * size_of::<(u32, u64)>().max(size_of::<Hit>());
         let estimate = marks.saturating_add(width);
         // The first prefix buys a sample without delaying a lookup.
         // For each subsequent pass, estimate how much input and decode
@@ -547,7 +547,7 @@ impl Driver for Gather {
     fn priority(&self) -> impl Fn(&User) -> bool {
         // Identity only. Each weak subscriber pins its address.
         let head = self.head.load(Acquire).cast_const();
-        move |u| u.1.iter().any(|b| b.as_ptr() == head)
+        move |u| u.2.iter().any(|&i| u.1[i as usize].as_ptr() == head)
     }
 }
 
