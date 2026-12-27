@@ -1,12 +1,20 @@
 //! A block has exactly one owner while runnable. Each live batch holds it
 //! across waits. Slots and the ready queue point back weakly.
 use super::*;
-use crate::decode::{Arrived, Shared, backing, scope::Args};
-use crate::plan::ColumnPlan;
+use crate::decode::{Arrived, Shared, backing, scope::{Address, Args}};
+use crate::plan::{ColumnPlan, Piece};
+use crate::seam::Bytes;
+use scandal_next_core::work::Slot;
 use scandal::kernel::RowSet;
 use std::sync::atomic::AtomicUsize;
 use vortex_array::dtype::FieldMask;
 use vortex_array::{ArrayRef, IntoArray, arrays::VarBinViewArray};
+
+type Input = Slot<VortexResult<Bytes>, User>;
+// Slot, waiter and entries in the scope, arguments and pending queue.
+const PER_INPUT: usize = size_of::<Input>() + size_of::<User>()
+    + size_of::<[(Address, Weak<Input>); 3]>();
+pub(super) const PER_LANE: usize = size_of::<Hit>() + PER_INPUT + size_of::<Piece>();
 
 #[derive(Clone, Copy)]
 pub(super) struct Hit {
@@ -29,6 +37,7 @@ struct Work {
     hits: Vec<Hit>,
     args: Args<User>,
     cells: Vec<Arc<Shared>>,
+    storage: Vec<Charge>,
 }
 
 impl Block {
@@ -40,6 +49,7 @@ impl Block {
         plan: Arc<ColumnPlan>,
         hits: Vec<Hit>,
     ) {
+        let storage = vec![g.storage(size_of::<Self>() + hits.capacity() * size_of::<Hit>())];
         let block = Arc::new(Self {
             owner: Arc::downgrade(g),
             left: 0.into(),
@@ -52,7 +62,7 @@ impl Block {
         }
         *block.work.lock() = Some(Work {
             users: Arc::clone(users), scope: scope.clone(), column, plan, hits,
-            args: vec![], cells: vec![],
+            args: vec![], cells: vec![], storage,
         });
         g.ready.push(Arc::downgrade(&block));
     }
@@ -73,6 +83,7 @@ impl Block {
         if work.hits.is_empty() { return Ok(()) }
         // A fixed record can be a legal leaf. Resolve a sparse run by
         // address, without a linear search in its inputs for each record.
+        let _lookup = g.storage(work.args.len() * size_of::<(&Address, &Arc<Input>)>());
         let args: FxHashMap<_, _> = work.args.iter().map(|(a, s)| (a, s)).collect();
         let read = |a: &_| args.get(a)?.get().cloned().map(|result| result.map(|b| b.0));
         let at = Arrived::new(&read, &g.ctx, &work.scope);
@@ -95,6 +106,8 @@ impl Block {
             missing.iter().all(|a| !matches!(a.source, crate::decode::scope::Source::Missing(_))),
             "unbound object in gather"
         );
+        let _registration = g.storage(missing.len() * size_of::<[(Address, Arc<Input>); 2]>());
+        work.storage.push(g.storage(missing.len() * PER_INPUT));
         let inputs = work.scope.keyed(missing).0;
         work.args.extend(inputs.iter().cloned());
         *self.work.lock() = Some(work);
@@ -137,6 +150,7 @@ impl Work {
         if let Shape::Concat { row_ends, .. } = plan.shape()
             && row_ends.len() as u64 != plan.rows()
         {
+            let _split = g.storage(self.hits.len() * size_of::<Hit>());
             let mut parts = FxHashMap::<usize, Vec<Hit>>::default();
             for &hit in &self.hits {
                 let (i, lane) = locate(row_ends, hit.lane);
@@ -159,19 +173,24 @@ impl Work {
         }
 
         let selected = RowSet::from_indices(self.hits.iter().map(|h| h.lane).collect())?;
+        let pieces = if matches!(plan.shape(), Shape::Concat { .. }) { selected.len() as usize } else { 1 };
+        let _pieces = g.storage(pieces * size_of::<(u64, Arc<ColumnPlan>, Piece, Address)>());
         let array = at.chunk(&plan, 0, &selected, &vec![FieldMask::All].into(), &mut g.ctx.clone())?;
         Ok(array.map(|a| (a, selected)))
     }
 
     fn scatter(mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {
         g.decoded.fetch_add(array.nbytes() as u64, Relaxed);
-        let array = if matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+        let memory = &g.io.memory;
+        let (_, backing) = backing::retain(memory.empty(), &array, &[], &self.args);
+        let (array, backing) = if matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_)) {
             let mut ctx = g.ctx.clone();
-            array.execute::<VarBinViewArray>(&mut ctx)?.compact_buffers(&mut ctx)?.into_array()
+            let compact = array.execute::<VarBinViewArray>(&mut ctx)?.compact_buffers(&mut ctx)?.into_array();
+            let (_, paid) = backing::retain(memory.empty(), &compact, &backing, &self.args);
+            (compact, paid)
         } else {
-            array
+            (array, backing)
         };
-        let (_, backing) = backing::retain(g.io.memory.empty(), &array, &[], &self.args);
         let value = (array, Arc::new(backing));
         vortex_ensure!(value.0.len() as u64 == selected.len(), "wrong gather result length");
         // Keep the subscribers in announcement order. The selection

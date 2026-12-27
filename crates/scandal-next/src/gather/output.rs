@@ -16,6 +16,7 @@ struct Column {
 }
 
 pub(super) struct Batch {
+    _receipt: Charge,
     pub id: u64,
     pub positions: Arc<[u64]>,
     pub output: Mutex<Option<Delivery>>,
@@ -34,8 +35,10 @@ pub struct Delivery {
 }
 
 impl Batch {
-    pub fn new(id: u64, positions: Arc<[u64]>, columns: usize) -> Self {
+    pub fn new(id: u64, positions: Arc<[u64]>, g: &Gather) -> Self {
+        let columns = g.columns.len();
         Self {
+            _receipt: g.storage(size_of::<Self>() + columns * size_of::<Mutex<Column>>()),
             id, left: (positions.len() * columns).into(), positions,
             output: Default::default(), admitted: false.into(),
             blocks: Default::default(), credit: Default::default(),

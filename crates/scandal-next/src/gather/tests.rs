@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicUsize;
 use vortex_array::arrays::{PrimitiveArray, StructArray, struct_::StructArrayExt};
 use vortex_array::dtype::{Nullability::NonNullable, PType, StructFields};
 use vortex_array::IntoArray;
+use vortex_session::VortexSession;
 
 fn fixture(limit: usize) -> (Arc<Gather>, Arc<AtomicUsize>) {
     let dtype = DType::Primitive(PType::I64, NonNullable);
@@ -15,7 +16,9 @@ fn fixture(limit: usize) -> (Arc<Gather>, Arc<AtomicUsize>) {
     let col = ColumnPlan::concat(dtype, pages).unwrap();
     let plan = Plan::group(12, schema, Children::resident(vec![Arc::new(col)])).unwrap();
     let calls = Arc::new(AtomicUsize::default());
-    let mut config = Config::new(scandal::session::new_scan_session());
+    static SESSION: std::sync::LazyLock<VortexSession> =
+        std::sync::LazyLock::new(scandal::session::new_scan_session);
+    let mut config = Config::new(SESSION.clone());
     config.memory = limit;
     let bell = calls.clone();
     config.notify = Arc::new(move || { bell.fetch_add(1, Relaxed); });
@@ -219,5 +222,24 @@ fn stall_after_one_delivery_releases_scatter_and_bounds_work() {
         assert_eq!(batch.id, delivered);
     }
     assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
+    assert_eq!(g.io.memory.drawn(), 0);
+}
+
+#[test]
+fn reservations_follow_waiters_then_the_delivered_allocation() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(1, Arc::from([0; 128])).unwrap();
+    g.end();
+    let queued = g.io.memory.drawn();
+    while g.turn().unwrap() {}
+    let waiting = g.io.memory.drawn();
+    assert!(waiting >= queued + 128 * size_of::<Hit>());
+    land(g.next_read(0).unwrap());
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    let output = g.io.memory.drawn();
+    assert!(output > 0 && output < waiting);
+    assert!(g.io.memory.peak() > waiting);
+    drop(batch);
     assert_eq!(g.io.memory.drawn(), 0);
 }

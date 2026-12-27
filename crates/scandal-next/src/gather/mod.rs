@@ -100,7 +100,7 @@ impl Gather {
         let mut order = self.order.lock();
         vortex_ensure!(!self.ended.load(Acquire), "input closed");
         vortex_ensure!(!order.iter().any(|b| b.id == id), "duplicate batch id");
-        order.push_back(Arc::new(Batch::new(id, positions, self.columns.len())));
+        order.push_back(Arc::new(Batch::new(id, positions, self)));
         drop(order);
         (self.notify)();
         Ok(())
@@ -134,20 +134,22 @@ impl Gather {
         let mut users = vec![];
         let mut groups = FxHashMap::<usize, Vec<Hit>>::default();
         let fields = self.plan.dtype().as_struct_fields();
-        let width = self.columns.iter().map(|&i| {
-            width(&fields.field_by_index(i).unwrap()) + size_of::<Hit>() + size_of::<u64>()
-        }).sum::<usize>();
-        self.make_room(head.positions.len() * width * 2);
+        let width = self.columns.iter()
+            .map(|&i| width(&fields.field_by_index(i).unwrap())).sum::<usize>();
+        // Output reservation plus ordinal indices, sorted selection, ranks
+        // and take indices. Block-specific storage is paid at construction.
+        let marks = width + self.columns.len() * size_of::<[u64; 4]>();
+        let estimate = marks + width + width + self.columns.len() * block::PER_LANE;
+        self.make_room(head.positions.len() * estimate);
         // Start with the head and enough individual lanes to fill the
         // host's read seats. Only consumer progress buys a longer lead.
-        let mut lead = head.positions.len() + self.depth.max(self.delivered.load(Relaxed) as usize);
+        let mut lead = head.positions.len().saturating_add(self.depth.max(self.delivered.load(Relaxed) as usize));
         let mut working = self.io.memory.available();
-        let marks = self.columns.len() * (size_of::<Hit>() + size_of::<u64>());
         for batch in q.iter_mut() {
             // Reserve indices now. Allow space for both the source and
             // compacted result without billing the read before its pull.
             let rows = batch.positions.len();
-            let estimate = rows * (width + width - marks);
+            let estimate = rows * estimate;
             if !users.is_empty() && (rows > lead || estimate > working) { break }
             lead -= rows;
             working = working.saturating_sub(estimate);
@@ -159,6 +161,8 @@ impl Gather {
         drop(q);
         if users.is_empty() { return Ok(false) }
         let users: Arc<[_]> = users.into();
+        let rows = users.iter().filter_map(Weak::upgrade).map(|b| b.positions.len()).sum::<usize>();
+        let _groups = self.storage(rows * size_of::<Hit>());
         for (i, user) in users.iter().enumerate() {
             let Some(batch) = user.upgrade() else { continue };
             if batch.positions.is_empty() {
@@ -240,6 +244,13 @@ impl Gather {
         }
     }
 
+    // Like a scan decode settling its actual allocations, a committed
+    // operation can overrun its estimate. Evict before incurring debt.
+    fn storage(&self, bytes: usize) -> Charge {
+        self.make_room(bytes);
+        self.io.memory.empty().split(bytes)
+    }
+
     pub fn decoded(&self) -> u64 { self.decoded.load(Relaxed) }
     pub fn next_read(self: &Arc<Self>, now: u64) -> Option<Read> {
         self.make_room(self.io.bytes.load(Relaxed) as usize);
@@ -286,8 +297,13 @@ impl Driver for Gather {
         self.depth.saturating_sub(flying)
     }
     fn gap_limit(&self) -> impl Fn(u32) -> u64 {
-        let gap = self.io.link.scatter_gap(self.depth);
-        move |_| gap
+        // A skipped gap also competes with the remaining payload and
+        // its decode. Share only the spare space among pending keys.
+        let pending = self.io.bytes.load(Relaxed) as usize;
+        let spare = self.io.memory.available().saturating_sub(pending.saturating_mul(2));
+        let gap = spare / self.io.count.load(Relaxed).max(1);
+        let limit = self.io.link.scatter_gap(self.depth).min(gap as u64);
+        move |_| limit
     }
     fn priority(&self) -> impl Fn(&User) -> bool {
         |u| u.strong_count() > 0
