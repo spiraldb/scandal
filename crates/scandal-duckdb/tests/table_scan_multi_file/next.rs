@@ -496,7 +496,7 @@ fn bind_opens_only_the_schema_file() -> VortexResult<()> {
     let start = std::time::Instant::now();
     let result = conn.query(&sql);
     let peak = IO.peak_open_files.load(Ordering::Relaxed) - before;
-    eprintln!("10,000 paths, EXPLAIN {:?}, peak {peak} handles", start.elapsed());
+    eprintln!("10,000 paths, EXPLAIN {} ms, peak {peak} handles", start.elapsed().as_millis());
     result?;
     assert_eq!(peak, 1);
     Ok(())

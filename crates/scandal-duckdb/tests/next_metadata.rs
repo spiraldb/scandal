@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, SystemTime};
 
 use scandal_duckdb::{Database, ExtractedValue};
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
+use scandal_duckdb_adapter::extension::native_io::{AFTER_PLAN_HIT, BEFORE_SCAN, NATIVE_IO_STATS as IO};
 use tempfile::tempdir;
 use vortex_error::VortexResult;
 
@@ -112,17 +112,17 @@ fn changed_file(query: &str, cache_hit: bool) -> VortexResult<()> {
         .set_modified(SystemTime::now() - Duration::from_secs(5))?;
     if cache_hit {
         conn.query(&format!("SELECT count(*) FROM next_parquet('{path}')"))?;
-        scandal_duckdb_adapter::extension::native_io::AFTER_PLAN_HIT.set(Some(|name| {
+        AFTER_PLAN_HIT.set(Some(|name| {
             File::options().write(true).open(name).unwrap().set_len(0).unwrap();
         }));
     } else {
-        scandal_duckdb_adapter::extension::native_io::BEFORE_SCAN.set(Some(|name| {
+        BEFORE_SCAN.set(Some(|name| {
             std::fs::rename(name, format!("{name}.old")).unwrap();
             std::fs::write(name, b"replacement").unwrap();
         }));
     }
     let sql = query.replace('@', &format!("next_parquet('{path}')"));
-    let error = conn.query(&sql).err().expect("answered from a stale snapshot");
+    let error = conn.query(&sql).expect_err("answered from a stale snapshot");
     assert!(error.to_string().contains("changed"), "{error}");
     Ok(())
 }
