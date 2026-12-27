@@ -130,8 +130,6 @@ impl NextExec {
         self.table.projection_pushdown()
             && matches!(self.emit, ScanEmit::Columns)
             && !self.positioned()
-            && self.limit.is_none()
-            && !self.filters.iter().any(PushedPredicate::has_residual)
     }
 
     fn exact_rows(&self) -> Option<u64> {
@@ -179,10 +177,10 @@ impl NextExec {
         let table = &self.table.0;
         let mut advice = vec![];
         for filter in &self.dynamic {
-            let input = if !matches!(self.emit, ScanEmit::Columns) {
-                &table.schema
-            } else {
-                &self.schema
+            let input = match &self.emit {
+                ScanEmit::Columns => &self.schema,
+                ScanEmit::Project(project) => &project.df_projection().input().schema(),
+                _ => &table.schema,
             };
             let bound = convert_dynamic_filter_to_vortex(
                 filter,
@@ -276,7 +274,7 @@ impl AggregateSource for NextExec {
         &self.table.0.schema
     }
     fn table_slot_projection(&self) -> Option<&[usize]> {
-        Some(&self.projection)
+        matches!(self.emit, ScanEmit::Columns).then_some(&self.projection)
     }
     fn vortex_session(&self) -> &VortexSession {
         &self.table.0.session
@@ -337,7 +335,10 @@ impl AggregateSource for NextExec {
 
 impl UnnestSource for NextExec {
     fn unnest_input(&self) -> Option<UnnestInput<'_>> {
-        if !self.can_emit() {
+        if !self.can_emit()
+            || self.limit.is_some()
+            || self.filters.iter().any(PushedPredicate::has_residual)
+        {
             return None;
         }
         Some(UnnestInput {
@@ -500,7 +501,7 @@ impl ExecutionPlan for NextExec {
         &self,
         projection: &ProjectionExec,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        if !self.can_emit() || !self.dynamic.is_empty() {
+        if !self.can_emit() {
             return Ok(None);
         }
         ProjectEmit::push(
@@ -688,46 +689,54 @@ impl ExecutionPlan for NextExec {
                 let (batch, offset) = if let Some(rest) = pending {
                     rest
                 } else {
-                    let Some(batch) = share.next(|batch| {
-                        bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
-                        let batch = match &output {
-                            ScanEmit::GroupBy(group) => export.export_with(
-                                batch.array,
-                                &options,
-                                &mut ctx,
-                                to_df,
-                                Into::into,
-                                |raw, schema, _, _| {
-                                    convert_raw_group_by_record_batch(
-                                        &raw,
-                                        group.key_exprs().len(),
-                                        group.aggs(),
-                                        schema,
-                                    )
-                                },
-                            )?,
-                            ScanEmit::Aggregate(agg) => {
-                                let states =
-                                    extract_row_scalars(batch.array, &mut ctx, agg.aggs().len())?;
-                                output_agg_batch(
+                    let Some(batch) = share
+                        .next(|batch| {
+                            bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
+                            let batch = match &output {
+                                ScanEmit::GroupBy(group) => export.export_with(
+                                    batch.array,
+                                    &options,
                                     &mut ctx,
-                                    agg.aggs(),
-                                    states.into_iter().map(Some),
-                                    &schema,
-                                )?
-                            }
-                            _ => {
-                                let ids = positioned.then(|| batch.positions());
-                                let array = export.export(batch.array, &options, &mut ctx).map_err(to_df)?;
-                                if let Some(ids) = ids {
-                                    topk::with_positions(array, &schema, ids)?
-                                } else {
-                                    array
+                                    to_df,
+                                    Into::into,
+                                    |raw, schema, _, _| {
+                                        convert_raw_group_by_record_batch(
+                                            &raw,
+                                            group.key_exprs().len(),
+                                            group.aggs(),
+                                            schema,
+                                        )
+                                    },
+                                )?,
+                                ScanEmit::Aggregate(agg) => {
+                                    let states = extract_row_scalars(
+                                        batch.array,
+                                        &mut ctx,
+                                        agg.aggs().len(),
+                                    )?;
+                                    output_agg_batch(
+                                        &mut ctx,
+                                        agg.aggs(),
+                                        states.into_iter().map(Some),
+                                        &schema,
+                                    )?
                                 }
-                            }
-                        };
-                        Ok(batch)
-                    }).await? else {
+                                _ => {
+                                    let ids = positioned.then(|| batch.positions());
+                                    let array = export
+                                        .export(batch.array, &options, &mut ctx)
+                                        .map_err(to_df)?;
+                                    if let Some(ids) = ids {
+                                        topk::with_positions(array, &schema, ids)?
+                                    } else {
+                                        array
+                                    }
+                                }
+                            };
+                            Ok(batch)
+                        })
+                        .await?
+                    else {
                         return Ok(None);
                     };
                     (batch, 0)
