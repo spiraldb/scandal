@@ -187,3 +187,27 @@ fn interior_empty_chunk_is_neither_a_user_nor_an_arrival() {
         Config { engine:scan::Engine::Cursor,..config() }).unwrap();
     assert_eq!(finish(&scan,&mut scan.worker()).unwrap(),[0,1,2,3]);
 }
+
+#[test]
+fn rank_releases_unpulled_and_in_flight_wants_in_the_same_file() {
+    for pull in [0,1,2,3] {
+        let plan = table(vec![ints(0..8,&[4,8],0)]);
+        let emit = Path::project(plan.dtype(),vec![FieldOrdinal(0).into()]).unwrap();
+        let filter = Some(vortex_expr::gt(vortex_expr::col("a"),vortex_expr::lit(-1i64)).bind(plan.dtype()).unwrap());
+        let scan = scan::Scan::open(plan,Query { emit,rows:None,filter,ordered:true,wanted:Wanted::First(3) },
+            Config { engine:scan::Engine::Cursor,..config() }).unwrap();
+        let mut worker = scan.worker();
+        assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+        let head = scan.next_read(1).unwrap();
+        assert_eq!(head.span().offset,0);
+        let tail = (pull!=0).then(||scan.next_read(1).unwrap());
+        head.complete(2,Ok(vec![0].into()));
+        let Progress::Output(batch) = advance(&mut worker).unwrap() else { panic!("missing prefix") };
+        assert_eq!(batch.positions(),[0,1,2]);
+        assert!(scan.next_read(3).is_none());
+        if pull==1 { tail.unwrap().complete(4,Err(vortex_err!("unwanted suffix"))) }
+        else if pull==2 { drop(tail); assert!(scan.next_read(4).is_none()) }
+        else { assert!(matches!(advance(&mut worker),Ok(Progress::Done))); drop(tail); }
+        assert!(matches!(advance(&mut worker),Ok(Progress::Done)));
+    }
+}

@@ -4,19 +4,28 @@ use super::*;
 use scandal_next_core::seam::Buffer;
 use std::collections::BTreeMap;
 use std::sync::Weak;
+use scandal_next_core::cursor::Resume;
 
 pub(super) type Args = Vec<(Address, Input<Bytes>)>;
 
 #[derive(Default)]
 pub(super) struct Wants { queue:Mutex<Queue>, pub bytes:AtomicU64, pub count:AtomicUsize }
-type Queue = BTreeMap<(Span,Option<Arc<Object>>),Vec<Piece>>;
-/// The stretch that wants it, where it lands.
+#[derive(Default)]
+struct Queue {
+    pending:BTreeMap<(Span,Option<Arc<Object>>),Vec<Piece>>,
+    subscriptions:Vec<Piece>,
+}
+/// Neither the queue nor a reader keeps an input alive.
 type Instance = ((Span,Option<Arc<Object>>),Piece);
-type Piece = (u64,Input<Bytes>);
+type Piece = Weak<Slot<Bytes,Resume>>;
 
-pub(super) fn fetch(after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:&mut Args, op:Option<Op>, i:usize, args:&Args) {
+pub(super) fn fetch(d:&Device,from:u64,after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:&mut Args, op:Option<Op>, i:usize, args:&Args) {
+    if from>=d.until.load(Acquire) { return }
     let inputs:Vec<_> = args.iter().map(|(_,cell)| cell.clone()).collect();
-    after(op,i,&inputs,&mut |j| wants.push(args[j].clone()));
+    after(op,i,from,&inputs,&mut |j| wants.push(args[j].clone()));
+    // Rank may have passed while we joined an existing maker.
+    let end = d.until.load(Acquire);
+    if from>=end { for slot in inputs { slot.prune(end,true); } }
 }
 
 pub(super) fn bytes(args:&Args, span:&Address) -> Option<ByteBuffer> {
@@ -35,12 +44,19 @@ impl Flight {
         let Self { pieces,span,start,.. } = self;
         let n = u64::from(span.len);
         let result = result.and_then(|b| if b.len() as u64==n { Ok(b) } else { Err(vortex_err!("read of {span:?} returned {} bytes",b.len())) });
-        let bytes = match result { Ok(b) => Bytes(b), Err(e) => { d.scan.fail(Failure::Format(e)); return d.settle() } };
+        let bytes = match result { Ok(b) => Bytes(b), Err(e) => {
+            let end = d.until.load(Acquire);
+            if pieces.iter().any(|(_,p)|p.upgrade().is_some_and(|slot|slot.required(end))) {
+                d.scan.fail(Failure::Format(e));
+            }
+            return d.settle()
+        } };
         d.link.land(n,start,now);
         d.landed.fetch_add(1,Relaxed);
-        for (s,(_,slot)) in pieces {
+        for (s,piece) in pieces {
+            let Some(slot) = piece.upgrade() else { continue };
             let at = (s.offset-span.offset) as usize;
-            slot.land(bytes.slice(at..at+s.len as usize),|resume| resume());
+            slot.land(bytes.slice(at..at+s.len as usize),Resume::landed);
         }
         d.settle()
     }
@@ -48,35 +64,55 @@ impl Flight {
     /// The host let go of it. What it was to bring is wanted again.
     pub fn back(self) {
         let Some(d) = self.device.upgrade() else { return };
-        d.wants.add(self.pieces.into_iter().map(|(s,p)|((s,self.object.clone()),p)));
+        d.add(false,self.pieces.into_iter().map(|(s,p)|((s,self.object.clone()),p)));
         d.settle()
     }
 }
 
-impl Wants {
-    fn add(&self,args:impl Iterator<Item=Instance>) {
-        let mut queue = self.queue.lock();
+impl Device {
+    fn add(&self,first:bool,args:impl Iterator<Item=Instance>) {
+        let mut queue = self.wants.queue.lock();
+        let end = self.until.load(Acquire);
+        let track = first && self.prefix && end==u64::MAX;
+        if track && queue.subscriptions.len()==queue.subscriptions.capacity() {
+            queue.subscriptions.retain(|p|p.upgrade().is_some_and(|s|s.value.get().is_none()));
+        }
         let mut added = 0;
         for (key,piece) in args {
+            if end!=u64::MAX && !piece.upgrade().is_some_and(|s|s.prune(end,false)) { continue }
+            if track { queue.subscriptions.push(piece.clone()) }
             added += u64::from(key.0.len);
-            queue.entry(key).or_default().push(piece);
+            queue.pending.entry(key).or_default().push(piece);
         }
-        self.bytes.fetch_add(added,AcqRel);
-        self.count.store(queue.len(),Release);
+        self.wants.bytes.fetch_add(added,AcqRel);
+        self.wants.count.store(queue.pending.len(),Release);
     }
-}
 
-impl Device {
-    pub(super) fn offer(&self,g:usize,args:Args) {
+    pub(super) fn cut(&self,end:u64) {
+        let mut queue = self.wants.queue.lock();
+        self.until.store(end,Release);
+        for piece in queue.subscriptions.drain(..) {
+            if let Some(slot) = piece.upgrade() { slot.prune(end,true); }
+        }
+        let mut bytes = 0;
+        queue.pending.retain(|key,pieces| {
+            pieces.retain(|piece|piece.upgrade().is_some_and(|s|s.prune(end,false)));
+            bytes += pieces.len() as u64*u64::from(key.0.len);
+            !pieces.is_empty()
+        });
+        self.wants.bytes.store(bytes,Release);
+        self.wants.count.store(queue.pending.len(),Release);
+    }
+
+    pub(super) fn offer(&self,args:Args) {
         if args.is_empty() { return }
         if let Some((addr,..)) = args.iter().find(|(s,..)|matches!(s.source,scope::Source::Missing(_))) {
             self.scan.fail(Failure::Format(vortex_err!("object {} is listed by no node",addr.span.object)));
             return
         }
-        let base = self.groups[g].2;
-        self.wants.add(args.into_iter().map(|(addr,slot)| {
+        self.add(true,args.into_iter().map(|(addr,slot)| {
             let name = match addr.source { scope::Source::Named(name) => Some(name), _ => None };
-            ((addr.span,name),(base,slot))
+            ((addr.span,name),Arc::downgrade(&slot))
         }));
         self.changed()
     }
@@ -99,38 +135,34 @@ impl Device {
     /// The host can start a read now, and has one more to come if it was told of several.
     pub(super) fn next_read(self:&Arc<Self>,now:u64) -> Option<Flight> {
         loop {
-            let (dead,flight) = self.form(now);
-            // Whoever waited for them has nothing left to do with them.
-            for slot in dead { slot.land(Bytes(ByteBuffer::empty()),|resume| resume()) }
+            let flight = self.form(now);
             if flight.is_some() { self.ask.used(); return flight }
             if self.ask.told(|| self.more())==0 { return None }
         }
     }
 
     // 6. Only a pull takes spans, in object and offset order, discarding those past the limit.
-    fn form(self:&Arc<Self>,now:u64) -> (Vec<Input<Bytes>>,Option<Flight>) {
-        let mut dead = vec![];
-        if self.more()==0 { return (dead,None) }
+    fn form(self:&Arc<Self>,now:u64) -> Option<Flight> {
+        if self.more()==0 { return None }
         // 8. Never pay more gap bytes than the fragment, or than a setup or one turn buys.
         let gap = self.link.gap().max((self.movement.load(Relaxed) as f64 * self.link.drain() as f64 / 1e9) as u64);
         let mut queue = self.wants.queue.lock();
-        let until = self.until.load(Acquire);
         // Others may have taken what was left, or the last flight.
-        if self.more()==0 { return (dead,None) }
+        if self.more()==0 { return None }
         // 7. Reach through the funded run up to the span length limit.
         let (mut taken,mut bytes,mut pieces) = (None::<Range<u64>>,0,vec![]);
         let mut object = 0;
         let mut name = None;
         let mut bridged = 0;
-        while let Some(next) = queue.first_entry() {
+        while let Some(next) = queue.pending.first_entry() {
             let span = next.key().0;
             let (from,to) = (span.offset,span.offset+u64::from(span.len));
-            let useful = next.get().iter().any(|(base,..)|*base<until);
+            let useful = next.get().iter().any(|p|p.strong_count()!=0);
             if useful && let Some(run) = &taken && (span.object!=object || name!=next.key().1 || to-run.start>u32::MAX as u64
                 || from.saturating_sub(run.end)>gap.min(span.len.into())) { break }
             let ((_,source),slots) = next.remove_entry();
             bytes += slots.len() as u64*u64::from(span.len);
-            if !useful { dead.extend(slots.into_iter().map(|(_,slot)|slot)); continue }
+            if !useful { continue }
             object = span.object;
             name = source;
             let run = taken.get_or_insert(from..to);
@@ -146,8 +178,8 @@ impl Device {
             self.records.issue(len,bridged);
             Flight { object:name,device:Arc::downgrade(self),pieces,span:Span { object,offset:run.start,len:len as u32 },start:now }
         });
-        self.wants.count.store(queue.len(),Release);
+        self.wants.count.store(queue.pending.len(),Release);
         self.wants.bytes.fetch_sub(bytes,AcqRel);
-        (dead,flight)
+        flight
     }
 }

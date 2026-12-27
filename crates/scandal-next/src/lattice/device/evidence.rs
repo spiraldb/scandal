@@ -101,7 +101,7 @@ impl File {
             let (col,i,open) = match want {
                 Want::Page(col,i,open) => (col,i,open),
                 Want::Proof(i,index) => {
-                    io::fetch(after,&mut pending,Some((self.g,Goal::Entries)),i,&self.cold[index].args);
+                    io::fetch(d,self.at+self.strips[i].0.start,after,&mut pending,Some((self.g,Goal::Entries)),i,&self.cold[index].args);
                     continue
                 }
             };
@@ -110,7 +110,7 @@ impl File {
             let mut guard = slot.lock();
             let Some(input) = guard.as_ref() else { assert!(!open); continue };
             let Some(cell) = &input.finer else {
-                io::fetch(after,&mut pending,open.then_some((self.g,Goal::Open(key))),i,&input.args);
+                io::fetch(d,self.at+self.cols[col].2[i].rows.start,after,&mut pending,open.then_some((self.g,Goal::Open(key))),i,&input.args);
                 continue
             };
             // Never speculate across an unresolved choice. Take stretch locks before inputs.
@@ -139,7 +139,7 @@ impl File {
                 }
             }
             if goal==Goal::Open(key) { input.finer = None }
-            io::fetch(after,&mut pending,Some((self.g,goal)),i,&input.args);
+            io::fetch(d,self.at+self.cols[col].2[i].rows.start,after,&mut pending,Some((self.g,goal)),i,&input.args);
         }
         pending
     }

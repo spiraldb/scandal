@@ -46,8 +46,8 @@ impl Device {
         let (file,Range { start:base,end },at,parent) = self.groups[g].clone();
         let request = |goal,args:&Args| {
             let mut pending = vec![];
-            io::fetch(after,&mut pending,Some((g,goal)),0,args);
-            self.offer(g,pending);
+            io::fetch(self,at,after,&mut pending,Some((g,goal)),0,args);
+            self.offer(pending);
         };
         let selected_rows = lattice.query.rows.as_ref().map(|set|
             set.intersect(&RowSet::from_range(base..end)).shifted_back(base));

@@ -112,7 +112,7 @@ impl<T> Slot<T> {
 
 /// A page's key and coverage travel with its single assignment.
 pub struct Slot<T,W=()> {
-    users: Mutex<Vec<W>>,
+    pub(super) users: Mutex<Vec<W>>,
     pub rows: Range<u64>,
     pub value: OnceLock<T>,
     left: AtomicUsize,

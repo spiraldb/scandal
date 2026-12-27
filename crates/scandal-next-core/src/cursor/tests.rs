@@ -102,10 +102,10 @@ mod models {
             let seen = n.clone();
             let t = thread::spawn(move || {
                 seen.store(1,Relaxed);
-                target.land(Arc::from([1]),|resume| resume());
+                target.land(Arc::from([1]),Resume::landed);
             });
             let first = worker.run_io(|_,_,_,_,after,_| {
-                after(Some(1),0,&[input],&mut |_| {});
+                after(Some(1),0,0,&[input],&mut |_| {});
                 Ok(())
             },|_,_| {});
             assert!(matches!(first,Poll::Ready(Ok(true))));

@@ -233,7 +233,7 @@ pub use coverage::{Slot, Stretch, Partition, intersections};
 mod tests;
 
 mod reads;
-pub use reads::{Await,Input};
+pub use reads::{Await,Input,Resume};
 mod ask;
 pub use ask::Ask;
 mod memory;

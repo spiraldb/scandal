@@ -47,7 +47,7 @@ impl Sources {
     }
 }
 
-type Keys = FxHashMap<(Source,u64,u32), Weak<Slot<Bytes,Box<dyn FnOnce()+Send>>>>;
+type Keys = FxHashMap<(Source,u64,u32), Weak<Slot<Bytes,scandal_next_core::cursor::Resume>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
 #[derive(Default)]

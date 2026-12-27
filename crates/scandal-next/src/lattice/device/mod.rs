@@ -245,7 +245,7 @@ impl Device {
         }
         for _ in 0..self.front.len() {
             let Some((start,file,gate)) = self.front.pop() else { break };
-            if self.admit(start,file) { gate.land((),|f|f()); return true }
+            if self.admit(start,file) { gate.land((),scandal_next_core::cursor::Resume::landed); return true }
             self.front.push((start,file,gate));
         }
         false
@@ -260,7 +260,7 @@ impl Device {
         self.needed.store(left-n,Release);
         if left==n {
             self.tail.store(n,Release);
-            self.until.store(end,Release)
+            self.cut(end)
         }
         left==n
     }
@@ -311,7 +311,7 @@ impl Device {
             let Some(file) = self.active[g].load_full() else { return Ok(()) };
             let mut fields = vec![];
             file.run(self,goal,range,push,&expose,&mut fields,seat,now)?;
-            self.offer(g,file.offer(self,fields,after));
+            self.offer(file.offer(self,fields,after));
             let took = now().saturating_sub(begin);
             if !matches!(goal,Goal::Visible(_) | Goal::Entries) {
                 self.spent[0].fetch_add(took,Relaxed);
