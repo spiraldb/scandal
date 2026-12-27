@@ -1,5 +1,6 @@
 # Direct gather
 
+Joined 30d1561c9. Only pages.rs imports conflicted. Kept AggRequest for exact extrema and left the moved decoder imports in decode.
 I would use direct for sparse lookups. Scan shares more work over a long shuffle. Neither offers a hard memory cap.
 
 One pinned visible file, three scheduling concepts. Batches own output slots. Blocks carry waiting (batch, ordinal, lane) triples. Last arrivals enqueue ready blocks. The last worker gathers duplicates and releases scatter state before ordered delivery. To add deletes and residuals, test distinct group lanes before payload and mark excluded ordinals missing.

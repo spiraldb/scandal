@@ -453,7 +453,8 @@ impl File {
             // The same resident evidence can exclude a different set of pages after a delivery.
             let mut proofs = self.proofs.load_full().unwrap();
             if proofs.0 != version {
-                proofs = Arc::new((version, program.judge(&self.tables.lock())?));
+                let tables = self.tables.lock();
+                proofs = Arc::new((version, program.judge(&tables)?));
                 self.proofs.store(Some(proofs.clone()));
             }
             let mut state = self.strip(i).state.lock();
@@ -705,7 +706,7 @@ impl File {
                 }
                 Goal::Groups => {
                     let live = self.strip(i).current(d, cols, seat, now)?;
-                    let pieces = self.pieces(d, live.len()) as usize;
+                    let pieces = self.pieces(d, i, &live) as usize;
                     self.send(push, Goal::Reduce(i, pieces), 0..pieces);
                 }
                 Goal::Reduce(index, count) => self.reduce(d, seat, now, index, i, count)?,

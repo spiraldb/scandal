@@ -943,6 +943,26 @@ impl ColumnPlan {
     pub fn packed(rows: u64, dtype: DType, contents: Cell<Arc<Self>>) -> Self {
         Self::new(rows, dtype, Shape::Packed(contents))
     }
+
+    /// Direct bytes declared for this block before optional refinement.
+    /// Excludes shared inputs such as dictionary values.
+    pub(crate) fn coarse_bytes(&self) -> Option<usize> {
+        let bytes = |inputs: &[Need]| {
+            inputs
+                .iter()
+                .map(|n| match n {
+                    Need::Bytes(span) => span.len as usize,
+                    Need::Value(_) => 0,
+                })
+                .sum()
+        };
+        match self.shape() {
+            Shape::Packed(cell) => Some(bytes(cell.erase().inputs())),
+            Shape::Dict { codes, .. } => codes.coarse_bytes(),
+            Shape::Leaf(leaf) => Some(bytes(leaf.inputs())),
+            _ => None,
+        }
+    }
 }
 
 impl Plan {

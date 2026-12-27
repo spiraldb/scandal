@@ -20,6 +20,7 @@ use scandal::kernel::RowSet;
 use scandal_datafusion::exec::ScanEmit;
 use scandal_datafusion::expr::{extract_dynamic_field_ordinals, rebind_columns};
 use scandal_datafusion::rules::topk_probe::{HydrateMetrics, ROW_ADDR_ROW_IDX_COL, TopKSource};
+use scandal_next::scan::LinkEstimate;
 
 impl NextExec {
     pub(crate) fn ranked(
@@ -91,6 +92,33 @@ impl TopKSource for NextExec {
             .into_iter()
             .map(|field| field.0)
             .collect()
+    }
+
+    fn required_columns(&self) -> Vec<usize> {
+        let mut columns = self.dynamic_columns();
+        for filter in &self.filters {
+            for &FieldOrdinal(i) in filter.referenced_cols() {
+                if self.projection.contains(&i) {
+                    columns.push(i);
+                }
+            }
+        }
+        columns
+    }
+
+    fn worth_fetching(&self, k: usize, deferred: &[usize]) -> Option<bool> {
+        let link = if self.table.files().are_local() {
+            LinkEstimate::LOCAL_DISK
+        } else {
+            LinkEstimate::OBJECT_STORE
+        };
+        Some(TopK::worth_fetching(
+            &self.table.0.plan,
+            self.file_count(),
+            link,
+            k,
+            deferred,
+        ))
     }
 
     fn narrow(&self, columns: Vec<usize>, _: Option<(usize, SortOptions)>) -> Result<Self> {

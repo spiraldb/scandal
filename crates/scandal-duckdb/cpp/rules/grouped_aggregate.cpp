@@ -417,12 +417,25 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     // Only a maximum over the input snapshot can bound every partial
     // and every prefix of the host merge. Rewriting the scan loses it.
     const bool needs_bound = std::any_of(planned.begin(), planned.end(), [](const PlannedAgg &p) {
-        return p.kind == CombinerKind::CountSum || p.kind == CombinerKind::DecimalSum;
+        return p.kind == CombinerKind::CountSum || p.kind == CombinerKind::DecimalSum ||
+               p.kind == CombinerKind::Mean || p.kind == CombinerKind::MeanWide ||
+               p.kind == CombinerKind::SumV2;
     });
     auto bound = needs_bound && !is_ungrouped && get->function.cardinality
                      ? get->function.cardinality(context, get->bind_data.get())
                      : nullptr;
     const bool bounded = bound && bound->has_max_cardinality;
+    const bool narrow_count = bounded && bound->max_cardinality <= NumericLimits<int64_t>::Maximum();
+    // Every prefix of a merge contains at most this many source rows.
+    // Include the most negative signed value when bounding its magnitude.
+    const auto narrow_sum = [&](const LogicalType &input) {
+        if (!bounded || PartialSumFieldType(input) != LogicalType::BIGINT) {
+            return false;
+        }
+        const auto bits = GetTypeIdSize(input.InternalType()) * 8;
+        const auto magnitude = uint64_t(1) << (bits - 1);
+        return bound->max_cardinality <= uint64_t(NumericLimits<int64_t>::Maximum()) / magnitude;
+    };
     if (scalar) {
         for (const auto &p : planned) {
             if (p.kind == CombinerKind::MeanWide) {
@@ -542,12 +555,11 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         case CombinerKind::CountSum: {
             vector<unique_ptr<Expression>> args;
             unique_ptr<Expression> count = make_get_ref(num_keys + p.slot);
-            const bool narrow = bounded && bound->max_cardinality <= NumericLimits<int64_t>::Maximum();
-            if (narrow) {
+            if (narrow_count) {
                 count = BoundCastExpression::AddCastToType(context, std::move(count), LogicalType::BIGINT);
             }
             args.push_back(std::move(count));
-            auto new_expr = BindBuiltinAgg(context, narrow ? "sum_no_overflow" : "sum", std::move(args));
+            auto new_expr = BindBuiltinAgg(context, narrow_count ? "sum_no_overflow" : "sum", std::move(args));
             D_ASSERT(new_expr);
             const idx_t agg_col = new_agg_exprs.size();
             const LogicalType ret = new_expr->GetReturnType();
@@ -650,7 +662,9 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             not_empty->GetChildrenMutable().push_back(std::move(is_empty));
             vector<unique_ptr<Expression>> args;
             args.push_back(std::move(sum_field));
-            auto new_expr = BindBuiltinAgg(context, "sum", std::move(args), std::move(not_empty));
+            const auto narrow = narrow_sum(measure_exprs[p.slot]->GetReturnType());
+            auto new_expr = BindBuiltinAgg(context, narrow ? "sum_no_overflow" : "sum",
+                                           std::move(args), std::move(not_empty));
             D_ASSERT(new_expr);
             const idx_t agg_col = new_agg_exprs.size();
             const LogicalType ret = new_expr->GetReturnType();
@@ -686,10 +700,15 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             D_ASSERT(sum_field && cnt_field);
             vector<unique_ptr<Expression>> sum_args;
             sum_args.push_back(std::move(sum_field));
-            auto sum_agg = BindBuiltinAgg(context, "sum", std::move(sum_args), std::move(sum_filter));
+            const auto narrow = p.kind == CombinerKind::Mean && narrow_sum(measure_exprs[p.slot]->GetReturnType());
+            auto sum_agg = BindBuiltinAgg(context, narrow ? "sum_no_overflow" : "sum",
+                                          std::move(sum_args), std::move(sum_filter));
             vector<unique_ptr<Expression>> cnt_args;
+            if (narrow_count) {
+                cnt_field = BoundCastExpression::AddCastToType(context, std::move(cnt_field), LogicalType::BIGINT);
+            }
             cnt_args.push_back(std::move(cnt_field));
-            auto cnt_agg = BindBuiltinAgg(context, "sum", std::move(cnt_args));
+            auto cnt_agg = BindBuiltinAgg(context, narrow_count ? "sum_no_overflow" : "sum", std::move(cnt_args));
             D_ASSERT(sum_agg && cnt_agg);
             const idx_t s_col = new_agg_exprs.size();
             const LogicalType s_ret = sum_agg->GetReturnType();

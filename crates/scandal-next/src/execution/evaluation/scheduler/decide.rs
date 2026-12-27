@@ -106,18 +106,18 @@ impl File {
                         .sum()
                 })
             });
+            let id = state.1[best];
             // A proof for any pending test can remove the rows that would
             // need the next read. Price it before offering even the keys
             // of a moving bound. A resident test gets the first chance.
             if !self.cold.is_empty()
-                && bytes(&state.1[best]) > 0.
-                && let Some(index) = self.proof(d, &state)
+                && bytes(&id) > 0.
+                && let Some(index) = self.proof(d, &state, id, fields)
             {
                 *self.strip(i).trial.lock() = Some(index);
                 fields.push(Want::Proof(i, index));
                 return Ok(());
             }
-            let id = state.1[best];
             if self.dictionary(d, i, id, &mut state.0, fields)? {
                 return Ok(());
             }

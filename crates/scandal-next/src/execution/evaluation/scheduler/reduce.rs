@@ -8,29 +8,57 @@ use vortex_array::{
 use vortex_mask::Mask;
 
 impl File {
-    pub(super) fn pieces(&self, d: &Scheduler, n: u64) -> u64 {
-        match d.program.query.aggregate() {
+    // Keep the test stretch and its page owners. A wide projection may
+    // still have several independently decodable inputs. One column's
+    // boundaries suffice. Taking their union can make tiny fragments.
+    fn output_pages(&self, rows: &Range<u64>) -> &[Page] {
+        self.known
+            .iter()
+            .map(|pages| {
+                let first = pages.partition_point(|p| p.rows.end <= rows.start);
+                let end = pages.partition_point(|p| p.rows.start < rows.end);
+                &pages[first..end]
+            })
+            .max_by_key(|pages| pages.len())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn pieces(&self, d: &Scheduler, index: usize, live: &RowSet) -> u64 {
+        let n = live.len();
+        match d.program.query.projection.as_ref().map(|(_, out)| out) {
             Some(Output::Aggregate { keys, .. }) if !keys.is_empty() => {
                 // 10. Each extra partial buys a shorter critical path, but also one more
                 // handoff. The first wave measures both with one piece per seat.
                 let seats = (d.workers as u64).min(n).max(1);
-                let rate = d.program.rates.load().filter(Goal::Groups, 0).0;
+                let (rate, saved, _) = d.program.rates.load().filter(Goal::Groups, 0);
                 let ready = d.scan.stock() as f64 * d.cover().0 as f64 / d.workers as f64;
                 let Some(ns) = rate else {
-                    return if d.scan.stock() >= d.workers {
-                        1
-                    } else {
-                        seats
-                    };
+                    return seats;
                 };
                 let work = n as f64 * ns;
-                let handoff = d.host.load(Relaxed) as f64;
+                // Splitting a singleton stream adds a turn, but no
+                // host merges. Charge the host only for lost reduction.
+                let handoff = d.movement.load(Relaxed) as f64 + saved * d.host.load(Relaxed) as f64;
                 (2..=seats)
                     .find(|&k| {
                         let left = work / (k - 1) as f64;
                         left <= ready.max(work / k as f64) + handoff
                     })
                     .map_or(seats, |k| k - 1)
+            }
+            // Split the tail before assembly. Slicing the assembled result can
+            // make every consumer open every child of the same chunked array.
+            Some(Output::Project(_))
+                if d.workers > 1
+                    && !d.ordered
+                    && !d.prefix
+                    && !d.heap()
+                    && n > d.program.batch
+                    && d.scan.stock() < d.workers =>
+            {
+                self.output_pages(&self.strips[index].0)
+                    .len()
+                    .clamp(1, d.workers) as u64
             }
             _ => 1,
         }
@@ -59,6 +87,15 @@ impl File {
                 rows
             } else if count == 1 {
                 live
+            } else if matches!(out, Output::Project(_)) {
+                let pages = self.output_pages(&self.strips[index].0);
+                let cut = |k: usize| k * pages.len() / count;
+                let span = pages[cut(i)].rows.start..pages[cut(i + 1) - 1].rows.end;
+                let part = live.intersect(&RowSet::from_range(span));
+                if part.is_empty() {
+                    return Ok(());
+                }
+                part
             } else {
                 let cut = |k: usize| (k as u128 * live.len() as u128 / count as u128) as u64;
                 live.delivery_prefix(cut(i + 1), false)
@@ -95,7 +132,8 @@ impl File {
                         eval_grouped_partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
                     let elapsed = now().saturating_sub(started);
                     d.records.group(array.len(), elapsed);
-                    seat.2.push((Goal::Groups, rows.len(), 0, elapsed));
+                    let saved = rows.len().saturating_sub(array.len() as u64);
+                    seat.2.push((Goal::Groups, rows.len(), saved, elapsed));
                     emit(self.base + span.start, RowSet::empty(), array);
                 }
                 Output::Project(expr) => {

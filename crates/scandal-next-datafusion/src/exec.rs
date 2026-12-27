@@ -237,7 +237,11 @@ impl NextExec {
             task,
             self.partitions(),
             |mut config| {
-                config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS);
+                let batch = task.session_config().batch_size();
+                let share = table.plan.rows().div_ceil(config.workers.max(1) as u64);
+                config.batch_rows = Config::SPLIT_ROWS
+                    .min(usize::try_from(share).unwrap_or(usize::MAX))
+                    .max(batch);
                 config.top_k = self.top_k;
                 Scan::open(Arc::clone(&table.plan), query, config)
             },
@@ -307,6 +311,23 @@ impl AggregateSource for NextExec {
     }
     fn reduced(&self, output: ScanEmit, properties: PlanProperties) -> Self {
         let mut next = self.fresh();
+        // Live expressions are bound to the old projection. Preserve
+        // their subscriptions when partial states replace that schema.
+        if matches!(output, ScanEmit::GroupBy(_))
+            && self.aggregate_rows.is_none()
+            && !self.dynamic.is_empty()
+        {
+            next.dynamic = self
+                .dynamic
+                .iter()
+                .filter_map(|expr| {
+                    remap_physical_expr_to_table(expr, &self.projection, &self.table.0.schema)
+                })
+                .collect();
+            next.projection = (0..self.table.0.schema.fields().len()).collect();
+        } else {
+            next.dynamic.clear();
+        }
         next.emit = output;
         next.schema = Arc::clone(properties.eq_properties.schema());
         next.properties = Arc::new(properties);
@@ -568,7 +589,7 @@ impl ExecutionPlan for NextExec {
             self.table.statistics(
                 &self.projection,
                 &self.schema,
-                !self.filters.is_empty(),
+                &self.filters,
                 !self.dynamic.is_empty(),
                 self.limit,
             )

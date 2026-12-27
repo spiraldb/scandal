@@ -69,6 +69,15 @@ pub trait TopKSource: ExecutionPlan + Sized + 'static {
     fn topk_input(&self) -> Option<(&Self, Option<&ProjectionExec>)>;
     fn table_projection(&self) -> &[usize];
     fn dynamic_columns(&self) -> Vec<usize>;
+    /// Table columns already needed in the first pass.
+    fn required_columns(&self) -> Vec<usize> {
+        self.dynamic_columns()
+    }
+    /// Sources that know their block layout can price the second pass.
+    /// Otherwise use the configured fetch and projection limits.
+    fn worth_fetching(&self, _k: usize, _deferred: &[usize]) -> Option<bool> {
+        None
+    }
     fn narrow(&self, columns: Vec<usize>, hint: Option<(usize, SortOptions)>) -> DFResult<Self>;
     fn fetch_source(&self) -> Arc<Self>;
     fn reset_source(&self) -> Arc<Self>;
@@ -170,8 +179,7 @@ impl<S> Default for TopKRule<S> {
 }
 
 impl<S> TopKRule<S> {
-    /// Creates a [`TopKLateMaterializeProbeRule`] with default thresholds (`max_fetch = 1024`,
-    /// `min_payload_cols = 4`).
+    /// Default limits apply to sources without a cost estimate.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -181,14 +189,14 @@ impl<S> TopKRule<S> {
         }
     }
 
-    /// Overrides the maximum `LIMIT k` (`fetch`) eligible for two-phase probe hydration.
+    /// Overrides the fallback maximum fetch.
     #[must_use]
     pub const fn with_max_fetch(mut self, max_fetch: usize) -> Self {
         self.max_fetch = max_fetch;
         self
     }
 
-    /// Overrides the minimum number of deferred payload columns required to trigger rewriting.
+    /// Overrides the fallback minimum number of deferred columns.
     #[must_use]
     pub const fn with_min_payload_cols(mut self, min_payload_cols: usize) -> Self {
         self.min_payload_cols = min_payload_cols;
@@ -684,7 +692,7 @@ fn try_rewrite_topk_probe<S: TopKSource>(
     let Some(k) = eff_fetch else {
         return Ok(None);
     };
-    if k == 0 || k > max_fetch {
+    if k == 0 {
         return Ok(None);
     }
 
@@ -769,7 +777,7 @@ fn try_rewrite_topk_probe<S: TopKSource>(
             kept_table_cols.push(tbl_col);
         }
     }
-    for fid in scandal.dynamic_columns() {
+    for fid in scandal.required_columns() {
         if !kept_table_cols.contains(&fid) {
             kept_table_cols.push(fid);
         }
@@ -783,7 +791,11 @@ fn try_rewrite_topk_probe<S: TopKSource>(
     }
     deferred_table_cols.sort_unstable();
 
-    if deferred_table_cols.len() < min_payload_cols {
+    if deferred_table_cols.is_empty()
+        || !scandal
+            .worth_fetching(k, &deferred_table_cols)
+            .unwrap_or(k <= max_fetch && deferred_table_cols.len() >= min_payload_cols)
+    {
         return Ok(None);
     }
 
