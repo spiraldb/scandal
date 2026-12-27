@@ -1,11 +1,27 @@
-# Cursor ownership at 325ecfb03
+# Cursor ownership from 325ecfb03
 
-The review in archrev.md describes the earlier e4c96b3bd. This branch includes the incoming C23 and reader fixes.
+The review in archrev.md is from e4c96b3bd. This base includes C23 and the shared host reader queue. Each of the seven probes failed before its change.
 
-1. A span is bound before flattening. Named byte keys include revision and range. SQL hosts resolve the handle against the binding. Sibling directories keep their own listings. Removed reverse pointer routing and the separate cache of parsed values. Bytes, recipes (including whole arrays) and selected pages use typed slots. Selection stays page-local. The unused hold and list-offset probes both failed before and passed after.
-2. The same positive intersections drive both axes, including retirement and advice. Empty physical children keep their indices. Only a contiguous split of the scan partition issues stretches. Each credits its own scan once. Removed free construction and external row credits. Rank owns prefix splits, planning owns the others. Missing work still reports Lost. The repeated-end probe went from Lost to four rows.
-3. A queue entry and a flight borrow the consumer's slot weakly. Each wait belongs to a page, proof or directory. Rank revokes the suffix, including blocked continuations. A shared slot can still have earlier demand. Removed group-wide ownership, counted prefetch and fake empty landings. A speculative failure without a required user can retry. The same-file limit probe now finishes with the tail unpulled, failed, returned or still held.
-4. The core now lends a seat for the worker's lifetime. Drop clears its bit and passes on a consumed ring, including a nudge for work outside the FIFO, before making the seat reusable. Deleted leave and the host pool of armed closures. The two-seat probe now wakes the survivor on both sides of completion. A host must still latch a ring.
-5. Load hands out scan::Read. Its owner receives completion or gets the request back on drop. Removed public land(span, result) and changed DataFusion's footer futures to own their reads. Errors arrive on step. Span is still copyable as an address only. The abandoned bind probe now retries and parses.
-6. The first subscription appends its maker under the slot lock. A prefetch followed by demand now queues one maker instead of zero. Deleted start callbacks, the copied input vector and single-user gate slots. Slot values are private. Only slots without a possible waiter can parse synchronously. The device still drains its local work vectors.
-7. more_reads invites up to N calls. Only a pull returning None permits sleep on a latched wake. Deleted the watermark and decrement. Sampling arms before looking and cannot consume another caller's wake. The 65-want interleaving now rings. Both hosts keep ReaderQueue for finite submissions.
+1. An unused hold cannot redirect a read. Scope binds object, revision and range before flattening. The same key reaches the join queue, even across local aliases. Gone are reverse pointer routing and the separate parsed-value cache. Cells, bytes and selected pages use slots. Whole arrays survive retries and list edges. Selection stays page-local.
+2. Empty chunks keep their physical indices but never count on either side of an intersection. A scan partition replaces free stretch construction and external row credits. Planning splits ordinary work, rank splits prefixes. Replaying 0..4 cannot settle 4..8. Missing credit still reports Lost.
+3. The queue and flights hold weak references. Rank revokes waits by page, proof or directory, including within one file. Earlier users keep shared demand. Removed file-wide cutoffs on individual wants, counted prefetch and fake landings. An unwanted failure no longer fails the scan.
+4. A worker owns its registration through drop. Disarm and hand on a consumed wake before reuse. Removed leave and the host closure pool. The sleeping-seat test caught immediate reuse during startup. FIFO now lends unused seats first. Hosts still latch rings.
+5. Load returns scan::Read. Only the origin gets completion or retry on drop. Removed land(span, result). A copied address has no completion right. Bind errors surface on step.
+6. The first waiter queues the maker under the slot lock. Removed start callbacks, public value writes, the copied input vector and single-user gate slots. Only waiter-free slots parse synchronously. The device drains its work vectors.
+7. more_reads invites up to N attempts. A sample cannot consume a wake. Only a pull returning None permits sleep on the latched reader wake. Deleted the watermark and decrement. Both hosts retain ReaderQueue for finite submissions.
+
+## Merge with joined11
+
+In lattice/device, reconcile mod.rs at seat checkout, front gates and rank, file.rs at planning and input handoff, decide.rs at page registration and prefix settlement, and evidence.rs at fetch and slot reads. In lattice/cursor/planning.rs keep the shared intersection iterator and slot getter. Memory still charges at planning. Feed, prices and stretch order are unchanged.
+
+## Cost
+
+Five alternating pairs per query, eight DataFusion workers on the cursor, Ohm release with LTO off and 16 codegen units on both sides. All answer hashes matched. Medians from one quiet session, 325ecfb03 to 39e953a99.
+
+| Query | CPU ms | Change | Reads | Bytes |
+| --- | --- | --- | --- | --- |
+| V-T6 | 115.46 → 106.90 | −7.41% | 90 → 91 | 34,602,781 → 34,602,777 |
+| P-T1 | 655.25 → 591.77 | −9.69% | 166 → 155 | 52,337,111 → 52,333,519 |
+| V-C20 | 2520.22 → 2527.38 | +0.28% | 1504 → 1509 | 1,829,225,117 → 1,829,225,089 |
+
+No regression over 3%. The first two deltas varied substantially across builds. Treat them as noise. The comparison includes recipe slot locking, list edge retention and prefix subscriptions. Seat checkout and bind state are outside the batch loop.
