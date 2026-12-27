@@ -23,7 +23,6 @@ use vortex_mask::Mask;
 /// Recipes shared by the pages of a column chunk.
 #[derive(Clone)]
 pub(crate) struct Dictionary {
-    pub page: Cell<Page>,
     pub values: Arc<ColumnPlan>,
 }
 
@@ -31,20 +30,38 @@ impl Dictionary {
     pub fn new(
         span: Buffer<Cell<ByteBuffer>>,
         offset: u64,
+        ordinal: usize,
         meta: &ColumnChunkMetaData,
         dtype: &DType,
         output: &DType,
     ) -> Self {
+        let key = match &span {
+            Buffer::Read(span) => Some(*span),
+            // A dictionary discovered inside an already read chunk
+            // cannot save a read of its own.
+            Buffer::Shared(_) => None,
+        };
         let owner = meta.clone();
         let page = Cell::read(span, move |input| {
             let bytes = match input {
                 Buffer::Read(b) => b.clone(),
                 Buffer::Shared(b) => b.as_ref().clone(),
             };
-            let page = Self::page(&bytes.into_bytes(), offset, &owner)?;
+            let bytes = bytes.into_bytes();
+            let mut page = Self::page(&bytes, offset, &owner)?;
+            // A compressed page owns its output. An uncompressed page
+            // can point into a larger paid read.
+            if key.is_some() && let Page::DictionaryPage { buf, .. } = &mut page
+                && bytes.as_ptr_range().contains(&buf.as_ptr()) {
+                *buf = Bytes::copy_from_slice(buf);
+            }
             let weight = page.buffer().len();
             Ok(Step::Ready(page, weight))
         });
+        let page = match key {
+            Some(span) => page.keyed_range::<Page>(span, ordinal),
+            None => page,
+        };
         Self::from_page(page, meta, dtype, output)
     }
 
@@ -59,9 +76,9 @@ impl Dictionary {
             dtype.clone(),
             output.as_nonnullable(),
         );
-        let values = ColumnPlan::read_entries(ty.clone(), page.clone(), move |page| {
+        let values = ColumnPlan::read_entries(ty.clone(), page, move |page| {
             let array = Self::decode(&page, &column, &target, &ty)?;
-            // BYTE_ARRAY views share the payload charged to the page.
+            // BYTE_ARRAY views share the page payload.
             let weight = if column.physical_type() == parquet::basic::Type::BYTE_ARRAY {
                 array.len() * size_of::<BinaryView>()
             } else {
@@ -69,7 +86,7 @@ impl Dictionary {
             };
             Ok(Step::Ready(array, weight))
         });
-        Self { page, values }
+        Self { values }
     }
 
     pub(crate) fn decode(
@@ -203,8 +220,14 @@ mod tests {
             len: raw.len() as u32,
         };
         let ty = DType::Utf8(Nullability::NonNullable);
-        let dictionary = Dictionary::new(Buffer::Read(span), first, meta, &ty, &ty);
-        let page = dictionary.page.erase();
+        let dictionary = Dictionary::new(Buffer::Read(span), first, 0, meta, &ty, &ty);
+        let extent = dictionary.values.refinement().unwrap().erase();
+        let [Need::Value(values)] = extent.inputs() else {
+            panic!()
+        };
+        let [Need::Value(page)] = values.inputs() else {
+            panic!()
+        };
         let input = [Input::Bytes(ByteBuffer::from(raw))];
         let Step::Ready(value, weight) = page.parse(&Inputs(&input)).unwrap() else {
             panic!()
@@ -218,10 +241,6 @@ mod tests {
             is_sorted: false,
         };
         let empty = Inputs(&[Input::Value(Arc::new(empty))]);
-        let extent = dictionary.values.refinement().unwrap().erase();
-        let [Need::Value(values)] = extent.inputs() else {
-            panic!()
-        };
         let Step::Ready(entries, _) = values.parse(&empty).unwrap() else {
             panic!()
         };

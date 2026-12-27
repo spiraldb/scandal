@@ -175,7 +175,7 @@ fn a_cold_test_leaves_even_adjacent_payload_unread() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }],
+            }].into(),
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -311,7 +311,7 @@ fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }],
+            }].into(),
             ..Config::new(session.clone())
         };
         let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -500,7 +500,7 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }],
+            }].into(),
             batch_rows: batch,
             ..Config::new(scandal::session::new_scan_session())
         };

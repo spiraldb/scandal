@@ -11,7 +11,7 @@ Batches own output slots. Blocks carry (batch, ordinal, lane) subscribers. Last 
 * 4, 6. A nullable refinement test selects duplicate lanes on the second page, checks flags in parent coordinates and keeps a 64 KiB layout paid across the wait. Packed and nullable plans could already select lanes through the generic decoder. They missed opportunities to split. Cancellation rebuilds waits for surviving subscribers and can repeat an issued read. Tests cancel during a private read and inside a failing codec.
 * 7. Failure publication, head identity and the active prefix are atomic. Each column registers a run together. A weak skip list indexes paid ranges incrementally, including enclosing reads hidden by shorter ones in the old tree. The shared scan queue still locks to choose and charge a physical read, and the link locks to update its estimate. Slot publication, ancestor declarations, eviction and per-column scatter also synchronize.
 * 8. Gather uses Read, ReaderQueue and traffic statistics from scan. Worker turns and ordered pop remain separate. Tests check seat wakes, terminal codec and host panics, and credit through the last exported child, including a repeated fixed-size vector. The original code really did ignore ring. Workers already affected admission headroom by c0b61ec5a.
-* 9. Use declared fixed widths until delivery, then measure output bytes including duplicates, packed bytes, input slots, record payload and largest decode per worker. Ready work, mean queued span, free bytes and host seats bound demand. No worker clock or measured CPU drain rate.
+* 9. Use declared fixed widths until delivery, then measure output bytes including duplicates, packed bytes and largest decode per worker. Ready work, mean queued span, free bytes and host seats bound demand. No worker clock or measured CPU drain rate.
 
 ## Filtered Lance scan
 
@@ -31,7 +31,7 @@ The bank limits charged work with a borrowing exception for the head. Header cha
 
 At 64 MiB, eight workers, first quarter of a permutation, 5bd518bc0 revisited 1,170 Parquet blocks across 38 admissions. Of 4.12 GB read, 4.01 GB repeated across admissions and none within. 31.38 of 32.23 GB of array views came from revisited blocks, including new lanes. A wider prefix alone cut that total to 15.23 GB. Lance decoded each vector once. Of 1.65 GB read, 818 MB repeated across admissions and 2 MB within, including gaps. Widening alone barely changed request count.
 
-The first batch samples the work, with room for read seats. Grow from the last prefix by pricing excess wire and decoded bytes plus request setup at the measured link gap. Weight by the fraction of rows in blocks with future subscribers. Bound the extra rows by the packed bytes saved, backlog relative to capacity, and space after decoder headroom. This prices delay in bytes. Group once per wave and pull registered addresses in physical order. Late registrations can revisit earlier offsets.
+The first batch samples the work, with room for read seats. Grow from the last prefix by pricing excess wire and decoded bytes plus request setup at the measured link gap. Weight by the fraction of rows in blocks with future subscribers. Bound extra rows by the work saved at measured output width, backlog relative to capacity and available memory. This prices delay in bytes. Group once per wave and pull registered addresses in physical order. Late registrations can revisit earlier offsets.
 
 On a closed stream keep single-input pages by next announced use, evict farthest first and drop dead pages. The sparse decode covers only the selected lanes. There is no decoded cache or mapping from multi-input recipes to future lanes. With announcements open keep paid spans opportunistically. Copy across bridged gaps only when both buffers fit. Tests cover eviction order, overlapping reads, packed refinement and release of a 4,097-byte read down to two bytes.
 
@@ -52,9 +52,6 @@ Simulated remote Lance quarter, two pairs for counts only. Direct used 81–86k 
 51 targeted tests including the gather and worker generators at 2,000 cases, two positions tests and the default build passed. No full suites, clippy or integration matrix.
 
 ### Remote vectors
-
-Without profiling hooks the two direct runs used 84,344 and 91,108 reads against 52,802 for scan (gdf/cpu/lance.txt). All three decoded 1,024 bytes per vector. Delivery interleave happens after reads. It cannot merge record requests. Each 1,024-byte vector currently costs a landing, packed source, output reservation and input slot in the wave estimate. Even ignoring all metadata that admits at most 21,845 rows at 64 MiB. The scan window prices two copies plus 40 bytes per row (up to 32,140). Both pay once for the selected vector. The direct route crosses gaps more often. To narrow that difference, can we retire record slots and transfer their reservations into output as blocks scatter, admitting a wider wave without reserving all three copies upfront? Simply removing a charge would hide the overlap under a stalled consumer. No change to gap pricing.
-
 
 ### Deletes and directories
 
@@ -83,10 +80,59 @@ Eight workers, in the same order. Scatter includes direct block compaction and p
 | Idle | .020 / .022 / .006 | .004 / .008 / .002 |
 | Remainder | 1.34 / 1.38 / .39 | .62 / .68 / .77 |
 
-Use the existing (source, lane) directly. A chunked take was sorting back into source order. Primitive slices and compact text now go straight into output. Vortex interleave covers other numeric and Boolean columns. Nested types still need take. The remaining question is whether to share one scatter map across batches in a wave to avoid the per-batch ownership and remapping work.
+Use the existing (source, lane) directly. A chunked take was sorting back into source order. Primitive slices and compact text now go straight into output. Vortex interleave covers other numeric and Boolean columns. Nested types still need take. The wave shares subscriber identities. Each batch retains its own destination map.
 
 Parquet presented 17,305 / 17,275 / 14,908 pieces to codecs. Vortex reopened 8,721 / 8,721 / 6,681 of 680 distinct inputs (0.068 / 0.076 / 0.047 µs/row in repeated opens). Parquet shared cells obscure physical page identity. Its codec returned 2.14 / 2.14 / 2.20 lanes per delivered row for two requested fields, including retries. Vortex returned exactly two despite masks covering 107 / 108 / 84 lanes. Masked-out lanes can be skipped. There is no independent CPU figure for those lanes or spin within a busy call.
 
 With eight workers, 64 MiB / 2 GiB / 2 GiB forcing one admission in the harness only (tlimit.prof), Parquet used 4.70 / 2.16 / 1.93 µs per row for 17,271 / 5,017 / 1,310 codec pieces. Leaf open plus codec fell from 2.24 to .59 to .17. Vortex used 2.11 / 1.51 / 1.63 for 9,401 / 3,281 / 680 pieces. The last run had zero Vortex reopens. A larger bank alone leaves the first sample and subsequent widening. One wave removes cross-admission work but delays first delivery. The 64 MiB bank still admits head debt (91 MiB peak on Parquet).
 
 Targeted tests per step included 2,000 gather generator seeds. The final generator also replays every seed through a directory with deletes. All 31 gather tests passed. No full suites or clippy.
+
+## Soft waves and key lookups
+
+Admission counts output once plus the larger of the hit and destination records.
+Only the destinations reserve space up front. Reads pay on pull. Compact
+sources, slots and scratch can overlap. No charge transfer. The next wave
+waits for delivery. A failed publication releases its reservation and waits
+for promotion before rebuilding. Only the head borrows. Batches, blocks and
+ready work remain. Two input cost counters, block charge lists and packed
+backing records are gone. A single destination pair replaces two maps.
+
+Seeded quarter, eight workers, 64 MiB, all rows checked against the fixture.
+One run per build. Counts vary with the order in which work arrives.
+
+| Case | 5fca5f026 reads / GB | 871701bd1 reads / GB | Decoded GB | Peak charged / process MiB |
+|---|---:|---:|---:|---:|
+| Lance 30 ms | 154,521 / 8.08 | 15,791 / 5.83 | 0.268 both | 73 / 391 |
+| Parquet local | 15,894 / 1.52 | 529 / 0.76 | 11.83 → 5.86 | 66 / 293 |
+| Vortex local | — | 2,352 / 1.30 | 1.27 | 65 / 303 |
+
+Lance process high water includes host buffers and allocator slack and grew
+from 195 MiB. The bank is a poor proxy for RSS. The fresh baseline exceeds
+the old 84–91k reads. The archived scan had 52,802. No fresh scan comparison.
+Parquet still needs several admissions. Zstd sequences and Huffman decoding
+accounted for 35% of worker samples after scatter changes.
+
+Ohm release, /mnt/nvme/sn/bench/wave, ab.py CPU ratios. The eight-worker
+loops repeat 128 batches five times, excluding fixture checks. Separate
+checked quarters include verification. No timings across build feature sets.
+
+* `bash ab base first parquet` 0.657 for admission. The initial host lacked
+  Vortex file registrations. The remaining pairs enable them on both sides.
+* `bash ab pre c vortex` 0.956 for scatter. Destination writes and repeated
+  weak upgrades led gather samples. Waiters now index the shared wave.
+  Output borrows text buffers directly. Checked Vortex exposed repeated
+  publication under pressure. Deferring unfunded retries reduced publication
+  from 38% to 14% of samples at identical decoded bytes.
+* `bash ab b k key` 0.777 for one million clustered Parquet text keys,
+  half missing. Six reads and 14,876,040 bytes both ways. All 500,000 IDs
+  matched. Includes building literals. Ordered dictionary rows can use the
+  existing intersection before building a second lookup over the larger
+  list. The array lookup constructor dropped out of the profile.
+* The 797/600 ms pair in bench/keys is for **1,024 uniform** keys, half
+  missing. That gap remains. Zstd sequences took 43% and constructing PLAIN
+  views 26% of fresh samples. Avoiding the views needs direct access to
+  length-prefixed page values during matching.
+
+39 targeted tests passed, including 2,000 gather seeds with and without
+deletes. No full suites or clippy.

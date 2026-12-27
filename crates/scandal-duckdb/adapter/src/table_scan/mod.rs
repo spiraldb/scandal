@@ -42,7 +42,7 @@ use self::files::BoundFiles;
 #[cfg(feature = "_extension")]
 pub use self::files::file_spec;
 pub(crate) use self::files::{FooterBinding, FooterVersion, LastFooter, cacheable_local_version};
-pub(crate) use self::next::PlanCache;
+
 pub(crate) use self::readers::Reader;
 use crate::cpp;
 use crate::duckdb::BindResultRef;

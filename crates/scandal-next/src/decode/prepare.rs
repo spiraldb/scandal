@@ -1,4 +1,5 @@
 //! Prepare decoded values before splitting them among consumers.
+use vortex_buffer::ByteBuffer;
 use super::*;
 use vortex_array::arrays::{DictArray, dict::DictArraySlotsExt};
 use vortex_array::arrays::{Chunked, Constant, Dict, Map, PrimitiveArray, RunEnd};

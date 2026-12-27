@@ -165,7 +165,7 @@ impl Pack {
             plan = plan.holding(&cell);
         }
         for dict in entries.iter().flatten() {
-            plan = plan.holding(&dict.page).holding_column(&dict.values)?;
+            plan = plan.holding_column(&dict.values)?;
         }
         Ok(plan)
     }

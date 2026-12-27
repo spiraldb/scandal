@@ -69,6 +69,11 @@ pub(crate) struct Pages {
 }
 
 impl Chunk {
+    // The descriptor for this chunk is fixed by the same pinned footer.
+    pub(crate) fn ordinal(&self) -> usize {
+        self.group * self.footer.metadata.file_metadata().schema_descr().num_columns() + self.leaf
+    }
+
     pub fn try_new(
         footer: &Arc<Footer>,
         group: usize,
@@ -128,7 +133,7 @@ impl Chunk {
 
     pub fn holding(&self, plan: Plan) -> VortexResult<Plan> {
         match &self.dictionary {
-            Some(d) => plan.holding(&d.page).holding_column(&d.values),
+            Some(d) => plan.holding_column(&d.values),
             None => Ok(plan),
         }
     }
@@ -147,6 +152,7 @@ impl Chunk {
             let dictionary = Dictionary::new(
                 Buffer::Read(span),
                 span.offset,
+                self.ordinal(),
                 self.meta(),
                 &self.dtype,
                 &self.output,
@@ -228,6 +234,7 @@ impl Chunk {
                 dict = Some(Dictionary::new(
                     input,
                     offset + start as u64,
+                    self.ordinal(),
                     self.meta(),
                     &self.dtype,
                     &self.output,

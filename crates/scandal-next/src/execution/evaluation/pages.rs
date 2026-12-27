@@ -147,7 +147,7 @@ impl Program {
     /// If only MIN or only MAX consumes a column, repeating the winning value
     /// leaves the state unchanged. All rows must contribute. An attained bound
     /// wins even against inexact bounds that cannot improve it.
-    fn extremum(&self, col: usize, plan: &ColumnPlan) -> Option<Arc<ColumnPlan>> {
+    fn extremum(&self, col: usize, plan: &ColumnPlan, at: &Arrived<'_>) -> Option<Arc<ColumnPlan>> {
         let Some(Output::Aggregate { keys, requests }) = self.query.aggregate() else {
             return None;
         };
@@ -178,7 +178,7 @@ impl Program {
         let mut ctx = self.ctx.clone();
         let table = plan
             .zone_cells(&[], false)
-            .find_map(|(_, c)| c.ready()?.downcast::<ZoneTable>().ok())?;
+            .find_map(|(_, c)| at.scope.available(&c)?.downcast::<ZoneTable>().ok())?;
         if !table.covers(plan.rows()) || !table.dtype().eq_ignore_nullability(plan.dtype()) {
             return None;
         }
@@ -328,7 +328,7 @@ impl Program {
                         )
                     };
                     let part = if rest.is_empty()
-                        && let Some(answer) = self.extremum(i, plan)
+                        && let Some(answer) = self.extremum(i, plan, at)
                     {
                         at.reach(&answer, rest, field.column_dtype(), Some(&mut zones))?
                     } else if rest.is_empty()
@@ -470,25 +470,29 @@ impl Program {
                     .collect();
                 // A resident zone can supply an entire page before any
                 // subscribers exist. Never buy evidence to synthesize values.
-                for (range, _, cell) in found
+                for (range, _, kind, cell) in found
                     .iter()
                     .flat_map(|(range, cells)| {
                         cells
                             .iter()
                             .filter(|(_, kind, _)| *kind != Kind::Membership)
-                            .map(move |(j, _, cell)| (range, j, cell))
+                            .map(move |(j, kind, cell)| (range, j, kind, cell))
                     })
-                    .filter(|(_, j, _)| **j == i)
+                    .filter(|(_, j, _, _)| **j == i)
                 {
                     let mut spans = vec![];
-                    needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
+                    let resident = at.scope.available(cell);
+                    if resident.is_none() {
+                        needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
+                    }
                     if !spans.is_empty()
                         || field.dtype.is_struct()
-                        || *range != (0..plan.rows()) && cell.ready().is_none()
+                        || *kind == Kind::TreeZones && *range != (0..plan.rows()) && resident.is_none()
                     {
                         continue;
                     }
-                    let Some(table) = self.table(cell, at) else {
+                    let Some(table) = resident.and_then(|v| v.downcast::<ZoneTable>().ok())
+                        .or_else(|| self.table(cell, at)) else {
                         // A speculative lookup must not add a second wave to the layout.
                         at.missing.take();
                         continue;

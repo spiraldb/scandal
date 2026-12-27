@@ -201,7 +201,7 @@ fn catalog_order_and_pruning_use_the_seat_bound() {
         emit: Path::project(&dtype, vec![FieldOrdinal(0).into()]).unwrap(),
     };
     let scan = scan::Scan::open(plan, query, Config {
-        workers: 1, reads: 1, objects: vec![Object { name: vec![1], revision: vec![] }],
+        workers: 1, reads: 1, objects: vec![Object { name: vec![1], revision: vec![] }].into(),
         ..Config::new(scandal::session::new_scan_session())
     }).unwrap();
     let mut worker = scan.worker();
@@ -297,7 +297,7 @@ fn a_buffered_topn_does_not_reserve_the_shared_bank() {
         };
         scan::Scan::open(plan, query, Config {
             bank: Some(bank.clone()), workers: 1, reads: 1,
-            objects: vec![Object { name: vec![1], revision: vec![] }],
+            objects: vec![Object { name: vec![1], revision: vec![] }].into(),
             ..Config::new(scandal::session::new_scan_session())
         }).unwrap()
     };
@@ -360,7 +360,7 @@ fn idle_link_overlaps_the_last_key_and_eviction_cancels_an_unpulled_page() {
             emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
         };
         let scan = scan::Scan::open(plan, query, Config {
-            workers: 2, reads: 2, objects: vec![Object { name: vec![1], revision: vec![] }],
+            workers: 2, reads: 2, objects: vec![Object { name: vec![1], revision: vec![] }].into(),
             ..Config::new(scandal::session::new_scan_session())
         }).unwrap();
         let mut worker = scan.worker();
@@ -446,7 +446,7 @@ fn successful_key_reads_expand_the_window_before_any_output() {
     };
     let scan = scan::Scan::open(plan, query, Config {
         workers: 1, reads: 32, link: scan::LinkEstimate::OBJECT_STORE,
-        objects: vec![Object { name: vec![1], revision: vec![] }],
+        objects: vec![Object { name: vec![1], revision: vec![] }].into(),
         ..Config::new(scandal::session::new_scan_session())
     }).unwrap();
     let mut worker = scan.worker();

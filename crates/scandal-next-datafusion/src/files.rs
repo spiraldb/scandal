@@ -20,7 +20,8 @@ use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt
 use scandal::host::LocalFileDriver;
 use scandal_next::files::{FileOps, Reader};
 use scandal_next::plan::{Cell, Plan, Span};
-use scandal_next::scan::Memory;
+use scandal_next::scan::{LinkEstimate, Memory};
+use scandal_next::values::Store;
 use scandal_next::seam::Load;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -59,7 +60,7 @@ impl Format {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Version {
     Local(u64, std::time::SystemTime, [u64; 4]),
     Store(ObjectMeta),
@@ -77,6 +78,26 @@ impl Version {
         #[cfg(not(unix))]
         let id = [0; 4];
         Ok(Self::Local(meta.len(), meta.modified()?, id))
+    }
+
+    fn revision(&self) -> Vec<u8> {
+        match self {
+            Version::Local(len, modified, id) => {
+                let changed = u32::try_from(id[3]).ok().and_then(|ns| {
+                    std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(id[2], ns))
+                });
+                let mature = |t: std::time::SystemTime| t.elapsed().is_ok_and(|age| age.as_secs() >= 1);
+                if cfg!(unix) && mature(*modified) && changed.is_some_and(mature) {
+                    format!("local:{len}:{modified:?}:{id:?}").into_bytes()
+                } else { vec![] }
+            }
+            Version::Store(m) => scandal::io::ObjectRevision::validated(
+                m.e_tag.as_deref(), m.version.as_deref(),
+            ).and_then(|revision| {
+                let v = revision.validators()?;
+                Some(format!("object:{:?}", (m.size, v.etag(), v.version())).into_bytes())
+            }).unwrap_or_default(),
+        }
     }
 
     fn len(&self) -> u64 {
@@ -222,7 +243,7 @@ impl FileOps for Local {
     }
 }
 
-pub struct Files(pub(crate) scandal_next::files::Files<Location, Version>);
+pub struct Files(pub(crate) scandal_next::files::Files<Location, Version>, pub(crate) Arc<Store>);
 
 impl Files {
     pub(crate) fn len(&self) -> usize {
@@ -236,31 +257,29 @@ impl Files {
         (0..self.len()).try_fold(0u64, |n, i| n.checked_add(self.0.version(i)?.len()))
     }
 
+    #[cfg(test)]
     pub(crate) async fn open(places: Vec<Location>) -> VortexResult<Arc<Self>> {
-        let files = Arc::new(Self(scandal_next::files::Files::new(
-            places,
-            |location| match location {
-                Location::Path(path) => path.as_os_str().as_encoded_bytes().to_vec(),
-                Location::Object(_, url) => url.to_string().into_bytes(),
-            },
-        )));
-        if files.len() == 0 {
-            vortex_bail!("a table needs a file")
-        }
-        files
-            .read(Span {
-                object: 0,
-                offset: 0,
-                len: 0,
-            })
-            .await?;
+        Self::open_with(places, Store::new(usize::MAX)).await
+    }
+
+    pub(crate) async fn open_with(places: Vec<Location>, store: Arc<Store>) -> VortexResult<Arc<Self>> {
+        let files = Arc::new(Self(scandal_next::files::Files::new(places, |location| match location {
+            Location::Path(path) => path.as_os_str().as_encoded_bytes().to_vec(),
+            Location::Object(_, url) => url.to_string().into_bytes(),
+        }), store));
+        if files.len() == 0 { vortex_bail!("a table needs a file") }
+        files.read(Span { object: 0, offset: 0, len: 0 }).await?;
         Ok(files)
     }
 
     pub(crate) fn footer(&self, i: usize, session: &VortexSession) -> Option<Cell<Arc<Plan>>> {
+        // Another occurrence may have opened this path. Publish under
+        // this occurrence's number even if it needed no discovery read.
+        let version = self.0.version(i)?;
+        self.0.publish(i, version.revision());
         Some(self.0.locations[i].format().ok()?.open(
             u32::try_from(i).ok()?,
-            self.0.version(i)?.len(),
+            version.len(),
             session,
         ))
     }
@@ -353,8 +372,8 @@ impl Files {
         let load = Load::with_bank(root, session, &self.0.objects, bank, move || {
             wake.notify_one()
         });
-        load.run_async(|span| self.read(span), || progress.notified())
-            .await
+        let link = if self.are_local() { LinkEstimate::LOCAL_DISK } else { LinkEstimate::OBJECT_STORE };
+        load.with_store(Some(Arc::clone(&self.1)), link, crate::host::now, Arc::clone(&self.0.pinned)).run_async(|span| self.read(span), || progress.notified()).await
     }
 
     /// Local files may change while they are open. A store says so itself with each read.
@@ -638,4 +657,36 @@ async fn truncation_on_a_held_handle_reports_the_revision_change() {
     File::create(path).unwrap();
     let error = files.read_local(span, &mut reader).unwrap_err();
     assert!(error.to_string().contains("changed since bind"), "{error}");
+}
+
+#[test]
+fn weak_validators_never_identify_reusable_bytes() {
+    let revision = |tag: &str, version: Option<&str>| {
+        Version::Store(ObjectMeta {
+            location: "one.parquet".into(),
+            last_modified: Default::default(),
+            size: 100,
+            e_tag: Some(tag.into()),
+            version: version.map(str::to_owned),
+        }).revision()
+    };
+    for tag in ["", " ", "*", " W/\"weak\""] {
+        assert!(revision(tag, None).is_empty());
+    }
+    assert!(!revision("strong", None).is_empty());
+    assert_ne!(revision("*", Some("a")), revision("*", Some("b")));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn both_local_clocks_must_have_advanced() {
+    let old = std::time::UNIX_EPOCH;
+    let now = std::time::SystemTime::now();
+    let version = |mtime, ctime: std::time::SystemTime| {
+        let t = ctime.duration_since(old).unwrap();
+        Version::Local(1, mtime, [1, 1, t.as_secs(), t.subsec_nanos().into()]).revision()
+    };
+    assert!(version(now, old).is_empty());
+    assert!(version(old, now).is_empty());
+    assert!(!version(old, old).is_empty());
 }

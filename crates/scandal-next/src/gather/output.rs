@@ -1,28 +1,15 @@
 //! Each output column has one destination per input ordinal. Keep a
 //! single reference to a decoded array per batch using it.
 use super::*;
-use crate::decode::{
-    backing::{self, Backing},
-    lists,
-};
+use crate::decode::{backing, lists};
 use scandal_next_core::work::Charge;
 use std::sync::atomic::AtomicUsize;
-use vortex_array::{
-    ArrayRef, IntoArray,
-    arrays::{ChunkedArray, Primitive, PrimitiveArray, StructArray, VarBinViewArray},
-    builders::{ArrayBuilder, VarBinViewBuilder},
-    builtins::ArrayBuiltins,
-    match_each_native_ptype,
-    validity::Validity,
-};
-
-type Value = (ArrayRef, Arc<Vec<Backing>>);
+use vortex_array::{ArrayRef, IntoArray, match_each_native_ptype, builtins::ArrayBuiltins, arrays::{ChunkedArray, Primitive, PrimitiveArray, StructArray, VarBinView}, builders::{ArrayBuilder, VarBinViewBuilder}, validity::Validity};
 
 #[derive(Default)]
 struct Column {
-    parts: Vec<Value>,
-    sources: Vec<u32>,
-    indices: Vec<u64>,
+    parts: Vec<ArrayRef>,
+    lanes: Vec<(u32, u64)>,
 }
 
 pub(crate) struct Batch {
@@ -50,9 +37,7 @@ pub struct Delivery {
 
 impl Delivery {
     /// Zero-based request ordinals omitted from the array, in ascending order.
-    pub fn missing(&self) -> &[u32] {
-        &self.missing
-    }
+    pub fn missing(&self) -> &[u32] { &self.missing }
 }
 
 impl Batch {
@@ -62,16 +47,10 @@ impl Batch {
         let mut receipt = g.io.memory.empty();
         let unfunded = if receipt.extend(size) { 0 } else { size };
         Self {
-            _receipt: receipt,
-            unfunded,
-            id,
-            left: (positions.len() * columns).into(),
-            positions,
-            output: Default::default(),
-            admitted: false.into(),
-            cancelled: false.into(),
-            blocks: Default::default(),
-            credit: Default::default(),
+            _receipt: receipt, unfunded,
+            id, left: (positions.len() * columns).into(), positions,
+            output: Default::default(), admitted: false.into(), cancelled: false.into(),
+            blocks: Default::default(), credit: Default::default(),
             missing: Default::default(),
             columns: (0..columns).map(|_| Mutex::default()).collect(),
         }
@@ -84,15 +63,14 @@ impl Batch {
         }
     }
 
-    pub(super) fn put(&self, col: usize, value: &Value, hits: &[Hit]) {
+    pub(super) fn put(&self, col: usize, value: &ArrayRef, hits: &[Hit]) {
         let mut dest = self.columns[col].lock();
-        if dest.indices.is_empty() {
-            dest.sources.resize(self.positions.len(), 0);
-            dest.indices.resize(self.positions.len(), 0);
+        let part = dest.parts.len() as u32;
+        if dest.lanes.is_empty() {
+            dest.lanes.resize(self.positions.len(), (0, 0));
         }
         for hit in hits {
-            dest.sources[hit.ordinal as usize] = dest.parts.len() as u32;
-            dest.indices[hit.ordinal as usize] = hit.lane;
+            dest.lanes[hit.ordinal as usize] = (part, hit.lane);
         }
         dest.parts.push(value.clone());
     }
@@ -103,9 +81,15 @@ impl Batch {
         let old = std::mem::take(&mut *self.blocks.lock());
         drop(old);
         let epoch = g.epoch.load(Acquire);
+        // A failed publication released its reservation. Waking on an
+        // earlier delivery does not mean the whole tail can now fit.
+        // Only the promoted batch can count on getting credit.
+        if self.credit.lock().is_none() && g.head.load(Acquire).cast_const() != Arc::as_ptr(self) {
+            g.park(Ready::Batch(Arc::downgrade(self)), epoch);
+            return Ok(());
+        }
         let mut missing = self.missing.lock().clone();
         missing.sort_unstable();
-        let mut inputs = vec![];
         let mut ctx = g.ctx.clone();
         let schema = g.plan.dtype().as_struct_fields();
         let mut arrays = vec![];
@@ -117,101 +101,64 @@ impl Batch {
             // owners once and leave them intact for a possible retry.
             let column = std::mem::take(&mut *col.lock());
             let parts = &column.parts;
-            let mut indices = column.indices.clone();
-            let mut sources = column.sources.clone();
+            let mut skip = missing.iter().copied().peekable();
+            let lanes = column.lanes.iter().enumerate().filter_map(|(i, &lane)| {
+                skip.next_if_eq(&(i as u32)).is_none().then_some(lane)
+            });
             let array = if parts.is_empty() {
                 lists::empty(&dtype)
             } else {
-                if !missing.is_empty() {
-                    let mut out = 0;
-                    let mut skip = missing.iter().copied().peekable();
-                    for i in 0..indices.len() {
-                        if skip.next_if_eq(&(i as u32)).is_none() {
-                            indices[out] = indices[i];
-                            sources[out] = sources[i];
-                            out += 1;
-                        }
-                    }
-                    indices.truncate(out);
-                    sources.truncate(out);
-                }
                 // The destination already knows its source and lane. A
                 // chunked take would sort them back into source order.
                 if matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
                     let mut out = VarBinViewBuilder::with_capacity_in(
-                        dtype.clone(),
-                        indices.len(),
-                        ctx.allocator().clone(),
-                    );
-                    let values = parts
-                        .iter()
-                        .map(|p| p.0.clone().execute::<VarBinViewArray>(&mut ctx))
-                        .collect::<VortexResult<Vec<_>>>()?;
-                    let views = values
-                        .iter()
-                        .map(|a| a.resolved_views())
-                        .collect::<Vec<_>>();
-                    for (source, lane) in sources.into_iter().zip(indices) {
-                        let (s, i) = (source as usize, lane as usize);
-                        if dtype.is_nullable() && values[s].is_invalid(i, &mut ctx)? {
+                        dtype.clone(), column.lanes.len() - missing.len(), ctx.allocator().clone());
+                    // Scatter borrowed views directly. Resolving an entire
+                    // buffer table per block and batch dwarfs sparse takes.
+                    let values = parts.iter().map(|p| p.as_opt::<VarBinView>().unwrap()).collect::<Vec<_>>();
+                    for (source, lane) in lanes {
+                        let a = &values[source as usize];
+                        let i = lane as usize;
+                        if dtype.is_nullable() && parts[source as usize].is_invalid(i, &mut ctx)? {
                             out.append_null();
                         } else {
-                            out.append_value(views[s].bytes(i));
+                            let view = &a.views()[i];
+                            out.append_value(if view.is_inlined() {
+                                view.as_inlined().value()
+                            } else {
+                                let r = view.as_view();
+                                &a.buffer(r.buffer_index as usize)[r.as_range()]
+                            });
                         }
                     }
                     out.finish_into_varbinview().into_array()
-                } else if let DType::Primitive(
-                    ptype,
-                    vortex_array::dtype::Nullability::NonNullable,
-                ) = dtype
-                {
+                } else if let DType::Primitive(ptype, vortex_array::dtype::Nullability::NonNullable) = dtype {
                     match_each_native_ptype!(ptype, |T| {
-                        let owners = parts
-                            .iter()
-                            .map(|p| p.0.as_opt::<Primitive>().unwrap())
+                        let owners = parts.iter().map(|p| p.as_opt::<Primitive>().unwrap()).collect::<Vec<_>>();
+                        let slices = owners.iter().map(|a| a.as_slice::<T>())
                             .collect::<Vec<_>>();
-                        let slices = owners.iter().map(|a| a.as_slice::<T>()).collect::<Vec<_>>();
-                        PrimitiveArray::from_iter(
-                            sources
-                                .into_iter()
-                                .zip(indices)
-                                .map(|(s, i)| slices[s as usize][i as usize]),
-                        )
-                        .into_array()
+                        PrimitiveArray::from_iter(lanes
+                            .map(|(s, i)| slices[s as usize][i as usize])).into_array()
                     })
                 } else {
-                    let parts = parts
-                        .iter()
-                        .map(|(a, b)| {
-                            inputs.extend(b.iter().cloned());
-                            a.clone()
-                        })
-                        .collect::<Vec<_>>();
+                    let (sources, indices): (Vec<_>, Vec<_>) = lanes.unzip();
+                    let parts = parts.clone();
                     let taken = if parts.len() == 1 {
-                        parts[0]
-                            .clone()
-                            .take(PrimitiveArray::from_iter(indices).into_array())?
+                        parts[0].clone().take(PrimitiveArray::from_iter(indices).into_array())?
                     } else if dtype.is_primitive() || dtype.is_boolean() || dtype.is_decimal() {
-                        PrimitiveArray::from_iter(sources)
-                            .into_array()
-                            .interleave(parts, PrimitiveArray::from_iter(indices).into_array())?
+                        PrimitiveArray::from_iter(sources).into_array().interleave(
+                            parts, PrimitiveArray::from_iter(indices).into_array())?
                     } else {
                         // Nested types have no interleave kernel.
                         let mut end = 0;
-                        let offsets = parts
-                            .iter()
-                            .map(|part| {
-                                let start = end;
-                                end += part.len() as u64;
-                                start
-                            })
-                            .collect::<Vec<_>>();
-                        let lanes = indices
-                            .into_iter()
-                            .zip(sources)
+                        let offsets = parts.iter().map(|part| {
+                            let start = end;
+                            end += part.len() as u64;
+                            start
+                        }).collect::<Vec<_>>();
+                        let lanes = indices.into_iter().zip(sources)
                             .map(|(i, s)| i + offsets[s as usize]);
-                        ChunkedArray::try_new(parts, dtype)?
-                            .into_array()
+                        ChunkedArray::try_new(parts, dtype)?.into_array()
                             .take(PrimitiveArray::from_iter(lanes).into_array())?
                     };
                     crate::decode::prepare::compact(taken, &mut ctx)?
@@ -221,26 +168,16 @@ impl Batch {
             arrays.push(array);
         }
         let array = StructArray::try_new(
-            names.into(),
-            arrays,
-            self.positions.len() - missing.len(),
-            Validity::NonNullable,
-        )?
-        .into_array();
-        let mut credit = self
-            .credit
-            .lock()
-            .take()
-            .unwrap_or_else(|| g.io.memory.empty());
+            names.into(), arrays, self.positions.len() - missing.len(), Validity::NonNullable,
+        )?.into_array();
+        let mut credit = self.credit.lock().take().unwrap_or_else(|| g.io.memory.empty());
         let job = Ready::Batch(Arc::downgrade(self));
         let bytes = missing.capacity() * size_of::<u32>();
         let Some(ordinals) = credit.split(bytes).or_else(|| g.storage(bytes, &job)) else {
             g.park(job, epoch);
             return Ok(());
         };
-        let Some((_, backing)) =
-            backing::retain::<User>(credit, &array, &inputs, &[], |n| g.storage(n, &job))
-        else {
+        let Some((_, backing)) = backing::retain::<User>(credit, &array, &[], &[], |n| g.storage(n, &job)) else {
             g.park(job, epoch);
             return Ok(());
         };
@@ -248,12 +185,7 @@ impl Batch {
             let retired = std::mem::take(&mut *col.lock());
             drop(retired);
         }
-        *self.output.lock() = Some(Delivery {
-            id: self.id,
-            missing,
-            _ordinals: ordinals,
-            array: backing::export(array, &backing)?,
-        });
+        *self.output.lock() = Some(Delivery { id: self.id, missing, _ordinals: ordinals, array: backing::export(array, &backing)? });
         (g.notify)();
         Ok(())
     }

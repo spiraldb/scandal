@@ -63,6 +63,12 @@ fn drive(
 ) -> VortexResult<ResultSet> {
     let session = new_scan_session();
     let plan = table.plan(&session)?;
+    run_plan(table, plan, session, filter, project, work, None)
+}
+
+fn run_plan(table: &Table, plan: Arc<Plan>, session: vortex_session::VortexSession,
+    filter: Option<Expression>, project: bool, work: bool,
+    store: Option<Arc<scandal_next::values::Store>>) -> VortexResult<ResultSet> {
     let schema = session.arrow().to_arrow_schema(plan.dtype())?;
     let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
     let filter = filter.map(|expr| expr.bind(plan.dtype())).transpose()?;
@@ -85,7 +91,8 @@ fn drive(
         wanted: Wanted::All,
     };
     let config = Config {
-        memory: if work { 64 << 20 } else { 1 << 20 },
+        store,
+        memory: if work {64 << 20} else {1 << 20},
         link: LinkEstimate::OBJECT_STORE,
 
         ..Config::new(session.clone())
@@ -562,7 +569,7 @@ fn shares_match_source() {
             (
                 scandal_next::plan::Object {
                     name: i.to_string().into_bytes(),
-                    revision: vec![],
+                    revision: b"iceberg-immutable".to_vec(),
                 },
                 bytes,
             )
@@ -1215,6 +1222,54 @@ fn count_star_over_deletes_uses_puffin_manifest_counts_without_io() -> VortexRes
             corrupt.plan(&session).is_err(),
             "bad count {bad_count} must fail"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn new_snapshot_reuses_the_physical_file_but_applies_its_own_deletes() -> VortexResult<()> {
+    let mut table = Table::default();
+    let data = table.data(&[(1,None,13,1), (2,None,13,1)], 2, true, true, false);
+    let store = scandal_next::values::Store::new(1 << 20);
+    let run = |table: &Table, id| {
+        let session = new_scan_session();
+        run_plan(table, table.snapshot(&session, id)?, session, None, true, false, Some(store.clone()))
+    };
+    let first = run(&table, 10)?;
+    assert_eq!(first.rows, [(1,None,13,1), (2,None,13,1)]);
+    assert_eq!(first.reads[data].len(), 1);
+    let pos = table.positions(1, Some(data), &[(data, 0)]);
+    let next = run(&table, 11)?;
+    assert_eq!(next.rows, [(2,None,13,1)]);
+    assert!(next.reads[data].is_empty());
+    assert_eq!(next.reads[pos].len(), 1);
+    Ok(())
+}
+
+#[test]
+fn repeated_delete_files_do_not_read_the_pages_or_bitmap_again() -> VortexResult<()> {
+    for bitmap in [false, true] {
+        let mut table = Table::default();
+        let rows = (0..120_000).map(|i| (i, None, 13, 1)).collect::<Vec<_>>();
+        let data = table.data(&rows, 10_000, false, false, false);
+        let id = if bitmap {
+            table.vector(data, 1, &[0, 2, 4])
+        } else {
+            let deleted = (0..60_000).map(|i| (data, 2*i)).collect::<Vec<_>>();
+            table.position_groups(1, Some(data), &deleted, deleted.len())
+        };
+        let store = scandal_next::values::Store::new(1 << 24);
+        let run = || {
+            let session = new_scan_session();
+            run_plan(&table, table.plan(&session)?, session, None, false, false, Some(store.clone()))
+        };
+        let cold = run()?;
+        let warm = run()?;
+        assert_eq!(cold.count, if bitmap { 119_997 } else { 60_000 });
+        assert_eq!(cold.count, warm.count);
+        assert!(cold.reads[id].len() > usize::from(!bitmap));
+        assert!(warm.reads[id].is_empty(), "{:?}", warm.reads[id]);
+        eprintln!("bitmap {bitmap}, delete reads {} to 0", cold.reads[id].len());
     }
     Ok(())
 }

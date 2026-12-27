@@ -34,10 +34,16 @@ use vortex_expr::{col, eq, lit};
 const GROUP: usize = 600_000;
 
 fn file(groups: usize, constant: bool) -> (Bytes, ParquetMetaData) {
+    fixture(groups, constant, false, false)
+}
+
+fn fixture(groups: usize, constant: bool, dictionary: bool, pages: bool) -> (Bytes, ParquetMetaData) {
     let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
+        .set_dictionary_enabled(dictionary)
         .set_statistics_enabled(if constant {
             EnabledStatistics::None
+        } else if pages {
+            EnabledStatistics::Page
         } else {
             EnabledStatistics::Chunk
         })
@@ -49,7 +55,7 @@ fn file(groups: usize, constant: bool) -> (Bytes, ParquetMetaData) {
         .build();
     let mut bytes = vec![];
     let values =
-        Int64Array::from_iter_values((0..GROUP as i64).map(|i| if constant { 102 } else { 2 * i }));
+        Int64Array::from_iter_values((0..GROUP as i64).map(|i| if constant { 102 } else if dictionary { i % 1024 } else { 2 * i }));
     let batch = RecordBatch::try_from_iter([("x", Arc::new(values) as ArrayRef)]).unwrap();
     let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
     for _ in 0..groups {
@@ -74,6 +80,13 @@ fn ranges(
     latency: u64,
     expected: usize,
 ) -> Vec<Range<u64>> {
+    ranges_with(file, rows, key, latency, expected, None)
+}
+
+fn ranges_with(
+    file: &Bytes, rows: Option<RowSet>, key: Option<i64>, latency: u64,
+    expected: usize, store: Option<Arc<scandal_next::values::Store>>,
+) -> Vec<Range<u64>> {
     let session = scandal::session::new_scan_session();
     let mut rng = common::Rng(1);
     let plan = common::load(&mut rng, open, file, &session).unwrap();
@@ -92,6 +105,8 @@ fn ranges(
     };
     let mut config = Config::new(session);
     config.link.latency_ns = latency;
+    config.store = store;
+    config.objects = vec![scandal_next::plan::Object { name: vec![1], revision: vec![1] }].into();
     config.reads = 1;
     let scan = Scan::open(plan, query, config).unwrap();
     let mut reads = vec![];
@@ -275,6 +290,92 @@ fn projection_keeps_only_the_leading_sort_keys() {
             assert_eq!(key.field, FieldOrdinal(0));
             assert_eq!(key.direction, SortDirection::Descending);
             assert_eq!(key.nulls, Some(NullsOrder::Last));
+        }
+    }
+}
+
+#[test]
+fn second_sparse_scan_reads_only_the_selected_page() {
+    let (file, meta) = file(1, false);
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || ranges_with(&file, Some(RowSet::from_range(50_001..50_002)), None,
+        100_000, 1, Some(store.clone()));
+    let cold = run();
+    assert_eq!(cold.len(), 2);
+    assert_eq!(cold[0], meta.row_group(0).column(0).offset_index_range().unwrap());
+    assert_eq!(run(), cold[1..]);
+}
+
+#[test]
+fn cached_filter_proves_absence_without_a_read() {
+    let (file, meta) = file(1, false);
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || ranges_with(&file, None, Some(101), 100_000, 0, Some(store.clone()));
+    let column = meta.row_group(0).column(0);
+    let start = column.bloom_filter_offset().unwrap() as u64;
+    assert_eq!(run(), [start..start + column.bloom_filter_length().unwrap() as u64]);
+    assert!(run().is_empty());
+}
+
+#[test]
+fn cached_dictionary_skips_the_dictionary_range() {
+    let (file, meta) = fixture(1, false, true, true);
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || ranges_with(&file, Some(RowSet::from_range(50_001..50_002)), None, 10_000, 1, Some(store.clone()));
+    let column = meta.row_group(0).column(0);
+    let start = column.dictionary_page_offset().unwrap() as u64;
+    let data = column.data_page_offset() as u64;
+    let cold = run();
+    let hot = run();
+    eprintln!("dictionary {cold:?} {hot:?}, range {start}..{data}");
+    assert!(cold.contains(&(start..data)));
+    assert!(!hot.iter().any(|r| r.start < data && start < r.end));
+    assert_eq!(hot.len(), 1);
+}
+
+#[test]
+fn page_zones_rebind_both_physical_indexes() {
+    let (file, meta) = fixture(1, false, true, true);
+    let column = meta.row_group(0).column(0);
+    let len = |range: Range<u64>| range.end - range.start;
+    let size = len(column.column_index_range().unwrap()) + len(column.offset_index_range().unwrap());
+    let store = scandal_next::values::Store::new(1 << 20);
+    for expected in [size, 0] {
+        let session = scandal::session::new_scan_session();
+        let plan = common::load(&mut common::Rng(1), open, &file, &session).unwrap();
+        let x = plan.get(0).unwrap().field(0).unwrap();
+        let zones = x.evidence().iter().find_map(|e| match e {
+            Evidence::Zones(zones) => zones(&[]),
+            _ => None,
+        }).unwrap();
+        let mut bytes = 0;
+        let objects = [scandal_next::plan::Object { name: vec![1], revision: vec![1] }];
+        let table = scandal_next::seam::Load::new(&zones, &session, &objects)
+            .with_store(Some(store.clone()), scandal_next::scan::LinkEstimate::LOCAL_DISK, || 0, Default::default())
+            .run(|span| {
+                bytes += u64::from(span.len);
+                let at = span.offset as usize;
+                Ok(vortex_buffer::ByteBuffer::copy_from(&file[at..at + span.len as usize]))
+            }, || unreachable!()).unwrap();
+        assert_eq!(bytes, expected);
+        assert!(table.row_ends().len() > 1);
+        assert_eq!(table.row_ends().last(), Some(&(GROUP as u64)));
+    }
+}
+
+#[test]
+fn warm_page_indexes_still_prune_each_group() {
+    let (file, meta) = fixture(2, false, false, true);
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || ranges_with(&file, None, Some(102), 10_000, 2, Some(store.clone()));
+    for reads in [run(), run()] {
+        for group in meta.row_groups() {
+            let index = group.column(0).offset_index_range().unwrap();
+            let pages = decode_offset_index(&file[index.start as usize..index.end as usize]).unwrap();
+            let count = pages.page_locations().iter().filter(|p| {
+                reads.iter().any(|r| r.contains(&(p.offset as u64)))
+            }).count();
+            assert_eq!(count, 1, "{reads:?}");
         }
     }
 }

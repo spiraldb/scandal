@@ -84,12 +84,9 @@ impl Cell<ZoneTable> {
 }
 
 enum CellInner<T> {
+    Derived(Arc<[OnceLock<Arc<T>>]>, usize, Box<dyn Fn() -> VortexResult<T> + Send + Sync>),
     Ready(Arc<T>),
-    Read {
-        inputs: Vec<Need>,
-        parse: Parse<T>,
-        share: bool,
-    },
+    Read { inputs: Vec<Need>, parse: Parse<T>, share: bool, key: Option<Box<(u32, crate::values::Recipe)>> },
 }
 
 impl<T> Clone for Cell<T> {
@@ -160,10 +157,38 @@ impl<T: Send + Sync + 'static> Cell<T> {
             inputs,
             parse: Box::new(parse),
             share: false,
+            key: None,
         }))
     }
-    /// Request cells discovered in a shared index. Keep each requested result
-    /// in the index's scope, so other users of the same index can reuse it.
+    /// Identify a deterministic conversion of one pinned file. The marker C
+    /// and part must distinguish all options that affect the answer. Apply
+    /// before cloning the recipe. A ready value needs no key.
+    pub fn keyed<C: 'static>(mut self, object: u32, len: u64, part: usize) -> Self {
+        if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing") {
+            *key = Some(Box::new((object, crate::values::Recipe::file::<C,T>(len, part))));
+        }
+        self
+    }
+
+    /// A physical subrange of a pinned file, interpreted by C. Use
+    /// part to distinguish different interpretations of the same bytes.
+    pub fn keyed_range<C: 'static>(mut self, span: Span, part: usize) -> Self {
+        if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing") {
+            let mut recipe = crate::values::Recipe::file::<C, T>(span.len.into(), part);
+            recipe.offset = span.offset;
+            *key = Some(Box::new((span.object, recipe)));
+        }
+        self
+    }
+
+    /// Lazily convert statistics into the parsed file's own slot. The
+    /// closure belongs to the bind, only its physical answer survives.
+    pub fn derived(slots: Arc<[OnceLock<Arc<T>>]>, field: usize, make: impl Fn() -> VortexResult<T> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(CellInner::Derived(slots, field, Box::new(make))))
+    }
+
+    /// Request cells discovered in an index, with access to the file's
+    /// retained bytes. Results have the same lifetime as any other cell.
     pub fn indexed<I: Send + Sync + 'static, P: Send + Sync + 'static>(
         index: Cell<I>,
         file: Cell<Arc<Plan>>,
@@ -189,6 +214,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
     /// Borrow a value supplied at construction without resolving anything.
     pub fn resident(&self) -> Option<&T> {
         match &*self.0 {
+            CellInner::Derived(slots, field, _) => slots[*field].get().map(AsRef::as_ref),
             CellInner::Ready(value) => Some(value),
             CellInner::Read { .. } => None,
         }
@@ -208,6 +234,7 @@ mod sealed {
 
 /// The engine's view of a cell. There are no others than [`Cell`].
 pub trait AnyCell: sealed::Sealed + Send + Sync {
+    fn recipe(&self) -> Option<(u32, crate::values::Recipe)>;
     fn indexed(&self) -> bool;
     fn inputs(&self) -> &[Need];
     fn ready(&self) -> Option<Value>;
@@ -222,17 +249,22 @@ pub trait AnyCell: sealed::Sealed + Send + Sync {
 }
 
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
-    fn indexed(&self) -> bool {
-        matches!(self, Self::Read { share: true, .. })
+    fn recipe(&self) -> Option<(u32, crate::values::Recipe)> {
+        match self {
+            Self::Read { key, .. } => key.as_deref().copied(),
+            _ => None,
+        }
     }
+    fn indexed(&self) -> bool { matches!(self, Self::Read {share:true,..}) }
     fn inputs(&self) -> &[Need] {
         match self {
-            Self::Ready(_) => &[],
+            Self::Ready(_) | Self::Derived(..) => &[],
             Self::Read { inputs, .. } => inputs,
         }
     }
     fn ready(&self) -> Option<Value> {
         match self {
+            Self::Derived(slots, field, _) => slots[*field].get().map(|v| v.clone() as _),
             Self::Ready(value) => Some(Arc::clone(value) as _),
             Self::Read { .. } => None,
         }
@@ -243,6 +275,10 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
         session: Option<&VortexSession>,
     ) -> VortexResult<Step<Value>> {
         Ok(match self {
+            Self::Derived(slots, field, make) => {
+                let value = Arc::new(make()?);
+                Step::Ready(slots[*field].get_or_init(|| value).clone() as _, 0)
+            }
             Self::Ready(value) => Step::Ready(Arc::clone(value) as _, 0),
             Self::Read { parse, .. } => match parse(inputs, session)? {
                 Step::More(needs) => Step::More(needs),
@@ -940,7 +976,8 @@ impl Plan {
 
     /// Reuse whole-table zones converted by a host optimizer. The lookup
     /// must return only already published cells for this snapshot.
-    pub fn with_catalog(
+    #[cfg(test)]
+    pub(crate) fn with_catalog(
         self: Arc<Self>,
         lookup: impl Fn(usize) -> Option<Cell<ZoneTable>> + Send + Sync + 'static,
     ) -> VortexResult<Arc<Self>> {
@@ -1123,22 +1160,20 @@ impl<const R: bool> fmt::Debug for Plan<R> {
 
 impl Plan {
     /// A planner may convert resident metadata but must never issue an optional read.
-    /// Return the source cell too, so a host can reuse the conversion for this snapshot.
     pub fn resident_zones(
         &self,
         field: FieldOrdinal,
         session: &VortexSession,
-    ) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
+    ) -> Option<Arc<ZoneTable>> {
         self.evidence().iter().find_map(|offer| {
             let Evidence::Zones(get) = offer else {
                 return None;
             };
             let cell = get(&[field])?;
-            let table = crate::seam::load(&cell, session, |_| {
-                Err(vortex_err!("nonresident statistics"))
-            })
+            let table = crate::seam::Load::new(&cell, session, &[])
+                .run(|_| Err(vortex_err!("nonresident statistics")), || unreachable!())
             .ok()?;
-            table.covers(self.rows()).then_some((cell, table))
+            table.covers(self.rows()).then_some(table)
         })
     }
 

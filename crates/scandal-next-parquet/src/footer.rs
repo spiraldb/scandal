@@ -4,7 +4,9 @@ mod compact;
 mod groups;
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use scandal_next::condition::ZoneTable;
+use vortex_buffer::ByteBuffer;
 
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::file::metadata::{FooterTail, ParquetMetaData};
@@ -19,9 +21,20 @@ use crate::file::File;
 pub(crate) struct Footer {
     pub object: u32,
     pub len: u64,
+    pub parsed: Arc<Parsed>,
+    pub session: VortexSession,
+}
+
+pub(crate) struct Parsed {
     pub metadata: Arc<ParquetMetaData>,
     pub schema: ParquetSchemaMap,
-    pub session: VortexSession,
+    pub zones: Arc<[OnceLock<Arc<ZoneTable>>]>,
+    payload: Option<ByteBuffer>,
+}
+
+impl std::ops::Deref for Footer {
+    type Target = Parsed;
+    fn deref(&self) -> &Parsed { &self.parsed }
 }
 
 impl Footer {
@@ -80,7 +93,8 @@ fn open_file(
 ) -> Cell<Arc<Plan>> {
     scandal_parquet::pages::vortex_page::register_parquet_page_kernels(session);
     let session = session.clone();
-    Cell::trailer(object, len, move |(last, prefix)| {
+    let decode = session.clone();
+    let parsed = Cell::read((Span::trailer(object, len), None::<Span>), move |(last, prefix)| {
         let start = len - last.len() as u64;
         let end = last
             .len()
@@ -114,19 +128,22 @@ fn open_file(
                 .unwrap_or_else(|| groups::legacy(bytes))
                 .map_err(|e| vortex_err!("{e}"))?,
         );
-        let weight = metadata.memory_size() + last.len();
-        let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
-        let footer = Footer {
-            object,
-            len,
-            metadata,
-            schema,
-            session: session.clone(),
-        };
-        let plan = bind(File::new(Arc::new(footer), leaves.as_deref(), apart)?)?;
-        Ok(Step::Ready(
-            Arc::new(plan.holding_bytes(object, start, last.clone())),
-            weight,
-        ))
+        // Only bytes before the Thrift metadata can serve subsequent reads.
+        let payload = end.saturating_sub(size);
+        let weight = metadata.memory_size() + payload;
+        let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &decode)?;
+        Ok(Step::Ready(Parsed {
+            zones: vec![OnceLock::new(); schema.arrow_schema().fields().len()].into(),
+            metadata, schema,
+            payload: (payload > 0).then(|| ByteBuffer::copy_from(&last[..payload])),
+        }, weight))
+    }).keyed::<Parsed>(object, len, 0);
+    Cell::read(parsed, move |parsed| {
+        let footer = Footer { object, len, parsed: Arc::clone(&parsed), session: session.clone() };
+        let mut plan = bind(File::new(Arc::new(footer), leaves.as_deref(), apart)?)?;
+        if let Some(bytes) = &parsed.payload {
+            plan = plan.holding_bytes(object, Span::trailer(object, len).offset, bytes.clone());
+        }
+        Ok(Step::Ready(Arc::new(plan), 0))
     })
 }

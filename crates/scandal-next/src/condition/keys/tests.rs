@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use scandal::FieldOrdinal;
-use vortex_array::arrays::{ChunkedArray, PrimitiveArray, StructArray, VarBinViewArray};
+use vortex_array::arrays::{ChunkedArray, DictArray, PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::dtype::Nullability::{NonNullable, Nullable};
 use vortex_array::scalar::Scalar;
 use vortex_array::{IntoArray, VortexSessionExecute};
@@ -94,6 +94,30 @@ fn gallop_skips_zones_without_losing_ties() -> VortexResult<()> {
                 search.decoded(&(0..n), &column, &mut ctx, &|| 0)?.unwrap(),
                 expected
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn byte_dictionary_order_is_checked_on_rows() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = session.create_execution_ctx();
+    let values = VarBinViewArray::from_iter_str(["z", "a", "g"]).into_array();
+    let keys = ["a", "b", "d", "z", "é"].map(Scalar::from).to_vec();
+    let list = Scalar::list(values.dtype().clone(), keys, NonNullable);
+    let expr = in_list(col("x"), lit(list));
+    for (sorted, codes) in [(true, [1u32, 1, 2, 0]), (false, [0, 1, 0, 2])] {
+        let codes = PrimitiveArray::from_iter(codes).into_array();
+        let column = DictArray::try_new(codes, values.clone())?.into_array();
+        let rows = StructArray::try_from_iter([("x", column.clone())])?.into_array();
+        let bound = expr.clone().bind(rows.dtype())?;
+        let tests = Conditions::compile(rows.dtype(), Some(&bound), &[], &session)?;
+        let condition = tests.iter().next().unwrap();
+        let found = condition.search().unwrap().decoded(&(0..4), &column, &mut ctx, &|| 0)?;
+        assert_eq!(found.is_some(), sorted);
+        if let Some(mask) = found {
+            assert_eq!(mask, condition.filter(&rows, &mut ctx)?);
         }
     }
     Ok(())

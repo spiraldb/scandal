@@ -184,9 +184,10 @@ pub(crate) struct Scheduler {
     drain: AtomicUsize,
 }
 impl Program {
-    pub(crate) fn drive(self, config: Config, ordered: bool) -> VortexResult<Arc<ScanState>> {
+    pub(crate) fn drive(self, mut config: Config, ordered: bool) -> VortexResult<Arc<ScanState>> {
         let (bank, link) = config.resources();
         let mut program = self;
+        let scope = Scope::execution(&mut config, &program.plan, link.clone());
         if let Some(top) = &program.query.top {
             for key in &top.request.keys {
                 let Some(col) = program.query.columns.iter().position(|f| f.matches(&key.expr))
@@ -196,11 +197,6 @@ impl Program {
                 });
             }
         }
-        // The host's objects, under those that the table lists. A host that starts reads itself
-        // knows an object by its number, as the format does.
-        let mut scope = Scope::default();
-        scope.resident = config.resident;
-        scope.names.add((0..).zip(config.objects));
         let mut catalog = catalog::Catalog::default();
         let groups = program.enter(ordered, scope, &mut catalog)?;
         if !program.plan.is_dense() {

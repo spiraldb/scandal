@@ -50,7 +50,7 @@ impl Index {
         let owner = self.covering(key).find_map(Weak::upgrade)?;
         let at = (key.span.offset - owner.key.span.offset) as usize;
         let data = owner.data.slice_unaligned(at..at + key.span.len as usize);
-        Some(Bytes(crate::scan::paid(data, owner)))
+        Some(Bytes(crate::scan::paid(data, owner), 0.))
     }
 }
 
@@ -63,11 +63,7 @@ impl<W> Reads<W> {
     ) -> crate::scan::Lend {
         let live = self.live.clone();
         Arc::new(move |span| {
-            let key = Address {
-                span,
-                source: names.source(span.object),
-                record: false,
-            };
+            let key = Address { span, source: names.source(span.object), shared: false, record: false };
             let loan = live.lock().lend(&key);
             loan.map(|bytes| bytes.0).or_else(|| host.as_ref()?(span))
         })
@@ -86,6 +82,6 @@ impl<W> Reads<W> {
             .ranges
             .insert((key, Arc::as_ptr(&owner).addr()), Arc::downgrade(&owner));
         drop(index);
-        Bytes(crate::scan::paid(data, owner))
+        Bytes(crate::scan::paid(data, owner), 0.)
     }
 }

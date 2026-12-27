@@ -117,6 +117,14 @@ impl Codec for Zipped {
         let (mut rows, mut validity, mut data, mut offsets) =
             (0_u64, Validity::default(), vec![], vec![]);
         let (mut repetition, mut definition) = (vec![], vec![]);
+        // The fixed payload is known exactly. Spare capacity from geometric
+        // growth would follow the vectors into scatter or force another copy.
+        if let Kind::Fixed { stride, .. } = self.kind {
+            let selected: usize = run.iter().map(|p| p.mask.true_count()).sum();
+            let bytes = selected.checked_mul(stride - self.control)
+                .ok_or_else(|| vortex_err!("Lance vector size overflow"))?;
+            data.try_reserve_exact(bytes).map_err(external)?;
+        }
         for piece in run.iter() {
             let bytes = piece.opened;
             let mut at = 0;

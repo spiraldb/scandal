@@ -38,9 +38,18 @@ pub(crate) fn span(object: u32, range: Range<u64>) -> VortexResult<Span> {
 /// What every part of a file's plan can use without a read.
 struct File {
     object: u32,
+    session: VortexSession,
+    parsed: Arc<Parsed>,
+}
+impl std::ops::Deref for File {
+    type Target = Parsed;
+    fn deref(&self) -> &Parsed { &self.parsed }
+}
+
+struct Parsed {
+    tail: ByteBuffer,
     version: ConcreteFileVersion,
     rows: u64,
-    session: VortexSession,
     schema: Schema,
     arrow: ArrowSchema,
     dtype: DType,
@@ -95,13 +104,11 @@ fn range(table: &mut Bytes, end: u64) -> VortexResult<Range<u64>> {
     Ok(start..start + len)
 }
 
-fn parse<T>(
+fn parse(
     object: u32,
     len: u64,
-    session: &VortexSession,
     (tail, mut inputs): Bound<'_, (Span, Vec<Span>)>,
-    bind: &impl Fn(Arc<File>, u64, ByteBuffer) -> VortexResult<T>,
-) -> VortexResult<Step<T, Vec<Span>>> {
+) -> VortexResult<Step<Parsed, Vec<Span>>> {
     let start = len - tail.len() as u64;
     let last = tail.clone().into_bytes();
     let trailer = Trailer::parse(
@@ -155,11 +162,10 @@ fn parse<T>(
         .zip(physical)
         .filter_map(|(id, col)| Some((id, usize::try_from(col).ok()?)))
         .collect();
-    let file = File {
-        object,
+    let file = Parsed {
+        tail: ByteBuffer::copy_from(tail.as_slice()),
         version: trailer.version,
         rows: descriptor.length,
-        session: session.clone(),
         arrow: arrow_schema(&schema)?,
         dtype: schema_dtype(&schema)?,
         metadata,
@@ -167,7 +173,7 @@ fn parse<T>(
         schema,
     };
     Ok(Step::Ready(
-        bind(Arc::new(file), start, tail.clone())?,
+        file,
         weight,
     ))
 }
@@ -179,10 +185,14 @@ fn footer<T: Send + Sync + 'static>(
     bind: impl Fn(Arc<File>, u64, ByteBuffer) -> VortexResult<T> + Send + Sync + 'static,
 ) -> Cell<T> {
     let session = session.clone();
-    Cell::read(
+    let parsed = Cell::read(
         (Span::trailer(object, len), Vec::<Span>::new()),
-        move |inputs| parse(object, len, &session, inputs, &bind),
-    )
+        move |inputs| parse(object, len, inputs),
+    ).keyed::<Parsed>(object, len, 0);
+    Cell::read(parsed, move |parsed| {
+        let file = Arc::new(File { object, session: session.clone(), parsed: Arc::clone(&parsed) });
+        Ok(Step::Ready(bind(file, len - parsed.tail.len() as u64, parsed.tail.clone())?, 0))
+    })
 }
 
 /// The plan of one file of `len` bytes.

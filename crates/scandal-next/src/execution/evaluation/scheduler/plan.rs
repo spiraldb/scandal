@@ -187,11 +187,15 @@ impl Program {
             let whole = range == (0..rows);
             let mut warm = vec![];
             for (i, kind, cell) in cells {
+                if let Some(value) = at.scope.available(&cell) {
+                    if let Ok(table) = value.downcast() { warm.push((i, table)); }
+                    continue;
+                }
                 let mut spans = vec![];
                 crate::decode::needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
                 // The parts of a file repeat what its own table says
                 // unless they came with a layout.
-                if !whole && kind != Kind::Membership && cell.ready().is_none() && spans.is_empty()
+                if !whole && kind == Kind::TreeZones && spans.is_empty()
                 {
                     continue;
                 }

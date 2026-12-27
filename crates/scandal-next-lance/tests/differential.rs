@@ -24,7 +24,7 @@ use std::sync::Arc;
 use arrow_array::*;
 use arrow_schema::{DataType, Field, Schema};
 use lance_file::version::ConcreteFileVersion;
-use scandal_next::plan::{AnyCell, Input, Inputs, Need, Plan, Shape, Step};
+use scandal_next::plan::{Input, Inputs, Need, Plan, Shape, Step};
 use scandal_next_lance::open;
 use vortex_buffer::ByteBuffer;
 use vortex_expr::{col, gt, lit};
@@ -324,31 +324,12 @@ fn zipped(rows: usize) -> (RecordBatch, bytes::Bytes) {
 fn damaged_full_zip_run() {
     let (_, file) = zipped(4);
     // Force refinement independently of scan policy. Replace just the index at its input.
-    let resolve = |cell: std::sync::Arc<dyn AnyCell>| {
-        let mut inputs = vec![];
-        let mut needs = cell.inputs().to_vec();
-        loop {
-            for need in needs {
-                let Need::Bytes(span) = need else {
-                    unreachable!()
-                };
-                let start = span.offset as usize;
-                inputs.push(Input::Bytes(ByteBuffer::from(
-                    file.slice(start..start + span.len as usize),
-                )));
-            }
-            match cell.parse(&Inputs(&inputs)).unwrap() {
-                Step::Ready(plan, _) => break plan,
-                Step::More(more) => needs = more,
-            }
-        }
-    };
-    let root = resolve(open(0, file.len() as u64, &session()).erase())
-        .downcast::<Arc<Plan>>()
-        .unwrap();
-    let column = resolve(root.field(0).unwrap().refinement().unwrap().erase())
-        .downcast::<Arc<Plan<false>>>()
-        .unwrap();
+    let session = session();
+    let mut rng = Rng(0);
+    let root = common::load(&mut rng, open, &file, &session).unwrap();
+    let column = common::resolve(
+        root.field(0).unwrap().refinement().unwrap(), &file, &mut rng, &session,
+    ).unwrap();
     let page = column.get(0).unwrap();
     let refine = page.refinement().unwrap().erase();
     let [Need::Bytes(index)] = refine.inputs() else {

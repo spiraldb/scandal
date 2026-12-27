@@ -185,25 +185,17 @@ impl<W> Reads<W> {
 
 /// Record refinements can have one argument per selected lane. Build
 /// the index once per attempt, including after a second input wave.
-pub(crate) fn indexed<W>(
-    args: &Args<W>,
-) -> impl Fn(&Address) -> Option<VortexResult<ByteBuffer>> + '_ {
+pub(crate) fn indexed<W>(args: &Args<W>) -> impl Fn(&Address) -> Option<VortexResult<Bytes>> + '_ {
     let index: rustc_hash::FxHashMap<_, _> = args.iter().map(|(a, slot)| (a, slot)).collect();
-    move |a| {
-        index
-            .get(a)?
-            .get()
-            .cloned()
-            .map(|result| result.map(|b| b.0))
-    }
+    move |a| index.get(a)?.get().cloned()
 }
 
-pub(crate) fn bytes<W>(args: &Args<W>, span: &Address) -> Option<VortexResult<ByteBuffer>> {
+pub(crate) fn bytes<W>(args: &Args<W>, span: &Address) -> Option<VortexResult<Bytes>> {
     args.iter()
         .find(|(s, ..)| s == span)?
         .1
         .get()
-        .map(|b| b.clone().map(|b| b.0))
+        .cloned()
 }
 
 /// One read under way. The host has it, and only it can settle it.
@@ -222,7 +214,7 @@ impl<D: Driver> Flight<D> {
     }
     pub fn object(&self) -> Option<&Object> {
         match &self.pieces.first()?.0.source {
-            scope::Source::Named(name) => Some(name),
+            scope::Source::Named(name, _) => Some(name),
             _ => None,
         }
     }
@@ -293,6 +285,7 @@ impl<D: Driver> Flight<D> {
                 .sum::<usize>();
             useful < bytes.0.len() && copies.extend(useful)
         };
+        let share = 1. / pieces.len() as f64;
         let mut first = true;
         for (addr, piece) in pieces {
             let s = addr.span;
@@ -311,6 +304,7 @@ impl<D: Driver> Flight<D> {
                     .reads()
                     .paid(addr, copy, copies.split(s.len as usize).unwrap());
             }
+            part.1 = share;
             slot.land(Ok(part), D::landed);
         }
         drop(copies);

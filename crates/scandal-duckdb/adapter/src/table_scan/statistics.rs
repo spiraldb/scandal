@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::sync::Arc;
 
 use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{FieldOrdinal, LazyNode};
-use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Cell, Plan};
 use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
-use vortex::error::VortexResult;
 
 use super::{BoundSource, Cardinality, TableBindState, next};
 use crate::ffi::DuckDbScanStats;
@@ -21,24 +17,9 @@ const ESTIMATE_SUMMARIES: usize = 256;
 pub(super) struct Summary {
     cost: usize,
     facts: ColumnFacts,
-    zones: Option<Cell<ZoneTable>>,
 }
 
 impl next::Bound {
-    /// The catalog covers the pinned snapshot in root coordinates. Only publish
-    /// tables the optimizer already materialized, without asking for any more.
-    pub(super) fn execution_plan(&self) -> VortexResult<Arc<Plan>> {
-        let zones: Vec<_> = self
-            .facts
-            .iter()
-            .map(|slot| slot.get().and_then(|summary| summary.zones.clone()))
-            .collect();
-        if zones.iter().all(Option::is_none) {
-            return Ok(Arc::clone(&self.plan));
-        }
-        Arc::clone(&self.plan).with_catalog(move |i| zones.get(i)?.clone())
-    }
-
     pub(super) fn cardinality(&self) -> Cardinality {
         // An unopened child reserves addresses. A deferred delete mask can
         // remove rows. Neither physical extent is an exact live count.
@@ -81,17 +62,14 @@ impl TableBindState {
             && let Some(slot) = file.facts.get(field.0)
         {
             let summary = slot.get_or_init(|| {
-                let Some((cell, table)) = file.plan.resident_zones(field, &self.bind.session)
+                let Some(table) = file.plan.resident_zones(field, &self.bind.session)
                 else {
                     return Summary::default();
                 };
                 let mut ctx = self.bind.session.create_execution_ctx();
                 let cost = table.row_ends().len();
                 let facts = table.column_facts(&dtype, &mut ctx);
-                // Keep the planner budget even when integer join bounds needed a larger table.
-                let zones = (cost <= ESTIMATE_SUMMARIES && cell.resident().is_none())
-                    .then(|| Cell::ready((*table).clone()));
-                Summary { cost, facts, zones }
+                Summary { cost, facts }
             });
             if summary.cost <= budget {
                 return summary.facts;

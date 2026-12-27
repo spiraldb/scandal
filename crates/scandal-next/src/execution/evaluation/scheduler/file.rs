@@ -100,7 +100,9 @@ impl Scheduler {
             && keys.is_empty()
             && let Some(answer) = program
                 .plan
-                .scalar_partial(requests, &mut program.ctx.clone())
+                .scalar_partial(
+                    requests, &mut program.ctx.clone(),
+                )
         {
             if let Some(credit) = self.output_credit(op, &answer, &[], || after.delay(op, 0)) {
                 self.scan.partition().finish();

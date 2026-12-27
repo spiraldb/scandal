@@ -7,7 +7,7 @@ use scandal::operator::scan::Cardinality;
 use scandal::plan::FieldOrdinal;
 use scandal_datafusion::PushedPredicate;
 use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Cell, Plan, Shape};
+use scandal_next::plan::{Plan, Shape};
 use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::ExecuteArrowExt;
 
@@ -46,7 +46,7 @@ impl NextTable {
             stats.calculate_total_byte_size(schema);
             return stats;
         };
-        // The first lookup visits the footer under the catalog and
+        // The first lookup visits the footer through the store and
         // publishes its zones for both planning and execution.
         let column = |index: usize| {
             columns[index].get_or_init(|| {
@@ -73,12 +73,9 @@ impl NextTable {
                 let Some(dtype) = dtype.as_struct_fields().field_by_index(field.0) else {
                     return Default::default();
                 };
-                column(field.0);
-                let Some(table) = self
-                    .0
-                    .zones
-                    .get(field.0)
-                    .and_then(|zone| zone.get()?.resident())
+                let Some(table) = self.0.plan.resident_zones(
+                    field, &self.0.session,
+                )
                 else {
                     return Default::default();
                 };
@@ -112,12 +109,9 @@ impl NextTable {
         field: &Field,
         ctx: &mut ExecutionCtx,
     ) -> ColumnStatistics {
-        if let Some((_, table)) = plan.resident_zones(FieldOrdinal(index), &self.0.session) {
-            if let Some(slot) = self.0.zones.get(index)
-                && table.covers(self.0.plan.rows())
-            {
-                slot.get_or_init(|| Cell::ready((*table).clone()));
-            }
+        if let Some(table) = plan.resident_zones(
+            FieldOrdinal(index), &self.0.session,
+        ) {
             return Self::summarize(&table, field, ctx);
         }
         // Multiple files have a common concat above their individual footer evidence.
@@ -235,7 +229,6 @@ mod tests {
                 .plan
                 .resident_zones(FieldOrdinal(0), &table.0.session)
                 .unwrap()
-                .1
         };
         let first = bounds();
         assert_eq!(first.row_ends().as_ref(), &[2, 4]);
@@ -247,7 +240,7 @@ mod tests {
     async fn resident_delete_counts_supply_exact_unfiltered_table_rows() {
         use scandal::kernel::RowSet;
         use scandal_next::condition::{InclusiveUpper, Zone};
-        use scandal_next::plan::{ColumnPlan, Evidence};
+        use scandal_next::plan::{Cell, ColumnPlan, Evidence};
         use vortex_array::dtype::{DType, Nullability};
 
         let dir = tempdir().unwrap();

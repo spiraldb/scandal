@@ -103,6 +103,7 @@ impl Pack {
         Ok(Dictionary::new(
             Buffer::Read(self.footer.need(&range)?),
             range.start,
+            self.group * self.footer.metadata.file_metadata().schema_descr().num_columns() + self.leaves[i],
             meta,
             &values.dtype,
             &values.dtype,
@@ -460,7 +461,7 @@ impl Pack {
             plan = plan.holding(&cell);
         }
         for dict in dictionaries {
-            plan = plan.holding(&dict.page).holding_column(&dict.values)?;
+            plan = plan.holding_column(&dict.values)?;
         }
         Ok(Some(plan))
     }
