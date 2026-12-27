@@ -113,7 +113,9 @@ fn open_file(
                 .unwrap_or_else(|| groups::legacy(bytes))
                 .map_err(|e| vortex_err!("{e}"))?,
         );
-        let weight = metadata.memory_size() + last.len();
+        // Only bytes before the Thrift metadata can serve subsequent reads.
+        let payload = end.saturating_sub(size);
+        let weight = metadata.memory_size() + if payload > 0 { last.len() } else { 0 };
         let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
         let footer = Footer {
             object,
@@ -123,9 +125,11 @@ fn open_file(
             session: session.clone(),
         };
         let plan = bind(File::new(Arc::new(footer), leaves.as_deref(), apart)?)?;
-        Ok(Step::Ready(
-            Arc::new(plan.holding_bytes(object, start, last.clone())),
-            weight,
-        ))
+        let plan = if payload > 0 {
+            plan.holding_bytes(object, start, last.clone())
+        } else {
+            plan
+        };
+        Ok(Step::Ready(Arc::new(plan), weight))
     })
 }

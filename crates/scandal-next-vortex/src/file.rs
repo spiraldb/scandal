@@ -1,6 +1,6 @@
 //! From the end of a file to its plan.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Evidence, FloatOrder, Plan, SortDirection, SortKey, Span, Step};
@@ -85,17 +85,14 @@ impl File {
         }
         let (object, len) = (file.object, file.len);
         let footer = Cell::ready(file);
-        let zones: Vec<_> = (0..root.dtype().as_struct_fields().names().len())
-            .map(|i| {
-                Cell::zones(footer.clone(), move |file| {
-                    stats::file(file, FieldOrdinal(i))?
-                        .ok_or_else(|| vortex_err!("missing column statistics"))
-                }).keyed::<File>(object, len, i)
-            })
-            .collect();
+        let zones = vec![OnceLock::new(); root.dtype().as_struct_fields().names().len()];
         let evidence = Evidence::Zones(Arc::new(move |path| {
-            let [field] = path else { return None };
-            zones.get(field.0).cloned()
+            let &[field] = path else { return None };
+            Some(zones.get(field.0)?.get_or_init(|| {
+                Cell::zones(footer.clone(), move |file| {
+                    stats::file(file, field)?.ok_or_else(|| vortex_err!("missing column statistics"))
+                }).keyed::<File>(object, len, field.0)
+            }).clone())
         }));
         Ok(plan.with_evidence(evidence))
     }

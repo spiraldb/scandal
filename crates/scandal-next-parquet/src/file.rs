@@ -1,6 +1,6 @@
 //! Row groups and fields.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
@@ -32,7 +32,7 @@ pub struct File {
     apart: bool,
     /// Row groups that have rows.
     groups: Arc<[usize]>,
-    zones: Vec<Option<Cell<ZoneTable>>>,
+    zones: Vec<OnceLock<Cell<ZoneTable>>>,
     row_ends: Arc<[u64]>,
 }
 
@@ -111,33 +111,14 @@ impl File {
         };
         let row_ends: Arc<[u64]> = row_ends.into();
         let groups: Arc<[usize]> = groups.into();
-        let metadata = Cell::ready(Arc::clone(&footer));
-        let zones = footer
-            .schema
-            .arrow_schema()
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(i, field)| {
-                if field.data_type().is_nested() {
-                    return None;
-                }
-                let ends = Arc::clone(&row_ends);
-                let ordinals = Arc::clone(&groups);
-                Some(Cell::zones(metadata.clone(), move |footer| {
-                    stats::groups(footer, FieldOrdinal(i), Arc::clone(&ends), &ordinals)?
-                        .ok_or_else(|| vortex_err!("missing column statistics"))
-                }).keyed::<Footer>(footer.object, footer.len, i))
-            })
-            .collect();
         Ok(Arc::new(File {
+            zones: vec![OnceLock::new(); footer.schema.arrow_schema().fields().len()],
             footer,
             groups,
             row_ends,
             dtype,
             projection,
             apart,
-            zones,
         }))
     }
 
@@ -162,11 +143,24 @@ impl File {
 
     /// Statistics of every row group. They are in the footer, so there is nothing to load.
     pub fn zones(&self, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
-        let field = match &self.projection {
-            Some(p) => FieldOrdinal(*p.roots.get(field.0)?),
-            None => field,
+        let field = self.scalar(field)?;
+        Some(self.zones[field.0].get_or_init(|| {
+            let ends = self.row_ends.clone();
+            let ordinals = self.groups.clone();
+            Cell::zones(Cell::ready(self.footer.clone()), move |footer| {
+                stats::groups(footer, field, Arc::clone(&ends), &ordinals)?
+                    .ok_or_else(|| vortex_err!("missing column statistics"))
+            }).keyed::<Footer>(self.footer.object, self.footer.len, field.0)
+        }).clone())
+    }
+
+    fn scalar(&self, field: FieldOrdinal) -> Option<FieldOrdinal> {
+        let i = match &self.projection {
+            Some(p) => *p.roots.get(field.0)?,
+            None => field.0,
         };
-        self.zones.get(field.0)?.clone()
+        let schema = self.footer.schema.arrow_schema();
+        (!schema.fields().get(i)?.data_type().is_nested()).then_some(FieldOrdinal(i))
     }
 
     fn group(self: &Arc<Self>, group: usize) -> VortexResult<(Children, Vec<Evidence>)> {
@@ -179,12 +173,7 @@ impl File {
         // A parent concat can prune, but only here is delete visibility known.
         let file = Arc::clone(self);
         let zones = Evidence::Zones(Arc::new(move |path| {
-            let field = root_field(path)?;
-            let field = match &file.projection {
-                Some(p) => FieldOrdinal(*p.roots.get(field.0)?),
-                None => field,
-            };
-            file.zones.get(field.0)?.as_ref()?;
+            let field = file.scalar(root_field(path)?)?;
             let ordinal = file.groups[group];
             Some(Cell::zones(
                 Cell::ready(Arc::clone(&file.footer)),
