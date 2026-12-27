@@ -136,3 +136,28 @@ checked quarters include verification. No timings across build feature sets.
 
 39 targeted tests passed, including 2,000 gather seeds with and without
 deletes. No full suites or clippy.
+
+## Lance shuffle memory
+
+In bench/wave, x.lance sim 8 64 all quarter, glibc mallinfo2 sampled
+every 10 ms. MiB, before and after the store review and two copy fixes.
+
+* Peak charged 72 → 69, live heap 134 → 119, RSS 402 → 373.
+  At 400 RSS before, 240 was free inside the allocator. At 372 after,
+  231 was free. One malloc arena as a diagnostic gave 205 RSS at the
+  same 134 live before. No allocator settings changed in the engine.
+* Separate allocation stacks for requests ≥32 KiB found 130 → 117 MiB
+  live at peak. Before, 77 unzipped + 5 take + 48 queued output. After,
+  58 landed + 50 unzipped + 8 other. The consumer checks and drops one
+  1 MiB batch at a time. Output can queue while earlier batches finish.
+  A read owns no host buffer until it lands. Peaks vary with scheduling,
+  including 458 RSS with stack tracing on.
+* Fixed full-zip now reserves the selected payload exactly. Its cumulative
+  allocation requests fell from 593 to 255 MiB. Vortex reserves alignment
+  padding on a fresh allocation. Detaching only when smaller eliminated
+  256 MiB of output copies. The actual 256 MiB take remains.
+* The checked heap runs issued 17,290 and 15,127 reads for 6.04 and
+  5.89 GB. Link estimates vary across runs. Neither is a fixed count.
+* Local eight-worker check, bash ab oldmem newmem lance, CPU ratio
+  0.878 (0.800–0.902). This includes the store changes and variable
+  read plans. The allocation counts isolate the two fixes.
