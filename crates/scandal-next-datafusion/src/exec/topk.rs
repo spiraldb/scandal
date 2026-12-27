@@ -20,6 +20,9 @@ use scandal::kernel::RowSet;
 use scandal_datafusion::exec::ScanEmit;
 use scandal_datafusion::expr::{extract_dynamic_field_ordinals, rebind_columns};
 use scandal_datafusion::rules::topk_probe::{HydrateMetrics, ROW_ADDR_ROW_IDX_COL, TopKSource};
+use scandal_next::link::Estimate;
+use scandal_next::plan::{Plan, Shape};
+use scandal_next::scan::LinkEstimate;
 
 impl NextExec {
     pub(crate) fn ranked(
@@ -72,6 +75,18 @@ pub(super) fn with_positions(
     Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
 }
 
+// A first group above the struct or a first block below it.
+fn sample<const R: bool>(plan: &Arc<Plan<R>>) -> Option<(u128, Arc<Plan<R>>)> {
+    // A catalog can wrap a whole file in another concat.
+    let mut node = Arc::clone(plan);
+    let mut blocks = 1u128;
+    while let Shape::Concat { row_ends, .. } = node.shape() {
+        blocks = blocks.checked_mul(row_ends.len() as u128)?;
+        node = node.get(0).ok()?;
+    }
+    Some((blocks, node))
+}
+
 #[async_trait]
 impl TopKSource for NextExec {
     fn topk_input(&self) -> Option<(&Self, Option<&ProjectionExec>)> {
@@ -91,6 +106,67 @@ impl TopKSource for NextExec {
             .into_iter()
             .map(|field| field.0)
             .collect()
+    }
+
+    fn required_columns(&self) -> Vec<usize> {
+        let mut columns = self.dynamic_columns();
+        for filter in &self.filters {
+            for &FieldOrdinal(i) in filter.referenced_cols() {
+                if self.projection.contains(&i) {
+                    columns.push(i);
+                }
+            }
+        }
+        columns
+    }
+
+    fn worth_fetching(&self, k: usize, deferred: &[usize]) -> Option<bool> {
+        // The sort must choose its schema before it consumes the first row.
+        // Sample only the already open file and first group. No optional
+        // indexes. Charge each winner a different block in every column.
+        let files = self.file_count();
+        let mut file = Arc::clone(&self.table.0.plan);
+        if files > 1 {
+            let Ok(first) = file.get(0) else {
+                return Some(false);
+            };
+            let Shape::Unopened(cell) = first.shape() else {
+                return Some(false);
+            };
+            let Some(root) = cell.resident() else {
+                return Some(false);
+            };
+            file = Arc::clone(root);
+        }
+        let Some((groups, group)) = sample(&file) else {
+            return Some(false);
+        };
+        let mut saved = 0u128;
+        for &field in deferred {
+            let Ok(column) = group.field(field) else {
+                continue;
+            };
+            let Some((blocks, block)) = sample(&column) else {
+                continue;
+            };
+            let total = files as u128 * groups * blocks;
+            let bytes = block.coarse_bytes().unwrap_or(0) as u128;
+            saved += total.saturating_sub(k as u128) * bytes;
+        }
+        // The address travels with every candidate. Hydration exposes
+        // a data wave and, for a directory, potentially a footer wave.
+        let link = if self.table.files().are_local() {
+            LinkEstimate::LOCAL_DISK
+        } else {
+            LinkEstimate::OBJECT_STORE
+        };
+        let trip = Estimate {
+            latency_ns: link.latency_ns,
+            bytes_per_s: link.bytes_per_s,
+        }
+        .round_trip_bytes();
+        let positions = files as u128 * u128::from(file.rows()) * size_of::<u64>() as u128;
+        Some(saved > positions + u128::from(trip) * (1 + u128::from(files > 1)))
     }
 
     fn narrow(&self, columns: Vec<usize>, _: Option<(usize, SortOptions)>) -> Result<Self> {

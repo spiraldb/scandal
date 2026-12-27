@@ -1,4 +1,7 @@
 use super::*;
+use crate::condition::ZONE_TRIALS;
+use crate::plan::{Cell, Evidence};
+use crate::scan::LinkEstimate;
 
 #[test]
 fn only_taken_reads_and_retained_values_cost_memory() {
@@ -454,4 +457,91 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
     out.sort_unstable();
     assert_eq!(out, (2..32).collect::<Vec<_>>());
     assert_eq!(scan.stats().pages_decoded, 5);
+}
+
+#[test]
+fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
+    for factor in [1, 10, 100] {
+        let ends: Vec<_> = (1..=12).collect();
+        let column = Arc::try_unwrap(ints(0..12, &ends, 0)).ok().unwrap();
+        let zones: Vec<_> = (0..12i64)
+            .map(|v| Zone {
+                min: Some(v.into()),
+                upper: Some(InclusiveUpper(v.into())),
+                ..Default::default()
+            })
+            .collect();
+        let session = scandal::session::new_scan_session();
+        let map = ZoneTable::from_zones(
+            column.dtype().clone(),
+            ends.into(),
+            &zones,
+            &mut ExecutionCtx::new(session.clone()),
+        )
+        .unwrap();
+        let span = Span {
+            object: 0,
+            offset: 100,
+            len: 1,
+        };
+        let cell = Cell::read(span, move |_| Ok(Step::Ready(map.clone(), 0)));
+        // The footer is inconclusive. Arrival of the page map should
+        // judge just that map, even with the first exact read in flight.
+        let footer = ZoneTable::from_zones(
+            column.dtype().clone(),
+            [12].into(),
+            &[Zone {
+                min: Some(0i64.into()),
+                upper: Some(InclusiveUpper(11i64.into())),
+                ..Default::default()
+            }],
+            &mut ExecutionCtx::new(session.clone()),
+        )
+        .unwrap();
+        let column = column
+            .with_evidence(Evidence::zones(Cell::ready(footer)))
+            .with_evidence(Evidence::zones(cell));
+        let plan = table(vec![Arc::new(column)]);
+        let query = Query {
+            rows: None,
+            filter: Some(
+                vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(1i64))
+                    .bind(plan.dtype())
+                    .unwrap(),
+            ),
+            ordered: false,
+            wanted: Wanted::All,
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        };
+        let config = Config {
+            workers: 4,
+            reads: 4,
+            memory: 1 << 20,
+            link: LinkEstimate {
+                latency_ns: LinkEstimate::OBJECT_STORE.latency_ns * factor / 10,
+                ..LinkEstimate::OBJECT_STORE
+            },
+            ..Config::new(session)
+        };
+        let scan = scan::Scan::open(plan, query, config).unwrap();
+        let mut worker = scan.worker();
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+        let first = reads(&scan);
+        let mut offsets: Vec<_> = first.iter().map(|r| r.span().offset).collect();
+        offsets.sort_unstable();
+        assert_eq!(offsets, [0, 100]);
+        let trials = ZONE_TRIALS.get();
+        for read in first {
+            read.complete(
+                1 + LinkEstimate::OBJECT_STORE.latency_ns,
+                Ok(vec![0].into()),
+            );
+        }
+        let Progress::Output(batch) = advance(&mut worker).unwrap() else {
+            panic!("the map and first page should suffice");
+        };
+        assert_eq!(batch.positions(), [0]);
+        assert!(matches!(advance(&mut worker), Ok(Progress::Done)));
+        assert_eq!(ZONE_TRIALS.get() - trials, 1);
+    }
 }
