@@ -142,11 +142,16 @@ impl<'a, W> Arrived<'a, W> {
         if let Some(value) = cell.ready() {
             return Ok(Some(value));
         }
-        let (owner, shared) = scope.find(cell).unwrap_or_else(|| {
-            let slot = scope.intern(cell.clone());
-            self.cells.borrow_mut().push(slot.clone());
-            (scope, slot)
-        });
+        let (owner, shared) = match scope.find(cell) {
+            Some(found) if self.storage.is_none() => found,
+            // Another gather block may release its last reference before
+            // our children finish using this layout.
+            found => {
+                let pair = found.unwrap_or_else(|| (scope, scope.intern(cell.clone())));
+                self.cells.borrow_mut().push(pair.1.clone());
+                pair
+            }
+        };
         if let Some((value, _)) = shared.1.get() {
             return Ok(Some(value.clone()));
         }

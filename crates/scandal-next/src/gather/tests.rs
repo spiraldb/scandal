@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicUsize;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray, struct_::StructArrayExt};
 use vortex_array::dtype::{Nullability::NonNullable, PType, StructFields};
 use vortex_array::IntoArray;
+use vortex_array::arrays::{FixedSizeListArray, fixed_size_list::FixedSizeListArraySlotsExt};
 use vortex_session::VortexSession;
 
 fn fixture(limit: usize) -> (Arc<Gather>, Arc<AtomicUsize>) {
@@ -395,4 +396,171 @@ fn evictable_credit_does_not_close_the_next_read_seat() {
     assert!(g.recent.lock().is_empty());
     land(last);
     land(second);
+}
+
+fn one_column(col: Arc<ColumnPlan>, config: Config) -> Arc<Gather> {
+    let ty = DType::Struct(StructFields::new(["n"].into(), vec![col.dtype().clone()]), NonNullable);
+    let plan = Plan::group(col.rows(), ty, Children::resident(vec![col])).unwrap();
+    Gather::open(Arc::new(plan), vec![0], config).unwrap()
+}
+
+#[test]
+fn moved_child_owns_credit_and_queued_reader_rings_the_host() {
+    let (sample, _) = fixture(1 << 20);
+    let mut config = Config::new(scandal::session::new_scan_session());
+    let rang = Arc::new(AtomicBool::new(false));
+    let heard = rang.clone();
+    config.ring = Some(Arc::new(move |seat| { assert_eq!(seat,0); heard.store(true,Release) }));
+    let g = Gather::open(sample.plan.clone(),vec![0],config).unwrap();
+    g.announce(0, Arc::from([0,1])).unwrap();
+    assert!(rang.swap(false, AcqRel));
+    g.end();
+    while g.turn().unwrap() {}
+    let q = crate::scan::ReaderQueue::default();
+    let read = q.fill(&g).next().unwrap().next_read(&g, 0).unwrap();
+    assert_eq!(read.span_in(&[]).unwrap(),read.span());
+    rang.store(false,Release);
+    land(read);
+    assert!(rang.load(Acquire));
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+    let child = out.array.execute::<StructArray>(&mut g.ctx.clone()).unwrap()
+        .unmasked_field(0).clone();
+    assert!(g.io.memory.drawn() > 0);
+    drop(child);
+    assert_eq!(g.io.memory.drawn(),0);
+}
+
+#[test]
+fn codec_panic_is_terminal_even_for_other_workers() {
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let col = ColumnPlan::array(3, dtype, Span {object:0,offset:0,len:3}, |_| panic!("bad codec"));
+    let g = one_column(Arc::new(col), Config::new(scandal::session::new_scan_session()));
+    g.announce(0, Arc::from([0])).unwrap();
+    while g.turn().unwrap() {}
+    land(g.next_read(0).unwrap());
+    assert!(g.turn().is_err());
+    assert!(g.turn().is_err());
+    assert!(g.pop().is_err());
+    assert_eq!(g.io.memory.drawn(),0);
+}
+
+#[test]
+fn a_nullable_refinement_keeps_the_split_layout_and_absolute_flags() {
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let coarse = ColumnPlan::array(6,ty.clone(),Span {object:0,offset:0,len:6}, |_| panic!("coarse"));
+    let layout = Cell::read(Cell::ready(()),move |_| {
+        let parts = (0..2).map(|i| Arc::new(ColumnPlan::array(3,ty.clone(),
+            Span {object:0,offset:i*1_000_000,len:3}, |b| Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array())))).collect();
+        Ok(Step::Ready(Arc::new(ColumnPlan::concat(ty.clone(),parts)?),1 << 16))
+    });
+    let valid = ColumnPlan::resident(vortex_array::arrays::BoolArray::from_iter([false,false,false,true,false,true]).into_array());
+    let col = ColumnPlan::nullable(Arc::new(coarse.with_refine(layout).unwrap()),valid).unwrap();
+    let g = one_column(Arc::new(col),Config::new(scandal::session::new_scan_session()));
+    g.announce(0, Arc::from([4,5,4])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    assert!(g.io.memory.drawn() >= 1 << 16);
+    let r = g.next_read(0).unwrap();
+    assert_eq!(r.span().offset,1_000_000);
+    land(r);
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else {panic!()};
+    let ctx = &mut g.ctx.clone();
+    let row = out.array.execute::<StructArray>(ctx).unwrap();
+    let a = row.unmasked_field(0);
+    assert!(a.is_invalid(0,ctx).unwrap() && a.is_valid(1,ctx).unwrap() && a.is_invalid(2,ctx).unwrap());
+    assert_eq!(a.clone().execute::<PrimitiveArray>(ctx).unwrap().as_slice::<i64>()[1],5);
+    assert!(g.io.memory.drawn() < 1 << 16);
+}
+
+#[test]
+fn cancelling_one_subscriber_removes_its_private_record_waits() {
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let parts = (0..8).map(|i| Arc::new(ColumnPlan::array(1,ty.clone(),
+        Span {object:0,offset:i*1_000_000,len:1},|b| Ok(PrimitiveArray::from_iter([i64::from(b[0])]).into_array())))).collect();
+    let col = ColumnPlan::concat(ty,parts).unwrap();
+    let g = one_column(Arc::new(col),Config::new(scandal::session::new_scan_session()));
+    g.announce(1,Arc::from([0,1,2,3,4,5])).unwrap();
+    g.announce(2,Arc::from([7,7])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let abandoned = g.next_read(0).unwrap();
+    g.cancel(1);
+    while g.turn().unwrap() {}
+    let live = g.next_read(1).unwrap();
+    assert_eq!(live.span().offset,7_000_000);
+    assert!(g.next_read(1).is_none());
+    live.complete(2,Ok(vec![7u8].into()));
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else {panic!()};
+    assert_eq!(values(&out,&g),[7,7]);
+    abandoned.complete(3,Err(VortexError::external("gone")));
+    assert!(matches!(g.pop().unwrap(),Poll::Ready(None)));
+}
+
+#[test]
+fn sparse_vector_releases_the_page_but_pays_for_exported_elements() {
+    let elements = PrimitiveArray::from_iter(0..8192i32).into_array();
+    let vectors = FixedSizeListArray::try_new(
+        elements, 2, vortex_array::validity::Validity::NonNullable, 4096,
+    ).unwrap();
+    let g = one_column(ColumnPlan::resident(vectors.into_array()),Config::new(scandal::session::new_scan_session()));
+    g.announce(0,Arc::from([17,17])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+    let elements = {
+        let row = out.array.execute::<StructArray>(&mut g.ctx.clone()).unwrap();
+        row.unmasked_field(0).clone().execute::<FixedSizeListArray>(&mut g.ctx.clone()).unwrap().elements().clone()
+    };
+    assert!((16..8192*4).contains(&g.io.memory.drawn()));
+    let elements = elements.execute::<PrimitiveArray>(&mut g.ctx.clone()).unwrap();
+    assert_eq!(elements.as_slice::<i32>(), &[34,35,34,35]);
+    drop(elements);
+    assert_eq!(g.io.memory.drawn(),0);
+}
+
+#[test]
+fn non_head_decode_parks_until_promotion() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0,Arc::from([0])).unwrap();
+    g.announce(1,Arc::from([3])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let head = g.next_read(0).unwrap();
+    let tail = g.next_read(0).unwrap();
+    let bank = &g.io.memory;
+    let mut other = bank.empty();
+    assert!(other.extend(bank.available()));
+    land(tail);
+    while g.turn().unwrap() {}
+    assert_eq!(bank.peak(),bank.capacity());
+    assert!(!g.parked.is_empty());
+    land(head);
+    for want in [0,3] {
+        while g.turn().unwrap() {}
+        let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+        assert_eq!(values(&out,&g),[want]);
+    }
+    drop(other);
+    assert_eq!(bank.drawn(),0);
+}
+
+#[test]
+fn a_panicking_landing_callback_aborts_all_workers() {
+    let (sample, _) = fixture(1 << 20);
+    let mut config = Config::new(scandal::session::new_scan_session());
+    let armed = Arc::new(AtomicBool::new(false));
+    let once = armed.clone();
+    config.notify = Arc::new(move || assert!(!once.swap(false,AcqRel)));
+    let g = Gather::open(sample.plan.clone(),vec![0],config).unwrap();
+    g.announce(0,Arc::from([0])).unwrap();
+    while g.turn().unwrap() {}
+    let read = g.next_read(0).unwrap();
+    armed.store(true,Release);
+    land(read);
+    assert!(g.pop().is_err());
+    assert!(g.turn().is_err());
+    assert_eq!(g.io.memory.drawn(),0);
 }

@@ -5,7 +5,6 @@ use std::sync::{Arc, Weak};
 
 use scandal::kernel::RowSet;
 use scandal::plan::Emit;
-use scandal_next_core::work::Charge;
 use vortex_array::ArrayRef;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
@@ -179,23 +178,25 @@ pub struct Read {
 
 /// The engine's side of a read that is under way.
 enum Completion {
+    #[cfg(feature = "gather")]
+    Gather(crate::reads::Flight<crate::gather::Gather>, Weak<crate::gather::Gather>),
     Scan(scheduler::Flight, Weak<ScanState>),
     Bind(crate::seam::Bind),
 }
 
 // The physical backing owns the entire bill, including gaps. A slice
 // retained by a parser or a host can outlive the scan that read it.
-struct Paid {
+struct Paid<C> {
     data: ByteBuffer,
-    _credit: Charge,
+    _credit: C,
 }
-impl AsRef<[u8]> for Paid {
+impl<C> AsRef<[u8]> for Paid<C> {
     fn as_ref(&self) -> &[u8] {
         self.data.as_slice()
     }
 }
 
-pub(crate) fn paid(data: ByteBuffer, credit: Charge) -> ByteBuffer {
+pub(crate) fn paid(data: ByteBuffer, credit: impl Send + 'static) -> ByteBuffer {
     let alignment = data.alignment();
     ByteBuffer::from_bytes_aligned(
         bytes::Bytes::from_owner(Paid {
@@ -207,6 +208,11 @@ pub(crate) fn paid(data: ByteBuffer, credit: Charge) -> ByteBuffer {
 }
 
 impl Read {
+    #[cfg(feature = "gather")]
+    pub(crate) fn gather(flight: crate::reads::Flight<crate::gather::Gather>, owner: Weak<crate::gather::Gather>) -> Self {
+        Self { span: flight.span(), completion: Some(Completion::Gather(flight, owner)) }
+    }
+
     pub(crate) fn bind(span: Span, bind: crate::seam::Bind) -> Self {
         Self {
             span,
@@ -223,6 +229,8 @@ impl Read {
     /// The object a plan or its host named for this span.
     pub fn object(&self) -> Option<&Object> {
         match self.completion.as_ref()? {
+            #[cfg(feature = "gather")]
+            Completion::Gather(read, _) => read.object(),
             Completion::Scan(read, _) => read.object(),
             Completion::Bind(read) => read.object.as_deref(),
         }
@@ -254,6 +262,10 @@ impl Read {
     pub fn complete(mut self, now_ns: u64, result: VortexResult<ByteBuffer>) {
         match self.completion.take() {
             Some(Completion::Bind(bind)) => bind.finish(self.span, Some(result)),
+            #[cfg(feature = "gather")]
+            Some(Completion::Gather(read, owner)) => {
+                if let Some(g) = owner.upgrade() { g.guarded(|| read.land(now_ns, result)); }
+            }
             Some(Completion::Scan(read, owner)) => {
                 if let Some(scan) = owner.upgrade() {
                     scan.guard(|| read.land(now_ns, result))
@@ -268,6 +280,10 @@ impl Drop for Read {
     fn drop(&mut self) {
         match self.completion.take() {
             Some(Completion::Bind(bind)) => bind.finish(self.span, None),
+            #[cfg(feature = "gather")]
+            Some(Completion::Gather(read, owner)) => {
+                if let Some(g) = owner.upgrade() { g.guarded(|| read.back()); }
+            }
             Some(Completion::Scan(read, owner)) => {
                 if let Some(scan) = owner.upgrade() {
                     scan.guard(|| read.back())

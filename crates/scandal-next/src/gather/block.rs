@@ -6,9 +6,10 @@ use crate::plan::{ColumnPlan, Piece};
 use crate::seam::Bytes;
 use scandal_next_core::work::Slot;
 use scandal::kernel::RowSet;
+use std::cell::Cell;
 use std::sync::atomic::AtomicUsize;
 use vortex_array::dtype::FieldMask;
-use vortex_array::{ArrayRef, IntoArray, arrays::{PrimitiveArray, VarBinViewArray}};
+use vortex_array::{ArrayRef, IntoArray, Canonical, arrays::{ListViewArray, listview::list_from_list_view, VarBinViewArray}};
 
 type Input = Slot<VortexResult<Bytes>, User>;
 // Slot, waiter and entries in the scope, arguments and pending queue.
@@ -32,11 +33,16 @@ struct Work {
     users: Arc<[Weak<Batch>]>,
     scope: Arc<Scope<User>>,
     column: usize,
+    validity: Option<(Arc<ColumnPlan>, u64)>,
     plan: Arc<ColumnPlan>,
     hits: Vec<Hit>,
     args: Args<User>,
     cells: Vec<Arc<Shared>>,
     storage: Vec<Charge>,
+}
+
+fn live(user: &Weak<Batch>) -> bool {
+    user.upgrade().is_some_and(|b| !b.cancelled.load(Acquire))
 }
 
 impl Block {
@@ -46,6 +52,7 @@ impl Block {
         scope: &Arc<Scope<User>>,
         column: usize,
         plan: Arc<ColumnPlan>,
+        validity: Option<(Arc<ColumnPlan>, u64)>,
         hits: Vec<Hit>,
     ) {
         let storage = vec![];
@@ -60,10 +67,30 @@ impl Block {
             }
         }
         *block.work.lock() = Some(Work {
-            users: Arc::clone(users), scope: scope.clone(), column, plan, hits,
+            users: Arc::clone(users), scope: scope.clone(), column, validity, plan, hits,
             args: vec![], cells: vec![], storage,
         });
         g.ready.push(Ready::Block(Arc::downgrade(&block)));
+    }
+
+    // A block can be waiting for several independent addresses. Retire
+    // its old wait list as a unit and derive needs again for survivors.
+    // Late arrivals still name the old block and cannot complete the new one.
+    pub(super) fn withdraw(&self, gone: *const Batch) {
+        let work = {
+            let mut slot = self.work.lock();
+            let Some(w) = slot.as_ref() else { return };
+            // A single indivisible leaf input remains shared by every surviving lane.
+            if w.args.len() == 1 && matches!(w.plan.shape(), Shape::Leaf(_)) && w.validity.is_none() { return }
+            if !w.hits.iter().any(|h| w.users[h.batch as usize].as_ptr() == gone) { return }
+            slot.take().unwrap()
+        };
+        let Some(g) = self.owner.upgrade() else { return };
+        let hits = work.hits.into_iter().filter(|h| work.users[h.batch as usize].as_ptr() != gone)
+            .collect::<Vec<_>>();
+        if !hits.is_empty() {
+            Self::schedule(&g, &work.users, &work.scope, work.column, work.plan, work.validity, hits);
+        }
     }
 
     pub(super) fn landed(user: User) {
@@ -77,29 +104,43 @@ impl Block {
     }
 
     pub(super) fn run(self: Arc<Self>, g: &Arc<Gather>) -> VortexResult<()> {
-        let mut work = self.work.lock().take().expect("a single last arrival");
-        work.hits.retain(|h| work.users[h.batch as usize].strong_count() != 0);
+        let Some(mut work) = self.work.lock().take() else { return Ok(()) };
+        let mut last = None;
+        work.hits.retain(|h| {
+            if let Some((batch, alive)) = last && batch == h.batch { return alive }
+            let alive = live(&work.users[h.batch as usize]);
+            last = Some((h.batch, alive));
+            alive
+        });
         if work.hits.is_empty() { return Ok(()) }
         let epoch = g.epoch.load(Acquire);
         let job = Ready::Block(Arc::downgrade(&self));
-        let short = std::cell::Cell::new(false);
+        let short = Cell::new(false);
         let bill = |n| g.storage(n, &job).ok_or_else(|| {
             short.set(true);
             VortexError::external("waiting for head credit")
         });
         g.make_room(g.headroom());
-        let result = work.attempt(g, &bill);
+        let result = work.attempt(g, &bill, &short);
         if short.get() {
             *self.work.lock() = Some(work);
             g.park(job, epoch);
             return Ok(());
         }
         let Some(inputs) = result? else { return Ok(()) };
+        let subscribers = work.hits.chunk_by(|a, b| a.batch == b.batch)
+            .map(|same| work.users[same[0].batch as usize].clone()).collect::<Vec<_>>();
         *self.work.lock() = Some(work);
         self.left.store(inputs.len(), Release);
         let mut makers = vec![];
         for input in &inputs {
             input.1.require(Arc::downgrade(&self), &mut makers, input, Self::landed);
+        }
+        // Cancellation may have crossed this worker turn.
+        for user in &*subscribers {
+            if !live(user) {
+                self.withdraw(user.as_ptr());
+            }
         }
         if !makers.is_empty() { g.subscribe(makers) }
         Ok(())
@@ -109,7 +150,7 @@ impl Block {
 type Bill<'a> = dyn Fn(usize) -> VortexResult<Charge> + 'a;
 
 impl Work {
-    fn attempt(&mut self, g: &Arc<Gather>, bill: &Bill<'_>) -> VortexResult<Option<Args<User>>> {
+    fn attempt(&mut self, g: &Arc<Gather>, bill: &Bill<'_>, short: &Cell<bool>) -> VortexResult<Option<Args<User>>> {
         if self.storage.is_empty() {
             self.storage.push(bill(size_of::<Block>() + self.hits.capacity() * size_of::<Hit>())?);
         }
@@ -123,7 +164,7 @@ impl Work {
         };
         let mut at = Arrived::new(&read, &g.ctx, &self.scope);
         at.storage = Some(&opened);
-        let result = self.decode(g, &at, bill);
+        let result = self.decode(g, &at, bill, short);
         let missing = at.missing.take();
         self.cells.extend(at.cells.take());
         drop(at);
@@ -132,7 +173,7 @@ impl Work {
             Ok(Some((array, selected))) => return self.scatter(g, array, &selected, bill).map(|()| None),
             Err(e) => {
                 // The last interested batch can depart during a turn.
-                if self.hits.iter().any(|h| self.users[h.batch as usize].strong_count() > 0) {
+                if self.hits.iter().any(|h| live(&self.users[h.batch as usize])) {
                     return Err(e);
                 }
                 return Ok(None);
@@ -157,13 +198,22 @@ impl Work {
         g: &Arc<Gather>,
         at: &Arrived<'_, User>,
         bill: &Bill<'_>,
+        short: &Cell<bool>,
     ) -> VortexResult<Option<(ArrayRef, RowSet)>> {
         let mut plan = self.plan.clone();
+        let mut validity = self.validity.clone();
         let selection = || RowSet::from_indices(self.hits.iter().map(|h| h.lane).collect());
         let mut selected = None;
         loop {
             at.hold(&plan);
-            if let Shape::Unopened(cell) = plan.shape() {
+            if let Shape::Validity { child, valid } = plan.shape() {
+                // The list decoder applies validity before accessing offsets.
+                if matches!(child.shape(), Shape::List { .. }) { break }
+                validity = Some((valid.clone(), 0));
+                plan = child.clone();
+                continue;
+            }
+            if let Shape::Unopened(cell) | Shape::Packed(cell) = plan.shape() {
                 let Some(open) = at.plan(cell)? else { return Ok(None) };
                 plan = plan.refined(open)?;
                 continue;
@@ -184,6 +234,7 @@ impl Work {
                         continue;
                     }
                     Ok(None) => return Ok(None),
+                    Err(e) if short.get() => return Err(e),
                     Err(_) => { at.missing.take(); }
                 }
             }
@@ -199,16 +250,19 @@ impl Work {
                 parts.entry(i).or_default().push(Hit { lane, ..hit });
             }
             let held = at.held.take();
-            let scope = if held.is_empty() {
+            let scope = if held.is_empty() && at.cells.borrow().is_empty() && self.cells.is_empty() {
                 self.scope.clone()
             } else {
                 let mut scope = Scope::below(&self.scope);
+                scope.keep(self.cells.clone());
                 scope.keep(at.cells.take());
                 scope.hold(held);
                 Arc::new(scope)
             };
             for (i, hits) in parts {
-                Block::schedule(g, &self.users, &scope, self.column, plan.get(i)?, hits);
+                let start = i.checked_sub(1).map_or(0, |j| row_ends[j]);
+                let flags = validity.as_ref().map(|(valid, base)| (valid.clone(), base + start));
+                Block::schedule(g, &self.users, &scope, self.column, plan.get(i)?, flags, hits);
             }
             (g.notify)();
             return Ok(None);
@@ -217,7 +271,14 @@ impl Work {
         let selected = selected.map_or_else(selection, Ok)?;
         let pieces = if matches!(plan.shape(), Shape::Concat { .. }) { selected.len() as usize } else { 1 };
         let _pieces = bill(pieces * size_of::<(u64, Arc<ColumnPlan>, Piece, Address)>())?;
-        let array = at.chunk(&plan, 0, &selected, &vec![FieldMask::All].into(), &mut g.ctx.clone())?;
+        let wanted = vec![FieldMask::All].into();
+        let mut ctx = g.ctx.clone();
+        let mut array = at.chunk(&plan, 0, &selected, &wanted, &mut ctx)?;
+        if let Some((valid, base)) = validity {
+            let lanes = selected.shifted_forward(base)?;
+            array = array.zip(at.chunk(&valid, 0, &lanes, &wanted, &mut ctx)?)
+                .map(|(a, flags)| ColumnPlan::mask(a, flags, &mut ctx)).transpose()?;
+        }
         Ok(array.map(|a| (a, selected)))
     }
 
@@ -232,14 +293,12 @@ impl Work {
         // Normal string compaction can still slice a contiguous value
         // and keep its entire page alive through the last batch.
         let mut ctx = g.ctx.clone();
-        let array = match array.dtype() {
-            DType::Utf8(_) | DType::Binary(_) => array.execute::<VarBinViewArray>(&mut ctx)?
-                .compact_with_threshold(f64::INFINITY, &mut ctx)?.into_array(),
-            DType::Primitive(..) => array.execute::<PrimitiveArray>(&mut ctx)?.into_array(),
-            _ => array,
-        };
+        let array = compact(array, &mut ctx)?;
         let Some((_, backing)) = backing::retain(memory.empty(), &array, &source, &self.args, |n| bill(n).ok()) else { return Ok(()) };
         drop(source);
+        self.args.clear();
+        self.cells.clear();
+        self.storage.clear();
         g.packed.fetch_add(array.nbytes() as u64, Relaxed);
         let value = (array, Arc::new(backing));
         vortex_ensure!(value.0.len() as u64 == selected.len(), "wrong gather result length");
@@ -264,4 +323,34 @@ impl Work {
         }
         Ok(())
     }
+}
+
+/// Canonicalize children too. A list may still name every element of
+/// the page, and a dictionary or a sliced bitmap may keep its input.
+pub(super) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    let mut array = match array.dtype() {
+        DType::Utf8(_) | DType::Binary(_) => array.execute::<VarBinViewArray>(ctx)?
+            .compact_with_threshold(f64::INFINITY, ctx)?.into_array(),
+        DType::List(..) => list_from_list_view(array.execute::<ListViewArray>(ctx)?, ctx)?.into_array(),
+        _ => array.execute::<Canonical>(ctx)?.into_array(),
+    };
+    if !array.slots().is_empty() {
+        let children = array.slots().iter().map(|slot| {
+            slot.clone().map(|a| compact(a, ctx)).transpose()
+        }).collect::<VortexResult<_>>()?;
+        // SAFETY: materialization preserves every child's values, type and length.
+        array = unsafe { array.with_slots(children)? };
+    }
+    let mut buffers = array.buffer_handles();
+    let mut copied = false;
+    for b in &mut buffers {
+        let bytes = b.as_host();
+        if bytes.backing_capacity() > bytes.len() {
+            *b = vortex_array::buffer::BufferHandle::new_host(
+                ByteBuffer::copy_from_aligned(bytes.as_slice(), bytes.alignment()));
+            copied = true;
+        }
+    }
+    // SAFETY: the only changed buffers are byte-for-byte copies at the same alignment.
+    if copied { unsafe { array.with_buffers(buffers) } } else { Ok(array) }
 }

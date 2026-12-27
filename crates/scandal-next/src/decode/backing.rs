@@ -65,3 +65,30 @@ pub(crate) fn retain<W>(
     }
     Some((made, held))
 }
+
+/// Put the ownership on each exported allocation. Cloning a child,
+/// taking a slice or moving the array out of Delivery keeps it paid.
+#[cfg(feature = "gather")]
+pub(crate) fn export(mut array: ArrayRef, held: &[Backing]) -> VortexResult<ArrayRef> {
+    if !array.slots().is_empty() {
+        let slots = array.slots().iter()
+            .map(|child| child.clone().map(|a| export(a, held)).transpose())
+            .collect::<VortexResult<_>>()?;
+        // SAFETY: only the buffer owners of the same children have changed.
+        array = unsafe { array.with_slots(slots)? };
+    }
+    let mut handles = array.buffer_handles();
+    if handles.is_empty() { return Ok(array) }
+    for handle in &mut handles {
+        let b = handle.as_host();
+        let view = extent(b);
+        if let Some(credit) = held.iter()
+            .find(|h| h.view.start <= view.start && view.end <= h.view.end)
+            .and_then(|h| h.credit.clone())
+        {
+            *handle = vortex_array::buffer::BufferHandle::new_host(crate::scan::paid(b.clone(), credit));
+        }
+    }
+    // SAFETY: each replacement retains the identical bytes, address and alignment.
+    unsafe { array.with_buffers(handles) }
+}

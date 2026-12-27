@@ -4,7 +4,7 @@ use super::*;
 use crate::decode::{backing::{self, Backing}, lists};
 use scandal_next_core::work::Charge;
 use std::sync::atomic::AtomicUsize;
-use vortex_array::{ArrayRef, Canonical, IntoArray, arrays::{ChunkedArray, PrimitiveArray, StructArray}, validity::Validity};
+use vortex_array::{ArrayRef, IntoArray, arrays::{ChunkedArray, PrimitiveArray, StructArray}, validity::Validity};
 
 type Value = (ArrayRef, Arc<Vec<Backing>>);
 
@@ -22,17 +22,17 @@ pub(super) struct Batch {
     pub positions: Arc<[u64]>,
     pub output: Mutex<Option<Delivery>>,
     pub admitted: AtomicBool,
+    pub cancelled: AtomicBool,
     pub left: AtomicUsize,
     pub blocks: Mutex<Vec<Arc<Block>>>,
     pub credit: Mutex<Option<Charge>>,
     columns: Vec<Mutex<Column>>,
 }
 
-/// Hold the delivery through the last use of its values.
+/// The buffers themselves retain the credit through their last use.
 pub struct Delivery {
     pub id: u64,
     pub array: ArrayRef,
-    _backing: Vec<Backing>,
 }
 
 impl Batch {
@@ -44,7 +44,7 @@ impl Batch {
         Self {
             _receipt: receipt, unfunded,
             id, left: (positions.len() * columns).into(), positions,
-            output: Default::default(), admitted: false.into(),
+            output: Default::default(), admitted: false.into(), cancelled: false.into(),
             blocks: Default::default(), credit: Default::default(),
             columns: (0..columns).map(|_| Mutex::default()).collect(),
         }
@@ -84,9 +84,10 @@ impl Batch {
                     inputs.extend(b.iter().cloned());
                     a
                 }).collect::<Vec<_>>();
-                ChunkedArray::try_new(parts, dtype)?.into_array()
-                    .take(PrimitiveArray::from_iter(indices).into_array())?
-                    .execute::<Canonical>(&mut ctx)?.into_array()
+                let taken = ChunkedArray::try_new(parts, dtype)?.into_array()
+                    .take(PrimitiveArray::from_iter(indices).into_array())?;
+                // A take can create new indirections, including constant children.
+                block::compact(taken, &mut ctx)?
             };
             arrays.push(array);
         }
@@ -103,7 +104,7 @@ impl Batch {
             let retired = std::mem::take(&mut *col.lock());
             drop(retired);
         }
-        *self.output.lock() = Some(Delivery { id: self.id, array, _backing: backing });
+        *self.output.lock() = Some(Delivery { id: self.id, array: backing::export(array, &backing)? });
         (g.notify)();
         Ok(())
     }

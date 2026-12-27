@@ -152,16 +152,6 @@ pub(crate) struct Flight<D: Driver> {
 
 // The physical backing owns the entire bill, including gaps. A slice
 // retained by a parser or a host can outlive the scan that read it.
-struct Paid {
-    data: ByteBuffer,
-    _credit: Charge,
-}
-impl AsRef<[u8]> for Paid {
-    fn as_ref(&self) -> &[u8] {
-        self.data.as_slice()
-    }
-}
-
 impl<D: Driver> Flight<D> {
     pub fn span(&self) -> Span {
         self.span
@@ -200,17 +190,7 @@ impl<D: Driver> Flight<D> {
             }
         });
         let bytes = match result {
-            Ok(b) => {
-                let alignment = b.alignment();
-                let paid = Paid {
-                    _credit: credit,
-                    data: b,
-                };
-                Bytes(ByteBuffer::from_bytes_aligned(
-                    bytes::Bytes::from_owner(paid),
-                    alignment,
-                ))
-            }
+            Ok(b) => Bytes(crate::scan::paid(b, credit)),
             Err(e) => {
                 // A transport failure follows the same path as a parse failure.
                 // Each consumer knows whether it can proceed without this input.

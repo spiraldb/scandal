@@ -7,8 +7,10 @@ mod tests;
 
 use crate::decode::scope::Scope;
 use crate::plan::{Plan, Retained, Shape, Span};
-use crate::reads::{Driver, Flight, Reads};
+use crate::reads::{Driver, Reads};
 use crate::scan::Config;
+pub use crate::scan::Read;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use block::{Block, Hit};
 use crossbeam_queue::SegQueue;
 pub use output::Delivery;
@@ -45,6 +47,7 @@ pub struct Gather {
     io: Reads<User>,
     depth: usize,
     workers: usize,
+    batch_rows: usize,
     expansion: AtomicU64,
     notify: Arc<dyn Fn() + Send + Sync>,
     order: Mutex<VecDeque<Arc<Batch>>>,
@@ -68,6 +71,12 @@ impl Drop for Gather {
 
 impl Gather {
     pub fn open(plan: Arc<Plan>, columns: Vec<usize>, config: Config) -> VortexResult<Arc<Self>> {
+        vortex_ensure!(config.top_k.is_none(), "top-k requires a scan");
+        let workers = config.workers.max(1);
+        let notify = match config.ring {
+            Some(ring) => Arc::new(move || { for seat in 0..workers { ring(seat) } }) as Arc<dyn Fn()+Send+Sync>,
+            None => config.notify,
+        };
         vortex_ensure!(!columns.is_empty() && plan.dtype().is_struct(), "expected projected fields");
         let fields = plan.dtype().as_struct_fields();
         vortex_ensure!(columns.iter().all(|&i| i < fields.names().len()), "unknown field");
@@ -92,9 +101,7 @@ impl Gather {
             let weak = weak.clone();
             let wake = Arc::new(move || {
                 if let Some(g) = weak.upgrade() {
-                    g.retry();
-                    g.changed();
-                    (g.notify)();
+                    g.guarded(|| { g.retry(); g.changed(); (g.notify)(); });
                 }
             });
             Self {
@@ -102,7 +109,7 @@ impl Gather {
                 ctx: ExecutionCtx::new(config.session),
                 io: Reads::new(memory, wake, link, config.reader, Arc::default()),
                 depth: config.reads.max(1), workers: config.workers.max(1), expansion: 0.into(),
-                notify: config.notify,
+                notify, batch_rows: config.batch_rows.max(1),
                 order: Default::default(),
                 ready: Default::default(), parked: Default::default(), epoch: 0.into(), cached: 0.into(),
                 ended: false.into(),
@@ -115,8 +122,12 @@ impl Gather {
 
     /// Positions are lent until cancellation or handoff. IDs identify live batches.
     pub fn announce(&self, id: u64, positions: Arc<[u64]>) -> VortexResult<()> {
+        self.guard(|| self.enqueue(id, positions))
+    }
+
+    fn enqueue(&self, id: u64, positions: Arc<[u64]>) -> VortexResult<()> {
         vortex_ensure!(positions.iter().all(|&r| r < self.plan.rows()), "position outside file");
-        vortex_ensure!(positions.len() <= u32::MAX as usize, "batch too large");
+        vortex_ensure!(positions.len() <= self.batch_rows.min(u32::MAX as usize), "batch too large");
         let batch = Arc::new(Batch::new(id, positions, self));
         let mut order = self.order.lock();
         if let Some(e) = self.failure.lock().clone() { return Err(e) }
@@ -128,7 +139,9 @@ impl Gather {
         Ok(())
     }
 
-    pub fn end(&self) {
+    pub fn end(&self) { self.guarded(|| self.close()); }
+
+    fn close(&self) {
         // Serialize the end of input against the last announcement.
         let order = self.order.lock();
         self.ended.store(true, Release);
@@ -136,11 +149,16 @@ impl Gather {
         (self.notify)();
     }
 
-    pub fn cancel(&self, id: u64) {
+    pub fn cancel(&self, id: u64) { self.guarded(|| self.remove(id)); }
+
+    fn remove(&self, id: u64) {
         let mut q = self.order.lock();
         if let Some(i) = q.iter().position(|b| b.id == id) {
             let batch = q.remove(i).unwrap();
             drop(q);
+            batch.cancelled.store(true, Release);
+            let blocks = std::mem::take(&mut *batch.blocks.lock());
+            for block in blocks { block.withdraw(Arc::as_ptr(&batch)) }
             drop(batch);
             if i == 0 { self.io.memory.handoff(&self.io.wake); self.retry(); }
             self.io.blocked.store(false, Release);
@@ -198,7 +216,7 @@ impl Gather {
             let rows = batch.positions.len();
             let estimate = rows * estimate;
             if !users.is_empty() && (rows > lead || estimate > working) { break }
-            lead -= rows;
+            lead = lead.saturating_sub(rows);
             working = working.saturating_sub(estimate);
             let cost = rows * (marks + size_of::<Hit>()) + batch.unfunded;
             let Some(credit) = self.io.memory.take_armed(cost, users.is_empty(), &self.io.wake) else { break };
@@ -239,14 +257,48 @@ impl Gather {
                 Arc::new(child)
             };
             for (col, &field) in self.columns.iter().enumerate() {
-                Block::schedule(self, &users, &scope, col, group.field(field)?, hits.clone());
+                Block::schedule(self, &users, &scope, col, group.field(field)?, None, hits.clone());
             }
         }
         (self.notify)();
         Ok(true)
     }
 
+    fn fail(&self, e: VortexError) -> VortexError {
+        let abandoned = {
+            let mut q = self.order.lock();
+            let mut failure = self.failure.lock();
+            if let Some(old) = &*failure { return old.clone() }
+            *failure = Some(e.clone());
+            self.ended.store(true, Release);
+            std::mem::take(&mut *q)
+        };
+        drop(abandoned);
+        self.clear_recent();
+        self.io.memory.handoff(&self.io.wake);
+        (self.notify)();
+        e
+    }
+
+    pub fn abort(&self, error: VortexError) { self.guarded(|| self.fail(error)); }
+
+    fn guard<T>(&self, f: impl FnOnce()->VortexResult<T>) -> VortexResult<T> {
+        catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
+            let e = VortexError::external("panic in gather host call");
+            let _ = catch_unwind(AssertUnwindSafe(|| self.fail(e.clone())));
+            Err(e)
+        })
+    }
+
+    pub(crate) fn guarded<T>(&self, f: impl FnOnce()->T) -> Option<T> {
+        self.guard(|| Ok(f())).ok()
+    }
+
     pub fn turn(self: &Arc<Self>) -> VortexResult<bool> {
+        self.guard(|| self.step())
+    }
+
+    fn step(self: &Arc<Self>) -> VortexResult<bool> {
         if let Some(e) = self.failure.lock().clone() { return Err(e) }
         let result = loop {
             match self.ready.pop() {
@@ -259,23 +311,16 @@ impl Gather {
                 },
             }
         };
-        if let Err(e) = result {
-            let mut q = self.order.lock();
-            let error = self.failure.lock().get_or_insert(e).clone();
-            self.ended.store(true, Release);
-            let abandoned = std::mem::take(&mut *q);
-            drop(q);
-            drop(abandoned);
-            self.clear_recent();
-            self.io.memory.handoff(&self.io.wake);
-            (self.notify)();
-            return Err(error);
-        }
+        let result = result.map_err(|e| self.fail(e))?;
         self.changed();
-        result
+        Ok(result)
     }
 
     pub fn pop(&self) -> VortexResult<Poll<Option<Delivery>>> {
+        self.guard(|| self.deliver())
+    }
+
+    fn deliver(&self) -> VortexResult<Poll<Option<Delivery>>> {
         if let Some(e) = self.failure.lock().clone() { return Err(e) }
         let mut q = self.order.lock();
         let Some(head) = q.front() else {
@@ -354,6 +399,10 @@ impl Gather {
 
     pub fn decoded(&self) -> u64 { self.decoded.load(Relaxed) }
     pub fn next_read(self: &Arc<Self>, now: u64) -> Option<Read> {
+        self.guarded(|| self.pull(now)).flatten()
+    }
+
+    fn pull(self: &Arc<Self>, now: u64) -> Option<Read> {
         // Pending gaps compete with ranges kept for later admissions.
         // Reserve one link window, never more gaps than pending keys.
         let pending = self.io.count.load(Relaxed);
@@ -362,9 +411,9 @@ impl Gather {
             let gaps = pending.min(self.depth).saturating_mul(price);
             self.make_room((self.io.bytes.load(Relaxed) as usize).saturating_add(gaps).saturating_add(self.headroom()).saturating_add(self.io.traffic.flying.load(Relaxed)));
         }
-        Driver::next_read(self, now).map(|f| Read(Some(f)))
+        Driver::next_read(self, now).map(|f| Read::gather(f, Arc::downgrade(self)))
     }
-    pub fn more_reads(&self) -> usize { self.io.ask.arm(|| self.more()) }
+    pub fn more_reads(&self) -> usize { self.guarded(|| self.io.ask.arm(|| self.more())).unwrap_or(0) }
 }
 
 fn locate(ends: &[u64], row: u64) -> (usize, u64) {
@@ -434,16 +483,7 @@ impl Driver for Gather {
     }
 }
 
-pub struct Read(Option<Flight<Gather>>);
-impl Read {
-    pub fn object(&self) -> Option<&crate::plan::Object> { self.0.as_ref()?.object() }
-    pub fn span(&self) -> Span { self.0.as_ref().unwrap().span() }
-    pub fn complete(mut self, now: u64, data: VortexResult<ByteBuffer>) {
-        self.0.take().unwrap().land(now, data)
-    }
-}
-impl Drop for Read {
-    fn drop(&mut self) {
-        if let Some(f) = self.0.take() { f.back() }
-    }
+impl crate::scan::ReadSource for Arc<Gather> {
+    fn more_reads(&self) -> usize { Gather::more_reads(self) }
+    fn next_read(&self, now: u64) -> Option<Read> { Gather::next_read(self, now) }
 }
