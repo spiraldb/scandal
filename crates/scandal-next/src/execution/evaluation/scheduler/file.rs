@@ -60,6 +60,7 @@ pub(crate) struct Strip {
     trial: Mutex<Option<usize>>,
     missing: AtomicUsize,
     left: AtomicUsize,
+    spans: OnceLock<Vec<Range<u64>>>,
     deferred: Mutex<Vec<(usize, Range<usize>)>>,
     ahead: Mutex<Option<bool>>,
     mark: Arc<AtomicU64>,
@@ -354,6 +355,7 @@ impl File {
                 state: Mutex::new((live, vec![], vec![0; self.conditions], None)),
                 left: AtomicUsize::new(n),
                 ahead: Default::default(),
+                spans: Default::default(),
                 deferred: Default::default(),
                 mark: Default::default(),
                 gate: Default::default(),
@@ -541,7 +543,7 @@ impl File {
         let (program, cols) = (&d.program, &self.cols);
         let tests = &program.query.conditions;
 
-        for i in range {
+        'units: for i in range {
             match goal {
                 Goal::Map | Goal::Entries => self.apply_proof(d, push, fields, i)?,
                 Goal::Rank => {
@@ -741,9 +743,15 @@ impl File {
                     self.send(push, Goal::Reduce(i, pieces), 0..pieces);
                 }
                 Goal::Reduce(index, count) => {
-                    let park = || after.delay((self.g, goal), i);
-                    if self.reduce(d, seat, now, index, (i, count), park)?
-                        && (count == 1 || self.strip(index).left.fetch_sub(1, AcqRel) == 1)
+                    let strip = self.strip(index);
+                    let end = strip.spans.get().map_or(count, Vec::len);
+                    for j in (i..end).step_by(count) {
+                        let park = || after.delay((self.g, goal), j);
+                        if !self.reduce(d, seat, now, index, (j, count), park)? {
+                            continue 'units;
+                        }
+                    }
+                    if (count == 1 || strip.left.fetch_sub(1, AcqRel) == 1)
                         && self.retire(d, push, index)
                     {
                         d.active[self.g].store(None);

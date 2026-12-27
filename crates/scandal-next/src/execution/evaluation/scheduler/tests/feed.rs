@@ -412,51 +412,66 @@ fn a_group_can_only_recheck_advice_on_its_keys() {
 
 #[test]
 fn a_wide_test_page_can_feed_independent_output_pages() {
-    let x = ints(0..32, &[32], 0);
-    let y = ints(0..32, &[8, 16, 24, 32], 64);
-    let plan = table(vec![x, y]);
-    let filter = vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit(1i64));
-    let query = Query {
-        rows: None,
-        ordered: false,
-        wanted: Wanted::All,
-        filter: Some(filter.bind(plan.dtype()).unwrap()),
-        emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
-    };
-    let config = Config {
-        workers: 4,
-        objects: vec![Object {
-            name: vec![1],
-            revision: vec![],
-        }],
-        batch_rows: 8,
-        ..Config::new(scandal::session::new_scan_session())
-    };
-    let scan = scan::Scan::open(plan, query, config).unwrap();
-    let mut worker = scan.worker();
-    let mut out = vec![];
-    loop {
-        match advance(&mut worker).unwrap() {
-            Progress::Output(batch) => {
-                let positions = batch.positions();
-                assert_eq!(
-                    positions.first().unwrap() / 8,
-                    positions.last().unwrap() / 8
-                );
-                out.extend(positions);
+    for (workers, page, n, ordered, wanted, lengths) in [
+        (4, 8, 32, false, Wanted::All, vec![8; 4]),
+        (2, 8, 64, false, Wanted::All, vec![8; 8]),
+        (1, 8, 64, true, Wanted::First(19), vec![8, 8, 3]),
+        (128, 1, 9, false, Wanted::All, vec![8, 1]),
+    ] {
+        let x = ints(0..128, &[128], 0);
+        let y = ints(
+            0..128,
+            &(page..=128).step_by(page as usize).collect::<Vec<_>>(),
+            256,
+        );
+        let plan = table(vec![x, y]);
+        let filter = vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(n as i64));
+        let query = Query {
+            rows: None,
+            ordered,
+            wanted,
+            filter: Some(filter.bind(plan.dtype()).unwrap()),
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
+        };
+        let config = Config {
+            workers,
+            objects: vec![Object {
+                name: vec![1],
+                revision: vec![],
+            }],
+            batch_rows: 8,
+            ..Config::new(scandal::session::new_scan_session())
+        };
+        let scan = scan::Scan::open(plan, query, config).unwrap();
+        let mut worker = scan.worker();
+        let mut out = vec![];
+        loop {
+            match worker.step(|| 1).unwrap() {
+                Progress::Continue => (),
+                Progress::Output(batch) => {
+                    let positions = batch.positions();
+                    out.push(positions);
+                }
+                Progress::Done => break,
+                Progress::Idle => {
+                    let read = scan.next_read(1).unwrap();
+                    let len = read.span().len;
+                    read.complete(2, Ok(vec![0; len as usize].into()));
+                }
             }
-            Progress::Done => break,
-            Progress::Idle => {
-                let read = scan.next_read(1).unwrap();
-                let len = read.span().len;
-                read.complete(2, Ok(vec![0; len as usize].into()));
-            }
-            _ => panic!("projection stalled"),
+        }
+        if !ordered {
+            out.sort_unstable();
+        }
+        assert_eq!(out.iter().map(Vec::len).collect::<Vec<_>>(), lengths);
+        assert_eq!(
+            out.into_iter().flatten().collect::<Vec<_>>(),
+            (0..lengths.iter().sum::<usize>() as u64).collect::<Vec<_>>()
+        );
+        if page == 8 {
+            assert_eq!(scan.stats().column_work[0][5], 0);
         }
     }
-    out.sort_unstable();
-    assert_eq!(out, (2..32).collect::<Vec<_>>());
-    assert_eq!(scan.stats().pages_decoded, 5);
 }
 
 #[test]

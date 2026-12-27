@@ -8,19 +8,32 @@ use vortex_array::{
 use vortex_mask::Mask;
 
 impl File {
-    // Keep the test stretch and its page owners. A wide projection may
-    // still have several independently decodable inputs. One column's
-    // boundaries suffice. Taking their union can make tiny fragments.
-    fn output_pages(&self, rows: &Range<u64>) -> &[Page] {
-        self.known
-            .iter()
-            .map(|pages| {
-                let first = pages.partition_point(|p| p.rows.end <= rows.start);
-                let end = pages.partition_point(|p| p.rows.start < rows.end);
-                &pages[first..end]
-            })
-            .max_by_key(|pages| pages.len())
-            .unwrap_or_default()
+    // Bound assembly by surviving rank. Use the last page end that
+    // fits, even if the preceding pages lost all their rows.
+    fn spans(&self, live: &RowSet, batch: u64) -> Vec<Range<u64>> {
+        let ranks = live.ranks();
+        let mut spans = Vec::new();
+        let mut at = 0;
+        while at < live.len() {
+            let start = ranks.select(at).unwrap();
+            let end = if live.len() - at <= batch {
+                live.bounds().unwrap().end
+            } else {
+                let limit = ranks.select(at + batch).unwrap();
+                self.known
+                    .iter()
+                    .filter_map(|pages| {
+                        let i = pages.partition_point(|p| p.rows.end <= limit);
+                        Some(pages.get(i.checked_sub(1)?)?.rows.end)
+                    })
+                    .filter(|&end| end > start)
+                    .max()
+                    .unwrap_or(limit)
+            };
+            spans.push(start..end);
+            at = ranks.before(end);
+        }
+        spans
     }
 
     pub(super) fn pieces(&self, d: &Scheduler, index: usize, live: &RowSet) -> u64 {
@@ -46,19 +59,16 @@ impl File {
                     })
                     .map_or(seats, |k| k - 1)
             }
-            // Split the tail before assembly. Slicing the assembled result can
-            // make every consumer open every child of the same chunked array.
-            Some(Output::Project(_))
-                if d.workers > 1
-                    && !d.ordered
-                    && !d.prefix
-                    && !d.heap()
-                    && n > d.program.batch
-                    && d.scan.stock() < d.workers =>
-            {
-                self.output_pages(&self.strips[index].0)
-                    .len()
-                    .clamp(1, d.workers) as u64
+            Some(Output::Project(_)) if d.program.fetch.is_none() && n > d.program.batch => {
+                let spans = self
+                    .strip(index)
+                    .spans
+                    .get_or_init(|| self.spans(live, d.program.batch));
+                if d.ordered || d.prefix {
+                    1
+                } else {
+                    spans.len().min(d.workers) as u64
+                }
             }
             _ => 1,
         }
@@ -80,18 +90,15 @@ impl File {
                 // A heap can be empty or loose. Grow what it gets by what it
                 // had, a share for each seat. The rest waits for its answer.
                 let had = program.rates.load().rows(Goal::Emit(0));
-                self.best(program, &live, first.max(had.div_ceil(d.workers as u64)))?
+                self.best(
+                    program,
+                    &live,
+                    first.max(had.div_ceil(d.workers as u64)).min(program.batch),
+                )?
+            } else if let Some(spans) = self.strip(index).spans.get() {
+                live.intersect(&RowSet::from_range(spans[i].clone()))
             } else if count == 1 {
                 live
-            } else if matches!(out, Output::Project(_)) {
-                let pages = self.output_pages(&self.strips[index].0);
-                let cut = |k: usize| k * pages.len() / count;
-                let span = pages[cut(i)].rows.start..pages[cut(i + 1) - 1].rows.end;
-                let part = live.intersect(&RowSet::from_range(span));
-                if part.is_empty() {
-                    return Ok(true);
-                }
-                part
             } else {
                 let cut = |k: usize| (k as u128 * live.len() as u128 / count as u128) as u64;
                 live.delivery_prefix(cut(i + 1), false)
@@ -141,33 +148,15 @@ impl File {
                 Output::Project(expr) => {
                     let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
                     let array = crate::recipes::apply(&batch, expr, &mut ctx)?;
-                    let Some(mut credit) = fund(&array) else {
+                    let Some(credit) = fund(&array) else {
                         return Ok(false);
                     };
-                    let rows = rows.shifted_forward(self.base)?;
-                    for start in (0..array.len()).step_by(program.batch as usize) {
-                        let end = start
-                            .saturating_add(program.batch as usize)
-                            .min(array.len());
-                        let slice = if end - start == array.len() {
-                            array.clone()
-                        } else {
-                            array.slice(start..end)?
-                        };
-                        let positions = rows
-                            .delivery_prefix(end as u64, false)
-                            .difference(&rows.delivery_prefix(start as u64, false));
-                        let at = positions.bounds().unwrap().start;
-                        let backing = if end == array.len() {
-                            std::mem::take(&mut credit)
-                        } else {
-                            credit.clone()
-                        };
-                        d.enqueue(at, positions, slice, backing);
-                    }
-                    if array.len() as u64 > program.batch {
-                        (d.notify)()
-                    }
+                    d.enqueue(
+                        self.base + span.start,
+                        rows.shifted_forward(self.base)?,
+                        array,
+                        credit,
+                    );
                 }
                 // The last row before a limit may put out more than is left of it.
                 Output::Unnest(expansion) => {

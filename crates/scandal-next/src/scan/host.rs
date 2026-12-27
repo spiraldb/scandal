@@ -92,8 +92,6 @@ pub struct Config {
 }
 
 impl Config {
-    /// Minimum useful unit of independent conversion work.
-    pub const SPLIT_ROWS: usize = crate::policy::SPLIT_ROWS as usize;
     /// For a local disk, with 1 GiB of memory and nobody to notify.
     pub fn new(session: VortexSession) -> Self {
         Self {

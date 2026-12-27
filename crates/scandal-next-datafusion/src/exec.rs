@@ -41,7 +41,7 @@ use scandal_datafusion::rules::aggregate::AggregateSource;
 use scandal_datafusion::rules::unnest::{UnnestInput, UnnestSource};
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
 use scandal_next::condition::Advice;
-use scandal_next::scan::{Config, Query, Scan, Stats, TopK, Wanted};
+use scandal_next::scan::{Query, Scan, Stats, TopK, Wanted};
 use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
@@ -237,11 +237,7 @@ impl NextExec {
             task,
             self.partitions(),
             |mut config| {
-                let batch = task.session_config().batch_size();
-                let share = table.plan.rows().div_ceil(config.workers.max(1) as u64);
-                config.batch_rows = Config::SPLIT_ROWS
-                    .min(usize::try_from(share).unwrap_or(usize::MAX))
-                    .max(batch);
+                config.batch_rows = task.session_config().batch_size();
                 config.top_k = self.top_k;
                 Scan::open(Arc::clone(&table.plan), query, config)
             },
