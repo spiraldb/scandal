@@ -331,15 +331,12 @@ impl Work {
             let future = g.future.load();
             let touches = |b: &Weak<Batch>| b.upgrade().is_some_and(|b|
                 b.positions.iter().any(|r| range.contains(r)));
-            if future.first().is_some_and(touches) {
+            if let Some(next) = future.iter().position(touches) {
                 g.covered.fetch_add(self.plan.rows(), Relaxed);
-            }
-            if g.ended.load(Acquire) && self.args.len() == 1
-                && let Some(next) = future.iter().position(touches)
-            {
-                for (addr, slot) in &self.args {
+                if g.ended.load(Acquire) && self.args.len() == 1 {
+                    let (addr, slot) = &self.args[0];
                     if let Some(Ok(bytes)) = slot.get() {
-                        g.keep(addr.span, &bytes.0, next, Some(range.clone()));
+                        g.keep(addr.span, &bytes.0, next, Some(range));
                     }
                 }
             }
