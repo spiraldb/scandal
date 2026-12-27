@@ -3,6 +3,7 @@
 use super::*;
 use pages::Arrived;
 use crate::ledger::Kind;
+use crate::plan::AnyCell;
 #[path="decide.rs"] mod decide;
 #[path="reduce.rs"] mod reduce;
 #[path="advice.rs"] mod advice;
@@ -10,10 +11,15 @@ use crate::ledger::Kind;
 #[path="evidence.rs"] mod evidence;
 pub(super) use evidence::Inputs;
 
+struct Table {
+    range:Range<u64>, col:usize, kind:Kind, cell:Arc<dyn AnyCell>, args:Args,
+    installed:AtomicBool,
+}
+
 pub(super) struct File {
     g:usize, base:u64, end:u64, at:u64, rows:u64,
     cols:Vec<Column>, known:Arc<[Arc<[Page]>]>, strips:planning::Layout,
-    tables:Mutex<plan::Tables>, cold:Vec<(Range<u64>,usize,Kind,Arc<dyn crate::plan::AnyCell>,Args)>, proofs:ArcSwapOption<(u64,Tests)>,
+    tables:Mutex<plan::Tables>, cold:Vec<Table>, proofs:ArcSwapOption<(u64,Tests)>,
     through:AtomicUsize, remaining:AtomicUsize,
     inputs:Vec<Vec<PlanInputs>>, retained:Vec<Vec<(AtomicUsize,Mutex<Option<Grant>>)> >,
     selected:Option<RowSet>, conditions:usize, pub(super) scope:plan::Scope,
@@ -90,7 +96,7 @@ impl Device {
             let mut spans = vec![];
             pages::needs(cell.inputs(),&scope,&mut spans,&mut vec![]);
             let inputs = scope.keyed(spans).0;
-            (range,i,kind,cell,inputs)
+            Table { range,col:i,kind,cell,args:inputs,installed:AtomicBool::new(false) }
         }).collect();
         let proofs = ArcSwapOption::from(Some(Arc::new((self.proof_version(),lattice.judge(&tables)?))));
         let strips:planning::Layout = strips.into_iter().map(|r|(r,OnceLock::new())).collect();
@@ -250,16 +256,16 @@ impl File {
                         page.land(Mutex::new(None), |user| self.resume(push,user,col));
                         continue
                     }
-                    let n = rows.len();
-                    let start = now();
-                    let read = |s|io::bytes(&input.args,s);
-                    let at = Arrived::new(&read,&lattice.ctx,&self.scope);
                     if matches!(goal,Goal::Field(_)) {
                         input.refine(d,col,&rows,&self.scope)?;
                         *self.inputs[col][i].lock() = Some(input);
                         fields.push(Want::Page(col,i,true));
                         continue
                     }
+                    let n = rows.len();
+                    let start = now();
+                    let read = |s|io::bytes(&input.args,s);
+                    let at = Arrived::new(&read,&lattice.ctx,&self.scope);
                     let decoded = lattice.decode_page(input.base,&input.plan,rows,&at)?;
                     let missing = at.missing.take();
                     let Some(decoded) = decoded else {

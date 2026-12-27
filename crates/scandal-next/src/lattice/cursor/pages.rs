@@ -235,7 +235,10 @@ impl Lattice {
                     if !tops.contains_key(&top.0) { tops.insert(top.0,node.field(top.0)?); }
                     parts[i].push(at.reach(&tops[&top.0],rest,field.column_dtype(),Some(&mut zones))?);
                 }
-                cells.extend(zones.into_iter().filter(|(kind,_)| *kind!=Kind::Membership || self.query.conditions.iter().any(|c| c.input.columns.contains(&i) && c.membership().is_some())).map(|(kind,cell)|(i,kind,cell)));
+                let membership = self.query.conditions.iter().any(|c|
+                    c.input.columns.contains(&i) && c.membership().is_some());
+                cells.extend(zones.into_iter().filter(|(kind,_)| *kind!=Kind::Membership || membership)
+                    .map(|(kind,cell)|(i,kind,cell)));
             }
             if !cells.is_empty() { found.push((*start..start+node.rows(),cells)) }
         }
@@ -302,7 +305,7 @@ impl Lattice {
         let bool = DType::Bool(Nullability::NonNullable);
         let index = self.query.columns.len()-1;
         let mut through = 0;
-        let mut gap = |to:u64,through:&mut u64,parts:&mut Vec<_>,found:&mut Found| -> VortexResult<()> {
+        let gap = |to:u64,through:&mut u64,parts:&mut Vec<_>,found:&mut Found| -> VortexResult<()> {
             vortex_ensure!(*through<=to,"unsupported cursor input: deletes below deletes");
             if *through==to { return Ok(()) }
             let none = Zone { min:Some(false.into()),min_exact:true,max_exact:true,upper:Some(InclusiveUpper(false.into())),null_count:Some(0),..Default::default() };

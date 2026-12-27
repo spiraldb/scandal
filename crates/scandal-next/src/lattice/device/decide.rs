@@ -47,17 +47,8 @@ impl File {
             if let Some(index) = self.proof(d,id,&needed) {
                 *self.strip(i).trial.lock() = Some((id,index));
                 fields.push(Want::Proof(i,index));
-            } else {
-                self.require(d,push,fields,i,id,needed);
+                return
             }
-            return
-        }
-        if d.prefix && goal!=Goal::Rank { self.signal(d,push,i,Goal::Rank); return }
-        self.settle(d,push,fields,i,state)
-    }
-
-    pub(super) fn require(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize,id:ConditionId,needed:RowSet) {
-            let (lattice,cols,strip) = (&d.lattice,&self.cols,&self.strip(i).decision);
             let mut need = vec![];
             for &col in &lattice.query.conditions.get(id).input.columns {
                 for j in covering(&cols[col],&strip.rows) {
@@ -69,6 +60,10 @@ impl File {
             for (col,j) in need {
                 cols[col].2[j].require((Some(id),i),|| fields.push(Want::Page(col,j,true)),|u| self.resume(push,u,col));
             }
+            return
+        }
+        if d.prefix && goal!=Goal::Rank { self.signal(d,push,i,Goal::Rank); return }
+        self.settle(d,push,fields,i,state)
     }
 
     fn settle(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize,mut state:parking_lot::MutexGuard<'_,Facts>) {

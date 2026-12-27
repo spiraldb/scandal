@@ -164,7 +164,7 @@ impl Lattice {
         Ok(groups)
     }
 
-    /// The tables at hand, and those of the whole file that some test still needs. None if no row can
+    /// Tables at hand and optional evidence for tests still undecided. None if no row can
     /// pass, which is asked before layouts are read and before any of those tables is.
     pub(in crate::lattice::cursor) fn zone_inputs(&self,rows:u64,found:Found,at:&Arrived<'_>,early:bool) -> VortexResult<Option<(Tables,Cold)>> {
         let (mut tables,mut cold) = (vec![],vec![]);
