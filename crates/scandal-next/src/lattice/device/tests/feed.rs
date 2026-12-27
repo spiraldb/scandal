@@ -1,4 +1,6 @@
 use super::*;
+use crate::plan::{Cell, Evidence};
+use crate::scan::LinkEstimate;
 
 #[test]
 fn only_taken_reads_and_retained_values_cost_memory() {
@@ -380,9 +382,6 @@ fn a_child_dictionary_cannot_describe_its_parent() {
 
 #[test]
 fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
-    use crate::plan::{Cell, Evidence};
-    use crate::scan::LinkEstimate;
-
     for factor in [1, 10, 100] {
         let ends: Vec<_> = (1..=12).collect();
         let column = Arc::try_unwrap(ints(0..12, &ends, 0)).ok().unwrap();
@@ -401,13 +400,20 @@ fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
             &mut ExecutionCtx::new(session.clone()),
         )
         .unwrap();
-        let span = Span { object: 0, offset: 100, len: 1 };
+        let span = Span {
+            object: 0,
+            offset: 100,
+            len: 1,
+        };
         let cell = Cell::read(span, move |_| Ok(Step::Ready(map.clone(), 0)));
         let plan = table(vec![Arc::new(column.with_evidence(Evidence::zones(cell)))]);
         let query = Query {
             rows: None,
-            filter: Some(vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(1i64))
-                .bind(plan.dtype()).unwrap()),
+            filter: Some(
+                vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(1i64))
+                    .bind(plan.dtype())
+                    .unwrap(),
+            ),
             ordered: false,
             wanted: Wanted::All,
             emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
@@ -431,9 +437,11 @@ fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
         offsets.sort_unstable();
         assert_eq!(offsets, [0, 100]);
         for read in first {
-            read.complete(30_000_001, Ok(vec![0].into()));
+            read.complete(1 + LinkEstimate::OBJECT_STORE.latency_ns, Ok(vec![0].into()));
         }
-        let Progress::Output(batch) = advance(&mut worker).unwrap() else { panic!() };
+        let Progress::Output(batch) = advance(&mut worker).unwrap() else {
+            panic!("the map and first page should suffice");
+        };
         assert_eq!(batch.positions(), [0]);
         assert!(matches!(advance(&mut worker), Ok(Progress::Done)));
     }
