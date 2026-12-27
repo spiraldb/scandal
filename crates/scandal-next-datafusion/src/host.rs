@@ -154,11 +154,12 @@ impl Host {
                 tasks.spawn_blocking_on(
                     move || {
                         if let Some(reader) = reader.start() {
+                            let sent = now();
                             let bytes = reader
                                 .work
                                 .span_in(&reader.files().objects)
                                 .and_then(|s| reader.files().read_blocking(s));
-                            reader.complete(bytes);
+                            reader.complete(sent, bytes);
                         }
                     },
                     &runtime,
@@ -167,11 +168,12 @@ impl Host {
                 tasks.spawn_on(
                     async move {
                         if let Some(reader) = reader.start() {
+                            let sent = now();
                             let bytes = match reader.work.span_in(&reader.files().objects) {
                                 Ok(span) => reader.files().read(span).await,
                                 Err(e) => Err(e),
                             };
-                            reader.complete(bytes);
+                            reader.complete(sent, bytes);
                         }
                     },
                     &runtime,
@@ -219,8 +221,8 @@ impl Reader<Read> {
         &self.guard.host.files
     }
 
-    fn complete(mut self, bytes: VortexResult<ByteBuffer>) {
-        self.work.complete(now(), bytes);
+    fn complete(mut self, sent: u64, bytes: VortexResult<ByteBuffer>) {
+        self.work.complete_timed(sent, now, bytes);
         let host = &self.guard.host;
         if let Err(error) = host.keep_reading() {
             host.abort(crate::to_df(error));

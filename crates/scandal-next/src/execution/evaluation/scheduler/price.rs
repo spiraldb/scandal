@@ -34,6 +34,7 @@ impl File {
         let book = program.rates.load();
         let link = d.io.link.estimate();
         let queued = d.outstanding();
+        let request = d.io.traffic.request_ns();
         let tests = &program.query.conditions;
         // A stream pays one exposed wait across its unvisited stretches.
         // A prefix or an explicit selection promises no subsequent visit.
@@ -81,7 +82,9 @@ impl File {
                             } else {
                                 bytes / visits
                             };
-                            owned.push((key, link.cost_ns(share, 0., 0, 0.)));
+                            let setup = if s < input.direct { request * count as f64 } else { request / visits };
+                            work.cpu_ns += setup;
+                            owned.push((key, link.cost_ns(share, 0., 0, setup)));
                         }
                     }
                 }
@@ -113,22 +116,31 @@ impl File {
                     let p = history.p();
                     let mut step = Remaining::default();
                     let mut bought = 0.;
+                    let mut handling = 0.;
                     if !joined {
                         step.cpu_ns = history.cpu;
                         for (addr, cell) in args {
                             if cell.get().is_some() || cell.any_waiter(|_| true) { continue }
                             let bytes = f64::from(addr.span.len);
                             step.bytes += bytes;
+                            step.cpu_ns += request;
                             if input.args.iter().any(|(_, s)| Arc::ptr_eq(s, cell)) {
                                 bought += bytes;
+                                handling += request;
                             }
                         }
                     }
                     let count = 1. + if stream { left as f64 } else { 0. };
                     if matches!(next, Next::Map(_, Some(_))) {
-                        let extra = (Inputs::unread(&input.args) - bought).max(0.);
-                        step.bytes += extra;
-                        bought += extra;
+                        for (addr, cell) in &input.args {
+                            if cell.get().is_some() || cell.any_waiter(|_| true)
+                                || args.iter().any(|(_, s)| Arc::ptr_eq(s, cell)) { continue }
+                            let bytes = f64::from(addr.span.len);
+                            step.bytes += bytes;
+                            step.cpu_ns += request;
+                            bought += bytes;
+                            handling += request;
+                        }
                     }
                     // Overlap buys the first page even on a hit.
                     let (left, wave) = if step.bytes > 0. {
@@ -136,10 +148,12 @@ impl File {
                     } else {
                         (queued, visits)
                     };
+                    let mut rest = work.after(bought);
+                    rest.cpu_ns = (rest.cpu_ns - handling).max(0.);
                     let proof = Proof {
                         step: step.cost(link, queued) / count,
                         p, reject: history.reject(),
-                        residual: per_visit(work.after(bought), link, left, visits, wave),
+                        residual: per_visit(rest, link, left, visits, wave),
                     };
                     let buy = Purchase {
                         id, version, weight: state.0.len() as f64 / width,

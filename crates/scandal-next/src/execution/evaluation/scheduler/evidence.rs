@@ -233,11 +233,12 @@ impl File {
                 let covered = Self::coverage(&page.rows, &live, width);
                 let saved = Inputs::unread(&input.args[..input.direct]) * ((n - covered) as f64 / n as f64);
                 let link = d.io.link.estimate();
+                let (setup, each) = d.program.rates.load().recipe(Goal::Field(key)).unwrap_or_default();
                 let price = link.cost_ns(
                     bytes,
                     f64::from(bytes > 0.),
                     d.after_wave(link),
-                    0.,
+                    setup + each * live.len() as f64 + f64::from(bytes > 0.) * d.io.traffic.request_ns(),
                 );
                 if link.cost_ns(saved, 0., 0, 0.) > price {
                     input.direct = 0;

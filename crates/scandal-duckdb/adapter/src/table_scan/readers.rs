@@ -160,8 +160,9 @@ impl Reading {
         if !self.has_tasks() && self.scan.more_reads() > 0 {
             self.bells.ring_one()
         }
+        let sent = self.file.now();
         let bytes = self.perform(&read);
-        read.complete(self.file.now(), bytes);
+        read.complete_timed(sent, || self.file.now(), bytes);
         true
     }
 
@@ -218,8 +219,9 @@ impl Reader {
                 return;
             };
             NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
+            let sent = reading.file.now();
             let bytes = reading.perform(&read);
-            read.complete(reading.file.now(), bytes);
+            read.complete_timed(sent, || reading.file.now(), bytes);
             reading.keep_reading();
         }));
         if let Err(panic) = result {

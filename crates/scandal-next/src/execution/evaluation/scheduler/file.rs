@@ -593,7 +593,9 @@ impl File {
                     if matches!(goal, Goal::Field(_)) {
                         let mut input = slot.take().unwrap();
                         drop(slot);
+                        let start = now();
                         input.refine(d, col, &rows, &self.scope)?;
+                        seat.2.push((goal, rows.len(), 0, rows.len(), now().saturating_sub(start)));
                         *self.inputs[col][i].lock() = Some(input);
                         fields.push(Want::Page(col, i, true));
                         continue;
