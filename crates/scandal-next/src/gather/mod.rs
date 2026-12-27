@@ -492,8 +492,7 @@ impl Gather {
         let Some(result) = head.output.lock().take() else {
             return Ok(Poll::Pending);
         };
-        self.output_bytes
-            .fetch_add(result.array.nbytes(), Relaxed);
+        self.output_bytes.fetch_add(result.array.nbytes(), Relaxed);
         self.delivered
             .fetch_add(head.positions.len() as u64, Relaxed);
         let retired = q.pop_front();

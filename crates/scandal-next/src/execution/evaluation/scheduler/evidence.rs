@@ -443,10 +443,7 @@ impl File {
 
 impl Inputs {
     /// Entries packed together with the codes are not a separate choice.
-    pub(super) fn entries(
-        &self,
-        d: &Scheduler,
-    ) -> Option<&[io::Arg]> {
+    pub(super) fn entries(&self, d: &Scheduler) -> Option<&[io::Arg]> {
         let entries = &self.args[self.direct..];
         if self.finer.is_some()
             || !matches!(self.plan.shape(), Shape::Dict { .. })
