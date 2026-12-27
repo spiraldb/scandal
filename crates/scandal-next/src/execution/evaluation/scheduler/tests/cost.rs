@@ -20,8 +20,12 @@ fn twenty_conditions() {
     let columns = (0..20).map(|i| {
         let plan = ints(0..1000, &ends, i * 10000);
         if i < 5 {
-            let map = Cell::read(Span { object: 0, offset: (i + 1) * 1_000_000, len: 1_000_000 },
-                |_| unreachable!());
+            // Price all five maps without buying any. Even after sharing
+            // over 1,000 visits they must cost more than the exact plan.
+            let map = Cell::read(
+                Span { object: 0, offset: (i + 1) * u64::from(u32::MAX), len: u32::MAX },
+                |_| unreachable!(),
+            );
             return Arc::new(Arc::try_unwrap(plan).ok().unwrap().with_evidence(Evidence::zones(map)));
         }
         plan

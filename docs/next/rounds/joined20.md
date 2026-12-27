@@ -34,3 +34,37 @@
   Saving it for the next pick turned two cold halves into a permanent
   zero for the buyer. Later exact samples already describe survivors.
   Dropping the forecast brought V-T6 and V-T12 reads down in controls.
+
+## Checks against 7a6273030
+
+One DataFusion count per build at eight workers. The last column counts
+millions of rows passed to predicates, including whole pages and excluding
+reuse of a mask. Bytes are after/before. All ten answer hashes matched.
+
+| Query | Reads | Byte ratio | Evaluated M |
+|---|---:|---:|---:|
+| P-T6 | 369 → 241 | 1.000 | 7.71 → 8.02 |
+| P-T8 | 508 → 305 | 1.000 | 24.75 → 12.74 |
+| P-T9 | 546 → 320 | 1.000 | 29.07 → 13.57 |
+| P-T12 | 535 → 306 | 1.000 | 12.55 → 10.32 |
+| V-T6 | 70 → 60 | 1.000 | 7.85 → 8.39 |
+| V-T8 | 269 → 224 | 1.002 | 21.96 → 14.16 |
+| V-T9 | 267 → 234 | 1.000 | 22.93 → 14.61 |
+| V-T12 | 97 → 92 | 1.000 | 10.49 → 11.14 |
+| V-C21 | 1652 → 1573 | 1.003 | 99.14 → 107.84 |
+| V-C22 | 2893 → 2502 | 0.854 | 115.59 → 117.31 |
+
+DuckDB V-C33 and V-C34 at eight workers, one pair each, 1678 → 1343
+and 1644 → 1346 reads, bytes within 0.1%, matching hashes. The cost
+of extra evaluations on T6, V-T12 and V-C21 against fewer reads
+remains workload dependent. No claim across the interrupted sweeps.
+
+Ohm release, File::pick on 20 conditions and five losing maps. Both
+builds bought the original fixture's maps and panicked. Used the maximum
+span in both so the same 20,000 choices repeat per sample. Thread CPU
+ratio 1.000 (0.962–1.007). To rebuild from this checkout run
+`python3 /mnt/nvme/sn/bench/j15plan/j20hot/fixed`. In that script’s directory,
+`bash ab.sh` runs ab.py on the two instrumented twenty_conditions tests.
+`python3 count.py` and `python3 pt8.py` recorded the predicate counts.
+Targeted tests passed including both contracts, both host modules and
+five generators at 2,000. No full suites or clippy.
