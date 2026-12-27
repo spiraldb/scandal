@@ -12,9 +12,8 @@ use vortex_array::{ArrayRef, IntoArray, arrays::{PrimitiveArray, VarBinViewArray
 
 type Input = Slot<VortexResult<Bytes>, User>;
 // Slot, waiter and entries in the scope, arguments and pending queue.
-const PER_INPUT: usize = size_of::<Input>() + size_of::<User>()
+pub(super) const PER_INPUT: usize = size_of::<Input>() + size_of::<User>()
     + size_of::<[(Address, Weak<Input>); 3]>();
-pub(super) const PER_LANE: usize = size_of::<Hit>() + PER_INPUT + size_of::<Piece>();
 
 #[derive(Clone, Copy)]
 pub(super) struct Hit {
@@ -110,6 +109,7 @@ impl Block {
             "unbound object in gather"
         );
         let _registration = g.storage(missing.len() * size_of::<[(Address, Arc<Input>); 2]>());
+        g.inputs.fetch_add(missing.len() as u64, Relaxed);
         work.storage.push(g.storage(missing.len() * PER_INPUT));
         let inputs = work.scope.keyed(missing).0;
         work.args.extend(inputs.iter().cloned());
@@ -210,6 +210,7 @@ impl Work {
             _ => array,
         };
         let (_, backing) = backing::retain(memory.empty(), &array, &backing, &self.args);
+        g.packed.fetch_add(array.nbytes() as u64, Relaxed);
         let value = (array, Arc::new(backing));
         vortex_ensure!(value.0.len() as u64 == selected.len(), "wrong gather result length");
         // Keep the subscribers in announcement order. The selection

@@ -44,6 +44,8 @@ pub struct Gather {
     failure: Mutex<Option<VortexError>>,
     delivered: AtomicU64,
     decoded: AtomicU64,
+    packed: AtomicU64,
+    inputs: AtomicU64,
 }
 
 impl Drop for Gather {
@@ -94,7 +96,7 @@ impl Gather {
                 ended: false.into(),
                 failure: Mutex::default(),
                 delivered: 0.into(),
-                decoded: 0.into(),
+                decoded: 0.into(), packed: 0.into(), inputs: 0.into(),
             }
         }))
     }
@@ -146,10 +148,20 @@ impl Gather {
         // Output reservation plus ordinal indices, sorted selection, ranks
         // and take indices. Block-specific storage is paid at construction.
         let marks = width + self.columns.len() * size_of::<[u64; 4]>();
-        let estimate = marks + width + width + self.columns.len() * block::PER_LANE;
-        // Start with the head and enough individual lanes to fill the
-        // host's read seats. Only consumer progress buys a longer lead.
-        let mut lead = head.positions.len().saturating_add(self.depth.max(self.delivered.load(Relaxed) as usize));
+        // At a drained prefix we know both the size of its packed rows
+        // and how many physical inputs survived grouping. Budget the
+        // next prefix for indices, packed values, copies and subscriptions.
+        let done = self.delivered.load(Relaxed) as usize;
+        let packed = self.packed.load(Relaxed) as usize;
+        let inputs = self.inputs.load(Relaxed) as usize;
+        let values = packed.div_ceil(done.max(1)).max(width);
+        let slots = (inputs * block::PER_INPUT).div_ceil(done.max(1));
+        let estimate = marks + values + values + self.columns.len() * size_of::<Hit>() + slots;
+        // Repeating a sparse decode costs the bytes behind its views
+        // again. Allow that many bytes of extra lead, bounded by credit.
+        // With no history only fill the host's read seats past the head.
+        let waste = (self.decoded() as usize).saturating_sub(packed);
+        let mut lead = head.positions.len().saturating_add(self.depth.max(done + waste / estimate));
         // Prefer sharing a decode among known subscribers to holding
         // reproducible bytes for an unannounced one.
         let mut rows = 0;
