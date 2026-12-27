@@ -8,7 +8,7 @@ use scandal_next_core::work::Slot;
 use scandal::kernel::RowSet;
 use std::sync::atomic::AtomicUsize;
 use vortex_array::dtype::FieldMask;
-use vortex_array::{ArrayRef, IntoArray, arrays::VarBinViewArray};
+use vortex_array::{ArrayRef, IntoArray, arrays::{PrimitiveArray, VarBinViewArray}};
 
 type Input = Slot<VortexResult<Bytes>, User>;
 // Slot, waiter and entries in the scope, arguments and pending queue.
@@ -199,17 +199,17 @@ impl Work {
         g.make_room(array.nbytes() as usize);
         let memory = &g.io.memory;
         let (_, backing) = backing::retain(memory.empty(), &array, &[], &self.args);
-        let (array, backing) = if matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-            let mut ctx = g.ctx.clone();
-            // Normal compaction can slice a single contiguous value,
-            // keeping its entire page alive through the last batch.
-            let compact = array.execute::<VarBinViewArray>(&mut ctx)?
-                .compact_with_threshold(f64::INFINITY, &mut ctx)?.into_array();
-            let (_, paid) = backing::retain(memory.empty(), &compact, &backing, &self.args);
-            (compact, paid)
-        } else {
-            (array, backing)
+        // Resolve dictionary references before keeping even one lane.
+        // Normal string compaction can still slice a contiguous value
+        // and keep its entire page alive through the last batch.
+        let mut ctx = g.ctx.clone();
+        let array = match array.dtype() {
+            DType::Utf8(_) | DType::Binary(_) => array.execute::<VarBinViewArray>(&mut ctx)?
+                .compact_with_threshold(f64::INFINITY, &mut ctx)?.into_array(),
+            DType::Primitive(..) => array.execute::<PrimitiveArray>(&mut ctx)?.into_array(),
+            _ => array,
         };
+        let (_, backing) = backing::retain(memory.empty(), &array, &backing, &self.args);
         let value = (array, Arc::new(backing));
         vortex_ensure!(value.0.len() as u64 == selected.len(), "wrong gather result length");
         // Keep the subscribers in announcement order. The selection
