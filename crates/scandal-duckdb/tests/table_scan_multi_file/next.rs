@@ -340,7 +340,7 @@ fn next_computed_and_unnested_slots_match_native() -> VortexResult<()> {
             ["Unnest: xs", "Unnest Element Filters"],
         ),
         (
-            "SELECT id::BIGINT FROM @",
+            "SELECT id::BIGINT FROM @ ORDER BY 1",
             ["SELECT projections", "id: cast"],
         ),
     ] {
