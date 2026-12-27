@@ -151,7 +151,7 @@ fn shares_match_the_first_engine() {
 }
 
 #[test]
-fn lists_match_the_first_engine() {
+fn lists_match_source() {
     let groups = sample_of(&[13, 7]);
     let data = write(&groups, &[]);
     let session = scandal::session::new_scan_session();

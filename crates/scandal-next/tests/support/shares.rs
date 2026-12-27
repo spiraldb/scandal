@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use scandal::kernel::RowSet;
 use scandal::plan::{Emit, FieldOrdinal, FieldPath, UnnestNullHandling, UnnestSpec};
-use vortex_array::dtype::{DType, StructFields, Nullability::NonNullable};
+use vortex_array::dtype::{Nullability::NonNullable};
 use scandal_next::fields::Path;
-use scandal_next::plan::{Children, ColumnPlan, Object, Plan};
+use scandal_next::plan::{Object, Plan};
 use scandal_next::scan::{Config, Engine, Progress, Query, Scan, Wanted};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -95,10 +95,22 @@ pub fn file<T: AsRef<[u8]>>(bytes: T) -> [(Object, T); 1] {
 #[allow(dead_code)]
 pub fn lists(plan: Arc<Plan>, bytes: impl AsRef<[u8]>, session: &VortexSession, name: &'static str, source: vortex_array::ArrayRef) {
     let files = file(bytes);
-    // The first engine takes a decoded list leaf. It cannot open split offsets and elements.
-    let dtype = DType::Struct(StructFields::new([name].into(),vec![source.dtype().clone()]),NonNullable);
-    let first = Arc::new(Plan::group(source.len() as u64,dtype,Children::resident(vec![ColumnPlan::resident(source)])).unwrap());
-    let [first, cursor] = [(Engine::Present,first),(Engine::Cursor,plan)].map(|(engine,plan)| {
+    let mut ctx = session.create_execution_ctx();
+    let mut expected = [vec![], vec![], vec![]];
+    for i in 0..source.len() {
+        let list = source.execute_scalar(i, &mut ctx).unwrap();
+        let items = list.as_list().elements().unwrap_or_default();
+        let mut push = |q: usize, value| {
+            expected[q].push(vec![value]);
+        };
+        push(0, list);
+        if items.is_empty() { push(1, Scalar::null(source.dtype().as_list_element_opt().unwrap().as_nullable())) }
+        for item in items {
+            push(1, item.clone());
+            if !item.is_null() { push(2, item) }
+        }
+    }
+    let cursor = {
         let dtype = plan.dtype();
         let path = FieldPath::from_name(name);
         let nulls = UnnestNullHandling::PreserveNullsAndEmpty;
@@ -109,10 +121,13 @@ pub fn lists(plan: Arc<Plan>, bytes: impl AsRef<[u8]>, session: &VortexSession, 
         let whole = Emit::Project(pack([("items", col(name))], NonNullable).bind(dtype).unwrap());
         [whole, Emit::unnest(expand.clone()), Emit::unnest(expand.with_element_filter(is_not_null(root()).bind(&element).unwrap()))].map(|emit| {
             let query = Query { rows: None, filter: None, emit, ordered: true, wanted: Wanted::All };
-            execute(engine, plan.clone(), &files, session, query, 1)
+            execute(Engine::Cursor, plan.clone(), &files, session, query, 1)
         })
-    });
-    for (i, (a,b)) in first.iter().zip(&cursor).enumerate() {
-        assert!(a == b, "list query {i}, {} rows on first engine, {} on cursor", a.0.len(), b.0.len());
+    };
+    for (i, (rows, places)) in cursor.into_iter().enumerate() {
+        assert_eq!(rows, expected[i], "list query {i}");
+        // Only row-preserving projections carry source addresses.
+        let addresses = if i == 0 { RowSet::from_range(0..source.len() as u64) } else { RowSet::empty() };
+        assert_eq!(places, addresses, "list query {i}");
     }
 }
