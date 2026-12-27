@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::AcqRel;
 
 use super::{Read, Scan};
-use crate::sync::AtomicUsize;
+#[cfg(all(loom, feature = "loom"))]
+use loom::sync::atomic::AtomicUsize;
+#[cfg(not(all(loom, feature = "loom")))]
+use std::sync::atomic::AtomicUsize;
 
 /// One per scan. The host schedules each returned reader on its own executor.
 #[derive(Default)]

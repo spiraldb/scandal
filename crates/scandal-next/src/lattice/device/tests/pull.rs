@@ -47,7 +47,6 @@ fn paged(files: u64, pages: u64, wanted: Wanted, config: Config) -> scan::Scan {
         emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
     };
     let config = Config {
-        engine: scan::Engine::Cursor,
         objects: vec![Object {
             name: vec![1],
             revision: vec![],
@@ -83,7 +82,7 @@ fn bytes(read: &scan::Read) -> ByteBuffer {
 fn finish(scan: &scan::Scan, worker: &mut scan::Worker) -> VortexResult<Vec<u64>> {
     let mut rows = vec![];
     for _ in 0..10_000 {
-        match worker.step(|| 9, 0)? {
+        match worker.step(|| 9)? {
             Progress::Output(batch) => rows.extend(batch.positions()),
             Progress::Done => {
                 rows.sort_unstable();
@@ -243,7 +242,7 @@ fn the_reads_under_way_follow_the_count_up_and_down() {
             assert!(under_way.len() <= limit);
             seen.insert(under_way.len());
             let before = rises.load(Relaxed);
-            let idle = match worker.step(|| turn, 0).unwrap() {
+            let idle = match worker.step(|| turn).unwrap() {
                 Progress::Output(batch) => {
                     rows += batch.rows.len();
                     false
@@ -299,7 +298,7 @@ fn askers_that_leave_are_called_back() {
                 let (rows, done) = (&rows, &done);
                 scope.spawn(move || {
                     loop {
-                        match worker.step(|| 1, 0).unwrap() {
+                        match worker.step(|| 1).unwrap() {
                             Progress::Output(batch) => {
                                 rows.fetch_add(batch.rows.len() as usize, Relaxed);
                             }
@@ -354,10 +353,7 @@ fn interior_empty_chunk_is_neither_a_user_nor_an_arrival() {
             ordered: true,
             wanted: Wanted::All,
         },
-        Config {
-            engine: scan::Engine::Cursor,
-            ..config()
-        },
+        Config { ..config() },
     )
     .unwrap();
     assert_eq!(finish(&scan, &mut scan.worker()).unwrap(), [0, 1, 2, 3]);
@@ -382,10 +378,7 @@ fn rank_releases_unpulled_and_in_flight_wants_in_the_same_file() {
                 ordered: true,
                 wanted: Wanted::First(3),
             },
-            Config {
-                engine: scan::Engine::Cursor,
-                ..config()
-            },
+            Config { ..config() },
         )
         .unwrap();
         let mut worker = scan.worker();
@@ -485,10 +478,7 @@ fn adjacent_spans_of_one_revision_join_across_local_ordinals() {
             ordered: true,
             wanted: Wanted::All,
         },
-        Config {
-            engine: scan::Engine::Cursor,
-            ..config()
-        },
+        Config { ..config() },
     )
     .unwrap();
     let mut worker = scan.worker();
@@ -537,7 +527,6 @@ fn staggering_projection_pages_does_not_make_every_neighbour_urgent() {
             .unwrap(),
         );
         let config = Config {
-            engine: scan::Engine::Cursor,
             memory: 1,
             workers: 128,
             reads: 128,
@@ -554,7 +543,7 @@ fn staggering_projection_pages_does_not_make_every_neighbour_urgent() {
         let scan = scan::Scan::open(plan, q, config).unwrap();
         let mut w = scan.worker();
         for _ in 0..500 {
-            if matches!(w.step(|| 0, 0).unwrap(), Progress::Idle) {
+            if matches!(w.step(|| 0).unwrap(), Progress::Idle) {
                 break;
             }
         }
@@ -605,7 +594,6 @@ fn direct(bank: &Arc<Memory>, bell: Arc<AtomicUsize>) -> scan::Scan {
             wanted: Wanted::All,
         },
         Config {
-            engine: scan::Engine::Cursor,
             bank: Some(bank.clone()),
             reader: Arc::new(move || {
                 bell.fetch_add(1, Relaxed);
@@ -702,7 +690,6 @@ fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
                 wanted: Wanted::All,
             },
             Config {
-                engine: scan::Engine::Cursor,
                 memory: limit,
                 ..config()
             },
@@ -713,7 +700,7 @@ fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
         scan.next_read(1).unwrap().complete(2, Ok(vec![0].into()));
         let tick = AtomicU64::new(2);
         while matches!(
-            worker.step(|| tick.fetch_add(10, Relaxed), 0).unwrap(),
+            worker.step(|| tick.fetch_add(10, Relaxed)).unwrap(),
             Progress::Continue
         ) {}
         let active = reads(&scan);
@@ -765,7 +752,6 @@ fn the_queue_keeps_a_sliced_allocation_until_the_last_handoff() {
             wanted: Wanted::All,
         },
         Config {
-            engine: scan::Engine::Cursor,
             batch_rows: 1,
             bank: Some(bank.clone()),
             ..config()
@@ -790,58 +776,109 @@ fn the_queue_keeps_a_sliced_allocation_until_the_last_handoff() {
 
 #[test]
 fn a_taken_read_moves_bytes_from_queue_to_flight() {
-    let scan=paged(1,1,Wanted::All,config());
-    let mut worker=scan.worker();
-    assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
-    assert_eq!(scan.stats().queued_bytes,1);
-    let read=scan.next_read(1).unwrap();
-    let s=scan.stats();
-    assert_eq!((s.queued_bytes,s.unread_bytes,s.reads),(0,1,1));
+    let scan = paged(1, 1, Wanted::All, config());
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    assert_eq!(scan.stats().queued_bytes, 1);
+    let read = scan.next_read(1).unwrap();
+    let s = scan.stats();
+    assert_eq!((s.queued_bytes, s.bytes_in_flight, s.reads), (0, 1, 1));
     drop(read);
-    assert_eq!(scan.stats().queued_bytes,1);
-    assert_eq!(finish(&scan,&mut worker).unwrap(),[0]);
-    let s=scan.stats();
-    assert_eq!((s.unread_bytes,s.reads,s.bytes_read),(0,2,2));
-    assert!(s.link_bytes_per_s>0);
+    assert_eq!(scan.stats().queued_bytes, 1);
+    assert_eq!(finish(&scan, &mut worker).unwrap(), [0]);
+    let s = scan.stats();
+    assert_eq!((s.bytes_in_flight, s.reads, s.bytes_read), (0, 2, 2));
+    assert!(s.link_bytes_per_s > 0);
 }
 
 #[test]
 fn an_unopened_file_constructs_only_the_dense_prefix() {
-    let root=table(vec![ints([1],&[1],0)]).dtype().clone();
-    let groups=Plan::groups(root.clone(),[2,4].into(),|i|{
-        assert_eq!(i,0,"unneeded group");
-        Ok((Children::resident(vec![ints([1,2],&[2],0)]),vec![]))
-    }).unwrap();
-    let file=Plan::unopened(4,root,crate::plan::Cell::ready(Arc::new(groups)));
-    let ask=Ask{engine:scan::Engine::Cursor,workers:1,plan:Arc::new(file),filter:None,wanted:Wanted::First(1),rows:None,emit:None};
-    assert_eq!(ask.positions().unwrap(),[0]);
+    let root = table(vec![ints([1], &[1], 0)]).dtype().clone();
+    let groups = Plan::groups(root.clone(), [2, 4].into(), |i| {
+        assert_eq!(i, 0, "unneeded group");
+        Ok((Children::resident(vec![ints([1, 2], &[2], 0)]), vec![]))
+    })
+    .unwrap();
+    let file = Plan::unopened(4, root, crate::plan::Cell::ready(Arc::new(groups)));
+    let ask = Ask {
+        workers: 1,
+        plan: Arc::new(file),
+        filter: None,
+        wanted: Wanted::First(1),
+        rows: None,
+        emit: None,
+    };
+    assert_eq!(ask.positions().unwrap(), [0]);
 }
 
 #[test]
 fn a_continuation_cannot_require_its_own_cell() {
-    let root=table(vec![ints([1],&[1],0)]).dtype().clone();
-    let owner=Arc::new(OnceLock::<crate::plan::Cell<Arc<Plan>>>::new());
-    let weak=Arc::downgrade(&owner);
-    let cell=crate::plan::Cell::read(None::<crate::plan::Cell<Arc<Plan>>>,move |_|{
+    let root = table(vec![ints([1], &[1], 0)]).dtype().clone();
+    let owner = Arc::new(OnceLock::<crate::plan::Cell<Arc<Plan>>>::new());
+    let weak = Arc::downgrade(&owner);
+    let cell = crate::plan::Cell::read(None::<crate::plan::Cell<Arc<Plan>>>, move |_| {
         Ok(Step::More(weak.upgrade().unwrap().get().unwrap().clone()))
     });
     owner.set(cell.clone()).ok().unwrap();
-    let ask=Ask{engine:scan::Engine::Cursor,workers:1,plan:Arc::new(Plan::unopened(1,root,cell)),filter:None,wanted:Wanted::All,rows:None,emit:None};
+    let ask = Ask {
+        workers: 1,
+        plan: Arc::new(Plan::unopened(1, root, cell)),
+        filter: None,
+        wanted: Wanted::All,
+        rows: None,
+        emit: None,
+    };
     assert!(ask.positions().unwrap_err().contains("cyclic"));
 }
 
 #[test]
 fn sparse_test_values_shrink_while_payload_waits() {
-    let plan=table(vec![ints(0..1024,&[1024],0),ints(0..1024,&[1024],500)]);
-    let query=Query{rows:None,filter:Some(vortex_expr::lt(vortex_expr::col("a"),vortex_expr::lit(2i64)).bind(plan.dtype()).unwrap()),
-        wanted:Wanted::All,ordered:true,emit:Path::project(plan.dtype(),vec![FieldOrdinal(0).into(),FieldOrdinal(1).into()]).unwrap()};
-    let scan=scan::Scan::open(plan,query,Config{engine:scan::Engine::Cursor,objects:vec![Object{name:vec![1],revision:vec![]}],..config()}).unwrap();
-    let mut worker=scan.worker();
-    assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
-    let test=scan.next_read(0).unwrap();
-    assert_eq!(test.span().offset,0);
-    test.complete(1,Ok(vec![0].into()));
-    assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
-    assert!(scan.drawn()<1024*8,"kept the dense test page");
-    assert_eq!(finish(&scan,&mut worker).unwrap(),[0,1]);
+    let plan = table(vec![ints(0..1024, &[1024], 0), ints(0..1024, &[1024], 500)]);
+    let query = Query {
+        rows: None,
+        filter: Some(
+            vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(2i64))
+                .bind(plan.dtype())
+                .unwrap(),
+        ),
+        wanted: Wanted::All,
+        ordered: true,
+        emit: Path::project(
+            plan.dtype(),
+            vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+        )
+        .unwrap(),
+    };
+    let scan = scan::Scan::open(
+        plan,
+        query,
+        Config {
+            objects: vec![Object {
+                name: vec![1],
+                revision: vec![],
+            }],
+            ..config()
+        },
+    )
+    .unwrap();
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let test = scan.next_read(0).unwrap();
+    assert_eq!(test.span().offset, 0);
+    test.complete(1, Ok(vec![0].into()));
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    assert!(scan.drawn() < 1024 * 8, "kept the dense test page");
+    assert_eq!(finish(&scan, &mut worker).unwrap(), [0, 1]);
+}
+
+#[test]
+fn a_panicking_clock_ends_the_scan() {
+    let scan = paged(1, 2, Wanted::All, config());
+    let mut worker = scan.worker();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        worker.step(|| panic!("clock"))
+    }));
+    assert!(panic.is_err());
+    assert!(worker.step(|| 1).is_err());
+    assert!(scan.next_read(2).is_none());
 }

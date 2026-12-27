@@ -253,7 +253,7 @@ fn scan(
     let (mut rows, mut reads, mut bytes) = (vec![], 0, 0);
     let mut worker = scan.worker();
     loop {
-        match worker.step(|| 0, 0)? {
+        match worker.step(|| 0)? {
             Progress::Idle => {
                 while let Some(read) = scan.next_read(0) {
                     let s = read.span();
@@ -301,7 +301,6 @@ fn scan(
                 }
             }
             Progress::Continue => {}
-            Progress::Reads(_) => unreachable!("step asked for no reads"),
             Progress::Done => break,
         }
     }

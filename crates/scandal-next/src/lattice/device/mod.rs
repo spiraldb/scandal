@@ -6,7 +6,6 @@ use planning::overlaps;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     Frontier,
-    Read,
     Cpu,
 }
 
@@ -35,17 +34,6 @@ pub(crate) struct Outside {
 }
 
 impl Outside {
-    pub fn pull(&self, driver: &mut Driver, now: u64, idle: bool) -> Option<Flight> {
-        let root = self.root.load();
-        let d = root.as_deref()?.as_ref().ok()?;
-        if !idle && d.wants.count.load(Acquire) != 0 && d.stay(driver.last, Role::Read) {
-            return None;
-        }
-        let flight = d.next_read(now)?;
-        driver.last = Some(Role::Read);
-        Some(flight)
-    }
-
     pub fn next_read(&self, now: u64) -> Option<Flight> {
         self.root.load().as_deref()?.as_ref().ok()?.next_read(now)
     }
@@ -76,12 +64,17 @@ impl Outside {
         });
     }
     pub fn stats(&self) -> Stats {
-        let link=self.link.estimate();
-        let active=self.root.load();
-        let queued_bytes=active.as_deref().and_then(|r|r.as_ref().ok()).map_or(0,|d|d.wants.bytes.load(Acquire) as usize);
+        let link = self.link.estimate();
+        let active = self.root.load();
+        let queued_bytes = active
+            .as_deref()
+            .and_then(|r| r.as_ref().ok())
+            .map_or(0, |d| d.wants.bytes.load(Acquire) as usize);
         Stats {
-            link_bytes_per_s:link.bytes_per_s,link_latency_ns:link.latency_ns,
-            queued_bytes,ready:self.scan.stock(),
+            link_bytes_per_s: link.bytes_per_s,
+            link_latency_ns: link.latency_ns,
+            queued_bytes,
+            ready: self.scan.stock(),
             peak_bytes: self.bank.peak(),
             debt_bytes: self.bank.debt(),
             ..self.records.snapshot()
@@ -123,6 +116,7 @@ type Scan = Cursor<Op, Seat, Engine>;
 type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 
+#[cfg(test)]
 pub(crate) type Drive = dyn FnMut(&dyn Fn() -> u64) -> VortexResult<Progress> + Send;
 
 mod file;
@@ -201,7 +195,7 @@ impl Lattice {
         // The host's objects, under those that the table lists. A host that starts reads itself
         // knows an object by its number, as the format does.
         let mut scope = Scope::default();
-        scope.resident=config.resident;
+        scope.resident = config.resident;
         scope.names.add((0..).zip(config.objects));
         let mut catalog = crate::condition::Facts::default();
         let groups = lattice.enter(ordered, scope, &mut catalog)?;
@@ -290,7 +284,7 @@ impl Lattice {
             notify,
             reads: config.reads.max(1),
             grown,
-            link:link.clone(),
+            link: link.clone(),
             ask: Ask::new(move || reader()),
             spent: Default::default(),
             landed: Default::default(),
@@ -449,7 +443,7 @@ impl Device {
     // An empty take always retries without the preference.
     fn stay(&self, last: Option<Role>, next: Role) -> bool {
         let Some(last) = last else { return false };
-        if last == next || last == Role::Read || self.workers == 1 {
+        if last == next || self.workers == 1 {
             return false;
         }
         let stock = self.scan.stock();
@@ -463,11 +457,7 @@ impl Device {
         let delay = self.link.mean_ns().saturating_add(moving);
         match last {
             Role::Cpu if stock != 0 => {
-                let incoming = if next == Role::Read {
-                    flights
-                } else {
-                    flights.saturating_add(draining(queued, read))
-                };
+                let incoming = flights.saturating_add(draining(queued, read));
                 ready.saturating_add(incoming) >= delay
             }
             Role::Frontier => {
@@ -623,7 +613,7 @@ impl Device {
                         .push((start, (op == Goal::Describe).then_some(g), gate));
                     self.scan.nudge();
                 };
-                if matches!(goal,Goal::Describe|Goal::Statistics) {
+                if matches!(goal, Goal::Describe | Goal::Statistics) {
                     return self.describe(g, &expose, after);
                 }
                 let Some(file) = self.active[g].load_full() else {

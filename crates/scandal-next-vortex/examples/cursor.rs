@@ -14,9 +14,9 @@ use arrow_array::Array;
 use rustix::time::{ClockId, clock_gettime};
 use scandal::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::fields::Path;
-use scandal_next::lattice::{Lattice, Object};
 use scandal_next::plan::Shape;
-use scandal_next::plan::{Plan, Span};
+use scandal_next::plan::{Object, Plan};
+use scandal_next::scan::{Config, Scan};
 use scandal_next::scan::{Progress, Query, Wanted};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -89,7 +89,9 @@ fn answer(arrays: Vec<ArrayRef>, req: &AggRequest, session: &VortexSession) -> S
     reason = "Preserve poison detection in the threaded test harness."
 )]
 fn measure(
-    l: Lattice,
+    plan: Arc<Plan>,
+    query: Query,
+    mut config: Config,
     bytes: Vec<ByteBuffer>,
     workers: usize,
     check: bool,
@@ -107,6 +109,17 @@ fn measure(
     };
     let reads = Arc::new(AtomicU64::new(0));
     let volume = Arc::new(AtomicU64::new(0));
+    config.workers = workers;
+    config.ring = Some(Arc::new(wake));
+    if wide {
+        config.reads = 128;
+    }
+    config.objects = (0..bytes.len())
+        .map(|i| Object {
+            name: i.to_le_bytes().to_vec(),
+            revision: vec![0],
+        })
+        .collect();
     let fetch = {
         let (reads, volume) = (Arc::clone(&reads), Arc::clone(&volume));
         move |object: usize, start: usize, len: usize| {
@@ -134,22 +147,14 @@ fn measure(
     let mut idle = 0;
     let setup = now();
     let setup_cpu = cpu();
-    let mut driver = l
-        .drive_cursors(
-            workers,
-            wake,
-            move |s: Span| fetch(s.object as usize, s.offset as usize, s.len as usize),
-            wide.then_some((1 << 30, 128)),
-        )
-        .unwrap();
-    driver.reverse();
+    let scan = Scan::open(plan, query, config).unwrap();
     let setup = now() - setup;
     let setup_cpu = cpu() - setup_cpu;
     let (start, before) = thread::scope(|scope| {
         let mut joins = vec![];
         for seat in 0..workers {
             let (bells, barrier) = (&bells, &barrier);
-            let mut drive = driver.pop().unwrap();
+            let (mut worker, scan, fetch) = (scan.worker(), &scan, &fetch);
             let deliver = &deliver;
             joins.push(scope.spawn(move || {
                 let mut local = vec![];
@@ -163,7 +168,15 @@ fn measure(
                     if check && seed.hash_one(count).is_multiple_of(3) {
                         thread::yield_now()
                     }
-                    match drive(&now).unwrap() {
+                    let progress = worker.step(now).unwrap();
+                    while let Some(read) = scan.next_read(now()) {
+                        let s = read.span();
+                        read.complete(
+                            now(),
+                            Ok(fetch(s.object as usize, s.offset as usize, s.len as usize)),
+                        );
+                    }
+                    match progress {
                         Progress::Output(b) => {
                             if wide {
                                 deliver(b.start, b.array)
@@ -179,7 +192,6 @@ fn measure(
                             thread::park();
                             parked += now() - start;
                         }
-                        Progress::Reads(_) => unreachable!(),
                     }
                 }
                 (local, count, parked)
@@ -198,7 +210,7 @@ fn measure(
         (start, before)
     });
     let (elapsed, cost) = {
-        drop(driver);
+        drop(scan);
         (now() - start + setup, cpu() - before + setup_cpu)
     };
     println!(
@@ -265,14 +277,17 @@ fn q2(session: &VortexSession) -> Expression {
     let keys = |table: &str, field: &str, filter: Expression| {
         let (plan, bytes) = open(&format!("{SF1}/{table}.vortex"), session);
         let query = project(&plan, &[field], filter);
-        let mut l = Lattice::new(plan, query, session.clone()).unwrap();
-        l.sources.push(Object {
-            name: vec![0],
-            revision: vec![0],
-        });
         let mut ctx = ExecutionCtx::new(session.clone());
         let mut values = vec![];
-        for batch in measure(l, vec![bytes], 1, false, false) {
+        for batch in measure(
+            plan,
+            query,
+            Config::new(session.clone()),
+            vec![bytes],
+            1,
+            false,
+            false,
+        ) {
             let batch = batch.execute::<StructArray>(&mut ctx).unwrap();
             let a = batch.unmasked_field(0);
             for i in 0..a.len() {
@@ -426,17 +441,19 @@ fn main() {
                 (q, Some(r))
             }
         };
-        let mut l = Lattice::new(Arc::clone(&plan), query, session.clone()).unwrap();
-        l.sources = (0..bytes.len())
-            .map(|i| Object {
-                name: vec![i as u8],
-                revision: vec![0],
-            })
-            .collect();
+        let mut config = Config::new(session.clone());
         if check {
-            l.batch = [u64::MAX, 8191, 3001][round]
+            config.batch_rows = [usize::MAX, 8191, 3001][round]
         }
-        let arrays = measure(l, bytes.clone(), workers, check, wide);
+        let arrays = measure(
+            plan.clone(),
+            query,
+            config,
+            bytes.clone(),
+            workers,
+            check,
+            wide,
+        );
         if wide {
             if check {
                 if reference.is_empty() {

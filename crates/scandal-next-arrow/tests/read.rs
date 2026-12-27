@@ -36,7 +36,7 @@ use scandal::plan::AggRequest;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Directory, Span};
-use scandal_next::scan::{Config, LinkEstimate, Lookahead, Progress, Query, Scan, Stats, Wanted};
+use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Stats, Wanted};
 use scandal_next_arrow::open;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
@@ -114,12 +114,11 @@ fn drive(
     };
     let config = Config {
         memory: 1 << 24,
-        lookahead: Lookahead::Adaptive,
         link: LinkEstimate {
             latency_ns: tick,
             ..LinkEstimate::LOCAL_DISK
         },
-        engine: scandal_next::scan::Engine::Cursor,
+
         objects: (0..8u8)
             .map(|i| scandal_next::plan::Object {
                 name: vec![i],
@@ -137,7 +136,21 @@ fn drive(
     let mut out = vec![];
     let mut spans = vec![];
     for _ in 0..10000 {
-        match worker.step(clock, 100).unwrap() {
+        let action = worker.step(clock).unwrap();
+        if matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(clock())
+        {
+            let s = read.span();
+            assert_eq!(s.object, 7);
+            spans.push(s);
+            let at = s.offset as usize;
+            read.complete(
+                clock(),
+                Ok(ByteBuffer::copy_from(&file[at..at + s.len as usize])),
+            );
+            continue;
+        }
+        match action {
             Progress::Output(batch) => {
                 let array = batch.array.execute_arrow(None, &mut ctx).unwrap();
                 out.push(RecordBatch::from(
@@ -151,19 +164,6 @@ fn drive(
             Progress::Continue => {}
             Progress::Done => return (out, spans, scan.stats()),
             Progress::Idle => panic!("stalled with no reads in flight"),
-            Progress::Reads(reads) => {
-                assert!(!reads.is_empty());
-                for read in reads {
-                    let s = read.span();
-                    assert_eq!(s.object, 7);
-                    spans.push(s);
-                    let at = s.offset as usize;
-                    read.complete(
-                        clock(),
-                        Ok(ByteBuffer::copy_from(&file[at..at + s.len as usize])),
-                    );
-                }
-            }
         }
     }
     panic!("scan did not finish")
@@ -478,7 +478,7 @@ fn all_null_filter_skips_payload() {
         Some(is_not_null(col("i"))),
     );
     assert!(out.is_empty());
-    assert_eq!(stats.leaves_opened, 0);
+    assert_eq!(stats.pages_decoded, 0);
 }
 
 #[test]

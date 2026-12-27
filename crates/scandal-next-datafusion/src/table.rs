@@ -17,7 +17,6 @@ use scandal_datafusion::{
 };
 use scandal_next::condition::ZoneTable;
 use scandal_next::plan::{Cell, Directory, Plan};
-use scandal_next::scan::Engine;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
@@ -27,7 +26,7 @@ use crate::to_df;
 
 /// A table over Parquet or Vortex files of one type.
 #[derive(Clone)]
-pub struct NextTable(pub(crate) Arc<Inner>, bool, Option<Engine>);
+pub struct NextTable(pub(crate) Arc<Inner>, bool);
 
 pub(crate) struct Inner {
     pub files: Arc<Files>,
@@ -111,7 +110,6 @@ impl NextTable {
                 zones,
             }),
             true,
-            None,
         ))
     }
 
@@ -123,17 +121,6 @@ impl NextTable {
 
     pub(crate) fn projection_pushdown(&self) -> bool {
         self.1
-    }
-
-    /// The engine that runs the scans of this table, for comparing the two in one process. It goes
-    /// with the switch.
-    pub fn with_engine(mut self, engine: Engine) -> Self {
-        self.2 = Some(engine);
-        self
-    }
-
-    pub(crate) fn engine(&self) -> Option<Engine> {
-        self.2
     }
 
     pub fn files(&self) -> &Files {
@@ -207,7 +194,7 @@ impl TableProvider for NextTable {
             || (0..self.0.schema.fields().len()).collect(),
             <[usize]>::to_vec,
         );
-        let partitions = NextExec::useful_partitions(self, state.config().target_partitions());
+        let partitions = state.config().target_partitions();
         Ok(Arc::new(NextExec::try_new(
             self.clone(),
             projection,

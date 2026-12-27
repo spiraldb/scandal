@@ -31,8 +31,6 @@ mod table;
 #[cfg(test)]
 mod tests;
 #[doc(hidden)]
-pub mod trace;
-
 pub use exec::NextExec;
 pub use files::{Files, Format};
 pub use table::NextTable;

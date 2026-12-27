@@ -1,7 +1,7 @@
 //! What a host sees of a scan: the query it asks, what it gives the scan to work with, and what
-//! comes back. Either engine is behind it, chosen in [`Scan::open`] and nowhere else.
-
-use std::sync::{Arc, OnceLock};
+//! comes back.
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Arc, Weak};
 
 use scandal::kernel::RowSet;
 use scandal::plan::Emit;
@@ -11,19 +11,12 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult};
 use vortex_session::VortexSession;
 
-use super::{Present, PresentWorker};
 use crate::condition::Advice;
-#[cfg(test)]
-use crate::condition::ConditionId;
-use crate::handle::WeakHandle;
 use crate::lattice::{
     Lattice,
     cursor::device::{self, Driver, Outside},
 };
-#[cfg(test)]
-use crate::ledger::Kind;
 use crate::plan::{Plan, Span};
-use crate::reads::{Flight, Lend};
 use crate::seam::Object;
 
 /// Expressions are bound to the type of the plan that it is used on.
@@ -52,26 +45,7 @@ pub enum Wanted {
     Candidates(Vec<Advice>),
 }
 
-/// Which engine runs a scan. This is the switch of docs/next/switch.md: it is read in
-/// [`Scan::open`] only, and it goes with the present engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Engine {
-    Present,
-    /// Prototype cursor on a host-supplied device.
-    Cursor,
-}
-
-impl Engine {
-    /// Process default for hosts that do not select an engine explicitly.
-    pub fn chosen() -> Self {
-        static CHOSEN: OnceLock<Engine> = OnceLock::new();
-        *CHOSEN.get_or_init(|| match std::env::var("SCANDAL_NEXT_ENGINE").as_deref() {
-            Ok("cursor") => Self::Cursor,
-            _ => Self::Present,
-        })
-    }
-}
-
+pub type Lend = Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>;
 /// Priority and initial delivery size for a host heap. The host still
 /// owns the ordering, tie breaks, null placement and final limit.
 #[derive(Clone, Copy)]
@@ -84,17 +58,14 @@ pub struct TopK {
 pub struct Config {
     pub top_k: Option<TopK>,
     pub session: VortexSession,
-    pub engine: Engine,
-    /// How many workers the host steps at a time. The new engine plans its waves by it and runs
-    /// no more than these at once; the present engine counts its workers as they come.
+    /// Maximum number of live worker handles.
     pub workers: usize,
     /// Maximum rows in a cursor projection handed to the host.
     pub batch_rows: usize,
     /// The most reads that the host can have under way at a time. How many there are is up to the
     /// scan ([`Scan::more_reads`]).
     pub reads: usize,
-    /// The objects that spans number from 0, as a device knows them. The new engine reads by
-    /// name and gives the host the number back; the present engine does not look at them.
+    /// Objects numbered from zero. The scan identifies reads by name and revision.
     pub objects: Vec<Object>,
     /// Private byte limit when the host supplies no shared bank.
     pub memory: usize,
@@ -102,7 +73,6 @@ pub struct Config {
     /// One head at a time can borrow. The bank includes queued output until pop.
     /// Physical read buffers retained by the host keep their charge until dropped.
     pub bank: Option<Arc<super::Memory>>,
-    pub lookahead: Lookahead,
     /// What the host expects of the link, for the first round trips. Measurements replace it.
     pub link: LinkEstimate,
     /// Bytes that the host has in memory. It must neither block nor read. What it returns is never read.
@@ -126,7 +96,6 @@ impl Config {
     pub fn new(session: VortexSession) -> Self {
         Self {
             session,
-            engine: Engine::chosen(),
             top_k: None,
             workers: 1,
             batch_rows: usize::MAX,
@@ -134,7 +103,6 @@ impl Config {
             objects: vec![],
             memory: 1 << 30,
             bank: None,
-            lookahead: Lookahead::Adaptive,
             link: LinkEstimate::LOCAL_DISK,
             resident: None,
             notify: Arc::new(|| {}),
@@ -164,17 +132,8 @@ impl LinkEstimate {
     };
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum Lookahead {
-    Adaptive,
-    /// A fixed byte target, for comparison.
-    Fixed(usize),
-}
-
 pub enum Progress {
     Output(Batch),
-    /// What [`Scan::next_read`] had for a caller of [`Worker::step`] that can start reads itself.
-    Reads(Vec<Read>),
     /// Did something. Call again.
     Continue,
     /// Nothing to do until the next notification. If the worker could not start a read, also call again
@@ -213,13 +172,12 @@ impl Batch {
 #[must_use = "a read that is dropped has to be asked for again"]
 pub struct Read {
     span: Span,
-    of: Option<Of>,
+    completion: Option<Completion>,
 }
 
 /// The engine's side of a read that is under way.
-enum Of {
-    Present(Flight, WeakHandle),
-    Cursor(device::Flight),
+enum Completion {
+    Scan(device::Flight, Weak<Outside>),
     Bind(crate::seam::Bind),
 }
 
@@ -227,28 +185,21 @@ impl Read {
     pub(crate) fn bind(span: Span, bind: crate::seam::Bind) -> Self {
         Self {
             span,
-            of: Some(Of::Bind(bind)),
+            completion: Some(Completion::Bind(bind)),
         }
     }
-    pub(super) fn present(flight: Flight, scan: WeakHandle) -> Self {
-        Self {
-            span: flight.span,
-            of: Some(Of::Present(flight, scan)),
-        }
-    }
-    fn cursor(flight: device::Flight) -> Self {
+    fn flight(flight: device::Flight, scan: Weak<Outside>) -> Self {
         Self {
             span: flight.span(),
-            of: Some(Of::Cursor(flight)),
+            completion: Some(Completion::Scan(flight, scan)),
         }
     }
 
     /// The object a cursor plan or its host named for this span.
     pub fn object(&self) -> Option<&Object> {
-        match self.of.as_ref()? {
-            Of::Cursor(read) => read.object(),
-            Of::Bind(read) => read.object.as_deref(),
-            _ => None,
+        match self.completion.as_ref()? {
+            Completion::Scan(read, _) => read.object(),
+            Completion::Bind(read) => read.object.as_deref(),
         }
     }
 
@@ -274,22 +225,15 @@ impl Read {
         })
     }
 
-    /// The batch that the present engine issued it for.
-    pub(super) fn at(&self) -> Option<u64> {
-        match &self.of {
-            Some(Of::Present(flight, _)) => Some(flight.at),
-            _ => None,
-        }
-    }
-
     /// From any thread. The time is on the clock that is given to [`Worker::step`].
     pub fn complete(mut self, now_ns: u64, result: VortexResult<ByteBuffer>) {
-        match self.of.take() {
-            Some(Of::Present(flight, scan)) => {
-                scan.enter(|shared| shared.complete(flight, now_ns, result));
+        match self.completion.take() {
+            Some(Completion::Bind(bind)) => bind.finish(self.span, Some(result)),
+            Some(Completion::Scan(read, owner)) => {
+                if let Some(scan) = owner.upgrade() {
+                    scan.guard(|| read.land(now_ns, result))
+                }
             }
-            Some(Of::Bind(bind)) => bind.finish(self.span, Some(result)),
-            Some(Of::Cursor(read)) => read.land(now_ns, result),
             None => {}
         }
     }
@@ -297,30 +241,32 @@ impl Read {
 
 impl Drop for Read {
     fn drop(&mut self) {
-        match self.of.take() {
-            Some(Of::Present(flight, scan)) => {
-                scan.enter(|shared| shared.back(flight));
+        match self.completion.take() {
+            Some(Completion::Bind(bind)) => bind.finish(self.span, None),
+            Some(Completion::Scan(read, owner)) => {
+                if let Some(scan) = owner.upgrade() {
+                    scan.guard(|| read.back())
+                }
             }
-            Some(Of::Bind(bind)) => bind.finish(self.span, None),
-            Some(Of::Cursor(read)) => read.back(),
             None => {}
         }
     }
 }
 
-/// Counters for tests, the simulator and tuning.
+/// Physical reads and bytes count issues, including dropped and failed reads.
+/// Detailed decoder arrays require the counters feature.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub reads: u64,
     pub bytes_read: u64,
-    /// Bytes read that no consumer used.
-    pub bytes_wasted: u64,
+    /// Bytes abandoned at termination.
+    pub bytes_abandoned: u64,
     /// The part of these between spans that one read covers.
     pub bytes_bridged: u64,
     /// Bytes that two needs of one read name in different spans. A format should name each byte once.
     pub bytes_overlapping: u64,
     pub needs_withdrawn: u64,
-    pub leaves_opened: u64,
+    pub pages_decoded: u64,
     /// Rows submitted to column decoders before and after advice becomes usable.
     pub cursor_decoded: [u64; 2],
     /// Rows rejected by advice after initial settlement.
@@ -333,47 +279,35 @@ pub struct Stats {
     pub cursor_columns: Vec<[u64; 7]>,
     /// Group evaluations, partial rows, group ns and total handoff ns.
     pub cursor_folds: [u64; 4],
-    /// Leaves opened a second time in one scan.
-    pub leaves_reopened: u64,
-    pub nodes_explored: u64,
-    /// Most tasks that explored at the same time.
-    pub explorers: usize,
-    /// For the cursor, high water and outstanding debt of the whole bank.
+    pub files_visited: u64,
+    /// High water and outstanding debt of the whole bank.
     pub peak_bytes: usize,
     pub debt_bytes: usize,
-    pub lookahead_target: usize,
     /// Current link estimate, including the preset before the first measurement.
     pub link_bytes_per_s: u64,
     pub link_latency_ns: u64,
-    /// Now: bytes registered and not issued, bytes on the way or arrived and not opened, and tasks that
-    /// could run.
+    /// Registered bytes, bytes in flight and runnable tasks.
     pub queued_bytes: usize,
-    pub unread_bytes: usize,
+    pub bytes_in_flight: usize,
     pub ready: usize,
 }
 
-/// Fails if it is dropped before the output has ended.
-pub struct Scan(Side);
+pub struct Scan(Arc<Outside>);
+pub struct Worker(Option<Driver>, Arc<Outside>);
 
-enum Side {
-    Present(Present),
-    Cursor(Arc<Outside>),
+impl Outside {
+    fn guard<T>(&self, f: impl FnOnce() -> T) -> T {
+        match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(value) => value,
+            Err(panic) => {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    self.cancel(VortexError::external("panic in scan host call"))
+                }));
+                resume_unwind(panic)
+            }
+        }
+    }
 }
-
-/// The right of one thread at a time to work on a scan. Workers come and go while it runs. A worker
-/// that is kept without use costs the others nothing but, on the present engine, their larger
-/// share of memory and lookahead.
-pub struct Worker(Hand);
-
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Keep the selected implementation inline for the lifetime of the scan."
-)]
-enum Hand {
-    Present(PresentWorker),
-    Cursor(Option<Driver>, Arc<Outside>),
-}
-
 impl Scan {
     /// Thread-local recipe calls since the last sample, for single-thread comparisons.
     pub fn take_recipe_calls() -> Option<u64> {
@@ -388,24 +322,16 @@ impl Scan {
     }
 
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        if config.engine == Engine::Present {
-            return Ok(Self(Side::Present(Present::open(plan, query, config)?)));
-        }
         let ordered = query.ordered;
         let mut lattice = Lattice::new(plan, query, config.session.clone())?;
         lattice.batch = config.batch_rows.max(1) as u64;
         let outside = lattice.drive(config, ordered)?;
-        Ok(Self(Side::Cursor(outside)))
+        Ok(Self(outside))
     }
-
     /// One for each thread, or each partition, that is to work on it.
     pub fn worker(&self) -> Worker {
-        Worker(match &self.0 {
-            Side::Present(scan) => Hand::Present(scan.worker()),
-            Side::Cursor(outside) => Hand::Cursor(outside.driver(), outside.clone()),
-        })
+        self.0.guard(|| Worker(self.0.driver(), self.0.clone()))
     }
-
     /// The host can start a read at this moment. This is where one is formed: from all that is
     /// wanted now, with its neighbours, at the size that the link is worth. None if no more reads
     /// should be under way than there are, or nothing is wanted. [`Config::reader`] is called once
@@ -413,123 +339,53 @@ impl Scan {
     ///
     /// Ask after each step and landing, or pull until None before sleeping on the reader wake.
     pub fn next_read(&self, now_ns: u64) -> Option<Read> {
-        match &self.0 {
-            Side::Present(scan) => scan.next_read(now_ns),
-            Side::Cursor(outside) => outside.next_read(now_ns).map(Read::cursor),
-        }
+        self.0.guard(|| {
+            self.0
+                .next_read(now_ns)
+                .map(|flight| Read::flight(flight, Arc::downgrade(&self.0)))
+        })
     }
-
     /// An invitation to try [`Self::next_read`] up to this many times. Nothing is reserved.
     /// Joining, cancellation or other callers may exhaust the work in fewer calls.
     /// Only None from a pull ends a round and lets a caller wait for [`Config::reader`].
     /// Hosts queuing calls can use [`super::ReaderQueue`] after every step and landing.
     pub fn more_reads(&self) -> usize {
-        match &self.0 {
-            Side::Present(scan) => scan.more_reads(),
-            Side::Cursor(outside) => outside.more_reads(),
-        }
+        self.0.guard(|| self.0.more_reads())
     }
-
     /// Ends the scan for all workers, which get this error from now on, unless it has failed before. For
     /// a query that needs no more rows, and for a host that could not do its own part.
     pub fn cancel(&self, error: VortexError) {
-        match &self.0 {
-            Side::Present(scan) => scan.cancel(error),
-            Side::Cursor(outside) => outside.cancel(error),
-        }
+        self.0.guard(|| self.0.cancel(error))
     }
-
     pub fn stats(&self) -> Stats {
-        match &self.0 {
-            Side::Present(scan) => scan.stats(),
-            Side::Cursor(outside) => outside.stats(),
-        }
+        self.0.guard(|| self.0.stats())
     }
-
-    /// Memory that a cursor holds.
     #[cfg(test)]
     pub(crate) fn drawn(&self) -> usize {
-        match &self.0 {
-            Side::Cursor(outside) => outside.drawn(),
-            _ => unreachable!("only of a cursor"),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn expected(&self, id: ConditionId, kind: Kind) -> f64 {
-        match &self.0 {
-            Side::Present(scan) => scan.expected(id, kind),
-            Side::Cursor(..) => panic!("the present engine's ledger was asked of the new engine"),
-        }
+        self.0.drawn()
     }
 }
-
 impl Drop for Scan {
     fn drop(&mut self) {
-        // The present engine's side ends itself when it is dropped.
-        if let Side::Cursor(outside) = &self.0 {
-            outside.cancel(VortexError::external("scan dropped"))
-        }
+        self.cancel(VortexError::external("scan dropped"))
     }
 }
-
 impl Worker {
-    /// Whom [`Config::ring`] means. Only the cursor engine rings one worker.
     pub fn seat(&self) -> usize {
-        match &self.0 {
-            Hand::Cursor(step, ..) => step.as_ref().unwrap().seat(),
-            _ => 0,
-        }
+        self.1
+            .guard(|| self.0.as_ref().expect("more workers than seats").seat())
     }
-
-    /// Does one piece of work, which is never more than one batch. With `max_reads` it asks for
-    /// reads before and after that, for a caller that can start so many now. After an error, and after `Done`,
-    /// every call of every worker returns the same.
-    ///
-    /// The clock is read before and after work, to learn how fast this machine gets through bytes and
-    /// how long each condition takes.
-    pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
-        match &mut self.0 {
-            Hand::Present(worker) => worker.step(now_ns, max_reads),
-            Hand::Cursor(step, outside) => {
-                // A caller without a seat can still act as a dedicated reader.
-                if step.is_none()
-                    && max_reads != 0
-                    && let Some(read) = outside.next_read(now_ns())
-                {
-                    return Ok(Progress::Reads(vec![Read::cursor(read)]));
-                }
-                if step.is_none() {
-                    *step = outside.driver()
-                }
-                let step = step.as_mut().ok_or_else(|| {
-                    vortex_error::vortex_err!("more workers step a cursor than it has seats")
-                })?;
-                let read = |step: &mut Driver, idle| {
-                    if max_reads == 0 {
-                        return None;
-                    }
-                    outside
-                        .pull(step, now_ns(), idle)
-                        .map(|r| Progress::Reads(vec![Read::cursor(r)]))
-                };
-                if let Some(read) = read(step, false) {
-                    return Ok(read);
-                }
-                match outside.step(step, &now_ns)? {
-                    Progress::Idle => Ok(read(step, true).unwrap_or(Progress::Idle)),
-                    progress => Ok(progress),
-                }
+    /// Perform one turn. The host starts reads separately through Scan::next_read.
+    pub fn step(&mut self, now_ns: impl Fn() -> u64) -> VortexResult<Progress> {
+        self.1.guard(|| {
+            if self.0.is_none() {
+                self.0 = self.1.driver()
             }
-        }
-    }
-
-    /// A read, or else nothing at all.
-    #[cfg(test)]
-    pub(crate) fn issue(&mut self, now_ns: impl Fn() -> u64, max: usize) -> Vec<Read> {
-        match &mut self.0 {
-            Hand::Present(worker) => worker.issue(now_ns, max),
-            Hand::Cursor(..) => panic!("the present engine's reads were asked of the new engine"),
-        }
+            let driver = self
+                .0
+                .as_mut()
+                .ok_or_else(|| vortex_error::vortex_err!("more workers than seats"))?;
+            self.1.step(driver, &now_ns)
+        })
     }
 }

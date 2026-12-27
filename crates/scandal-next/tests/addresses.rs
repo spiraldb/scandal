@@ -305,16 +305,18 @@ fn directory(
     let mut workers: Vec<_> = (0..8).map(|_| scan.worker()).collect();
     let mut rows = 0;
     loop {
-        match workers[0].step(now, 64).unwrap() {
-            Progress::Reads(reads) => {
-                for read in reads {
-                    let bytes = ByteBuffer::from(vec![
-                        (read.span().object % 2) as u8;
-                        read.span().len as usize
-                    ]);
-                    read.complete(now(), Ok(bytes));
-                }
-            }
+        let action = workers[0].step(now).unwrap();
+        if matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(now())
+        {
+            let bytes = ByteBuffer::from(vec![
+                (read.span().object % 2) as u8;
+                read.span().len as usize
+            ]);
+            read.complete(now(), Ok(bytes));
+            continue;
+        }
+        match action {
             Progress::Output(batch) => rows += batch.array.len() as u64,
             Progress::Done => break,
             _ => {}

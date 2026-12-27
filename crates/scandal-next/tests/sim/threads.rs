@@ -112,7 +112,13 @@ impl Host<'_> {
                 cancel
             };
             let (seen, after) = (bell.rings(), self.cancelled.load(SeqCst));
-            let progress = worker.step(&|| clock.now(), most.saturating_sub(held.len()));
+            let progress = if most > held.len()
+                && let Some(read) = self.engine.pull(clock.now())
+            {
+                Ok(Act::Reads(vec![read]))
+            } else {
+                worker.step(&|| clock.now())
+            };
             if cancel {
                 self.engine.cancel();
                 self.cancelled.store(true, SeqCst);
@@ -221,7 +227,7 @@ pub fn run(engine: &dyn Engine, setup: Setup) -> Outcome {
     }
     out.batches.sort_by_key(|batch| batch.sequence);
     out.engine = engine.stats();
-    out.wasted = out.engine.bytes_wasted;
+    out.wasted = out.engine.bytes_abandoned;
     out.reparsed = host.setup.into_inner().probe.reparsed();
     out
 }

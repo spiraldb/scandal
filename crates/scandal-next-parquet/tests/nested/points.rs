@@ -118,7 +118,6 @@ fn point_pages() {
                     wanted: Wanted::All,
                 };
                 let mut config = Config {
-                    engine: scandal_next::scan::Engine::Cursor,
                     objects: (0..1u8)
                         .map(|i| scandal_next::plan::Object {
                             name: vec![i],

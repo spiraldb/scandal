@@ -12,7 +12,7 @@ import subprocess as sp
 import sys
 import time
 
-from summary import FIRST, FIELDS, summarize
+from summary import FIELDS, summarize
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -61,7 +61,7 @@ def inputs(fmt, click):
 
 
 def arms(host, fmt):
-    names = [FIRST, CURSOR, OLD]
+    names = [CURSOR, OLD]
     return names + ([V1, V2] if fmt == "Vortex" else [host + "'s own reader"])
 
 
@@ -74,14 +74,14 @@ def invoke(host, fmt, q, workers, arm, sql):
     click = q.startswith("C")
     files = inputs(fmt, click)
     if host == "DataFusion":
-        mode = {FIRST: "new", CURSOR: "cursor", OLD: "old", V2: "v2"}.get(arm, "df")
+        mode = {CURSOR: "cursor", OLD: "old", V2: "v2"}.get(arm, "df")
         tables = ["hits=" + ",".join(map(str, files))] if click else [f"{p.stem}={p}" for p in files]
         Path("query.sql").write_text(f"-- {q}\n{sql};\n")
         cmd = [BIN / "compare", "query.sql", *tables, "--partitions", workers, "--engines", mode]
     else:
         native = arm in (V1, V2)
         binary = "vortex_native_suites" if native else "duckdb_native_suites"
-        env["MODES"] = {FIRST: "next", CURSOR: "cursor", OLD: "scandal"}.get(arm, "read")
+        env["MODES"] = {CURSOR: "cursor", OLD: "scandal"}.get(arm, "read")
         env["VORTEX_SCAN_V2"] = str(int(arm == V2))
         suite = fmt.lower() if click else ("tpchv" if fmt == "Vortex" else "tpch")
         stem = files[0].parent
@@ -158,7 +158,7 @@ def report(args):
         if bad:
             errors.append([*key, bad])
             continue
-        reference = samples[FIRST][0]["answer"]
+        reference = samples[CURSOR][0]["answer"]
         mismatch = [name for name in expected if any(r["answer"] != reference for r in samples[name])]
         if mismatch:
             errors.append([*key, mismatch])

@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use scandal_next::plan::{Bound, Buffer, Object, Requests, Span, Step};
-use scandal_next::scan::{Config, Engine};
+use scandal_next::scan::Config;
 use vortex_array::ArrayRef;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -41,7 +41,6 @@ impl File {
     /// Host defaults for a scan. List immutable objects in slot order, starting at zero.
     pub fn config(session: VortexSession, files: &[(File, &[u8], &[u8])]) -> VortexResult<Config> {
         let mut config = Config::new(session);
-        config.engine = Engine::Cursor;
         for &(file, name, revision) in files {
             let slot = config.objects.len();
             vortex_ensure!(

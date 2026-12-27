@@ -7,7 +7,7 @@ use scandal::kernel::RowSet;
 use scandal::plan::{Emit, FieldOrdinal, FieldPath, UnnestNullHandling, UnnestSpec};
 use scandal_next::fields::Path;
 use scandal_next::plan::{Object, Plan};
-use scandal_next::scan::{Config, Engine, Progress, Query, Scan, Wanted};
+use scandal_next::scan::{Config, Progress, Query, Scan, Wanted};
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -64,7 +64,6 @@ fn execute(
     width: usize,
 ) -> Out {
     let config = Config {
-        engine: Engine::Cursor,
         objects: files.iter().map(|f| f.0.clone()).collect(),
         ..Config::new(session.clone())
     };
@@ -76,7 +75,17 @@ fn execute(
         vec![],
     );
     loop {
-        match worker.step(|| 0, usize::MAX).unwrap() {
+        let action = worker.step(|| 0).unwrap();
+        if matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(0)
+        {
+            let span = read.span();
+            let start = span.offset as usize;
+            let bytes = &files[span.object as usize].1.as_ref()[start..start + span.len as usize];
+            read.complete(0, Ok(ByteBuffer::copy_from(bytes)));
+            continue;
+        }
+        match action {
             Progress::Output(batch) => {
                 places.push(batch.rows);
                 let batch = batch.array.execute::<StructArray>(&mut ctx).unwrap();
@@ -90,15 +99,7 @@ fn execute(
                         .collect::<Vec<_>>()
                 }));
             }
-            Progress::Reads(reads) => {
-                for read in reads.into_iter().rev() {
-                    let span = read.span();
-                    let start = span.offset as usize;
-                    let bytes =
-                        &files[span.object as usize].1.as_ref()[start..start + span.len as usize];
-                    read.complete(0, Ok(ByteBuffer::copy_from(bytes)));
-                }
-            }
+
             Progress::Continue => {}
             Progress::Idle => panic!("no outstanding reads"),
             Progress::Done => return (out, RowSet::union_all(places)),

@@ -23,7 +23,7 @@ use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Plan};
-use scandal_next::scan::{Config, Engine, Query, Scan, Wanted};
+use scandal_next::scan::{Config, Query, Scan, Wanted};
 use scandal_next_parquet::open;
 use std::ops::Range;
 use std::sync::Arc;
@@ -89,7 +89,6 @@ fn ranges(
         wanted: Wanted::All,
     };
     let mut config = Config::new(session);
-    config.engine = Engine::Cursor;
     config.link.latency_ns = latency;
     config.reads = 1;
     let scan = Scan::open(plan, query, config).unwrap();

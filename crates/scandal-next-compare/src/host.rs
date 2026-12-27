@@ -14,9 +14,8 @@ use vortex_array::ExecutionCtx;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{SharedVortexResult, VortexResult};
 
-pub enum Progress<R> {
+pub enum Progress {
     Batch(ArrayRef),
-    Reads(Vec<R>),
     Continue,
     Idle,
     Done,
@@ -38,13 +37,8 @@ pub trait Job: Sync {
     fn bell<'a>(&'a self, worker: &'a Self::Worker) -> &'a Bell;
     /// Wakes every worker, because there is room for reads again.
     fn ring(&self);
-    /// Returns no more than `max_reads`.
-    fn step(
-        &self,
-        worker: &mut Self::Worker,
-        ctx: &mut ExecutionCtx,
-        max_reads: usize,
-    ) -> VortexResult<Progress<Self::Read>>;
+    fn readers(&self, capacity: usize) -> Vec<Self::Read>;
+    fn step(&self, worker: &mut Self::Worker, ctx: &mut ExecutionCtx) -> VortexResult<Progress>;
     fn serve(&self, read: Self::Read, disk: &Disk);
 }
 
@@ -153,14 +147,20 @@ pub fn run<J: Job>(
         loop {
             let seen = job.bell(&worker).epoch();
             let start = disk.trace.then(thread_ns);
-            let max_reads = match &disk.remote {
+            let capacity = match &disk.remote {
                 Some(remote) => remote.store.limit,
-                None => pool.io.saturating_sub(queued.load(SeqCst)),
+                None => pool.io.max(1).saturating_sub(queued.load(SeqCst)),
             };
-            let mut progress = job.step(&mut worker, &mut ctx, max_reads)?;
-            // A worker that has to read by itself does what it can first.
-            if disk.remote.is_none() && pool.io == 0 && matches!(progress, Progress::Idle) {
-                progress = job.step(&mut worker, &mut ctx, 8)?;
+            let progress = job.step(&mut worker, &mut ctx)?;
+            let readers = job.readers(capacity);
+            let issued = !readers.is_empty();
+            for reader in readers {
+                if pool.io == 0 {
+                    job.serve(reader, disk)
+                } else {
+                    queued.fetch_add(1, SeqCst);
+                    send.send(reader).expect("readers outlive workers");
+                }
             }
             if let Some(start) = start {
                 steps += 1;
@@ -182,15 +182,7 @@ pub fn run<J: Job>(
                     }
                 }
                 Progress::Continue => {}
-                Progress::Reads(reads) if pool.io == 0 => {
-                    reads.into_iter().for_each(|read| job.serve(read, disk))
-                }
-                Progress::Reads(reads) => {
-                    for read in reads {
-                        queued.fetch_add(1, SeqCst);
-                        send.send(read).expect("readers outlive workers");
-                    }
-                }
+                Progress::Idle if issued => continue,
                 Progress::Idle => {
                     idle += 1;
                     let wait = disk.trace.then(Instant::now);

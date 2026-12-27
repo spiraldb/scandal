@@ -101,7 +101,7 @@ pub fn check(session: &VortexSession, write: impl Fn(RecordBatch) -> (Arc<Plan>,
         IntegerSum::wide_value(&v[4]).unwrap(),
         Some(i128::from(i64::MAX))
     );
-    assert!(stats.leaves_opened > 0);
+    assert!(stats.pages_decoded > 0);
 
     // The same file occurs twice. The second occurrence lacks both extrema.
     let (plan, file) = column(Arc::new(Int32Array::from(vec![-100, 3, 4, 100])));

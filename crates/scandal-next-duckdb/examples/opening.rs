@@ -32,9 +32,16 @@ fn drive(scan: &Scan, file: &File) -> VortexResult<usize> {
     let (mut worker, mut flying, mut trips) = (scan.worker(), vec![], 0);
     let now = || CLOCK.load(Relaxed);
     loop {
-        match worker.step(now, usize::MAX)? {
+        let action = worker.step(now)?;
+        if matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(now())
+        {
+            flying.push(read);
+            continue;
+        }
+        match action {
             Progress::Done => break,
-            Progress::Reads(reads) => flying.extend(reads),
+
             Progress::Idle => {
                 trips += 1;
                 CLOCK.fetch_add(LATENCY_NS, Relaxed);
@@ -87,7 +94,7 @@ fn main() -> VortexResult<()> {
         "scan: {scan_trips} round trips, {} reads, {} bytes, {} wasted so far",
         trips + stats.reads,
         bytes + stats.bytes_read,
-        stats.bytes_wasted
+        stats.bytes_abandoned
     );
     Ok(())
 }

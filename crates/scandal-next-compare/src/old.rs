@@ -194,27 +194,21 @@ impl Job for Old {
     fn ring(&self) {
         self.bells.lock().iter().for_each(|bell| bell.ring());
     }
+    fn readers(&self, capacity: usize) -> Vec<Self::Read> {
+        take(self.scan.scheduler(), capacity)
+    }
     fn step(
         &self,
         (worker, parked, bell): &mut Self::Worker,
         _: &mut ExecutionCtx,
-        max_reads: usize,
-    ) -> VortexResult<Progress<Self::Read>> {
+    ) -> VortexResult<Progress> {
         *parked = None;
-        let take = || take(self.scan.scheduler(), max_reads);
-        let reads = take();
-        if !reads.is_empty() {
-            return Ok(Progress::Reads(reads));
-        }
         Ok(match worker.step_inline()? {
             ScanWorkerProgress::Batch(array) => Progress::Batch(array),
             ScanWorkerProgress::Yield => Progress::Continue,
             ScanWorkerProgress::Blocked(waiter) => {
                 *parked = waiter.register_scoped(Arc::new(Ring(Arc::clone(bell))).into());
-                // This engine does not say when it has reads.
-                let reads = take();
                 match parked {
-                    _ if !reads.is_empty() => Progress::Reads(reads),
                     Some(_) => Progress::Idle,
                     None => Progress::Continue,
                 }

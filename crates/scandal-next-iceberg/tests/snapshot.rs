@@ -55,7 +55,7 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
     let config = Config {
         memory: 1 << 20,
         link: LinkEstimate::OBJECT_STORE,
-        engine: scandal_next::scan::Engine::Cursor,
+
         ..Config::new(session.clone())
     };
     let scan = Scan::open(plan, query, config)?;
@@ -69,7 +69,15 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
     };
     let mut wave = 0;
     loop {
-        match worker.step(|| 0, 1024 - pending.len())? {
+        let action = worker.step(|| 0)?;
+        if pending.len() < 1024
+            && matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(0)
+        {
+            pending.push(read);
+            continue;
+        }
+        match action {
             Progress::Output(batch) => {
                 out.count += batch.array.len();
                 if project {
@@ -81,7 +89,7 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
                 assert_eq!(out.bytes, scan.stats().bytes_read);
                 return Ok(out);
             }
-            Progress::Reads(reads) => pending.extend(reads),
+
             Progress::Idle => {
                 assert!(!pending.is_empty());
                 for read in pending.drain(..).rev() {

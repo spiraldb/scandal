@@ -126,25 +126,37 @@ impl<'a> Arrived<'a> {
             self.cells.borrow_mut().push(slot.clone());
             (scope, slot)
         });
-        if let Some(value)=shared.1.get(){return Ok(Some(value.clone()))}
-        let key=Arc::as_ptr(cell).cast::<()>() as usize;
-        vortex_ensure!(!self.resolving.borrow().contains(&key),"cyclic cell dependency");
+        if let Some(value) = shared.1.get() {
+            return Ok(Some(value.clone()));
+        }
+        let key = Arc::as_ptr(cell).cast::<()>() as usize;
+        vortex_ensure!(
+            !self.resolving.borrow().contains(&key),
+            "cyclic cell dependency"
+        );
         self.resolving.borrow_mut().push(key);
         // Resolve prerequisites outside the maker lock. Even two concurrent
         // walks entering a cycle from opposite ends must be able to report it.
-        let answer=(||{
-            let mut args=vec![];
-            let mut needs=cell.inputs().to_vec();
-            while self.inputs(owner,&needs,&mut args)? {
-                let value=shared.1.try_make(||match cell.parse_in(&Inputs(&args),Some(self.ctx.session()))? {
-                    Step::Ready(value,_)=>Ok(Some(value)),
-                    Step::More(next)=>{
-                        vortex_ensure!(!next.is_empty(),"a parser asked for more and named nothing");
-                        needs=next;
-                        Ok(None)
+        let answer = (|| {
+            let mut args = vec![];
+            let mut needs = cell.inputs().to_vec();
+            while self.inputs(owner, &needs, &mut args)? {
+                let value = shared.1.try_make(|| {
+                    match cell.parse_in(&Inputs(&args), Some(self.ctx.session()))? {
+                        Step::Ready(value, _) => Ok(Some(value)),
+                        Step::More(next) => {
+                            vortex_ensure!(
+                                !next.is_empty(),
+                                "a parser asked for more and named nothing"
+                            );
+                            needs = next;
+                            Ok(None)
+                        }
                     }
                 })?;
-                if value.is_some(){return Ok(value.cloned())}
+                if value.is_some() {
+                    return Ok(value.cloned());
+                }
             }
             Ok(None)
         })();
@@ -759,6 +771,17 @@ impl Lattice {
                             placeholder(child.dtype()),
                             valid.clone(),
                         )?))
+                    } else if rest.is_empty()
+                        && !tested(i)
+                        && !self.query.conditions.is_empty()
+                        && !plan.dtype().is_struct()
+                        && matches!(plan.shape(), Shape::Unopened(_))
+                    {
+                        // The layout can require the entire payload. Only selected
+                        // rows need it. Decode resolves it like any packed page.
+                        at.hold(plan);
+                        zones.extend(plan.zone_cells(rest, true));
+                        Some(plan.clone())
                     } else {
                         at.reach(plan, rest, field.column_dtype(), Some(&mut zones))?
                     };

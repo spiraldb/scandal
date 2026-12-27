@@ -23,10 +23,6 @@ unsafe impl GlobalAlloc for CountAlloc {
     }
 }
 
-pub(crate) fn moved(n: usize) {
-    MOVES.set(MOVES.get() + n);
-}
-
 thread_local! {
     static ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

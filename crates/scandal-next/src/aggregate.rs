@@ -1,26 +1,17 @@
-//! Whole visible zones may answer individual scalar measures. All other
-//! rows contribute through the same accumulators as an ordinary batch.
-
-use std::collections::btree_map::Entry;
-
 use scandal::compile::ZoneStats;
+use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
-use scandal::kernel::{AccumulatorSet, RowSet};
 use scandal::plan::{AggRequest, IntegerSum, TotalOrderFloatExtremum};
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, sum::Sum, sum_v2::SumV2};
-use vortex_array::arrays::{ConstantArray, StructArray};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
-use crate::condition::{Zone, ZoneTable};
+use crate::condition::Zone;
 use crate::plan::Plan;
 use crate::query::{BoundQuery, Output};
-use crate::region::{Region, Rows};
-use crate::scan::{Query, Shared, Wanted};
-
+use crate::scan::{Query, Wanted};
 pub(crate) fn uses_stats(req: &AggRequest) -> bool {
     let func = req.func();
     req.pure_field_path()
@@ -240,145 +231,5 @@ impl BoundQuery {
                 .map(Some);
         }
         Ok(None)
-    }
-}
-
-impl Shared {
-    pub(crate) fn answers(
-        &self,
-        live: &mut Rows,
-        base: u64,
-        column: usize,
-        table: &ZoneTable,
-        ctx: &mut ExecutionCtx,
-    ) {
-        let Some((_, Output::Aggregate { keys, requests, .. })) = &self.query.projection else {
-            return;
-        };
-        if !table
-            .dtype()
-            .eq_ignore_nullability(&self.query.columns[column].dtype)
-        {
-            return;
-        }
-        let mut start = 0;
-        for (i, &end) in table.row_ends().iter().enumerate() {
-            let from = std::mem::replace(&mut start, end);
-            let zone = base + from..base + end;
-            // Bounds survive filtering and deletes. Only scalar answers
-            // require every row of a zone to contribute.
-            if !keys.is_empty() {
-                if live.overlaps(&zone)
-                    && let Ok(facts) = table.claim(i, ctx)
-                    && let (Some(lo), Some(hi)) = (facts.min, facts.upper)
-                {
-                    live.bound(column, zone, lo, hi.0);
-                }
-                continue;
-            }
-            let len = end - from;
-            if len == 0
-                || live.count(zone.clone()) != len
-                || !live.visible(zone.clone())
-                || self
-                    .query
-                    .conditions
-                    .iter()
-                    .any(|c| live.lacks(zone.clone(), &c.id()))
-            {
-                continue;
-            }
-            let Ok(facts) = table.claim(i, ctx) else {
-                continue;
-            };
-            for (slot, (input, req)) in self.query.measures.iter().zip(requests).enumerate() {
-                if input.columns.as_slice() != [column]
-                    || !uses_stats(req)
-                    || !table.dtype().eq_ignore_nullability(&req.input_dtype())
-                {
-                    continue;
-                }
-                if let Some(answer) = facts.partial(req, len, self.query.row_bound) {
-                    live.answer(slot, zone.clone(), answer);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn residual(&self, known: &Rows, column: usize) -> RowSet {
-        self.query
-            .measures
-            .iter()
-            .enumerate()
-            .filter(|(_, input)| input.columns.contains(&column))
-            .fold(RowSet::default(), |rows, (i, _)| {
-                rows.union(&known.residual(i))
-            })
-    }
-
-    pub(crate) fn reduce(
-        &self,
-        region: &mut Region,
-        requests: &[AggRequest],
-        ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
-        let mut state = AccumulatorSet::try_new(requests)?;
-        // AccumulatorSet accepts bare states only for intrinsically
-        // reorderable measures. Checked sums proved safe for this root
-        // use the same Vortex accumulator with the decoded state below.
-        let mut checked = std::collections::BTreeMap::new();
-        for (slot, value) in region.rows().partials() {
-            let req = &requests[slot];
-            if req.permits_reordered_partials() {
-                state.merge_partial(slot, value)?;
-            } else {
-                let acc = match checked.entry(slot) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(req.func().accumulator(&req.input_dtype())?)
-                    }
-                    Entry::Occupied(entry) => entry.into_mut(),
-                };
-                acc.combine_partials(value)?;
-            }
-        }
-        // Decode each column once for the union of its remaining consumers.
-        let columns = (0..self.query.projected)
-            .map(|i| self.residual(region.rows(), i))
-            .collect::<Vec<_>>();
-        for (slot, input) in self.query.measures.iter().enumerate() {
-            let rows = region.rows().residual(slot);
-            if rows.is_empty() {
-                continue;
-            }
-            let root = input.build(rows.len() as usize, |i| {
-                let array = region.value(
-                    i,
-                    self.query.columns[i].column_dtype(),
-                    &columns[i],
-                    true,
-                    ctx,
-                )?;
-                if rows.len() == columns[i].len() {
-                    Ok(array)
-                } else {
-                    array.filter(columns[i].subset_positional_mask(&rows))
-                }
-            })?;
-            state.accumulate_slot(slot, &root, ctx)?;
-        }
-        let names = group_by_field_names(0, requests.len());
-        if checked.is_empty() {
-            return state.flush_partials(names);
-        }
-        let mut values = state.export_partials()?;
-        for (slot, mut acc) in checked {
-            acc.combine_partials(values[slot].as_ref().expect("scalar partial"))?;
-            values[slot] = Some(acc.flush()?);
-        }
-        let arrays: Vec<_> = values
-            .into_iter()
-            .map(|v| ConstantArray::new(v.expect("scalar partial"), 1).into_array())
-            .collect();
-        Ok(StructArray::try_new(names, arrays, 1, Validity::NonNullable)?.into_array())
     }
 }

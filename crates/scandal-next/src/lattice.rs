@@ -13,7 +13,9 @@ use crate::condition::{ConditionId, ZoneTable};
 use crate::plan::{Plan, Shape};
 use crate::query::{BoundQuery, Output};
 use crate::scan;
-pub use crate::seam::{Bytes, Engine, Object};
+#[cfg(test)]
+use crate::seam::Object;
+use crate::seam::{Bytes, Engine};
 
 type Book = crate::ledger::Rates<Goal>;
 
@@ -49,6 +51,7 @@ pub struct Lattice {
     rates: ArcSwap<Book>,
     /// Most rows of a projected batch.
     pub batch: u64,
+    #[cfg(test)]
     pub sources: Vec<Object>,
 }
 
@@ -68,6 +71,7 @@ impl Lattice {
             ctx: ExecutionCtx::new(session),
             rates: Default::default(),
             batch: u64::MAX,
+            #[cfg(test)]
             sources: vec![],
         })
     }

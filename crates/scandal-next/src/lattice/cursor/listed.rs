@@ -2,7 +2,7 @@
 use super::device::tests::{Ask, ints, table};
 use super::*;
 use crate::plan::{Children, Plan};
-use crate::scan::{Engine as Kind, Wanted};
+use crate::scan::Wanted;
 use scandal::plan::{Emit, FieldPath, UnnestSpec};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
@@ -25,7 +25,6 @@ fn plan() -> Arc<Plan> {
 }
 
 fn run(
-    engine: Kind,
     workers: usize,
     emit: Expression,
     filter: Option<Expression>,
@@ -35,7 +34,6 @@ fn run(
     let plan = plan();
     let emit = Emit::Project(pack([("v", emit)], NonNullable).bind(plan.dtype()).unwrap());
     Ask {
-        engine,
         workers,
         plan,
         filter,
@@ -50,7 +48,7 @@ fn run(
 #[test]
 fn a_list_reads_its_offsets_and_then_the_elements_of_the_selected_rows() {
     for workers in [1, 3] {
-        let run = |emit, filter| run(Kind::Cursor, workers, emit, filter, Wanted::All, None);
+        let run = |emit, filter| run(workers, emit, filter, Wanted::All, None);
         let some = |v: &[i64]| v.iter().copied().map(Some).collect::<Vec<_>>();
         // Both pages of rows need the elements 4 to 7.
         let (rows, reads) = run(col("a"), None);
@@ -87,7 +85,7 @@ fn a_list_reads_its_offsets_and_then_the_elements_of_the_selected_rows() {
 #[test]
 fn neighbours_share_the_elements_between_them() {
     // The first page of offsets comes when the second page of rows is done.
-    let (rows, reads) = run(Kind::Cursor, 1, col("a"), None, Wanted::All, Some(0));
+    let (rows, reads) = run(1, col("a"), None, Wanted::All, Some(0));
     assert_eq!((rows.len(), reads), (6, vec![0, 6, 100, 108, 116]));
 }
 
@@ -128,7 +126,6 @@ fn an_unnest_reads_what_its_element_filter_keeps() {
         let spec = UnnestSpec::new(path.clone(), out.clone())
             .with_element_filter(gt(col("p"), lit(least)).bind(&pair).unwrap());
         Ask {
-            engine: Kind::Cursor,
             workers: 1,
             plan: plan.clone(),
             filter: None,
@@ -183,7 +180,6 @@ fn adjacent_lists_share_a_whole_element_decode_even_if_the_first_offset_is_late(
     .unwrap();
     let plan = table(vec![Arc::new(lists)]);
     let (rows, reads) = Ask {
-        engine: Kind::Cursor,
         workers: 1,
         plan,
         filter: None,

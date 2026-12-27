@@ -76,7 +76,7 @@ impl Totals {
         self.present_reads += stats.reads;
         self.present_bytes += stats.bytes_read;
         self.bridged += stats.bytes_bridged;
-        self.leaves += stats.leaves_opened;
+        self.leaves += stats.pages_decoded;
         self.batches += out.len();
         let present = concat(out.into_iter().map(|b| b.array).collect(), want, session);
         let equal = |a: &ArrayRef, b: &ArrayRef| a.as_ref() == b.as_ref() || same_rows(a, b);

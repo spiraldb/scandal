@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-# Counts of the locks and the engines' own reasons to wait, for examples/duel.rs.
+# Detailed decoder and condition counters.
 counts = ["scandal-next/counters"]
 
 [dependencies]

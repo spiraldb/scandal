@@ -179,7 +179,7 @@ fn sparse(n: usize, cost: Cell<CutCost>) -> VortexResult<()> {
     )?;
     let mut worker = scan.worker();
     loop {
-        match worker.step(|| 0, 1)? {
+        match worker.step(|| 0)? {
             Progress::Continue | Progress::Output(_) => {}
             Progress::Done => return Ok(()),
             _ => panic!("resident inputs cannot wait"),
@@ -229,7 +229,7 @@ fn file_bloom_can_exclude_all_groups_before_describing_them() -> VortexResult<()
     let scan = Scan::open(Arc::new(plan), query, config)?;
     let mut worker = scan.worker();
     loop {
-        match worker.step(|| 0, 1)? {
+        match worker.step(|| 0)? {
             Progress::Continue => {}
             Progress::Done => return Ok(()),
             _ => panic!("the file-wide exclusion must finish without data"),

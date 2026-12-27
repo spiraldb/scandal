@@ -638,7 +638,6 @@ fn values_decide_only_what_holds_for_all_rows() -> VortexResult<()> {
                     facts.meet(
                         0..10,
                         &Runs::values(path.clone(), 10, Dictionary::from_array(&values)),
-                        None,
                     );
                     if valid {
                         let count = Zone {
@@ -655,7 +654,6 @@ fn values_decide_only_what_holds_for_all_rows() -> VortexResult<()> {
                         facts.meet(
                             0..10,
                             &Runs::zones(path.clone(), 0, &table, &mut ctx).unwrap(),
-                            None,
                         );
                     }
                 }
@@ -832,7 +830,7 @@ fn page_bounds_and_row_group_counts_work_together() -> VortexResult<()> {
     for order in [[0, 1], [1, 0]] {
         let mut facts = Facts::default();
         for i in order {
-            facts.meet(5..17, &runs[i], None);
+            facts.meet(5..17, &runs[i]);
         }
         let result = cs
             .get(ConditionId(0))
@@ -879,11 +877,7 @@ fn a_membership_index_is_asked_once_across_zones() -> VortexResult<()> {
     assert_eq!(result.reject, RowSet::from_range(5..13));
     assert_eq!(calls.swap(0, Atomic::Relaxed), 1);
     let mut facts = Facts::default();
-    facts.meet(
-        5..13,
-        &Runs::zones(path.clone(), 5, &table, &mut ctx)?,
-        None,
-    );
+    facts.meet(5..13, &Runs::zones(path.clone(), 5, &table, &mut ctx)?);
     assert_eq!(
         c.judge(&facts, 6..12, false, &mut ctx)?.reject,
         RowSet::from_range(6..12)
@@ -894,7 +888,6 @@ fn a_membership_index_is_asked_once_across_zones() -> VortexResult<()> {
     facts.meet(
         5..13,
         &Runs::values(path, 13, Dictionary::from_array(&values)),
-        None,
     );
     assert_eq!(
         c.judge(&facts, 5..13, true, &mut ctx)?.reject,
@@ -1028,11 +1021,11 @@ fn dictionary_evidence_matches_every_entry_that_a_zone_allows() -> VortexResult<
                 let values = Runs::values(path.clone(), rows as u64, shared.clone());
                 let mut facts = Facts::default();
                 if zoned && first {
-                    facts.meet(0..rows as u64, &zones, None);
+                    facts.meet(0..rows as u64, &zones);
                 }
-                facts.meet(0..rows as u64, &values, None);
+                facts.meet(0..rows as u64, &values);
                 if zoned && !first {
-                    facts.meet(0..rows as u64, &zones, None);
+                    facts.meet(0..rows as u64, &zones);
                 }
                 let proof = c.judge(&facts, 0..rows as u64, false, &mut ctx)?.answer();
                 if c.fallible {
@@ -1150,12 +1143,10 @@ fn a_dictionary_is_evaluated_once_per_conjunct_whatever_the_zones() -> VortexRes
                     facts.meet(
                         span.clone(),
                         &Runs::zones(path.clone(), 0, &table, &mut ctx)?,
-                        None,
                     );
                     facts.meet(
                         span.clone(),
                         &Runs::values(path.clone(), rows, dict.clone()),
-                        None,
                     );
                     for c in conditions.iter() {
                         let answer = c.judge(&facts, span.clone(), false, &mut ctx)?;

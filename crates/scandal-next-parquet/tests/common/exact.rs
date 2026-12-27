@@ -65,7 +65,6 @@ pub fn aggregate(
         plan,
         query,
         Config {
-            engine: scandal_next::scan::Engine::Cursor,
             objects: (0..1u8)
                 .map(|i| scandal_next::plan::Object {
                     name: vec![i],
@@ -112,7 +111,7 @@ pub fn measure(open: Open, session: &VortexSession) {
             let (answers, stats) = aggregate(open, &bytes, session, &name, filter, sum);
             eprintln!(
                 "{name} {sum} {filter:?} reads={} bytes={} opened={} bridged={} partials={answers:?}",
-                stats.reads, stats.bytes_read, stats.leaves_opened, stats.bytes_bridged
+                stats.reads, stats.bytes_read, stats.pages_decoded, stats.bytes_bridged
             );
         }
     }
@@ -125,7 +124,7 @@ pub fn constant(open: Open, session: &VortexSession, write: impl Fn(u64, &Record
     for seed in 0..12 {
         let file = write(seed, &batch);
         let (answers, stats) = aggregate(open, &file, session, "x", None, true);
-        if stats.leaves_opened == 0 {
+        if stats.pages_decoded == 0 {
             assert_eq!(answers.len(), 1);
             assert_eq!(answers[0][0], 17i32.into());
             assert_eq!(answers[0][1], 17i32.into());

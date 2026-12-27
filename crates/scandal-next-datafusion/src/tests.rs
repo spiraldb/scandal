@@ -11,7 +11,7 @@ use scandal_datafusion::rules::AggregatePushdownRule;
 use scandal_datafusion::rules::topk_probe::{ROW_ADDR_ROW_IDX_COL, TopKSource};
 use scandal_datafusion::{TranslatedFilter, translate_physical_expr};
 use scandal_next::plan::{Cell, Plan};
-use scandal_next::scan::Engine;
+
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
@@ -162,8 +162,7 @@ async fn equal_heap_keys_leave_the_tie_break_to_the_host() {
     let table = NextTable::open(paths).await.unwrap();
     let state = crate::register_rules(SessionStateBuilder::new().with_default_features());
     let ctx = SessionContext::new_with_state(state.build());
-    ctx.register_table("t", Arc::new(table.with_engine(Engine::Cursor)))
-        .unwrap();
+    ctx.register_table("t", Arc::new(table)).unwrap();
     for order in ["k", "k, id DESC"] {
         let sql = format!("SELECT id FROM t ORDER BY {order} LIMIT 5");
         let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();

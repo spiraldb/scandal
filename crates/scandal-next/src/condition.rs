@@ -273,10 +273,6 @@ impl Condition {
         self.fields.iter().map(|f| &f.path)
     }
 
-    pub(crate) fn unconditional(&self) -> bool {
-        self.fields.is_empty() || !self.proofs().expr.is::<Compare>()
-    }
-
     /// Whether the host checks it again. See [`Advice`].
     pub fn is_advice(&self) -> bool {
         self.is_advice
@@ -357,7 +353,6 @@ impl Condition {
             facts.meet(
                 rows.clone(),
                 &Runs::zones(path.clone(), rows.start, table, ctx)?,
-                None,
             );
         }
         self.judge(&facts, rows, false, ctx)
@@ -380,7 +375,6 @@ impl Condition {
         facts.meet(
             rows.clone(),
             &Runs::values(path.clone(), rows.end, Dictionary::from_array(values)),
-            None,
         );
         let mut result = self.judge(&facts, rows.clone(), false, ctx)?;
         result.values = Some(Box::new(self.judge(&facts, rows, true, ctx)?));

@@ -62,7 +62,6 @@ fn scan_file(
         Arc::new(plan),
         query,
         Config {
-            engine: scandal_next::scan::Engine::Cursor,
             objects: (0..2u8)
                 .map(|i| scandal_next::plan::Object {
                     name: vec![i],
@@ -75,23 +74,25 @@ fn scan_file(
     let mut ctx = ExecutionCtx::new(session);
     let mut output = vec![];
     loop {
-        match scan.worker().step(|| 0, 1)? {
-            Progress::Reads(reads) => {
-                for read in reads {
-                    let span = read.span();
-                    if span.object == 0 {
-                        assert!(
-                            !whole_file_read,
-                            "a held whole-file suffix should satisfy this read"
-                        );
-                        whole_file_read = span.len as usize == data[0].len();
-                    }
-                    let start = span.offset as usize;
-                    let object = &data[span.object as usize];
-                    let bytes = ByteBuffer::copy_from(&object[start..start + span.len as usize]);
-                    read.complete(0, Ok(bytes));
-                }
+        let action = scan.worker().step(|| 0)?;
+        if matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(0)
+        {
+            let span = read.span();
+            if span.object == 0 {
+                assert!(
+                    !whole_file_read,
+                    "a held whole-file suffix should satisfy this read"
+                );
+                whole_file_read = span.len as usize == data[0].len();
             }
+            let start = span.offset as usize;
+            let object = &data[span.object as usize];
+            let bytes = ByteBuffer::copy_from(&object[start..start + span.len as usize]);
+            read.complete(0, Ok(bytes));
+            continue;
+        }
+        match action {
             Progress::Output(batch) => {
                 let columns = batch.array.execute::<StructArray>(&mut ctx)?;
                 for i in 0..columns.len() {
@@ -108,7 +109,7 @@ fn scan_file(
         }
     }
     let stats = scan.stats();
-    Ok((output, (stats.reads, stats.bytes_read, stats.leaves_opened)))
+    Ok((output, (stats.reads, stats.bytes_read, stats.pages_decoded)))
 }
 
 fn rows() -> Vec<Row> {

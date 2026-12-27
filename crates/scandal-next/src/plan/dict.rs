@@ -2,13 +2,11 @@
 //! one ordinary cell. Only the recipe is shared between scans.
 use std::sync::Arc;
 
-use vortex_array::arrays::VarBinView;
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::{ChunkedArray, ConstantArray, DictArray, PrimitiveArray, ScalarFn};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::cast::Cast;
-use vortex_array::stats::{Stat, StatsProviderExt};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_integer_ptype};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
@@ -241,21 +239,6 @@ impl Dictionary {
         Ok(Step::Ready(Self::new(Arc::new(array)), weight))
     }
 
-    // Only the unkeyed resolver caches a second array for ordered tests.
-    // Keyed proofs own their entry results separately.
-    pub(crate) fn string_view_reserve(&self) -> usize {
-        let array = &self.array;
-        if !matches!(array.dtype(), DType::Utf8(_)) || array.is::<VarBinView>() {
-            return 0;
-        }
-        let bytes = array
-            .statistics()
-            .get_as::<u64>(Stat::UncompressedSizeInBytes)
-            .into_inner()
-            .unwrap_or_else(|| array.nbytes()) as usize;
-        bytes.saturating_add(array.len().saturating_mul(16))
-    }
-
     pub fn checked(&self, codes: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         checked_codes(codes, self.array.len(), ctx)
     }
@@ -286,58 +269,13 @@ impl Dictionary {
 
 #[cfg(test)]
 mod tests {
-    use vortex_array::arrays::dict::DictArraySlotsExt;
-    use vortex_array::arrays::{Dict, PrimitiveArray, VarBinArray, VarBinView};
+
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::dtype::{Nullability, StructFields};
-    use vortex_expr::{col, eq, lit, lt, not_eq};
+    use vortex_expr::{col, eq, lit};
 
     use super::*;
-    use crate::condition::{Advice, BITMAP_EVALS, Conditions};
-
-    #[test]
-    fn ordered_string_tests_share_decoded_entries_with_gathers() -> VortexResult<()> {
-        let session = scandal::session::new_scan_session();
-        let mut ctx = ExecutionCtx::new(session.clone());
-        let values = VarBinArray::from_strs(vec!["", "alpha", "omega"]).into_array();
-        let root = DType::Struct(
-            StructFields::new(["x"].into_iter().collect(), vec![values.dtype().clone()]),
-            Nullability::NonNullable,
-        );
-        let Step::Ready(dict, weight) = Dictionary::finish::<()>(values.clone())? else {
-            unreachable!()
-        };
-        assert_eq!(weight, values.nbytes() as usize);
-        assert!(dict.string_view_reserve() >= 16 * values.len());
-        let gather = || dict.select(PrimitiveArray::from_iter([2u8, 0, 1, 2]).into_array());
-        let mut previous = None;
-        let filter = not_eq(col("x"), lit("")).bind(&root)?;
-        let advice = [
-            Advice::new(lt(col("x"), lit("z")).bind(&root)?)?,
-            Advice::new(lt(col("x"), lit("b")).bind(&root)?)?,
-        ];
-        let filters = Conditions::compile(&root, Some(&filter), &advice, &session)?;
-        assert_eq!(filters.len(), 3);
-        for (i, condition) in filters.iter().enumerate() {
-            dict.filter(
-                condition,
-                &PrimitiveArray::from_iter([2u8, 0, 1, 2]).into_array(),
-                &mut ctx,
-            )?
-            .unwrap();
-            let out = gather()?;
-            let entries = out.as_::<Dict>().values().clone();
-            if i == 0 {
-                assert_eq!(entries.addr(), values.addr());
-            } else {
-                assert!(entries.is::<VarBinView>());
-                if let Some(addr) = previous {
-                    assert_eq!(addr, entries.addr())
-                }
-                previous = Some(entries.addr());
-            }
-        }
-        Ok(())
-    }
+    use crate::condition::{BITMAP_EVALS, Conditions};
 
     #[test]
     fn integer_miss_needs_no_entry_bitmap() -> VortexResult<()> {

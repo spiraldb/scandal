@@ -37,20 +37,23 @@ fn drive(
 ) -> VortexResult<()> {
     let mut worker = scan.worker();
     loop {
-        match worker.step(|| 0, 8)? {
+        let action = worker.step(|| 0)?;
+        if matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(0)
+        {
+            let span = read.span();
+            let start = span.offset as usize;
+            read.complete(
+                0,
+                Ok(ByteBuffer::from(
+                    file.slice(start..start + span.len as usize),
+                )),
+            );
+            continue;
+        }
+        match action {
             Progress::Output(batch) => output(batch.array)?,
-            Progress::Reads(reads) => {
-                for read in reads {
-                    let span = read.span();
-                    let start = span.offset as usize;
-                    read.complete(
-                        0,
-                        Ok(ByteBuffer::from(
-                            file.slice(start..start + span.len as usize),
-                        )),
-                    );
-                }
-            }
+
             Progress::Done => return Ok(()),
             Progress::Continue => {}
             Progress::Idle => panic!("no outstanding reads"),
@@ -93,7 +96,6 @@ fn url_lengths() -> VortexResult<()> {
             plan.clone(),
             query,
             Config {
-                engine: scandal_next::scan::Engine::Cursor,
                 objects: (0..1u8)
                     .map(|i| scandal_next::plan::Object {
                         name: vec![i],

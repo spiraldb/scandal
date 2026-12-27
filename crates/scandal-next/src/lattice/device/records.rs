@@ -38,7 +38,7 @@ impl Records {
         }
     }
     pub(super) fn file(&self) {
-        self.files.fetch_add(1,Relaxed);
+        self.files.fetch_add(1, Relaxed);
     }
     pub(super) fn late(&self, _seat: &Seat) {
         #[cfg(any(test, feature = "counters"))]
@@ -75,7 +75,7 @@ impl Records {
         _value: &Decoded,
         _elapsed: u64,
     ) {
-        self.pages_decoded.fetch_add(1,Relaxed);
+        self.pages_decoded.fetch_add(1, Relaxed);
         #[cfg(any(test, feature = "counters"))]
         {
             self.sample(
@@ -97,19 +97,20 @@ impl Records {
     }
     pub(super) fn snapshot(&self) -> Stats {
         let [reads, bytes_read, bytes_bridged] = self.issued.each_ref().map(|n| n.load(Relaxed));
-        let stats=Stats {
-            leaves_opened:self.pages_decoded.load(Relaxed),
-            nodes_explored:self.files.load(Relaxed),
-            unread_bytes:self.flying.load(Relaxed),
-            bytes_overlapping:self.overlap.load(Relaxed),
-            needs_withdrawn:self.withdrawn.load(Relaxed),
-            bytes_wasted:self.abandoned.load(Relaxed),
+        let stats = Stats {
+            pages_decoded: self.pages_decoded.load(Relaxed),
+            files_visited: self.files.load(Relaxed),
+            bytes_in_flight: self.flying.load(Relaxed),
+            bytes_overlapping: self.overlap.load(Relaxed),
+            needs_withdrawn: self.withdrawn.load(Relaxed),
+            bytes_abandoned: self.abandoned.load(Relaxed),
             reads,
             bytes_read,
             bytes_bridged,
             ..Stats::default()
         };
-        #[cfg(not(any(test,feature="counters")))] return stats;
+        #[cfg(not(any(test, feature = "counters")))]
+        return stats;
         #[cfg(any(test, feature = "counters"))]
         {
             let n = |i: usize| self.work[i].load(Relaxed);

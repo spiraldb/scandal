@@ -204,10 +204,10 @@ fn matches_parquet_rs() {
                 (
                     work.reads,
                     work.bytes_read,
-                    work.leaves_opened,
+                    work.pages_decoded,
                     work.bytes_overlapping
                 ),
-                (stats.reads, stats.bytes_read, stats.leaves_opened, 0),
+                (stats.reads, stats.bytes_read, stats.pages_decoded, 0),
                 "{context}"
             );
             assert_eq!(got.len(), want.len(), "{context}");
@@ -220,7 +220,7 @@ fn matches_parquet_rs() {
             );
             selected += usize::from(!want.is_empty() && want.len() < rows);
             skipped += usize::from(stats.bytes_read == 0 && filter.is_some());
-            refined += usize::from(stats.leaves_opened as usize > batch.num_columns() * groups);
+            refined += usize::from(stats.pages_decoded as usize > batch.num_columns() * groups);
             assert_eq!(stats.bytes_overlapping, 0, "{context}");
             fallback += usize::from(label.contains("DELTA") || label.contains("STREAM_SPLIT"));
         }
@@ -303,10 +303,10 @@ fn several_files_match_parquet_rs() {
                 (
                     work.reads,
                     work.bytes_read,
-                    work.leaves_opened,
+                    work.pages_decoded,
                     work.bytes_overlapping
                 ),
-                (stats.reads, stats.bytes_read, stats.leaves_opened, 0),
+                (stats.reads, stats.bytes_read, stats.pages_decoded, 0),
                 "{context}"
             );
             for batch in got.iter().chain(&other) {
@@ -648,7 +648,7 @@ fn exact_numeric_flags_are_independent() {
         None,
         false,
     );
-    assert_eq!(stats.leaves_opened, 0);
+    assert_eq!(stats.pages_decoded, 0);
     for side in [6, 7] {
         let mut bounded = file.clone();
         bounded[start + side] = 0x12; // false
@@ -710,10 +710,10 @@ fn exact_numeric_flags_are_independent() {
             None,
         );
         assert_eq!(v, [expected.into()]);
-        assert_eq!(stats.leaves_opened, 0);
+        assert_eq!(stats.pages_decoded, 0);
         let (actual, stats) = exact::aggregate(open, &bounded, &session, "x", None, false);
         assert_eq!(actual, answers);
-        assert!(stats.leaves_opened > 0);
+        assert!(stats.pages_decoded > 0);
     }
 }
 
@@ -759,7 +759,7 @@ fn exact_list_count_uses_parent_rows() {
     .unwrap();
     let (v, stats) = aggregate::reduce(plan, &session, &[file], vec![request], None, None);
     assert_eq!(v, [3u64.into()]);
-    assert!(stats.leaves_opened > 0);
+    assert!(stats.pages_decoded > 0);
 }
 
 #[test]
@@ -797,7 +797,7 @@ fn membership_can_exclude_a_key_inside_the_range_without_pages() {
             rows.iter().map(|batch| batch.len()).sum::<usize>(),
             usize::from(key == 102)
         );
-        assert_eq!(stats.leaves_opened == 0, key == 101);
+        assert_eq!(stats.pages_decoded == 0, key == 101);
     }
 }
 

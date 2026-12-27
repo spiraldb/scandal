@@ -14,6 +14,7 @@ pub(crate) use elements::Membership;
 mod planning;
 pub(crate) mod unnest;
 use crate::plan::{ColumnPlan, Span};
+#[cfg(test)]
 use crate::scan::Config;
 use arc_swap::ArcSwapOption;
 pub(crate) use device::{Address, Scope};
@@ -72,9 +73,10 @@ type Seat = (
     Vec<(Goal, u64, u64, u64)>,
 );
 
+#[cfg(test)]
 impl Lattice {
     /// Image host. Reads complete in the issuing call, on the same device path.
-    pub fn drive_cursors(
+    fn drive_cursors(
         self,
         workers: usize,
         ring: impl Fn(usize) + Send + Sync + 'static,

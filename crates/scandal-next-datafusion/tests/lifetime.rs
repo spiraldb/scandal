@@ -253,10 +253,7 @@ async fn a_cursor_partition_leaves_its_arrow_slices_to_others() {
             .with_target_partitions(2)
             .with_batch_size(256),
     );
-    let table = NextTable::open([path])
-        .await
-        .unwrap()
-        .with_engine(scandal_next::scan::Engine::Cursor);
+    let table = NextTable::open([path]).await.unwrap();
     ctx.register_table("t", Arc::new(table)).unwrap();
     let plan = ctx
         .sql("SELECT b FROM t")

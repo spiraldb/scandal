@@ -5,7 +5,7 @@ from pathlib import Path
 from statistics import geometric_mean
 import sys
 
-FIRST = "first engine"
+CURSOR = "cursor"
 FIELDS = "host format query arm workers wall_ms cpu_ms reads bytes peak_rss_bytes rows_handed_over".split()
 
 
@@ -16,7 +16,7 @@ def summarize(path):
     base = {}
     for row in rows:
         key = row["host"], row["format"], row["workers"], row["query"]
-        if row["arm"] == FIRST:
+        if row["arm"] == CURSOR:
             base[key] = row
         groups[(*key[:3], key[3][0], row["arm"])].append(row)
 
@@ -40,7 +40,7 @@ def summarize(path):
                 values.append(reduce(map(parse, column)) if all(column) else "")
             means = [geometric_mean(col) for col in list(zip(*ratios))[:2]]
             total.writerow([*group, len(samples), *values, *means])
-            if group[-1] != FIRST:
+            if group[-1] != CURSOR:
                 for wall, cpu, query, ms in sorted(ratios, reverse=True)[:10]:
                     slow.writerow([*group, query, wall, cpu, ms])
 

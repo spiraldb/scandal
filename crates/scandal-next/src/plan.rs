@@ -190,24 +190,6 @@ impl<T: Send + Sync + 'static> Cell<T> {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn new(
-        inputs: Vec<Need>,
-        parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static,
-    ) -> Self {
-        Self::with_likely(inputs, vec![], parse)
-    }
-    /// `likely` lists needs that `parse` will probably ask for. The engine may fetch them early.
-    #[cfg(test)]
-    pub(crate) fn with_likely(
-        inputs: Vec<Need>,
-        likely: Vec<Need>,
-        parse: impl Fn(&Inputs) -> VortexResult<Step<T>> + Send + Sync + 'static,
-    ) -> Self {
-        Self::recipe(inputs, likely, Mode::Extensible, move |inputs, _| {
-            parse(inputs)
-        })
-    }
     fn recipe(
         inputs: Vec<Need>,
         likely: Vec<Need>,
@@ -952,16 +934,6 @@ impl<const R: bool> Plan<R> {
         );
         Ok(())
     }
-
-    pub(crate) fn child(&self, row: u64) -> VortexResult<(Arc<Self>, u64)> {
-        let Shape::Concat { row_ends, .. } = &self.shape else {
-            vortex_bail!("expected concat at {}", self.origin)
-        };
-        let index = row_ends.partition_point(|&end| end <= row);
-        let child = self.get(index)?;
-        let start = row_ends[index] - child.rows;
-        Ok((child, start))
-    }
 }
 
 impl ColumnPlan {
@@ -969,24 +941,6 @@ impl ColumnPlan {
     /// them with the batch that needs the data, after selection.
     pub fn packed(rows: u64, dtype: DType, contents: Cell<Arc<Self>>) -> Self {
         Self::new(rows, dtype, Shape::Packed(contents))
-    }
-
-    pub(crate) fn coarse_bytes(&self) -> Option<usize> {
-        match self.shape() {
-            Shape::Packed(cell) => Some(
-                cell.erase()
-                    .inputs()
-                    .iter()
-                    .map(|n| match n {
-                        Need::Bytes(s) => s.len as usize,
-                        Need::Value(_) => 0,
-                    })
-                    .sum(),
-            ),
-            Shape::Dict { codes, .. } => codes.coarse_bytes(),
-            Shape::Leaf(leaf) => Some(leaf_bytes(leaf)),
-            _ => None,
-        }
     }
 }
 
@@ -1190,18 +1144,6 @@ impl Plan {
         })
     }
 }
-
-
-pub(crate) fn leaf_bytes(leaf: &Leaf) -> usize {
-    leaf.inputs
-        .iter()
-        .map(|need| match need {
-            Need::Bytes(span) => span.len as usize,
-            Need::Value(_) => 0,
-        })
-        .sum()
-}
-
 
 impl<const R: bool> Plan<R> {
     pub(crate) fn zone_cells<'a>(

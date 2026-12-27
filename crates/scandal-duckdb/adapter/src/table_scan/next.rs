@@ -280,10 +280,6 @@ impl Bound {
                 fetch: *fetch,
             });
         }
-        // SAFETY: the context is live during global init.
-        if unsafe { cpp::duckdb_vx_next_cursor(context) } {
-            config.engine = scandal_next::scan::Engine::Cursor;
-        }
         Host::new(
             context,
             objects,
@@ -423,16 +419,12 @@ impl Host {
         open: impl FnOnce(Config) -> VortexResult<Scan>,
         mut config: Config,
     ) -> VortexResult<Self> {
-        if config.engine == scandal_next::scan::Engine::Cursor {
-            let mut manager = 0;
-            // SAFETY: the context is live during global init. Only the
-            // identity of its buffer manager crosses the call.
-            let limit = unsafe { cpp::duckdb_vx_memory_limit(context, &raw mut manager) };
-            config.memory = usize::try_from(limit).unwrap_or(usize::MAX);
-            config.bank = Some(scandal_next::scan::Memory::shared(manager, config.memory));
-        } else if let Some(budget) = config.session.scan_budget() {
-            config.memory = budget.capacity_bytes();
-        }
+        let mut manager = 0;
+        // SAFETY: the context is live during global init. Only the
+        // identity of its buffer manager crosses the call.
+        let limit = unsafe { cpp::duckdb_vx_memory_limit(context, &raw mut manager) };
+        config.memory = usize::try_from(limit).unwrap_or(usize::MAX);
+        config.bank = Some(scandal_next::scan::Memory::shared(manager, config.memory));
         let file = File {
             objects,
             start: Instant::now(),
@@ -557,7 +549,7 @@ impl Host {
                 scan.cancel(vortex_err!("DuckDB query interrupted"));
             }
             let epoch = bell.epoch();
-            let progress = local.worker.step(|| file.now(), 0);
+            let progress = local.worker.step(|| file.now());
             self.reading.keep_reading();
             match progress {
                 Err(error) => return Polled::Ready(Some(Err(error))),
@@ -615,7 +607,7 @@ impl Host {
                         return Polled::Blocked(IoWait::Parked);
                     }
                 }
-                Ok(Progress::Continue | Progress::Reads(_)) => {
+                Ok(Progress::Continue) => {
                     if self.local || !self.reading.has_tasks() {
                         self.reading.read_one();
                     }

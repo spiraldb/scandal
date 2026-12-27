@@ -33,8 +33,6 @@ pub(crate) struct BoundQuery {
     pub(crate) projection: Option<(Input, Output)>,
     /// Scalar slots only, when zone answers can make their input rows differ.
     pub(crate) measures: Vec<Input>,
-    /// Upper bound on contributions to any checked sum, including across cuts.
-    pub(crate) row_bound: u64,
     pub(crate) columns: Vec<Arc<Field>>,
     pub(crate) projected: usize,
     /// The last column flags the rows that are gone, and the first condition drops them.
@@ -180,7 +178,6 @@ impl BoundQuery {
                 conditions,
                 projection,
                 measures,
-                row_bound: u64::MAX,
                 columns: fields.columns,
                 projected,
                 deletes: false,

@@ -8,7 +8,7 @@ Append e.g. --queries C19 T1 --workers 8 --hosts df to each command for a subset
 Keep a separate CSV per build. Timing commands invoke quiet.sh from bench/suite.
 A timeout (124) leaves only completed queries. Repeat the same command to resume.
 Each timing starts with one warm-up and one screening triple. Only differences
-over 5% between candidate and present on CPU or wall trigger four blocks of
+over 5% between cursor and scandal on CPU or wall trigger four blocks of
 alternating pairs. The CSV gives medians of block means in ns. Rounds counts
 measured triples, excluding the discarded screen on a repeat. Confirmation
 replaces the entire timing triple in reports and preserves both rows on disk.
@@ -38,7 +38,7 @@ HOSTS = {"du": "DuckDB", "df": "DataFusion"}
 FORMATS = ("parquet", "vortex")
 WORKERS = (1, 8, 32)
 QUERIES = [f"C{i}" for i in range(43)] + [f"T{i}" for i in range(1, 23)]
-ARMS = ("native", "present", "candidate")
+ARMS = ("native", "scandal", "cursor")
 METRICS = ("reads", "bytes", "batches", "cpu", "wall")
 AUDIT = ("recipes", "held", "out")
 FIELDS = ["phase", "host", "format", "workers", "query", "rows", "rounds"] + [
@@ -86,7 +86,7 @@ def outside(x, y):
 
 
 def outlier(row):
-    return any(outside(int(row[f"present_{m}"]), int(row[f"candidate_{m}"]))
+    return any(outside(int(row[f"scandal_{m}"]), int(row[f"cursor_{m}"]))
                for m in ("cpu", "wall"))
 
 
@@ -125,11 +125,11 @@ def report(keys, data):
                 gm, x, y, wins, losses = summary(pairs)
                 print(f"  {arm}/{baseline} {metric} gm={gm:.4f} totals_ns={y}/{x} wins={wins} losses={losses}")
         for r in timed:
-            delta = [int(r[f"candidate_{m}"])/int(r[f"present_{m}"])-1 for m in ("cpu", "wall")]
+            delta = [int(r[f"cursor_{m}"])/int(r[f"scandal_{m}"])-1 for m in ("cpu", "wall")]
             noisy += outlier(r)
             differences.append((max(map(abs, delta)), *group, r["query"], *delta))
     confirmed = sum(("confirm", k) in data for k in keys)
-    print(f"present vs candidate outside 5%: {noisy}, missing: {missing}, confirmations: {confirmed}")
+    print(f"scandal vs cursor outside 5%: {noisy}, missing: {missing}, confirmations: {confirmed}")
     for _, h, f, w, q, cpu, wall in worst(differences):
         print(h, f, w, q, f"cpu {cpu:+.2%} wall {wall:+.2%}")
     unaudited = any(not data["count", k][f"{a}_{m}"] for k in keys if ("count", k) in data

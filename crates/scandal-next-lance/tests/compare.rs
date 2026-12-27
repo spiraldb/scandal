@@ -67,9 +67,16 @@ fn drive(scan: &Scan, disk: &Disk, link: LinkEstimate) -> VortexResult<Batches> 
     let clock = Count::new(0);
     let (mut worker, mut batches, mut flying) = (scan.worker(), vec![], vec![]);
     loop {
-        match worker.step(|| clock.get(), usize::MAX)? {
+        let action = worker.step(|| clock.get())?;
+        if matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(clock.get())
+        {
+            flying.push(read);
+            continue;
+        }
+        match action {
             Progress::Output(batch) => batches.push(batch.array),
-            Progress::Reads(reads) => flying.extend(reads),
+
             Progress::Continue => {}
             Progress::Done => return Ok(batches),
             Progress::Idle => {
@@ -98,7 +105,7 @@ fn new(
             name: b"file".to_vec(),
             revision: vec![],
         }],
-        engine: scandal_next::scan::Engine::Cursor,
+
         ..Config::new(session.clone())
     };
     let root = scandal_next_lance::open(0, disk.file.len() as u64, session);

@@ -53,7 +53,7 @@ impl Lattice {
                         continue;
                     }
                     let known = Runs::zones(column.path.clone(), 0, &table, &mut self.ctx.clone())?;
-                    catalog.meet(0..self.plan.rows(), &known, None);
+                    catalog.meet(0..self.plan.rows(), &known);
                 }
             }
             if let Some((path, _)) = &self.order

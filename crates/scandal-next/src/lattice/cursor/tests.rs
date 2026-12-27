@@ -1299,7 +1299,6 @@ impl Lattice {
                     Ok(Progress::Continue) => Poll::Ready(Ok(true)),
                     Ok(Progress::Idle) => Poll::Pending,
                     Ok(Progress::Done) => Poll::Ready(Ok(false)),
-                    Ok(Progress::Reads(_)) => unreachable!(),
                     Err(e) => Poll::Ready(Err(Failure::Format(e))),
                 }
             })

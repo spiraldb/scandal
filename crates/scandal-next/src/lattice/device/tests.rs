@@ -58,7 +58,6 @@ fn one_poller_sleeps_for_joined_read_and_shares_its_failure() {
         let bells = Arc::new(AtomicUsize::new(0));
         let ring = bells.clone();
         let config = Config {
-            engine: scan::Engine::Cursor,
             memory: 1024,
             reads: 8,
             workers: 128,
@@ -74,7 +73,7 @@ fn one_poller_sleeps_for_joined_read_and_shares_its_failure() {
         let scan = scan::Scan::open(plan, query, config).unwrap();
         let mut worker = scan.worker();
         let mut step = || loop {
-            match worker.step(|| 0, 0) {
+            match worker.step(|| 0) {
                 Ok(Progress::Continue) => (),
                 other => return other,
             }
@@ -98,7 +97,7 @@ fn one_poller_sleeps_for_joined_read_and_shares_its_failure() {
         } else {
             assert!(matches!(step(),Err(e) if e.to_string().contains(fault)));
             scan.cancel(vortex_err!("host abandoning after first failure"));
-            assert!(matches!(scan.worker().step(||0,0),Err(e) if e.to_string().contains(fault)));
+            assert!(matches!(scan.worker().step(||0),Err(e) if e.to_string().contains(fault)));
         }
     }
 }
@@ -140,7 +139,6 @@ fn reverse_landings_cannot_reorder_unequal_pages() {
         emit: Path::project(&root, vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()]).unwrap(),
     };
     let config = Config {
-        engine: scan::Engine::Cursor,
         memory: 1024,
         reads: 8,
         workers: 8,
@@ -155,7 +153,7 @@ fn reverse_landings_cannot_reorder_unequal_pages() {
     let mut ranges = vec![];
     let mut pending = vec![];
     loop {
-        match worker.step(|| 0, 0).unwrap() {
+        match worker.step(|| 0).unwrap() {
             Progress::Continue => (),
             Progress::Idle => {
                 pending.extend(reads(&scan));
@@ -167,7 +165,6 @@ fn reverse_landings_cannot_reorder_unequal_pages() {
                 ranges.push(batch.rows.bounds().unwrap());
             }
             Progress::Done => break,
-            Progress::Reads(_) => unreachable!(),
         }
     }
     // Both columns cross the five-row planning grid.
@@ -213,7 +210,6 @@ fn limit_closes_crossing_pages_without_visiting_the_suffix() {
         emit: Path::project(&root, vec![FieldOrdinal(1).into(), FieldOrdinal(0).into()]).unwrap(),
     };
     let config = Config {
-        engine: scan::Engine::Cursor,
         memory: 1024,
         reads: 8,
         workers: 32,
@@ -223,7 +219,7 @@ fn limit_closes_crossing_pages_without_visiting_the_suffix() {
     let mut worker = scan.worker();
     let mut out = vec![];
     loop {
-        match worker.step(|| 0, 0).unwrap() {
+        match worker.step(|| 0).unwrap() {
             Progress::Continue => (),
             Progress::Output(batch) => out.extend(batch.positions()),
             Progress::Done => break,
@@ -286,7 +282,6 @@ fn check_late_bounds(offsets: &[i64]) {
         emit: Path::project(&root, vec![FieldOrdinal(1).into(), FieldOrdinal(0).into()]).unwrap(),
     };
     let config = Config {
-        engine: scan::Engine::Cursor,
         workers: 1,
         memory: 1024,
         reads: 1,
@@ -296,10 +291,10 @@ fn check_late_bounds(offsets: &[i64]) {
     let mut worker = scan.worker();
     let mut out = vec![];
     loop {
-        match worker.step(|| 0, 0).unwrap() {
+        match worker.step(|| 0).unwrap() {
             Progress::Continue => {
                 // Both projected columns are eligible only after settlement.
-                if scan.stats().leaves_opened == 1 {
+                if scan.stats().pages_decoded == 1 {
                     bound.store(3, Relaxed)
                 }
             }
@@ -362,7 +357,6 @@ fn check_cases(expand: bool) {
             emit: case.emit,
         };
         let config = Config {
-            engine: scan::Engine::Cursor,
             memory: 1024,
             reads: slots,
             workers,
@@ -385,7 +379,7 @@ fn check_cases(expand: bool) {
             } else {
                 pick(workers as u64) as usize
             };
-            let step = pollers[seat].step(|| turn, 0);
+            let step = pollers[seat].step(|| turn);
             // The failure counts unless the rows before it are all that is wanted.
             let step = match step {
                 Err(_) if case.fails.is_some() && (case.rows.len() as u64) < limit => {
@@ -408,7 +402,6 @@ fn check_cases(expand: bool) {
                     );
                 }
                 Progress::Done => break,
-                Progress::Reads(_) => unreachable!(),
             }
             if idle || (!pending.is_empty() && pick(2) == 0) {
                 assert!(!pending.is_empty(), "no work at seed {seed}");
@@ -482,7 +475,6 @@ fn one_worker_reads_no_future_file_ends_and_folds_all_files() {
         emit: Emit::scalar_aggregate(vec![request]),
     };
     let config = Config {
-        engine: scan::Engine::Cursor,
         workers: 1,
         memory: 1024,
         reads: 1,
@@ -494,18 +486,18 @@ fn one_worker_reads_no_future_file_ends_and_folds_all_files() {
     };
     let mut ctx = ExecutionCtx::new(config.session.clone());
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
-    assert_eq!(scan.stats().nodes_explored, 0);
+    assert_eq!(scan.stats().files_visited, 0);
     let mut worker = scan.worker();
     let mut partials = vec![];
     loop {
-        match worker.step(|| 0, 0).unwrap() {
+        match worker.step(|| 0).unwrap() {
             Progress::Continue => (),
             Progress::Idle => {
                 let mut jobs = reads(&scan);
                 let job = jobs.pop().unwrap();
                 let file = next.fetch_add(1, Relaxed) as u64;
                 assert_eq!((job.span().offset, job.span().len), (file, 1));
-                assert_eq!(scan.stats().nodes_explored, file + 1);
+                assert_eq!(scan.stats().files_visited, file + 1);
                 job.complete(2, Ok(vec![0].into()));
             }
             Progress::Output(batch) => {
@@ -514,7 +506,6 @@ fn one_worker_reads_no_future_file_ends_and_folds_all_files() {
                 partials.push(IntegerSum::wide_value(&state).unwrap().unwrap());
             }
             Progress::Done => break,
-            Progress::Reads(_) => unreachable!(),
         }
     }
     assert_eq!(next.load(Relaxed), 100);
@@ -557,7 +548,6 @@ fn one_hit_short_on_a_crossing_page() {
             emit: Path::project(&root, vec![FieldOrdinal(1).into()]).unwrap(),
         };
         let config = Config {
-            engine: scan::Engine::Cursor,
             workers: 1,
             memory: 1024,
             reads: 1,
@@ -567,7 +557,7 @@ fn one_hit_short_on_a_crossing_page() {
         let mut worker = scan.worker();
         let mut out = vec![];
         loop {
-            match worker.step(|| 0, 0).unwrap() {
+            match worker.step(|| 0).unwrap() {
                 Progress::Continue => (),
                 Progress::Output(batch) => out.extend(batch.positions()),
                 Progress::Done => break,
@@ -617,7 +607,6 @@ fn small(memory: usize, reads: usize, bells: Arc<AtomicUsize>, sizes: &[u64]) ->
         emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
     };
     let config = Config {
-        engine: scan::Engine::Cursor,
         workers: 2,
         memory,
         reads,
@@ -635,7 +624,7 @@ fn small(memory: usize, reads: usize, bells: Arc<AtomicUsize>, sizes: &[u64]) ->
 
 fn advance(worker: &mut scan::Worker) -> VortexResult<Progress> {
     for turn in 1..100 {
-        match worker.step(|| turn, 0)? {
+        match worker.step(|| turn)? {
             Progress::Continue => (),
             other => return Ok(other),
         }
@@ -736,7 +725,6 @@ fn bound_after_settlement_suppresses_payload_read() {
         emit: Path::project(&root, vec![FieldOrdinal(1).into(), FieldOrdinal(0).into()]).unwrap(),
     };
     let config = Config {
-        engine: scan::Engine::Cursor,
         workers: 1,
         objects: vec![Object {
             name: vec![1],
@@ -748,8 +736,8 @@ fn bound_after_settlement_suppresses_payload_read() {
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
     let mut worker = scan.worker();
-    while matches!(worker.step(|| 0, 0).unwrap(), Progress::Continue) {
-        if scan.stats().leaves_opened == 1 {
+    while matches!(worker.step(|| 0).unwrap(), Progress::Continue) {
+        if scan.stats().pages_decoded == 1 {
             bound.store(0, Relaxed)
         }
     }
@@ -805,7 +793,6 @@ fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
         emit: Path::project(&root, vec![FieldOrdinal(1).into(), FieldOrdinal(0).into()]).unwrap(),
     };
     let config = Config {
-        engine: scan::Engine::Cursor,
         workers: 1,
         memory: 1,
         reads: 1,
@@ -882,7 +869,6 @@ fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
             emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
         };
         let config = Config {
-            engine: scan::Engine::Cursor,
             workers: 2,
             memory: 1024,
             reads: 4,
@@ -970,7 +956,6 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
     };
     let config = Config {
-        engine: scan::Engine::Cursor,
         workers: 1,
         objects: vec![Object {
             name: vec![1],
@@ -1002,7 +987,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
             );
         }
         loop {
-            match worker.step(|| clock.fetch_add(1, Relaxed), 0).unwrap() {
+            match worker.step(|| clock.fetch_add(1, Relaxed)).unwrap() {
                 Progress::Continue => (),
                 Progress::Output(batch) => rows.extend(batch.positions()),
                 Progress::Idle => break,
@@ -1048,7 +1033,6 @@ fn shared_page_input_is_read_and_funded_once() {
         emit: Path::project(&root, vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()]).unwrap(),
     };
     let config = Config {
-        engine: scan::Engine::Cursor,
         workers: 1,
         memory: 1024,
         reads: 2,
@@ -1094,7 +1078,6 @@ fn shared_irregular_page_ends_need_no_reassembly() {
         emit: Path::project(&root, vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()]).unwrap(),
     };
     let config = Config {
-        engine: scan::Engine::Cursor,
         memory: 1024,
         reads: 1,
         ..Config::new(scandal::session::new_scan_session())
@@ -1172,7 +1155,6 @@ fn generated_heaps() {
             emit: case.emit,
         };
         let config = Config {
-            engine: scan::Engine::Cursor,
             workers: [1, 3, 8][seed % 3],
             memory: 1024,
             reads: 4,
@@ -1193,7 +1175,7 @@ fn generated_heaps() {
         let order = |v: &i64| if descending { -v } else { *v };
         let mut heap = vec![];
         for turn in 0..20000 {
-            match pollers[pick(workers) as usize].step(|| 0, 0).unwrap() {
+            match pollers[pick(workers) as usize].step(|| 0).unwrap() {
                 Progress::Output(batch) => {
                     assert!(
                         !heap.is_empty() || batch.rows.len() <= k,
@@ -1213,7 +1195,6 @@ fn generated_heaps() {
                 }
                 Progress::Done => break,
                 Progress::Idle | Progress::Continue => (),
-                Progress::Reads(_) => unreachable!(),
             }
             for read in reads(&scan) {
                 let len = read.span().len as usize;
@@ -1311,7 +1292,6 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
         };
         let mut issued = vec![];
         let config = Config {
-            engine: scan::Engine::Cursor,
             workers: 1,
             memory: 4096,
             reads: 1,
@@ -1338,7 +1318,7 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
                 ));
                 job.complete(0, Ok(vec![0; span.len as usize].into()));
             }
-            match worker.step(|| 0, 0).unwrap() {
+            match worker.step(|| 0).unwrap() {
                 Progress::Output(batch) => {
                     out.extend(batch.positions());
                     bound.store(if descending { 77 } else { 2 }, Relaxed);
@@ -1403,7 +1383,6 @@ pub(in super::super) fn table(columns: Vec<Arc<ColumnPlan>>) -> Arc<Plan> {
 
 /// One question to either engine. The first worker of several gets the turns that the others leave.
 pub(in super::super) struct Ask {
-    pub engine: scan::Engine,
     pub workers: usize,
     pub plan: Arc<Plan>,
     pub filter: Option<vortex_expr::Expression>,
@@ -1418,7 +1397,6 @@ impl Ask {
     /// A late read arrives when nothing else is left to do.
     fn run(self, late: Option<u64>) -> Result<(Vec<Batch>, Vec<u64>), String> {
         let Self {
-            engine,
             workers,
             plan,
             filter,
@@ -1438,7 +1416,6 @@ impl Ask {
         let mut read = vec![];
         let mut held = vec![];
         let config = Config {
-            engine,
             workers,
             memory: 1 << 20,
             reads: 4,
@@ -1462,7 +1439,7 @@ impl Ask {
                 job.complete(0, Ok(vec![0; span.len as usize].into()));
             }
             match seats[turn % workers]
-                .step(|| 0, 0)
+                .step(|| 0)
                 .map_err(|e| e.to_string())?
             {
                 Progress::Output(batch) => out.push(batch),

@@ -9,7 +9,7 @@ use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryLimit;
 use parking_lot::Mutex;
 use scandal_next::scan::{
-    Batch, Config, Engine, LinkEstimate, Progress, QueuedReader, Read, ReaderQueue, Scan, Worker,
+    Batch, Config, LinkEstimate, Progress, QueuedReader, Read, ReaderQueue, Scan, Worker,
 };
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -19,7 +19,11 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::files::Files;
-use crate::trace::{self, Did, Event, now};
+use std::{sync::OnceLock, time::Instant};
+fn now() -> u64 {
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(STARTED.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
 
 /// Steps without a batch before other Tokio tasks get their turn.
 const STEPS: usize = 8;
@@ -27,7 +31,6 @@ const STEPS: usize = 8;
 /// One scan and its reads. Only partitions that are polled make it advance.
 pub(crate) struct Host {
     pub scan: Scan,
-    engine: Engine,
     /// A partition may never be polled after receiving an Arrow slice.
     /// Leave the rest with the host so any remaining caller can drain it.
     pub slices: SegQueue<(RecordBatch, usize)>,
@@ -55,15 +58,11 @@ impl Host {
         session: &VortexSession,
         task: &TaskContext,
         workers: usize,
-        engine: Option<Engine>,
         open: impl FnOnce(Config) -> VortexResult<Scan>,
     ) -> VortexResult<Arc<Self>> {
         let progress = Arc::new(Notify::new());
         let waiting = Arc::clone(&progress);
-        let notify = Arc::new(move || {
-            trace::notified();
-            waiting.notify_waiters()
-        });
+        let notify = Arc::new(move || waiting.notify_waiters());
         let readers = Readers::default();
         let mut config = Config {
             notify,
@@ -71,9 +70,6 @@ impl Host {
             objects: files.objects.clone(),
             ..Config::new(session.clone())
         };
-        if let Some(engine) = engine {
-            config.engine = engine
-        }
         if let MemoryLimit::Finite(bytes) = task.memory_pool().memory_limit() {
             config.memory = bytes
         }
@@ -89,15 +85,12 @@ impl Host {
         if !local {
             config.link = LinkEstimate::OBJECT_STORE
         }
-        let engine = config.engine;
-        if engine == Engine::Cursor {
-            let pool = task.memory_pool();
-            if matches!(pool.memory_limit(), MemoryLimit::Infinite) {
-                config.memory = usize::MAX
-            }
-            let id = Arc::as_ptr(pool).cast::<()>() as usize;
-            config.bank = Some(scandal_next::scan::Memory::shared(id, config.memory));
+        let pool = task.memory_pool();
+        if matches!(pool.memory_limit(), MemoryLimit::Infinite) {
+            config.memory = usize::MAX
         }
+        let id = Arc::as_ptr(pool).cast::<()>() as usize;
+        config.bank = Some(scandal_next::scan::Memory::shared(id, config.memory));
         let scan = open(config)?;
         // Every partition, including late starters, observes the same error.
         if let Err(error) = files.validate() {
@@ -105,7 +98,6 @@ impl Host {
         }
         Ok(Arc::new(Self {
             scan,
-            engine,
             slices: SegQueue::new(),
             files,
             local,
@@ -121,14 +113,12 @@ impl Host {
         Partition {
             worker: self.scan.worker(),
             host: Arc::clone(self),
-            events: vec![],
         }
     }
 
     /// Spend this turn on a local read. Only a cache miss goes to a blocking task.
     #[cfg(target_os = "linux")]
     fn local_read(self: &Arc<Self>, read: Read) {
-        let from = now();
         let span = match read.span_in(&self.files.objects) {
             Ok(span) => span,
             Err(e) => {
@@ -138,13 +128,11 @@ impl Host {
         };
         let (bytes, done) = self.files.cached(span);
         if done == bytes.len() {
-            trace::landed(from, done);
             read.complete(now(), Ok(bytes.freeze()));
         } else {
             let reader = Reader::new(self, read);
             self.readers.tasks.lock().spawn_blocking(move || {
                 let bytes = reader.files().finish(span, bytes, done);
-                trace::landed(from, span.len as usize);
                 reader.complete(bytes);
             });
         }
@@ -263,28 +251,12 @@ impl Drop for OnCancel {
 pub(crate) struct Partition {
     worker: Worker,
     pub host: Arc<Host>,
-    events: Vec<Event>,
 }
 
 impl Partition {
     /// The next batch, stepped on the thread that polls. It waits without blocking that thread.
     pub async fn next(&mut self) -> VortexResult<Option<Batch>> {
-        let Self {
-            worker,
-            host,
-            events,
-        } = self;
-        let on = trace::is_on();
-        let mut note = |did, from, why| {
-            if on {
-                events.push(Event {
-                    did,
-                    from,
-                    to: now(),
-                    why,
-                })
-            }
-        };
+        let Self { worker, host } = self;
         let mut left = STEPS;
         loop {
             if left == 0 {
@@ -294,23 +266,9 @@ impl Partition {
             left -= 1;
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
-            let from = if on { now() } else { 0 };
-            // A cursor seat can keep asking for local reads across turns.
-            let pull = cfg!(target_os = "linux") && host.local && host.engine == Engine::Cursor;
-            let done = worker.step(now, usize::from(pull))?;
-            note(
-                match &done {
-                    Progress::Output(_) => Did::Output,
-                    Progress::Idle | Progress::Done => Did::Look,
-                    _ => Did::Work,
-                },
-                from,
-                "",
-            );
+            let done = worker.step(now)?;
             #[cfg(target_os = "linux")]
-            // Use the rest of this turn for a new local request before
-            // keep_reading sends it to a blocking task. A reader that
-            // already pulled above keeps its role on the next turn.
+            // Try a local read before submitting calls to the pool.
             if left > 0
                 && host.local
                 && matches!(done, Progress::Continue | Progress::Idle)
@@ -320,30 +278,18 @@ impl Partition {
                 left -= 1;
                 host.local_read(read);
             }
-            #[cfg(target_os = "linux")]
-            let done = match done {
-                Progress::Reads(reads) => {
-                    for read in reads {
-                        host.local_read(read)
-                    }
-                    Progress::Continue
-                }
-                step => step,
-            };
             host.keep_reading()?;
             match done {
                 Progress::Output(batch) => return Ok(Some(batch)),
                 Progress::Done => break,
-                Progress::Continue | Progress::Reads(_) => {}
+                Progress::Continue => {}
                 Progress::Idle => {
-                    let (why, from) = (trace::why(), if on { now() } else { 0 });
                     progress.await;
-                    note(Did::Sleep, from, why);
                 }
             }
             // A decode can wake another partition on this runtime. Let it run
             // before starting another turn. Keep the existing poll ceiling.
-            if host.engine == Engine::Cursor && host.partitions.load(SeqCst) > 1 {
+            if host.partitions.load(SeqCst) > 1 {
                 left = 0;
             }
         }
@@ -364,7 +310,6 @@ impl Partition {
 
 impl Drop for Partition {
     fn drop(&mut self) {
-        trace::lane(std::mem::take(&mut self.events));
         let host = &self.host;
         let is_last = host.partitions.fetch_sub(1, SeqCst) == 1;
         if std::thread::panicking() {

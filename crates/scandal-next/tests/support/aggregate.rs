@@ -51,7 +51,22 @@ pub fn reduce(
     let mut worker = scan.worker();
     let mut ctx = session.create_execution_ctx();
     loop {
-        match worker.step(|| 0, 3).unwrap() {
+        let action = worker.step(|| 0).unwrap();
+        if matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(0)
+        {
+            let span = read.span();
+            let file = files[span.object as usize].as_ref();
+            let start = span.offset as usize;
+            read.complete(
+                0,
+                Ok(ByteBuffer::copy_from(
+                    &file[start..start + span.len as usize],
+                )),
+            );
+            continue;
+        }
+        match action {
             Progress::Output(batch) => {
                 assert!(batch.rows.is_empty());
                 let array = batch.array.execute::<StructArray>(&mut ctx).unwrap();
@@ -63,19 +78,7 @@ pub fn reduce(
                         .unwrap();
                 }
             }
-            Progress::Reads(reads) => {
-                for read in reads.into_iter().rev() {
-                    let span = read.span();
-                    let file = files[span.object as usize].as_ref();
-                    let start = span.offset as usize;
-                    read.complete(
-                        0,
-                        Ok(ByteBuffer::copy_from(
-                            &file[start..start + span.len as usize],
-                        )),
-                    );
-                }
-            }
+
             Progress::Continue => {}
             Progress::Idle => panic!("no outstanding reads"),
             Progress::Done => {

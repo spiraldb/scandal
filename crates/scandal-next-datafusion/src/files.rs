@@ -25,8 +25,6 @@ use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::trace;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Parquet,
@@ -282,14 +280,12 @@ impl Files {
         };
         file.reads.fetch_add(1, Relaxed);
         file.bytes_read.fetch_add(len as u64, Relaxed);
-        trace::read(len, || {
-            Ok(LocalFileDriver::read_at(
-                local,
-                span.offset,
-                len,
-                file.format.alignment(),
-            )?)
-        })
+        Ok(LocalFileDriver::read_at(
+            local,
+            span.offset,
+            len,
+            file.format.alignment(),
+        )?)
     }
 
     /// For the threads of the runtime.
@@ -303,7 +299,6 @@ impl Files {
         };
         file.reads.fetch_add(1, Relaxed);
         file.bytes_read.fetch_add(len as u64, Relaxed);
-        let from = trace::now();
         let range = span.offset..span.offset + len as u64;
         let options = GetOptions {
             range: Some(GetRange::Bounded(range.clone())),
@@ -328,7 +323,6 @@ impl Files {
             .bytes()
             .await
             .map_err(|e| vortex_err!("{}: {e}", meta.location))?;
-        trace::landed(from, len);
         Ok(ByteBuffer::from(bytes).aligned(file.format.alignment()))
     }
 

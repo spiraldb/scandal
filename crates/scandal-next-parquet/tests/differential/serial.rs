@@ -75,7 +75,7 @@ fn encodings_and_types() {
 }
 
 /// Equal physical work per query, including the cold footer. Feed identical completion
-/// order and lookahead to both readers, independently of the serial oracle above.
+/// order and scheduling to both readers, independently of the serial oracle above.
 #[test]
 fn paired_chunk_readers() {
     let session = scandal::session::new_scan_session();
@@ -108,7 +108,7 @@ fn paired_chunk_readers() {
                 got.len() as u64,
                 stats.reads,
                 stats.bytes_read,
-                stats.leaves_opened,
+                stats.pages_decoded,
             ]
         };
         let baseline = run(scandal_next_parquet::open);

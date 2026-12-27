@@ -2,7 +2,7 @@
 use super::device::tests::{Ask, ints, table};
 use super::*;
 use crate::plan::{Cell, Plan};
-use crate::scan::{Engine as Kind, Wanted};
+use crate::scan::Wanted;
 use scandal::plan::{AggRequest, Emit};
 use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::sum::Sum};
 use vortex_array::dtype::Nullability::NonNullable;
@@ -22,7 +22,7 @@ fn quotient() -> Expression {
 /// for no other. A later test may hide it only by running first, which it does when it is known to be the better buy.
 #[test]
 fn an_error_counts_only_for_rows_that_the_earlier_tests_kept() {
-    for (engine, workers) in [(Kind::Cursor, 1), (Kind::Cursor, 3)] {
+    for workers in [1, 3] {
         for (cut, n) in [
             (vec![6], 6),
             (vec![1, 2, 6], 2),
@@ -38,7 +38,6 @@ fn an_error_counts_only_for_rows_that_the_earlier_tests_kept() {
             };
             let run = |plan, filter, rows, wanted| {
                 Ask {
-                    engine,
                     workers,
                     plan,
                     filter: Some(filter),
@@ -48,7 +47,7 @@ fn an_error_counts_only_for_rows_that_the_earlier_tests_kept() {
                 }
                 .positions()
             };
-            let what = format!("{engine:?} {workers} {cut:?}");
+            let what = format!("{workers} {cut:?}");
             // An earlier test guards, also one that can fail itself.
             assert_eq!(
                 run(
@@ -127,7 +126,6 @@ fn an_error_counts_only_for_rows_that_the_earlier_tests_kept() {
 #[test]
 fn a_branch_that_is_not_taken_cannot_fail_the_output() {
     {
-        let engine = Kind::Cursor;
         let safe = || case_when(gt(col("b"), lit(0i64)), quotient(), lit(0i64));
         let plan = table(vec![
             ints([0; 4], &[4], 0),
@@ -135,7 +133,6 @@ fn a_branch_that_is_not_taken_cannot_fail_the_output() {
         ]);
         let ask = |emit: Emit| {
             Ask {
-                engine,
                 workers: 1,
                 plan: plan.clone(),
                 filter: None,
@@ -153,7 +150,7 @@ fn a_branch_that_is_not_taken_cannot_fail_the_output() {
         assert_eq!(
             ask(emit).unwrap(),
             [[Some(4)], [Some(0)], [Some(12)], [Some(0)]],
-            "{engine:?}"
+            ""
         );
         let sum = AggRequest::expr(
             safe().bind(plan.dtype()).unwrap(),
@@ -162,7 +159,7 @@ fn a_branch_that_is_not_taken_cannot_fail_the_output() {
         assert_eq!(
             ask(Emit::scalar_aggregate(vec![sum.clone()])).unwrap(),
             [[Some(16)]],
-            "{engine:?}"
+            ""
         );
         assert!(
             ask(Emit::Project(
@@ -171,7 +168,7 @@ fn a_branch_that_is_not_taken_cannot_fail_the_output() {
                     .unwrap()
             ))
             .is_err(),
-            "{engine:?}"
+            ""
         );
     }
 }

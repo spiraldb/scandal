@@ -39,7 +39,6 @@ use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use rustix::time::{ClockId, clock_gettime};
 use scandal_datafusion::{ScandalExec, SessionStateBuilderExt};
 use scandal_datafusion::{ScandalFormat, ScandalTableConfig, ScandalTableProvider};
-use scandal_next::scan::Engine;
 use scandal_next_datafusion::{NextExec, NextTable};
 use vortex_datafusion::{VortexFormat, VortexTableOptions};
 use vortex_io::session::RuntimeSessionExt;
@@ -64,7 +63,7 @@ fn args() -> Args {
         tables: BTreeMap::new(),
         partitions: 8,
         only: None,
-        engines: ["df", "old", "new"].map(String::from).to_vec(),
+        engines: ["df", "old", "cursor"].map(String::from).to_vec(),
         plan: false,
         reps: 1,
         scan_only: false,
@@ -134,7 +133,7 @@ fn drained(queued: usize, unread: usize, ready: usize) -> Result<()> {
 // This covers visible execution nodes. It cannot certify released allocations.
 fn check_end(plan: &dyn ExecutionPlan) -> Result<()> {
     if let Some(stats) = plan.downcast_ref::<NextExec>().and_then(NextExec::stats) {
-        drained(stats.queued_bytes, stats.unread_bytes, stats.ready)?;
+        drained(stats.queued_bytes, stats.bytes_in_flight, stats.ready)?;
     }
     for child in plan.children() {
         check_end(child.as_ref())?;
@@ -168,7 +167,7 @@ async fn run(
     let state = match engine {
         "old" => builder.with_scandal_optimizer_rules(),
         "df" | "v2" => builder,
-        "new" | "cursor" | "off" => {
+        "cursor" | "off" => {
             scandal_next_datafusion::register_rules_with_aggregates(builder, engine != "off")
         }
         _ => {
@@ -233,14 +232,9 @@ async fn run(
                 ctx.register_table(name.as_str(), Arc::new(table))?;
             }
             _ => {
-                let chosen = if engine == "cursor" {
-                    Engine::Cursor
-                } else {
-                    Engine::Present
-                };
                 ctx.register_table(
                     name.as_str(),
-                    Arc::new(NextTable::open(paths.clone()).await?.with_engine(chosen)),
+                    Arc::new(NextTable::open(paths.clone()).await?),
                 )?;
             }
         }
@@ -352,7 +346,7 @@ async fn main() -> Result<()> {
             loop {
                 let mut samples = [pairs::Sample::default(); 3];
                 for arm in pass.order() {
-                    let engine = pairs::reader(arm, "df", "new", "cursor");
+                    let engine = pairs::reader(arm, "df", "old", "cursor");
                     let sql = sql.trim().trim_end_matches(';');
                     let (output, [reads, bytes, wall, cpu, _]) =
                         run(engine, sql, &args, false, timed).await?;

@@ -40,7 +40,6 @@ fn grouped_takes_never_publish_an_empty_tail() {
         emit,
     };
     let config = Config {
-        engine: scan::Engine::Cursor,
         workers: 8,
         memory: 1024,
         reads: 1,
@@ -100,7 +99,6 @@ fn correlated_filters_cannot_end_a_prefix_early() {
             emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
         };
         let config = Config {
-            engine: scan::Engine::Cursor,
             workers: 8,
             memory: 4096,
             reads: 8,
@@ -110,7 +108,7 @@ fn correlated_filters_cannot_end_a_prefix_early() {
         let mut worker = scan.worker();
         let mut out = vec![];
         loop {
-            match worker.step(|| 0, 0).unwrap() {
+            match worker.step(|| 0).unwrap() {
                 Progress::Continue => (),
                 Progress::Output(batch) => out.extend(batch.positions()),
                 Progress::Done => break,
@@ -162,7 +160,6 @@ fn a_cold_test_leaves_even_adjacent_payload_unread() {
             emit: Path::project(&root, vec![FieldOrdinal(1).into()]).unwrap(),
         };
         let config = Config {
-            engine: scan::Engine::Cursor,
             workers: 1,
             objects: vec![Object {
                 name: vec![1],
@@ -191,7 +188,6 @@ fn a_dictionary_in_a_chunk_can_rule_out_its_codes() {
     let pages = vec![chunk(0, [7, 8]), chunk(20, [9, 1])];
     let col = ColumnPlan::concat(pages[0].dtype().clone(), pages).unwrap();
     let ask = Ask {
-        engine: scan::Engine::Cursor,
         workers: 1,
         plan: table(vec![Arc::new(col)]),
         filter: Some(vortex_expr::lt(
@@ -217,7 +213,6 @@ fn a_dictionary_trial_does_not_split_a_read() {
     let pages = vec![chunk(0), chunk(10)];
     let col = ColumnPlan::concat(pages[0].dtype().clone(), pages).unwrap();
     let ask = Ask {
-        engine: scan::Engine::Cursor,
         workers: 1,
         plan: table(vec![Arc::new(col)]),
         filter: Some(vortex_expr::lt(
@@ -297,7 +292,6 @@ fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
             emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
         };
         let config = Config {
-            engine: scan::Engine::Cursor,
             workers: 4,
             reads: 4,
             memory: 3,
@@ -367,7 +361,6 @@ fn a_child_dictionary_cannot_describe_its_parent() {
         vortex_expr::lt(child, vortex_expr::lit(0i64)),
     );
     let ask = Ask {
-        engine: scan::Engine::Cursor,
         workers: 1,
         plan: table(vec![Arc::new(parent)]),
         filter: Some(filter),

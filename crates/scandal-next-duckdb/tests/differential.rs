@@ -27,7 +27,7 @@ use scandal::compile::apply_bound_rebound;
 use scandal::plan::FieldOrdinal;
 use scandal_duckdb_format::DuckDbChecksum;
 use scandal_next::plan::{Cell, Object, Plan, Shape, Span};
-use scandal_next::scan::{Config, Lookahead, Progress, Query, Scan, Stats, Wanted};
+use scandal_next::scan::{Config, Progress, Query, Scan, Stats, Wanted};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, StructArray as VortexStruct};
 use vortex_array::{IntoArray, VortexSessionExecute};
@@ -267,12 +267,17 @@ fn drive(rng: &mut Rng, scan: &Scan, file: &Bytes) -> VortexResult<Scanned> {
     let (mut seen, mut read_bytes) = (BTreeSet::new(), 0);
     loop {
         let mut idle = false;
-        match worker.step(|| 0, 8 - flying.len())? {
+        let action = worker.step(|| 0)?;
+        if flying.len() < 8
+            && matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(0)
+        {
+            flying.push(read);
+            continue;
+        }
+        match action {
             Progress::Output(batch) => batches.push(batch.array),
-            Progress::Reads(reads) => {
-                flying.extend(reads);
-                continue;
-            }
+
             Progress::Continue => {}
             Progress::Idle => idle = true,
             Progress::Done => {
@@ -343,11 +348,6 @@ fn drain(
         ordered: true,
         wanted: Wanted::All,
     };
-    let lookahead = rng.pick(&[
-        Lookahead::Adaptive,
-        Lookahead::Fixed(0),
-        Lookahead::Fixed(1 << 20),
-    ]);
     let objects = vec![Object {
         name: b"f.duckdb".to_vec(),
         revision: vec![],
@@ -360,8 +360,7 @@ fn drain(
             Config {
                 objects,
                 memory: 1 << 26,
-                lookahead,
-                engine: scandal_next::scan::Engine::Cursor,
+
                 ..Config::new(session.clone())
             },
         )?,
@@ -876,7 +875,7 @@ fn exact_prefixes_limits_and_deleted_extrema() -> VortexResult<()> {
             None,
         );
         assert_eq!(v[0], (if deleted { 7i64 } else { 99 }).into());
-        assert_eq!(stats.leaves_opened > 0, deleted);
+        assert_eq!(stats.pages_decoded > 0, deleted);
         let (actual, _) = image::reduce(
             plan.clone(),
             &session,

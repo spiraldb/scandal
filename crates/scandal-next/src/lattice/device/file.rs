@@ -154,17 +154,23 @@ impl Device {
             }
             // A dense unfiltered prefix needs only the groups through
             // its last possible row. Leave the remaining producers untouched.
-            if self.prefix && !lattice.query.expands() && selected_rows.is_none()
-                && lattice.query.conditions.len()==usize::from(lattice.query.deletes)
-                && root.is_dense() && root.rows()>lattice.limit
-                && let Shape::Concat {row_ends,..}=root.shape() {
-                let n=row_ends.partition_point(|&e|e<lattice.limit)+1;
-                if n<row_ends.len(){
-                    let prefix=(0..n).map(|i|root.get(i)).collect::<VortexResult<Vec<_>>>()?;
+            if self.prefix
+                && !lattice.query.expands()
+                && selected_rows.is_none()
+                && lattice.query.conditions.len() == usize::from(lattice.query.deletes)
+                && root.is_dense()
+                && root.rows() > lattice.limit
+                && let Shape::Concat { row_ends, .. } = root.shape()
+            {
+                let n = row_ends.partition_point(|&e| e < lattice.limit) + 1;
+                if n < row_ends.len() {
+                    let prefix = (0..n)
+                        .map(|i| root.get(i))
+                        .collect::<VortexResult<Vec<_>>>()?;
                     drop(seen);
                     scope.hold(root.held().to_vec());
-                    root=Arc::new(Plan::concat(root.dtype().clone(),prefix)?);
-                    seen=Arrived::new(&read,&lattice.ctx,&scope);
+                    root = Arc::new(Plan::concat(root.dtype().clone(), prefix)?);
+                    seen = Arrived::new(&read, &lattice.ctx, &scope);
                 }
             }
             let layout = if seen.missing.borrow().is_empty() && root.rows() > 0 {
@@ -191,7 +197,7 @@ impl Device {
             // Both pay a trip. Compare only the bytes neither the footer nor
             // another request supplied. Never follow a second, unpriced wave.
             let mut wave = scope.keyed(missing).0;
-            let mut resume=Goal::Describe;
+            let mut resume = Goal::Describe;
             if wave.is_empty()
                 && !self.prefix
                 && selected_rows.is_none()
@@ -216,9 +222,12 @@ impl Device {
                     .filter(|(_, cost)| *cost > 0 && *cost < data)
                     .min_by_key(|(_, cost)| *cost)
                 {
-                    if !map.iter().any(|(a,_)|args.iter().any(|(b,s)|a==b && s.get().is_none())) {
-                    wave = map;
-                    resume=Goal::Statistics;
+                    if !map
+                        .iter()
+                        .any(|(a, _)| args.iter().any(|(b, s)| a == b && s.get().is_none()))
+                    {
+                        wave = map;
+                        resume = Goal::Statistics;
                     }
                 }
             }

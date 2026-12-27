@@ -144,7 +144,7 @@ fn matches_what_was_written() {
             assert!(same_rows(&got, &want), "{context}");
             assert_eq!(stats.bytes_overlapping, 0, "{context}");
             selected += usize::from(!want.is_empty() && want.len() < rows);
-            skipped += usize::from(stats.leaves_opened == 0 && filter.is_some());
+            skipped += usize::from(stats.pages_decoded == 0 && filter.is_some());
             away += usize::from(stats.bytes_read > 0);
         }
     }

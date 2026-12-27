@@ -126,7 +126,7 @@ fn main() -> VortexResult<()> {
     let mut worker = scan.worker();
     let (mut requests, mut bytes) = (0, 0u64);
     loop {
-        match worker.step(|| 0, 0)? {
+        match worker.step(|| 0)? {
             Progress::Idle => while let Some(read) = scan.next_read(0) {
                 let s = read.span();
                 let span = s.offset as usize..s.offset as usize + s.len as usize;
@@ -142,7 +142,6 @@ fn main() -> VortexResult<()> {
                 }
             }
             Progress::Continue => {}
-            Progress::Reads(_) => unreachable!("step asked for no reads"),
             Progress::Done => break,
         }
     }
