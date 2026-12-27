@@ -42,6 +42,8 @@ fn fixture(groups: usize, constant: bool, dictionary: bool) -> (Bytes, ParquetMe
         .set_dictionary_enabled(dictionary)
         .set_statistics_enabled(if constant {
             EnabledStatistics::None
+        } else if dictionary {
+            EnabledStatistics::Page
         } else {
             EnabledStatistics::Chunk
         })
@@ -315,4 +317,34 @@ fn cached_dictionary_skips_the_dictionary_range() {
     assert!(cold.contains(&(start..data)));
     assert!(!hot.iter().any(|r| r.start < data && start < r.end));
     assert_eq!(hot.len(), 1);
+}
+
+#[test]
+fn page_zones_rebind_both_physical_indexes() {
+    let (file, meta) = fixture(1, false, true);
+    let column = meta.row_group(0).column(0);
+    let len = |range: Range<u64>| range.end - range.start;
+    let size = len(column.column_index_range().unwrap()) + len(column.offset_index_range().unwrap());
+    let store = scandal_next::values::Store::new(1 << 20);
+    for expected in [size, 0] {
+        let session = scandal::session::new_scan_session();
+        let plan = common::load(&mut common::Rng(1), open, &file, &session).unwrap();
+        let x = plan.get(0).unwrap().field(0).unwrap();
+        let zones = x.evidence().iter().find_map(|e| match e {
+            Evidence::Zones(zones) => zones(&[]),
+            _ => None,
+        }).unwrap();
+        let mut bytes = 0;
+        let objects = [scandal_next::plan::Object { name: vec![1], revision: vec![1] }];
+        let table = scandal_next::seam::Load::new(&zones, &session, &objects)
+            .with_store(Some(store.clone()), scandal_next::scan::LinkEstimate::LOCAL_DISK, || 0, Default::default())
+            .run(|span| {
+                bytes += u64::from(span.len);
+                let at = span.offset as usize;
+                Ok(vortex_buffer::ByteBuffer::copy_from(&file[at..at + span.len as usize]))
+            }, || unreachable!()).unwrap();
+        assert_eq!(bytes, expected);
+        assert!(table.row_ends().len() > 1);
+        assert_eq!(table.row_ends().last(), Some(&(GROUP as u64)));
+    }
 }
