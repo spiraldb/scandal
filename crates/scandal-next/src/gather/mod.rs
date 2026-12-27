@@ -507,7 +507,13 @@ impl Driver for Gather {
     }
     fn landed(user: User) { Block::landed(user) }
     fn scattered(&self) -> bool { true }
-    fn decode_room(&self) -> usize { self.headroom() }
+    fn pack_ranges(&self) -> bool { self.ended.load(Acquire) }
+    fn decode_room(&self) -> usize {
+        // A landing may have to hold the selected records and their
+        // coalesced source simultaneously.
+        let useful = self.io.bytes.load(Relaxed) as usize;
+        self.headroom().saturating_add(useful)
+    }
     fn demand(&self) -> usize {
         if self.failure.get().is_some() { return 0 }
         let flying = self.io.link.flying();

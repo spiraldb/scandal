@@ -631,3 +631,27 @@ fn a_packed_column_uses_its_page_index_before_opening_payload() {
     let Poll::Ready(Some(out)) = g.pop().unwrap() else {panic!()};
     assert_eq!(values(&out,&g), [4,5]);
 }
+
+#[test]
+fn closed_wave_releases_bridged_bytes_before_decode() {
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let parts = [0, 4096].map(|offset| Arc::new(ColumnPlan::array(
+        1, ty.clone(), Span {object:0, offset,len:1},
+        |b| Ok(PrimitiveArray::from_iter([i64::from(b[0])]).into_array()),
+    )));
+    let col = ColumnPlan::concat(ty,parts.into()).unwrap();
+    let g = one_column(Arc::new(col),Config::new(scandal::session::new_scan_session()));
+    g.announce(0,Arc::from([1,0])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let before = g.io.memory.drawn();
+    let read = g.next_read(0).unwrap();
+    assert_eq!(read.span().len,4097);
+    let mut data = vec![0;4097];
+    data[4096] = 1;
+    read.complete(1, Ok(data.into()));
+    assert_eq!(g.io.memory.drawn(), before+2);
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else {panic!()};
+    assert_eq!(values(&out,&g),[1,0]);
+}

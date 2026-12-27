@@ -218,6 +218,13 @@ impl<D: Driver> Flight<D> {
         };
         d.reads().link.land(n, start, now);
         d.reads().landed.fetch_add(1, Relaxed);
+        // A closed shuffle has no unannounced user for a bridged gap.
+        // Copy only when ordinary credit covers both allocations.
+        let mut copies = d.reads().memory.empty();
+        let pack = d.pack_ranges() && {
+            let useful = pieces.iter().map(|(a, _)| a.span.len as usize).sum::<usize>();
+            useful < bytes.0.len() && copies.extend(useful)
+        };
         let mut first = true;
         for (addr, piece) in pieces {
             let s = addr.span;
@@ -229,8 +236,14 @@ impl<D: Driver> Flight<D> {
                 first = false;
             }
             let at = (s.offset - span.offset) as usize;
-            slot.land(Ok(bytes.slice(at..at + s.len as usize)), D::landed);
+            let mut part = bytes.slice(at..at + s.len as usize);
+            if pack {
+                let copy = ByteBuffer::copy_from_aligned(part.0.as_slice(), part.0.alignment());
+                part = Bytes(crate::scan::paid(copy, copies.split(s.len as usize).unwrap()));
+            }
+            slot.land(Ok(part), D::landed);
         }
+        drop(copies);
         drop(bytes);
         d.settle()
     }
@@ -260,6 +273,7 @@ pub(crate) trait Driver: Sized {
     fn gap_limit(&self) -> impl Fn(&Address) -> u64;
     fn priority(&self) -> impl Fn(&Self::User) -> bool;
     fn scattered(&self) -> bool;
+    fn pack_ranges(&self) -> bool { false }
     fn decode_room(&self) -> usize { self.reads().traffic.flying.load(Relaxed) }
     fn constrained(&self) -> bool { false }
     fn settled(&self) {}
