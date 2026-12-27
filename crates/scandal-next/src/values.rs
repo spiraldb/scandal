@@ -140,7 +140,7 @@ mod models {
                 let slot = scope.intern(cell.erase());
                 slot.1.try_make(|| {
                     assert_eq!(count.fetch_add(1, SeqCst), 0);
-                    Ok::<_, ()>(Some((Arc::new(42_u32), Default::default())))
+                    Ok::<_, ()>(Some(Arc::new(42_u32)))
                 }).unwrap().unwrap();
                 slot
             };

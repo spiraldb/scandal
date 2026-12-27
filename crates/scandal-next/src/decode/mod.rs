@@ -12,7 +12,6 @@ use scope::{Address, Scope};
 use std::ops::Range;
 use std::sync::Arc;
 use vortex_array::ArrayRef;
-use std::sync::OnceLock;
 use vortex_error::VortexResult;
 type Read<'a> = dyn Fn(&Address) -> Option<VortexResult<Bytes>> + 'a;
 
@@ -26,7 +25,7 @@ use vortex_array::dtype::DType;
 use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{vortex_bail, vortex_ensure, vortex_err};
 /// A cell that several pages use, and its value once one of them has made it.
-pub(crate) type Shared = (Arc<dyn AnyCell>, Slot<(plan::Value, OnceLock<Charge>)>);
+pub(crate) type Shared = (Arc<dyn AnyCell>, Slot<plan::Value>);
 /// What a take can see. It collects the spans it lacks, and the take runs again when they are there.
 pub(crate) struct Arrived<'a, W> {
     read: &'a Read<'a>,
@@ -162,7 +161,7 @@ impl<'a, W> Arrived<'a, W> {
                 pair
             }
         };
-        if let Some((value, _)) = shared.1.get() {
+        if let Some(value) = shared.1.get() {
             return Ok(Some(value.clone()));
         }
         let key = Arc::as_ptr(cell).cast::<()>() as usize;
@@ -183,10 +182,10 @@ impl<'a, W> Arrived<'a, W> {
             let mut cost = if cell.recipe().is_some() { Some(&mut own) } else { parent };
             loop {
                 let hit = || -> VortexResult<Option<plan::Value>> {
-                    if let Some((value, _)) = shared.1.get() { return Ok(Some(value.clone())) }
+                    if let Some(value) = shared.1.get() { return Ok(Some(value.clone())) }
                     if let Some((store, key)) = &cache && let Some(value) = store.get(key) {
                         return Ok(shared.1.try_make(|| Ok::<_, vortex_error::VortexError>(
-                            Some((value, OnceLock::new()))))?.map(|v| v.0.clone()))
+                            Some(value)))?.cloned())
                     }
                     Ok(None)
                 };
@@ -202,7 +201,7 @@ impl<'a, W> Arrived<'a, W> {
                     match cell.parse_in(&Inputs(&args), Some(self.ctx.session()))? {
                         Step::Ready(value, weight) => {
                             made = Some(weight);
-                            Ok(Some((value, OnceLock::new())))
+                            Ok(Some(value))
                         }
                         Step::More(next) => {
                             vortex_ensure!(
@@ -217,11 +216,10 @@ impl<'a, W> Arrived<'a, W> {
                 if let (Some(start), Some(work)) = (start, cost.as_deref_mut()) {
                     work.2 = work.2.saturating_add((owner.clock)().saturating_sub(start));
                 }
-                if let Some((value, charge)) = value {
-                    // Billing may enter gather. Neither the slot nor the store
-                    // is locked while invoking the bank or the host clock.
+                if let Some(value) = value {
+                    // The store budgets shared values. A gather worker may
+                    // park for private buffers, never for a published slot.
                     if let Some(weight) = made {
-                        if let Some(bill) = self.storage { let _ = charge.set(bill(weight)?); }
                         if let Some((store, key)) = cache && let Some(link) = &owner.link {
                             let remake = link.estimate().cost_ns(own.0 as f64, own.1, 0, own.2 as f64);
                             store.insert(key, value.clone(), weight, remake);

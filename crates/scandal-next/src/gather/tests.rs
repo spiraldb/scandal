@@ -308,30 +308,39 @@ fn failure_of_a_cancelled_page_leaves_its_neighbour_live() {
 
 
 #[test]
-fn opened_layout_is_paid_across_the_payload_wait() {
+fn published_layout_survives_a_tiny_gather_budget() {
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let schema = DType::Struct(StructFields::new(["n"].into(), vec![dtype.clone()]), NonNullable);
     let bytes = 1 << 16;
     let ty = dtype.clone();
+    let parses = Arc::new(AtomicUsize::default());
+    let count = parses.clone();
     let layout = Cell::read(Cell::ready(()), move |_| {
+        count.fetch_add(1, Relaxed);
         let leaf = ColumnPlan::array(3, ty.clone(), Span { object: 0, offset: 0, len: 3 },
             |b| Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array()))
             .holding_bytes(0, 3, vec![0; bytes].into());
         Ok(Step::Ready(Arc::new(leaf), bytes))
-    });
+    }).keyed::<()>(0, 3, 0);
     let col = ColumnPlan::unopened(3, dtype, layout);
     let plan = Plan::group(3, schema, Children::resident(vec![Arc::new(col)])).unwrap();
-    let config = Config::new(scandal::session::new_scan_session());
-    let g = Gather::open(Arc::new(plan), vec![0], config).unwrap();
-    g.announce(0, Arc::from([1])).unwrap();
-    g.end();
-    while g.turn().unwrap() {}
-    assert!(g.io.memory.drawn() >= bytes);
-    land(g.next_read(0).unwrap());
-    while g.turn().unwrap() {}
-    assert!(g.io.memory.drawn() < bytes);
-    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
-    assert_eq!(values(&batch, &g), [1]);
+    let store = Store::new(bytes * 2);
+    let plan = Arc::new(plan);
+    for _ in 0..2 {
+        let mut config = Config::new(scandal::session::new_scan_session());
+        config.store = Some(store.clone());
+        config.objects = vec![Object { name: vec![0], revision: vec![1] }];
+        config.memory = 1;
+        let g = Gather::open(plan.clone(), vec![0], config).unwrap();
+        g.announce(0, Arc::from([1])).unwrap();
+        g.end();
+        while g.turn().unwrap() {}
+        land(g.next_read(0).unwrap());
+        while g.turn().unwrap() {}
+        let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+        assert_eq!(values(&batch, &g), [1]);
+    }
+    assert_eq!(parses.load(Relaxed), 1);
 }
 
 #[test]

@@ -253,7 +253,7 @@ impl<W> Scope<W> {
     }
 
     pub(crate) fn available(&self, cell: &Arc<dyn AnyCell>) -> Option<crate::plan::Value> {
-        cell.ready().or_else(|| self.find(cell)?.1.1.get().map(|v| v.0.clone()))
+        cell.ready().or_else(|| self.find(cell)?.1.1.get().cloned())
             .or_else(|| self.store.as_ref()?.get(&self.key(cell)?))
     }
 
