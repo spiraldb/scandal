@@ -371,6 +371,9 @@ impl Lattice {
                         Some(placeholder(field.column_dtype()))
                     } else if rest.is_empty() && !field.dtype.is_struct() && self.only_validity(i)
                         && let Shape::Validity { child, valid } = plan.shape() {
+                        // Keep evidence on the nullable column when only its mask will be read.
+                        at.hold(plan);
+                        zones.extend(plan.zone_cells(rest,true));
                         Some(Arc::new(ColumnPlan::nullable(placeholder(child.dtype()),valid.clone())?))
                     } else {
                         at.reach(plan,rest,field.column_dtype(),Some(&mut zones))?
