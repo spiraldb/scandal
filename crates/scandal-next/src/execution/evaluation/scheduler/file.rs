@@ -6,7 +6,7 @@ pub(super) mod memory;
 use crate::ledger::Kind;
 use crate::plan::AnyCell;
 use pages::Arrived;
-use vortex_array::{IntoArray, arrays::RunEnd};
+use vortex_array::{IntoArray, arrays::{PrimitiveArray, RunEnd}};
 #[path = "advice.rs"]
 mod advice;
 #[path = "decide.rs"]
@@ -624,13 +624,18 @@ impl File {
                     let made = {
                         let value = decoded.get_mut();
                         let PageData { array, held, .. } = value.as_mut().unwrap();
-                        // Slicing runs can evaluate the same boundary value twice.
-                        // Share the values and cut only the piecewise run indices.
+                        // Slicing a piecewise index can expand the whole page per slice.
+                        // For integers the decoded values cost no more than u64
+                        // indices. Share those values directly across consumers.
                         if let Some(runs) = array.as_opt::<RunEnd>()
                             && col < self.known.len()
                             && (n > program.batch || self.retained[col][i].load(Relaxed) > 1)
                         {
-                            *array = runs.into_owned().to_dict(&mut program.ctx.clone())?.into_array();
+                            *array = if array.dtype().is_int() {
+                                array.clone().execute::<PrimitiveArray>(&mut program.ctx.clone())?.into_array()
+                            } else {
+                                runs.into_owned().to_dict(&mut program.ctx.clone())?.into_array()
+                            };
                         }
                         let Some((made, buffers)) =
                             memory::retain(credit, array, &[], &args, |n| {
