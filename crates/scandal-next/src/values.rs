@@ -105,9 +105,6 @@ impl Store {
         let bytes = weight
             .saturating_add(size_of::<(Key, Entry)>())
             .saturating_add(key.0.name.len() + key.0.revision.len());
-        if bytes > self.capacity && self.used.load(Relaxed) != 0 {
-            return;
-        }
         let density = cost.max(1.) / bytes as f64;
         let priority = f64::from_bits(self.floor.load(Relaxed)) + density;
         if bytes > self.capacity.saturating_sub(self.used.load(Relaxed))
@@ -122,6 +119,9 @@ impl Store {
             let used = self.used.load(Relaxed);
             if used == 0 || bytes <= self.capacity.saturating_sub(used) {
                 break;
+            }
+            if bytes > self.capacity {
+                return;
             }
             let Some((score, shard)) = self
                 .shards
