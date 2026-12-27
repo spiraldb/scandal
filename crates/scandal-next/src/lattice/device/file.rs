@@ -97,7 +97,7 @@ impl Device {
                 return Ok(())
             }
             if let Some((c,s,found)) = layout && !s.is_empty() && let Some((t,more)) = lattice.zone_inputs(root.rows(),found,&seen,false)? {
-                match if !self.prefix && selected_rows.is_none() { lattice.answer(root.rows(),&t)? } else { None } {
+                match if !self.prefix && selected_rows.is_none() { lattice.answer(root.rows(),&t,&c,&seen)? } else { None } {
                     Some(answer) => self.enqueue(base,RowSet::empty(),answer,None),
                     None => (rows,cols,strips,tables,cold) = (root.rows(),c,s,t,more),
                 }

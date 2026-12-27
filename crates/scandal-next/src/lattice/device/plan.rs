@@ -1,5 +1,6 @@
 //! Visit each file or row group only on its planning turn.
 use super::*;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::{IntoArray, arrays::{ConstantArray,StructArray}, validity::Validity};
 use crate::lattice::rank;
 use std::sync::Weak;
@@ -219,10 +220,32 @@ impl Lattice {
     }
 
     /// The partial answer of a whole file, where every row counts and the zones at hand are exact.
-    pub(super) fn answer(&self,rows:u64,tables:&Tables) -> VortexResult<Option<ArrayRef>> {
+    pub(super) fn answer(&self,rows:u64,tables:&Tables,cols:&[Column],at:&Arrived<'_>) -> VortexResult<Option<ArrayRef>> {
         let Some(Output::Aggregate { keys,requests,.. }) = self.query.aggregate() else { return Ok(None) };
-        if !keys.is_empty() || rows==0 || self.judge(tables)?.iter().any(|(_,accept,_)|accept.len()!=rows) { return Ok(None) }
+        if rows==0 || self.judge(tables)?.iter().any(|(_,accept,_)|accept.len()!=rows) { return Ok(None) }
         let mut ctx = self.ctx.clone();
+        let names = group_by_field_names(keys.len(),requests.len());
+        let mut columns = vec![];
+        for key in keys {
+            let Some(col) = self.query.columns.iter().position(|f|f.matches(key)) else { return Ok(None) };
+            let field = &self.query.columns[col];
+            if field.path.len()!=1 || !field.dtype.is_int() { return Ok(None) }
+            let Some(zone) = tables.iter().filter(|(r,_)|*r==(0..rows)).flat_map(|(_,t)|t)
+                .find_map(|(i,t)| (*i==col && t.row_ends().as_ref()==[rows] && t.dtype().eq_ignore_nullability(&field.dtype))
+                    .then(||t.claim(0,&mut ctx).ok()).flatten()) else { return Ok(None) };
+            // With no nulls, as many distinct values as entries proves every
+            // entry occurs exactly once in the set of groups. Codes add nothing.
+            if keys.len()==1 && requests.is_empty() && zone.null_count==Some(0)
+                && let Shape::Dict { values,.. } = cols[col].1.shape()
+                && let Some(count) = zone.distinct_count
+                && let Some(dict) = at.value(&values.entries().erase()).ok().flatten().and_then(|v|v.downcast::<Dictionary>().ok())
+                && dict.array.len() as u64==count {
+                let array = dict.array.as_ref().clone().cast(field.dtype.clone())?;
+                return Ok(Some(StructArray::try_new(names,vec![array],count as usize,Validity::NonNullable)?.into_array()))
+            }
+            let Some(value) = zone.key(&field.dtype,rows) else { return Ok(None) };
+            columns.push(ConstantArray::new(value,1).into_array());
+        }
         let mut state = AccumulatorSet::try_new(requests)?;
         state.add_row_count(rows)?;
         let mut direct = vec![];
@@ -253,11 +276,10 @@ impl Lattice {
             }
             if through!=rows { return Ok(None) }
         }
-        let names = group_by_field_names(0,requests.len());
-        if direct.is_empty() { return state.flush_partials(names).map(Some) }
+        if keys.is_empty() && direct.is_empty() { return state.flush_partials(names).map(Some) }
         let mut values = state.export_partials()?;
         for (slot,value) in direct { values[slot] = Some(value) }
-        let columns:Vec<_> = values.into_iter().map(|v|ConstantArray::new(v.unwrap(),1).into_array()).collect();
+        columns.extend(values.into_iter().map(|v|ConstantArray::new(v.unwrap(),1).into_array()));
         Ok(Some(StructArray::try_new(names,columns,1,Validity::NonNullable)?.into_array()))
     }
 

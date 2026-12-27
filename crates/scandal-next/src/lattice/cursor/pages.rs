@@ -8,7 +8,7 @@ use crate::plan::{self, AnyCell, Cuts, Inputs, Input, Need, Piece, Plan, Step};
 use crate::fields::all_valid;
 use rustc_hash::FxHashMap;
 use scandal::plan::FieldOrdinal;
-use vortex_array::aggregate_fn::fns::{count::Count, null_count::NullCount};
+use vortex_array::aggregate_fn::fns::{count::Count, null_count::NullCount, min::Min, max::Max};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_functions::is_null::IsNull;
@@ -240,6 +240,34 @@ fn visit(plan:&Arc<Plan>,start:u64,nodes:&mut Vec<(u64,Arc<Plan>)>) -> VortexRes
 }
 
 impl Lattice {
+    /// If only MIN or only MAX consumes a column, repeating the winning value
+    /// leaves the state unchanged. All rows must contribute. An attained bound
+    /// wins even against inexact bounds that cannot improve it.
+    fn extremum(&self,col:usize,plan:&ColumnPlan) -> Option<Arc<ColumnPlan>> {
+        let Some(Output::Aggregate { keys,requests }) = self.query.aggregate() else { return None };
+        if !keys.is_empty() || !self.query.conditions.is_empty() || self.query.rows.is_some()
+            || !plan.dtype().is_int() || self.query.measures.len()!=requests.len() { return None }
+        let mut uses = self.query.measures.iter().zip(requests).filter(|(input,_)|input.columns.contains(&col));
+        let (_,req) = uses.next()?;
+        if uses.next().is_some() || req.top_field_ordinal().is_none() { return None }
+        let max = req.func().is::<Max>();
+        if !max && !req.func().is::<Min>() { return None }
+        let mut ctx = self.ctx.clone();
+        let table = plan.zone_cells(&[],false).find_map(|(_,c)|c.ready()?.downcast::<ZoneTable>().ok())?;
+        if !table.covers(plan.rows()) || !table.dtype().eq_ignore_nullability(plan.dtype()) { return None }
+        let mut best = None;
+        for i in 0..table.row_ends().len() {
+            let zone = table.claim(i,&mut ctx).ok()?;
+            if table.zone_len(i)==0 || zone.null_count==Some(table.zone_len(i)) { continue }
+            let (value,exact) = if max { (zone.upper?.0,zone.max_exact) } else { (zone.min?,zone.min_exact) };
+            let rank = crate::lattice::rank::encode(&value)?;
+            let key = (if max { rank } else { !rank },exact);
+            if best.as_ref().is_none_or(|(prev,_)|key>*prev) { best = Some((key,value)) }
+        }
+        let ((_,true),value) = best? else { return None };
+        Some(Arc::new(ColumnPlan::constant(plan.rows(),value.cast(plan.dtype()).ok()?)))
+    }
+
     /// Keep a shared column intact if any consumer needs its values. In
     /// particular, a floating count can distinguish NaNs from other values.
     fn only_validity(&self, i: usize) -> bool {
@@ -284,7 +312,9 @@ impl Lattice {
                     // Struct validity already has its own column in the input.
                     let placeholder = |dtype:&DType| ColumnPlan::resident(
                         ConstantArray::new(Scalar::default_value(dtype),node.rows() as usize).into_array());
-                    let part = if !rest.is_empty() && !tested(i) && self.only_validity(i) {
+                    let part = if rest.is_empty() && let Some(answer) = self.extremum(i,plan) {
+                        at.reach(&answer,rest,field.column_dtype(),Some(&mut zones))?
+                    } else if !rest.is_empty() && !tested(i) && self.only_validity(i) {
                         Some(placeholder(field.column_dtype()))
                     } else if rest.is_empty() && !field.dtype.is_struct() && self.only_validity(i)
                         && let Shape::Validity { child, valid } = plan.shape() {
@@ -358,7 +388,11 @@ impl Lattice {
             }
             Ok((i,col,pages,counts.column(i)))
         }).collect::<VortexResult<_>>()?;
-        for (_,cells) in &mut found { cells.retain(|(i,..)|tested(*i) || self.query.uses_zone(*i)) }
+        for (_,cells) in &mut found {
+            cells.retain(|(i,..)|tested(*i) || self.query.uses_zone(*i) ||
+                matches!(self.query.aggregate(),Some(Output::Aggregate {keys,requests}) if !keys.is_empty()
+                    && requests.iter().any(|r|r.top_field_ordinal().is_some_and(|f|*fields[*i].path==[f]))));
+        }
         Ok(Some((cols,strips,found)))
     }
 
