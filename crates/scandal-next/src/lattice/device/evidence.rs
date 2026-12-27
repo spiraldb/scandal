@@ -368,7 +368,13 @@ impl File {
 
     /// Compare proofs independently of the order of exact tests. A map
     /// can spare every input of its test, including other columns.
-    pub(super) fn proof(&self, d: &Device, state: &Facts, fields: &mut Fields) -> Option<usize> {
+    pub(super) fn proof(
+        &self,
+        d: &Device,
+        state: &Facts,
+        next: ConditionId,
+        fields: &mut Fields,
+    ) -> Option<usize> {
         let lattice = &d.lattice;
         let book = lattice.rates.load();
         let wait = d.wait_bytes() as f64;
@@ -453,12 +459,11 @@ impl File {
                         }
                         // For an untried source use the upper bound on avoidable work once.
                         let saved = rate.map_or(coarse, |p| p * (coarse + wait));
-                        // A trial too small to pay for a trip alone can ride
-                        // with its first page. Price only later pages under
-                        // the same map, at the first page's unread size. Do
-                        // not open future inputs to get a better estimate.
-                        if rate.is_none() && cost > 0. && saved <= cost + wait
-                            && d.reads > 1 && !d.prefix
+                        // Overlap a first trial with the exact read we
+                        // would make anyway. Price later live pages at
+                        // that page's unread size without opening them.
+                        if id == next && rate.is_none() && cost > 0. && saved <= cost + wait
+                            && d.reads > 1 && d.workers > 1 && !d.prefix
                             && let Some((j, bytes)) = first
                         {
                             let live = self.undecided(range, tests, id);
