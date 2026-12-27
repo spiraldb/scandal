@@ -58,3 +58,14 @@ Both joins filter down to the same 37,967 customers. Splitting output
 cannot parallelize the two tests on each input stretch. Against the
 best alternative DuckDB C32 V/P was 4780/4839 against 3412/3447,
 V-C39 147 against 124, DataFusion P-C6 56 against 45.
+
+## Checks
+
+Ohm passed 439 library and integration tests, 58 forced cursor, 25
+core/list, 191 format/table including doctests, 46 DataFusion plus 160
+shared, 384 serial DuckDB and 43 Loom with log checks. Four generators,
+each configurable simulator host and generated execution passed 2,000
+cases each. Existing ignores remain. Rebuilt missing shared artifacts
+for doctests. The extra forced-cursor run of the older engine's
+lent-prefix scaling test failed its first-step output assertion.
+It passes under its default engine.
