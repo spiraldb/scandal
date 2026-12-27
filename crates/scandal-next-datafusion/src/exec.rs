@@ -22,12 +22,12 @@ use datafusion::physical_plan::filter_pushdown::{
 };
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricValue, MetricsSet,
+    SplitMetrics,
 };
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::StatisticsArgs;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::stream::{BatchSplitStream, RecordBatchStreamAdapter};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use futures::StreamExt;
 use futures::stream::try_unfold;
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
@@ -735,26 +735,10 @@ impl ExecutionPlan for NextExec {
         // Decode and convert a page once, then keep downstream expressions
         // within the session working set. Arrow slices borrow the page buffers.
         let rows = task.session_config().batch_size().max(1);
-        let stream = stream.flat_map(move |result| {
-            let mut offset = 0;
-            let mut pending = Some(result);
-            futures::stream::iter(std::iter::from_fn(move || {
-                if let Some(Ok(batch)) = &pending
-                    && batch.num_rows() > rows
-                {
-                    let chunk = batch.slice(offset, rows.min(batch.num_rows() - offset));
-                    offset += chunk.num_rows();
-                    if offset == batch.num_rows() {
-                        pending = None;
-                    }
-                    return Some(Ok(chunk));
-                }
-                pending.take()
-            }))
-        });
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
-            stream,
+        Ok(Box::pin(BatchSplitStream::new(
+            Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream)),
+            rows,
+            SplitMetrics::new(&self.metrics, partition),
         )))
     }
 }
