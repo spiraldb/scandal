@@ -147,10 +147,17 @@ impl Gather {
         // and take indices. Block-specific storage is paid at construction.
         let marks = width + self.columns.len() * size_of::<[u64; 4]>();
         let estimate = marks + width + width + self.columns.len() * block::PER_LANE;
-        self.make_room(head.positions.len() * estimate);
         // Start with the head and enough individual lanes to fill the
         // host's read seats. Only consumer progress buys a longer lead.
         let mut lead = head.positions.len().saturating_add(self.depth.max(self.delivered.load(Relaxed) as usize));
+        // Prefer sharing a decode among known subscribers to holding
+        // reproducible bytes for an unannounced one.
+        let mut rows = 0;
+        for batch in q.iter() {
+            if batch.positions.len() > lead - rows { break }
+            rows += batch.positions.len();
+        }
+        self.make_room(rows.saturating_mul(estimate));
         let mut working = self.io.memory.available();
         for batch in q.iter_mut() {
             // Reserve indices now. Allow space for both the source and
@@ -331,4 +338,3 @@ impl Drop for Read {
         if let Some(f) = self.0.take() { f.back() }
     }
 }
-
