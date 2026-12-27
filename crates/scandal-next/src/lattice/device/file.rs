@@ -31,7 +31,7 @@ impl Device {
         let request = |goal,args:&Args| {
             let mut pending = vec![];
             io::fetch(after,&mut pending,Some((g,goal)),0,args);
-            io::offer(&self.wants,at,pending);
+            io::offer(&self.wants,pending);
         };
         let (mut root,mut args) = match self.opening[g].lock().take() {
             Some(turn) => turn,
@@ -210,14 +210,13 @@ impl File {
     }
 
     pub(super) fn offer(&self,d:&Device,fields:Fields,after:&Await<'_,Op,Bytes>) {
-        let Some(at) = fields.iter().map(|&(col,i,_)|self.at+self.cols[col].2[i].rows.start).min() else { return };
         let mut pending = vec![];
         for (col,i,open) in fields {
             let input = self.inputs[col][i].lock();
             let Some((_,args,..)) = input.as_ref() else { assert!(!open); continue };
             io::fetch(after,&mut pending,open.then_some((self.g,Goal::Open(self.cols[col].0))),i,args);
         }
-        io::offer(&d.wants,at,pending);
+        io::offer(&d.wants,pending);
     }
     pub(super) fn run(&self,d:&Device,goal:Goal,range:Range<usize>,push:&SendWork<'_>,expose:&Expose<'_>,
         fields:&mut Fields,seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<usize> {

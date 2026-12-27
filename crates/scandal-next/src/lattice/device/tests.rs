@@ -150,18 +150,30 @@ fn limit_closes_crossing_pages_without_visiting_the_suffix() {
 
 #[test]
 fn bound_between_decodes_tightens_settled_rows() {
+    check_late_bounds(&[0]);
+}
+
+#[test]
+fn either_bound_on_the_same_column_can_be_tighter() {
+    check_late_bounds(&[5,0]);
+    check_late_bounds(&[0,5]);
+}
+
+fn check_late_bounds(offsets:&[i64]) {
     let dtype = DType::Primitive(PType::I64,NonNullable);
     let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
     let bound = Arc::new(AtomicI64::new(-1));
-    let read = bound.clone();
-    let expr = dynamic(CompareOperator::Lt,move || {
-        let value = read.load(Relaxed);
-        (value >= 0).then(|| value.into())
-    },dtype,true,vortex_expr::col("x"));
-    let advice = Advice::new(expr.bind(&root).unwrap()).unwrap();
+    let hints = offsets.iter().map(|&offset| {
+        let read = bound.clone();
+        let expr = dynamic(CompareOperator::Lt,move || {
+            let value = read.load(Relaxed);
+            (value >= 0).then(|| (value+offset).into())
+        },dtype.clone(),true,vortex_expr::col("x"));
+        Advice::new(expr.bind(&root).unwrap()).unwrap()
+    }).collect();
     let field = ColumnPlan::resident(PrimitiveArray::from_iter(0..12i64).into_array());
     let plan = Arc::new(Plan::group(12,root.clone(),Children::resident(vec![field.clone(),field])).unwrap());
-    let query = Query { rows:None, filter:None, ordered:false, wanted:Wanted::Candidates(vec![advice]),
+    let query = Query { rows:None, filter:None, ordered:false, wanted:Wanted::Candidates(hints),
         emit:Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap() };
     let config = Config { engine:scan::Engine::Cursor, workers:1,
         bank:Some(scan::Bank::new(1024,1,|_|unreachable!())),
@@ -182,7 +194,7 @@ fn bound_between_decodes_tightens_settled_rows() {
     }
     assert_eq!(out,[0,1,2]);
     assert_eq!(scan.stats().cursor_late,9);
-    assert_eq!(scan.stats().cursor_rechecks,[12,0]);
+    if offsets.len()==1 { assert_eq!(scan.stats().cursor_rechecks,[12,0]); }
     assert_eq!(scan.stats().cursor_decoded,[12,3]);
 }
 
@@ -893,4 +905,41 @@ fn grouped_takes_never_publish_an_empty_tail() {
         }
     }
     assert_eq!(groups,9);
+}
+
+#[test]
+fn correlated_filters_cannot_end_a_prefix_early() {
+    // Both tests admit one row in ten. Their intersection can be either
+    // of them, or empty until the last page.
+    for common_from in [0,9] {
+        let ty = DType::Primitive(PType::I64,NonNullable);
+        let root = DType::Struct(StructFields::new(["x","y"].into(),vec![ty.clone();2]),NonNullable);
+        let field = |y| {
+            let pages = (0..10).map(|i| {
+                let shift = i64::from(y && i<common_from);
+                ColumnPlan::resident(PrimitiveArray::from_iter((0..10i64).map(|j|(j+shift)%10)).into_array())
+            }).collect();
+            Arc::new(ColumnPlan::concat(ty.clone(),pages).unwrap())
+        };
+        let plan = Plan::group(100,root.clone(),Children::resident(vec![field(false),field(true)])).unwrap();
+        let test = |name| vortex_expr::lt(vortex_expr::col(name),vortex_expr::lit(1i64));
+        let filter = vortex_expr::and(test("x"),test("y")).bind(&root).unwrap();
+        let query = Query { rows:None, ordered:true, wanted:Wanted::First(1), filter:Some(filter),
+            emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
+        let config = Config { engine:scan::Engine::Cursor, workers:8,
+            bank:Some(scan::Bank::new(4096,8,|_|unreachable!())),
+            ..Config::new(scandal::session::new_scan_session()) };
+        let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+        let mut worker = scan.worker();
+        let mut out = vec![];
+        loop {
+            match worker.step(||0,0).unwrap() {
+                Progress::Continue => (),
+                Progress::Output(batch) => out.extend(batch.positions()),
+                Progress::Done => break,
+                _ => panic!("resident prefix stalled"),
+            }
+        }
+        assert_eq!(out,[common_from*10]);
+    }
 }

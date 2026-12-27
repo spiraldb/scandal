@@ -34,7 +34,16 @@ impl Lattice {
             }
             fixed+unit*rows
         };
-        let benefit = |id| rates.filter(Goal::Test(id),0).1/price(id).max(f64::EPSILON);
+        // The first cut gives up dense input. Unless it empties the
+        // stretch, the remaining pages still have to be opened and tested.
+        let dense = state.0.len()==strip.rows.end-strip.rows.start;
+        let total = if dense { state.1.iter().copied().map(price).sum::<f64>() } else { 0. };
+        let benefit = |id| {
+            let (_,cut,empty) = rates.filter(Goal::Test(id),0);
+            let own = price(id);
+            let rest = (total-own).max(0.) * (1.-empty.unwrap_or_default());
+            cut/(own+rest).max(f64::EPSILON)
+        };
         state.1.iter().enumerate().rev().max_by(|(_,a),(_,b)|
             benefit(**a).total_cmp(&benefit(**b))).expect("pending test").0
     }

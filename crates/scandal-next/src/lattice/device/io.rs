@@ -7,7 +7,7 @@ pub(super) type Args = Vec<(Span, Input<Bytes>)>;
 // First byte of the page that needs this fragment. Giving a consumer
 // only half of its inputs does not make it runnable.
 type Pending = Vec<(Span,Input<Bytes>,u64)>;
-pub(super) type Wants = (Mutex<Vec<(u64,Pending)>>,AtomicU64);
+pub(super) type Wants = SegQueue<Pending>;
 
 pub(super) fn fetch(after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:&mut Pending, op:Option<Op>, i:usize, args:&Args) {
     let inputs:Vec<_> = args.iter().map(|(_,cell)| cell.clone()).collect();
@@ -23,23 +23,19 @@ pub(super) fn bytes(args:&Args, span:Span) -> Option<ByteBuffer> {
     args.iter().find(|(s,_)| *s==span)?.1.value.get().map(|b|b.0.clone())
 }
 
-pub(super) fn offer(queue:&Wants,at:u64,args:Pending) {
-    if args.is_empty() { return }
-    queue.1.fetch_add(args.iter().map(|(s,..)|u64::from(s.len)).sum(),Relaxed);
-    queue.0.lock().push((at,args));
+pub(super) fn offer(queue:&Wants,args:Pending) {
+    if !args.is_empty() { queue.push(args) }
 }
 
 impl Device {
-    pub(super) fn issue(&self,now:u64,more:usize,movement:u64) -> bool {
+    pub(super) fn issue(&self,now:u64,wait:u64,movement:u64) -> bool {
         let slots = self.capacity;
         let Self { wait_slot:parked,wants,flying,link,busy,scan,records,notify,.. } = self;
         if parked.load(Acquire) || flying.load(Acquire)>=slots || busy.swap(true,AcqRel) { return false }
-        let free = slots.saturating_sub(flying.load(Acquire)).min(more);
-        let mut first = u64::MAX;
-        let mut all:Vec<_> = std::mem::take(&mut *wants.0.lock()).into_iter()
-            .flat_map(|(at,args)| { first = first.min(at); args }).collect();
+        let free = self.need(wait);
+        if free==0 { busy.store(false,Release); return false }
+        let mut all:Pending = (0..wants.len()).filter_map(|_|wants.pop()).flatten().collect();
         all.sort_unstable_by_key(|p| p.0);
-        let volume:u64 = all.iter().map(|(s,..)|u64::from(s.len)).sum();
         // Even a cached read takes a turn. The first page need not wait
         // longer for its neighbours than the work already waiting to run.
         let rate = link.drain() as f64 / 1e9;
@@ -53,7 +49,9 @@ impl Device {
             let name = Name { object:&object.name,revision:&object.revision };
             let end = span.offset+u64::from(span.len);
             if let Some((prev,bytes,pieces)) = jobs.last_mut()
-                && *prev==name && (first_byte>=bytes.start && first_byte<span.offset || end-bytes.start <= share) && span.offset.saturating_sub(bytes.end)<=gap.min(span.len as u64) {
+                && *prev==name
+                && (end-bytes.start<=share || (bytes.start..span.offset).contains(&first_byte))
+                && span.offset.saturating_sub(bytes.end)<=gap.min(u64::from(span.len)) {
                 bytes.end = end.max(bytes.end);
                 pieces.push(slot);
             } else if jobs.len()<free {
@@ -74,10 +72,13 @@ impl Device {
         let sent = refused.len()<count;
         for (name,_,pieces) in refused {
             let object = self.objects.iter().position(|o|o.name==name.object && o.revision==name.revision).unwrap() as u32;
-            rest.extend(pieces.into_iter().map(|p|{ let at=p.rows.start; (Span { object,offset:p.rows.start,len:(p.rows.end-p.rows.start) as u32 },p,at)}));
+            for piece in pieces {
+                let offset = piece.rows.start;
+                let span = Span { object,offset,len:(piece.rows.end-offset) as u32 };
+                rest.push((span,piece,offset));
+            }
         }
-        wants.1.fetch_sub(volume,Relaxed);
-        offer(wants,first,rest);
+        offer(wants,rest);
         busy.store(false,Release);
         sent
     }

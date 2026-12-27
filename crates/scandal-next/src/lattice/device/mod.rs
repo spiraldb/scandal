@@ -188,19 +188,18 @@ impl Device {
         let reserve = ready.saturating_sub(self.workers) as u64;
         let uncovered = wait.saturating_mul(self.workers as u64).saturating_sub(reserve.saturating_mul(unit));
         let extra = if read==0 { 0 } else { uncovered.div_ceil(read) as usize };
-        deficit.saturating_add(extra).saturating_sub(self.flying.load(Acquire))
+        deficit.saturating_add(extra).min(self.capacity).saturating_sub(self.flying.load(Acquire))
     }
 
     fn schedule(&self,idle:bool,(movement,_,_):&mut Habit,polled:u64) -> bool {
-        let wanted = self.wants.1.load(Relaxed)>0;
+        let wanted = !self.wants.is_empty();
         if !wanted && self.front.is_empty() { return false }
         let wait = self.link.wait_ns(polled).saturating_add(*movement);
-        let more = self.need(wait);
-        if wanted && more>0 && !self.wait_slot.load(Acquire) && self.issue(polled,more,*movement) { return true }
+        if wanted && self.issue(polled,wait,*movement) { return true }
         if self.front.is_empty() { return false }
         if !idle || self.flying.load(Acquire)>0 || wanted {
             let plan = self.lattice.ledger.rates.load().recipe(Goal::Visible(0),0.).map_or(0,|(begun,each)|(begun+each) as u64);
-            if self.need(wait.saturating_add(plan))<=self.wants.0.lock().len() { return false }
+            if self.need(wait.saturating_add(plan))<=self.wants.len() { return false }
         }
         for _ in 0..self.front.len() {
             let Some((start,file,gate)) = self.front.pop() else { break };
