@@ -1,16 +1,17 @@
 # Gather through Scan
 
-Four pieces add 514 lines in `gather` and 46 net Rust lines elsewhere, excluding tests and the shared fixed-record change (9414c0468). No format edits.
+Four pieces in 527 lines of Rust under `gather`, plus 96 net elsewhere at 4db74e479. Counts exclude tests and the shared fixed-record change (9414c0468). No format edits.
 
-- A queue borrows immutable root positions. Serve the oldest request alone, then seal as many announced batches as fit with the observed row width, a second copy for scanning and the position maps.
-- A window sorts (position, ordinal) pairs and runs one unordered Scan on distinct positions. The host drives ordinary reads, worker turns and wakes on one pinned plan. Later arrivals wait.
-- A completed window merges compact Arrow parts with the pairs. Interleave on demand in request order, including repeats. A stalled consumer pins at most one window inside Gather. Delivered batches carry their charges.
+- A queue borrows root positions. Serve the oldest request alone, then admit as many announced batches as fit with the measured row width, a second copy and the position maps.
+- A window sorts (position, ordinal) pairs and runs one unordered Scan on distinct positions. Workers drive ordinary reads and turns on one pinned plan. Later arrivals wait.
+- Completed windows merge compact Arrow parts with the pairs. Interleave on demand in request order, including repeats. A stalled consumer pins at most one window inside Gather. Delivered batches carry their charges.
 - A map lends physical buffers on this handle. They keep their original read charge. Leave as much free as retained, skip named objects and evict to fit known demand. Each scan still plans and decodes again.
 
-A cancelled member of a sealed union skips delivery. Cancelling the last retires the scan. Required failure stops further pulls.
-The prototype takes nonempty valid addresses. To add visibility, pass residuals to `Query.filter`, keep the scan's delete mask and mark unmatched ordinals missing.
+Cancel skips a sealed member at delivery. Cancelling the last retires its scan. Required failure stops pulls.
+The prototype takes valid nonempty positions. For visibility, pass residuals to `Query.filter`, keep the scan's delete mask and mark unmatched ordinals missing.
 
-## Checks
+## What advance notice buys
 
-The harness in `/mnt/nvme/sn/bench/race/repaired` checks every value, including all vector lanes. Post-restart Ohm tests passed (106 scan, 13 core, 2,000 existing generated cases).
-A separate 32-seed gather oracle interleaved announcements, cancellations, reordered and dropped reads and held outputs. It stayed within 64 KiB and returned all credit.
+The shared Ohm harness in `/mnt/nvme/sn/bench/race/repaired` checks every byte and vector lane. At 4db74e479, 107 scan and 13 core tests passed, plus 2,000 cases each for both scan generators and the legacy generator. A separate 32-seed oracle mixed late arrivals, cancellations, reordered and dropped reads and held outputs within 64 KiB.
+
+Three rounds in one quiet session (`flow-window.csv`), medians on 65,536 rows in batches of 1,024, 8 workers, 64 MiB, simulated 30 ms and 1 GB/s. In order of all announced, eight ahead and one at a time, decoded bytes per row fell to 169 / 775 / 4,866 on Parquet and 41 / 207 / 1,325 on Vortex. The retained input fit either way. Lance decoded 1,024 B each time but read 3,733 / 9,840 / 20,198 B per row. Its longest gap was 164 / 185 / 94 ms. A faster epoch can still starve a consumer.
