@@ -54,3 +54,24 @@ Scan (2,000 generated cases), core, list, formats and both host suites
 passed. DuckDB's held-read test failed once, then passed alone and in the
 full rerun. Formatting passed. Clippy on `scandal` still rejects six
 existing unwraps in `kernel/group_by/{chunks,fused}.rs`.
+
+## After merging cfdf6253d
+
+Conflicts were confined to scheduler/plan.rs (one cursor per conjunct),
+evidence.rs (drop the second incremental union) and file.rs (retain the
+cursor when output credit delays a partial). No picker, split or ledger
+policy changed.
+
+The original DuckDB held-read test failed twice in 300 isolated runs under
+load (788,736 and zero rows). In an instrumented replay of d58a7f51d the
+first data request joined bytes [4, 6422664), including the held fourth
+group. Two HTTP requests waited inside it. No data read completed before
+release, and Memory::take never took the slow path. The test assumes half
+the rows can land independently. To test that, hold a separate file and
+observe independent completions before requiring their output.
+
+At 32 clustered keys the merged scan already submitted 139,280 rows across
+all columns. That counter includes returning encoded arrays. Sequence IN
+and NOT IN now compute positions from base and step without materializing
+values. Vortex local, half missing, three paired rounds against 9f8ef28ba
+gave 3.43 to 3.56 CPU ms at 32 clustered and 174 to 119 at 1M uniform.
