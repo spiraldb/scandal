@@ -550,18 +550,24 @@ impl ExecutionPlan for NextExec {
         false
     }
     fn fetch(&self) -> Option<usize> {
-        self.limit
+        self.limit.filter(|_| self.partitions() == 1)
     }
 
     /// A limit over all partitions together. Never below a dynamic filter, which would come first here.
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
-        if matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_))
+        if self.partitions() != 1
+            || matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_))
             || self.top_n.is_some()
             || !self.dynamic.is_empty()
             || self.filters.iter().any(PushedPredicate::has_residual)
         {
             return None;
         }
+        let limit = match (self.limit, limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(_), None) => return None,
+            (None, b) => b,
+        };
         let mut next = self.fresh();
         next.limit = limit;
         Some(Arc::new(next))

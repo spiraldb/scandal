@@ -421,3 +421,40 @@ async fn restore_fetch_guards_the_next_subtree() -> datafusion::common::Result<(
     }
     panic!("missing post pass")
 }
+
+#[tokio::test]
+async fn local_fetch_must_not_become_a_shared_limit_or_widen_an_existing_one()
+-> datafusion::common::Result<()> {
+    use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
+    use datafusion::physical_plan::limit::GlobalLimitExec;
+
+    let dir = TempDir::new()?;
+    let table = export_table(&dir).await;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(10));
+
+    // 1. Multi-partition: LocalLimitExec(10) on 4 partitions under GlobalLimitExec(20)
+    // must yield min(20, 4 * 10) = 20 rows, not 10.
+    let scan = Arc::new(NextExec::try_new(table.clone(), vec![0], vec![], None, 4)?);
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(
+        Arc::new(CoalescePartitionsExec::new(Arc::new(LocalLimitExec::new(
+            scan, 10,
+        )))),
+        0,
+        Some(20),
+    ));
+    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::default())?;
+    let batches = collect(optimized, ctx.task_ctx()).await?;
+    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(rows, 20);
+
+    // 2. Single-partition with existing limit=5: a looser LocalLimitExec(20) or with_fetch(None)
+    // must not widen or erase the 5-row scan limit.
+    let limited = Arc::new(NextExec::try_new(table, vec![0], vec![], Some(5), 1)?);
+    assert!(limited.with_fetch(None).is_none());
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(LocalLimitExec::new(limited, 20));
+    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::default())?;
+    let batches = collect(optimized, ctx.task_ctx()).await?;
+    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(rows, 5);
+    Ok(())
+}
