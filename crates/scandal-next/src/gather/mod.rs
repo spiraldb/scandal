@@ -1,4 +1,4 @@
-//! Pull requested lanes from a pinned, visible file. A worker owns a block
+//! Pull requested lanes from a pinned row plan. A worker owns a block
 //! for one turn. Decoding and delivery never hold the announcement lock.
 mod block;
 mod output;
@@ -29,7 +29,7 @@ use vortex_error::{VortexError, VortexResult, vortex_ensure};
 // ownership of a block or acquiring the announcement lock.
 type User = Arc<(Weak<Block>, Box<[Weak<Batch>]>)>;
 
-// Only on this pinned plan, whose object numbers never change. The
+// Only store spans in the pinned root namespace. Files may rebind numbers. The
 // underlying paid allocation owns the credit, even across evictions.
 type Paid = (ByteBuffer, Charge, Option<std::ops::Range<u64>>);
 type Recent = Vec<(usize, Arc<Paid>)>;
@@ -124,6 +124,7 @@ impl Gather {
         }))
     }
 
+    /// For Directory plans use file index * Directory::STRIDE + physical row.
     /// Positions are lent until cancellation or handoff. IDs identify live batches.
     pub fn announce(&self, id: u64, positions: Arc<[u64]>) -> VortexResult<()> {
         self.guard(|| self.enqueue(id, positions))
@@ -291,18 +292,7 @@ impl Gather {
                 Shape::Concat { .. } => self.plan.get(index)?,
                 _ => self.plan.clone(),
             };
-            vortex_ensure!(matches!(group.shape(), Shape::Struct { .. }), "expected a visible row group");
-            let scope = if group.held().is_empty() || Arc::ptr_eq(&group, &self.plan) {
-                scope.clone()
-            } else {
-                let mut child = Scope::below(&scope);
-                child.hold(group.held().to_vec());
-                Arc::new(child)
-            };
-            for (col, &field) in self.columns.iter().enumerate() {
-                let scope = Arc::new(Scope::below(&scope));
-                Block::schedule(self, &users, &scope, col, group.field(field)?, None, hits.clone());
-            }
+            Block::route(self, &users, &scope, group, hits)?;
         }
         (self.notify)();
         Ok(true)
@@ -532,8 +522,10 @@ fn locate(ends: &[u64], row: u64) -> (usize, u64) {
 impl Driver for Gather {
     type User = User;
     fn reads(&self) -> &Reads<User> { &self.io }
-    fn remember(&self, _span: Span, bytes: &ByteBuffer) {
-        if !self.ended.load(Acquire) { self.keep(bytes, usize::MAX, None) }
+    fn remember(&self, span: Span, source: &crate::decode::scope::Source, bytes: &ByteBuffer) {
+        if !self.ended.load(Acquire) && self.scope.bind(span).source == *source {
+            self.keep(bytes, usize::MAX, None)
+        }
     }
     fn landed(user: User) { Block::landed(user) }
     fn scattered(&self) -> bool { true }
