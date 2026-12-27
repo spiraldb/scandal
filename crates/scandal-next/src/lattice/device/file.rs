@@ -29,7 +29,7 @@ pub(crate) struct Strip {
     trial:Mutex<Option<(ConditionId,usize)>>,
     missing:AtomicUsize, left:AtomicUsize,
     deferred:Mutex<Vec<(usize,Range<usize>)>>, grant:Mutex<Option<(Grant,Option<bool>)>>,
-    mark:Arc<AtomicU64>, gate:AtomicUsize, pieces:OnceLock<u64>,
+    mark:Arc<AtomicU64>, gate:AtomicUsize,
 }
 
 impl Device {
@@ -168,7 +168,7 @@ impl File {
             Strip { decision:Decision::new(range,self.known.clone()),state:Mutex::new((live,vec![],vec![0;self.conditions],None)),
                 left:AtomicUsize::new(n),
                 grant:Default::default(),deferred:Default::default(),mark:Default::default(),
-                gate:Default::default(),trial:Default::default(),pieces:OnceLock::new(),missing:Default::default() }
+                gate:Default::default(),trial:Default::default(),missing:Default::default() }
         })
     }
     fn users(&self,page:&Page) -> Range<usize> {
@@ -206,18 +206,18 @@ impl File {
         }
         Ok(charge.max(1))
     }
-    fn plan(&self,d:&Device,start:usize,expose:&Expose<'_>,push:&SendWork<'_>,fields:&mut Fields) -> VortexResult<usize> {
+    fn plan(&self,d:&Device,start:usize,expose:&Expose<'_>,push:&SendWork<'_>,fields:&mut Fields) -> VortexResult<()> {
         let (lattice,cols,goal) = (&d.lattice,&self.cols,Goal::Visible(0));
         let tests = &lattice.query.conditions;
-        let more = if d.speculative { 1 } else { d.need(d.link.mean_ns()).max(1) };
-        let mut units = 0;
+        let more = if d.speculative { 1 } else { d.need().max(1) };
+
         for i in start..self.strips.len() {
             let span = &self.strips[i].0;
-            if i>=self.through.load(Acquire) { return Ok(units) }
-            units += 1;
+            if i>=self.through.load(Acquire) { return Ok(()) }
+
             let Some(grant) = d.fund(self.strip(i),self.at+span.start,self.install(d,i)?) else {
                 expose(self.g,goal,i,self.at+span.start);
-                return Ok(units)
+                return Ok(())
             };
             // The starting stretch bought this page. A later
             // user can outlive its buyer.
@@ -251,7 +251,7 @@ impl File {
                 break
             }
         }
-        Ok(units)
+        Ok(())
     }
 
     fn release_payload(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,seat:&mut Seat,
@@ -271,10 +271,10 @@ impl File {
     }
 
     pub(super) fn run(&self,d:&Device,goal:Goal,range:Range<usize>,push:&SendWork<'_>,expose:&Expose<'_>,
-        fields:&mut Fields,seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<usize> {
+        fields:&mut Fields,seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<()> {
         let (lattice,cols) = (&d.lattice,&self.cols);
         let tests = &lattice.query.conditions;
-        let units = range.len();
+
         for i in range {
             match goal {
                 Goal::Entries => self.apply_proof(d,push,fields,i)?,
@@ -381,13 +381,13 @@ impl File {
                 }
                 Goal::Groups => {
                     let live = self.strip(i).current(d,cols,seat,now)?;
-                    let pieces = *self.strip(i).pieces.get_or_init(||self.pieces(d,live.len())) as usize;
+                    let pieces = self.pieces(d,live.len()) as usize;
                     self.send(push,Goal::Reduce(i),0..pieces);
                 }
                 Goal::Reduce(index) => self.reduce(d,seat,now,index,i)?,
                 _ => unreachable!(),
             }
         }
-        Ok(units)
+        Ok(())
     }
 }

@@ -7,19 +7,8 @@ impl File {
     pub(super) fn pieces(&self,d:&Device,n:u64) -> u64 {
         match d.lattice.query.aggregate() {
             Some(Output::Aggregate { keys,.. }) if !keys.is_empty() => {
-                // 10. Each extra partial buys a shorter critical path, but also one more
-                // handoff. The first wave measures both with one piece per seat.
-                let seats = (d.workers as u64).min(n).max(1);
-                let rate = d.lattice.rates.load().filter(Goal::Groups,0).0;
-                let ready = d.scan.stock() as f64 * d.cover().0 as f64 / d.workers as f64;
-                let Some(ns) = rate else { return if d.scan.stock()>=d.workers {1} else {seats} };
-                let work = n as f64 * ns;
-                let handoff = d.host.load(Relaxed) as f64;
-                (2..=seats).find(|&k| {
-                    let left = work / (k-1) as f64;
-                    left <= ready.max(work / k as f64) + handoff
-                })
-                    .map_or(seats,|k|k-1)
+                // 10. One partial per worker, at most one per surviving row.
+                (d.workers as u64).min(n).max(1)
             },
             _ => 1,
         }
@@ -33,7 +22,7 @@ impl File {
         let live = self.strip(index).state.lock().0.clone();
         if !live.is_empty() {
             let (input,out) = lattice.query.projection.as_ref().unwrap();
-            let count = *self.strip(index).pieces.get().unwrap();
+            let count = self.pieces(d,live.len());
             let rows = if let Some(first) = lattice.fetch {
                 // A heap can be empty or loose. Grow what it gets by what it
                 // had, a share for each seat. The rest waits for its answer.
@@ -65,7 +54,6 @@ impl File {
                     let array = eval_grouped_partials(&batch,keys,requests,&mut seat.1,&mut ctx)?;
                     let elapsed = now().saturating_sub(started);
                     d.records.group(array.len(),elapsed);
-                    seat.2.push((Goal::Groups,rows.len(),0,elapsed));
                     emit(self.base+span.start,RowSet::empty(),array);
                 }
                 Output::Project(expr) => {

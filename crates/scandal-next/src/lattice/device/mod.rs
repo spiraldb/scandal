@@ -95,7 +95,7 @@ struct Device {
     /// What is wanted, how many reads the host says it can have under way, and those that are.
     wants:Wants, reads:usize, link:Link, ask:Ask,
     spent:[AtomicU64;2], grown:Vec<[AtomicU64;2]>, landed:AtomicU64,
-    movement:AtomicU64, clock:AtomicU64, host:AtomicU64,
+    movement:AtomicU64,
     output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize,
 }
 impl Lattice {
@@ -142,7 +142,7 @@ impl Lattice {
             memory:Memory::new(config.memory),wait_memory,wake,notify,reads:config.reads.max(1),grown,link,
             ask:Ask::new(move || reader()),spent:Default::default(),landed:Default::default(),wants:Default::default(),
             output:Default::default(),sequence:Default::default(),drain:Default::default(),
-            movement:Default::default(),clock:Default::default(),host:Default::default(),
+            movement:Default::default(),
         });
         let seats = SegQueue::<(usize,Box<Drive>)>::new();
         let scan = device.scan.clone();
@@ -151,7 +151,6 @@ impl Lattice {
         for seat in 0..workers {
             let outside = outside.clone();
             let mut worker = scan.seat().unwrap();
-            let mut left = None;
             seats.push((seat,Box::new(move |now| loop {
                 let active = outside.root.load();
                 let device = match active.as_deref() {
@@ -159,7 +158,7 @@ impl Lattice {
                     Some(Err(e)) => return Err(e.clone()),
                     Some(Ok(device)) => device,
                 };
-                match device.poll(&mut worker,&mut left,now) {
+                match device.poll(&mut worker,now) {
                     Ok(Progress::Done) => outside.close(None),
                     Err(e) => outside.cancel(e),
                     step => return step,
@@ -218,7 +217,9 @@ impl Device {
         (unit,read)
     }
 
-    fn need(&self,wait:u64) -> usize {
+    fn need(&self) -> usize {
+        // 2. Mean issue-to-landing time of completed reads.
+        let wait = self.link.mean_ns();
         let (unit,read) = self.cover();
         let ready = self.scan.stock();
         let deficit = self.workers.saturating_sub(ready);
@@ -233,19 +234,13 @@ impl Device {
         deficit.saturating_add(extra).min(self.reads).saturating_sub(self.link.flying())
     }
 
-    // 2. Give a replacement read time to land and a worker time to take its turn.
-    fn wait(&self) -> u64 {
-        self.link.wait_ns(self.clock.load(Relaxed)).saturating_add(self.movement.load(Relaxed))
-    }
-
-    // 5. Refill before the next planning turn would leave workers waiting.
+    // 5. Refill together when demand exceeds queued spans. A bound can stop the next stretch.
     fn schedule(&self,idle:bool) -> bool {
         let wants = self.wants.count.load(Acquire);
         if wants>0 { self.changed() }
         if self.front.is_empty() { return false }
         if !idle || self.link.flying()>0 || wants>0 {
-            let plan = self.lattice.rates.load().recipe(Goal::Visible(0)).map_or(0,|(begun,each)|(begun+each) as u64);
-            if self.need(self.wait().saturating_add(plan))<=wants { return false }
+            if self.need()<=wants { return false }
         }
         for _ in 0..self.front.len() {
             let Some((start,file,gate)) = self.front.pop() else { break };
@@ -286,16 +281,10 @@ impl Device {
             expose(k,Goal::Visible(0),0,self.groups[k].2);
         }
     }
-    fn poll(&self,worker:&mut Worker<Arc<Scan>>,left:&mut Option<u64>,now:&dyn Fn()->u64) -> VortexResult<Progress> {
+    fn poll(&self,worker:&mut Worker<Arc<Scan>>,now:&dyn Fn()->u64) -> VortexResult<Progress> {
         // The caller tells a failure from the end.
         if self.scan.failure().is_some() { return Ok(Progress::Done) }
-        let polled = now();
-        self.clock.fetch_max(polled,Relaxed);
-        if let Some(t) = left.take() {
-            self.host.store(halfway(self.host.load(Relaxed),polled.saturating_sub(t)),Relaxed);
-        }
         if let Some(out) = self.output.pop() {
-            *left = Some(polled);
             worker.leave();
             return Ok(Progress::Output(out.0))
         }
@@ -315,13 +304,10 @@ impl Device {
             if goal==Goal::Describe { return self.describe(g,&expose,after) }
             let Some(file) = self.active[g].load_full() else { return Ok(()) };
             let mut fields = vec![];
-            let units = file.run(self,goal,range,push,&expose,&mut fields,seat,now)?;
+            file.run(self,goal,range,push,&expose,&mut fields,seat,now)?;
             file.scope.offer(self,g,file.offer(self,fields,after));
             let took = now().saturating_sub(begin);
-            if matches!(goal,Goal::Visible(_)) {
-                seat.2.push((goal,units as u64,0,took));
-                self.lattice.publish_samples(&mut seat.2);
-            } else if goal!=Goal::Entries {
+            if !matches!(goal,Goal::Visible(_) | Goal::Entries) {
                 self.spent[0].fetch_add(took,Relaxed);
                 self.spent[1].fetch_add(1,Relaxed);
             }

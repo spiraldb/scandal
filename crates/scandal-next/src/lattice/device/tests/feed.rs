@@ -82,8 +82,8 @@ fn correlated_filters_cannot_end_a_prefix_early() {
 }
 
 #[test]
-fn a_cold_offer_may_extend_a_read_but_never_open_the_rejected_payload() {
-    for (offset,bytes) in [(1,2),(2,1)] {
+fn a_cold_test_leaves_even_adjacent_payload_unread() {
+    for offset in [1,2] {
         let dtype = DType::Primitive(PType::I64,NonNullable);
         let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
         let x = Arc::new(ColumnPlan::array(4,dtype.clone(),Span {object:0,offset:0,len:1},|_| {
@@ -101,8 +101,8 @@ fn a_cold_offer_may_extend_a_read_but_never_open_the_rejected_payload() {
         let mut worker = scan.worker();
         assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
         let read = scan.next_read(1).unwrap();
-        assert_eq!((read.span().offset,read.span().len),(0,bytes));
-        read.complete(2,Ok(vec![0;bytes as usize].into()));
+        assert_eq!((read.span().offset,read.span().len),(0,1));
+        read.complete(2,Ok(vec![0].into()));
         assert!(matches!(advance(&mut worker),Ok(Progress::Done)));
         assert_eq!(scan.stats().reads,1);
     }

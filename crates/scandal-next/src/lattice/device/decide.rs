@@ -16,41 +16,6 @@ impl File {
             self.send(push,id.map_or(Goal::Emit(col), Goal::Test),i..i+1)
         }
     }
-    // 9. Without a survival sample, look for a join that waiting would
-    // lose. Every run must include a test. Never start a payload-only
-    // read on this evidence. Opening still waits for the decision.
-    fn together(&self,d:&Device,span:&Range<u64>,state:&Facts) -> bool {
-        let mut spans = vec![];
-        for (col,c) in self.cols.iter().enumerate() {
-            let test = state.1.iter().any(|&id|d.lattice.query.conditions.get(id).input.columns.contains(&col));
-            for j in covering(c,span) {
-                if !state.0.overlaps_range(c.2[j].rows.clone()) { continue }
-                let input = self.inputs[col][j].lock();
-                if let Some(input) = input.as_ref() {
-                    spans.extend(input.args.iter().filter(|(_,cell)|cell.value.get().is_none()).map(|(s,_)|(*s,col,test)));
-                }
-            }
-        }
-        spans.sort_unstable();
-        let reach = d.reach();
-        let (mut run,mut end,mut tested,mut joined) = (None,0,true,false);
-        for (s,col,test) in spans {
-            let to = s.offset+u64::from(s.len);
-            if let Some((object,start,first)) = run
-                && object==s.object && s.offset<=end && to-start<=reach {
-                joined |= first!=col;
-                tested |= test;
-                end = end.max(to);
-            } else {
-                if !tested { return false }
-                run = Some((s.object,s.offset,col));
-                tested = test;
-                end = to;
-            }
-        }
-        joined && tested
-    }
-
     pub(super) fn choose(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,goal:Goal,i:usize,hits:Option<RowSet>) -> VortexResult<()> {
         let (lattice,cols) = (&d.lattice,&self.cols);
         let Strip {decision:strip,state,..} = self.strip(i);
@@ -58,12 +23,9 @@ impl File {
         if strip.decided().is_some() { return Ok(()) }
         let book = lattice.rates.load();
         if matches!(goal,Goal::Visible(_)) && !state.0.is_empty() && !state.1.is_empty() {
-            let mut unknown = false;
-            let whole = self.cold.is_empty() && !d.speculative && state.1.iter().all(|&id| {
-                let empty = book.filter(Goal::Test(id),0).2;
-                unknown |= empty.is_none();
-                empty.unwrap_or_default()==0.
-            }) && (!unknown || self.together(d,&strip.rows,&state));
+            // 9. Wait for observed survival before offering untested payloads.
+            let whole = self.cold.is_empty() && !d.speculative && state.1.iter()
+                .all(|&id|book.filter(Goal::Test(id),0).2==Some(0.));
             for (col,c) in cols.iter().enumerate() {
                 if !whole && !d.advice.get(col).is_some_and(Option::is_some) { continue }
                 for j in covering(c,&strip.rows) {

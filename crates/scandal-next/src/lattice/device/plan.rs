@@ -50,10 +50,10 @@ impl Scope {
     }
 
     // A held input uses the names of its declaration, even if a file shadows them.
-    pub(super) fn offer(&self,device:&Device,g:usize,mut args:io::Pending) {
+    pub(super) fn offer(&self,device:&Device,g:usize,mut args:Args) {
         if let Some(parent) = &self.above && !self.names.same(&parent.names) {
             let keys = parent.keys.lock();
-            let inherited = args.extract_if(..,|(s,slot,_)| keys.get(s).is_some_and(|k|k.as_ptr()==Arc::as_ptr(slot))).collect();
+            let inherited = args.extract_if(..,|(s,slot)| keys.get(s).is_some_and(|k|k.as_ptr()==Arc::as_ptr(slot))).collect();
             drop(keys);
             device.offer(g,&parent.names,inherited);
         }

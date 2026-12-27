@@ -75,25 +75,22 @@ pub struct Link {
     totals: Mutex<Totals>,
     // Bits of the price of a read, bytes and bytes for each ns while busy, and the mean wait.
     told: [AtomicU64; 5],
-    // Reads that are out, and the sum of when they were issued.
-    out: [AtomicU64; 2],
+    out: AtomicU64,
 }
 
 impl Link {
     /// What the host expects, until the first read has landed.
     pub fn new(prior: Estimate) -> Self { Self { prior, ..Self::default() } }
 
-    pub fn flying(&self) -> usize { self.out[0].load(Acquire) as usize }
+    pub fn flying(&self) -> usize { self.out.load(Acquire) as usize }
 
-    pub fn issue(&self, now: u64) {
-        self.out[1].fetch_add(now, Relaxed);
-        self.out[0].fetch_add(1, Release);
+    pub fn issue(&self) {
+        self.out.fetch_add(1, Release);
     }
 
     /// A read of [`Self::issue`] is no longer out, however it ended.
-    pub fn settle(&self, issued: u64) {
-        self.out[1].fetch_sub(issued, Relaxed);
-        self.out[0].fetch_sub(1, Release);
+    pub fn settle(&self) {
+        self.out.fetch_sub(1, Release);
     }
 
     pub fn land(&self, bytes: u64, started: u64, landed: u64) {
@@ -129,14 +126,7 @@ impl Link {
     /// Bytes that are worth reading to save a read, never more than reads have had so far.
     pub fn gap(&self) -> u64 { (self.told(0) / self.told(1)).min(self.told(2)) as u64 }
 
-    /// From issue to landing. While reads take longer than those before them, as long as they have been out.
-    pub fn wait_ns(&self, now: u64) -> u64 {
-        let [reads, issued] = self.out.each_ref().map(|n| n.load(Relaxed));
-        // An issue between the two loads can make the sum the larger one.
-        let age = (now.wrapping_mul(reads).wrapping_sub(issued) as i64).max(0) as u64;
-        self.mean_ns().max(age.checked_div(reads).unwrap_or(0))
-    }
-
+    /// Average time from issue to landing.
     pub fn mean_ns(&self) -> u64 {
         if self.told(3) > 0. { self.told(4) as u64 } else { self.prior.latency_ns }
     }
@@ -220,18 +210,6 @@ mod tests {
         // Busy from 0 to 130. The sums halved at 5, which began a wave, and at 100.
         let t = link.totals.lock().unwrap();
         assert_eq!((t.from, t.to, t.before), (20, 130, 20));
-    }
-
-    #[test]
-    fn a_straggler_shows_before_it_lands() {
-        let link = Link::default();
-        link.issue(0);
-        link.issue(0);
-        link.settle(0);
-        link.land(1, 0, 10);
-        assert_eq!((link.wait_ns(10), link.wait_ns(500)), (10, 500));
-        link.settle(0);
-        assert_eq!(link.wait_ns(500), 10);
     }
 
     #[test]

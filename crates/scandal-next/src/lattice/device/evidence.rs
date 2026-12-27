@@ -95,7 +95,7 @@ impl File {
         covered
     }
 
-    pub(in crate::lattice::cursor::device) fn offer(&self,d:&Device,fields:Fields,after:&Await<'_,Op,Bytes>) -> io::Pending {
+    pub(in crate::lattice::cursor::device) fn offer(&self,d:&Device,fields:Fields,after:&Await<'_,Op,Bytes>) -> Args {
         let mut pending = vec![];
         for want in fields {
             let (col,i,open) = match want {
