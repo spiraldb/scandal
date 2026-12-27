@@ -1,6 +1,6 @@
 # Direct gather
 
-Batches own output slots. Blocks carry (batch, ordinal, lane) subscribers. Last arrivals enqueue ready blocks. Workers compact and scatter before delivery in announcement order. A host lends positions and pulls reads as for scan. One pinned visible file, projected fields, duplicate positions. Deletes with missing ordinals remain to do. Filtered lookups go through scan.
+Batches own output slots. Blocks carry (batch, ordinal, lane) subscribers. Last arrivals enqueue ready blocks. Workers compact and scatter before delivery in announcement order. A host lends positions and pulls reads as for scan. Positions use physical rows or Directory addresses (file index × STRIDE + row). Projected values keep duplicates. Delivery::missing() lists omitted zero-based ordinals in order. Filtered lookups go through scan.
 
 4f9323004 and 721546692 moved 1,753 lines into shared decode and reads, net +107. Scan keeps urgency and cutoffs and pays a subscriber parameter and an Arc for traffic. Joined 30d1561c9 conflicted only on pages.rs imports. Kept AggRequest and the moved decoder. Merging 1d2c953a9 also needed reconciliation in the scheduler, pages and pull tests to retain checked charges, callbacks outside locks and record pricing.
 
@@ -53,4 +53,40 @@ Simulated remote Lance quarter, two pairs for counts only. Direct used 81–86k 
 
 ### Remote vectors
 
-Delivery interleave happens after reads. It cannot merge record requests. Each 1,024-byte vector currently costs a landing, packed source, output reservation and input slot in the wave estimate. Even ignoring all metadata that admits at most 21,845 rows at 64 MiB. The scan window prices two copies plus 40 bytes per row (up to 32,140). Both pay once for the selected vector. The direct route crosses gaps more often. To narrow that difference, can we retire record slots and transfer their reservations into output as blocks scatter, admitting a wider wave without reserving all three copies upfront? Simply removing a charge would hide the overlap under a stalled consumer. No change to gap pricing.
+Without profiling hooks the two direct runs used 84,344 and 91,108 reads against 52,802 for scan (gdf/cpu/lance.txt). All three decoded 1,024 bytes per vector. Delivery interleave happens after reads. It cannot merge record requests. Each 1,024-byte vector currently costs a landing, packed source, output reservation and input slot in the wave estimate. Even ignoring all metadata that admits at most 21,845 rows at 64 MiB. The scan window prices two copies plus 40 bytes per row (up to 32,140). Both pay once for the selected vector. The direct route crosses gaps more often. To narrow that difference, can we retire record slots and transfer their reservations into output as blocks scatter, admitting a wider wave without reserving all three copies upfront? Simply removing a charge would hide the overlap under a stalled consumer. No change to gap pricing.
+
+
+### Deletes and directories
+
+Row blocks resolve the scan's delete set and footer cells through the same subscriptions, read queue and bank as fields. Only surviving lanes reach payload. Both stored sets and Boolean flags are tested, including a file delete above a group delete and an empty result. This exercises the two representations, not every format adapter.
+
+Directory::lazy with 1,000 files and 32 positions in distinct files opened 32 files. One 1 MiB bank, 32 footer reads and 32 payload reads. Each child rebinds object zero. Cache only root bindings to avoid aliasing file-local numbers. Later waves may reopen a file. An address beyond an opened file's physical bounds is an error.
+
+### CPU of a local quarter
+
+Paired quiet run, 64 MiB, 2,621,440 seeded positions. µs of thread CPU per delivered row in announce, end, turn, pull, completion and pop including conversion to Arrow. Subtract the host bell. File I/O, sleeps, verification and host scheduling are outside. One observation per point. Timers and counters cost something. Logs and instrumentation in /mnt/nvme/sn/bench/gdf/cpu (paired.prof, report.py, profile.py). Before 2959131eb, after 1bf33c938, scan 4db74e479.
+
+| File | Workers | Before | After | Scan |
+|---|---:|---:|---:|---:|
+| Parquet | 1 | 4.85 | 3.19 | 2.94 |
+| Parquet | 8 | 7.01 | 5.13 | 3.12 |
+| Vortex | 1 | 2.41 | 1.58 | 0.90 |
+| Vortex | 8 | 3.15 | 2.24 | 1.14 |
+
+Eight workers, in the same order. Scatter includes direct block compaction and position mapping plus batch assembly. Scan prepares parts and interleaves them. The remainder includes per-position routing, slot and credit management, deferred materialization, read selection and any lock contention inside productive calls. Idle measures unsuccessful turns only. These are approximate boundaries, especially for lazy Vortex values.
+
+| CPU µs/row | Parquet | Vortex |
+|---|---:|---:|
+| Leaf open and codec | 2.24 / 2.44 / 2.41 | 0.08 / 0.09 / 0.06 |
+| Scatter | 3.36 / 1.26 / 0.19 | 2.42 / 1.44 / 0.20 |
+| Admission | .05 / .04 / .12 | .03 / .03 / .12 |
+| Idle | .020 / .022 / .006 | .004 / .008 / .002 |
+| Remainder | 1.34 / 1.38 / .39 | .62 / .68 / .77 |
+
+Use the existing (source, lane) directly. A chunked take was sorting back into source order. Primitive slices and compact text now go straight into output. Vortex interleave covers other numeric and Boolean columns. Nested types still need take. The remaining question is whether to share one scatter map across batches in a wave to avoid the per-batch ownership and remapping work.
+
+Parquet presented 17,305 / 17,275 / 14,908 pieces to codecs. Vortex reopened 8,721 / 8,721 / 6,681 of 680 distinct inputs (0.068 / 0.076 / 0.047 µs/row in repeated opens). Parquet shared cells obscure physical page identity. Its codec returned 2.14 / 2.14 / 2.20 lanes per delivered row for two requested fields, including retries. Vortex returned exactly two despite masks covering 107 / 108 / 84 lanes. Masked-out lanes can be skipped. There is no independent CPU figure for those lanes or spin within a busy call.
+
+With eight workers, 64 MiB / 2 GiB / 2 GiB forcing one admission in the harness only (tlimit.prof), Parquet used 4.70 / 2.16 / 1.93 µs per row for 17,271 / 5,017 / 1,310 codec pieces. Leaf open plus codec fell from 2.24 to .59 to .17. Vortex used 2.11 / 1.51 / 1.63 for 9,401 / 3,281 / 680 pieces. The last run had zero Vortex reopens. A larger bank alone leaves the first sample and subsequent widening. One wave removes cross-admission work but delays first delivery. The 64 MiB bank still admits head debt (91 MiB peak on Parquet).
+
+Targeted tests per step included 2,000 gather generator seeds. The final generator also replays every seed through a directory with deletes. All 31 gather tests passed. No full suites or clippy.
