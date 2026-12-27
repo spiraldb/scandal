@@ -549,3 +549,46 @@ fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
         assert_eq!(ZONE_TRIALS.get() - trials, 1);
     }
 }
+
+#[test]
+fn measured_demand_can_cover_later_footers_with_one_worker() {
+    let root = table(vec![ints([0], &[1], 100)]).dtype().clone();
+    let files = (0..4).map(|i| {
+        let group = table(vec![ints([i as i64], &[1], 100 + i * 10)]);
+        Cell::read(Span { object: 0, offset: i * 10, len: 1 },
+            move |_| Ok(Step::Ready(group.clone(), 0)))
+    }).collect();
+    let plan = crate::plan::Directory::plan(root.clone(), files);
+    let query = Query {
+        rows: None, filter: None, ordered: false, wanted: Wanted::All,
+        emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let scan = scan::Scan::open(Arc::new(plan), query, Config {
+        workers: 1, reads: 4, link: LinkEstimate::OBJECT_STORE,
+        ..Config::new(scandal::session::new_scan_session())
+    }).unwrap();
+    let mut worker = scan.worker();
+    let clock = AtomicU64::new(1);
+    let mut drain = || {
+        loop {
+            match worker.step(|| clock.fetch_add(1000, Relaxed)).unwrap() {
+                Progress::Continue | Progress::Output(_) => (),
+                Progress::Idle => break,
+                Progress::Done => panic!("unfinished directory"),
+            }
+        }
+        std::iter::from_fn(|| scan.next_read(clock.load(Relaxed))).collect::<Vec<_>>()
+    };
+    // The first footer and page give us a wait and a decode sample.
+    for offset in [0, 100] {
+        let mut first = drain();
+        assert_eq!(first.len(), 1);
+        let read = first.pop().unwrap();
+        assert_eq!(read.span().offset, offset);
+        let now = clock.fetch_add(30_000_000, Relaxed) + 30_000_000;
+        read.complete(now, Ok(vec![0].into()));
+    }
+    let mut next: Vec<_> = drain().iter().map(|read| read.span().offset).collect();
+    next.sort_unstable();
+    assert_eq!(next, [10, 20, 30]);
+}

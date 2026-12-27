@@ -409,7 +409,9 @@ impl Scheduler {
                 return false;
             }
         }
-        lead < self.workers
+        // File descriptions supply reads too. A worker can cover the
+        // measured wait with independent files before their rows run.
+        (lead < self.workers || lead < self.need())
             && ahead.saturating_add(lead) < self.width.load(Acquire)
             && !self.blocked.load(Acquire)
     }
