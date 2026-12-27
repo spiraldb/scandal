@@ -110,7 +110,7 @@ fn reverse_landings_cannot_reorder_unequal_pages() {
         }
     }
     // Both columns cross the five-row planning grid.
-    assert_eq!(ranges, [0..5,5..10,10..12]);
+    assert_eq!(ranges, [0..3,3..7,7..12]);
 }
 
 #[test]

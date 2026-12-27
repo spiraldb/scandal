@@ -200,10 +200,8 @@ impl NextExec {
         let query = self.query(rows)?;
         let engine = self.table.engine();
         Host::start(Arc::clone(&table.files), &table.session, task.memory_pool().memory_limit(), self.partitions(), engine, |mut config| {
-            // Export a full region of compressed rows once. Split the
-            // resulting Arrow buffers at the task's batch boundary.
-            let take = self.exact_rows().unwrap_or(0).div_ceil(2*self.partitions() as u64);
-            config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS).max(take as usize);
+            // A stretch leaves in pieces that a slower host can hold.
+            config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS);
             config.top_k = self.top_k;
             Scan::open_files(Arc::clone(&table.plan), query, config, |reason| {
                 eprintln!("cursor fallback to owner: {reason}");

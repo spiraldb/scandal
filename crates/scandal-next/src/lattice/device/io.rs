@@ -5,30 +5,21 @@ use scandal_next_core::seam::Name;
 
 pub(super) type Args = Vec<(Span, Input<Bytes>)>;
 /// What is wanted, by the first row that asked, and its bytes.
-pub(super) type Wants = (Mutex<Vec<(u64,Args,u64)>>,AtomicU64);
+pub(super) type Wants = (Mutex<Vec<(u64,Args)>>,AtomicU64);
 
-pub(super) fn fetch(after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:&mut (Args,u64), op:Option<Op>, i:usize, args:&Args) {
+pub(super) fn fetch(after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:&mut Args, op:Option<Op>, i:usize, args:&Args) {
     let inputs:Vec<_> = args.iter().map(|(_,cell)| cell.clone()).collect();
-    let start = wants.0.len();
-    after(op,i,&inputs,&mut |j| wants.0.push(args[j].clone()));
-    let page = &wants.0[start..];
-    if page.len()>1 {
-        let first = page.iter().map(|(s,_)|s.offset).min().unwrap();
-        let end = page.iter().map(|(s,_)|s.offset+s.len as u64).max().unwrap();
-        let size:u64 = page.iter().map(|(s,_)|s.len as u64).sum();
-        // Include alignment between fragments, never a remote dictionary.
-        wants.1 = wants.1.max((end-first).min(size.next_power_of_two()));
-    }
+    after(op,i,&inputs,&mut |j| wants.push(args[j].clone()));
 }
 
 pub(super) fn bytes(args:&Args, span:Span) -> Option<ByteBuffer> {
     args.iter().find(|(s,_)| *s==span)?.1.value.get().map(|b|b.0.clone())
 }
 
-pub(super) fn offer(queue:&Wants,at:u64,(args,page):(Args,u64)) {
+pub(super) fn offer(queue:&Wants,at:u64,args:Args) {
     if args.is_empty() { return }
     queue.1.fetch_add(args.iter().map(|(s,_)|u64::from(s.len)).sum(),Relaxed);
-    queue.0.lock().push((at,args,page));
+    queue.0.lock().push((at,args));
 }
 
 impl Device {
@@ -37,9 +28,9 @@ impl Device {
         let Self { wait_slot:parked,wants,flying,link,busy,outstanding,scan,records,notify,.. } = self;
         if parked.load(Acquire) || flying.load(Acquire)>=slots || busy.swap(true,AcqRel) { return false }
         let free = slots.saturating_sub(flying.load(Acquire));
-        let (mut page,mut first) = (0,u64::MAX);
+        let mut first = u64::MAX;
         let mut all:Args = std::mem::take(&mut *wants.0.lock()).into_iter()
-            .flat_map(|(at,args,n)| { page = page.max(n); first = first.min(at); args }).collect();
+            .flat_map(|(at,args)| { first = first.min(at); args }).collect();
         all.sort_unstable_by_key(|p| p.0);
         let volume:u64 = all.iter().map(|(s,_)|u64::from(s.len)).sum();
         // What costs as much to transfer as a read costs before its first byte. Halving a
@@ -47,7 +38,7 @@ impl Device {
         let (gap,trip) = (link.gap(),link.price().map_or(u64::MAX,|_|link.gap()));
         // An indivisible page also sets a lower bound.
         let biggest = all.iter().map(|(s,_)|u64::from(s.len)).max().unwrap_or(0);
-        let share = trip.max(biggest).max(page);
+        let share = trip.max(biggest);
         let mut jobs:Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
         let mut rest = vec![];
         for (span,slot) in all {
@@ -82,7 +73,7 @@ impl Device {
             rest.extend(pieces.into_iter().map(|p|(Span { object,offset:p.rows.start,len:(p.rows.end-p.rows.start) as u32 },p)));
         }
         wants.1.fetch_sub(volume,Relaxed);
-        offer(wants,first,(rest,page));
+        offer(wants,first,rest);
         busy.store(false,Release);
         sent
     }

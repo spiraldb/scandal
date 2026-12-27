@@ -27,7 +27,6 @@ pub type Push<'a,T> = dyn Fn(T, Range<usize>, usize) + 'a;
 /// its next poll. A caller may leave between polls, even after Pending.
 pub struct Cursor<T,S,K: Kinds> {
     ready: SegQueue<Arc<Run<T>>>,
-    grain: Box<dyn Fn(&T)->usize + Send + Sync>,
     seats: Vec<Mutex<S>>,
     drivers: AtomicUsize,
     live: AtomicUsize,
@@ -46,7 +45,6 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         let scan = Self {
             ready: Default::default(),
             armed: (0..seats.len().div_ceil(usize::BITS as usize)).map(|_| AtomicUsize::new(0)).collect(),
-            grain: Box::new(|_| 1),
             seats: seats.into_iter().map(Mutex::new).collect(),
             drivers: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
@@ -58,12 +56,6 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         };
         scan.publish(op, units, floor);
         scan
-    }
-
-    /// Reprice the unclaimed suffix as samples arrive.
-    pub fn with_grain(mut self, grain:impl Fn(&T)->usize + Send + Sync + 'static) -> Self {
-        self.grain = Box::new(grain);
-        self
     }
 
     // Model the FIFO's release/acquire contract. Crossbeam's own
@@ -101,14 +93,16 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         assert!(!units.is_empty());
         if self.end.load(Acquire) != 0 { return }
         self.live.fetch_add(1, Relaxed);
-        self.push(Arc::new((op, units.end, floor.max(1),
+        let (floor,mut takers) = (floor.max(1),units.len().div_ceil(floor.max(1)));
+        self.push(Arc::new((op, units.end, floor,
             AtomicUsize::new(units.start), AtomicUsize::new(units.len()))));
-        self.wake(false);
+        // One for each piece, as far as anyone sleeps.
+        while self.wake(false) && takers > 1 { takers -= 1; }
     }
 
     // Even an empty mask needs an RMW. An arm after it must see the push.
     // Each successful driver brings one more driver into the next wave.
-    fn wake(&self, all: bool) {
+    fn wake(&self, all: bool) -> bool {
         for (word, armed) in self.armed.iter().enumerate() {
             let mut left = if all { armed.swap(0,AcqRel) } else {
                 let old = armed.fetch_update(AcqRel,Acquire,|m| Some(m & m.wrapping_sub(1))).unwrap();
@@ -116,10 +110,11 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
             };
             while left != 0 {
                 (self.ring)(word * usize::BITS as usize + left.trailing_zeros() as usize);
-                if !all { return }
+                if !all { return true }
                 left &= left - 1;
             }
         }
+        false
     }
 
     /// The host checks the same first cause before handing over queued output.
@@ -204,16 +199,12 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         // Only the queue entry owns the suffix. Give it back before
         // entering user code so the next prefix can run concurrently.
         let start = next.load(Relaxed);
-        let grain = catch_unwind(AssertUnwindSafe(|| (self.grain)(op))).unwrap_or_else(|error| {
-            self.cancel();
-            resume_unwind(error)
-        }).max(*floor);
-        let mut size = ((end-start)/(2*self.seats.len())).max(grain).min(end-start);
-        if end-start-size < grain { size = end-start; }
+        let mut size = ((end-start)/(2*self.seats.len())).max(*floor).min(end-start);
+        if end-start-size < *floor { size = end-start; }
         next.store(start+size, Relaxed);
         let result = catch_unwind(AssertUnwindSafe(|| {
             if start+size < *end { self.push(run.clone()) }
-            if self.available() { self.wake(false) }
+            if self.available() { self.wake(false); }
             if self.end.load(Acquire) == 0 {
                 let result = take(op, start..start+size, &mut self.seats[seat].lock().unwrap(),
                      &|op, units, floor| self.publish(op, units, floor));
@@ -227,7 +218,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
             resume_unwind(error)
         }
         // The departing caller might be the last one still driving.
-        if self.drivers.fetch_sub(1, AcqRel) == 1 && self.available() { self.wake(true) }
+        if self.drivers.fetch_sub(1, AcqRel) == 1 && self.available() { self.wake(true); }
         Poll::Ready(if self.end.load(Acquire) == CANCELLED { Err(self.cause.get().unwrap().clone()) } else { Ok(true) })
     }
 

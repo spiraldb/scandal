@@ -29,7 +29,7 @@ impl Device {
         let lattice = &self.lattice;
         let (file,Range { start:base,end },at) = self.groups[g].clone();
         let request = |goal,args:&Args| {
-            let mut pending = (vec![],0);
+            let mut pending = vec![];
             io::fetch(after,&mut pending,Some((g,goal)),0,args);
             io::offer(&self.wants,at,pending);
         };
@@ -203,7 +203,7 @@ impl File {
 
     pub(super) fn offer(&self,d:&Device,fields:Fields,after:&Await<'_,Op,Bytes>) {
         let Some(at) = fields.iter().map(|&(col,i,_)|self.at+self.cols[col].2[i].rows.start).min() else { return };
-        let mut pending = (vec![],0);
+        let mut pending = vec![];
         for (col,i,open) in fields {
             let input = self.inputs[col][i].lock();
             let Some((_,args,..)) = input.as_ref() else { assert!(!open); continue };

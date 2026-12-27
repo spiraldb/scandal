@@ -6,20 +6,13 @@ use vortex_array::{IntoArray,arrays::{ChunkedArray,Dict,DictArray,dict::DictArra
 pub(super) type Layout = Vec<(Range<u64>,OnceLock<Strip>)>;
 
 impl Lattice {
-    /// From the ends of each column, or none of a column that takes any.
+    /// The pages of whichever column has the fewest, a tested one if any is.
     pub(super) fn stretches(&self,ends:&[Option<Vec<u64>>],rows:u64) -> Vec<Range<u64>> {
-        let mut stated = ends.iter().flatten();
-        // When every column has the same cuts, a fixed stride would
-        // split pages as soon as one of them differs in length.
-        if let Some(first) = stated.next() && stated.all(|e|e==first) {
-            let mut start = 0;
-            return first.iter().map(|&end|std::mem::replace(&mut start,end)..end).filter(|r|!r.is_empty()).collect()
-        }
-        let step = self.query.conditions.iter().flat_map(|c| &c.input.columns)
-            .filter_map(|&i| ends.get(i)?.as_ref()?.first().copied()).max()
-            .or_else(|| ends.iter().flatten().flat_map(|e| std::iter::once(e[0]).chain(e.windows(2).map(|w|w[1]-w[0]))).max())
-            .unwrap_or(rows).max(1);
-        (0..rows).step_by(step as usize).map(|start| start..start.saturating_add(step).min(rows)).collect()
+        let fewest = |cols:&mut dyn Iterator<Item=usize>| cols.filter_map(|i|ends.get(i)?.as_ref()).min_by_key(|e|e.len());
+        let own = fewest(&mut self.query.conditions.iter().flat_map(|c|c.input.columns.iter().copied()))
+            .or_else(||fewest(&mut (0..ends.len())));
+        let mut start = 0;
+        own.map_or(&[rows][..],|e|e).iter().map(|&end|std::mem::replace(&mut start,end)..end).filter(|r|!r.is_empty()).collect()
     }
 
     /// The most rows rejected for the time it takes, reading and opening what is missing included.
