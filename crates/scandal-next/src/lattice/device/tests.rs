@@ -943,3 +943,30 @@ fn correlated_filters_cannot_end_a_prefix_early() {
         assert_eq!(out,[common_from*10]);
     }
 }
+
+#[test]
+fn a_cold_offer_may_extend_a_read_but_never_open_the_rejected_payload() {
+    for (offset,bytes) in [(1,2),(2,1)] {
+        let dtype = DType::Primitive(PType::I64,NonNullable);
+        let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
+        let x = Arc::new(ColumnPlan::array(4,dtype.clone(),Span {object:0,offset:0,len:1},|_| {
+            Ok(PrimitiveArray::from_iter(0..4i64).into_array())
+        }));
+        let y = Arc::new(ColumnPlan::array(4,dtype,Span {object:0,offset,len:1},|_|panic!("unused payload")));
+        let plan = Plan::group(4,root.clone(),Children::resident(vec![x,y])).unwrap();
+        let query = Query { rows:None,ordered:false,wanted:Wanted::All,
+            filter:Some(vortex_expr::lt(vortex_expr::col("x"),vortex_expr::lit(0i64)).bind(&root).unwrap()),
+            emit:Path::project(&root,vec![FieldOrdinal(1).into()]).unwrap() };
+        let config = Config { engine:scan::Engine::Cursor,workers:1,
+            objects:vec![Object { name:vec![1],revision:vec![] }],
+            bank:Some(scan::Bank::new(4096,8,move |jobs| {
+                for read in jobs {
+                    assert_eq!(read.span().bytes,0..bytes);
+                    read.take(1).complete(Ok(Bytes(vec![0;bytes as usize].into())),2);
+                }
+            })),..Config::new(scandal::session::new_scan_session()) };
+        let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+        assert!(matches!(advance(&mut scan.worker()),Ok(Progress::Done)));
+        assert_eq!(scan.stats().reads,1);
+    }
+}

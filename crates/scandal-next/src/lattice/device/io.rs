@@ -28,6 +28,13 @@ pub(super) fn offer(queue:&Wants,args:Pending) {
 }
 
 impl Device {
+    /// How far a read may reach before its first page would be late.
+    pub(super) fn reach(&self) -> u64 {
+        let rate = self.link.drain() as f64 / 1e9;
+        let ready = self.scan.stock() as f64 * self.cover().0 as f64 / self.workers as f64;
+        if rate==0. { u64::MAX } else { (ready.max(self.link.mean_ns() as f64)*rate) as u64 }
+    }
+
     pub(super) fn issue(&self,now:u64,wait:u64,movement:u64) -> bool {
         let slots = self.capacity;
         let Self { wait_slot:parked,wants,flying,link,busy,scan,records,notify,.. } = self;
@@ -40,8 +47,7 @@ impl Device {
         // longer for its neighbours than the work already waiting to run.
         let rate = link.drain() as f64 / 1e9;
         let gap = link.gap().max((movement as f64 * rate) as u64);
-        let ready = self.scan.stock() as f64 * self.cover().0 as f64 / self.workers as f64;
-        let share = if rate==0. { u64::MAX } else { (ready.max(link.mean_ns() as f64)*rate) as u64 };
+        let share = self.reach();
         let mut jobs:Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
         let mut rest = vec![];
         for (span,slot,first_byte) in all {
