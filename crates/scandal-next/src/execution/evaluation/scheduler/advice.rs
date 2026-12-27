@@ -119,7 +119,7 @@ impl File {
         let cols = &self.cols;
         let strip = self.strip(i);
         let mut facts = strip.state.lock();
-        if strip.decision.decided().is_none() || facts.0.is_empty() {
+        if d.top.is_some() || strip.decision.decided().is_none() || facts.0.is_empty() {
             return Ok(facts.0.clone());
         }
         let rows = &strip.decision.rows;

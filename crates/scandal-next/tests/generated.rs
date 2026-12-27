@@ -4,7 +4,7 @@ mod image;
 use scandal::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Plan, Step};
-use scandal_next::scan::{Batch, Query, TopK, Wanted};
+use scandal_next::scan::{Batch, Query, Wanted};
 use std::sync::{Arc, LazyLock};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -472,11 +472,6 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
         wanted,
     };
     let batch = if rng.yes() { 1 + rng.draw(8) } else { 0 };
-    let top_k = top.then_some(TopK {
-        field: FieldOrdinal(2),
-        descending: false,
-        fetch: k as u64,
-    });
     let mut expect = vec![];
     let mut expected_groups = Groups::new();
     if aggregate && !grouped {
@@ -579,7 +574,6 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
     let setup = image::Setup {
         sources: image::one(b"keys"),
         batch,
-        top_k,
         pick: Some(&mut pick),
         seen: Some(&mut seen),
         ..Default::default()

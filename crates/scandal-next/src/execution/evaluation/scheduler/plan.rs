@@ -57,7 +57,7 @@ impl Program {
         mut scope: Scope,
         catalog: &mut catalog::Catalog,
     ) -> VortexResult<Vec<Group>> {
-        let mut keys = None;
+        let mut keys = vec![None; self.order.len()];
         // A catalog over one file or directory adds no rows of its own.
         while let Shape::Concat { row_ends, .. } = self.plan.shape() {
             scope.inherit(&self.plan);
@@ -83,20 +83,17 @@ impl Program {
                     catalog.add(self, &scope, i, &column.path, &table)?;
                 }
             }
-            if let Some((path, _)) = &self.order
-                && keys.is_none()
-            {
+            for (slot, k) in keys.iter_mut().zip(&self.order) {
+                if slot.is_some() { continue }
                 let at = Arrived::new(&|_| None, &self.ctx, &scope);
-                keys = self
-                    .plan
-                    .zone_cells(path, false)
+                *slot = self.plan.zone_cells(&self.query.columns[k.col].path, false)
                     .find_map(|(_, cell)| self.table(&cell, &at));
             }
             if row_ends.len() != 1 {
                 break;
             }
             let inner = self.plan.get(0)?;
-            if inner.is_dense() && keys.is_none() || !matches!(inner.shape(), Shape::Concat { .. })
+            if inner.is_dense() && keys.first().is_none_or(Option::is_none) || !matches!(inner.shape(), Shape::Concat { .. })
             {
                 break;
             }
@@ -155,14 +152,13 @@ impl Program {
                 .collect(),
             _ => vec![(0, 0..self.plan.rows(), 0, root)],
         };
-        if let Some((_, descending)) = &self.order
-            && let Some(table) = keys
+        if keys.first().is_some_and(Option::is_some)
             && !ordered
             && self.limit == u64::MAX
         {
             let mut runs: Vec<_> = groups
                 .into_iter()
-                .map(|g| (order::bounds(self, &table, g.1.clone(), *descending), g))
+                .map(|g| (order::tuple(self, |i, k| order::bounds(self, keys[i].as_ref()?, g.1.clone(), k)), g))
                 .collect();
             order::sort(&mut runs);
             groups = runs.into_iter().map(|(_, g)| g).collect();

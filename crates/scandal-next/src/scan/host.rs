@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 use scandal::kernel::RowSet;
 use scandal::plan::Emit;
 use vortex_array::ArrayRef;
+use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult};
@@ -34,6 +35,7 @@ pub struct Query {
 
 /// Which of the rows that pass the filter the host needs.
 pub enum Wanted {
+    TopN(TopN),
     All,
     /// Any so many, or the first ones of ordered output. Program applies
     /// this to surviving inputs before aggregation and to passing elements
@@ -47,17 +49,7 @@ pub enum Wanted {
 }
 
 pub type Lend = Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>;
-/// Priority and initial delivery size for a host heap. The host still
-/// owns the ordering, tie breaks, null placement and final limit.
-#[derive(Clone, Copy)]
-pub struct TopK {
-    pub field: scandal::FieldOrdinal,
-    pub descending: bool,
-    pub fetch: u64,
-}
-
 pub struct Config {
-    pub top_k: Option<TopK>,
     pub session: VortexSession,
     /// Maximum number of live worker handles.
     pub workers: usize,
@@ -104,7 +96,6 @@ impl Config {
     pub fn new(session: VortexSession) -> Self {
         Self {
             session,
-            top_k: None,
             workers: 1,
             batch_rows: usize::MAX,
             reads: 8,
@@ -434,4 +425,32 @@ impl Worker {
     pub fn step(&mut self, now_ns: impl Fn() -> u64) -> VortexResult<Progress> {
         self.with_driver(|scan, driver| scan.step(driver, &now_ns))
     }
+}
+
+/// A leading ORDER BY expression using the natural order of its values.
+#[derive(Clone, Debug)]
+pub struct OrderKey {
+    pub expr: BoundExpression,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+impl OrderKey {
+    /// Whether the scan can rank this expression without introducing errors.
+    pub fn supported(&self) -> bool {
+        let ty = self.expr.dtype();
+        !crate::condition::may_fail(&self.expr) && (matches!(ty, DType::Primitive(..) | DType::Bool(_) | DType::Utf8(_)
+                | DType::Binary(_) | DType::Decimal(..)) || matches!(ty, DType::Extension(e) if e.storage_dtype().is_int()))
+    }
+}
+
+/// The host applies offset and limit after sorting the returned candidates.
+/// An incomplete order keeps every tie at the cutoff.
+#[derive(Clone, Debug)]
+pub struct TopN {
+    pub keys: Vec<OrderKey>,
+    pub float_order: crate::plan::FloatOrder,
+    pub limit: u64,
+    pub offset: u64,
+    pub complete: bool,
 }

@@ -400,7 +400,8 @@ const fn flip_operator(op: Operator) -> Option<Operator> {
     }
 }
 
-pub(crate) fn convert_table_expr(
+/// Lower a physical expression whose columns refer to the table schema.
+pub fn convert_table_expr(
     expr: &Arc<dyn PhysicalExpr>,
     schema: &Schema,
     session: &VortexSession,

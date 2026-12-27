@@ -6,7 +6,6 @@
 
 namespace duckdb {
 
-// Pass an advisory ZoneRankingHint from LOGICAL_TOP_N down to a Scandal table scan.
-void plan_topk_zone_order(LogicalOperator &plan);
+void plan_topn(LogicalOperator &plan, bool before);
 
 } // namespace duckdb

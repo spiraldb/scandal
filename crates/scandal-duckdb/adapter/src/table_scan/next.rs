@@ -9,7 +9,6 @@ use std::task::Wake;
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use scandal::FieldOrdinal;
 use scandal::budget::{CacheTier, S3FifoCache};
 use scandal::io::ByteRead;
 use scandal::kernel::RowSet;
@@ -17,7 +16,7 @@ use scandal::kernel::group_by::PartialMerger;
 use scandal_next::condition::Advice;
 use scandal_next::plan::{Cell, Directory, Plan, Span};
 use scandal_next::scan::{
-    Config, LinkEstimate, Memory, Progress, Query, Scan, TopK, Wanted, Worker,
+    Config, LinkEstimate, Memory, Progress, Query, Scan, Wanted, Worker,
 };
 use scandal_next::seam::Load;
 use scandal_next::files::{FileOps, Reader};
@@ -197,14 +196,15 @@ impl Bound {
         // A limit hint recorded on the original GET counts rows, never states.
         let limit = limit.filter(|_| !bind.has_reduction());
         // DuckDB still checks advisory predicates. An unsupported hint is safe to discard.
-        let wanted = match advisory.and_then(|expr| Advice::new(expr).ok()) {
-            Some(advice) => {
-                if cfg!(any(test, feature = "_test-harness")) {
-                    NATIVE_IO_STATS.next_advice.fetch_add(1, Relaxed);
-                }
-                Wanted::Candidates(vec![advice])
+        let wanted = if let Some(top) = &bind.top_n && limit.is_none() {
+            Wanted::TopN(top.clone())
+        } else if let Some(advice) = advisory.and_then(|expr| Advice::new(expr).ok()) {
+            if cfg!(any(test, feature = "_test-harness")) {
+                NATIVE_IO_STATS.next_advice.fetch_add(1, Relaxed);
             }
-            None => limit.map_or(Wanted::All, Wanted::First),
+            Wanted::Candidates(vec![advice])
+        } else {
+            limit.map_or(Wanted::All, Wanted::First)
         };
         let context = input.client_context();
         if let Some(query) = self.query {
@@ -250,21 +250,6 @@ impl Bound {
             workers: input.max_threads(),
             ..Config::new(bind.session.clone())
         };
-        if let Some((name, descending, _, fetch)) = &bind.topk_zone_order
-            && let Some(i) = self
-                .plan
-                .dtype()
-                .as_struct_fields()
-                .names()
-                .iter()
-                .position(|n| n == name.as_str())
-        {
-            config.top_k = Some(TopK {
-                field: FieldOrdinal(i),
-                descending: *descending,
-                fetch: *fetch,
-            });
-        }
         config.batch_rows = super::duckdb_vector_size();
         Host::new(
             context,

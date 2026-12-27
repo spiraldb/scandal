@@ -61,7 +61,7 @@ fn decoded(rows: RowSet, array: ArrayRef) -> Decoded {
     }))
 }
 
-type User = (Option<ConditionId>, usize);
+type User = (Option<Goal>, usize);
 type Page = Slot<Decoded, User>;
 #[derive(Clone, Default)]
 struct Seen {
@@ -94,6 +94,7 @@ type Seat = (
     Option<(u64, AccumulatorSet)>,
     scandal::kernel::group_by::GroupScratch,
     Vec<(Goal, u64, u64, u64, u64)>,
+    usize,
 );
 
 pub(crate) mod scheduler;

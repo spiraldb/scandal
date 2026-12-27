@@ -31,7 +31,7 @@ impl File {
     }
     pub(super) fn resume(&self, push: &SendWork<'_>, (id, i): User, col: usize) {
         if id.is_none() || self.strip(i).missing.fetch_sub(1, AcqRel) == 1 {
-            self.send(push, id.map_or(Goal::Emit(col), Goal::Test), i..i + 1)
+            self.send(push, id.unwrap_or(Goal::Emit(col)), i..i + 1)
         }
     }
     pub(super) fn choose(
@@ -84,29 +84,26 @@ impl File {
                 }
             }
             state.1.remove(best);
-            let needed = state
-                .0
-                .difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
+            let test = program.query.conditions.get(id);
+            // Ranking is itself the last exact key test. Buying the keys
+            // twice also conceals the last round of reads from overlap.
+            if d.top.is_none() || !test.is_advice() || !state.1.is_empty() {
+                let needed = state.0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
+                drop(state);
+                return self.require(d, push, fields, i, Goal::Test(id), &test.input.columns, &needed);
+            }
+        }
+        if let Some(top) = &d.top {
+            top.requesting.fetch_sub(1, AcqRel);
+            if state.0.is_empty() {
+                drop(state);
+                self.send(push, Goal::Rank, i..i + 1);
+                return Ok(());
+            }
+            let keys = &program.query.conditions.iter().last().unwrap().input.columns;
+            let live = state.0.clone();
             drop(state);
-            let mut need = vec![];
-            for &col in &program.query.conditions.get(id).input.columns {
-                for j in covering(&cols[col], &strip.rows) {
-                    if needed.overlaps_range(cols[col].2[j].rows.clone()) {
-                        need.push((col, j))
-                    }
-                }
-            }
-            self.strip(i).missing.store(need.len(), Release);
-            if need.is_empty() {
-                self.send(push, Goal::Test(id), i..i + 1)
-            }
-            for (col, j) in need {
-                cols[col].2[j].require((Some(id), i), fields, &Want::Page(col, j, true), |u| {
-                    self.resume(push, u, col)
-                });
-            }
-            d.promoted();
-            return Ok(());
+            return self.require(d, push, fields, i, Goal::Rank, keys, &live);
         }
         if d.prefix && goal != Goal::Rank {
             drop(state);
@@ -114,6 +111,33 @@ impl File {
             return Ok(());
         }
         self.settle(d, push, fields, i, state)
+    }
+
+    fn require(
+        &self, d: &Scheduler, push: &SendWork<'_>, fields: &mut Fields, i: usize,
+        goal: Goal, columns: &[usize], needed: &RowSet,
+    ) -> VortexResult<()> {
+        let cols = &self.cols;
+        let strip = &self.strip(i).decision;
+        let mut need = vec![];
+        for &col in columns {
+            for j in covering(&cols[col], &strip.rows) {
+                if needed.overlaps_range(cols[col].2[j].rows.clone()) {
+                    need.push((col, j))
+                }
+            }
+        }
+        self.strip(i).missing.store(need.len(), Release);
+        if need.is_empty() {
+            self.send(push, goal, i..i + 1)
+        }
+        for (col, j) in need {
+            cols[col].2[j].require((Some(goal), i), fields, &Want::Page(col, j, true), |u| {
+                self.resume(push, u, col)
+            });
+        }
+        d.promoted();
+        Ok(())
     }
 
     // Only this stretch uses these pages. Return old charges to the
@@ -176,7 +200,7 @@ impl File {
         Ok(())
     }
 
-    fn settle(
+    pub(super) fn settle(
         &self,
         d: &Scheduler,
         push: &SendWork<'_>,
@@ -279,7 +303,7 @@ impl File {
         self.strip(i)
             .mark
             .store(self.position(i) + (required - strip.rows.start), Release);
-        if !state.0.is_empty() {
+        if !self.ranked && !state.0.is_empty() {
             for (col, c) in cols[..projected].iter().enumerate() {
                 if first.is_some() && d.advice[col].is_none() {
                     continue;
@@ -310,17 +334,13 @@ impl File {
             for j in run {
                 let page = &cols[col].2[j];
                 let used = self.users(page).any(|k| {
-                    self.strip(k)
-                        .decision
-                        .decided()
-                        .unwrap()
-                        .overlaps_range(page.rows.clone())
+                    self.strip(k).state.lock().0.overlaps_range(page.rows.clone())
                 });
                 self.payload(push, fields, col, j, used);
             }
         }
         d.promoted();
-        if projected == 0 {
+        if projected == 0 && !self.ranked {
             self.signal(d, push, i, Goal::Groups)
         }
         if d.prefix

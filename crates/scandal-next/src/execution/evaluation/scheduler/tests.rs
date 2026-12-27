@@ -17,7 +17,16 @@ use vortex_functions::expr::dynamic;
 thread_local!(pub(super) static PIECES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 mod proof;
+mod topn;
 mod pull;
+
+fn top(root: &DType, name: &'static str, descending: bool, limit: u64) -> Wanted {
+    Wanted::TopN(scan::TopN {
+        keys: vec![scan::OrderKey { expr: vortex_expr::col(name).bind(root).unwrap(), descending, nulls_first: false }],
+        float_order: FloatOrder::TotalOrder, limit, offset: 0, complete: true,
+    })
+}
+
 use vortex_array::{
     IntoArray,
     arrays::PrimitiveArray,
@@ -1178,11 +1187,6 @@ fn generated_heaps() {
                 name: vec![0],
                 revision: vec![],
             }],
-            top_k: Some(scan::TopK {
-                field: FieldOrdinal(1),
-                descending,
-                fetch: k,
-            }),
             ..Config::new(session.clone())
         };
         let workers = config.workers as u64;
@@ -1193,11 +1197,6 @@ fn generated_heaps() {
         for turn in 0..20000 {
             match pollers[pick(workers) as usize].step(|| 0).unwrap() {
                 Progress::Output(batch) => {
-                    assert!(
-                        !heap.is_empty() || batch.rows.len() <= k,
-                        "seed {seed}: {} rows for an empty heap of {k}",
-                        batch.rows.len()
-                    );
                     heap.extend(
                         values(&batch.array, &mut ctx)
                             .into_iter()
@@ -1233,22 +1232,6 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
         let root = DType::Struct(
             StructFields::new(["x"].into(), vec![dtype.clone()]),
             NonNullable,
-        );
-        let bound = Arc::new(AtomicI64::new(-1));
-        let read = bound.clone();
-        let expr = dynamic(
-            if descending {
-                CompareOperator::Gte
-            } else {
-                CompareOperator::Lte
-            },
-            move || {
-                let value = read.load(Relaxed);
-                (value >= 0).then(|| value.into())
-            },
-            dtype.clone(),
-            true,
-            vortex_expr::col("x"),
         );
         let zones: Vec<_> = (0..8i64)
             .map(|g| Zone {
@@ -1303,7 +1286,7 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
             rows: None,
             filter: None,
             ordered: false,
-            wanted: Wanted::Candidates(vec![Advice::new(expr.bind(&schema).unwrap()).unwrap()]),
+            wanted: top(&schema, "x", descending, 3),
             emit: Path::project(&schema, vec![FieldOrdinal(0).into()]).unwrap(),
         };
         let mut issued = vec![];
@@ -1315,11 +1298,6 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
                 name: vec![0],
                 revision: vec![],
             }],
-            top_k: Some(scan::TopK {
-                field: FieldOrdinal(0),
-                descending,
-                fetch: 3,
-            }),
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(plan, query, config).unwrap();
@@ -1328,16 +1306,12 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
         loop {
             while let Some(job) = scan.next_read(0) {
                 let span = job.span();
-                issued.push((
-                    span.offset..span.offset + u64::from(span.len),
-                    bound.load(Relaxed),
-                ));
+                issued.push(span.offset..span.offset + u64::from(span.len));
                 job.complete(0, Ok(vec![0; span.len as usize].into()));
             }
             match worker.step(|| 0).unwrap() {
                 Progress::Output(batch) => {
                     out.extend(batch.positions());
-                    bound.store(if descending { 77 } else { 2 }, Relaxed);
                 }
                 Progress::Done => break,
                 _ => (),
@@ -1347,9 +1321,9 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
         // One idle seat may already have asked for the runner-up. Once the
         // heap publishes its bound every remaining group is excluded.
         let ranked = if descending {
-            [(0..1, -1), (1..2, -1)]
+            [0..1, 1..2]
         } else {
-            [(7..8, -1), (6..7, -1)]
+            [7..8, 6..7]
         };
         assert!(
             !issued.is_empty() && ranked.starts_with(&issued),
