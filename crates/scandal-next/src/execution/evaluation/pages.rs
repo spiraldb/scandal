@@ -1097,11 +1097,15 @@ pub(super) fn page_inputs(
                 if start >= bounds.end {
                     break;
                 }
-                let local = rows.intersect(&RowSet::from_range(start..row_ends[i]));
-                if !local.is_empty() {
+                if rows.overlaps_range(start..row_ends[i]) {
+                    let local = if row_ends[i] - start == 1 {
+                        RowSet::from_range(0..1)
+                    } else {
+                        rows.intersect(&RowSet::from_range(start..row_ends[i])).shifted_back(start)
+                    };
                     let child = page_inputs(
                         &plan.get(i)?,
-                        &local.shifted_back(start),
+                        &local,
                         scope,
                         spans,
                         cells,
