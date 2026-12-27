@@ -46,7 +46,10 @@ There is no region, no owner of a tail, no cut, no request to divide.
   pages, their reads, their memory) isn't counted by the window and isn't refused by the bank. The window counts only what
   runs ahead of it. So one poller can always finish, and a page over two stretches can't wait for a window that waits for the page.
 - **Reads run ahead, decoding doesn't.** A read needs a host that asks, and memory. Decoding needs the page count (`owner.md` 14, 15).
-- **Memory** is asked for before a stretch is exposed. A refusal is parked and the next release wakes it, whichever scan made it.
+- **Memory** is charged when a host takes a read, not when a stretch is planned: a want costs nothing. A read is charged once, gaps included, and
+  the charge goes with its bytes until the last user lets go. A page is charged for what decoding adds, just before it is decoded. When memory is
+  short, neighbours are left out first. Only what the earliest unfinished delivery depends on may go over, and what it borrows shows until it is
+  released. A refusal is parked and the next release wakes it, whichever scan made it.
 
 A file is not special: its stretches follow those of the file before, and its footer is a read like any other, wanted as far ahead.
 
