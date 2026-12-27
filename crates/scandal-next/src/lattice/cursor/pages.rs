@@ -67,6 +67,7 @@ impl<'a> Arrived<'a> {
                 Need::Bytes(span) => {
                     let addr = scope.bind(*span);
                     (self.read)(&addr)
+                        .transpose()?
                         .map(Bytes)
                         .or_else(|| scope.lend(&addr))
                         .or_else(|| {
@@ -79,7 +80,9 @@ impl<'a> Arrived<'a> {
                                 .map(Bytes)
                                 .filter(|_| self.scope.bind(*span) == addr)
                         })
+                        .map(Ok)
                         .or_else(|| scope.extend(&addr, self.read))
+                        .transpose()?
                         .map(|b| b.input())
                         .or_else(|| {
                             self.missing.borrow_mut().push(addr);

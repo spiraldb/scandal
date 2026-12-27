@@ -10,11 +10,11 @@ use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 use parking_lot::Mutex;
+use scandal::FieldOrdinal;
 use scandal::budget::{CacheTier, S3FifoCache};
 use scandal::io::{ByteRead, ObjectId, ObjectIdentity};
 use scandal::kernel::RowSet;
 use scandal::kernel::group_by::PartialMerger;
-use scandal::{FieldOrdinal, ScanSessionExt};
 use scandal_next::condition::Advice;
 use scandal_next::plan::{Cell, Directory, Plan, Span};
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, TopK, Wanted, Worker};

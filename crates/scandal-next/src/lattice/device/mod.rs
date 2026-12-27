@@ -613,7 +613,7 @@ impl Device {
                         .push((start, (op == Goal::Describe).then_some(g), gate));
                     self.scan.nudge();
                 };
-                if matches!(goal, Goal::Describe | Goal::Statistics) {
+                if matches!(goal, Goal::Describe) {
                     return self.describe(g, &expose, after);
                 }
                 let Some(file) = self.active[g].load_full() else {

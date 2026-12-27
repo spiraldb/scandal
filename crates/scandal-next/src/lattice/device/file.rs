@@ -92,9 +92,17 @@ impl Device {
             return Ok(());
         }
         let (file, Range { start: base, end }, at, parent) = self.groups[g].clone();
-        let request = |goal, args: &Args| {
+        let request = |args: &Args| {
             let mut pending = vec![];
-            io::fetch(self, at, after, &mut pending, Some((g, goal)), 0, args);
+            io::fetch(
+                self,
+                at,
+                after,
+                &mut pending,
+                Some((g, Goal::Describe)),
+                0,
+                args,
+            );
             self.offer(pending);
         };
         let selected_rows = lattice.query.rows.as_ref().map(|set| {
@@ -197,7 +205,7 @@ impl Device {
             // Both pay a trip. Compare only the bytes neither the footer nor
             // another request supplied. Never follow a second, unpriced wave.
             let mut wave = scope.keyed(missing).0;
-            let mut resume = Goal::Describe;
+
             if wave.is_empty()
                 && !self.prefix
                 && selected_rows.is_none()
@@ -222,13 +230,7 @@ impl Device {
                     .filter(|(_, cost)| *cost > 0 && *cost < data)
                     .min_by_key(|(_, cost)| *cost)
                 {
-                    if !map
-                        .iter()
-                        .any(|(a, _)| args.iter().any(|(b, s)| a == b && s.get().is_none()))
-                    {
-                        wave = map;
-                        resume = Goal::Statistics;
-                    }
+                    wave = map;
                 }
             }
             if !wave.is_empty() {
@@ -236,7 +238,7 @@ impl Device {
                 args.extend(wave.iter().cloned());
                 let mut opening = self.opening[g].lock();
                 *opening = Some((root, args, scope));
-                request(resume, &wave);
+                request(&wave);
                 return Ok(());
             }
             scope.hold(held);

@@ -22,7 +22,7 @@ pub(in super::super) fn retain(
     mut estimate: Charge,
     array: &ArrayRef,
     inputs: &[Backing],
-    reads: &[(Address, Input<Bytes, Op>)],
+    reads: &[(Address, Input<VortexResult<Bytes>, Op>)],
 ) -> (usize, Vec<Backing>) {
     let mut made = 0;
     let mut held: Vec<Backing> = vec![];
@@ -39,10 +39,11 @@ pub(in super::super) fn retain(
             }
             let credit = if let Some(parent) = inputs.iter().find(|h| covers(&h.view)) {
                 parent.credit.clone()
-            } else if reads
-                .iter()
-                .any(|(_, s)| s.get().is_some_and(|bytes| covers(&extent(&bytes.0))))
-            {
+            } else if reads.iter().any(|(_, s)| {
+                s.get()
+                    .and_then(|b| b.as_ref().ok())
+                    .is_some_and(|bytes| covers(&extent(&bytes.0)))
+            }) {
                 None
             } else {
                 made += capacity;
@@ -95,10 +96,9 @@ impl Device {
 
     pub(in super::super) fn urgent(&self, path: &Path, (g, goal): Op, i: usize) -> bool {
         let Some((&at, mark)) = path.first_key_value() else {
-            return matches!(goal, Goal::Describe | Goal::Statistics)
-                && self.planning.load(Acquire) == g;
+            return matches!(goal, Goal::Describe) && self.planning.load(Acquire) == g;
         };
-        if matches!(goal, Goal::Describe | Goal::Statistics) {
+        if matches!(goal, Goal::Describe) {
             return false;
         }
         let end = mark.load(Acquire).max(at.saturating_add(1));

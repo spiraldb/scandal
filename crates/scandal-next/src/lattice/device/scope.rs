@@ -68,7 +68,8 @@ impl Sources {
     }
 }
 
-type Keys = FxHashMap<Address, Weak<Slot<Bytes, scandal_next_core::cursor::Resume<Op>>>>;
+type Keys =
+    FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, scandal_next_core::cursor::Resume<Op>>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
 #[derive(Default)]
@@ -207,7 +208,7 @@ impl Scope {
         &self,
         addr: &Address,
         read: &Read<'_>,
-    ) -> Option<Bytes> {
+    ) -> Option<VortexResult<Bytes>> {
         let head = self.short(addr);
         if head == *addr {
             return None;
@@ -215,11 +216,8 @@ impl Scope {
         let mut suffix = addr.clone();
         suffix.span.offset += u64::from(head.span.len);
         suffix.span.len -= head.span.len;
-        Some(Bytes(
-            [read(&head)?.as_slice(), self.lend(&suffix)?.0.as_slice()]
-                .concat()
-                .into(),
-        ))
+        let tail = self.lend(&suffix)?;
+        Some(read(&head)?.map(|head| Bytes([head.as_slice(), tail.0.as_slice()].concat().into())))
     }
 
     fn declared(&self, key: &Address) -> Option<parking_lot::MutexGuard<'_, Keys>> {
@@ -251,7 +249,7 @@ impl Scope {
                 let value = slot.upgrade().unwrap_or_else(|| {
                     let cell = Arc::new(Slot::new(span.offset..span.offset + u64::from(span.len)));
                     match self.lend(&addr) {
-                        Some(bytes) => cell.land(bytes, |_| unreachable!()),
+                        Some(bytes) => cell.land(Ok(bytes), |_| unreachable!()),
                         None => new_bytes += span.len as usize,
                     }
                     *slot = Arc::downgrade(&cell);

@@ -54,26 +54,6 @@ impl<B, T> Slot<B, Resume<T>> {
         }
         live
     }
-
-    /// Detach failed optional subscribers without publishing a value. A later
-    /// required use can then become the maker, even for the very same span.
-    pub fn failed(&self, end: u64, optional: impl Fn(&T) -> bool) -> bool {
-        let mut users = self.users.lock().unwrap();
-        if users
-            .iter()
-            .any(|u| u.from < end && u.waiting().is_some_and(|(op, _)| !optional(op)))
-        {
-            return true;
-        }
-        let detached = std::mem::take(&mut *users);
-        drop(users);
-        for u in detached {
-            if u.from < end {
-                u.landed()
-            }
-        }
-        false
-    }
 }
 pub type Input<B, T> = Arc<Slot<B, Resume<T>>>;
 
@@ -83,13 +63,13 @@ pub struct Await<'a, T, S, K: Kinds>(&'a Arc<Cursor<T, S, K>>);
 impl<T: Clone + Send + Sync + 'static, S: Send + 'static, K: Kinds> Await<'_, T, S, K> {
     /// Called inside a take. Count the blocked continuation before subscribing
     /// even one input. A synchronous hit can be the last arrival.
-    pub fn after<M: Clone>(
+    pub fn after<M: Clone, B>(
         &self,
         op: Option<T>,
         index: usize,
         from: u64,
-        inputs: &[(M, Input<K::Bytes, T>)],
-        makers: &mut Vec<(M, Input<K::Bytes, T>)>,
+        inputs: &[(M, Input<B, T>)],
+        makers: &mut Vec<(M, Input<B, T>)>,
     ) {
         if inputs.is_empty() {
             if let Some(op) = op {

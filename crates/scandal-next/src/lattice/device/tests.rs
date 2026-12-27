@@ -1381,7 +1381,7 @@ pub(in super::super) fn table(columns: Vec<Arc<ColumnPlan>>) -> Arc<Plan> {
     Arc::new(Plan::group(columns[0].rows(), root, Children::resident(columns)).unwrap())
 }
 
-/// One question to either engine. The first worker of several gets the turns that the others leave.
+/// The first worker of several gets the turns that the others leave.
 pub(in super::super) struct Ask {
     pub workers: usize,
     pub plan: Arc<Plan>,

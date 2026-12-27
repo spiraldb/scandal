@@ -610,7 +610,11 @@ fn a_prefetch_cannot_swallow_the_only_maker() {
     );
     assert!(matches!(result, Poll::Ready(Ok(true))));
     assert_eq!(makers.len(), 1);
-    makers.pop().unwrap().1.land(Arc::from([7]), Resume::landed);
+    makers
+        .pop()
+        .unwrap()
+        .1
+        .land(Arc::<[u8]>::from([7]), Resume::landed);
     let resumed = worker.run_io(
         |op, _, _, _, _| {
             assert_eq!(*op, 1);
@@ -697,7 +701,7 @@ fn one_landing_followed_by_one_successor() {
                     .is_pending()
             );
         }
-        input.land(Arc::from([0]), Resume::landed);
+        input.land(Arc::<[u8]>::from([0]), Resume::landed);
         assert_eq!(calls.swap(0, Relaxed), 1);
         assert!(
             workers[0]

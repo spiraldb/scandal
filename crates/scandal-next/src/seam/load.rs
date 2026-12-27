@@ -188,7 +188,7 @@ impl<T: Send + Sync + 'static> Load<T> {
             self.landed.0.push((span, bytes));
         }
         let (landed, mut root, mut missing) = (&self.landed, None, vec![]);
-        let read = |address: &crate::lattice::cursor::Address| landed.get(address.span);
+        let read = |address: &crate::lattice::cursor::Address| landed.get(address.span).map(Ok);
         let seen = Arrived::new(&read, &self.ctx, &self.scope);
         for cell in &self.cells {
             root = catch_unwind(AssertUnwindSafe(|| seen.value(cell)))

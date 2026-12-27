@@ -37,7 +37,7 @@ mod listed;
 #[cfg(test)]
 mod tests;
 
-type Read<'a> = dyn Fn(&device::Address) -> Option<ByteBuffer> + 'a;
+type Read<'a> = dyn Fn(&device::Address) -> Option<VortexResult<ByteBuffer>> + 'a;
 type Decoded = Mutex<
     Option<(
         RowSet,

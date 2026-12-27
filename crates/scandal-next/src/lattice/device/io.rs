@@ -6,7 +6,7 @@ use scandal_next_core::seam::Buffer;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::Weak;
 
-pub(super) type Args = Vec<(Address, Input<Bytes, Op>)>;
+pub(super) type Args = Vec<(Address, Input<VortexResult<Bytes>, Op>)>;
 
 #[derive(Default)]
 pub(super) struct Wants {
@@ -21,7 +21,7 @@ struct Queue {
 }
 /// Neither the queue nor a reader keeps an input alive.
 type Instance = (Address, Piece);
-type Piece = Weak<Slot<Bytes, Resume<Op>>>;
+type Piece = Weak<Slot<VortexResult<Bytes>, Resume<Op>>>;
 
 pub(super) fn fetch(
     d: &Device,
@@ -45,12 +45,12 @@ pub(super) fn fetch(
     }
 }
 
-pub(super) fn bytes(args: &Args, span: &Address) -> Option<ByteBuffer> {
+pub(super) fn bytes(args: &Args, span: &Address) -> Option<VortexResult<ByteBuffer>> {
     args.iter()
         .find(|(s, ..)| s == span)?
         .1
         .get()
-        .map(|b| b.0.clone())
+        .map(|b| b.clone().map(|b| b.0))
 }
 
 /// One read under way. The host has it, and only it can settle it.
@@ -125,15 +125,12 @@ impl Flight {
                 ))
             }
             Err(e) => {
-                let end = d.until.load(Acquire);
-                if pieces.iter().any(|(_, p)| {
-                    p.upgrade().is_some_and(|slot| {
-                        slot.failed(end, |(_, goal)| {
-                            matches!(goal, Goal::Map | Goal::Statistics | Goal::Field(_))
-                        })
-                    })
-                }) {
-                    d.scan.fail(Failure::Format(e));
+                // A transport failure follows the same path as a parse failure.
+                // Each consumer knows whether it can proceed without this input.
+                for (_, piece) in pieces {
+                    if let Some(slot) = piece.upgrade() {
+                        slot.land(Err(e.clone()), Resume::landed);
+                    }
                 }
                 return d.settle();
             }
@@ -146,7 +143,7 @@ impl Flight {
                 continue;
             };
             let at = (s.offset - span.offset) as usize;
-            slot.land(bytes.slice(at..at + s.len as usize), Resume::landed);
+            slot.land(Ok(bytes.slice(at..at + s.len as usize)), Resume::landed);
         }
         d.settle()
     }

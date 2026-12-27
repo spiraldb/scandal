@@ -240,7 +240,7 @@ impl File {
                         continue;
                     };
                     let wanted = under.intersect(&state.0);
-                    if wanted.len() == under.len() || !array.dtype().is_int() {
+                    if wanted.len() == under.len() || !array.dtype().is_primitive() {
                         continue;
                     }
                     let dense = array
