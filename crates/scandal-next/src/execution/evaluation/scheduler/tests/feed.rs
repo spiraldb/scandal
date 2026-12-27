@@ -422,9 +422,9 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
         (2, 128, 8, 8, 64, false, Wanted::All, 2, vec![8; 8]),
         (1, 128, 8, 8, 64, true, Wanted::First(19), 1, vec![8, 8, 3]),
         (128, 128, 1, 8, 9, false, Wanted::All, 2, vec![8, 1]),
-        (8, 16, 2, 8, 128, false, Wanted::All, 16, vec![8; 16]),
+        (8, 16, 2, 8, 128, false, Wanted::All, 8, vec![8; 16]),
         (8, 72, 9, 9, 72, false, Wanted::All, 8, vec![9; 8]),
-        (128, 128, 16384, 1, 16384, false, Wanted::All, 128, vec![1; 16384]),
+        (128, 128, 1, 8, 16384, false, Wanted::All, 128, vec![8; 2048]),
     ] {
         PIECES.set(0);
         let total = u64::max(n, strip);
@@ -435,6 +435,10 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
         let x = col(strip, 0);
         let y = col(page, 2 * total);
         let mut columns = vec![x, y];
+        if strip < total {
+            // The last, common payload page releases all stretches at once.
+            columns.push(col(total, 4 * total));
+        }
         if page == 9 {
             columns.push(ints(0..72, &[0,8,8,16,24,32,40,48,56,64,72], 4 * total));
         }
