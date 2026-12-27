@@ -244,8 +244,7 @@ impl Slots<'_> {
     pub(super) fn sum_dict(
         &self,
         kind: SlotSum,
-        codes: &PrimitiveArray,
-        values: &PrimitiveArray,
+        (codes, values): (&PrimitiveArray, &PrimitiveArray),
         out: &DType,
         widen_to_f64: bool,
         sums: &mut Vec<i64>,

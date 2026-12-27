@@ -237,8 +237,7 @@ impl Slots<'_> {
                     let vals_prim = dict.values().clone().execute::<PrimitiveArray>(ctx)?;
                     return self.sum_dict(
                         *sum,
-                        &codes_prim,
-                        &vals_prim,
+                        (&codes_prim, &vals_prim),
                         out_dt,
                         widen_to_f64,
                         sums,
