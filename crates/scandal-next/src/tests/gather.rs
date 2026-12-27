@@ -188,3 +188,75 @@ fn oversized_request_cannot_wait_for_an_impossible_refund() {
     assert!(g.pop().is_err());
     assert_eq!(bank.drawn(), 0);
 }
+
+#[test]
+fn generated_host_actions_preserve_surviving_ordinals() {
+    for seed in 1..=32 {
+        let (g, bank, _) = fixture(64 << 10);
+        let mut state = seed as u64;
+        let mut draw = |bound: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize % bound
+        };
+        let mut waiting = std::collections::VecDeque::new();
+        let mut reads = vec![];
+        let mut held = None;
+        let mut announced = 0;
+        let mut ended = false;
+        let mut done = false;
+        for _ in 0..10_000 {
+            if announced < 24 && (waiting.is_empty() || draw(4) == 0) {
+                let count = 1 + draw(40);
+                let rows: Arc<[u64]> = (0..count).map(|_| draw(102) as u64).collect();
+                g.announce(announced, rows.clone()).unwrap();
+                waiting.push_back((announced, rows));
+                announced += 1;
+            }
+            if !ended && announced == 24 {
+                g.end();
+                ended = true;
+            }
+            if !waiting.is_empty() && draw(12) == 0 {
+                let (id, _) = waiting.remove(draw(waiting.len())).unwrap();
+                g.cancel(id);
+            }
+            g.turn(draw(2)).unwrap();
+            if let Some(ticket) = g.next_read(now()) {
+                reads.push(ticket);
+            }
+            if !reads.is_empty() && draw(3) != 0 {
+                let ticket = reads.swap_remove(draw(reads.len()));
+                if draw(8) != 0 {
+                    serve(ticket, now());
+                }
+            }
+            if draw(3) == 0 {
+                held.take();
+                match g.pop().unwrap() {
+                    Delivery::Pending => (),
+                    Delivery::Done => {
+                        assert!(ended && waiting.is_empty());
+                        done = true;
+                        break;
+                    }
+                    Delivery::Batch(id, batch, credit) => {
+                        let (expected, rows) = waiting.pop_front().unwrap();
+                        assert_eq!(id, expected, "seed {seed}");
+                        assert_eq!(batch.num_rows(), rows.len());
+                        for (j, field) in [2, 0].into_iter().enumerate() {
+                            let col = batch.column(j).as_any().downcast_ref::<Int64Array>().unwrap();
+                            for (i, &row) in rows.iter().enumerate() {
+                                assert_eq!(col.value(i), value(field, row), "seed {seed}");
+                            }
+                        }
+                        held = Some((batch, credit));
+                    }
+                }
+            }
+        }
+        assert!(done, "seed {seed} stalled");
+        drop((reads, held));
+        assert_eq!(bank.drawn(), 0, "seed {seed}");
+        assert!(bank.peak() <= bank.capacity(), "seed {seed}");
+    }
+}
