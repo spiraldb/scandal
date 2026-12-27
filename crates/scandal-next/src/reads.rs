@@ -180,7 +180,7 @@ impl<D: Driver> Flight<D> {
     }
     pub fn object(&self) -> Option<&Object> {
         match &self.pieces.first()?.0.source {
-            scope::Source::Named(name) => Some(name),
+            scope::Source::Named(name, _) => Some(name),
             _ => None,
         }
     }

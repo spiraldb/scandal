@@ -13,7 +13,7 @@ use std::sync::{OnceLock, Weak};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Source {
-    Named(Arc<Object>),
+    Named(Arc<Object>, u32),
     Number(u32),
     Missing(u32),
 }
@@ -72,7 +72,7 @@ impl Sources {
 
     pub(crate) fn source(&self, id: u32) -> Source {
         if let Some(pin) = self.pinned.get(id as usize).and_then(|p| p.get()) {
-            return Source::Named(pin.clone());
+            return Source::named(pin.clone(), id);
         }
         self.original(id)
     }
@@ -83,7 +83,7 @@ impl Sources {
             Some(names) => names
                 .get(&id)
                 .cloned()
-                .map_or(Source::Missing(id), Source::Named),
+                .map_or(Source::Missing(id), |o| Source::named(o, id)),
         }
     }
 }
@@ -246,7 +246,7 @@ impl<W> Scope<W> {
         self.store.as_ref()?;
         let mut recipe = cell.recipe()?;
         if let Some(pin) = self.names.pinned.get(recipe.object as usize) { pin.get()?; }
-        let Source::Named(object) = self.names.source(recipe.object) else { return None };
+        let Source::Named(object, _) = self.names.source(recipe.object) else { return None };
         if object.revision.is_empty() { return None }
         recipe.object = 0;
         Some((object, recipe))
@@ -421,5 +421,35 @@ impl<W> Scope<W> {
             })
             .collect();
         (args, new_bytes)
+    }
+}
+
+impl Source {
+    fn named(object: Arc<Object>, id: u32) -> Self {
+        // A path without a revision only identifies this open handle.
+        let handle = if object.revision.is_empty() { id } else { 0 };
+        Self::Named(object, handle)
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+#[test]
+fn distinct_handles_share_ranges_and_decodes_only_with_a_revision() {
+    for revision in [vec![], vec![1]] {
+        let mut scope = Scope::<()>::default();
+        scope.names.pinned = (0..2).map(|_| OnceLock::from(Arc::new(Object {
+            name: vec![1], revision: revision.clone(),
+        }))).collect();
+        let get = |object| {
+            let span = Span { object, offset: 0, len: 10 };
+            let cell = crate::plan::Cell::read(span, |_| Ok(crate::plan::Step::Ready(1u32, 0)))
+                .keyed::<()>(object, 10, 0);
+            (scope.bind(span), scope.intern(cell.erase()))
+        };
+        let (a, x) = get(0);
+        let (b, y) = get(1);
+        assert_eq!(a == b, !revision.is_empty());
+        assert_eq!(Arc::ptr_eq(&x, &y), !revision.is_empty());
+        assert!(Arc::ptr_eq(&x, &get(0).1));
     }
 }
