@@ -97,8 +97,8 @@ impl<'a> Arrived<'a> {
         Ok(self.value(&cell.erase())?.map(|v|v.downcast_ref::<Arc<ColumnPlan>>().unwrap().clone()))
     }
 
-    /// The column at a path below this one, or the flags of a struct. Zones count only where they
-    /// speak of all its rows, and those below a validity never do.
+    /// The column at a path below this one, or the flags of a struct. Child zones
+    /// describe the child alone. Conditions add nulls from its parents separately.
     fn reach(&self,plan:&Arc<ColumnPlan>,path:&[FieldOrdinal],dtype:&DType,mut zones:Option<&mut Vec<(Kind,Arc<dyn AnyCell>)>>)
         -> VortexResult<Option<Arc<ColumnPlan>>> {
         self.hold(plan);
@@ -122,7 +122,7 @@ impl<'a> Arrived<'a> {
                 parts.into_iter().collect::<Option<_>>().map(|parts|ColumnPlan::concat(dtype.clone(),parts).map(Arc::new)).transpose()
             }
             Shape::Validity { valid,.. } if inner && path.is_empty() => self.reach(valid,path,dtype,None),
-            Shape::Validity { child,.. } if inner => self.reach(child,path,dtype,None),
+            Shape::Validity { child,.. } if inner => self.reach(child,path,dtype,zones),
             Shape::Struct { .. } => match path.split_first() {
                 Some((field,rest)) => self.reach(&plan.field(field.0)?,rest,dtype,zones),
                 None => Ok(Some(all_valid(plan.rows()))),
@@ -176,6 +176,8 @@ impl<'a> Arrived<'a> {
                 let mask = rows.slice_to_mask(span.clone()).expect("page mask");
                 let count = mask.true_count();
                 let piece = Piece { opened,rows:span.start-base..span.end-base,mask };
+                #[cfg(feature = "counters")]
+                let _sample = crate::counters::codec();
                 let array = leaf.codec().decode_erased(&[piece],ctx)?;
                 vortex_ensure!(array.dtype()==plan.dtype() && array.len()==count, "invalid decoded page");
                 Some(if anywhere { array } else { array.execute::<Canonical>(ctx)?.into_array() })

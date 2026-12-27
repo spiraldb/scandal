@@ -56,6 +56,7 @@ pub fn scan(plan:&Arc<Plan>,file:&Bytes,session:&VortexSession,query:Query,batch
 pub fn check(open:Open,file:&Bytes,batch:&RecordBatch,session:&VortexSession,seed:u64,queries:usize,measure:bool) {
     let mut rng = Rng(seed);
     let plan = resolve(&open(0,file.len() as u64,session),file,&mut rng,session).unwrap();
+    if measure { shares::lists(plan.clone(), file, session, "l", crate::common::list_source(batch, session)); }
     let dt = plan.dtype();
     let lists = batch.column(0).as_any().downcast_ref::<ListArray>().unwrap();
     let source:Vec<Option<Vec<Option<i32>>>> = lists.iter().map(|xs| xs.map(|a|
@@ -175,3 +176,8 @@ pub fn check(open:Open,file:&Bytes,batch:&RecordBatch,session:&VortexSession,see
         }
     }
 }
+
+
+#[allow(dead_code)]
+#[path = "../../../scandal-next/tests/support/shares.rs"]
+mod shares;

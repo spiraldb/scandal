@@ -4,16 +4,17 @@
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
-use scandal::plan::FieldOrdinal;
+use scandal::plan::{Emit, FieldOrdinal, FieldPath, UnnestNullHandling, UnnestSpec};
+use vortex_array::dtype::{DType, StructFields, Nullability::NonNullable};
 use scandal_next::fields::Path;
-use scandal_next::plan::{Object, Plan};
+use scandal_next::plan::{Children, ColumnPlan, Object, Plan};
 use scandal_next::scan::{Config, Engine, Progress, Query, Scan, Wanted};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::VortexSessionExecute;
 use vortex_buffer::ByteBuffer;
-use vortex_expr::{col, lit, lt};
+use vortex_expr::{col, is_not_null, lit, lt, pack, root};
 use vortex_session::VortexSession;
 
 type Out = (Vec<Vec<Scalar>>, RowSet);
@@ -28,6 +29,13 @@ fn run(
     });
     let emit = Path::project(plan.dtype(), fields.iter().map(|&i| FieldOrdinal(i).into()).collect()).unwrap();
     let query = Query { rows, filter, emit, ordered: true, wanted: Wanted::All };
+    execute(engine,plan,files,session,query,fields.len())
+}
+
+fn execute(
+    engine: Engine, plan: Arc<Plan>, files: &[(Object, impl AsRef<[u8]>)], session: &VortexSession,
+    query: Query, width: usize,
+) -> Out {
     let config = Config { engine, objects: files.iter().map(|f| f.0.clone()).collect(), ..Config::new(session.clone()) };
     let scan = Scan::open(plan, query, config).unwrap();
     let (mut worker, mut ctx, mut out, mut places) = (scan.worker(), session.create_execution_ctx(), vec![], vec![]);
@@ -36,7 +44,7 @@ fn run(
             Progress::Output(batch) => {
                 places.push(batch.rows);
                 let batch = batch.array.execute::<StructArray>(&mut ctx).unwrap();
-                let columns: Vec<_> = (0..fields.len()).map(|i| batch.unmasked_field(i).clone()).collect();
+                let columns: Vec<_> = (0..width).map(|i| batch.unmasked_field(i).clone()).collect();
                 out.extend((0..batch.as_ref().len()).map(|row|
                     columns.iter().map(|c| c.execute_scalar(row, &mut ctx).unwrap()).collect::<Vec<_>>()));
             }
@@ -81,4 +89,30 @@ pub fn check(plan: impl Fn() -> Arc<Plan>, files: &[(Object, impl AsRef<[u8]>)],
 /// A file that its plan calls by number.
 pub fn file<T: AsRef<[u8]>>(bytes: T) -> [(Object, T); 1] {
     [(Object { name: b"file".to_vec(), revision: vec![] }, bytes)]
+}
+
+/// Keep the list as a value, then expand it, including null and empty parents.
+#[allow(dead_code)]
+pub fn lists(plan: Arc<Plan>, bytes: impl AsRef<[u8]>, session: &VortexSession, name: &'static str, source: vortex_array::ArrayRef) {
+    let files = file(bytes);
+    // The first engine takes a decoded list leaf. It cannot open split offsets and elements.
+    let dtype = DType::Struct(StructFields::new([name].into(),vec![source.dtype().clone()]),NonNullable);
+    let first = Arc::new(Plan::group(source.len() as u64,dtype,Children::resident(vec![ColumnPlan::resident(source)])).unwrap());
+    let [first, cursor] = [(Engine::Present,first),(Engine::Cursor,plan)].map(|(engine,plan)| {
+        let dtype = plan.dtype();
+        let path = FieldPath::from_name(name);
+        let nulls = UnnestNullHandling::PreserveNullsAndEmpty;
+        let row = UnnestSpec::virtual_row_dtype(dtype, &path, nulls).unwrap();
+        let output = pack([("element", col(name))], NonNullable).bind(&row).unwrap();
+        let element = UnnestSpec::elem_dtype(dtype, &path).unwrap();
+        let expand = UnnestSpec::new(path, output).with_null_handling(nulls);
+        let whole = Emit::Project(pack([("items", col(name))], NonNullable).bind(dtype).unwrap());
+        [whole, Emit::unnest(expand.clone()), Emit::unnest(expand.with_element_filter(is_not_null(root()).bind(&element).unwrap()))].map(|emit| {
+            let query = Query { rows: None, filter: None, emit, ordered: true, wanted: Wanted::All };
+            execute(engine, plan.clone(), &files, session, query, 1)
+        })
+    });
+    for (i, (a,b)) in first.iter().zip(&cursor).enumerate() {
+        assert!(a == b, "list query {i}, {} rows on first engine, {} on cursor", a.0.len(), b.0.len());
+    }
 }

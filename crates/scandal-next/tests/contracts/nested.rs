@@ -33,7 +33,6 @@ fn deferred_struct_visits_only_the_chosen_paths_and_validity() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: zones below a validity"]
 fn nested_zone_is_evidence_for_the_child_alone() {
     let z = ZoneTable::from_zones(ints([0]).dtype().clone(),vec![4].into(),
         &[Zone { min:Some(7i64.into()),..Default::default() }],&mut ExecutionCtx::new(SESSION.clone())).unwrap();

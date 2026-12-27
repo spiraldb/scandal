@@ -1,5 +1,6 @@
 mod common;
 use common::*;
+use vortex_array::{ExecutionCtx, IntoArray, arrays::{ListArray, PrimitiveArray}, validity::Validity};
 use scandal_next::scan::LinkEstimate;
 use vortex_expr::{col, eq, gt, lit};
 
@@ -145,4 +146,21 @@ fn shares_match_the_first_engine() {
     let data = write(&sample(), &[None, gone(2500), gone(5000)]);
     let plan = || std::sync::Arc::new(scandal_next_tablet::plan(scandal_next_format::File { object: 0, len: data.len() as u64 }).unwrap());
     shares::check(plan, &shares::file(&data), &scandal::session::new_scan_session(), "id", &[0, 1, 2]);
+}
+
+#[test]
+fn lists_match_the_first_engine() {
+    let groups = sample_of(&[13, 7]);
+    let data = write(&groups, &[]);
+    let session = scandal::session::new_scan_session();
+    let plan = scandal_next_tablet::plan(scandal_next_format::File { object: 0, len: data.len() as u64 }).unwrap();
+    let mut offsets = vec![0u64];
+    let mut elements = vec![];
+    for row in groups.into_iter().flatten() {
+        elements.extend(row.tags);
+        offsets.push(elements.len() as u64);
+    }
+    let source = ListArray::try_new(PrimitiveArray::from_iter(elements).into_array(),
+        PrimitiveArray::from_iter(offsets).into_array(), Validity::NonNullable, &mut ExecutionCtx::new(session.clone())).unwrap();
+    shares::lists(std::sync::Arc::new(plan), &data, &session, "tags", source.into_array());
 }

@@ -35,6 +35,10 @@ pub fn data(rng: &mut Rng, n: usize) -> RecordBatch {
 
 pub fn projections(open: Open, file: &Bytes, batch: &RecordBatch, session: &VortexSession,
     seed: u64, rng: &mut Rng, measure: bool) {
+    if measure {
+        let plan = resolve(&open(0, file.len() as u64, session), file, &mut Rng(seed), session).unwrap();
+        shares::lists(plan, file, session, "l", crate::common::list_source(batch, session));
+    }
     let work = [&[0][..], &[1], &[0, 1, 2], &[2]].map(|p| {
         let first = if measure { 0 } else { rng.below(batch.num_rows() + 1) };
         check(open, file, batch, session, seed, p, first)
@@ -68,3 +72,8 @@ pub fn check(open: Open, file: &Bytes, batch: &RecordBatch, session: &VortexSess
     assert!(got.as_ref() == want.as_ref() || same_rows(&got, &want), "seed {seed}, {projection:?} from {first}: {got:?} vs {want:?}");
     [out.reads, out.bytes, counters::take().decodes]
 }
+
+
+#[allow(dead_code)]
+#[path = "../../../scandal-next/tests/support/shares.rs"]
+mod shares;

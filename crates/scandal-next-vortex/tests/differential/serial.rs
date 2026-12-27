@@ -78,7 +78,7 @@ fn shredded_lists() {
     layouts(&file,&session,&mut seen);
     assert!(seen.contains_key("vortex.list"),"{seen:?}");
     let want = expected(&batch,None,&[0],&session);
-    let (got,_) = readers::serial::ordered(&mut Rng(7),open,&file,None,&[0],&session,true).unwrap();
+    let (got,_) = readers::cursor::ordered(&mut Rng(7),open,&file,None,&[0],&session,true).unwrap();
     assert!(same_rows(&concat(got,&want,&session),&want));
 }
 

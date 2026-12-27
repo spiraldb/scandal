@@ -101,6 +101,7 @@ impl Field {
     fn values_read(&self, expr: &BoundExpression) -> bool {
         if (expr.is::<IsNull>() || expr.is::<IsNotNull>() || expr.is::<ListLength>()) && self.matches(expr.child(0)) { return false }
         let mut parents = std::iter::successors(self.parent.as_deref(), |f| f.parent.as_deref());
+        if (expr.is::<IsNull>() || expr.is::<IsNotNull>()) && parents.clone().any(|f| f.matches(expr.child(0))) { return false }
         if self.matches(expr) || parents.clone().any(|f| f.matches(expr)) { return true }
         if expr.is::<GetItem>() && parents.any(|f| f.matches(expr.child(0))) { return false }
         expr.children().iter().any(|e| self.values_read(e))

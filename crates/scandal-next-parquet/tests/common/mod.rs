@@ -286,3 +286,8 @@ pub fn same_rows(a: &ArrayRef, b: &ArrayRef) -> bool {
     };
     rows(a).iter().eq(rows(b).iter())
 }
+
+#[allow(dead_code)]
+pub fn list_source(batch: &RecordBatch, session: &VortexSession) -> vortex_array::ArrayRef {
+    session.arrow().from_arrow_array(batch.column(0).clone(), batch.schema().field(0)).unwrap()
+}
