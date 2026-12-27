@@ -84,6 +84,7 @@ pub(super) use file::Strip;
 
 use scandal_next_core::cursor::{Charge,Resume};
 use file::memory;
+pub(super) use memory::Backing;
 type Path = VecDeque<(u64,Arc<AtomicU64>)>;
 type Expose<'a> = dyn Fn(usize,Goal,usize,u64)+'a;
 type SendWork<'a> = Push<'a,Op>;
@@ -110,7 +111,7 @@ struct Device {
     wants:Wants, reads:usize, link:Link, ask:Ask,
     spent:[AtomicU64;2], grown:Vec<[AtomicU64;2]>, landed:AtomicU64,
     movement:AtomicU64, host:AtomicU64,
-    output:SegQueue<(Batch,Vec<Arc<Charge>>)>, sequence:AtomicU64, drain:AtomicUsize,
+    output:SegQueue<(Batch,Vec<Backing>)>, sequence:AtomicU64, drain:AtomicUsize,
 }
 impl Lattice {
     pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Arc<Outside>> {
@@ -277,9 +278,8 @@ impl Device {
         }
         left==n
     }
-    fn enqueue(&self,start:u64,rows:RowSet,array:ArrayRef) {
-        let output = self.memory.empty(&self.wake);
-        let (_,credit) = output.retain(memory::buffers(&array));
+    fn enqueue(&self,start:u64,rows:RowSet,array:ArrayRef,inputs:&[Backing]) {
+        let (_,credit) = memory::retain(self.memory.empty(),&array,inputs,&[]);
         let sequence = self.sequence.fetch_add(1,Relaxed);
         self.output.push((Batch {start,rows,array,sequence},credit))
     }

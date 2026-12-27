@@ -44,7 +44,7 @@ impl Device {
             && let Some(Output::Aggregate { keys, requests }) = lattice.query.aggregate()
             && keys.is_empty() && let Some(answer) = lattice.plan.scalar_partial(requests,&mut lattice.ctx.clone()) {
             self.scan.partition().finish();
-            self.enqueue(0,RowSet::empty(),answer);
+            self.enqueue(0,RowSet::empty(),answer,&[]);
             return Ok(())
         }
         let (file,Range { start:base,end },at,parent) = self.groups[g].clone();
@@ -92,7 +92,7 @@ impl Device {
             let (missing,held) = (seen.missing.take(),seen.held.take());
             if missing.is_empty() && let Some((c,s,found)) = layout && !s.is_empty() && let Some((t,more)) = lattice.zone_inputs(root.rows(),found,&seen,false)? {
                 match if !self.prefix && selected_rows.is_none() { lattice.answer(root.rows(),&t,&c,&seen)? } else { None } {
-                    Some(answer) => self.enqueue(base,RowSet::empty(),answer),
+                    Some(answer) => self.enqueue(base,RowSet::empty(),answer,&[]),
                     None => (rows,cols,strips,tables,cold) = (root.rows(),c,s,t,more),
                 }
             }
@@ -344,7 +344,7 @@ impl File {
                     let made = {
                         let mut value = decoded.lock();
                         let (_,array,_,held) = value.as_mut().unwrap();
-                        let (made,buffers) = credit.retain(memory::buffers(array));
+                        let (made,buffers) = memory::retain(credit,array,&[],&input.args);
                         *held = buffers;
                         made as u64
                     };

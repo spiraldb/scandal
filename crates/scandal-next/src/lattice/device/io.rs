@@ -38,7 +38,7 @@ pub(crate) struct Flight { device:Weak<Device>, pieces:Vec<Instance>, credit:Cha
 
 // The physical backing owns the entire bill, including gaps. A slice
 // retained by a parser or a host can outlive the scan that read it.
-struct Paid { data:ByteBuffer, _credit:Arc<Charge> }
+struct Paid { data:ByteBuffer, _credit:Charge }
 impl AsRef<[u8]> for Paid {
     fn as_ref(&self) -> &[u8] { self.data.as_slice() }
 }
@@ -60,7 +60,7 @@ impl Flight {
         let result = result.and_then(|b| if b.len() as u64==n { Ok(b) } else { Err(vortex_err!("read of {span:?} returned {} bytes",b.len())) });
         let bytes = match result { Ok(b) => {
             let alignment = b.alignment();
-            let paid = Paid { _credit:credit.read(b.as_ptr() as usize),data:b };
+            let paid = Paid { _credit:credit,data:b };
             Bytes(ByteBuffer::from_bytes_aligned(bytes::Bytes::from_owner(paid),alignment))
         }, Err(e) => {
             let end = d.until.load(Acquire);

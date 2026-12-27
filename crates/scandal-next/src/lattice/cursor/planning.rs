@@ -77,6 +77,10 @@ pub(super) fn covering<'a>(column:&'a Column, rows:&Range<u64>) -> impl Iterator
 }
 
 pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> VortexResult<ArrayRef> {
+    select(column,span,rows,|_|{})
+}
+
+pub(super) fn select(column:&Column,span:&Range<u64>,rows:&RowSet,mut keep:impl FnMut(&[device::Backing])) -> VortexResult<ArrayRef> {
     let mut parts = vec![];
     for i in covering(column,span) {
         let page = &column.2[i];
@@ -84,7 +88,8 @@ pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> Vortex
         if wanted.is_empty() { continue }
         let (under,array) = {
             let value = page.get().unwrap().lock();
-            let (rows,array,..) = value.as_ref().unwrap();
+            let (rows,array,_,held) = value.as_ref().unwrap();
+            keep(held);
             (rows.clone(),array.clone())
         };
         if wanted==under { parts.push(array); continue }

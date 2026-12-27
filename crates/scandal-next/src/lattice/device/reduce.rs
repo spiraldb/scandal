@@ -26,7 +26,6 @@ impl File {
     }
     pub(super) fn reduce(&self,d:&Device,seat:&mut Seat,now:&dyn Fn()->u64,index:usize,i:usize,count:usize) -> VortexResult<()> {
         let (lattice,cols,begin) = (&d.lattice,&self.cols,now());
-        let emit = |start,rows,array| d.enqueue(start,rows,array);
         let live = self.strip(index).state.lock().0.clone();
         if !live.is_empty() {
             let (input,out) = lattice.query.projection.as_ref().unwrap();
@@ -44,7 +43,11 @@ impl File {
                 live.delivery_prefix(cut(i+1),false).difference(&live.delivery_prefix(cut(i),false))
             };
             let span = rows.bounds().unwrap();
-            let batch = input.build(rows.len() as usize,|col|selected(&cols[col],&span,&rows))?;
+            let mut inputs = Vec::new();
+            let batch = input.build(rows.len() as usize,|col|planning::select(&cols[col],&span,&rows,|held| {
+                if !matches!(out,Output::Aggregate { .. }) { inputs.extend_from_slice(held); }
+            }))?;
+            let emit = |start,rows,array| d.enqueue(start,rows,array,&inputs);
             let mut ctx = lattice.ctx.clone();
             match out {
                 Output::Aggregate { keys,requests,.. } if keys.is_empty() => {
