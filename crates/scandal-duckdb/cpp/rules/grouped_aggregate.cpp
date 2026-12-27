@@ -83,8 +83,116 @@ LogicalGet *AggregateInput::Find(const LogicalOperator &parent) {
 
 // Keep the unscaled state until DuckDB's final division. Its decimal
 // binder stores the power of ten as DOUBLE, even for the wide overload.
+namespace {
+struct MeanPartial {
+    using STATE_TYPE = StructStateType<uint64_t, int64_t>;
+    static constexpr const char *STATE_NAMES[] = {"count", "sum"};
+    uint64_t count;
+    int64_t sum;
+};
+
+// The rewrite proves every partial and every prefix fits signed 64 bits.
+template <bool Mean>
+struct MergePartial {
+    using State = typename std::conditional<Mean, MeanPartial, uint64_t>::type;
+    using Result = typename std::conditional<Mean, double, int64_t>::type;
+
+    static void Add(State &s, uint64_t count, int64_t sum) {
+        if constexpr (Mean) {
+            s.count += count;
+            s.sum = int64_t(uint64_t(s.sum) + uint64_t(sum));
+        } else {
+            s += count;
+        }
+    }
+
+    template <class S, class OP>
+    static void Combine(const S &src, S &dst, AggregateInputData &) {
+        if constexpr (Mean) Add(dst, src.count, src.sum);
+        else dst += src;
+    }
+
+    template <class R, class S>
+    static void Finalize(S &s, R &result, AggregateFinalizeData &data) {
+        if constexpr (Mean) {
+            if (s.count == 0) data.ReturnNull();
+            else result = double(s.sum) / double(s.count);
+        } else {
+            result = int64_t(s);
+        }
+    }
+
+    template <class Visit>
+    static void Read(Vector inputs[], Visit visit) {
+        UnifiedVectorFormat counts, sums;
+        inputs[Mean].ToUnifiedFormat(counts);
+        if constexpr (Mean) inputs[0].ToUnifiedFormat(sums);
+        visit([&](State &s, idx_t i) {
+            const auto ci = counts.sel->get_index(i);
+            if (!counts.validity.RowIsValid(ci)) return;
+            auto n = UnifiedVectorFormat::GetData<uint64_t>(counts)[ci];
+            if constexpr (Mean) {
+                const auto si = sums.sel->get_index(i);
+                if (sums.validity.RowIsValid(si) && n)
+                    Add(s, n, UnifiedVectorFormat::GetData<int64_t>(sums)[si]);
+            } else Add(s, n, 0);
+        });
+    }
+
+    static void Update(Vector inputs[], AggregateInputData &, idx_t, Vector &states, idx_t count) {
+        auto &counts = inputs[Mean];
+        if (counts.GetVectorType() == VectorType::CONSTANT_VECTOR &&
+            states.GetVectorType() == VectorType::FLAT_VECTOR && !ConstantVector::IsNull(counts)) {
+            const auto n = *ConstantVector::GetData<uint64_t>(counts);
+            if (!n) return;
+            auto ptr = FlatVector::GetData<State *>(states);
+            if constexpr (!Mean) {
+                for (idx_t i = 0; i < count; ++i) *ptr[i] += n;
+                return;
+            } else if (inputs[0].GetVectorType() == VectorType::FLAT_VECTOR &&
+                       !FlatVector::Validity(inputs[0]).CanHaveNull()) {
+                auto sums = FlatVector::GetData<int64_t>(inputs[0]);
+                for (idx_t i = 0; i < count; ++i) Add(*ptr[i], n, sums[i]);
+                return;
+            }
+        }
+        UnifiedVectorFormat addresses;
+        states.ToUnifiedFormat(addresses);
+        auto ptr = UnifiedVectorFormat::GetData<State *>(addresses);
+        Read(inputs, [&](auto add) {
+            for (idx_t i = 0; i < count; ++i) add(*ptr[addresses.sel->get_index(i)], i);
+        });
+    }
+
+    static void Cluster(Vector inputs[], AggregateInputData &, idx_t, const ClusteredAggr &groups, idx_t) {
+        Read(inputs, [&](auto add) {
+            for (auto &run : groups.runs()) {
+                auto &state = *reinterpret_cast<State *>(run.state);
+                for (idx_t i = 0; i < run.count; ++i) add(state, run.sel ? run.sel[i] : i);
+            }
+        });
+    }
+
+    static AggregateFunction Function() {
+        using A = AggregateFunction;
+        vector<LogicalType> args;
+        if constexpr (Mean) args.push_back(LogicalType::BIGINT);
+        args.push_back(LogicalType::UBIGINT);
+        A fn(Identifier(Mean ? "scandal_merge_avg" : "scandal_merge_count"), args,
+             Mean ? LogicalType::DOUBLE : LogicalType::BIGINT,
+             A::StateSize<State>, A::StateInitialize<State, MergePartial>, Update,
+             A::StateCombine<State, MergePartial>, A::StateFinalize<State, Result, MergePartial>,
+             FunctionNullHandling::SPECIAL_HANDLING, Cluster);
+        A::WireStructStateType<State>(fn);
+        return fn;
+    }
+};
+} // namespace
+
 void RegisterAverageFinalizer(DatabaseInstance &db) {
     ExtensionLoader loader(db, "scandal");
+    loader.RegisterFunction(MergePartial<false>::Function());
+    loader.RegisterFunction(MergePartial<true>::Function());
     loader.RegisterFunction(ScalarFunction(
         Identifier("scandal_finalize_avg"),
         vector<LogicalType>{LogicalType::ANY, LogicalType::UBIGINT, LogicalType::BOOLEAN},
@@ -436,6 +544,28 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         const auto magnitude = uint64_t(1) << (bits - 1);
         return bound->max_cardinality <= uint64_t(NumericLimits<int64_t>::Maximum()) / magnitude;
     };
+    // A bounded integer reduction can pass the nullable sum itself.
+    // Append counts for averages after the original measure slots.
+    const bool plain = !is_ungrouped && !before_split && narrow_count &&
+        std::all_of(planned.begin(), planned.end(), [&](const PlannedAgg &p) {
+            if (p.kind == CombinerKind::CountSum) return true;
+            if (p.kind != CombinerKind::SumV2 && p.kind != CombinerKind::Mean) return false;
+            const auto &type = measure_exprs[p.slot]->GetReturnType();
+            return narrow_sum(type) && (p.kind != CombinerKind::Mean || type.InternalType() != PhysicalType::INT32);
+        }) && std::any_of(planned.begin(), planned.end(), [](const PlannedAgg &p) {
+            return p.kind == CombinerKind::Mean;
+        });
+    if (plain) {
+        needs_projection = false;
+        for (const auto &p : planned) {
+            if (p.kind == CombinerKind::CountSum) continue;
+            measure_types[p.slot] = LogicalType::BIGINT;
+            if (p.kind == CombinerKind::Mean) {
+                measure_kinds[p.slot] = "merge_mean";
+                measure_types.push_back(LogicalType::UBIGINT);
+            }
+        }
+    }
     if (scalar) {
         for (const auto &p : planned) {
             if (p.kind == CombinerKind::MeanWide) {
@@ -464,7 +594,7 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     get->function.statistics_extended = nullptr;
     get->function.get_partition_stats = nullptr;
     const idx_t num_keys = keys.size();
-    const idx_t num_measures = measure_kinds.size();
+    const idx_t num_measures = measure_types.size();
     const idx_t out_cols = num_keys + num_measures;
     auto &column_ids = get->GetMutableColumnIds();
     get->types.resize(out_cols);
@@ -535,7 +665,17 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     const TableIndex new_agg_index =
         needs_projection ? optimizer.binder.GenerateTableIndex() : old_agg_index;
 
+    idx_t count_slot = num_keys + measure_kinds.size();
     for (const auto &p : planned) {
+        if (plain) {
+            vector<unique_ptr<Expression>> args;
+            args.push_back(make_get_ref(num_keys + p.slot));
+            if (p.kind == CombinerKind::Mean) args.push_back(make_get_ref(count_slot++));
+            auto name = p.kind == CombinerKind::Mean ? "scandal_merge_avg" :
+                        p.kind == CombinerKind::CountSum ? "scandal_merge_count" : "sum_no_overflow";
+            new_agg_exprs.push_back(BindBuiltinAgg(context, name, std::move(args)));
+            continue;
+        }
         switch (p.kind) {
         case CombinerKind::DistinctCount: {
             vector<unique_ptr<Expression>> args;

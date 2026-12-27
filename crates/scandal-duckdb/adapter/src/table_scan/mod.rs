@@ -12,6 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ::vortex::array::ArrayRef;
+use ::vortex::array::arrays::ConstantArray;
+use ::vortex::scalar::Scalar;
+use ::vortex::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
 use ::vortex::array::ExecutionCtx;
 use ::vortex::array::IntoArray as _;
 use ::vortex::array::VortexSessionExecute as _;
@@ -211,6 +214,7 @@ pub(crate) struct TableGlobalState {
     max_threads: u64,
     session: VortexSession,
     decimal_sums: Vec<usize>,
+    plain_partials: bool,
     cleanup: Option<fn()>,
 }
 
@@ -307,6 +311,7 @@ pub(crate) fn table_scan_init_global(
                 cache: Arc::default(),
                 session: table.bind.session.clone(),
                 decimal_sums,
+                plain_partials: table.bind.plain_partials(),
                 cleanup: table.cleanup,
             });
         }
@@ -479,6 +484,7 @@ pub(crate) fn table_scan_init_global(
         max_threads,
         session: table.bind.session.clone(),
         decimal_sums,
+        plain_partials: table.bind.plain_partials(),
         cleanup: table.cleanup,
     })
 }
@@ -686,7 +692,9 @@ impl Output {
                 .ctx
                 .take()
                 .unwrap_or_else(|| global.session.create_execution_ctx());
-            let array = if !global.decimal_sums.is_empty() {
+            let array = if global.plain_partials {
+                export_partials(array, &mut ctx)?
+            } else if !global.decimal_sums.is_empty() {
                 export_decimal_sums(array, &global.decimal_sums, &mut ctx)?
             } else {
                 array
@@ -711,6 +719,42 @@ impl Output {
 
 /// DuckDB merges nullable DECIMAL(38, scale) states. SumV2 keeps
 /// emptiness separate, while wide integers carry an extra digit.
+// Keys and counts pass through. Keep the validity of each sum on its
+// column and append the mean denominators in measure order.
+fn export_partials(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    let batch = array.execute::<StructArray>(ctx)?;
+    let mut fields = batch.into_data_parts().fields;
+    let mut counts = Vec::new();
+    for col in &mut fields {
+        if !col.dtype().is_struct() {
+            continue;
+        }
+        let state = col.clone().execute::<StructArray>(ctx)?;
+        let sum = state.unmasked_field(0).clone();
+        *col = if state.dtype().as_struct_fields().names().len() == 2 {
+            let n = state.unmasked_field(1).clone();
+            counts.push(n.clone());
+            if n.as_opt::<Constant>().is_some_and(|c| c.scalar().as_primitive().typed_value::<u64>() == Some(1)) {
+                sum
+            } else {
+                sum.mask(n.compare(
+                    ConstantArray::new(Scalar::from(0u64), n.len()).into_array(),
+                    CompareOperator::Gt, CompareMode::new(FloatOrder::Canonical),
+                )?)?
+            }
+        } else {
+            let empty = state.unmasked_field(2);
+            if empty.as_opt::<Constant>().is_some_and(|c| c.scalar().as_bool().value() == Some(false)) {
+                sum
+            } else {
+                sum.mask(empty.not()?)?
+            }
+        };
+    }
+    Ok(StructArray::try_from_iter(fields.into_iter().chain(counts).enumerate()
+        .map(|(i, col)| (format!("p{i}"), col)))?.into_array())
+}
+
 #[expect(
     clippy::cognitive_complexity,
     reason = "The export checks each physical sum width before dispatch."
