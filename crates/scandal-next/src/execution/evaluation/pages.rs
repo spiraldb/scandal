@@ -955,7 +955,7 @@ impl Program {
                             let array =
                                 ConstantArray::new(value.clone(), rows.len() as usize).into_array();
                             page.land(
-                                Mutex::new(Some((rows, array, None, vec![], vec![]))),
+                                Mutex::new(Some((rows, array, None, vec![], vec![], None))),
                                 |_| unreachable!(),
                             );
                         }
@@ -1075,7 +1075,7 @@ impl Program {
                 .map(|a| test.whole(&self.query, a, &mut ctx))
                 .transpose()?;
         }
-        Ok(array.map(|array| Mutex::new(Some((selected, array, None, vec![], vec![])))))
+        Ok(array.map(|array| Mutex::new(Some((selected, array, None, vec![], vec![], None)))))
     }
 }
 

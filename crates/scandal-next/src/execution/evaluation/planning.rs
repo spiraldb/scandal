@@ -81,30 +81,33 @@ pub(super) fn select<'a>(
         if wanted.is_empty() {
             continue;
         }
-        let (under, array) = {
-            let slot = page.get().unwrap();
-            let value = slot.lock();
-            let (rows, array, _, held, _) = value.as_ref().unwrap();
-            keep(held, (rows != &wanted).then_some(slot));
-            (rows.clone(), array.clone())
-        };
-        if wanted == under {
-            parts.push(array);
-            continue;
-        }
         let bounds = span.start.max(page.rows.start)..span.end.min(page.rows.end);
-        let ranks = under.ranks();
+        let slot = page.get().unwrap();
+        let (under, array, take) = {
+            let mut value = slot.lock();
+            let (under, array, _, held, _, ranks) = value.as_mut().unwrap();
+            if wanted == *under {
+                keep(held, None);
+                parts.push(array.clone());
+                continue;
+            }
+            keep(held, Some(slot));
+            let ranks = ranks.get_or_insert_with(|| Box::new(under.ranks()));
+            let take = ranks.before(bounds.start) as usize..ranks.before(bounds.end) as usize;
+            (under.clone(), array.clone(), take)
+        };
         scheduler::records::add(&column.3, 3, 1);
         // Keep the dictionary visible to consumers of a row piece.
         // A slice around it would make them gather every entry first.
         let dict = array.as_opt::<Dict>();
         let codes = dict.as_ref().map_or(&array, |d| d.codes());
-        let part =
-            codes.slice(ranks.before(bounds.start) as usize..ranks.before(bounds.end) as usize)?;
-        let local = under.intersect(&RowSet::from_range(bounds));
-        let part = if wanted == local {
+        let part = codes.slice(take)?;
+        // Every wanted row is present. A matching count proves this
+        // slice already contains just those rows, even for a sparse page.
+        let part = if part.len() as u64 == wanted.len() {
             part
         } else {
+            let local = under.intersect(&RowSet::from_range(bounds));
             scheduler::records::add(&column.3, 4, 1);
             part.filter(local.subset_positional_mask(&wanted))?
         };

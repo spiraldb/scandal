@@ -177,7 +177,7 @@ impl File {
                     }
                     let Some(slot) = page.get() else { continue };
                     let mut value = slot.lock();
-                    let Some((under, array, _, held, _)) = value.as_mut() else {
+                    let Some((under, array, _, held, _, ranks)) = value.as_mut() else {
                         continue;
                     };
                     let wanted = under.intersect(&state.0);
@@ -205,6 +205,7 @@ impl File {
                     *held = credit;
                     *array = dense;
                     *under = wanted;
+                    *ranks = None;
                 }
             }
         }
