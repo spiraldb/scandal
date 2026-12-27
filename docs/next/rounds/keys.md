@@ -49,3 +49,8 @@ matched all 36 answers on DataFusion and DuckDB, Parquet and Vortex,
 against f6e819eff. Only DuckDB Parquet T18 exceeded 5% more CPU (+14.4%).
 Five alternating rounds starting in the opposite order gave +2.6%
 (897 to 920 CPU ms, 311 to 315 reads, 43.49 to 43.42 MB).
+
+Scan (2,000 generated cases), core, list, formats and both host suites
+passed. DuckDB's held-read test failed once, then passed alone and in the
+full rerun. Formatting passed. Clippy on `scandal` still rejects six
+existing unwraps in `kernel/group_by/{chunks,fused}.rs`.
