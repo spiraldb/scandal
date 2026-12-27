@@ -491,7 +491,11 @@ impl Scheduler {
         if self.front.is_empty() {
             return false;
         }
-        if !self.io.blocked.load(Acquire) && (!idle || self.io.link.flying() > 0 || wants > 0) {
+        // Early projection reads can fill the queue without supplying a
+        // single ranking turn. They may even need the next turn to make
+        // progress when the bank is full.
+        let rank_starved = idle && self.top.is_some() && self.history.lock().is_empty();
+        if !rank_starved && !self.io.blocked.load(Acquire) && (!idle || self.io.link.flying() > 0 || wants > 0) {
             if !idle && self.stay(last, Role::Frontier) {
                 return false;
             }

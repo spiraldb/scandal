@@ -325,7 +325,7 @@ impl File {
             }
         }
         d.promoted();
-        if projected == 0 {
+        if projected == 0 && !self.ranked {
             self.signal(d, push, i, Goal::Groups)
         }
         if d.prefix

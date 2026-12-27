@@ -61,6 +61,7 @@ pub(super) struct File {
     retained: Vec<Vec<AtomicUsize>>,
     selected: Option<RowSet>,
     conditions: usize,
+    ranked: bool,
     domains: Vec<OnceLock<bool>>,
     pub(super) scope: Scope,
 }
@@ -335,6 +336,7 @@ impl Scheduler {
             selected: selected_rows,
             domains: program.query.conditions.iter().map(|_| OnceLock::new()).collect(),
             conditions: program.query.conditions.iter().count(),
+            ranked: self.top.is_some(),
             scope,
         });
         if let Some(top) = &self.top {
@@ -356,7 +358,7 @@ impl File {
     fn strip(&self, i: usize) -> &Strip {
         self.strips[i].1.get_or_init(|| {
             let range = self.strips[i].0.clone();
-            let n = self.cols[..self.known.len()]
+            let n: usize = self.cols[..self.known.len()]
                 .iter()
                 .map(|c| covering(c, &range).count())
                 .sum();
@@ -370,7 +372,8 @@ impl File {
                     claim: OnceLock::new(),
                 },
                 state: Mutex::new((live, vec![], vec![Seen::default(); self.conditions], None)),
-                left: AtomicUsize::new(n),
+                // The final selection is one more input to the projection.
+                left: AtomicUsize::new(n + usize::from(self.ranked)),
                 ahead: Default::default(),
                 spans: Default::default(),
                 deferred: Default::default(),
@@ -571,7 +574,15 @@ impl File {
             match goal {
                 Goal::Map | Goal::Entries => self.apply_proof(d, push, fields, i, now)?,
                 Goal::Rank if d.top.is_some() => self.compete(d, push, fields, i, seat)?,
-                Goal::Winners => self.settle(d, push, fields, i, self.strip(i).state.lock())?,
+                Goal::Winners => {
+                    let strip = self.strip(i);
+                    if strip.decision.decided().is_none() {
+                        self.settle(d, push, fields, i, strip.state.lock())?;
+                    }
+                    if strip.left.fetch_sub(1, AcqRel) == 1 {
+                        self.signal(d, push, i, Goal::Groups);
+                    }
+                }
                 Goal::Rank => {
                     if i < self.through.load(Acquire) {
                         self.choose(d, push, fields, goal, i, None)?

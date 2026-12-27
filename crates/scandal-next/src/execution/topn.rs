@@ -141,6 +141,7 @@ pub(crate) struct Best {
     keys: BTreeMap<Vec<u8>, Bucket>,
     rows: FxHashMap<Site, BTreeSet<u64>>,
     len: u64,
+    pub seen: u64,
 }
 
 impl Best {
@@ -156,6 +157,7 @@ impl Best {
         let keys = order.spec.encode(&normalized, ctx)?;
         let bytes = keys.elements().clone().execute::<PrimitiveArray>(ctx)?;
         let ranks = live.ranks();
+        self.seen += live.len();
         let k = order.k();
         let ties = !order.request.complete;
         for i in 0..keys.len() {

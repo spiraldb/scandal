@@ -30,7 +30,7 @@ fn generated_topn() {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut done = 0;
-    for seed in 0usize.. {
+    for seed in std::iter::once(2469usize).chain(0..) {
         if done == count { break }
         let mut state = seed as u64 + 1;
         let mut pick = |n| {
@@ -80,7 +80,7 @@ fn generated_topn() {
                 _ => {}
             }
             if idle || !pending.is_empty() && pick(2) == 0 {
-                assert!(!pending.is_empty(), "idle at seed {seed}");
+                assert!(!pending.is_empty(), "idle at seed {seed}, workers {workers}, turn {turn}, {:?}",scan.stats());
                 let read = pending.swap_remove(pick(pending.len() as u64) as usize);
                 let len = read.span().len;
                 read.complete(turn, Ok(vec![0; len as usize].into()));
@@ -106,4 +106,109 @@ fn generated_topn() {
         assert!(actual.iter().all(|row| case.rows.contains(row)), "seed {seed}");
         done += 1;
     }
+}
+
+use std::cmp::Ordering;
+use vortex_array::arrays::VarBinViewArray;
+
+#[test]
+fn tuple_order_matches_host_sort_across_files() {
+    let numbers = [None, Some(-0.), Some(0.), Some(-f64::NAN), Some(f64::INFINITY),
+        Some(f64::NEG_INFINITY), Some(f64::NAN), Some(f64::from_bits(f64::NAN.to_bits()+1)),
+        Some(0.), Some(-1.), Some(1.), None];
+    let strings = [Some("aa"), Some(""), Some("ab"), Some("a"), None, Some("ab\0"),
+        Some("a long key past the inline prefix"), Some("α")];
+    let text = |i: usize| strings[i / numbers.len()];
+    let num = |i: usize| numbers[i % numbers.len()];
+    let files: Vec<_> = strings.iter().enumerate().map(|(f, &s)| {
+        let base = f * numbers.len();
+        table(vec![
+            ColumnPlan::resident(PrimitiveArray::from_option_iter(numbers).into_array()),
+            ColumnPlan::resident(VarBinViewArray::from_iter_nullable_str(
+                std::iter::repeat_n(s, numbers.len())).into_array()),
+            ints((base as i64)..(base + numbers.len()) as i64, &[numbers.len() as u64], f as u64 * 100),
+        ])
+    }).collect();
+    let plan = Arc::new(Plan::concat(files[0].dtype().clone(), files).unwrap());
+    for mode in [FloatOrder::TotalOrder, FloatOrder::Canonical, FloatOrder::ZerosEqual] {
+        for (desc, first) in [(false, true), (true, false), (false, false), (true, true)] {
+            let float = |x: f64, y: f64| {
+                if mode == FloatOrder::Canonical && (x.is_nan() || y.is_nan()) {
+                    x.is_nan().cmp(&y.is_nan())
+                } else if mode != FloatOrder::TotalOrder && x == y {
+                    Ordering::Equal
+                } else { x.total_cmp(&y) }
+            };
+            let cmp = |a: &usize, b: &usize| {
+                let dir = |o: Ordering| if desc { o.reverse() } else { o };
+                let null = |x: bool, y: bool| (x != first).cmp(&(y != first));
+                null(num(*a).is_none(), num(*b).is_none()).then_with(|| {
+                    dir(float(num(*a).unwrap_or_default(), num(*b).unwrap_or_default()))
+                }).then_with(|| null(text(*b).is_none(), text(*a).is_none()))
+                  .then_with(|| dir(text(*b).cmp(&text(*a))))
+            };
+            let mut oracle: Vec<_> = (0..numbers.len()*strings.len()).collect();
+            oracle.sort_by(cmp);
+            for limit in [1, 25, 50, 83] {
+                let keys = [("a", desc, first), ("b", !desc, !first)].map(|(name, descending, nulls_first)| OrderKey {
+                    expr: col(name).bind(plan.dtype()).unwrap(), descending, nulls_first,
+                });
+                let wanted = Wanted::TopN(TopN {
+                    keys: keys.into(), limit, offset: 0, complete: false, float_order: mode,
+                });
+                let emit = Path::project(plan.dtype(), vec![FieldOrdinal(2).into()]).unwrap();
+                let ask = Ask { workers: 1, plan: plan.clone(), wanted, rows: None, filter: None, emit: Some(emit) };
+                let mut actual: Vec<_> = ask.positions().unwrap().into_iter().map(|i| i as usize).collect();
+                let mut expected: Vec<_> = oracle.iter().copied()
+                    .filter(|i| !cmp(i, &oracle[limit as usize - 1]).is_gt()).collect();
+                actual.sort();
+                expected.sort();
+                assert_eq!(actual, expected, "{mode:?} desc={desc} first={first} limit={limit}");
+            }
+        }
+    }
+}
+
+// A catalog can place the winning file first. With one worker the
+// published cutoff then rules out all other files before their data.
+#[test]
+fn catalog_order_and_pruning_use_the_seat_bound() {
+    let groups: Vec<_> = (0..8).map(|i| table(vec![ints([7-i], &[1], i as u64 * 100)])).collect();
+    let dtype = groups[0].dtype().clone();
+    let zones: Vec<_> = (0..8i64).rev().map(|x| Zone {
+        min: Some(x.into()), upper: Some(InclusiveUpper(x.into())), null_count: Some(0), ..Default::default()
+    }).collect();
+    let catalog = ZoneTable::from_zones(DType::Primitive(PType::I64, NonNullable),
+        (1..=8).collect(), &zones, &mut ExecutionCtx::new(scandal::session::new_scan_session())).unwrap();
+    let plan = Arc::new(Plan::concat(dtype.clone(), groups).unwrap())
+        .with_catalog(move |_| Some(Cell::ready(catalog.clone()))).unwrap();
+    let query = Query {
+        rows: None, filter: None, ordered: false,
+        wanted: Wanted::TopN(TopN {
+            keys: vec![OrderKey { expr: col("a").bind(&dtype).unwrap(), descending: false, nulls_first: false }],
+            limit: 1, offset: 0, complete: true, float_order: FloatOrder::TotalOrder,
+        }),
+        emit: Path::project(&dtype, vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let scan = scan::Scan::open(plan, query, Config {
+        workers: 1, reads: 1, objects: vec![Object { name: vec![1], revision: vec![] }],
+        ..Config::new(scandal::session::new_scan_session())
+    }).unwrap();
+    let mut worker = scan.worker();
+    let mut seen = vec![];
+    let mut positions = vec![];
+    for i in 0..1000 {
+        match worker.step(|| i).unwrap() {
+            Progress::Done => break,
+            Progress::Output(b) => positions.extend(b.positions()),
+            _ => {}
+        }
+        for read in reads(&scan) {
+            seen.push(read.span().offset);
+            let len = read.span().len;
+            read.complete(i, Ok(vec![0; len as usize].into()));
+        }
+    }
+    assert_eq!(positions, [7]);
+    assert_eq!(seen, [700]);
 }
