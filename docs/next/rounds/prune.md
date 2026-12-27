@@ -1,73 +1,73 @@
-# Pruning
+# Pruning at formula review
 
-**Cursor review point.** `File::pick` chooses the greatest expected saving
-in nanoseconds among legal exact tests (including deletes), dictionaries,
-zone maps and membership tests. `Estimate::cost_ns` adds transfer time,
-uncovered wait after queued bytes and measured CPU. Exact work saves other
-evaluations on rejection and reads on empty stretches. The offset index
-uses the same price when live coverage is known. It locates rows and
-cannot settle a predicate.
+The cursor prices unfinished work in ns. A step costs its unread transfer,
+exposed wait and measured CPU, plus expected work after it. For independent
+tests F orders by rejection per cost. A fallible test waits for the entire
+earlier prefix. When it would rank earlier, its cost and rejection count
+with the guards it needs. Each term uses the cheaper of an exact test and
+inspection followed by fallback. Advice outside that set competes against
+this discounted F. Deletes are ordinary tests. The offset index locates
+rows and uses the same link price on the bytes it could avoid.
 
-A cold map starts at the upper bound. Stretches share one purchase per
-map. Other files can try concurrently until a result arrives. The observed
-fraction decided for that condition, generation, path and kind prices both
-serial and overlapping reads. Overlap gives up credit for the first page.
-Later pages follow visit order and use the sampled direct stream size,
-excluding shared dictionary entries. Required continuations get slots
-before speculative pages at pull time.
+A map spreads its change in cost across remaining covered visits. Overlap
+buys the first page even on a hit. A joined purchase pays no more transfer,
+but waiting can waste time available for resident work. A miss changes e
+to (e − rejecting share) / (1 − decided share), clipped to [0,1].
+Independent tests keep their order except for the changed term. Shared
+input slots pay once in execution order. This is an estimate with shared
+inputs and correlation. The first installed page samples sizes, direct
+inputs repeat, and shared domains count once. No scope lock or page walk
+in the picker. First CPU samples come from the host clock.
 
-All four reviewer cases reproduced. The second-file failure depends on
-the return and wait. A pending trial also used to report zero return.
-Counting eleven rejections alone misses possible acceptances. A check of
-free slots at planning time would race the next pull. The four corrected
-cases and descending visit order are in `device/tests/proof.rs`.
+For each condition, generation, column and kind, p starts at ½. A trial
+weighs the share of original rows reaching it, as do exact rejections and
+empty batches. Declines at fallback earn up to one credit from net possible
+saving divided by cost. After k failed retries the next costs 2k+1 credits.
+Only retries reserve a turn across files. A successful retry starts fresh.
+A run of misses costing more than one expected hit replaces prior evidence
+with the misses. Workers update separate histories by compare and swap.
 
-Limits at review: page sizes are samples. CPU samples cover opening and
-testing, with no separate charge for parsing optional metadata. The
-many-file and query comparisons await review.
+## Checks against neon-prune2
 
-## Earlier measurements at b46d02c76
+1. Reproduced the UNNEST panic. Keep the advice guard. Its b > 1 removes
+   a zero divisor before 12 / value runs. Fixed separately in 612743846.
+2. With A at 10.1 ms and p=.8, a .101 ms proof saves 7.979 ms. B still
+   costs .01 × 500 ms in either plan. The review's 50 ms codes cannot
+   be part of a 10 ms A. Membership gets no extra credit for B.
+3. One miss gives p=.25. A one-row residual of 65,536 moves empty from
+   .5 to .500008. Rust matched all 16 simulation totals. Worst relative
+   to best fixed was 1.08 with restarts, 1.05 without, 1.16 for fixed
+   trials. The initial 1.02 claim was corrected in the script.
+4. A 16 KB proof replacing 10 MB saves 9.984 ms on a hit at 1 GB/s.
+   Only misses add a trip. One byte of codes cannot justify a cold split.
+5. One 16 KiB footer in 30.016 ms implies 546 KB/s and zero fitted wait.
+   The footer test uses the resulting estimate. Link fitting belongs to harden.
+6. The 1,000-key test records judging time. Each new table adds its own
+   facts unless a bound changed. Stopping OR at BOTH would miss the NULL
+   outcome of a later SQL NULL. Under NOT, YES or NULL can reject a whole zone.
+7. Three tests on 10 MB and one on 1 MB buy at most 11 MB. At .5 rejection
+   on the cheaper column F is 6 MB. The resident 1 µs test also ranks first.
+8. A bought map has no infinite priority. Concurrent cold starts at p=.5
+   are intentional. Single flight covers retries. Shared dictionary verdicts
+   persist for the file.
+9. A 100 KB dictionary plus 100 B codes at 1% coverage can save at most
+   99 B by refinement. One page gives no internal spacing sample.
+10. Pull reserves room for the required input before adjoining speculative
+    predecessors. The two contiguous one-byte spans now issue one GET.
 
-Ohm release, eight partitions, local fixtures and simulated 30 ms, raw runs
-in `/mnt/nvme/sn/bench/prune`. SF1 Vortex, three alternating pairs. Medians
-include the opening GET and exclude HEAD. The semi-join alone goes from
-54 to 17 GETs after open.
+## Cost and scope
 
-| Query | GETs | MB | CPU ms |
-|---|---:|---:|---:|
-| Semi, 32 keys | 55 → 18 | 13.58 → 4.77 | 72 → 29 |
-| Literal list | 22 → 18 | 13.58 → 4.77 | 47 → 24 |
-| Overlapping zones, two keys | 69 → 44 | 27.33 → 27.33 | 79 → 74 |
-| 90% pass | 71 → 46 | 31.66 → 31.66 | 114 → 100 |
-| T6 / T14 | 47 / 96 → 47 / 95 | 34.60 / 43.88 unchanged | 115 / 185 → 114 / 172 |
+Compared with 5c8056102, price.rs goes from 241 to 215 lines and 26 to
+24 if/match sites. The implementation grows overall. finish.rs adds 155
+production lines (10 ifs and a while), learn.rs 127 (8 ifs), and the
+reusable Remaining price 28. A smaller alternative would hold order fixed
+after a miss. It misses the 600 → 555.5 reversal in the continuation test.
 
-Both forms return 73 rows and decode 46 → 8 key blocks (local 9 / 14 → 8).
-The trace starts the 6,260-byte map alongside the first key block. Both
-non-pruning controls stay within 4% of baseline. On 10M hits C19 varies
-(13.76–17.26 → 15.57 MB, paired median 17.24 before). C20 reads 171.65 →
-172.08 MB. C23 on Vortex reads 347 → 341 MB. Parquet already opens
-eight key blocks for both forms. At 30 ms Parquet C19/C20/T6/T14 hold
-at 8.87/126.36/48.16/70.04 MB. DuckDB files with either link read the
-same 44 spans for C19 and 107 for a broad range (simulated pulls).
-Local DuckDB C19/C20/C23 request 13/286/340 MB against 13/285/342.
-
-**DataFusion.** The sort chooses its schema before consuming any rows. After
-the sort an early scan would have to reread the input. The old estimate misses dictionary inputs,
-mixes memory with storage and ignores filter statistics. Its link is a
-prior. The owner assigns the replacement decision to Scandal.
-Projected filter columns stay with the keys. The second scan uses exact
-winning positions. Both share the bound table and first parsed footer.
-Cursor retires later files. Keeping their scopes through the sort needs
-bounded retention and accounting. DuckDB owns its rule.
-
-Parquet C23 (10M hits), one pass → rule, equal answers. At ten, keeping
-URL leaves 102 deferred columns. Local 449 → 212 MB and 3.75 → 1.94 CPU s,
-30 ms 462 → 215 MB and 418 → 214 GETs. At 1,024 all 646 hits return
-in one pass, 864 → 865 MB local and 873 → 873 remote (old rule 985 local).
-RegionID alone stays early at 150/152 MB. The catalog wrapper around
-a single file counts no extra blocks.
-
-Checks passed with 2,000 cases per simulator oracle and generator (accounting
-rerun separately after timeouts). Cursor/device 58, Parquet/Vortex 97,
-DataFusion 46, DuckDB host 383. Six format and three host tests stayed
-ignored. The two 32-key answers match before and after on both formats.
+Raw checks in /mnt/nvme/sn/bench/prune/review. The isolated release test
+replays 20,000 picks for 20 conditions on a 1,000-page layout with five
+declined maps, without I/O or decoding. Three alternating quiet runs give
+median wall times of 976 → 113 ms and CPU of 976 → 113 ms. Targeted cursor/device, ledger, link, guard and delete tests
+and the device generator at 2,000 cases cover this checkpoint. Full suites
+belong to integration. Many-file and query comparisons await review.
+The 55 → 18 GETs on the 32-key semi-join at 30 ms in the parent directory
+were measured at b46d02c76 and have yet to be confirmed here.
