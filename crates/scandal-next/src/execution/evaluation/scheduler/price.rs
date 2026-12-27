@@ -2,7 +2,7 @@
 //! recipe gives the sample, including its shared domains.
 use super::*;
 use super::finish::{Bill, Finish, Proof, Term};
-use scandal_next_core::link::Remaining;
+use scandal_next_core::link::{Estimate, Remaining};
 use smallvec::SmallVec;
 
 enum Next {
@@ -17,6 +17,13 @@ struct Offer {
     key: (ConditionId, usize, Kind),
     buy: Purchase,
     joined: bool,
+}
+
+// The input stream shares transfer and CPU over its visits. A wave
+// that depends on evidence can serve at most the visits it covers.
+fn per_visit(work: Remaining, link: Estimate, queued: u64, visits: f64, wave: f64) -> f64 {
+    let trips = f64::from(work.bytes > 0.) / wave;
+    link.cost_ns((work.bytes + work.later) / visits, trips, queued, work.cpu_ns / visits)
 }
 
 impl File {
@@ -82,7 +89,7 @@ impl File {
             let (cut, empty) = book.rejection(goal);
             let hint = test.is_advice() && required && work.bytes > 0.;
             work.cpu_ns *= visits;
-            let exact = work.cost(link, queued) / visits;
+            let exact = per_visit(work, link, queued, visits, visits);
             let seen = &state.2[id.0 as usize];
             let reject = seen.residual.unwrap_or(if work.bytes > 0. { empty } else { cut });
             let term = Term { cost: exact, guarded, reject, omitted: hint };
@@ -124,11 +131,15 @@ impl File {
                         bought += extra;
                     }
                     // Overlap buys the first page even on a hit.
-                    let left = if step.bytes > 0. { d.after_wave(link) } else { queued };
+                    let (left, wave) = if step.bytes > 0. {
+                        (d.after_wave(link), visits.min(count))
+                    } else {
+                        (queued, visits)
+                    };
                     let proof = Proof {
                         step: step.cost(link, queued) / count,
                         p, reject: history.reject(),
-                        residual: work.after(bought).cost(link, left) / visits,
+                        residual: per_visit(work.after(bought), link, left, visits, wave),
                     };
                     let buy = Purchase {
                         id, version, weight: state.0.len() as f64 / width,
@@ -234,20 +245,21 @@ fn choose(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scandal_next_core::Estimate;
 
     #[test]
     fn two_streams_and_a_map_share_the_same_horizon() {
         let link = Estimate { latency_ns: 30_000_000, bytes_per_s: 1_000_000_000 };
         let stream = |bytes| Remaining { bytes, later: bytes * 99., ..Default::default() };
         let a = stream(1e6);
-        let cost = |w: Remaining| w.cost(link, 0) / 100.;
+        let cost = |w: Remaining| per_visit(w, link, 0, 100., 100.);
         let terms = [
             Term { cost: cost(a), reject: 0.5, ..Default::default() },
             Term { cost: cost(stream(10e6)), reject: 0.99, ..Default::default() },
         ];
         let plan = Finish::new(&terms, &[], 300_000.);
         assert_eq!(plan.base(), (0, 6_450_000.));
+        // A page-local index exposes an entire additional trip on a miss.
+        assert_eq!(per_visit(a, link, 0, 100., 1.), 31_000_000.);
         for (bought, expected) in [(0., 5_456_660.), (1e6, 5_465_110.)] {
             let map = Remaining { bytes: 16_000. + bought, ..Default::default() };
             let proof = Proof {
