@@ -212,10 +212,22 @@ mod tests {
     }
 
     #[test]
+    fn a_pairwise_cycle_has_a_cheaper_move_to_the_front() {
+        let terms = [
+            Term { cpu: 1., cut: 0.5, ..term(100., 0.5) },
+            Term { cpu: 100., cut: 0.9, ..term(1., 0.) },
+            Term { cpu: 50., cut: 0.4, ..term(1., 0.4) },
+        ];
+        let (head, price) = Finish::new(&terms, &[], 0.).base();
+        assert_eq!(head, 2);
+        assert!((price - 141.9).abs() < 1e-10);
+    }
+
+    #[test]
     fn every_head_move_matches_enumeration_through_five_terms() {
         // Independent enumeration. With two survival channels a single
         // pass promises the best head with a stable tail, not a global sort.
-        fn visit(order: &mut [usize], at: usize, terms: &[Term], shared: bool, best: &mut [f64; 2]) {
+        fn visit(order: &mut [usize], at: usize, terms: &[Term], shared: bool, best: &mut [f64; 7]) {
             if at < order.len() {
                 for j in at..order.len() {
                     order.swap(j, at);
@@ -227,14 +239,18 @@ mod tests {
             let (mut pages, mut rows, mut total, mut paid) = (1., 1., 0., false);
             for &i in order.iter() {
                 let t = terms[i];
-                if t.guarded && (0..i).any(|j| !order.iter().take_while(|&&k| k != i).any(|&k| k == j)) { return }
+                let prior = || order.iter().take_while(|&&k| k != i);
+                if t.guarded && (0..i).any(|j| !prior().any(|&k| k == j)) { return }
                 total += pages * (t.cost - f64::from(shared && paid)) + rows * t.cpu;
                 paid = true;
                 pages *= 1. - t.reject;
                 rows *= 1. - t.cut;
             }
             best[0] = best[0].min(total);
-            if order[1..].is_sorted() { best[1] = best[1].min(total) }
+            if order[1..].is_sorted() {
+                best[1] = best[1].min(total);
+                best[2 + order[0]] = total;
+            }
         }
         let mut seed = 73u32;
         let mut draw = || {
@@ -249,11 +265,11 @@ mod tests {
                     Term { cpu: draw(), cut, guarded: draw() == 0., ..term(draw() + 1., cut * draw() / 16.) }
                 }).collect::<Vec<_>>();
                 for shared in [false, true] {
-                    let mut best = [f64::INFINITY; 2];
+                    let mut best = [f64::INFINITY; 7];
                     visit(&mut (0..n).collect::<Vec<_>>(), 0, &terms, shared, &mut best);
                     let plan = Finish::new(&terms, if shared { &bills } else { &[] }, 0.);
                     let (head, f) = plan.base();
-                    assert!(head == 0 || !terms[head].guarded);
+                    assert_eq!(f, best[2 + head]);
                     assert_eq!(f, best[1]);
                     assert!(f >= best[0]);
                     if n <= 2 { assert_eq!(f, best[0]); }
