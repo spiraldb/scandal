@@ -73,7 +73,7 @@ impl Scheduler {
             .collect();
         let mut runs = vec![];
         for file in &files {
-            let tables = file.tables.lock();
+            let tables = &file.tables.lock().bounds;
             if tables.is_empty() {
                 runs.push((None, (file.g, 0..file.strips.len())));
                 continue;

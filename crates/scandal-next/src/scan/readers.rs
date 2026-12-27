@@ -8,6 +8,22 @@ use loom::sync::atomic::AtomicUsize;
 #[cfg(not(all(loom, feature = "loom")))]
 use std::sync::atomic::AtomicUsize;
 
+/// A host can queue the same pull for either driver.
+pub trait ReadSource {
+    fn more_reads(&self) -> usize;
+    fn next_read(&self, now: u64) -> Option<Read>;
+}
+
+impl ReadSource for Scan {
+    fn more_reads(&self) -> usize { Scan::more_reads(self) }
+    fn next_read(&self, now: u64) -> Option<Read> { Scan::next_read(self, now) }
+}
+
+impl<T: ReadSource> ReadSource for Arc<T> {
+    fn more_reads(&self) -> usize { (**self).more_reads() }
+    fn next_read(&self, now: u64) -> Option<Read> { (**self).next_read(now) }
+}
+
 /// One per scan. The host schedules each returned reader on its own executor.
 #[derive(Default)]
 pub struct ReaderQueue(Arc<AtomicUsize>);
@@ -18,10 +34,10 @@ pub struct QueuedReader(Arc<AtomicUsize>);
 impl ReaderQueue {
     /// After stepping or completing a read, including before parking. A single observation
     /// covers at most that many calls, even if they all finish before submission returns.
-    pub fn fill<'a>(
+    pub fn fill<'a, S: ReadSource>(
         &'a self,
-        scan: &Scan,
-    ) -> impl ExactSizeIterator<Item = QueuedReader> + use<'a> {
+        scan: &S,
+    ) -> impl ExactSizeIterator<Item = QueuedReader> + use<'a, S> {
         self.reserve(scan.more_reads())
     }
 
@@ -78,7 +94,7 @@ impl Drop for QueuedReader {
 impl QueuedReader {
     /// Only when the task runs. Stop counting it *before* looking. A new want just
     /// after a miss must never see a reader that has already looked.
-    pub fn next_read(self, scan: &Scan, now: u64) -> Option<Read> {
+    pub fn next_read(self, scan: &impl ReadSource, now: u64) -> Option<Read> {
         self.start(|| scan.next_read(now))
     }
 

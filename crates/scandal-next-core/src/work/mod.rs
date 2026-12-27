@@ -66,6 +66,7 @@ pub struct Cursor<T, S, K: Kinds> {
     ready: SegQueue<Arc<Run<T>>>,
     seats: Vec<Mutex<Option<S>>>,
     shared: bool,
+    waiting: AtomicUsize,
     live: AtomicUsize,
     end: AtomicUsize,
     armed: Vec<AtomicUsize>,
@@ -95,6 +96,7 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
             free: Mutex::new((0..seats.len()).collect()),
             seats: seats.into_iter().map(|s| Mutex::new(Some(s))).collect(),
             shared: false,
+            waiting: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
             end: AtomicUsize::new(0),
             partition: Partition::new(rows),
@@ -132,12 +134,7 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
     }
 
     pub fn stock(&self) -> usize {
-        #[cfg(all(loom, feature = "loom"))]
-        return self.ready.lock().unwrap().len();
-        #[cfg(not(all(loom, feature = "loom")))]
-        {
-            self.ready.len()
-        }
+        self.waiting.load(Relaxed)
     }
 
     pub fn available(&self) -> bool {
@@ -155,6 +152,7 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
             return;
         }
         self.live.fetch_add(1, Relaxed);
+        self.waiting.fetch_add(units.len(), Relaxed);
         let floor = floor.max(1);
         self.push(Arc::new((
             op,
@@ -321,6 +319,7 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
         if end - start - size < *floor {
             size = end - start;
         }
+        self.waiting.fetch_sub(size, Relaxed);
         next.store(start + size, Relaxed);
         let result = catch_unwind(AssertUnwindSafe(|| {
             if start + size < *end {

@@ -8,15 +8,17 @@ use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use vortex_array::ArrayRef;
 mod elements;
-mod lists;
+use crate::decode::lists;
 mod pages;
 pub(crate) use elements::Membership;
 mod planning;
 pub(crate) mod unnest;
-use crate::plan::{ColumnPlan, Span};
+use crate::plan::ColumnPlan;
+#[cfg(test)]
+use crate::plan::Span;
 
 use arc_swap::ArcSwapOption;
-pub(crate) use pages::Arrived;
+pub(crate) type Arrived<'a> = crate::decode::Arrived<'a, scandal_next_core::work::Resume<scheduler::Op>>;
 pub(super) use pages::extrema;
 use pages::page_at;
 use parking_lot::Mutex;
@@ -26,6 +28,7 @@ use scandal_next_core::Worker;
 use scandal_next_core::seam::Failure;
 pub(crate) use scheduler::{Address, Scope};
 use std::ops::Range;
+#[cfg(test)]
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 
@@ -36,15 +39,22 @@ mod listed;
 #[cfg(test)]
 mod tests;
 
-type Read<'a> = dyn Fn(&scheduler::Address) -> Option<VortexResult<ByteBuffer>> + 'a;
-type Decoded = Mutex<
-    Option<(
-        RowSet,
-        ArrayRef,
-        Option<(ConditionId, RowSet)>,
-        Vec<scheduler::Backing>,
-    )>,
->;
+type Decoded = Mutex<Option<PageData>>;
+struct PageData {
+    rows: RowSet,
+    array: ArrayRef,
+    advice: Option<(ConditionId, RowSet)>,
+    held: Vec<scheduler::Backing>,
+    values: Vec<scandal::kernel::project::Evaluated>,
+    ranks: Option<Box<scandal::kernel::row_set::RowRanks>>,
+}
+
+fn decoded(rows: RowSet, array: ArrayRef) -> Decoded {
+    Mutex::new(Some(PageData {
+        rows, array, advice: None, held: vec![], values: vec![], ranks: None,
+    }))
+}
+
 type User = (Option<ConditionId>, usize);
 type Page = Slot<Decoded, User>;
 /// The rows still live, the tests to come, what they saw of advice, and why the rows end early under a limit.

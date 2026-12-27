@@ -1,7 +1,7 @@
 //! A prefix joins decisions in order. Each settled page then waits
 //! only for its inputs. Ordered output has its own independent join.
 use super::*;
-use vortex_array::{Canonical, IntoArray};
+
 impl File {
     pub(super) fn send(&self, push: &SendWork<'_>, op: Goal, r: Range<usize>) {
         push((self.g, op), r, 1)
@@ -57,70 +57,11 @@ impl File {
             state.0 = state.0.intersect(&hits);
         }
         if !state.0.is_empty() && !state.1.is_empty() {
-            // An infallible test may spare the delete read. Price the actual blob,
-            // since its decoded flags can be much smaller than its position list.
-            let bytes = |id: &ConditionId| {
-                program
-                    .query
-                    .conditions
-                    .get(*id)
-                    .input
-                    .columns
-                    .iter()
-                    .map(|&col| {
-                        covering(&cols[col], &strip.rows)
-                            .map(|j| {
-                                let page = &cols[col].2[j];
-                                if page.get().is_some() {
-                                    return 0.;
-                                }
-                                self.inputs[col][j].lock().as_ref().map_or(0., |input| {
-                                    Inputs::unread(&input.args)
-                                        / self.users(page).count().max(1) as f64
-                                })
-                            })
-                            .sum::<f64>()
-                    })
-                    .sum::<f64>()
+            let Some(best) = self.pick(d, i, &state, Some(fields)) else {
+                return Ok(());
             };
-            let deletes = if program.query.deletes
-                && state.1.len() > 1
-                && state.1.contains(&ConditionId(0))
-            {
-                bytes(&ConditionId(0))
-            } else {
-                0.
-            };
-            let near = |id: &ConditionId| {
-                let cost = bytes(id);
-                cost == 0. || cost < deletes
-            };
-            let (setup, each) = d.link.price().unwrap_or_default();
-            let best = program.choose_test(strip, &state, cols, near, |col, j| {
-                self.inputs[col][j].lock().as_ref().map_or(0., |input| {
-                    input
-                        .args
-                        .iter()
-                        .filter(|(_, cell)| cell.get().is_none())
-                        .map(|(s, _)| setup + each * f64::from(s.span.len))
-                        .sum()
-                })
-            });
             let id = state.1[best];
-            // A proof for any pending test can remove the rows that would
-            // need the next read. Price it before offering even the keys
-            // of a moving bound. A resident test gets the first chance.
-            if !self.cold.is_empty()
-                && bytes(&id) > 0.
-                && let Some(index) = self.proof(d, &state, id, fields)
-            {
-                *self.strip(i).trial.lock() = Some(index);
-                fields.push(Want::Proof(i, index));
-                return Ok(());
-            }
-            if self.dictionary(d, i, id, &mut state.0, fields)? {
-                return Ok(());
-            }
+            self.dictionary(d, i, id, &mut state.0)?;
             let book = program.rates.load();
             if matches!(goal, Goal::Visible(_))
                 && self.cold.is_empty()
@@ -171,6 +112,50 @@ impl File {
             return Ok(());
         }
         self.settle(d, push, fields, i, state)
+    }
+
+    // Only this stretch uses these pages. Return old charges to the
+    // caller so refunds run outside both the page and decision locks.
+    pub(super) fn compact(
+        &self,
+        d: &Scheduler,
+        i: usize,
+        live: &RowSet,
+        batch: Option<u64>,
+        replaced: &mut Vec<(Vec<Backing>, ArrayRef)>,
+    ) -> VortexResult<()> {
+        let strip = &self.strip(i).decision.rows;
+        for column in &self.cols[..self.known.len()] {
+            for j in covering(column, strip) {
+                let page = &column.2[j];
+                if page.rows.start < strip.start || page.rows.end > strip.end {
+                    continue;
+                }
+                let Some(slot) = page.get() else { continue };
+                let mut value = slot.lock();
+                let Some(PageData { rows: under, array, held, ranks, .. }) = value.as_mut() else {
+                    continue;
+                };
+                let wanted = under.intersect(live);
+                let Some(dense) = crate::decode::prepare::selected(
+                    array, under, &wanted, batch, &mut d.program.ctx.clone(),
+                )? else {
+                    continue;
+                };
+                let Some((_, credit)) =
+                    crate::decode::backing::retain::<Resume<Op>>(d.io.memory.empty(), &dense, held, &[], |_| None)
+                else {
+                    continue;
+                };
+                replaced.push((
+                    std::mem::replace(held, credit),
+                    std::mem::replace(array, dense),
+                ));
+                *under = wanted;
+                *ranks = None;
+            }
+        }
+        Ok(())
     }
 
     fn settle(
@@ -233,46 +218,7 @@ impl File {
         // Compact an exclusively owned projected test page before waiting
         // for other columns. Keep the original addresses for later selections.
         if !state.0.is_empty() && state.0.len() < strip.rows.end - strip.rows.start {
-            for column in &cols[..projected] {
-                for j in covering(column, &strip.rows) {
-                    let page = &column.2[j];
-                    if page.rows.start < strip.rows.start || page.rows.end > strip.rows.end {
-                        continue;
-                    }
-                    let Some(slot) = page.get() else { continue };
-                    let mut value = slot.lock();
-                    let Some((under, array, _, held)) = value.as_mut() else {
-                        continue;
-                    };
-                    let wanted = under.intersect(&state.0);
-                    if wanted.len() == under.len() || !array.dtype().is_primitive() {
-                        continue;
-                    }
-                    let dense = array
-                        .take(
-                            vortex_array::arrays::PrimitiveArray::from_iter(
-                                under
-                                    .subset_positional_mask(&wanted)
-                                    .iter()
-                                    .enumerate()
-                                    .filter_map(|(i, b)| b.then_some(i as u64)),
-                            )
-                            .into_array(),
-                        )?
-                        .execute::<Canonical>(&mut d.program.ctx.clone())?
-                        .into_array();
-                    let Some((_, credit)) =
-                        memory::retain(d.memory.empty(), &dense, held, &[], |_| None)
-                    else {
-                        continue;
-                    };
-                    replaced.push((
-                        std::mem::replace(held, credit),
-                        std::mem::replace(array, dense),
-                    ));
-                    *under = wanted;
-                }
-            }
+            self.compact(d, i, &state.0, None, &mut replaced)?;
         }
         if first.is_some() {
             let n: usize = d

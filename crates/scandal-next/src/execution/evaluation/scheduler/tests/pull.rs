@@ -651,7 +651,15 @@ fn one_borrower_and_a_refund_wakes_the_other_scan() {
 
 #[test]
 fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
-    for limit in [1, 2, 3] {
+    // For positions, two pending bytes need another two for decoding.
+    // Sharing the spare over the two needs leaves one byte each at six.
+    for (limit, positions, joined) in [
+        (1, false, false),
+        (2, false, false),
+        (3, false, true),
+        (5, true, false),
+        (6, true, true),
+    ] {
         let col = ColumnPlan::array(
             1,
             DType::from(PType::I64),
@@ -688,13 +696,14 @@ fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
             Arc::new(plan),
             Query {
                 emit,
-                rows: None,
+                rows: positions.then(|| RowSet::from_range(0..1)),
                 filter: None,
                 ordered: true,
                 wanted: Wanted::All,
             },
             Config {
                 memory: limit,
+                reads: if positions { 2 } else { 8 },
                 ..config()
             },
         )
@@ -708,7 +717,6 @@ fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
             Progress::Continue
         ) {}
         let active = reads(&scan);
-        let joined = limit == 3;
         assert_eq!(active.len(), if joined { 1 } else { 2 });
         assert_eq!(scan.drawn(), if joined { 3 } else { 2 });
         for r in active {
@@ -885,6 +893,44 @@ fn a_panicking_clock_ends_the_scan() {
     assert!(panic.is_err());
     assert!(worker.step(|| 1).is_err());
     assert!(scan.next_read(2).is_none());
+}
+
+#[test]
+fn filtered_records_use_the_same_whole_page_price_as_positions() {
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let root = DType::Struct(StructFields::new(["p","v"].into(), vec![ty.clone();2]), NonNullable);
+    let p = ColumnPlan::resident(PrimitiveArray::from_iter(0..32i64).into_array());
+    let whole = ColumnPlan::array(32, ty.clone(), Span {object:0,offset:0,len:256},
+        |_| Ok(PrimitiveArray::from_iter(0..32i64).into_array()));
+    let fine = crate::plan::Cell::read(crate::plan::Cell::ready(()), move |_| {
+        let pages = (0..32).map(|i| Arc::new(ColumnPlan::array(1, ty.clone(),
+            Span {object:0,offset:i*8,len:8}, move |_| Ok(PrimitiveArray::from_iter([i as i64]).into_array())))).collect();
+        Ok(Step::Ready(Arc::new(ColumnPlan::concat(ty.clone(),pages)?),0))
+    });
+    let group = Plan::group(32, root.clone(), Children::resident(vec![p,Arc::new(whole.with_refine(fine).unwrap())])).unwrap();
+    let q = Query {
+        rows: None, ordered: true, wanted: Wanted::All,
+        filter: Some(vortex_expr::lt(vortex_expr::col("p"),vortex_expr::lit(16i64)).bind(&root).unwrap()),
+        emit: Path::project(&root, vec![FieldOrdinal(1).into()]).unwrap(),
+    };
+    let scan = scan::Scan::open(Arc::new(group),q,config()).unwrap();
+    let mut worker = scan.worker();
+    let mut spans = vec![];
+    let mut rows = vec![];
+    for _ in 0..100 {
+        match worker.step(|| 0).unwrap() {
+            Progress::Output(b) => rows.extend(b.positions()),
+            Progress::Done => break,
+            _ => {}
+        }
+        while let Some(r) = scan.next_read(0) {
+            spans.push(r.span().len);
+            let b = bytes(&r);
+            r.complete(1,Ok(b));
+        }
+    }
+    assert_eq!(rows, (0..16).collect::<Vec<_>>());
+    assert_eq!(spans, [256]);
 }
 
 #[test]

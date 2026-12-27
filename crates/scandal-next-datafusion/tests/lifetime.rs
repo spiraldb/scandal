@@ -268,17 +268,19 @@ async fn a_cursor_partition_leaves_remaining_batches_to_others() {
     let mut peer = plan.execute(1, ctx.task_ctx()).unwrap();
     drop(first);
     assert!(plan.execute(0, ctx.task_ctx()).is_err());
-    let second = peer.next().await.unwrap().unwrap();
-    assert_eq!(
-        second
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0),
-        256
-    );
-    assert_eq!(drain(&mut peer).await.unwrap(), 70_000 - 512);
+    // The two takes can walk alternating spans. Verify the entire
+    // handoff, including the tail, without imposing a partition order.
+    let values = |b: &RecordBatch| {
+        b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()
+    };
+    let mut rows = values(&batch);
+    while let Some(next) = tokio::time::timeout(PATIENCE, peer.next()).await.unwrap() {
+        let next = next.unwrap();
+        assert!((1..=256).contains(&next.num_rows()));
+        rows.extend(values(&next));
+    }
+    rows.sort_unstable();
+    assert_eq!(rows, (0..70_000).collect::<Vec<_>>());
     // Also batches that nobody took go when the last partition leaves.
     let plan = reset_plan_states(plan).unwrap();
     plan.execute(0, ctx.task_ctx())

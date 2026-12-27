@@ -204,7 +204,7 @@ impl Dictionary {
 }
 
 impl Domain {
-    fn any() -> Self {
+    pub(super) fn any() -> Self {
         Self {
             lo: None,
             hi: None,

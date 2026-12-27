@@ -12,17 +12,31 @@
 )]
 mod common;
 
-use arrow_array::{Array, Int32Array, Int64Array, StructArray};
-use arrow_schema::{DataType, Field};
+use std::sync::Arc;
+
+use apache_avro::{Schema as AvroSchema, Writer, types::Value as AvroValue};
+use arrow_array::{
+    Array, ArrayRef as ArrowRef, Decimal128Array, Float32Array, Int32Array, Int64Array,
+    RecordBatch, StringArray, StructArray,
+};
+use arrow_schema::{DataType, Field, Schema};
+use parquet::arrow::ArrowWriter;
+use parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::plan::FieldOrdinal;
 use scandal::session::new_scan_session;
+use scandal_next::plan::Plan;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
+use scandal_next_iceberg::metadata::{SnapshotSelector, TableMetadata};
 use serde_json::json;
+use vortex_array::dtype::{DecimalDType, Nullability};
+use vortex_array::scalar::{DecimalValue, Scalar};
+use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
 use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
-use vortex_expr::{Expression, col, eq, gt, is_not_null, lit, lt, not};
+use vortex_expr::{Expression, col, compare_with_mode, eq, gt, is_not_null, lit, lt, not};
 
 use common::{Row, Table};
 
@@ -542,4 +556,317 @@ fn shares_match_source() {
                 })
         }),
     );
+}
+
+#[test]
+fn widened_columns_keep_exact_group_zones_and_drop_inexact_bounds() -> VortexResult<()> {
+    let avro = |schema: &str, rows: Vec<serde_json::Value>| -> Vec<u8> {
+        let schema = AvroSchema::parse_str(schema).unwrap();
+        let mut writer = Writer::new(&schema, Vec::new()).unwrap();
+        for row in rows {
+            writer
+                .append_value(AvroValue::try_from(row).unwrap().resolve(&schema).unwrap())
+                .unwrap();
+        }
+        writer.into_inner().unwrap()
+    };
+
+    // Group 0..4 matches distinct narrow types; padding keeps every data chunk outside the 64 KiB footer tail.
+    let n = 8usize;
+    let mut x_vals = Vec::new();
+    let mut f_vals = Vec::new();
+    let mut d_vals = Vec::new();
+    let mut s_vals = Vec::new();
+    for g in 0..4 {
+        for i in 0..n {
+            x_vals.push((g * 100 + i) as i32);
+            f_vals.push(match (g, i) {
+                // Group 0: negative and positive values <= -1.0
+                (0, _) => Some(-10.0_f32 + i as f32),
+                // Group 1: signed zeros (-0.0 and -2.0..-0.0) -> max is -0.0, widened to +0.0!
+                (1, 0) => Some(-0.0_f32),
+                (1, _) => Some(-(i as f32)),
+                // Group 2: contains NaN alongside small values
+                (2, 0) => Some(f32::NAN),
+                (2, _) => Some(1.0_f32 + i as f32),
+                // Group 3: clean positive range 50.0..57.0 with one null
+                (3, 0) => None,
+                (3, _) => Some(50.0_f32 + i as f32),
+                _ => unreachable!(),
+            });
+            d_vals.push(if i == 1 && g == 3 {
+                None
+            } else {
+                Some(((g * 1000 + i) * 25) as i128)
+            });
+            // Long strings so truncated string bounds (truncate_length = 4) are inexact.
+            s_vals.push(format!("grp{g}_payload_{i:04}"));
+        }
+    }
+
+    let field_with_id = |name: &str, dt: DataType, nullable: bool, id: i32| {
+        let mut f = Field::new(name, dt, nullable);
+        f.metadata_mut().insert("PARQUET:field_id", id.to_string());
+        f
+    };
+    let phys_schema = Arc::new(Schema::new(vec![
+        field_with_id("x", DataType::Int32, false, 1),
+        field_with_id("f", DataType::Float32, true, 2),
+        field_with_id("d", DataType::Decimal128(9, 2), true, 3),
+        field_with_id("s", DataType::Utf8, false, 4),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&phys_schema),
+        vec![
+            Arc::new(Int32Array::from(x_vals.clone())) as ArrowRef,
+            Arc::new(Float32Array::from(f_vals.clone())),
+            Arc::new(
+                Decimal128Array::from(d_vals.clone())
+                    .with_precision_and_scale(9, 2)
+                    .unwrap(),
+            ),
+            Arc::new(StringArray::from(s_vals.clone())),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(n))
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_statistics_truncate_length(Some(4))
+        .build();
+    let mut parquet_bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut parquet_bytes, phys_schema, Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    // Place 64 KiB of zero padding between the data/index section and the rewritten footer so
+    // the initial 64 KiB trailer read fetches the complete footer in 1 read while every data
+    // chunk sits before the tail and requires its own read when not pruned.
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&ByteBuffer::copy_from(&parquet_bytes).into_bytes())
+        .unwrap();
+    parquet_bytes.resize(parquet_bytes.len() + (1 << 16), 0);
+    ParquetMetaDataWriter::new(&mut parquet_bytes, &meta)
+        .finish()
+        .unwrap();
+
+    // Table schema widens: int -> long, float -> double, decimal(9,2) -> decimal(18,2),
+    // required string -> optional string (whose 4-byte truncated max bound is inexact!).
+    let table_json = br#"{
+        "format-version":3,"table-uuid":"widen","next-row-id":1000,
+        "current-schema-id":1,"current-snapshot-id":10,
+        "snapshots":[{"snapshot-id":10,"manifest-list":"list","schema-id":1,"sequence-number":1}],
+        "partition-specs":[{"spec-id":0,"fields":[]}],
+        "schemas":[{"schema-id":1,"fields":[
+            {"id":1,"name":"x","type":"long","required":true},
+            {"id":2,"name":"f","type":"double","required":false},
+            {"id":3,"name":"d","type":"decimal(18, 2)","required":false},
+            {"id":4,"name":"s","type":"string","required":false}]}]
+    }"#;
+    let list_schema = r#"{"type":"record","name":"manifest_file","fields":[
+        {"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"},
+        {"name":"partition_spec_id","type":"int"},{"name":"content","type":"int"},
+        {"name":"sequence_number","type":"long"},{"name":"added_snapshot_id","type":"long"}]}"#;
+    let manifest_schema = r#"{"type":"record","name":"entry","fields":[
+        {"name":"status","type":"int"},
+        {"name":"data_file","type":{"type":"record","name":"file","fields":[
+            {"name":"content","type":"int"},{"name":"file_format","type":"string"},
+            {"name":"file_path","type":"string"},{"name":"record_count","type":"long"},
+            {"name":"file_size_in_bytes","type":"long"},
+            {"name":"partition","type":{"type":"record","name":"partition","fields":[]}}
+        ]}}]}"#;
+    let manifest_bytes = avro(
+        manifest_schema,
+        vec![json!({"status":1,"data_file":{
+            "content":0,"file_format":"PARQUET","file_path":"0",
+            "record_count":batch.num_rows(),"file_size_in_bytes":parquet_bytes.len(),
+            "partition":{}}})],
+    );
+    let list_bytes = avro(
+        list_schema,
+        vec![json!({
+            "manifest_path":"m0","manifest_length":manifest_bytes.len(),
+            "partition_spec_id":0,"content":0,"sequence_number":1,"added_snapshot_id":10})],
+    );
+    let session = new_scan_session();
+    let make_plan = || -> VortexResult<Arc<Plan>> {
+        let mut selected = TableMetadata::parse(table_json)?.select(SnapshotSelector::Current)?;
+        let manifests = selected
+            .manifests(&list_bytes)?
+            .into_iter()
+            .map(|m| m.decode(&manifest_bytes))
+            .collect::<VortexResult<_>>()?;
+        scandal_next_iceberg::plan(selected, manifests, |p| Ok(p.parse().unwrap()), &session)
+    };
+    let objects = [parquet_bytes];
+
+    let run_filter = |filter: Expression| -> VortexResult<(Vec<i64>, Vec<std::ops::Range<u64>>)> {
+        let plan = make_plan()?;
+        let query = Query {
+            rows: None,
+            filter: Some(filter.bind(plan.dtype())?),
+            emit: scandal_next::fields::Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+            ordered: true,
+            wanted: Wanted::All,
+        };
+        let mut spans = Vec::new();
+        let answer = image::scan(plan, query, &session, Default::default(), |_, span| {
+            spans.push(span.clone());
+            Ok(ByteBuffer::copy_from(
+                &objects[0][span.start as usize..span.end as usize],
+            ))
+        })?;
+        let mut ctx = session.create_execution_ctx();
+        let target = Field::new(
+            "",
+            DataType::Struct(vec![Field::new("x", DataType::Int64, false)].into()),
+            false,
+        );
+        let mut got = Vec::new();
+        for b in answer.batches {
+            let arr = b.array.execute_arrow(Some(&target), &mut ctx)?;
+            let st = arr.as_any().downcast_ref::<StructArray>().unwrap();
+            got.extend(
+                st.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied(),
+            );
+        }
+        Ok((got, spans))
+    };
+
+    let group_span = |g: usize, col_idx: usize| -> std::ops::Range<u64> {
+        let (start, len) = meta.row_group(g).column(col_idx).byte_range();
+        start..start + len
+    };
+    let overlaps = |spans: &[std::ops::Range<u64>], r: std::ops::Range<u64>| {
+        spans.iter().any(|s| s.start < r.end && r.start < s.end)
+    };
+
+    // 1. Widened int -> long skips all 4 row groups from the footer alone (1 read = footer only)
+    // when out of range, and reads only matching group 3 (skipping groups 0..3) when selective.
+    let (got, spans) = run_filter(gt(col("x"), lit(1000_i64)))?;
+    assert!(got.is_empty());
+    assert_eq!(spans.len(), 1);
+    for g in 0..4 {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+    }
+
+    let (got, spans) = run_filter(gt(col("x"), lit(250_i64)))?;
+    let expected: Vec<i64> = x_vals
+        .iter()
+        .map(|&v| i64::from(v))
+        .filter(|&v| v > 250)
+        .collect();
+    assert_eq!(got, expected);
+    assert_eq!(spans.len(), 2);
+    for g in 0..3 {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+    }
+    assert!(overlaps(&spans, group_span(3, 0)));
+
+    // 2. Widened decimal(9, 2) -> decimal(18, 2) skips groups 0..3 and keeps null counts.
+    let dec_bound = Scalar::decimal(
+        DecimalValue::I128(75_075),
+        DecimalDType::new(18, 2),
+        Nullability::Nullable,
+    );
+    let (got, spans) = run_filter(gt(col("d"), lit(dec_bound)))?;
+    let expected: Vec<i64> = x_vals
+        .iter()
+        .zip(&d_vals)
+        .filter(|(_, d)| d.is_some_and(|v| v > 75_075))
+        .map(|(&x, _)| i64::from(x))
+        .collect();
+    assert_eq!(got, expected);
+    for g in 0..3 {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+        assert!(!overlaps(&spans, group_span(g, 2)));
+    }
+    assert!(overlaps(&spans, group_span(3, 0)));
+    assert!(overlaps(&spans, group_span(3, 2)));
+
+    // Null-count preservation on widened decimal: IS NULL skips groups 0..3 (null_count == 0).
+    let (got, spans) = run_filter(not(is_not_null(col("d"))))?;
+    assert_eq!(got, vec![301]);
+    for g in 0..3 {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+        assert!(!overlaps(&spans, group_span(g, 2)));
+    }
+    assert!(overlaps(&spans, group_span(3, 0)));
+    assert!(overlaps(&spans, group_span(3, 2)));
+
+    // 3. Widened float -> double:
+    // - Total-order `f == +0.0` MUST NOT skip group 1 (whose physical max is -0.0, widened upper bound +0.0),
+    //   and MUST NOT falsely accept rows from -0.0; group 2 has NaN (dropped bounds) so it is inspected too,
+    //   while groups 0 and 3 are skipped!
+    let pos_zero = compare_with_mode(
+        CompareOperator::Eq,
+        CompareMode::TOTAL_ORDER,
+        col("f"),
+        lit(0.0_f64),
+    );
+    let (got, spans) = run_filter(pos_zero)?;
+    assert!(got.is_empty());
+    assert!(!overlaps(&spans, group_span(0, 1)));
+    assert!(overlaps(&spans, group_span(1, 1)));
+    assert!(overlaps(&spans, group_span(2, 1)));
+    assert!(!overlaps(&spans, group_span(3, 1)));
+    for g in 0..4 {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+    }
+
+    let neg_zero = compare_with_mode(
+        CompareOperator::Eq,
+        CompareMode::TOTAL_ORDER,
+        col("f"),
+        lit(-0.0_f64),
+    );
+    let (got, spans) = run_filter(neg_zero)?;
+    assert_eq!(got, vec![100]);
+    assert!(!overlaps(&spans, group_span(0, 1)));
+    assert!(overlaps(&spans, group_span(1, 1)));
+    assert!(overlaps(&spans, group_span(2, 1)));
+    assert!(!overlaps(&spans, group_span(3, 1)));
+
+    // Total-order `f > 100.0` matches the NaN row in group 2 (must not be pruned!) while pruning groups 0, 1, 3.
+    let gt_hundred = compare_with_mode(
+        CompareOperator::Gt,
+        CompareMode::TOTAL_ORDER,
+        col("f"),
+        lit(100.0_f64),
+    );
+    let (got, spans) = run_filter(gt_hundred)?;
+    assert_eq!(got, vec![200]);
+    for g in [0, 1, 3] {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+        assert!(!overlaps(&spans, group_span(g, 1)));
+    }
+    assert!(overlaps(&spans, group_span(2, 0)));
+    assert!(overlaps(&spans, group_span(2, 1)));
+
+    // Null-count preservation on widened float: IS NULL skips groups 0, 1, 2 (null_count == 0).
+    let (got, spans) = run_filter(not(is_not_null(col("f"))))?;
+    assert_eq!(got, vec![300]);
+    for g in 0..3 {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+        assert!(!overlaps(&spans, group_span(g, 1)));
+    }
+    assert!(overlaps(&spans, group_span(3, 0)));
+    assert!(overlaps(&spans, group_span(3, 1)));
+
+    // 4. Nullability widening on truncated string (`required` -> `optional`, max truncated to 4 bytes
+    // and rounded up to `"grp1"`, `"grp2"`, `"grp3"`, `"grp4"`):
+    // Directional bounds still prune groups 0..3 while `max_exact` stays false so `"grp3_payload_0005"` is not missed!
+    let (got, spans) = run_filter(gt(col("s"), lit("grp3_payload_0005")))?;
+    assert_eq!(got, vec![306, 307]);
+    for g in 0..3 {
+        assert!(!overlaps(&spans, group_span(g, 3)));
+    }
+    assert!(overlaps(&spans, group_span(3, 3)));
+    Ok(())
 }

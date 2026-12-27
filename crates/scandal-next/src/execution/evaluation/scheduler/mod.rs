@@ -9,7 +9,7 @@ enum Role {
     Cpu,
 }
 
-type OpeningSlot = Mutex<Option<(Arc<Plan>, Args, Scope)>>;
+type OpeningSlot = Mutex<Option<(Arc<Plan>, Args, Scope, Box<plan::Tables>)>>;
 
 pub(crate) struct WorkerState {
     last: Option<Role>,
@@ -42,7 +42,7 @@ impl ScanState {
             .load()
             .as_deref()
             .and_then(|r| r.as_ref().ok())
-            .map_or(0, |d| d.ask.arm(|| d.more()))
+            .map_or(0, |d| d.io.ask.arm(|| d.more()))
     }
     pub fn cancel(&self, e: VortexError) {
         self.close(Some(e))
@@ -69,7 +69,7 @@ impl ScanState {
         let queued_bytes = active
             .as_deref()
             .and_then(|r| r.as_ref().ok())
-            .map_or(0, |d| d.wants.bytes.load(Acquire) as usize);
+            .map_or(0, |d| d.io.bytes.load(Acquire) as usize);
         Stats {
             link_bytes_per_s: link.bytes_per_s,
             link_latency_ns: link.latency_ns,
@@ -86,46 +86,47 @@ impl ScanState {
             .load()
             .as_deref()
             .and_then(|r| r.as_ref().ok())
-            .map_or(0, |d| d.memory.drawn())
+            .map_or(0, |d| d.io.memory.drawn())
     }
 }
-use crate::plan::Object;
 use crate::plan::Plan;
 #[cfg(test)]
 use crate::scan::Query;
 use crate::scan::{Batch, Config, Progress, Stats};
-mod scope;
+use crate::decode::scope;
 use crossbeam_queue::SegQueue;
-use rustc_hash::FxHashMap;
 use scandal::kernel::group_by::eval_grouped_partials;
-use scandal_next_core::work::{Await, Input, Push};
+use scandal_next_core::work::{Await, Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
 mod io;
-pub(crate) use io::Flight;
-use io::{Args, Wants};
+use crate::reads::{Driver, Reads};
+pub(crate) type Flight = crate::reads::Flight<Scheduler>;
+use io::Args;
 use scandal_next_core::{
-    Estimate, Link,
-    work::{Ask, Memory},
+    Link,
+    work::Memory,
 };
 use std::collections::BTreeMap;
 
-type Op = (usize, Goal);
+pub(crate) type Op = (usize, Goal);
 type WorkCursor = Cursor<Op, Seat, ScanTypes>;
 type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 
+type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
+mod catalog;
 mod file;
-mod plan;
+pub(super) mod plan;
 pub(super) mod records;
 use file::File;
 pub(super) use file::Strip;
 use records::Records;
-pub(crate) use scope::{Address, Scope};
+pub(crate) use scope::Address;
+pub(crate) type Scope = scope::Scope<Resume<Op>>;
 
-use file::memory;
-pub(super) use memory::Backing;
+pub(super) use crate::decode::backing::Backing;
 use scandal_next_core::work::{Charge, Resume};
 type Path = BTreeMap<u64, Arc<AtomicU64>>;
 
@@ -143,7 +144,7 @@ fn halfway(mean: u64, ns: u64) -> u64 {
     if mean == 0 { ns } else { mean.midpoint(ns) }
 }
 
-struct Scheduler {
+pub(crate) struct Scheduler {
     program: Program,
     scan: Arc<WorkCursor>,
     workers: usize,
@@ -162,21 +163,15 @@ struct Scheduler {
     width: AtomicUsize,
     needed: AtomicU64,
     until: AtomicU64,
-    memory: Arc<Memory>,
     tail: AtomicU64,
-    catalog: crate::condition::Facts,
-    blocked: AtomicBool,
+    catalog: catalog::Catalog,
     retry: SegQueue<Resume>,
-    wake: Arc<dyn Fn() + Send + Sync>,
     notify: Arc<dyn Fn() + Send + Sync>,
     /// What is wanted, how many reads the host says it can have under way, and those that are.
-    wants: Wants,
+    io: Reads<Resume<Op>>,
     reads: usize,
-    link: Arc<Link>,
-    ask: Ask,
     spent: [AtomicU64; 2],
     grown: Vec<[AtomicU64; 2]>,
-    landed: AtomicU64,
     movement: AtomicU64,
     host: AtomicU64,
     output: SegQueue<(Batch, Vec<Backing>)>,
@@ -185,6 +180,7 @@ struct Scheduler {
 }
 impl Program {
     pub(crate) fn drive(self, config: Config, ordered: bool) -> VortexResult<Arc<ScanState>> {
+        let (bank, link) = config.resources();
         let mut program = self;
         if let Some(heap) = config.top_k {
             program.top_k(heap)
@@ -194,7 +190,7 @@ impl Program {
         let mut scope = Scope::default();
         scope.resident = config.resident;
         scope.names.add((0..).zip(config.objects));
-        let mut catalog = crate::condition::Facts::default();
+        let mut catalog = catalog::Catalog::default();
         let groups = program.enter(ordered, scope, &mut catalog)?;
         if !program.plan.is_dense() {
             program.query.drop_deleted()?
@@ -240,11 +236,6 @@ impl Program {
         );
         let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
         let records = Arc::new(Records::new(program.query.columns.len()));
-        let link = Arc::new(Link::new(Estimate {
-            latency_ns: config.link.latency_ns,
-            bytes_per_s: config.link.bytes_per_s,
-        }));
-        let bank = config.bank.unwrap_or_else(|| Memory::new(config.memory));
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
         let scheduler = Arc::new_cyclic(|weak: &std::sync::Weak<Scheduler>| Scheduler {
             needed: AtomicU64::new(program.limit),
@@ -267,25 +258,19 @@ impl Program {
             history: Default::default(),
             tail: Default::default(),
             catalog,
-            memory: bank.clone(),
-            blocked: Default::default(),
             retry: Default::default(),
-            wake: {
+            io: Reads::new(bank.clone(), {
                 let weak = weak.clone();
                 Arc::new(move || {
                     if let Some(d) = weak.upgrade() {
                         d.retry()
                     }
                 })
-            },
+            }, link.clone(), reader, records.traffic.clone()),
             notify,
             reads: config.reads.max(1),
             grown,
-            link: link.clone(),
-            ask: Ask::new(move || reader()),
             spent: Default::default(),
-            landed: Default::default(),
-            wants: Default::default(),
             output: Default::default(),
             sequence: Default::default(),
             drain: Default::default(),
@@ -332,7 +317,7 @@ impl ScanState {
 impl Drop for Scheduler {
     fn drop(&mut self) {
         self.scan.cancel();
-        self.memory.handoff(&self.wake)
+        self.io.memory.handoff(&self.io.wake)
     }
 }
 
@@ -370,13 +355,13 @@ impl Scheduler {
         }
         // A refund can lift a read refusal while the head still owes memory.
         // Only grow its dependency chain until there is room for other work.
-        if self.memory.available() == 0 {
+        if self.io.memory.available() == 0 {
             return false;
         }
         // Without catalog evidence a heap still needs the descriptions
         // after a bound arrives. They occupy reader capacity, no row bets.
         if lead > 0 && self.heap() && self.catalog.is_empty() {
-            return lead <= self.reads && !self.blocked.load(Acquire);
+            return lead <= self.reads && !self.io.blocked.load(Acquire);
         }
         if self.prefix {
             let from = first.unwrap_or(self.groups[row_file].2);
@@ -396,19 +381,19 @@ impl Scheduler {
         }
         lead < self.workers
             && ahead.saturating_add(lead) < self.width.load(Acquire)
-            && !self.blocked.load(Acquire)
+            && !self.io.blocked.load(Acquire)
     }
     // 1. Worker ns per completed turn and per landed read.
     fn cover(&self) -> (u64, u64) {
         let [spent, units] = self.spent.each_ref().map(|n| n.load(Relaxed));
         let unit = spent.checked_div(units).unwrap_or(0);
-        let read = spent.checked_div(self.landed.load(Relaxed)).unwrap_or(0);
+        let read = spent.checked_div(self.io.landed.load(Relaxed)).unwrap_or(0);
         (unit, read)
     }
 
     fn need(&self) -> usize {
         // 2. Mean issue-to-landing time of completed reads.
-        let wait = self.link.mean_ns();
+        let wait = self.io.link.mean_ns();
         let (unit, read) = self.cover();
         let ready = self.scan.stock();
         let deficit = self.workers.saturating_sub(ready);
@@ -431,7 +416,7 @@ impl Scheduler {
         deficit
             .saturating_add(extra)
             .min(self.reads)
-            .saturating_sub(self.link.flying())
+            .saturating_sub(self.io.link.flying())
     }
 
     // A reader gets first refusal on its next pull. For other seats,
@@ -446,12 +431,12 @@ impl Scheduler {
         let stock = self.scan.stock();
         let moving = self.movement.load(Relaxed);
         let (turn, read) = self.cover();
-        let queued = self.wants.count.load(Acquire);
+        let queued = self.io.count.load(Acquire);
         let draining = |n: usize, cost: u64| cost.saturating_mul(n as u64) / self.workers as u64;
         let output = draining(self.output.len(), self.host.load(Relaxed));
         let ready = draining(stock, turn).saturating_add(output);
-        let flights = draining(self.link.flying(), read);
-        let delay = self.link.mean_ns().saturating_add(moving);
+        let flights = draining(self.io.link.flying(), read);
+        let delay = self.io.link.mean_ns().saturating_add(moving);
         match last {
             Role::Cpu if stock != 0 => {
                 let incoming = flights.saturating_add(draining(queued, read));
@@ -468,14 +453,14 @@ impl Scheduler {
 
     // 5. Refill together when demand exceeds queued spans. A bound can stop the next stretch.
     fn schedule(&self, idle: bool, last: Option<Role>) -> bool {
-        let wants = self.wants.count.load(Acquire);
+        let wants = self.io.count.load(Acquire);
         if wants > 0 {
             self.changed()
         }
         if self.front.is_empty() {
             return false;
         }
-        if !self.blocked.load(Acquire) && (!idle || self.link.flying() > 0 || wants > 0) {
+        if !self.io.blocked.load(Acquire) && (!idle || self.io.link.flying() > 0 || wants > 0) {
             if !idle && self.stay(last, Role::Frontier) {
                 return false;
             }

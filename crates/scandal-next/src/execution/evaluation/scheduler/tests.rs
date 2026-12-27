@@ -3,15 +3,19 @@ use crate::condition::{Advice, InclusiveUpper, Zone};
 use crate::execution::Object;
 use crate::execution::evaluation::tests::{case, values};
 use crate::fields::Path;
-use crate::plan::{Children, Step};
+use crate::plan::{Cell, Children, Evidence, FloatOrder, SortDirection, SortKey, Step};
 use crate::scan::{self, Wanted};
+use crate::tests::work::ZONES;
 use scandal::plan::IntegerSum;
 use scandal::plan::{AggRequest, Emit, FieldOrdinal, SumWidth};
 use std::sync::atomic::AtomicI64;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_functions::expr::dynamic;
+thread_local!(pub(super) static PIECES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+mod proof;
 mod pull;
 use vortex_array::{
     IntoArray,
@@ -92,8 +96,16 @@ fn one_poller_sleeps_for_joined_read_and_shares_its_failure() {
         read.complete(2, result);
         assert!(bells.load(Relaxed) > before);
         if fault.is_empty() {
-            assert!(matches!(step(),Ok(Progress::Output(b)) if b.rows.len()==4));
-            assert!(matches!(step(), Ok(Progress::Done)));
+            let mut rows = vec![];
+            loop {
+                match step().unwrap() {
+                    Progress::Output(b) => rows.extend(b.positions()),
+                    Progress::Done => break,
+                    _ => panic!("joined read already landed"),
+                }
+            }
+            rows.sort_unstable();
+            assert_eq!(rows, [0, 1, 2, 3]);
         } else {
             assert!(matches!(step(),Err(e) if e.to_string().contains(fault)));
             scan.cancel(vortex_err!("host abandoning after first failure"));
@@ -932,6 +944,9 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         vortex_expr::col("x"),
     );
     let advice = Advice::new(expr.bind(&root).unwrap()).unwrap();
+    // Leave more than a landed byte between pages so link fitting
+    // cannot join two bets into one read.
+    const STRIDE: u64 = 3;
     let pages = (0..8)
         .map(|i| {
             Arc::new(Plan::array(
@@ -939,7 +954,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
                 dtype.clone(),
                 Span {
                     object: 0,
-                    offset: 2 * i,
+                    offset: STRIDE * i,
                     len: 1,
                 },
                 move |_| Ok(PrimitiveArray::from_iter([i as i64]).into_array()),
@@ -979,7 +994,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         if let Some(page) = turn {
             let i = pending
                 .iter()
-                .position(|r: &scan::Read| r.span().offset == 2 * page)
+                .position(|r: &scan::Read| r.span().offset == STRIDE * page)
                 .unwrap();
             pending.remove(i).complete(
                 clock.fetch_add(1_000_000, Relaxed) + 1_000_000,
@@ -997,7 +1012,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         pending.extend(reads(&scan));
         let mut actual = pending
             .iter()
-            .map(|r| r.span().offset / 2)
+            .map(|r| r.span().offset / STRIDE)
             .collect::<Vec<_>>();
         actual.sort_unstable();
         assert_eq!(actual, expected);
@@ -1496,4 +1511,134 @@ fn delayed_delivery_only_exempts_its_page_dependencies() {
     assert_eq!(Scheduler::exposure(&path, 2), (false, 9997));
     path.remove(&0);
     assert_eq!(Scheduler::exposure(&path, 2), (true, 9997));
+}
+
+#[test]
+fn sorted_catalog_skips_unopened_groups() {
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let root = DType::Struct(
+        StructFields::new(["a", "b"].into(), vec![dtype.clone(); 2]),
+        NonNullable,
+    );
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let ends: Arc<[u64]> = (1..=1024).collect();
+    let zones: Vec<_> = (0..1024_i64)
+        .map(|i| Zone {
+            min: Some((i * 2).into()),
+            upper: Some(InclusiveUpper((i * 2).into())),
+            ..Default::default()
+        })
+        .collect();
+    let bounds =
+        Cell::ready(ZoneTable::from_zones(dtype.clone(), ends.clone(), &zones, &mut ctx).unwrap());
+    let plan = Plan::groups(root, ends, |g| {
+        assert_eq!(g, 256);
+        Ok((
+            Children::resident(vec![ints([512], &[1], 1), ints([1], &[1], 3)]),
+            vec![],
+        ))
+    })
+    .unwrap()
+    .with_evidence(Evidence::Sorted(
+        [SortKey {
+            field: FieldOrdinal(0),
+            direction: SortDirection::Ascending,
+            nulls: None,
+            comparator: FloatOrder::TotalOrder,
+        }]
+        .into(),
+    ))
+    .with_evidence(Evidence::Zones(Arc::new(move |path| {
+        (path == [FieldOrdinal(0)]).then(|| bounds.clone())
+    })));
+    let keys = Scalar::list(
+        Arc::new(dtype),
+        [511_i64, 512, 515].map(Scalar::from).to_vec(),
+        NonNullable,
+    );
+    let filter = vortex_expr::and(
+        vortex_functions::expr::in_list(vortex_expr::col("a"), vortex_expr::lit(keys)),
+        vortex_expr::eq(vortex_expr::col("b"), vortex_expr::lit(1_i64)),
+    );
+    let before = ZONES.get();
+    let output = Ask {
+        workers: 1,
+        plan: Arc::new(plan),
+        filter: Some(filter),
+        rows: None,
+        wanted: Wanted::All,
+        emit: None,
+    }
+    .output()
+    .unwrap();
+    assert_eq!(output, vec![vec![Some(512)]]);
+    assert!(ZONES.get() - before < 100);
+}
+
+#[test]
+fn a_moving_bound_does_not_repeat_the_set_proof() -> VortexResult<()> {
+    let plan = table(vec![ints([2, 4], &[2], 1), ints([2, 4], &[2], 3)]);
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let keys = Scalar::list(
+        Arc::new(dtype.clone()),
+        [2_i64, 6].map(Scalar::from).to_vec(),
+        NonNullable,
+    );
+    let bound = Arc::new(AtomicI64::new(10));
+    let read = bound.clone();
+    let hint = dynamic(
+        CompareOperator::Lt,
+        move || Some(read.load(Relaxed).into()),
+        dtype.clone(),
+        true,
+        vortex_expr::col("b"),
+    );
+    let query = Query {
+        filter: Some(
+            vortex_functions::expr::in_list(vortex_expr::col("a"), vortex_expr::lit(keys))
+                .bind(plan.dtype())?,
+        ),
+        rows: None,
+        ordered: false,
+        wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    let program = Program::new(plan, query, scandal::session::new_scan_session())?;
+    let mut tables = plan::Tables::default();
+    let catalog = catalog::Catalog::default();
+    assert!(!catalog.excludes(&program, 0..2, &mut tables)?);
+    let column = |i| {
+        program
+            .query
+            .columns
+            .iter()
+            .position(|f| *f.path == [FieldOrdinal(i)])
+            .unwrap()
+    };
+    let zone = Zone {
+        min: Some(2_i64.into()),
+        upper: Some(InclusiveUpper(4_i64.into())),
+        ..Default::default()
+    };
+    let coarse = Arc::new(ZoneTable::from_zones(
+        dtype,
+        [2].into(),
+        &[zone],
+        &mut program.ctx.clone(),
+    )?);
+    tables
+        .bounds
+        .push((0..2, vec![(column(0), coarse.clone())]));
+    let before = ZONES.get();
+    let first = program.judge(&mut tables)?;
+    assert_eq!(ZONES.get() - before, 1);
+    tables.bounds.push((0..2, vec![(column(1), coarse)]));
+    program.judge(&mut tables)?;
+    assert_eq!(ZONES.get() - before, 2);
+    bound.store(2, Relaxed);
+    let last = program.judge(&mut tables)?;
+    assert_eq!(ZONES.get() - before, 3);
+    assert!(first.1[1].2.is_empty());
+    assert_eq!(last.1[1].2.len(), 2);
+    Ok(())
 }

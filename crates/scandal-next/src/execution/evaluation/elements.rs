@@ -133,9 +133,9 @@ impl Membership {
         )
     }
 
-    pub(super) fn evaluate(
+    pub(crate) fn evaluate<W>(
         &self,
-        at: &Arrived<'_>,
+        at: &crate::decode::Arrived<'_, W>,
         elements: &Arc<ColumnPlan>,
         map: &Resolved<'_, u64>,
         masks: Vec<FieldMask>,

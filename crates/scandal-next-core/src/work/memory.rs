@@ -100,6 +100,9 @@ impl Memory {
         bank
     }
 
+    pub fn capacity(&self) -> usize {
+        self.total.load(Acquire)
+    }
     pub fn drawn(&self) -> usize {
         self.drawn.load(Relaxed)
     }
@@ -107,10 +110,10 @@ impl Memory {
         self.peak.load(Relaxed)
     }
     pub fn debt(&self) -> usize {
-        self.drawn().saturating_sub(self.total.load(Acquire))
+        self.drawn().saturating_sub(self.capacity())
     }
     pub fn available(&self) -> usize {
-        self.total.load(Acquire).saturating_sub(self.drawn())
+        self.capacity().saturating_sub(self.drawn())
     }
 
     pub fn empty(self: &Arc<Self>) -> Charge {
@@ -193,6 +196,10 @@ impl Memory {
         let total = self.total.load(Acquire);
         if left <= total && self.drawn() <= total {
             b.borrower = None
+        } else if left > total && b.borrower.as_ref().is_some_and(|w| w.strong_count() != 0) {
+            // Only this borrower can make progress. Preserve registrations
+            // until repayment or handoff.
+            return;
         }
         let waiters = std::mem::take(&mut b.waiting);
         self.update(&b);

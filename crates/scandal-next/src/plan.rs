@@ -7,7 +7,9 @@ use std::ops::{Range, RangeInclusive};
 use std::panic::Location;
 use std::sync::{Arc, OnceLock};
 
+pub use scandal::kernel::{NullsOrder, SortDirection};
 use scandal::plan::FieldOrdinal;
+pub use scandal::plan::FloatOrder;
 use smallvec::SmallVec;
 use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::{DType, Nullability};
@@ -457,9 +459,10 @@ impl<C: Codec> ErasedCodec for C {
 }
 
 impl Leaf {
-    /// Number of equal-size records to group when refining a byte span.
-    pub fn fixed_rows(stride: u64) -> u64 {
-        crate::policy::RUN_BYTES.div_ceil(stride)
+    /// Every fixed record is independently addressable. Joining across
+    /// missing rows is a decision for the read pull, after selection.
+    pub fn fixed_rows(_stride: u64) -> u64 {
+        1
     }
 
     /// Joins neighbours, whose ends in rows and bytes are given, until they are worth a read.
@@ -538,12 +541,27 @@ impl ErasedCodec for Whole {
 /// Ordinals from the type of the node that holds the evidence. Empty for the node itself.
 pub type FieldPath = [FieldOrdinal];
 
+/// One component of a trusted lexicographic order over this node's rows.
+/// The comparator is native scalar order (bytewise for strings), with
+/// explicit floating point semantics. Omit incompatible collations.
+/// None for null placement means only the non-null subsequence is ordered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SortKey {
+    pub field: FieldOrdinal,
+    pub direction: SortDirection,
+    pub nulls: Option<NullsOrder>,
+    pub comparator: FloatOrder,
+}
+
 /// Data about the values of a field in a node's rows. What it says about a condition is not the
 /// format's business. None if there is nothing for the field. Below a nullable struct they may count
 /// the values that a child holds where the struct is null.
 #[non_exhaustive]
 #[derive(Clone)]
 pub enum Evidence {
+    /// An ordered run. Separate declarations are independent orders.
+    /// Only a leading prefix orders rows without further constraints.
+    Sorted(Arc<[SortKey]>),
     /// Whole-column exclusion for a necessary equality or set membership.
     Membership(FieldZones),
     Zones(FieldZones),
@@ -855,7 +873,7 @@ impl ColumnPlan {
 
     /// Direct bytes declared for this block before optional refinement.
     /// Excludes shared inputs such as dictionary values.
-    pub fn coarse_bytes(&self) -> Option<usize> {
+    pub(crate) fn coarse_bytes(&self) -> Option<usize> {
         let bytes = |inputs: &[Need]| {
             inputs
                 .iter()
@@ -1128,7 +1146,7 @@ impl<const R: bool> Plan<R> {
             Evidence::Membership(get) if membership => {
                 get(path).map(|t| (Kind::Membership, t.erase()))
             }
-            Evidence::Membership(_) => None,
+            Evidence::Membership(_) | Evidence::Sorted(_) => None,
         })
     }
 }

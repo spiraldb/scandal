@@ -1,17 +1,94 @@
 //! Membership clauses: the `col = lit`, `col IN (...)` and same-column `OR` shapes a membership
 //! index (a Bloom filter, say) can refute.
 
-use vortex_array::dtype::{DType, FieldName};
+use vortex_array::dtype::{DType, FieldName, NativePType, Nullability::NonNullable};
+use vortex_array::match_each_integer_ptype;
 use vortex_array::scalar::Scalar;
+use vortex_array::scalar::{PValue, ScalarValue};
 use vortex_array::scalar_fn::ScalarFnRef;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_error::{VortexExpect, VortexResult};
 use vortex_expr::traversal::{NodeExt, Transformed};
+use vortex_expr::{Expression, lit};
+use vortex_functions::between::{BetweenOptions, StrictComparison};
+use vortex_functions::expr::{between, in_list_of_with_mode, in_list_with_mode};
 use vortex_functions::list_contains::{InList, ListContains, PreparedSet};
 
-use crate::plan::{BooleanOperator, BoundExpression, CompareOperator, FieldOrdinal, FloatOrder};
+use crate::plan::{
+    BooleanOperator, BoundExpression, CompareOperator, FieldOrdinal, FloatOrder, ScalarCompareMode,
+};
+
+/// Build a constant set directly from host integers. Sort and deduplicate
+/// while they are still packed, and preserve the range rewrite for dense keys.
+pub fn integer_in_list<T>(
+    needle: Expression,
+    mut keys: Vec<T>,
+    mode: ScalarCompareMode,
+) -> VortexResult<Expression>
+where
+    T: NativePType + Ord + Into<PValue> + Into<i128>,
+{
+    keys.sort_unstable();
+    keys.dedup();
+    let dtype = DType::Primitive(T::PTYPE, NonNullable);
+    if let (Some(&lo), Some(&hi)) = (keys.first(), keys.last())
+        && Into::<i128>::into(hi) - Into::<i128>::into(lo) + 1 == keys.len() as i128
+    {
+        return Ok(between(
+            needle,
+            lit(Scalar::primitive(lo, NonNullable)),
+            lit(Scalar::primitive(hi, NonNullable)),
+            BetweenOptions {
+                lower_strict: StrictComparison::NonStrict,
+                upper_strict: StrictComparison::NonStrict,
+            },
+        ));
+    }
+    let values = keys
+        .into_iter()
+        .map(|k| Some(ScalarValue::Primitive(k.into())))
+        .collect();
+    // SAFETY: NativePType is sealed. Each T converts to its own PValue
+    // variant, and every element and the list itself are present.
+    let list = unsafe {
+        Scalar::new_unchecked(
+            DType::List(dtype.into(), NonNullable),
+            Some(ScalarValue::Tuple(values)),
+        )
+    };
+    Ok(in_list_with_mode(needle, lit(list), mode))
+}
+
+/// A host that provides individual literals can still sort native integers.
+pub fn in_list_of(
+    needle: Expression,
+    dtype: DType,
+    keys: Vec<Scalar>,
+    mode: ScalarCompareMode,
+) -> VortexResult<Expression> {
+    if let DType::Primitive(p, _) = &dtype
+        && p.is_int()
+        && keys
+            .iter()
+            .all(|s| !s.is_null() && s.dtype().eq_ignore_nullability(&dtype))
+    {
+        return match_each_integer_ptype!(*p, |I| {
+            let keys = keys
+                .iter()
+                .map(|s| {
+                    s.as_primitive()
+                        .typed_value::<I>()
+                        .vortex_expect("validated non-null integer")
+                })
+                .collect();
+            integer_in_list::<I>(needle, keys, mode)
+        });
+    }
+    in_list_of_with_mode(needle, dtype, keys, mode)
+}
 
 /// Prepare only constant membership lists. Vortex shares their lazy lookup
 /// tables across batches and across the different roots of a compiled filter.

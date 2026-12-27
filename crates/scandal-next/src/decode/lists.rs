@@ -1,6 +1,6 @@
 //! Lists in a page. Pages count rows. The offsets are a column like any other, and the elements are
 //! rows of their own, known once the offsets of the selected rows are.
-use super::pages::Arrived;
+use crate::execution::evaluation::Membership;
 use super::*;
 use scandal::compile::apply_bound_rebound;
 use scandal_next_list::{Mapping, boundaries};
@@ -40,7 +40,7 @@ fn below(wanted: &[FieldMask], field: &Field) -> Vec<FieldMask> {
 pub(crate) struct Wanted<'a> {
     pub masks: Vec<FieldMask>,
     pub keep: Option<&'a Keep>,
-    limit: Option<u64>,
+    pub(crate) limit: Option<u64>,
     pub membership: Option<&'a Membership>,
 }
 impl From<Vec<FieldMask>> for Wanted<'_> {
@@ -110,8 +110,8 @@ fn numbers(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<PrimitiveArr
         .execute(ctx)
 }
 
-impl Arrived<'_> {
-    pub(super) fn fields(
+impl<W> Arrived<'_, W> {
+    pub(crate) fn fields(
         &self,
         plan: &ColumnPlan,
         base: u64,
@@ -146,7 +146,7 @@ impl Arrived<'_> {
         ))
     }
 
-    pub(super) fn elements(
+    pub(crate) fn elements(
         &self,
         plan: &Arc<ColumnPlan>,
         rows: &RowSet,
@@ -203,7 +203,7 @@ impl Arrived<'_> {
     }
 
     /// The flags hide what the offsets of a null list say.
-    pub(super) fn lists(
+    pub(crate) fn lists(
         &self,
         plan: &ColumnPlan,
         valid: Option<&Arc<ColumnPlan>>,
@@ -373,7 +373,7 @@ impl Arrived<'_> {
 }
 
 /// Visit only the children still needed by the consumer.
-pub(super) fn element_pages<'a>(
+pub(crate) fn element_pages<'a>(
     plan: &'a ColumnPlan,
     rows: &'a RowSet,
     split: bool,
@@ -394,53 +394,6 @@ pub(super) fn element_pages<'a>(
         })
 }
 
-pub(super) fn empty(dtype: &DType) -> ArrayRef {
+pub(crate) fn empty(dtype: &DType) -> ArrayRef {
     Canonical::empty(dtype).into_array()
-}
-
-impl crate::query::BoundQuery {
-    /// What the tests and the output read of a column. The length of a list and whether it is null
-    /// come without its elements.
-    pub(super) fn wanted(&self, column: usize, cap: u64) -> Wanted<'_> {
-        let field = &self.columns[column];
-        if !field.dtype.is_list() || self.deletes && column + 1 == self.columns.len() {
-            return vec![FieldMask::All].into();
-        }
-        let mut exprs: Vec<_> = self.conditions.iter().map(|c| c.expr()).collect();
-        match &self.projection {
-            Some((_, crate::query::Output::Project(expr))) => exprs.push(expr),
-            Some((_, crate::query::Output::Aggregate { keys, requests })) => {
-                exprs.extend(keys.iter().chain(requests.iter().filter_map(|r| r.input())));
-            }
-            _ => {}
-        }
-        if let Some(unnest) = &self.unnest {
-            if column == unnest.column {
-                let spec = self.spec().unwrap();
-                let limit = (cap != u64::MAX
-                    && self.conditions.len() == 1
-                    && self.rows.is_none()
-                    && spec.null_handling.is_drop()
-                    && spec.post_filter.is_none()
-                    && (spec.element_filter.is_none() || unnest.keep.is_some()))
-                .then_some(cap);
-                return Wanted {
-                    masks: unnest.masks.clone(),
-                    keep: unnest.keep.as_ref(),
-                    limit,
-                    membership: None,
-                };
-            }
-            // The name of the list means the element there.
-            if field.path != self.columns[unnest.column].path {
-                let spec = self.spec().unwrap();
-                exprs.extend(spec.post_filter.iter().chain([&spec.projection]))
-            }
-        }
-        exprs
-            .into_iter()
-            .flat_map(|expr| field.wanted_by(expr))
-            .collect::<Vec<_>>()
-            .into()
-    }
 }

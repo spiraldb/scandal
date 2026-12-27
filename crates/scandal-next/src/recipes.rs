@@ -1,6 +1,6 @@
 //! Evaluate guarded expressions in demand order when a vector kernel raises an error.
 use scandal::compile::apply_bound_rebound;
-use scandal::kernel::project::execute_projected_array;
+use scandal::kernel::project::{Evaluated, execute_with};
 use vortex_array::arrays::ConstantArray;
 use vortex_array::builders::builder_with_capacity_in;
 use vortex_array::expr::BoundExpression as Expr;
@@ -17,8 +17,15 @@ pub(crate) fn apply(
     expr: &Expr,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
+    apply_with(rows, expr, ctx, &mut Evaluated::new)
+}
+
+pub(crate) fn apply_with(
+    rows: &ArrayRef, expr: &Expr, ctx: &mut ExecutionCtx,
+    values: &mut dyn FnMut(&ArrayRef, &mut ExecutionCtx) -> VortexResult<Evaluated>,
+) -> VortexResult<ArrayRef> {
     let whole =
-        apply_bound_rebound(rows.clone(), expr).and_then(|a| execute_projected_array(a, ctx));
+        apply_bound_rebound(rows.clone(), expr).and_then(|a| execute_with(a, ctx, values));
     if whole.is_ok() || !(expr.contains::<Boolean>()? || expr.contains::<CaseWhen>()?) {
         return whole;
     }

@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use itertools::Itertools;
+use scandal::compile::membership::in_list_of;
 use tracing::debug;
 use vortex::buffer::Buffer;
 use vortex::dtype::DType;
@@ -15,7 +16,6 @@ use vortex::expr::Expression;
 use vortex::expr::and_collect;
 use vortex::expr::dynamic_with_mode;
 use vortex::expr::get_item;
-use vortex::expr::in_list_of_with_mode;
 use vortex::expr::is_not_null;
 use vortex::expr::is_null;
 use vortex::expr::lit;
@@ -156,7 +156,7 @@ fn convert_term(
             );
             let dtype = scalars[0].dtype().clone();
             let mode = compare_mode(&dtype);
-            in_list_of_with_mode(col.clone(), dtype, scalars, mode)?
+            in_list_of(col.clone(), dtype, scalars, mode)?
         }
         TableFilterClass::Dynamic(dynamic) => {
             dynamic_filter_expr(dynamic, col.return_dtype(scope_dtype)?, col.clone())?

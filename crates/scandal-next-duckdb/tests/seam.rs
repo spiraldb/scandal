@@ -38,13 +38,13 @@ fn write(rng: &mut Rng, long: bool) -> (Bytes, RecordBatch) {
     let k = 3 + rng.below(19);
     let width = if long { 20000 + rng.below(20000) } else { 4 };
     let compression = if long {
-        "uncompressed"
+        rng.pick(&["uncompressed", "zstd"])
     } else {
         rng.pick(&["auto", "dictionary", "bitpacking", "rle"])
     };
     let sql = format!(
-        "SET threads=1; SET force_compression='{compression}';
-         ATTACH 'sample.duckdb' AS f (BLOCK_SIZE 16384, ROW_GROUP_SIZE 2048);
+        "SET threads=1; PRAGMA force_compression='{compression}';
+         ATTACH 'sample.duckdb' AS f (STORAGE_VERSION 'v1.2.0', BLOCK_SIZE 16384, ROW_GROUP_SIZE 2048);
          CREATE TABLE f.t AS SELECT i AS id, i % {k} AS tag,
             CASE WHEN i % 11 = 1 THEN NULL WHEN i % 2048 = 0 THEN repeat('z', {width})
                  ELSE 's' || (i % {k}) END AS label,

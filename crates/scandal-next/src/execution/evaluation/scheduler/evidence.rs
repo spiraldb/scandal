@@ -8,8 +8,8 @@ pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(in crate::execution::evaluation::scheduler) args: Args,
     pub(super) new_bytes: usize,
     pub(super) retry_bytes: usize,
-    pub(super) held: Vec<Arc<pages::Shared>>,
-    finer: Option<Cell<Arc<ColumnPlan>>>,
+    pub(super) held: Vec<Arc<crate::decode::Shared>>,
+    pub(super) finer: Option<Cell<Arc<ColumnPlan>>>,
 }
 
 impl Inputs {
@@ -29,7 +29,7 @@ impl Inputs {
         scope: &Scope,
     ) -> VortexResult<Self> {
         let (mut spans, mut cells) = (vec![], vec![]);
-        let plan = pages::page_inputs(&node, rows, scope, &mut spans, &mut cells)?;
+        let plan = crate::decode::page_inputs(&node, rows, scope, &mut spans, &mut cells)?;
         let (args, new_bytes) = scope.keyed(spans);
         // A validity mask has the same coordinates as the stream it guards.
         let stream = match node.shape() {
@@ -83,24 +83,27 @@ impl Inputs {
             book.record_width(col, fine.rows().div_ceil(pages.max(1) as u64));
             Arc::new(book)
         });
+        let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
+        if records
+            && d.io.whole(stream, self.base, rows, d.reads)
+        {
+            *self = Self::new(self.plan.clone(), self.base, &rows.shifted_back(self.base), at.scope)?;
+            self.finer = None;
+            return Ok(());
+        }
         let fine = match mask {
             Some(valid) => Arc::new(ColumnPlan::nullable(fine, valid.clone())?),
             None => fine,
         };
         let mut next = Self::new(fine, self.base, &rows.shifted_back(self.base), at.scope)?;
+        if records {
+            for (addr, _) in &mut next.args {
+                addr.record = true;
+            }
+        }
         next.held.append(&mut self.held);
         *self = next;
         Ok(())
-    }
-}
-
-impl Scheduler {
-    // The next wave waits only for the part of a trip that queued work cannot cover.
-    fn wait_bytes(&self) -> u64 {
-        self.link
-            .estimate()
-            .round_trip_bytes()
-            .saturating_sub(self.wants.bytes.load(Relaxed))
     }
 }
 
@@ -211,14 +214,20 @@ impl File {
             let mut goal = Goal::Open(key);
             if !live.is_empty() && live.len() < n {
                 let mut spans = vec![];
-                pages::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut vec![]);
+                crate::decode::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut vec![]);
                 let index = self.scope.keyed(spans).0;
                 let bytes = Inputs::unread(&index);
                 let width = d.program.rates.load().width(col).unwrap_or(1);
                 let covered = Self::coverage(&page.rows, &live, width);
                 let saved = Inputs::unread(&input.args) * ((n - covered) as f64 / n as f64);
-                let wait = if bytes > 0. { d.wait_bytes() } else { 0 };
-                if saved > bytes + wait as f64 {
+                let link = d.io.link.estimate();
+                let price = link.cost_ns(
+                    bytes,
+                    f64::from(bytes > 0.),
+                    d.io.bytes.load(Relaxed),
+                    0.,
+                );
+                if link.cost_ns(saved, 0., 0, 0.) > price {
                     input.args = index;
                     goal = Goal::Field(key);
                 }
@@ -250,33 +259,31 @@ impl File {
         i: usize,
         id: ConditionId,
         live: &mut RowSet,
-        fields: &mut Fields,
-    ) -> VortexResult<bool> {
+    ) -> VortexResult<()> {
         let test = d.program.query.conditions.get(id);
         let [col] = test.input.columns[..] else {
-            return Ok(false);
+            return Ok(());
         };
         let Some(path) = test.decided_by().filter(|_| !test.is_advice()) else {
-            return Ok(false);
+            return Ok(());
         };
         // A single physical input can be a validity stream or the only
         // child of a struct. Neither dictionary describes the parent.
         let field = &d.program.query.columns[col];
         if field.dtype.is_struct() || path != &field.path {
-            return Ok(false);
+            return Ok(());
         }
         let goal = Goal::Test(id);
         let generation = test.generation();
-        let rate = d
-            .program
+        let column = &self.cols[col];
+        if d.program
             .rates
             .load()
-            .return_on(goal, generation, path, Kind::Dictionary);
-        if rate == Some(0.) {
-            return Ok(false);
+            .return_on(goal, generation, path, Kind::Dictionary)
+            == Some(0.)
+        {
+            return Ok(());
         }
-        let column = &self.cols[col];
-        let mut pending = vec![];
         let (mut tried, mut saved) = (0, 0);
         let facts = self.proofs.load();
         let accepted = &facts.as_ref().unwrap().1[id.0 as usize].1;
@@ -304,43 +311,6 @@ impl File {
                 tried += page.end - page.start;
                 saved += proof.reject.len();
                 *live = live.difference(&proof.reject);
-            } else {
-                // Only already priced page inputs. A later wave or a
-                // dictionary packed with its codes goes through Open.
-                let missing = at.missing.take();
-                let entries = self.scope.keyed(missing).0;
-                let codes = Inputs::unread(&input.args) - Inputs::unread(&entries);
-                let wait = d.wait_bytes() as f64;
-                // Hiding a wait behind queued work does not make a second
-                // request free. Trial only independently readable entries.
-                let split = || {
-                    let gap = d.gap();
-                    input.args.iter().any(|(a, cell)| {
-                        cell.get().is_none()
-                            && !entries.iter().any(|(b, _)| a == b)
-                            && entries.iter().any(|(b, _)| {
-                                if a.source != b.source {
-                                    return false;
-                                }
-                                let (x, y) = if a < b {
-                                    (a.span, b.span)
-                                } else {
-                                    (b.span, a.span)
-                                };
-                                y.offset.saturating_sub(x.offset + u64::from(x.len))
-                                    <= gap.min(y.len.into())
-                            })
-                    })
-                };
-                if codes > 0.
-                    && rate.is_none_or(|p| p * (codes + wait) > wait)
-                    && !split()
-                    && entries
-                        .iter()
-                        .all(|(a, _)| input.args.iter().any(|(b, _)| a == b))
-                {
-                    pending.extend(entries);
-                }
             }
         }
         if tried > 0 {
@@ -350,14 +320,10 @@ impl File {
                 Arc::new(book)
             });
         }
-        if pending.is_empty() {
-            return Ok(false);
-        }
-        fields.push(Want::Values(i, pending));
-        Ok(true)
+        Ok(())
     }
 
-    fn undecided(&self, range: &Range<u64>, tests: &Tests, id: ConditionId) -> RowSet {
+    pub(super) fn undecided(&self, range: &Range<u64>, tests: &Tests, id: ConditionId) -> RowSet {
         let mut before = RowSet::from_range(range.clone());
         if let Some(rows) = &self.selected {
             before = before.intersect(rows)
@@ -366,155 +332,6 @@ impl File {
             before = before.difference(reject)
         }
         before.difference(&tests[id.0 as usize].1)
-    }
-
-    /// Compare proofs independently of the order of exact tests. A map
-    /// can spare every input of its test, including other columns.
-    pub(super) fn proof(
-        &self,
-        d: &Scheduler,
-        state: &Facts,
-        next: ConditionId,
-        fields: &mut Fields,
-    ) -> Option<usize> {
-        let program = &d.program;
-        let book = program.rates.load();
-        let wait = d.wait_bytes() as f64;
-        let facts = self.proofs.load();
-        let tests = &facts.as_ref().unwrap().1;
-        let (id, index, _, trial, overlap) = state
-            .1
-            .iter()
-            .filter_map(|&id| {
-                let test = program.query.conditions.get(id);
-                if test.can_fail() {
-                    return None;
-                }
-                let needed = state.0.difference(&tests[id.0 as usize].1);
-                // Advice can only reject. Each row it decides also leaves
-                // every other test. Count a shared column just once.
-                let mut columns = test.input.columns.clone();
-                if test.is_advice() {
-                    for &other in &state.1 {
-                        for &col in &program.query.conditions.get(other).input.columns {
-                            if !columns.contains(&col) {
-                                columns.push(col)
-                            }
-                        }
-                    }
-                }
-                let goal = Goal::Test(id);
-                let generation = test.generation();
-                self.cold
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, table)| {
-                        let Table {
-                            range,
-                            col,
-                            kind,
-                            args,
-                            installed,
-                            ..
-                        } = table;
-                        if installed.load(Acquire) {
-                            return None;
-                        }
-                        if !test.input.columns.contains(col)
-                            || *kind == Kind::Membership && test.membership().is_none()
-                            || !needed.overlaps_range(range.clone())
-                        {
-                            return None;
-                        }
-                        // One trial per kind. Stretches under the same map
-                        // share its answer even before the request goes out.
-                        if table.buyer.get().is_some() {
-                            return Some((id, index, f64::INFINITY, false, None));
-                        }
-                        let path = &program.query.columns[*col].path;
-                        let rate = book.return_on(goal, generation, path, *kind);
-                        let cost = Inputs::unread(args);
-                        let mut shared = false;
-                        let mut coarse = 0.;
-                        let mut first = None;
-                        for &c in &columns {
-                            for j in covering(&self.cols[c], range) {
-                                if !needed.overlaps_range(self.cols[c].2[j].rows.clone()) {
-                                    continue;
-                                }
-                                let page = self.inputs[c][j].lock();
-                                let Some(input) = page.as_ref() else { continue };
-                                shared |= args
-                                    .iter()
-                                    .all(|(a, _)| input.args.iter().any(|(b, _)| a == b));
-                                let bytes = Inputs::unread(&input.args);
-                                if c == *col && input.finer.is_none() && bytes > 0. {
-                                    first.get_or_insert((j, bytes));
-                                }
-                                coarse += bytes;
-                            }
-                        }
-                        // A vocabulary that the page itself needs is already a required
-                        // read. Let it rule out the codes before asking for them.
-                        if shared && coarse > cost {
-                            return Some((id, index, f64::INFINITY, false, None));
-                        }
-                        // For an untried source use the upper bound on avoidable work once.
-                        let saved = rate.map_or(coarse, |p| p * (coarse + wait));
-                        // Overlap a first trial with the exact read we
-                        // would make anyway. Price later live pages at
-                        // that page's unread size without opening them.
-                        if id == next
-                            && rate.is_none()
-                            && cost > 0.
-                            && saved <= cost + wait
-                            && d.reads > 1
-                            && d.workers > 1
-                            && !d.prefix
-                            && let Some((j, bytes)) = first
-                        {
-                            let live = self.undecided(range, tests, id);
-                            let pages = &self.cols[*col];
-                            let later = covering(pages, range)
-                                .filter(|&k| k > j && live.overlaps_range(pages.2[k].rows.clone()))
-                                .count();
-                            let tail = later as f64 * bytes;
-                            if tail > cost {
-                                return Some((id, index, tail / cost, true, Some((*col, j))));
-                            }
-                        }
-                        let cost = if cost == 0. { 0. } else { cost + wait };
-                        (coarse > 0. && saved > cost).then_some((
-                            id,
-                            index,
-                            saved / cost,
-                            rate.is_none(),
-                            None,
-                        ))
-                    })
-                    .max_by(|a, b| a.2.total_cmp(&b.2))
-            })
-            .max_by(|a, b| a.2.total_cmp(&b.2))?;
-        if trial {
-            let Table { col, kind, .. } = &self.cold[index];
-            let path = &program.query.columns[*col].path;
-            let goal = Goal::Test(id);
-            let generation = program.query.conditions.get(id).generation();
-            let mut won = false;
-            program.rates.rcu(|old| {
-                let mut book = Book::clone(old);
-                won = book.trial(goal, generation, path, *kind);
-                Arc::new(book)
-            });
-            if !won {
-                return None;
-            }
-        }
-        if let Some((col, page)) = overlap {
-            fields.push(Want::Page(col, page, false));
-        }
-        self.cold[index].buyer.get_or_init(|| id);
-        Some(index)
     }
 
     pub(super) fn apply_proof(
@@ -556,23 +373,11 @@ impl File {
                 let at = Arrived::new(&read, &program.ctx, &self.scope);
                 let mut decided = 0;
                 if let Some(table) = program.table(cell, &at) {
-                    let first = tables.len();
-                    tables.push((range.clone(), vec![(*col, table)]));
-                    let version = d.proof_version();
-                    // Each map proves its own accept and reject sets. A
-                    // stable filter need only see the newly arrived map.
-                    let stable = previous.as_ref().unwrap().0 == version;
-                    let mut next =
-                        program.judge(if stable { &tables[first..] } else { &tables })?;
-                    if stable {
-                        for ((_, yes, no), (_, accepted, rejected)) in next.iter_mut().zip(tests) {
-                            *yes = yes.union(accepted);
-                            *no = no.union(rejected);
-                        }
-                    }
-                    let (_, accept, reject) = &next[id.0 as usize];
+                    tables.bounds.push((range.clone(), vec![(*col, table)]));
+                    let next = program.judge(&mut tables)?;
+                    let (_, accept, reject) = &next.1[id.0 as usize];
                     decided = before.len() - before.difference(reject).difference(accept).len();
-                    self.proofs.store(Some(Arc::new((version, next))));
+                    self.proofs.store(Some(next));
                 }
                 installed.store(true, Release);
                 drop(tables);

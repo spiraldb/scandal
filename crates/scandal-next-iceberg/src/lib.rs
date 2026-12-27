@@ -104,15 +104,23 @@ pub fn plan(
     ));
     let mapping = snapshot.snapshot.name_mapping;
     let footer_session = session.clone();
+    let plan_session = session.clone();
     let mut directory = Directory::lazy(table.table_dtype().clone(), count, move |i| {
         let (object, size, rows, evolution, deletes) = files[i].clone();
         let mapping = mapping.clone();
+        let bind_session = plan_session.clone();
         scandal_next_parquet::open_with(object, size, &footer_session, move |file| {
             vortex_ensure!(
                 file.row_ends().last().copied().unwrap_or(0) == rows,
                 "manifest and footer disagree on row count"
             );
-            file::bind(file, &evolution, mapping.as_deref(), deletes.clone())
+            file::bind(
+                file,
+                &evolution,
+                mapping.as_deref(),
+                deletes.clone(),
+                &bind_session,
+            )
         })
     });
     for cell in shared {

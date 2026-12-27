@@ -10,12 +10,7 @@ pub(crate) fn add(_c: &Counts, _i: usize, _n: u64) {
 }
 #[derive(Default)]
 pub(crate) struct Records {
-    /// Reads and bytes of the scan, for the host's metrics.
-    issued: [AtomicU64; 3],
-    pub(super) flying: AtomicUsize,
-    pub(super) overlap: AtomicU64,
-    pub(super) withdrawn: AtomicU64,
-    pub(super) abandoned: AtomicU64,
+    pub(crate) traffic: Arc<crate::reads::Traffic>,
     files: AtomicU64,
     pages_decoded: AtomicU64,
     #[cfg(any(test, feature = "counters"))]
@@ -47,13 +42,6 @@ impl Records {
             self.sample(10, n);
             self.sample(11, ns)
         }
-    }
-    pub(super) fn issue(&self, bytes: u64, bridged: u64) {
-        if bridged > 0 {
-            self.issued[2].fetch_add(bridged, Relaxed);
-        }
-        self.issued[1].fetch_add(bytes, Relaxed);
-        self.issued[0].fetch_add(1, Relaxed);
     }
     pub(super) fn group(&self, n: usize, ns: u64) {
         self.sample(6, 1);
@@ -89,23 +77,15 @@ impl Records {
             let c = &self.pages[_col];
             add(c, 0, 1);
             add(c, 1, _rows);
-            add(c, 2, _value.lock().as_ref().unwrap().1.nbytes());
+            add(c, 2, _value.lock().as_ref().unwrap().array.nbytes());
             add(c, 6, _elapsed);
         }
     }
     pub(super) fn snapshot(&self) -> Stats {
-        let [reads, bytes_read, bytes_bridged] = self.issued.each_ref().map(|n| n.load(Relaxed));
         let stats = Stats {
             pages_decoded: self.pages_decoded.load(Relaxed),
             files_visited: self.files.load(Relaxed),
-            bytes_in_flight: self.flying.load(Relaxed),
-            bytes_overlapping: self.overlap.load(Relaxed),
-            needs_withdrawn: self.withdrawn.load(Relaxed),
-            bytes_abandoned: self.abandoned.load(Relaxed),
-            reads,
-            bytes_read,
-            bytes_bridged,
-            ..Stats::default()
+            ..self.traffic.snapshot()
         };
         #[cfg(not(any(test, feature = "counters")))]
         return stats;
@@ -113,9 +93,6 @@ impl Records {
         {
             let n = |i: usize| self.work[i].load(Relaxed);
             Stats {
-                reads,
-                bytes_read,
-                bytes_bridged,
                 rows_decoded: [n(2), n(3)],
                 late_rejections: n(4),
 

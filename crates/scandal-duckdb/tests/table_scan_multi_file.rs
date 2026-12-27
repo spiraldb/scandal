@@ -757,6 +757,7 @@ struct Gate {
     delay_ms: AtomicU64,
     /// Ranges that touch it wait until it is empty.
     held: Mutex<std::ops::Range<usize>>,
+    blocked: AtomicUsize,
     live: AtomicUsize,
     most: AtomicUsize,
 }
@@ -772,8 +773,12 @@ impl Gate {
             let held = self.held.lock().unwrap();
             held.start <= *range.end() && *range.start() < held.end
         };
-        while is_held() {
-            std::thread::sleep(Duration::from_millis(1));
+        if is_held() {
+            self.blocked.fetch_add(1, Ordering::SeqCst);
+            while is_held() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.blocked.fetch_sub(1, Ordering::SeqCst);
         }
         self.live.fetch_sub(1, Ordering::SeqCst);
     }

@@ -15,6 +15,25 @@ pub struct Estimate {
 }
 
 impl Estimate {
+    /// An NVMe disk in the same machine.
+    pub const LOCAL_DISK: Self = Self {
+        latency_ns: 100_000,
+        bytes_per_s: 3_000_000_000,
+    };
+    /// An object store in the same region.
+    pub const OBJECT_STORE: Self = Self {
+        latency_ns: 30_000_000,
+        bytes_per_s: 1_000_000_000,
+    };
+
+    /// Estimated elapsed nanoseconds. Only work already queued can hide
+    /// a dependent read. Independent reads share a trip.
+    pub fn cost_ns(self, bytes: f64, trips: f64, queued: u64, cpu_ns: f64) -> f64 {
+        let each = 1e9 / self.bytes_per_s.max(1) as f64;
+        let wait = (self.latency_ns as f64 - queued as f64 * each).max(0.);
+        cpu_ns + bytes * each + trips * wait
+    }
+
     pub fn round_trip_bytes(self) -> u64 {
         let bytes = u128::from(self.latency_ns) * u128::from(self.bytes_per_s) / 1_000_000_000;
         u64::try_from(bytes).unwrap_or(u64::MAX)
@@ -76,7 +95,7 @@ impl Work {
     // Scale the host line to the measured mean duration, preserving its
     // wait/transfer ratio. The pair ages one wave at a time. Without
     // covariation the measurements tell us only the level.
-    fn link(&self, prior: Estimate, weight: f64) -> (f64, f64, f64) {
+    fn link(&self, prior: Estimate, weight: f64) -> (f64, f64) {
         let speed = (self.size + prior.round_trip_bytes() as f64) / self.ns;
         let xx = self.size * self.size * weight;
         let xy = xx / speed;
@@ -85,7 +104,7 @@ impl Work {
         // price. Scale both equations before squaring their coefficients.
         let norm = self.products.hypot(xy);
         let rate = ((self.products / norm) * self.squares + (xy / norm) * xx) / norm;
-        ((self.ns - each * self.size).max(0.), each, rate)
+        ((self.ns - each * self.size).max(0.), rate)
     }
 }
 
@@ -112,8 +131,8 @@ pub struct Link {
         reason = "Use the same lock and poison recovery as the Loom model."
     )]
     totals: Mutex<Totals>,
-    // Setup, cost per byte, mean size, busy throughput, mean duration and fitted speed.
-    told: [AtomicU64; 6],
+    // Setup, mean size, busy throughput, mean duration and fitted speed.
+    told: [AtomicU64; 5],
     out: AtomicU64,
 }
 
@@ -169,11 +188,10 @@ impl Link {
             }
         }
         t.to = t.to.max(landed);
-        let (begun, each, rate) = t.reads.link(self.prior, t.weight);
+        let (begun, rate) = t.reads.link(self.prior, t.weight);
         let drain = t.reads.size * t.reads.n / t.busy;
         for (told, now) in self.told.iter().zip([
             begun,
-            each,
             t.reads.size,
             drain,
             t.reads.ns,
@@ -187,20 +205,21 @@ impl Link {
         f64::from_bits(self.told[i].load(Relaxed))
     }
 
-    /// ns of a reader for a read, and for each byte of it. None before the first landing.
-    pub fn price(&self) -> Option<(f64, f64)> {
-        (self.told(3) > 0.).then(|| (self.told(0), self.told(1)))
-    }
-
     /// Bytes that are worth reading to save a read, never more than reads have had so far.
     pub fn gap(&self) -> u64 {
-        (self.told(0) * self.told(5)).min(self.told(2)) as u64
+        (self.told(0) * self.told(4)).min(self.told(1)) as u64
+    }
+
+    /// At full depth, removing one request saves a share of a round trip.
+    /// Use the same fitted latency and throughput as evidence pricing.
+    pub fn scatter_gap(&self, depth: usize) -> u64 {
+        self.estimate().round_trip_bytes() / depth.max(1) as u64
     }
 
     /// Average time from issue to landing.
     pub fn mean_ns(&self) -> u64 {
-        if self.told(3) > 0. {
-            self.told(4) as u64
+        if self.told(2) > 0. {
+            self.told(3) as u64
         } else {
             self.prior.latency_ns
         }
@@ -208,13 +227,13 @@ impl Link {
 
     /// Bytes in a second while reads are under way, at the depth they have now.
     pub fn drain(&self) -> u64 {
-        (self.told(3) * 1e9) as u64
+        (self.told(2) * 1e9) as u64
     }
 
     /// What a read costs before its first byte, and what the device can bring: at least what
     /// all reads bring together, and what one reader sees once its bytes come.
     pub fn estimate(&self) -> Estimate {
-        let rate = self.told(5);
+        let rate = self.told(4);
         if rate == 0. {
             return self.prior;
         }
@@ -229,14 +248,23 @@ impl Link {
 mod tests {
     use super::*;
 
-    const LOCAL: Estimate = Estimate {
-        latency_ns: 100_000,
-        bytes_per_s: 3_000_000_000,
-    };
-    const STORE: Estimate = Estimate {
-        latency_ns: 30_000_000,
-        bytes_per_s: 1_000_000_000,
-    };
+    const LOCAL: Estimate = Estimate::LOCAL_DISK;
+    const STORE: Estimate = Estimate::OBJECT_STORE;
+
+    #[test]
+    fn scattered_reads_price_the_gap_at_shared_depth() {
+        let link = Link::new(STORE);
+        assert_eq!(link.scatter_gap(100), 300_000);
+        let mut now = 0;
+        // Repeat across waves to age the initial host observation.
+        for bytes in [10_000, 40_000, 20_000, 30_000].into_iter().cycle().take(24) {
+            let end = now + 50_000 + bytes * 2;
+            link.land(bytes, now, end);
+            assert_eq!(link.scatter_gap(10), link.estimate().round_trip_bytes() / 10);
+            now = end;
+        }
+        assert!(link.scatter_gap(10).abs_diff(2500) <= 1);
+    }
 
     // One reader at a time, with a delay that varies by 2%.
     fn serial(link: &Link, now: &mut u64, truth: Estimate) {

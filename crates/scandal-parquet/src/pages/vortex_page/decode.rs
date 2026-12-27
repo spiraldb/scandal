@@ -8,6 +8,7 @@ use vortex_array::arrays::{
     BoolArray, DecimalArray, ExtensionArray, PrimitiveArray, VarBinViewArray,
 };
 use vortex_array::dtype::{DType, DecimalType, PType};
+use vortex_array::stats::{Precision, Stat};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, IntoArray};
 use vortex_buffer::{
@@ -216,6 +217,9 @@ pub struct PageAccumulator {
     expected_count: usize,
     rows: usize,
     needs_decimal_check: bool,
+    // Last proven byte prefix across contiguous PLAIN runs. None once
+    // a prefix is inconclusive or an append bypasses the check.
+    increasing: Option<u64>,
 }
 
 enum AccumulatorInner {
@@ -290,6 +294,7 @@ impl PageAccumulator {
             expected_count,
             rows: 0,
             needs_decimal_check: false,
+            increasing: Some(0),
         }
     }
 
@@ -323,6 +328,9 @@ impl PageAccumulator {
             Encoding::RLE_DICTIONARY | Encoding::PLAIN_DICTIONARY
         );
 
+        if is_dict || mask.is_some() || matches!(page_valid, PageValidity::Nullable { .. }) {
+            self.increasing = None;
+        }
         match page_valid {
             PageValidity::NonNullable(_) | PageValidity::AllValid(_) => {
                 if is_dict {
@@ -661,6 +669,7 @@ impl PageAccumulator {
                         buf_idx,
                         utf8,
                         views,
+                        &mut self.increasing,
                     )?,
                     Some(mask) => PlainDecoder::append_selected_views(
                         payload,
@@ -1301,10 +1310,12 @@ impl PageAccumulator {
             )?,
             AccumulatorInner::Bool(out) => BoolArray::new(out.freeze(), validity).into_array(),
             AccumulatorInner::ByteArray { views, buffers, .. } => {
+                let sorted = self.increasing.is_some()
+                    && matches!(validity, Validity::NonNullable | Validity::AllValid);
                 // SAFETY: Every view's buffer_index, offset, and UTF-8 validity was validated
                 // against `buffers` during `append_page`, and `finalize_validity` guaranteed
                 // `validity` matches `storage_dtype.nullability()`.
-                unsafe {
+                let array = unsafe {
                     VarBinViewArray::new_unchecked(
                         views.freeze(),
                         buffers.into(),
@@ -1312,7 +1323,13 @@ impl PageAccumulator {
                         validity,
                     )
                 }
-                .into_array()
+                .into_array();
+                if sorted {
+                    array
+                        .statistics()
+                        .set(Stat::IsSorted, Precision::Exact(true.into()));
+                }
+                array
             }
         };
         rewrap_extension(dtype, storage)

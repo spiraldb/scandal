@@ -1,72 +1,165 @@
-| Use and caller | Verdict after the large regressions | Deciding number |
+# Lookups, shuffled reads and late materialization
+
+| Use | Verdict after the large regressions | Why |
 |---|---|---|
-| Wide Top-N, DataFusion rule and DuckDB optimizer | **Keep now**, use a cost estimate in DataFusion | Q23 reads 434 → 224 MB. At k=1,024 the same rewrite costs 120 MB extra. |
-| Payload after a join, DataFusion | **Later**, only for wide payloads with locality or expensive conversion | The star join retains 0.16% of lines but needs 636/636 payload pages. |
-| Sorted semi, DataFusion | **Never** as a separate operator | Live set 4.48 MB, old sorted probe 4.53 MB for the same 73 lines. |
-| Anti, DataFusion | **Later**, exact exclusion in the scan | 41.29 → 32.56 MB on Parquet, 28.44 → 19.64 on Vortex. |
-| Index nested loop, SQL | **Later**, require a real index and repeated small outer batches | One ordinary Cursor batch of 32 keys reads 2.80 MB. Old sorted-primary point probes read 17.62 MB after open. |
-| Key-value batches, library | **Now** using equality filters, dedicated search later | One key takes 0.36 MB in Cursor vs 17.55 MB in RandomProbe. |
-| Positions after search, library or FFI | **Now**, reuse the prepared snapshot and bound retention | With the old cache over seven warm waves at 30 ms, Parquet reads fall from 400 to 14, Vortex from 319 to 2. |
+| Index returns keys | **Now.** Add ordered lookup to the scan. | Even when the set reads fewer bytes, a million keys can cost seconds just to test bounds. |
+| Index returns positions | **Now.** Take root offsets first. Let a format supply its own address. | On Parquet 32 clustered positions take one read after open. |
+| Shuffled training | **Now.** Gather several announced batches together. | On Vortex, grouping 64 batches cut 32,729 column decodes to 640. |
+| Wide Top-N | Keep DuckDB's optimizer and price the DataFusion rewrite. | Q23 reads 434 → 224 MB. At k=1,024 it costs 120 MB extra. |
+| Payload after joins | Later, for costly values with locality. | The star join keeps 0.16% but needs all 636 pages. |
+| SQL semi and anti | Keep live semi filters. Add exact exclusion later. | Semi reads 4.48 vs 4.53 MB for SortedProbe. Literal exclusion already saves 8 MB on anti. |
+| SQL index nested loop | Wait for a provider and a repeated outer input. | The cost of finding the addresses is missing from these lookups. |
 
-## Evidence
+## What the index caller pays
 
-Raw SQL, plans, counters and throwaway examples in `/mnt/nvme/sn/bench/probes`. Targeted, serialized under quiet.sh. MB = 10⁶ bytes. No wall times.
-Ohm release with LTO off and 16 codegen units. DataFusion (DF) at 74649608d uses Cursor with eight workers unless marked. Local process reads and CPU through collection are medians of three after warm-up.
-DuckDB uses the joined14 Ohm Cursor binary and adapter read counters. The SQL oracle uses DuckDB CLI 1.5.2. Remote means a local 30 ms, 100 MiB/s simulator. DF remote counts are one sample after warm-up, open included. Parallel GETs can share a round.
-The second pass depends on the winners. Each exposed round costs the transfer of 3.15 MB here or 30 MB at 1 GB/s. Only DF and library calls used simulated storage.
+[Run details and shuffle results](rounds/lookup.md). Cells give **decimal MB / reads / CPU ms / wall ms** after open. Each row gives medians from three alternating rounds in one session. P is Parquet, V is Vortex. Remote adds 30 ms per read.
+Both files have 10,485,760 rows ordered by even Int64 key. Fetch an Int32 payload. Cursor builds an IN list or takes positions for just the hits. SortedProbe knows the order. Full reads key and payload through Cursor and merges on the host.
+
+| Keys | Cursor set | Positions | SortedProbe | Full |
+|---|---:|---:|---:|---:|
+| P local 32 clustered | 0.10/3/2/2 | 0.08/1/0.7/0.7 | 1.44/54/22/22 | 59.61/10/416/416 |
+| P remote 1,024 uniform, half missing | 59.02/41/458/682 | 46.40/33/79/159 | 58.09/76/297/357 | 59.61/10/383/411 |
+| P local 32,768 clustered | 0.22/3/222/222 | 0.16/1/1.5/1.5 | 1.68/56/27/27 | 59.61/10/404/404 |
+| P remote 1M clustered | 6.34/7/9918/10040 | 4.56/3/32/119 | 8.48/10/221/341 | 59.61/10/398/433 |
+| V local 1M uniform | 41.96/100/9022/9024 | 41.95/40/196/196 | 41.96/120/180/180 | 41.96/79/119/119 |
+
+With 1,024 uniform string keys, half missing, local Parquet took 108 MB and 1,051 CPU ms with the set, 106 MB and 599 ms with SortedProbe. For a million uniform integer keys, half missing, one run took 33.70 vs 0.52 CPU seconds.
+
+**Fix the repeated proof first.** [The zone test](../../crates/scandal-next/src/condition/truth.rs) folds every literal for each interval. [The scan](../../crates/scandal-next/src/lattice/device/plan.rs) can ask again as evidence arrives.
+The first three controls below use uniform keys with half missing. Figures are median CPU ms at 32, 1,024, 32,768 and 1M keys. They isolate costs and do not sum to scan time.
+- Making and compiling the expression took 0.19 / 0.52 / 10.6 / 373. Preparing its lookup took 0.06 / 0.10 / 1.5 / 63. These integers use sorted search when sparse and a bitmap when dense. There is no hash table to build here.
+- Proving against ten zones took 0.07 / 1.03 / 31.6 / 1,413. Ten lower bounds on sorted keys took under 0.04 ms even at 1M. They answer just the overlap question.
+- Testing all 10.49M plain values took 62 / 127 / 208 / 28. Counting by galloping took 0.13 / 1.8 / 16 / 26 and by linear merge 17 / 18 / 18 / 33. A prepared dense set is competitive once values are in hand.
+- With 32 keys the local Parquet set sent 20,480 key rows to decode when clustered and 3,596,288 when uniform. Reading and exporting the whole key alone cost 12.34 MB and 278 CPU ms. Searching after decode cannot save that work.
+- Vortex sent all 10.49M even clustered, yet the whole sequence key cost just 8,636 bytes and 9 ms to export. At high coverage compare against a plain scan. Even gathering known positions can lose.
+
+## Design
+
+### What goes in and what comes back
+
+Bind once to a table identity and immutable snapshot (manifest version or snapshot ID, schema, deletes and object revisions). Standalone files need a pinned revision and the same root layout.
+One request carries a batch number, input ordinals, typed columns, projection and residual. Its tag selects the address owner or names the key fields and equality.
+- **Where is this row?** An address identifies at most one row. A root u64 offset is the default address and needs no declaration. It is physical, before filtering and deletes, and may fall in a directory hole.
+- **Which rows equal this key?** A typed predicate may find zero, one or many visible rows. A primary key survives a rewrite but can be deleted or reused. Rebind it in the target snapshot. Its value alone certifies neither row identity nor index coverage.
+- **Key with a hint.** For unique keys only, try the address if its revision still belongs to the target snapshot. Check bounds, visibility and key equality. If stale, deleted or unequal, fall back to key search in the target snapshot. Propagate required I/O errors.
+  Try hints only when saved searches exceed validation and the extra round on failure. **Leave hints out first.** A current exact index already supplies addresses, and a rewritten file rules out all its hints together.
+
+**Format contract.** Declare named, non-null address fields and types on the node that owns them. Supply two pure batch recipes. Emit from local rows. Resolve to a child and local rows, optionally supplying the spans and decoding inputs for a shortcut.
+Both use ordinary typed cells for missing directories or indexes. Return `Step::More` as for any refinement. No I/O or policy. An address must resolve to the same row for every projection. The default needs neither recipe.
+- A table prefixes its file fields, routes to the child, then passes the suffix unchanged. Each level validates its own version, bounds and membership. Different child schemas need a tag and framed suffix. The child never interprets the prefix.
+- Compare and hash canonical tuples within a binding. Collapse aliases again by resolved row. Group by actual block per column, then order reads by object revision and span. Opaque addresses need no total order.
+- A persistent index records owner, snapshot, object revisions, schema ID and version, encoding and size bounds. Reject unknown versions, stale physical requests and invalid ranges. Only trust extents authenticated by the owner or checked against its plan.
+- Store fixed widths or lengths. Three u32 fields instead of one u64 cost 4 MB more per million addresses before compression, also carried through a sort. A sorted index must name its comparator. Process-local file numbers expire.
+
+| Owner | What the address can buy |
+|---|---|
+| Parquet | Row group, page and offset need page boundaries. Pages differ by column. To bypass a cold footer and page index, carry the row base, byte extent and decode context for each needed column, including any dictionary reference. |
+| Vortex | Chunk and offset still need the layout and segment locations. A chunk may also belong to just one column. Keep the layout. |
+| DuckDB file | Row group, vector and lane still need segment, validity and overflow maps. Keep the group directory. |
+| Lance | Fragment and offset name a physical row through the manifest. [Stable IDs](https://lance.org/guide/row_ids/) survive compaction where enabled. A validated blob file, offset and length can bypass the descriptor column. This locates a value only. Check visibility on its row. |
+| Iceberg | File path and position already match position deletes. Resolve through the snapshot. [v3 lineage](https://iceberg.apache.org/spec/#row-lineage) supplies logical `_row_id` where assigned. Inherited ranges or stored IDs need translation or search after rewrites. |
+
+With equivalent directories retained, group, chunk, fragment and file coordinates save **0 bytes and 0 trips** over root offsets. In one Parquet trace the 730-byte payload offset index was inside the 65,536-byte open. The 32 clustered hits needed one 81,955-byte read.
+Cold, count only metadata actually skipped and one round per exposed level. A blob extent saves up to one descriptor block and one round. File paths can skip a file directory lookup. Stable IDs act like unique keys, paying for the current map or a search.
+
+Emit these fields as ordinary projected columns. DuckDB's [adapter](../../crates/scandal-duckdb/adapter/cpp/table_scan.cpp) advertises a UBIGINT row number. Its [multi-file function](../../crates/scandal-duckdb/cpp/table_function.cpp) names file index and row number.
+Expose every field and type through `get_virtual_columns` and list their IDs in `get_row_id_columns`. The optimizer carries them through the narrow sort and semi joins to the same bound function. Only push complete tuples as exact. Independent IN lists need the join recheck.
+DataFusion's [Top-K](../../crates/scandal-next-datafusion/src/exec/topk.rs) carries one UInt64. Keep it while the binding suffices. Generalize the projected fields and `fetch_rows` input together. Gather in winner order and fail on a lost winner.
+
+### Ordered keys belong in the scan
+
+Give the scan a complete immutable key vector and ordinals for duplicates. Validate order once or sort. Keep typed buffers. Return matching ordinals alongside the row mask or project keys to recover them.
+For an ascending key list find the first key at least the zone minimum. Reject the zone if no such key exists or it exceeds the inclusive maximum. Pass the overlapping slice to children. Use independent bounds for unordered or overlapping zones.
+On monotone pages gallop past maxima below the next key, or past keys below the next minimum. Double the step then binary search the bracket. Keep ties across pages. Row ends locate rows. Value bounds exclude keys.
+Declare trusted order once at the plan node for each sorted run. Name leading fields, direction, null placement and comparator. Keep zones and page ends on their existing nodes. Bounds work even without order and cannot certify order within a block.
+For compatible order, gallop through sparse decoded keys or merge dense streams. Take every equal row across runs. Check all components after pruning on a prefix. Use ordinary membership if unordered. Disable unsafe proofs on incompatible collation, floats or null semantics.
+Later a codec could declare a pure search from sorted keys and one compressed block to equal row ranges. Declare its inputs and estimated work. An unknown result leaves ordinary tests available. The codec cannot see the query or initiate I/O.
+In the same evidence lattice each Stretch weighs finer bounds, index reads, encoded search and row tests by remaining reads and CPU saved against trips and measured work. Keep ordinary sets for tiny lists with good pruning or cheap dense membership.
+
+A separate sorted driver needs a run iterator and two advancing positions, over blocks and keys. Within one run it can seek across gaps logarithmically, merge in at most K plus visited rows and append one position per hit. Feed completed blocks straight to gather.
+It must handle equal runs, visibility, residuals and payload dependencies. Estimate 800–1,300 lines plus gather. The scan adds an order declaration and one test, 400–700 lines. It can use the same comparisons, paying a mask per stretch and a fresh lower bound when work splits.
+Choose the scan. Fixing the expensive proof also helps unordered scans. Reconsider if a driver that seeks directly to the next matching block still saves substantial traversal CPU against the corrected scan on sparse multi-file runs.
+
+### An index inside a scan
+
+Today [SecondaryIndex](../../crates/scandal/src/plan/evidence.rs) on [Plan::Indexed](../../crates/scandal/src/plan/mod.rs) can return child-local positions. Declare indexed fields, supported comparisons, coverage, version, dependencies, answer type and cost at that node. Allow keys too.
+The core matches a conjunct and prices lookup plus address resolution or key search against scanning current candidates. An external lookup supplies demand. An internal lookup competes with other tests and never creates output multiplicity.
+Resolve either through the same lookup, then intersect root candidates. A complete superset rules out rows outside it. Recheck hits. Exact also proves the conjunct on hits if translation preserves precisely those rows. A nonunique key can lose that guarantee.
+Partial coverage cannot reject elsewhere. Stale or failed optional evidence means unknown. A stale external index must refresh or fail. External supersets must supply a recheck. Always apply deletes and remaining filters in safe error order before returning rows.
+
+### Should random access have a driver?
+
+**Separate driver.** For positions known to be visible it needs only a batch with output slots, a block with waiting (batch, ordinal, lane) triples and a queue of ready blocks. It has no frontier, selectivity model or evidence to weigh.
+Resolve and bucket by column block. Subscribe once, pull missing bytes, decode the union of lanes, scatter and release. Deliver the head when complete. Expect one insertion and one copy per requested value plus ordering distinct ranges.
+Direct byte extents need no scan once visibility is settled. For general plans share traversal of refinements, validity and dictionaries. Hand unresolved visibility and residuals to a scan. Estimate 600–1,000 lines plus shared code.
+
+**Scan.** Sort R admitted positions once with ordinals, pass the distinct union to `Query.rows`. Scatter by `Batch.rows`. O(R log R) comparisons, one map entry per request, a mask per visited span, a lookup per hit and a copy per delivered value.
+This adds an ordinal map and a batch queue, about 300–500 lines. Cursor already walks the plan. A scan per batch could share Slots for bytes but repeats planning. Disjoint masks cannot reuse each other’s partial decodes.
+**Choose bounded unions first.** The Vortex scan already decodes each touched block once. Direct buckets could avoid sorting rows and deliver the first batch sooner. The strongest case is sparse fixed-width vectors.
+For 64 batches native Lance take won locally. At 30 ms the scan won with 5,519 reads against 47,467. [Lance](../../crates/scandal-next-lance/src/full_zip.rs) already knows the stride. Declare row boundaries once. At read time weigh extra bytes against saved requests.
+
+### How much to read ahead
+
+Keep the **request stream** open on one pinned plan. Admit only compatible projections, predicates and bindings into the same scan. Announced batches lend addresses under credit and count as demand. Return credit on release. End input explicitly.
+Seal a union before applying evidence. Later requests can need rows already rejected. An open scan could append independent batches, but needs fresh facts, page coverage and completion for each arrival. That amounts to several scans behind one frontier.
+Start with the oldest batch. Use known block overlaps to weigh saved reads and decoding against extra storage, scatter and delay. Also look ahead when ready queues would empty before refill. Use measured arrival and drain rates. Never wait to fill a window.
+- Copy future lanes into compact outputs when cheaper than retaining whole blocks. Across scans let one Slot serve identical reads, opens or decodes. Keep the format-declared scope alive through its last announced user. Never read to fill a cache.
+- A full block serves subsets. A masked result serves only covered lanes. New lanes after a take need a new result. Never widen claimed work. Drop a block at its last user. Evict reproducible, unpinned work under pressure and reissue later.
+- Deliver by batch then input ordinal. Send every hit in root order to each duplicate ordinal. Empty ranges and a miss bit distinguish absent, deleted or filtered rows from null values. SQL semi deduplicates by row. Anti needs a complete build and null rules.
+- Charge announced inputs, maps, masks, scratch, backing buffers and queued or exported results to the host bank. Reserve dependencies and output for the oldest batch before admitting more. Split batches, stream fanout in order or reject an indivisible item over the cap.
+- Cancel by detaching a batch and skipping its place in delivery order. Drop wants with no users. Finish or return in-flight reads. Keep charges through the last alias. Tag completions by generation so late results cannot reach a reused batch number.
+
+### Shared implementation and host contract
+
+**Shared library.** All drivers use one description of the file. Share Plan, typed cells, refinements, ends, address mapping, decode recipes, selection, gather, the memory bank, link estimate, keyed Slots and the read service including wakes, errors and cancellation.
+`scandal-next-core` already has Memory, Charge, Slot, Ask and Link. [Scope](../../crates/scandal-next/src/lattice/device/scope.rs) and [Wants and Flight](../../crates/scandal-next/src/lattice/device/io.rs) still name scan operations and Device.
+A second engine would extract input resolution and decode from [pages](../../crates/scandal-next/src/lattice/cursor/pages.rs), joining, credit and landing from Device. Replace rank cutoffs and `Resume<Op>` there with subscriber liveness, priority and wake. Estimate 500–900 lines moved or changed.
+Formats declare idempotency keys and scopes. Within a binding, key bytes by named object revision and range. Key values by recipe and version, inputs, type, coordinates, selection and applied visibility. Without stable identity share only in the declaring plan.
+Lend resident bytes through a nonblocking host lookup like `Config.resident`. Hold their backing charge. Today's scan-local cell identity alone cannot connect independent opens.
+
+**Conventions only.** Each driver decides when work is ready and how to queue it and deliver results. Hosts poll for work and supply storage, clock, memory limits and workers. Scandal spawns nothing. Keep roles steady and adjust from queue lengths and drain rates.
+`more_reads` gives Scandal's count within host limits. A host calls `next_read` when ready to start. Only then drop unwanted spans, join neighbours and charge the whole read including gaps. No outbox. Fetch ahead if needed. Decode projections only when the segment is decided.
+Arm wakes before checking for work. Wake on completion, release and cancellation. Retry returned reads still needed. Required errors end dependent work and wake its waiters. Share only successes. No global lock.
+
+### Build order and test
+
+1. Add the bounded queue, unions and gather for root offsets and existing equality. Then add sorted bounds and merge within a block. Estimate 700–1,200 production lines for both callers, excluding tests. Measure exposing exact fixed-width cuts next.
+2. Add typed address fields and resolution with a real second owner (250–450 lines plus host bindings). Add priced internal indexes with the first useful provider (300–500). Share Slots across unions only if repeats remain expensive.
+3. Leave out persistent caches, hints, vector search, SQL nested loops, streaming anti, merging sorted inputs and new encodings. Keep gallop kernels pure. Require a measured saving before adding encoded search.
+
+Use one generator for files, permutations, requests, updates and poll schedules. Compare every result with a visible full scan joined to the original ordinals. Vary duplicate boundaries, missing and null keys, composite order, deletes, residuals, compaction and lying hints.
+Include overlapping pages, stale and partial indexes, out-of-order completions, cancellation during shared reads, errors and tight credit. Assert progress, exact charge release and one maker per live key. Model the last subscriber racing a landing in Loom.
+
+**The strongest objection is latency.** A union scan may plan a whole file and hold many results before one sparse batch can leave. Race it against direct buckets on a full epoch with identical row cuts, recipes, host and memory limits. Delay announcements and stall delivery.
+Measure first batch, tail stalls, rows/s, bytes, reads, decode calls, CPU and peak credit. Switch if direct buckets consistently feed the consumer faster or meet a latency or memory bound the scan misses at equal physical work.
+
+## Earlier SQL and library evidence
+
+Earlier fixtures and results in `/mnt/nvme/sn/bench/probes`. Ohm release, LTO off, 16 codegen units. The 30 ms simulator ran at 100 MiB/s. One exposed round cost 3.15 MB.
+DataFusion (DF) at 74649608d used Cursor with eight workers unless marked. Local reads and CPU through collection are medians of three after warm-up. Remote includes open, one sample after warm-up.
+DuckDB used the joined14 Ohm Cursor binary and adapter counters. The SQL oracle used DuckDB CLI 1.5.2.
 
 ### Top-N
 
-Zero-based ClickBench as in [rowfetch](rounds/rowfetch.md), 10M hits, 105 columns, Parquet. Q23 filters URL and sorts by EventTime then WatchID.
-DF with just the rewrite disabled vs enabled (`wide`, same answers) at ten winners reads 434.19 → 223.61 MB and uses 3.40 → 1.72 CPU s.
-With only RegionID deferred, forcing the rewrite reads 150.42 → 149.17 MB, less than one remote round saved. Keys alone read 148.99 MB.
+[ClickBench Q23](rounds/rowfetch.md), zero-based, filters URL and sorts by EventTime then WatchID. DF on 10M hits, 105 columns, Parquet, ten winners, same answers with the rewrite disabled and enabled.
+The wide query falls from 434.19 to 223.61 MB and 3.40 to 1.72 CPU s. Deferring just RegionID saves 1.25 of 150.42 MB, less than a remote round.
 At k=1,024 all 646 matches return. Reads rise 864.59 → 984.71 MB and CPU 6.43 → 7.12 s. At 8,192 the default skips the rewrite. Forcing it costs the same extra 120 MB.
-Without the filter, ordering by WatchID cuts reads from 699 to 162 MB at ten. At 1,024 and 8,192 every group is hit. Both paths read 904 MB, though sorting narrow saves 0.59 and 0.69 CPU s respectively.
 There is no offset index here. Excluding URL and the two sort keys leaves 665 MB. Ten winners need 64 MB in 8 groups and 646 need 629 MB in 77. DF retains two keys and fetches 103 columns, including URL again.
 At 30 ms, Q23 falls from 410 GETs / 455 MB to 217 / 225. Narrow saves only 1.42 MB. Four shards (`multiscan`) fall from 313 / 631 to 143 / 255, including 16.4 MB of overlapping ranges.
-
 DF's shared `TopKRule<NextExec>` rewrites eligible sorts with a positive fetch through 1,024 and at least four deferred columns. DuckDB v2 owns the row-ID semi join, default `late_materialization_max_rows=50`.
 DuckDB (`duckpair`, threshold 0 vs 50, same connection, three alternating pairs) Q23 falls 414 → 218 MB and 3.37 → 1.85 CPU s. Deferring just RegionID increases reads from 130 to 152 MB and CPU from 1.10 to 1.23 s. DuckDB checks across settings covered row counts only.
-At k=50 DuckDB still cuts reads from 537 to 468 MB. At 51, one scan reads 538 MB. At 1,024 it reads 862 MB (`duck14`).
-Q24–26 need SearchPhrase already. One pass reads 8.23/24.48/8.23 MB in DF, 7.25/23.51/7.25 in DuckDB. The harness breaks Q24 ties like Q26.
 
 Both gates are fixed. The lattice prices optional work inside a scan. DF should compare measured widths, expected distinct winning blocks, early pruning, decode and sort work against planning, gather and exposed reads.
-
-`NextExec::fetch_rows` binds and starts again over the same table, pinned objects and first footer. DuckDB `Bound::start` shares the bound snapshot, root and resident statistics.
-Both plan selected work again. `Directory::from_first` makes file zero ready. Other visited files can need footers again. The overlap count includes payload too. Neither inherits the first scan's byte and decode slots.
+DF starts again on the same table, pinned objects and first footer. DuckDB keeps the snapshot, root and statistics. Both plan again and can reread other footers. Neither inherits byte and decode slots.
 
 ### What remains after live join filters
 
-TPC-H SF1 Parquet, eight workers. `join.csv` counts rows presented for payload decode and returned array nbytes including retained backing. `oracle.sql` counts distinct source rows surviving all joins and residuals before grouping.
-`pages.out` intersects those positions with actual page boundaries, charging dictionaries in touched chunks, whole unindexed chunks and no gaps or index reads. The last column measures the existing position scan.
-`position.csv` measures one-worker Cursor reads, array bytes and process CPU after opening the footer. I verified the position sets. No join, Arrow gather or reordering is charged here.
-Logical MB use 16 bytes per decimal, four per date and string contents only. P = price and discount. Each row counts the indicated payload only.
-
-| Query and payload | Rows decoded → needed | Array MB now | Survivor logical MB | Chunk MB full → page estimate | Position scan MB read / array MB / CPU ms |
-|---|---:|---:|---:|---:|---:|
-| T3 P | 30,519 → same | 44.93 | 0.977 | 34.23 → 34.23 | 34.23 / 44.93 / 138 |
-| T5 P | 910,519 → 7,243 | 51.97 | 0.232 | 34.23 → 34.23 | 34.23 / 44.75 / 148 |
-| T7 P | 452,133 → 5,924 | 48.31 | 0.190 | 34.23 → 34.23 | 34.23 / 44.74 / 139 |
-| T8 P | 13,389 → 2,603 | 44.80 | 0.083 | 34.23 → 34.23 | 34.23 / 44.71 / 137 |
-| T9 P and quantity | 319,404 → same | 48.54 | 15.33 | 38.77 → 38.77 | 38.77 / 48.54 / 184 |
-| T10 five customer fields | 150,000 → 37,967 | 34.32 | 5.56 | 8.45 → 8.45 | 8.42 / 28.92 / 75 |
-| T12 priority | 29,099 → same | 0.12 | 0.245 | 0.51 → 0.51 | 0.51 / 0.12 / 7 |
-| T17 price | 6,088 → 587 | 44.71 | 0.009 | 31.59 → 30.10 | 31.55 / 44.69 / 111 |
-| T18 order date and price | 57 → same | 12.10 | 0.001 | 11.21 → 8.77 | 9.24 / 12.10 / 32 |
-| T18 customer name | 150,000 → 57 | 6.00 | 0.001 | 0.21 → 0.21 | 0.21 / 4.50 / 7 |
-| T19 P | 323 → 121 | 44.69 | 0.004 | 34.23 → 22.55 | 30.95 / 41.03 / 108 |
-| Brand × supplier nation star, comment and price | 9,760 → same | 254.21 | 0.415 | 86.47 → 86.47 | 104.59 / 254.21 / 480 |
-
-Array bytes can include a large dictionary for a handful of codes. The logical delta overstates recoverable work. The star already selects exactly the right fact rows.
-`pair.csv` uses joined14/styled and removes payload entirely, including downstream arithmetic or grouping. T5/9/10/17/18 and star save 209/141/128/158/114/592 process ms (T18 removes name only).
-That optimistic budget must still pay for decode, expressions, position transport and gather. Compare the scale of the isolated scan above. These separate runs cannot measure a net speedup.
-At 30 ms the complete T5/10/17/19/star plans read 73.87/66.07/92.80/69.31/124.72 MB. T17 still needs quantity before the residual. T19 saves about 3.29 MB with today's position scan against full chunks, barely one round.
-
-The star's 9,760 scattered positions cost 86–108 MB across repeated runs, including variable gap reads. `shapes.out` puts the same number at the file start, five reads / 0.77 MB / 5 CPU ms. This bounds the effect of locality.
-T10 could carry the unique customer identity through grouping and fetch after LIMIT 20 if dependencies are proved. T2/15/20/21 have only 10k suppliers in one group. The 43 ClickBench queries have no joins.
-Target wide build dimensions or wide facts when residuals invisible to live filters leave clustered survivors. Skip narrow facts and cases already reduced to the exact matches.
-
-DF would need a physical rewrite retaining snapshot positions through repartition, joins, null extension and fanout. DuckDB's extension exposes `file_row_number` and consumes pushed filters. It cannot rewrite the join tree or request a nested loop.
+TPC-H SF1 Parquet. Compare payload decode rows (`join.csv`) with distinct final survivors (`oracle.sql`), estimated touched pages plus dictionaries and unindexed chunks (`pages.out`) and one-worker position reads after open (`position.csv`).
+T5 needed only 7,243 of 910,519 price and discount rows yet touched all 34.23 MB. T7 and T8 also needed all those bytes. T18's 57 orders still cost 9.24 of 11.21 MB.
+T17 needed 587 of 6,088 prices. We estimated 30.10 of 31.59 MB and read 31.55 MB. T19 estimated 22.55 of 34.23 MB and read 30.95 MB.
+The star join already selects exactly the right fact rows. The 9,760 survivors need all 636 comment and price pages, 86.47 MB before gaps.
+The same count at the file start takes five reads, 0.77 MB and 5 CPU ms. Scattered it costs 86–108 MB and one measured pass took 480 CPU ms.
+Removing the whole star payload saves at most 592 CPU ms (`pair.csv`) before transport and gather. DF would need identity through repartition, null extension and fanout. DuckDB’s extension cannot rewrite the join tree.
 
 ### Semi and anti
 
@@ -80,70 +173,18 @@ The same SQL returned matching results in each arm. Each cell gives **local MB /
 | Anti Parquet | 41.72 / 322 · 99 / 41.72 | 32.56 / 198 · 62 / 32.63 | 41.29 / 367 · 100 / 41.29 |
 | Anti Vortex | 28.44 / 179 · 41 / 28.64 | 19.64 / 78 · 18 / 19.83 | 28.44 / 180 · 22 / 28.44 |
 
-Disabling DF's live join filter raises Cursor Parquet semi to 41.29 MB and 372 CPU ms. Clustered order makes zone bounds useful without a sort declaration. Page ends locate rows. Key bounds exclude pages.
-Holding the match count at 73 in `contrast`, unordered part keys cost 43.58 MB vs 4.48 by order key (49.81 vs 6.64 at 30 ms). Key widths and distributions also differ.
+Disabling DF's live join filter raises Cursor Parquet semi to 41.29 MB and 372 CPU ms. Zone bounds help even without a sort declaration.
 **Investigate Vortex scan pruning first.** Cursor decoded 46 key blocks remotely vs nine locally. Even a static list (`vlist`) reads all 46. Both old plans read the same number of bytes, so the sorted operator cannot explain the gap.
 
 Anti projects COUNT and SUM(price). NOT EXISTS agrees with NOT IN here. Positive advice would drop the rows anti must keep. Exact exclusion can pass disjoint groups without decoding unprojected keys (8.02 of 9.60 MB), then test overlaps. All 31.59 MB of price remains.
-Literal `NOT IN` already gets Cursor to 33.27 MB locally and remotely. A complete exclusion set recovers most of the saving without probing in order.
+Literal `NOT IN` gets Cursor to 33.27 MB locally and remotely. The old DF rule needs one equijoin on an ordered scan with no residual. TPC-H often needs other keys or filters.
 
-The old rule needs a direct unfiltered scan with a declared leading order and a supported single equijoin without residuals. Its DF exec collects and sorts the build. T4/16/20/21/22 have filters, other keys or residuals. T18's semi on order key already selects just 57 orders.
-Live Bloom tests differ from stored filters. `Condition::compile` excludes advice from stored membership probes. Static exact lists may qualify. The old `runtime_bloom` rule matches enumerable predicates to a compatible index. These Parquet keys have no stored Bloom. A negative proves absence. A positive needs verification.
+### Small repeated requests
 
-### Library batches and index nested loops
-
-The `probe_bench` fixture has 6M sorted, unique synthetic keys. One driver projects key, ship date and discount. `waves.rs` calls current RandomProbe, verifies positions and values in warm-up, then starts a fresh handle. Cold means an empty application cache. OS pages may be warm.
-`same.sql` gives Cursor the identical first one or 32 keys as a live semi join or literal list. Single worker. The 32 keys are distinct. Both controls select the same three fields.
-Cursor including open, one / 32 keys, local 6 / 138 reads, 0.36 / 2.80 MB, 9 / 66 CPU ms. At 30 ms 6 / 99 GETs, 0.36 / 5.76 MB. Different coalescing, same results.
-At eight workers, 32 keys in eight clusters vs spread across 32 groups cost 1.60 vs 4.91 MB and 41 vs 134 CPU ms. At 30 ms they cost 29 GETs / 2.41 MB vs 136 / 9.46 (`keys`, `ckeys`).
-Old sorted-primary lookup after a 0.52 MB open reads 17.55 / 17.62 MB locally and remotely, 63 / 82 GETs, about 250 local CPU ms for either. The whole compressed key column is 17.55 MB.
-Back on SF1, a scalar miss reads 0.30 MB and a four-row hit 0.74 MB in Cursor (`select`).
-
-Ten waves truncate the bench's shuffled Zipf requests to 32. Both old arms hold metadata open. Adding 6 MiB data + 2 MiB pinned cuts local reads from 117.0 to 64.6 MB. CPU stays near 1.8 s.
-At 30 ms, 751 → 581 GETs, 117.0 → 64.7 MB. Vortex fares better, 283 → 112 GETs, 2.36 → 0.69 MB. Repeating the identical 32 on Parquet still leaves 377 GETs in the seven warm waves (excluding 1, 4 and 8).
-At 24 + 2 MiB those repeats need zero GETs after the first, yet the seven still take 1.15 local CPU s. Repeated key evaluation still costs CPU. No new-engine cache speedup is assumed.
-
-Neither suite needs repeated dependent batches. The three compressed Parquet columns total 17.80 MB. Two uncached distributed remote batches would transfer more. For a small complete build, send one set. For multiple batches compare incremental misses, round trips and CPU with a single scan.
-DF would need a physical join handling outer batches, fanout and nulls, locality estimates and spill or hash fallback before output. A library with an existing index can already supply positions.
-
-### Fetch by position
-
-One or 32 known positions in the same Parquet file via Cursor `Query.rows` take 6 / 114 reads, 0.13 / 2.73 MB, 2 / 33 CPU ms after a 65,536-byte open. Repeats read the same bytes. The first 1,000 requests have 992 distinct positions, 212 reads / 5.57 MB each run.
-Old position API at 30 ms takes 2 / 53 GETs, 0.15 / 2.73 MB after open. Use positions directly when an index or previous scan already paid to find them.
-`wavepos` uses 1,000 positions per wave from 56 hot blocks with bursts on waves four and eight. Compare the same layout with the same open excluded. Warm means the seven other waves after the first.
-Parquet local warm reads fall 407 → 14, 11.02 → 0.19 MB. At 30 ms 400 → 14, 10.27 → 0.19 MB. Only four warm waves avoid the round entirely. All ten fall from 755 GETs / 27.74 MB to 354 / 13.89.
-Vortex remote warm reads fall 319 → 2, six read-free waves. Repeated retrieval can exploit this. One-off SQL scans have no such guaranteed reuse.
-
-[Lance sparse take](../performance/lance-v2.md) used 977 sorted distinct offsets in 1M, three fields. One file, eight cores, warm old `Plan::selected` scan 12.84 MB vs native take 8.64 MB. Known fragment addresses exclude translation.
-That test covers neither vector search nor this cache. After nearest-neighbor search, 100 × 256 float32 values are 0.102 MB vs 1,024 MB for 1M vectors before framing. One independent read per result could add 100 requests. Cold remote payloads add at least one dependent round.
-[Lance](rounds/lance.md) fixed full-zip offsets or indexed mini-blocks decide actual bytes. Translate ordinal/stable ID to visible fragment and physical offset in the pinned manifest before assigning root positions. No vector run here.
-
-### Reading the published controls
-
-The [19× headline](../BENCHMARKS.md) compares with a full scan (`drivers_bench`). Both it and `probe_bench` cluster 600 hits in six bursts plus misses. That explains 727/733 skipped. 99.2% concerns key blocks alone, even for anti.
-The older 9.87×/8.34× semi figures cannot predict a gain over live filtering. [Refreshed counts](../benchmarks-data.js) show default vs rules 5.5/5.5 MiB Parquet and 5.2/5.2 Vortex. The optimizer bench declares order on both sides of the comparison.
-Full scan ×10 extrapolates a scan including open against ten probes excluding open. [Flagships](../performance/flagships.md)'s 3.8× changes sequential to random layout too. Compare 353 → 13 warm GETs on the same layout.
-
-## Design
-
-**One scan per complete batch.** Add a host library handle with a batch call taking positions or typed keys and returning a stream of hits. It holds the host's pinned snapshot, resolved root, projection and budget. Each scan owns its Cursor, Stretch, Slot waiters, evidence generations and cancellation.
-- The host accepts more input as credit returns. Positions seed `Query.rows`. Distinct keys form a bound exact equality/IN filter on candidate root rows. Project key as needed and use `Batch.rows`. Recheck inexact index hits and visibility.
-- Never widen a live set. Later arrivals may need a discarded row. Finish each batch independently. SQL semi needs a complete set or deduplication by source row across batches. Anti needs the complete set before emitting unmatched rows.
-- Keep input ordinals per distinct request. Scatter each hit to every requesting ordinal, preserving duplicate file rows in position order. Emit compact (ordinal, position, value) batches and a final miss bitmap, or restore input order with offsets. A nullable hit differs from a miss.
-- Missing winner positions fail Top-N. Deleted or absent service keys miss. SQL owns null extension, NaN/collation and residuals. A build null can suppress unmatched NOT IN rows. Aggregation and unnest lose one-to-one root identity.
-- Let the host retain completed spans under a byte limit and lend hits through nonblocking `Config.resident`. No new scan entry point. Use revision, object and byte interval within an authorized snapshot. File numbers and directory addresses are local. Never reuse them as durable IDs.
-- Keep the format-declared cell and scope for reusable metadata. Drop by scope. Key decode work by recipe, inputs, type, selection and visibility. Reuse only immutable successes with stable identity. Drop scope on snapshot change. No optional read to fill a cache and no wait on an abandoned scan.
-- Charge requests, ordinal map, slots, retained backing and queued results against the shared bank and host credits. Evict idle entries before admission, release exports on host drop, stream or spill fanout, throttle input on exhaustion. Reserve progress for one head batch, split or reject requests that cannot fit.
-- Scandal limits outstanding reads and sizes work from queues and drain speeds. Host workers pull `next_read` when ready. Trim, join and charge then. Bytes may run ahead. Projection decode waits for covering evidence. The host owns files, threads and runtime. No global lock.
-- **Formats need nothing for this.** One lattice prices zones, dictionaries and membership against the remaining reads and CPU. Demand finer page bounds or exact decode only as needed. Later, declare validated order per run with comparator and null placement. Min/max alone cannot certify internal order.
-- Only if profiling justifies it, expose a synchronous lower/upper bound on an already supplied compressed block as optional evidence. Include equal ranges across boundaries, price against ordinary decode, fall back on unsupported encodings. No format sees a query or schedules reads.
-- This cannot manufacture an index on unordered data. Streaming anti over an ordered build needs certified progress past equal keys and an end signal. Keep that outside the initial API.
-
-Estimate excluding tests, 300–500 lines for the host batch map and gather, 300–600 for scoped retention and accounting, 150–250 for FFI. About 750–1,350 total for the library path.
-Reuse the concepts of RandomProbeBatch request indices, row addresses, cache keys and the existing Top-K gather. The old `scandal_probe_row_ids` C API takes global IDs and returns Arrow only. Add ordinal/miss output separately.
-Leave the two probe drivers, build coordination, projection scheduler and private cache behind. Later allow 300–500 for DF exact anti binding and 150–300 per proven compressed search kernel, against roughly 9,700 old lines.
-
-## Open questions for the owner
-
-1. Which repeated caller should set the first contract, a position-returning ANN index or key-value clients needing ordered results, misses and fanout?
-2. Is there a workload with frequent direct anti joins or a trusted ordered index that would put either ahead of ordinary scan improvements?
+`waves.rs` used 6M sorted unique keys. One worker projected key, ship date and discount. `same.sql` gave Cursor the identical one or 32 keys.
+Cursor including open took 6 / 138 local reads, 0.36 / 2.80 MB and 9 / 66 CPU ms. At 30 ms it took 6 / 99 GETs and 0.36 / 5.76 MB.
+After a 0.52 MB open RandomProbe by sorted primary key read 17.55 / 17.62 MB, about the entire key column, for either batch size.
+Ten Zipf waves of 32 on Parquet fell from 117.0 to 64.6 MB with a 6 + 2 MiB cache. CPU stayed near 1.8 s. With identical repeats and 24 + 2 MiB, seven warm waves took zero GETs but 1.15 local CPU s.
+One or 32 positions via Cursor took 6 / 114 reads, 0.13 / 2.73 MB and 2 / 33 CPU ms after open. Repeats read the same bytes.
+`wavepos` asked for 1,000 positions per wave from 56 hot blocks with bursts in waves four and eight. At 30 ms cache cut seven warm waves from 400 to 14 GETs on Parquet and 319 to two on Vortex.
+The [19× headline](../BENCHMARKS.md) compares six bursts plus misses with a full scan. Its 727/733 skipped counts key blocks. [Refreshed semi counts](../benchmarks-data.js) show 5.5/5.5 MiB Parquet and 5.2/5.2 Vortex.

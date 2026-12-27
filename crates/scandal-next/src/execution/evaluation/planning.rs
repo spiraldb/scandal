@@ -1,5 +1,5 @@
 //! A planning cursor installs facts only for a claimed stretch or the
-//! neighbour sharing a test page. Delivery may slice the resulting array.
+//! neighbour sharing a test page.
 use super::*;
 use vortex_array::{
     IntoArray,
@@ -29,77 +29,6 @@ impl Program {
             .map(|&end| std::mem::replace(&mut start, end)..end)
             .filter(|r| !r.is_empty())
             .collect()
-    }
-
-    /// The most rows rejected for the time it takes, reading and opening what is missing included.
-    /// What has not been measured yet counts nothing, so that it soon is.
-    pub(super) fn choose_test(
-        &self,
-        strip: &Decision,
-        state: &Facts,
-        cols: &[Column],
-        near: impl Fn(&ConditionId) -> bool,
-        read: impl Fn(usize, usize) -> f64,
-    ) -> usize {
-        if state.1.len() == 1 {
-            return 0;
-        }
-        let rates = self.rates.load();
-        let rows = state.0.len() as f64;
-        let price = |id| {
-            let (mut fixed, mut unit) = rates.recipe(Goal::Test(id)).unwrap_or_default();
-            for &col in &self.query.conditions.get(id).input.columns {
-                let column = &cols[col];
-                let missing =
-                    covering(column, &strip.rows).filter(|&j| column.2[j].get().is_none());
-                let (setup, open) = rates.recipe(Goal::Open(column.0)).unwrap_or_default();
-                let mut opens = false;
-                for j in missing {
-                    fixed += setup + read(col, j);
-                    opens = true;
-                }
-                if opens {
-                    unit += open;
-                }
-            }
-            fixed + unit * rows
-        };
-        // The first cut gives up dense input. Unless it empties the
-        // stretch, the remaining pages still have to be opened and tested.
-        let dense = state.0.len() == strip.rows.end - strip.rows.start;
-        let total = if dense {
-            state.1.iter().copied().map(price).sum::<f64>()
-        } else {
-            0.
-        };
-        let benefit = |id| {
-            let (_, cut, empty) = rates.filter(Goal::Test(id), 0);
-            let own = price(id);
-            let rest = (total - own).max(0.) * (1. - empty.unwrap_or_default());
-            cut / (own + rest).max(f64::EPSILON)
-        };
-        // A test that can fail sees only what every test before it has kept.
-        let legal = |id: ConditionId| {
-            let earlier = self.query.conditions.get(id).must_follow();
-            !state.1.iter().any(|other| earlier.contains(&other.0))
-        };
-        // Use what is here first. A cold exact hint would fetch the
-        // projected keys before a required filter could spare them.
-        // Its maps still compete with every other proof.
-        let priority = |id: &ConditionId| (near(id), !self.query.conditions.get(*id).is_advice());
-        state
-            .1
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, id)| legal(**id))
-            .max_by(|(_, a), (_, b)| {
-                priority(a)
-                    .cmp(&priority(b))
-                    .then(benefit(**a).total_cmp(&benefit(**b)))
-            })
-            .expect("pending test")
-            .0
     }
 
     pub(super) fn publish_samples(&self, samples: &mut Vec<(Goal, u64, u64, u64)>) {
@@ -136,14 +65,14 @@ pub(super) fn selected(
     span: &Range<u64>,
     rows: &RowSet,
 ) -> VortexResult<ArrayRef> {
-    select(column, span, rows, |_| {})
+    select(column, span, rows, |_, _| {})
 }
 
-pub(super) fn select(
-    column: &Column,
+pub(super) fn select<'a>(
+    column: &'a Column,
     span: &Range<u64>,
     rows: &RowSet,
-    mut keep: impl FnMut(&[scheduler::Backing]),
+    mut keep: impl FnMut(&[scheduler::Backing], Option<&'a Decoded>),
 ) -> VortexResult<ArrayRef> {
     let mut parts = vec![];
     for i in covering(column, span) {
@@ -152,29 +81,33 @@ pub(super) fn select(
         if wanted.is_empty() {
             continue;
         }
-        let (under, array) = {
-            let value = page.get().unwrap().lock();
-            let (rows, array, _, held) = value.as_ref().unwrap();
-            keep(held);
-            (rows.clone(), array.clone())
-        };
-        if wanted == under {
-            parts.push(array);
-            continue;
-        }
         let bounds = span.start.max(page.rows.start)..span.end.min(page.rows.end);
-        let ranks = under.ranks();
+        let slot = page.get().unwrap();
+        let (under, array, take) = {
+            let mut value = slot.lock();
+            let PageData { rows: under, array, held, ranks, .. } = value.as_mut().unwrap();
+            if wanted == *under {
+                keep(held, None);
+                parts.push(array.clone());
+                continue;
+            }
+            keep(held, Some(slot));
+            let ranks = ranks.get_or_insert_with(|| Box::new(under.ranks()));
+            let take = ranks.before(bounds.start) as usize..ranks.before(bounds.end) as usize;
+            (under.clone(), array.clone(), take)
+        };
         scheduler::records::add(&column.3, 3, 1);
         // Keep the dictionary visible to consumers of a row piece.
         // A slice around it would make them gather every entry first.
         let dict = array.as_opt::<Dict>();
         let codes = dict.as_ref().map_or(&array, |d| d.codes());
-        let part =
-            codes.slice(ranks.before(bounds.start) as usize..ranks.before(bounds.end) as usize)?;
-        let local = under.intersect(&RowSet::from_range(bounds));
-        let part = if wanted == local {
+        let part = codes.slice(take)?;
+        // Every wanted row is present. A matching count proves this
+        // slice already contains just those rows, even for a sparse page.
+        let part = if part.len() as u64 == wanted.len() {
             part
         } else {
+            let local = under.intersect(&RowSet::from_range(bounds));
             scheduler::records::add(&column.3, 4, 1);
             part.filter(local.subset_positional_mask(&wanted))?
         };

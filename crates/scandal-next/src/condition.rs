@@ -1,5 +1,7 @@
 //! Exact conjuncts and their conservative evaluation over possible values.
 mod domain;
+mod keys;
+pub(crate) use keys::Search;
 mod truth;
 mod zones;
 
@@ -100,7 +102,7 @@ pub struct Condition {
     /// Instead of an expression, the rows that an UNNEST puts anything out for.
     expands: Option<Box<ScanProgram>>,
     /// Proofs for the latest generation seen.
-    membership: Option<MembershipClause>,
+    membership: OnceLock<Option<MembershipClause>>,
     proofs: Mutex<Arc<Proofs>>,
 }
 
@@ -110,6 +112,7 @@ struct Proofs {
     expr: BoundExpression,
     /// Whether advice has a value for each of its bounds, says something with them and cannot fail.
     is_usable: bool,
+    sets: Vec<keys::Keys>,
     nulls: SmallVec<[OnceLock<Option<bool>>; 1]>,
 }
 
@@ -249,20 +252,12 @@ impl Condition {
         let input = schema.input(&fields, &expr)?;
         let fallible = !is_advice && may_fail(&expr);
         let proofs = Proofs::compile(&expr, is_advice, generation, &fields);
-        let membership =
-            if !is_advice && !fallible && fields.len() == 1 && fields[0].path.len() == 1 {
-                MembershipClause::extract_all(&expr)
-                    .into_iter()
-                    .find(|c| c.column == fields[0].path[0])
-            } else {
-                None
-            };
         Ok(Self {
             id,
             expr,
             input,
             fields,
-            membership,
+            membership: OnceLock::new(),
             fallible,
             is_advice,
             updates,
@@ -272,7 +267,20 @@ impl Condition {
     }
 
     pub(crate) fn membership(&self) -> Option<&MembershipClause> {
-        self.membership.as_ref()
+        if self.is_advice
+            || self.fallible
+            || self.fields.len() != 1
+            || self.fields[0].path.len() != 1
+        {
+            return None;
+        }
+        self.membership
+            .get_or_init(|| {
+                MembershipClause::extract_all(&self.expr)
+                    .into_iter()
+                    .find(|c| c.column == self.fields[0].path[0])
+            })
+            .as_ref()
     }
 
     pub fn id(&self) -> ConditionId {
@@ -407,10 +415,10 @@ impl Condition {
         if self.fallible || self.expands.is_some() || !p.is_usable {
             return Ok(Conclusion::default());
         }
-        if let Some(clause) = self.membership()
+        if let [field] = &self.fields[..]
             && facts
-                .indexes(&self.fields[0].path, &rows)
-                .any(|index| index.excludes(clause))
+                .indexes(&field.path, &rows)
+                .any(|index| self.membership().is_some_and(|c| index.excludes(c)))
         {
             return Ok(Conclusion {
                 reject: RowSet::from_range(rows),
@@ -462,7 +470,7 @@ impl Condition {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Truth> {
         let [d] = inputs else {
-            return Ok(self.truth(&p.expr, inputs, None).0);
+            return Ok(self.truth(p, &p.expr, inputs, None).0);
         };
         // For a single input, all mentions see the same validity. In
         // particular, x IS NULL OR x >= n passes under a lower bound of n.
@@ -471,7 +479,7 @@ impl Condition {
         let values = if kinds == NULL {
             Truth::EMPTY
         } else {
-            self.truth(&p.expr, std::slice::from_ref(d), None).0
+            self.truth(p, &p.expr, std::slice::from_ref(d), None).0
         };
         let nulls = |d: &mut Domain, ctx: &mut ExecutionCtx| {
             if kinds & NULL == 0 {
@@ -486,7 +494,7 @@ impl Condition {
                 });
             }
             let kinds = std::mem::replace(&mut d.kinds, NULL);
-            let result = self.truth(&p.expr, std::slice::from_ref(d), None).0;
+            let result = self.truth(p, &p.expr, std::slice::from_ref(d), None).0;
             d.kinds = kinds;
             result
         };
@@ -568,8 +576,11 @@ impl Proofs {
     ) -> Self {
         let has_values = has_values(expr);
         let expr = ScanProgram::snapshot_dynamic_expr(expr);
+        let mut sets = vec![];
+        keys::Keys::collect(&expr, &mut sets);
         Self {
             generation,
+            sets,
             nulls: fields
                 .first()
                 .into_iter()

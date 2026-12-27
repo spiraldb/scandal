@@ -1,0 +1,701 @@
+use super::*;
+use crate::plan::{Cell, Children, ColumnPlan, Step};
+use std::sync::atomic::AtomicUsize;
+use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray, struct_::StructArrayExt};
+use vortex_array::dtype::{Nullability::NonNullable, PType, StructFields};
+use vortex_array::IntoArray;
+use vortex_array::arrays::{FixedSizeListArray, fixed_size_list::FixedSizeListArraySlotsExt};
+use vortex_session::VortexSession;
+
+fn fixture(limit: usize) -> (Arc<Gather>, Arc<AtomicUsize>) {
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let schema = DType::Struct(StructFields::new(["n"].into(), vec![dtype.clone()]), NonNullable);
+    let pages = (0..4).map(|i| Arc::new(ColumnPlan::array(
+        3, dtype.clone(), Span { object: 0, offset: i * 1_000_000, len: 3 },
+        |bytes| Ok(PrimitiveArray::from_iter(bytes.iter().copied().map(i64::from)).into_array()),
+    ))).collect();
+    let col = ColumnPlan::concat(dtype, pages).unwrap();
+    let plan = Plan::group(12, schema, Children::resident(vec![Arc::new(col)])).unwrap();
+    let calls = Arc::new(AtomicUsize::default());
+    static SESSION: std::sync::LazyLock<VortexSession> =
+        std::sync::LazyLock::new(scandal::session::new_scan_session);
+    let mut config = Config::new(SESSION.clone());
+    config.memory = limit;
+    let bell = calls.clone();
+    config.notify = Arc::new(move || { bell.fetch_add(1, Relaxed); });
+    config.reader = config.notify.clone();
+    (Gather::open(Arc::new(plan), vec![0], config).unwrap(), calls)
+}
+
+fn land(read: Read) {
+    let r = read.span().offset / 1_000_000 * 3;
+    read.complete(1, Ok(vec![r as u8, r as u8 + 1, r as u8 + 2].into()))
+}
+
+fn values(batch: &Delivery, g: &Gather) -> Vec<i64> {
+    let ctx = &mut g.ctx.clone();
+    batch.array.clone().execute::<StructArray>(ctx).unwrap()
+        .unmasked_field(0).clone().execute::<PrimitiveArray>(ctx).unwrap()
+        .as_slice::<i64>().to_vec()
+}
+
+#[test]
+fn overlapping_batches_reverse_landings_and_cancel() {
+    let (g, bell) = fixture(1 << 20);
+    g.announce(7, Arc::from([2, 8])).unwrap();
+    g.announce(3, Arc::from([5, 1, 5, 6, 0])).unwrap();
+    g.announce(2, Arc::from([0, 8, 1])).unwrap();
+    g.announce(1, Arc::from([10])).unwrap();
+    while g.turn().unwrap() {}
+    g.cancel(1);
+    let mut reads = Vec::from_iter(std::iter::from_fn(|| g.next_read(0)));
+    assert_eq!(reads.len(), 3);
+    g.cancel(7);
+    g.end();
+    let previous = bell.load(Relaxed);
+    land(reads.pop().unwrap());
+    assert!(previous < bell.load(Relaxed));
+    while g.turn().unwrap() {}
+    assert!(g.pop().unwrap().is_pending());
+    while let Some(read) = reads.pop() { land(read) }
+    while g.turn().unwrap() {}
+    for (id, want) in [(3, vec![5, 1, 5, 6, 0]), (2, vec![0, 8, 1])] {
+        let Poll::Ready(Some(got)) = g.pop().unwrap() else { panic!() };
+        assert_eq!(got.id, id);
+        assert_eq!(values(&got, &g), want);
+    }
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
+    assert_eq!(g.io.memory.drawn(), 0);
+}
+
+#[test]
+fn borrowed_head_returns_a_read_and_accepts_late_work() {
+    let (g, _) = fixture(1);
+    g.announce(9, Arc::from([11, 0, 11])).unwrap();
+    let mut returned = false;
+    let mut ids = vec![];
+    for _ in 0..100 {
+        if let Poll::Ready(batch) = g.pop().unwrap() {
+            let Some(batch) = batch else { break };
+            ids.push(batch.id);
+            assert_eq!(values(&batch, &g), [11, 0, 11]);
+            assert!(g.io.memory.drawn() > 0);
+            if ids.len() == 1 {
+                g.announce(10, Arc::from([11, 0, 11])).unwrap();
+                g.end()
+            }
+        }
+        g.turn().unwrap();
+        if let Some(read) = g.next_read(0) {
+            if !std::mem::replace(&mut returned, true) { drop(read) } else { land(read) }
+        }
+    }
+    assert_eq!(ids, [9, 10]);
+    assert_eq!(g.io.memory.drawn(), 0);
+}
+
+#[test]
+fn cancelled_flight_does_not_feed_a_later_batch() {
+    let (g, _) = fixture(4096);
+    g.announce(1, Arc::from([0])).unwrap();
+    while g.turn().unwrap() {}
+    let before = g.io.memory.drawn();
+    let old = g.next_read(0).unwrap();
+    assert_eq!(g.io.memory.drawn() - before, old.span().len as usize);
+    g.cancel(1);
+    g.announce(2, Arc::from([0])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    old.complete(1, Err(VortexError::external("obsolete read")));
+    land(g.next_read(1).unwrap());
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&batch, &g), [0]);
+}
+
+/// Source row r holds r. Vary when a batch enters, which user departs
+/// and the order of host actions independently of the block layout.
+#[test]
+fn generated_cases() {
+    let count = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |v| v.parse().unwrap());
+    for seed in 0..count {
+        let mut state = seed as u64 + 1;
+        let mut pick = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) % n
+        };
+        let (g, _) = fixture([1, 128, 4096][pick(3) as usize]);
+        let mut reads = vec![];
+        let mut expected = VecDeque::new();
+        let mut left = 1 + pick(8);
+        let mut ended = false;
+        for _ in 0..1000 {
+            if left != 0 && pick(3) == 0 {
+                left -= 1;
+                let rows: Vec<u64> = (0..pick(12)).map(|_| pick(12)).collect();
+                g.announce(left, rows.clone().into()).unwrap();
+                expected.push_back((left, rows));
+            }
+            if left == 0 && !ended {
+                g.end();
+                ended = true;
+            }
+            if !expected.is_empty() && pick(23) == 0 {
+                let i = pick(expected.len() as u64) as usize;
+                g.cancel(expected.remove(i).unwrap().0);
+            }
+            g.turn().unwrap();
+            if let Some(read) = g.next_read(0) { reads.push(read) }
+            if !reads.is_empty() && pick(3) != 0 {
+                let read = reads.swap_remove(pick(reads.len() as u64) as usize);
+                if pick(7) != 0 { land(read) }
+            }
+            if pick(2) == 0 && let Poll::Ready(batch) = g.pop().unwrap() {
+                let Some(batch) = batch else {
+                    assert!(expected.is_empty() && ended, "seed {seed}");
+                    break
+                };
+                let (id, rows) = expected.pop_front().unwrap();
+                assert_eq!(batch.id, id, "seed {seed}");
+                assert_eq!(values(&batch, &g), rows.iter().map(|&r| r as i64).collect::<Vec<_>>(), "seed {seed}");
+            }
+        }
+        assert!(ended && expected.is_empty(), "seed {seed}");
+        drop(reads);
+        assert_eq!(g.io.memory.drawn(), 0, "seed {seed}");
+    }
+}
+
+#[test]
+fn a_short_read_fails_the_live_user() {
+    let (g, _) = fixture(4096);
+    g.announce(0, Arc::from([1])).unwrap();
+    while g.turn().unwrap() {}
+    g.next_read(0).unwrap().complete(1, Ok(ByteBuffer::empty()));
+    assert!(g.turn().is_err());
+    assert!(g.pop().is_err());
+    assert!(g.announce(1, Arc::from([1])).is_err());
+    assert_eq!(g.io.memory.drawn(), 0);
+}
+
+#[test]
+fn a_late_lane_uses_paid_bytes_until_evicted() {
+    let (g, _) = fixture(1 << 20);
+    for id in 0..3 {
+        g.announce(id, Arc::from([id])).unwrap();
+        while g.turn().unwrap() {}
+        if id == 1 {
+            assert!(g.next_read(0).is_none());
+        } else {
+            land(g.next_read(0).unwrap());
+        }
+        while g.turn().unwrap() {}
+        let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+        assert_eq!(values(&out, &g), [id as i64]);
+        drop(out);
+        assert!(g.io.memory.drawn() >= 3);
+        if id == 1 {
+            g.make_room(1 << 20);
+            assert_eq!(g.io.memory.drawn(), 0);
+        }
+    }
+    g.end();
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
+    assert_eq!(g.io.memory.drawn(), 0);
+}
+
+#[test]
+fn stall_after_one_delivery_releases_scatter_and_bounds_work() {
+    let (g, _) = fixture(1 << 20);
+    for id in 0..32 {
+        g.announce(id, Arc::from([0; 16])).unwrap();
+    }
+    g.end();
+    for delivered in 0..32 {
+        while g.turn().unwrap() || g.next_read(0).is_some_and(|read| { land(read); true }) {}
+        if delivered == 1 {
+            let order = g.order.lock();
+            assert_eq!(order.iter().filter(|b| b.admitted.load(Acquire)).count(), 2);
+            for b in order.iter().take(2) {
+                assert!(b.output.lock().is_some());
+                assert!(b.blocks.lock().is_empty() && b.credit.lock().is_none());
+            }
+        }
+        let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+        assert_eq!(batch.id, delivered);
+    }
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
+    assert_eq!(g.io.memory.drawn(), 0);
+}
+
+#[test]
+fn reservations_follow_waiters_then_the_delivered_allocation() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(1, Arc::from([0; 128])).unwrap();
+    g.end();
+    let queued = g.io.memory.drawn();
+    while g.turn().unwrap() {}
+    let waiting = g.io.memory.drawn();
+    assert!(waiting >= queued + 128 * size_of::<Hit>());
+    land(g.next_read(0).unwrap());
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    let output = g.io.memory.drawn();
+    assert!(output > 0 && output < waiting);
+    assert!(g.io.memory.peak() > waiting);
+    drop(batch);
+    assert_eq!(g.io.memory.drawn(), 0);
+}
+
+#[test]
+fn failure_of_a_cancelled_page_leaves_its_neighbour_live() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(1, Arc::from([0])).unwrap();
+    g.announce(2, Arc::from([4])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let old = g.next_read(0).unwrap();
+    let live = g.next_read(0).unwrap();
+    g.cancel(1);
+    old.complete(1, Err(VortexError::external("cancelled page")));
+    land(live);
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+    assert_eq!((out.id, values(&out, &g)), (2, vec![4]));
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
+}
+
+
+#[test]
+fn opened_layout_is_paid_across_the_payload_wait() {
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let schema = DType::Struct(StructFields::new(["n"].into(), vec![dtype.clone()]), NonNullable);
+    let bytes = 1 << 16;
+    let ty = dtype.clone();
+    let layout = Cell::read(Cell::ready(()), move |_| {
+        let leaf = ColumnPlan::array(3, ty.clone(), Span { object: 0, offset: 0, len: 3 },
+            |b| Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array()))
+            .holding_bytes(0, 3, vec![0; bytes].into());
+        Ok(Step::Ready(Arc::new(leaf), bytes))
+    });
+    let col = ColumnPlan::unopened(3, dtype, layout);
+    let plan = Plan::group(3, schema, Children::resident(vec![Arc::new(col)])).unwrap();
+    let config = Config::new(scandal::session::new_scan_session());
+    let g = Gather::open(Arc::new(plan), vec![0], config).unwrap();
+    g.announce(0, Arc::from([1])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    assert!(g.io.memory.drawn() >= bytes);
+    land(g.next_read(0).unwrap());
+    while g.turn().unwrap() {}
+    assert!(g.io.memory.drawn() < bytes);
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&batch, &g), [1]);
+}
+
+#[test]
+fn a_single_string_must_not_pin_a_page() {
+    let data = VarBinViewArray::from_iter_str(std::iter::repeat_n("x".repeat(64), 16384));
+    let ty = DType::Utf8(NonNullable);
+    let schema = DType::Struct(StructFields::new(["s"].into(), vec![ty]), NonNullable);
+    let col = ColumnPlan::resident(data.into_array());
+    let plan = Plan::group(16384, schema, Children::resident(vec![col])).unwrap();
+    let config = Config::new(scandal::session::new_scan_session());
+    let g = Gather::open(Arc::new(plan), vec![0], config).unwrap();
+    g.announce(1, Arc::from([5000])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+    let mut ctx = g.ctx.clone();
+    let a = out.array.execute::<StructArray>(&mut ctx).unwrap();
+    let text = a.unmasked_field(0).clone().execute::<VarBinViewArray>(&mut ctx).unwrap();
+    assert!(text.into_array().buffers().into_iter().all(|b| b.backing_capacity() < 16384 * 64));
+}
+
+#[test]
+fn only_the_delivery_head_can_borrow_even_when_it_is_last_on_disk() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(1, Arc::from([9])).unwrap();
+    g.announce(2, Arc::from([0])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let mut held = g.io.memory.empty();
+    assert!(held.extend(g.io.memory.available()));
+    let first = g.next_read(0).unwrap();
+    assert_eq!(first.span().offset, 3_000_000);
+    land(first);
+    while g.turn().unwrap() {}
+    // Completing the head refunded its slots. Consume those bytes too.
+    assert!(held.extend(g.io.memory.available()));
+    assert!(g.next_read(1).is_none());
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(Some(out)) if out.id == 1));
+    land(g.next_read(2).unwrap());
+    while g.turn().unwrap() {}
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(Some(out)) if out.id == 2));
+}
+
+#[test]
+fn abandoned_landing_reopens_reader_while_a_peer_is_still_flying() {
+    for ok in [true, false] {
+        let (g, bell) = fixture(1 << 20);
+        for i in 0..3 { g.announce(i, Arc::from([i*3])).unwrap(); }
+        g.end();
+        while g.turn().unwrap() {}
+        let old = g.next_read(0).unwrap();
+        let peer = g.next_read(0).unwrap();
+        g.cancel(0);
+        let mut held = g.io.memory.empty();
+        assert!(held.extend(g.io.memory.available() - 1));
+        assert_eq!(g.more_reads(), 0);
+        let before = bell.load(Relaxed);
+        if ok { land(old) } else { old.complete(1,Err(VortexError::external("abandoned"))) }
+        assert!(bell.load(Relaxed) > before);
+        assert_eq!(g.more_reads(), 1);
+        assert!(g.next_read(2).is_some());
+        drop(peer);
+    }
+}
+
+#[test]
+fn releasing_cache_credit_calls_the_host_outside_the_locks() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0])).unwrap();
+    while g.turn().unwrap() {}
+    land(g.next_read(0).unwrap());
+    while g.turn().unwrap() {}
+    drop(g.pop().unwrap());
+    let weak = Arc::downgrade(&g);
+    let called = Arc::new(AtomicBool::new(false));
+    let signal = called.clone();
+    let waiter: Arc<dyn Fn()+Send+Sync> = Arc::new(move || {
+        let g = weak.upgrade().unwrap();
+        assert!(g.order.try_lock().is_some());
+        assert!(g.recent.try_lock().is_some());
+        signal.store(true, Release);
+    });
+    let bank = &g.io.memory;
+    let Err(w) = bank.take(bank.capacity(), false, &waiter) else { panic!() };
+    w.park();
+    g.make_room(bank.capacity());
+    assert!(called.load(Acquire));
+}
+
+#[test]
+fn evictable_credit_does_not_close_the_next_read_seat() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0,3,6])).unwrap();
+    while g.turn().unwrap() {}
+    let first = g.next_read(0).unwrap();
+    let second = g.next_read(0).unwrap();
+    land(first);
+    while g.turn().unwrap() {}
+    let mut other = g.io.memory.empty();
+    let threshold = g.headroom() + second.span().len as usize;
+    assert!(other.extend(g.io.memory.available() - threshold));
+    assert_eq!(g.more_reads(), 1);
+    let last = g.next_read(1).unwrap();
+    assert!(g.recent.lock().is_empty());
+    land(last);
+    land(second);
+}
+
+fn one_column(col: Arc<ColumnPlan>, config: Config) -> Arc<Gather> {
+    let ty = DType::Struct(StructFields::new(["n"].into(), vec![col.dtype().clone()]), NonNullable);
+    let plan = Plan::group(col.rows(), ty, Children::resident(vec![col])).unwrap();
+    Gather::open(Arc::new(plan), vec![0], config).unwrap()
+}
+
+#[test]
+fn moved_child_owns_credit_and_queued_reader_rings_the_host() {
+    let (sample, _) = fixture(1 << 20);
+    let mut config = Config::new(scandal::session::new_scan_session());
+    let rang = Arc::new(AtomicBool::new(false));
+    let heard = rang.clone();
+    config.ring = Some(Arc::new(move |seat| { assert_eq!(seat,0); heard.store(true,Release) }));
+    let g = Gather::open(sample.plan.clone(),vec![0],config).unwrap();
+    g.announce(0, Arc::from([0,1])).unwrap();
+    assert!(rang.swap(false, AcqRel));
+    g.end();
+    while g.turn().unwrap() {}
+    let q = crate::scan::ReaderQueue::default();
+    let read = q.fill(&g).next().unwrap().next_read(&g, 0).unwrap();
+    assert_eq!(read.span_in(&[]).unwrap(),read.span());
+    assert_eq!(g.stats().bytes_in_flight, 3);
+    rang.store(false,Release);
+    land(read);
+    assert!(rang.load(Acquire));
+    assert_eq!((g.stats().reads, g.stats().bytes_read, g.stats().bytes_in_flight), (1,3,0));
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+    let child = out.array.execute::<StructArray>(&mut g.ctx.clone()).unwrap()
+        .unmasked_field(0).clone();
+    assert!(g.io.memory.drawn() > 0);
+    drop(child);
+    assert_eq!(g.io.memory.drawn(),0);
+}
+
+#[test]
+fn codec_panic_is_terminal_even_for_other_workers() {
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let col = ColumnPlan::array(3, dtype, Span {object:0,offset:0,len:3}, |_| panic!("bad codec"));
+    let g = one_column(Arc::new(col), Config::new(scandal::session::new_scan_session()));
+    g.announce(0, Arc::from([0])).unwrap();
+    while g.turn().unwrap() {}
+    land(g.next_read(0).unwrap());
+    assert!(g.turn().is_err());
+    assert!(g.turn().is_err());
+    assert!(g.pop().is_err());
+    assert_eq!(g.io.memory.drawn(),0);
+}
+
+#[test]
+fn a_nullable_refinement_keeps_the_split_layout_and_absolute_flags() {
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let coarse = ColumnPlan::array(6,ty.clone(),Span {object:0,offset:0,len:6}, |_| panic!("coarse"));
+    let layout = Cell::read(Cell::ready(()),move |_| {
+        let parts = (0..2).map(|i| Arc::new(ColumnPlan::array(3,ty.clone(),
+            Span {object:0,offset:i*1_000_000,len:3}, |b| Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array())))).collect();
+        Ok(Step::Ready(Arc::new(ColumnPlan::concat(ty.clone(),parts)?),1 << 16))
+    });
+    let valid = ColumnPlan::resident(vortex_array::arrays::BoolArray::from_iter([false,false,false,true,false,true]).into_array());
+    let col = ColumnPlan::nullable(Arc::new(coarse.with_refine(layout).unwrap()),valid).unwrap();
+    let g = one_column(Arc::new(col),Config::new(scandal::session::new_scan_session()));
+    g.announce(0, Arc::from([4,5,4])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    assert!(g.io.memory.drawn() >= 1 << 16);
+    let r = g.next_read(0).unwrap();
+    assert_eq!(r.span().offset,1_000_000);
+    land(r);
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else {panic!()};
+    let ctx = &mut g.ctx.clone();
+    let row = out.array.execute::<StructArray>(ctx).unwrap();
+    let a = row.unmasked_field(0);
+    assert!(a.is_invalid(0,ctx).unwrap() && a.is_valid(1,ctx).unwrap() && a.is_invalid(2,ctx).unwrap());
+    assert_eq!(a.clone().execute::<PrimitiveArray>(ctx).unwrap().as_slice::<i64>()[1],5);
+    assert!(g.io.memory.drawn() < 1 << 16);
+}
+
+#[test]
+fn cancelling_one_subscriber_removes_its_private_record_waits() {
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let parts = (0..8).map(|i| Arc::new(ColumnPlan::array(1,ty.clone(),
+        Span {object:0,offset:i*1_000_000,len:1},|b| Ok(PrimitiveArray::from_iter([i64::from(b[0])]).into_array())))).collect();
+    let col = ColumnPlan::concat(ty,parts).unwrap();
+    let g = one_column(Arc::new(col),Config::new(scandal::session::new_scan_session()));
+    g.announce(1,Arc::from([0,1,2,3,4,5])).unwrap();
+    g.announce(2,Arc::from([7,7])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let abandoned = g.next_read(0).unwrap();
+    g.cancel(1);
+    while g.turn().unwrap() {}
+    let live = g.next_read(1).unwrap();
+    assert_eq!(live.span().offset,7_000_000);
+    assert!(g.next_read(1).is_none());
+    live.complete(2,Ok(vec![7u8].into()));
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else {panic!()};
+    assert_eq!(values(&out,&g),[7,7]);
+    abandoned.complete(3,Err(VortexError::external("gone")));
+    assert!(matches!(g.pop().unwrap(),Poll::Ready(None)));
+}
+
+#[test]
+fn sparse_vector_releases_the_page_but_pays_for_exported_elements() {
+    let elements = PrimitiveArray::from_iter(0..8192i32).into_array();
+    let vectors = FixedSizeListArray::try_new(
+        elements, 2, vortex_array::validity::Validity::NonNullable, 4096,
+    ).unwrap();
+    let g = one_column(ColumnPlan::resident(vectors.into_array()),Config::new(scandal::session::new_scan_session()));
+    g.announce(0,Arc::from([17,17])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+    let elements = {
+        let row = out.array.execute::<StructArray>(&mut g.ctx.clone()).unwrap();
+        row.unmasked_field(0).clone().execute::<FixedSizeListArray>(&mut g.ctx.clone()).unwrap().elements().clone()
+    };
+    assert!((16..8192*4).contains(&g.io.memory.drawn()));
+    let elements = elements.execute::<PrimitiveArray>(&mut g.ctx.clone()).unwrap();
+    assert_eq!(elements.as_slice::<i32>(), &[34,35,34,35]);
+    drop(elements);
+    assert_eq!(g.io.memory.drawn(),0);
+}
+
+#[test]
+fn non_head_decode_parks_until_promotion() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0,Arc::from([0])).unwrap();
+    g.announce(1,Arc::from([3])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let head = g.next_read(0).unwrap();
+    let tail = g.next_read(0).unwrap();
+    let bank = &g.io.memory;
+    let mut other = bank.empty();
+    assert!(other.extend(bank.available()));
+    land(tail);
+    while g.turn().unwrap() {}
+    assert_eq!(bank.peak(),bank.capacity());
+    assert!(!g.parked.is_empty());
+    land(head);
+    for want in [0,3] {
+        while g.turn().unwrap() {}
+        let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+        assert_eq!(values(&out,&g),[want]);
+    }
+    drop(other);
+    assert_eq!(bank.drawn(),0);
+}
+
+#[test]
+fn a_panicking_landing_callback_aborts_all_workers() {
+    let (sample, _) = fixture(1 << 20);
+    let mut config = Config::new(scandal::session::new_scan_session());
+    let armed = Arc::new(AtomicBool::new(false));
+    let once = armed.clone();
+    config.notify = Arc::new(move || assert!(!once.swap(false,AcqRel)));
+    let g = Gather::open(sample.plan.clone(),vec![0],config).unwrap();
+    g.announce(0,Arc::from([0])).unwrap();
+    while g.turn().unwrap() {}
+    let read = g.next_read(0).unwrap();
+    armed.store(true,Release);
+    land(read);
+    assert!(g.pop().is_err());
+    assert!(g.turn().is_err());
+    assert_eq!(g.io.memory.drawn(),0);
+}
+
+#[test]
+fn cancellation_during_a_private_decode_does_not_fail_a_shared_block() {
+    let target = Arc::new(std::sync::OnceLock::<Weak<Gather>>::new());
+    let inside = target.clone();
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let bad = Arc::new(ColumnPlan::array(1, ty.clone(), Span {object:0,offset:0,len:1}, move |_| {
+        inside.get().unwrap().upgrade().unwrap().cancel(0);
+        Err(VortexError::external("cancelled lane"))
+    }));
+    let good = ColumnPlan::resident(PrimitiveArray::from_iter([39i64]).into_array());
+    let col = ColumnPlan::concat(ty,vec![bad,good]).unwrap();
+    let g = one_column(Arc::new(col),Config::new(scandal::session::new_scan_session()));
+    target.set(Arc::downgrade(&g)).unwrap();
+    g.announce(0,Arc::from([0])).unwrap();
+    g.announce(1,Arc::from([1])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    g.next_read(0).unwrap().complete(1,Ok(vec![0].into()));
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else {panic!()};
+    assert_eq!(out.id,1);
+    assert_eq!(values(&out,&g),[39]);
+}
+
+#[test]
+fn known_future_prefers_the_soonest_page_and_discards_a_dead_one() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(1, Arc::from([0, 3, 6])).unwrap();
+    g.announce(2, Arc::from([1; 16])).unwrap();
+    g.announce(3, Arc::from([4; 16])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    while let Some(r) = g.next_read(0) { land(r) }
+    while g.turn().unwrap() {}
+    assert_eq!(g.cached.load(Relaxed), 6);
+    g.make_room(g.io.memory.available()+1);
+    assert_eq!(g.cached.load(Relaxed), 3);
+    drop(g.pop().unwrap());
+    while g.turn().unwrap() {}
+    assert!(g.next_read(1).is_none());
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&out,&g), [1; 16]);
+}
+
+#[test]
+fn a_packed_column_uses_its_page_index_before_opening_payload() {
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let payload = Cell::read(Span {object:0,offset:0,len:6}, |_| panic!("whole column"));
+    let parts = (0..2).map(|i| Arc::new(ColumnPlan::array(3,ty.clone(),
+        Span {object:0,offset:i*1_000_000,len:3},
+        |b| Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array())))).collect();
+    let pages = Arc::new(ColumnPlan::concat(ty.clone(),parts).unwrap());
+    let col = ColumnPlan::packed(6,ty,payload).with_refine(Cell::ready(pages)).unwrap();
+    let g = one_column(Arc::new(col),Config::new(scandal::session::new_scan_session()));
+    g.announce(0,Arc::from([4,5])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let r = g.next_read(0).unwrap();
+    assert_eq!(r.span().offset,1_000_000);
+    land(r);
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else {panic!()};
+    assert_eq!(values(&out,&g), [4,5]);
+}
+
+#[test]
+fn closed_wave_releases_bridged_bytes_before_decode() {
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let parts = [0, 4096].map(|offset| Arc::new(ColumnPlan::array(
+        1, ty.clone(), Span {object:0, offset,len:1},
+        |b| Ok(PrimitiveArray::from_iter([i64::from(b[0])]).into_array()),
+    )));
+    let col = ColumnPlan::concat(ty,parts.into()).unwrap();
+    let g = one_column(Arc::new(col),Config::new(scandal::session::new_scan_session()));
+    g.announce(0,Arc::from([1,0])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let before = g.io.memory.drawn();
+    let read = g.next_read(0).unwrap();
+    assert_eq!(read.span().len,4097);
+    let mut data = vec![0;4097];
+    data[4096] = 1;
+    read.complete(1, Ok(data.into()));
+    assert_eq!(g.io.memory.drawn(), before+2);
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else {panic!()};
+    assert_eq!(values(&out,&g),[1,0]);
+}
+
+#[test]
+fn later_short_read_does_not_hide_a_wider_cached_range() {
+    let (g, _) = fixture(1 << 20);
+    g.keep(Span{object:0,offset:0,len:6}, &vec![0,1,2,3,4,5].into(), usize::MAX, None);
+    g.keep(Span{object:0,offset:1,len:1}, &vec![1].into(), usize::MAX, None);
+    g.index_recent(&[]);
+    let bytes = g.scope.resident.as_ref().unwrap()(Span{object:0,offset:2,len:3}).unwrap();
+    assert_eq!(bytes.as_slice(), &[2,3,4]);
+}
+
+#[test]
+fn a_scan_returns_the_shared_bank_to_a_waiting_gather() {
+    let (g, calls) = fixture(1);
+    let query = crate::scan::Query {
+        rows: None,
+        filter: None,
+        ordered: true,
+        emit: crate::fields::Path::project(g.plan.dtype(), vec![scandal::FieldOrdinal(0).into()])
+            .unwrap(),
+        wanted: crate::scan::Wanted::All,
+    };
+    let mut config = Config::new(scandal::session::new_scan_session());
+    config.bank = Some(g.io.memory.clone());
+    let scan = crate::scan::Scan::open(g.plan.clone(), query, config).unwrap();
+    let mut worker = scan.worker();
+    while matches!(worker.step(|| 0).unwrap(), crate::scan::Progress::Continue) {}
+    let read = scan.next_read(1).unwrap();
+    assert!(g.stats().debt_bytes > 0);
+    g.announce(1, Arc::from([2, 0, 2])).unwrap();
+    g.end();
+    assert!(!g.turn().unwrap());
+    let before = calls.load(Relaxed);
+    drop((worker, scan, read));
+    assert!(calls.load(Relaxed) > before);
+    while g.turn().unwrap() {}
+    land(g.next_read(2).unwrap());
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!("missing delivery") };
+    assert_eq!(values(&batch, &g), [2, 0, 2]);
+    drop(batch);
+    assert_eq!(g.io.memory.drawn(), 0);
+}
