@@ -45,7 +45,13 @@ pub(crate) fn new_exporter(
         values_type,
         values,
     } = array.into_data_parts();
-    let dest_values_type = precision_to_duckdb_storage_size(&decimal_dtype)?;
+    // A grouped wide integer sum is bound as HUGEINT. All i128 values
+    // fit, including those beyond the precision of DECIMAL(38, 0).
+    let dest_values_type = if decimal_dtype == DecimalDType::new(39, 0) && values_type == DecimalType::I128 {
+        DecimalType::I128
+    } else {
+        precision_to_duckdb_storage_size(&decimal_dtype)?
+    };
 
     if validity.definitely_all_null() {
         return Ok(all_invalid::new_exporter());

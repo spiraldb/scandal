@@ -141,7 +141,7 @@ pub(crate) fn write_aggregates(
 pub(crate) fn accepts_parallel(request: &AggRequest) -> bool {
     request.is_floating_sum()
         || request.func().is::<Combined<IntegerMean>>()
-        || (request.func().is::<SumV2>()
+        || ((request.func().is::<SumV2>() || request.func().is::<scandal::plan::NullableSum>())
             && (request.input_dtype().is_boolean() || request.input_dtype().is_decimal()))
 }
 

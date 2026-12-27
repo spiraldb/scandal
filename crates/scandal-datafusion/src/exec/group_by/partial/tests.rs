@@ -8,7 +8,6 @@ use scandal::operator::scan::build_zone_group_batch;
 use scandal::plan::FieldOrdinal;
 use vortex::VortexSessionDefault as _;
 use vortex_array::ExecutionCtx;
-use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::scalar::Scalar;
 use vortex_arrow::ArrowExportOptions;
@@ -54,15 +53,13 @@ fn grouped_sum_and_avg_distinguish_empty_from_zero() -> TestResult {
             sum_data_type: DataType::Float64,
         },
     ];
-    let mut requests = Vec::new();
-    for agg in &aggs {
-        agg.push_agg_requests(&dtype, &mut requests)?;
-    }
+    let emit = crate::exec::AggregateEmit::bind(&dtype, &aggs, &[get_item("x", root())])?;
+    let requests = emit.aggregates();
     let rows = groups
         .iter()
         .enumerate()
         .map(|(i, (count, sum, unsigned, avg_sum))| {
-            let avg = SumV2::partial_from_sum(Scalar::from(*avg_sum), *count == 0)?;
+            let avg = Scalar::from((*count != 0).then_some(*avg_sum));
             let key = Scalar::primitive(i as u64, Nullability::NonNullable);
             let count = Scalar::primitive(*count, Nullability::NonNullable);
             Ok((
@@ -72,7 +69,7 @@ fn grouped_sum_and_avg_distinguish_empty_from_zero() -> TestResult {
         })
         .collect::<vortex_error::VortexResult<Vec<_>>>()?;
     let key_dtype = DType::Primitive(PType::U64, Nullability::NonNullable);
-    let batch = build_zone_group_batch(&key_dtype, &requests, &rows)?;
+    let batch = build_zone_group_batch(&key_dtype, requests, &rows)?;
     let schema = Arc::new(Schema::new(vec![
         Field::new("key", DataType::UInt64, false),
         Field::new("sum", DataType::Int64, true),
