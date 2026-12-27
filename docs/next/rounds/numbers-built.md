@@ -1,7 +1,6 @@
 # The 49 numbers in the cursor
 
-By the rows of `numbers.md`. 42 of them are assumptions that would persist (class d), 7 are first guesses.
-Of the 42, 11 are left: 4, 10, 18, 19, 24, 27, 28, 34, 35, 45, 46. Rows 1, 26 and 40 belong to the reader pool.
+By the rows of `numbers.md`. 42 of them are assumptions that would persist (class d), 7 are first guesses. Of the 42, 11 are left: 4, 10, 18, 19, 24, 27, 28, 34, 35, 45, 46. Rows 1, 26 and 40 belong to the reader pool.
 
 | Row | Now | How |
 |---:|---|---|
@@ -58,8 +57,13 @@ Of the 42, 11 are left: 4, 10, 18, 19, 24, 27, 28, 34, 35, 45, 46. Rows 1, 26 an
 ## What the result still depends on
 
 **Row 18.** Pieces of a grouped stretch as many as sleepers, with the measured cost of beginning one: V-T18 13 to 18 ms at 8, 10 to 17 at 32.
-One for each worker: 13 at 8, 13 at 32 with 25% more CPU. Large pieces cost page faults and small ones the host's merge, and neither is
-in the meter. So this one depends on its number.
+One for each worker: 13 at 8, 13 at 32 with 25% more CPU. Large pieces cost page faults, small ones the host's merge, and the meter has neither.
 
-Rows 4, 19, 24, 28, 29 and 35 weren't run at 0.1 and 10 times. The slot rule of the reads and `need()` in `device/mod.rs` don't know how
-many readers there are. A read is worth starting while fewer pieces than workers are pending, or the workers would run dry before it lands.
+Wall ms at 8 with the number a tenth, as it is and ten times, two runs:
+
+| Row | Case | 0.1 | 1 | 10 | |
+|---:|---|---|---|---|---|
+| 18 | V-T18 | 19, 19 | 13, 13 | 20, 21 | depends |
+| 4 | P-top | 50, 49 | 37, 40 | 43, 39 | a tenth, one stretch, reads less and takes longer. V-limit is alike |
+| 19 | P-hits | 216, 208 | 214, 188 | 204, 195 | |
+| 24 | V-T6 | 12, 13 | 13, 13 | 12, 14 | P-T12 and V-T2 alike. P-T6-30ms varies too much from run to run to tell. Rows 10, 27, 28, 29, 35 and 46 weren't tried. |
