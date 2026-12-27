@@ -82,18 +82,10 @@ impl Records {
         }
     }
     pub(super) fn snapshot(&self) -> Stats {
-        let [reads, bytes_read, bytes_bridged] = self.traffic.issued.each_ref().map(|n| n.load(Relaxed));
         let stats = Stats {
             pages_decoded: self.pages_decoded.load(Relaxed),
             files_visited: self.files.load(Relaxed),
-            bytes_in_flight: self.traffic.flying.load(Relaxed),
-            bytes_overlapping: self.traffic.overlap.load(Relaxed),
-            needs_withdrawn: self.traffic.withdrawn.load(Relaxed),
-            bytes_abandoned: self.traffic.abandoned.load(Relaxed),
-            reads,
-            bytes_read,
-            bytes_bridged,
-            ..Stats::default()
+            ..self.traffic.snapshot()
         };
         #[cfg(not(any(test, feature = "counters")))]
         return stats;
@@ -101,9 +93,6 @@ impl Records {
         {
             let n = |i: usize| self.work[i].load(Relaxed);
             Stats {
-                reads,
-                bytes_read,
-                bytes_bridged,
                 rows_decoded: [n(2), n(3)],
                 late_rejections: n(4),
 

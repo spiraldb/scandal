@@ -419,9 +419,11 @@ fn moved_child_owns_credit_and_queued_reader_rings_the_host() {
     let q = crate::scan::ReaderQueue::default();
     let read = q.fill(&g).next().unwrap().next_read(&g, 0).unwrap();
     assert_eq!(read.span_in(&[]).unwrap(),read.span());
+    assert_eq!(g.stats().bytes_in_flight, 3);
     rang.store(false,Release);
     land(read);
     assert!(rang.load(Acquire));
+    assert_eq!((g.stats().reads, g.stats().bytes_read, g.stats().bytes_in_flight), (1,3,0));
     while g.turn().unwrap() {}
     let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
     let child = out.array.execute::<StructArray>(&mut g.ctx.clone()).unwrap()

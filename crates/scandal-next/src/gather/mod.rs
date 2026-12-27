@@ -397,6 +397,21 @@ impl Gather {
         self.io.memory.take_armed(bytes, true, &self.io.wake)
     }
 
+    /// Read traffic, link, bank and ready work use scan units. Counters
+    /// specific to scan operators are empty. See decoded for array bytes.
+    pub fn stats(&self) -> crate::scan::Stats {
+        let link = self.io.link.estimate();
+        crate::scan::Stats {
+            link_bytes_per_s: link.bytes_per_s,
+            link_latency_ns: link.latency_ns,
+            queued_bytes: self.io.bytes.load(Acquire) as usize,
+            ready: self.ready.len(),
+            peak_bytes: self.io.memory.peak(),
+            debt_bytes: self.io.memory.debt(),
+            ..self.io.traffic.snapshot()
+        }
+    }
+
     pub fn decoded(&self) -> u64 { self.decoded.load(Relaxed) }
     pub fn next_read(self: &Arc<Self>, now: u64) -> Option<Read> {
         self.guarded(|| self.pull(now)).flatten()

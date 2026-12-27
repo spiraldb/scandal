@@ -23,6 +23,17 @@ pub(crate) struct Traffic {
     pub abandoned: AtomicU64,
 }
 impl Traffic {
+    pub(crate) fn snapshot(&self) -> crate::scan::Stats {
+        let [reads, bytes_read, bytes_bridged] = self.issued.each_ref().map(|n| n.load(Relaxed));
+        crate::scan::Stats {
+            reads, bytes_read, bytes_bridged,
+            bytes_in_flight: self.flying.load(Relaxed),
+            bytes_overlapping: self.overlap.load(Relaxed),
+            needs_withdrawn: self.withdrawn.load(Relaxed),
+            bytes_abandoned: self.abandoned.load(Relaxed),
+            ..Default::default()
+        }
+    }
     pub(super) fn issue(&self, bytes: u64, bridged: u64) {
         if bridged > 0 {
             self.issued[2].fetch_add(bridged, Relaxed);
@@ -150,8 +161,6 @@ pub(crate) struct Flight<D: Driver> {
     start: u64,
 }
 
-// The physical backing owns the entire bill, including gaps. A slice
-// retained by a parser or a host can outlive the scan that read it.
 impl<D: Driver> Flight<D> {
     pub fn span(&self) -> Span {
         self.span
