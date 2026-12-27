@@ -6,7 +6,7 @@ use crate::plan::ColumnPlan;
 use scandal::kernel::RowSet;
 use std::sync::atomic::AtomicUsize;
 use vortex_array::dtype::FieldMask;
-use vortex_array::ArrayRef;
+use vortex_array::{ArrayRef, IntoArray, arrays::VarBinViewArray};
 
 #[derive(Clone, Copy)]
 pub(super) struct Hit {
@@ -23,6 +23,7 @@ pub struct Block {
 
 struct Work {
     users: Arc<[Weak<Batch>]>,
+    scope: Arc<Scope<User>>,
     column: usize,
     plan: Arc<ColumnPlan>,
     hits: Vec<Hit>,
@@ -34,6 +35,7 @@ impl Block {
     pub(super) fn schedule(
         g: &Arc<Gather>,
         users: &Arc<[Weak<Batch>]>,
+        scope: &Arc<Scope<User>>,
         column: usize,
         plan: Arc<ColumnPlan>,
         hits: Vec<Hit>,
@@ -49,7 +51,7 @@ impl Block {
             }
         }
         *block.work.lock() = Some(Work {
-            users: Arc::clone(users), column, plan, hits,
+            users: Arc::clone(users), scope: scope.clone(), column, plan, hits,
             args: vec![], cells: vec![],
         });
         g.ready.push(Arc::downgrade(&block));
@@ -73,7 +75,7 @@ impl Block {
         // address, without a linear search in its inputs for each record.
         let args: FxHashMap<_, _> = work.args.iter().map(|(a, s)| (a, s)).collect();
         let read = |a: &_| args.get(a)?.get().cloned().map(|result| result.map(|b| b.0));
-        let at = Arrived::new(&read, &g.ctx, &g.scope);
+        let at = Arrived::new(&read, &g.ctx, &work.scope);
         let result = work.decode(g, &at);
         let missing = at.missing.take();
         work.cells.extend(at.cells.take());
@@ -83,7 +85,7 @@ impl Block {
             Ok(None) if missing.is_empty() => return Ok(()), // split among children
             Ok(None) => {}
         }
-        let inputs = g.scope.keyed(missing).0;
+        let inputs = work.scope.keyed(missing).0;
         work.args.extend(inputs.iter().cloned());
         *self.work.lock() = Some(work);
         self.left.store(inputs.len(), Release);
@@ -130,8 +132,17 @@ impl Work {
                 let (i, lane) = locate(row_ends, hit.lane);
                 parts.entry(i).or_default().push(Hit { lane, ..hit });
             }
+            let held = at.held.take();
+            let scope = if held.is_empty() {
+                self.scope.clone()
+            } else {
+                let mut scope = Scope::below(&self.scope);
+                scope.keep(at.cells.take());
+                scope.hold(held);
+                Arc::new(scope)
+            };
             for (i, hits) in parts {
-                Block::schedule(g, &self.users, self.column, plan.get(i)?, hits);
+                Block::schedule(g, &self.users, &scope, self.column, plan.get(i)?, hits);
             }
             (g.notify)();
             return Ok(None);
@@ -143,6 +154,12 @@ impl Work {
 
     fn scatter(mut self, g: &Gather, array: ArrayRef) -> VortexResult<()> {
         g.decoded.fetch_add(array.nbytes() as u64, Relaxed);
+        let array = if matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+            let mut ctx = g.ctx.clone();
+            array.execute::<VarBinViewArray>(&mut ctx)?.compact_buffers(&mut ctx)?.into_array()
+        } else {
+            array
+        };
         let (_, backing) = backing::retain(g.io.memory.empty(), &array, &[], &self.args);
         let value = (array, Arc::new(backing));
         // Translate physical lanes to offsets in the distinct result.

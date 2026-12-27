@@ -29,7 +29,7 @@ pub struct Gather {
     plan: Arc<Plan>,
     columns: Vec<usize>,
     ctx: ExecutionCtx,
-    scope: Scope<User>,
+    scope: Arc<Scope<User>>,
     io: Reads<User>,
     depth: usize,
     notify: Arc<dyn Fn() + Send + Sync>,
@@ -65,7 +65,7 @@ impl Gather {
                 }
             });
             Self {
-                plan, columns, scope,
+                plan, columns, scope: Arc::new(scope),
                 ctx: ExecutionCtx::new(config.session),
                 io: Reads::new(memory, wake, link, config.reader, Arc::default()),
                 depth: config.reads.max(1),
@@ -120,11 +120,16 @@ impl Gather {
         let width = self.columns.iter().map(|&i| {
             width(&fields.field_by_index(i).unwrap()) + size_of::<Hit>() + size_of::<u64>()
         }).sum::<usize>();
+        let mut working = self.io.memory.available();
+        let marks = self.columns.len() * (size_of::<Hit>() + size_of::<u64>());
         for batch in q.iter_mut() {
-            let bytes = batch.positions.len() * width;
-            // Leave room for decoded inputs while the output positions are live.
-            if !users.is_empty() && bytes * 2 > self.io.memory.available() { break }
-            let Some(credit) = self.io.memory.take(bytes, users.is_empty(), &self.io.wake, || {}) else { break };
+            // Reserve indices now. Allow space for both the source and
+            // compacted result without billing the read before its pull.
+            let rows = batch.positions.len();
+            let estimate = rows * (width + width - marks);
+            if !users.is_empty() && estimate > working { break }
+            working = working.saturating_sub(estimate);
+            let Some(credit) = self.io.memory.take(rows * marks, users.is_empty(), &self.io.wake, || {}) else { break };
             *batch.credit.lock() = Some(credit);
             batch.admitted.store(true, Release);
             users.push(Arc::downgrade(batch));
@@ -144,14 +149,22 @@ impl Gather {
                 });
             }
         }
+        let scope = Arc::new(Scope::below(&self.scope));
         for (index, hits) in groups {
             let group = match self.plan.shape() {
                 Shape::Concat { .. } => self.plan.get(index)?,
                 _ => self.plan.clone(),
             };
             vortex_ensure!(matches!(group.shape(), Shape::Struct { .. }), "expected a visible row group");
+            let scope = if group.held().is_empty() || Arc::ptr_eq(&group, &self.plan) {
+                scope.clone()
+            } else {
+                let mut child = Scope::below(&scope);
+                child.hold(group.held().to_vec());
+                Arc::new(child)
+            };
             for (col, &field) in self.columns.iter().enumerate() {
-                Block::schedule(self, &users, col, group.field(field)?, hits.clone());
+                Block::schedule(self, &users, &scope, col, group.field(field)?, hits.clone());
             }
         }
         (self.notify)();
@@ -172,6 +185,7 @@ impl Gather {
             *self.failure.lock() = Some(e.clone());
             (self.notify)();
         }
+        self.changed();
         result
     }
 
