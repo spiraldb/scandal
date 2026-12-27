@@ -6685,7 +6685,6 @@ dependencies = [
  "arrow-array 60.2.0",
  "arrow-schema 60.2.0",
  "async-trait",
- "crossbeam-queue",
  "datafusion 56.0.0",
  "datafusion-physical-expr-common 56.0.0",
  "futures",

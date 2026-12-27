@@ -41,7 +41,7 @@ use scandal_datafusion::rules::aggregate::AggregateSource;
 use scandal_datafusion::rules::unnest::{UnnestInput, UnnestSource};
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
 use scandal_next::condition::Advice;
-use scandal_next::scan::{Config, Query, Scan, Stats, TopK, Wanted};
+use scandal_next::scan::{Query, Scan, Stats, TopK, Wanted};
 use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
@@ -237,11 +237,7 @@ impl NextExec {
             task,
             self.partitions(),
             |mut config| {
-                let batch = task.session_config().batch_size();
-                let share = table.plan.rows().div_ceil(config.workers.max(1) as u64);
-                config.batch_rows = Config::SPLIT_ROWS
-                    .min(usize::try_from(share).unwrap_or(usize::MAX))
-                    .max(batch);
+                config.batch_rows = task.session_config().batch_size();
                 config.top_k = self.top_k;
                 Scan::open(Arc::clone(&table.plan), query, config)
             },
@@ -674,73 +670,50 @@ impl ExecutionPlan for NextExec {
             schema,
         );
         let options = ArrowExportOptions::default().with(CompactBuffers(false));
-        let size = task.session_config().batch_size().max(1);
-        let split = matches!(self.emit, ScanEmit::Columns);
         let stream = try_unfold(
             (state, options),
             move |((bytes, mut share, mut ctx, export, metrics, output, schema), options)| async move {
-                let pending = if split {
-                    share.check()?;
-                    share.host.slices.pop()
-                } else {
-                    None
-                };
-                let (batch, offset) = if let Some(rest) = pending {
-                    rest
-                } else {
-                    let Some(batch) = share.next(|batch| {
-                        bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
-                        let batch = match &output {
-                            ScanEmit::GroupBy(group) => export.export_with(
-                                batch.array,
-                                &options,
+                let Some(batch) = share.next(|batch| {
+                    bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
+                    let batch = match &output {
+                        ScanEmit::GroupBy(group) => export.export_with(
+                            batch.array,
+                            &options,
+                            &mut ctx,
+                            to_df,
+                            Into::into,
+                            |raw, schema, _, _| {
+                                convert_raw_group_by_record_batch(
+                                    &raw,
+                                    group.key_exprs().len(),
+                                    group.aggs(),
+                                    schema,
+                                )
+                            },
+                        )?,
+                        ScanEmit::Aggregate(agg) => {
+                            let states =
+                                extract_row_scalars(batch.array, &mut ctx, agg.aggs().len())?;
+                            output_agg_batch(
                                 &mut ctx,
-                                to_df,
-                                Into::into,
-                                |raw, schema, _, _| {
-                                    convert_raw_group_by_record_batch(
-                                        &raw,
-                                        group.key_exprs().len(),
-                                        group.aggs(),
-                                        schema,
-                                    )
-                                },
-                            )?,
-                            ScanEmit::Aggregate(agg) => {
-                                let states =
-                                    extract_row_scalars(batch.array, &mut ctx, agg.aggs().len())?;
-                                output_agg_batch(
-                                    &mut ctx,
-                                    agg.aggs(),
-                                    states.into_iter().map(Some),
-                                    &schema,
-                                )?
+                                agg.aggs(),
+                                states.into_iter().map(Some),
+                                &schema,
+                            )?
+                        }
+                        _ => {
+                            let ids = positioned.then(|| batch.positions());
+                            let array = export.export(batch.array, &options, &mut ctx).map_err(to_df)?;
+                            if let Some(ids) = ids {
+                                topk::with_positions(array, &schema, ids)?
+                            } else {
+                                array
                             }
-                            _ => {
-                                let ids = positioned.then(|| batch.positions());
-                                let array = export.export(batch.array, &options, &mut ctx).map_err(to_df)?;
-                                if let Some(ids) = ids {
-                                    topk::with_positions(array, &schema, ids)?
-                                } else {
-                                    array
-                                }
-                            }
-                        };
-                        Ok(batch)
-                    }).await? else {
-                        return Ok(None);
+                        }
                     };
-                    (batch, 0)
-                };
-                let batch = if split && batch.num_rows() > size {
-                    let len = (batch.num_rows() - offset).min(size);
-                    let part = batch.slice(offset, len);
-                    if offset + len < batch.num_rows() {
-                        share.host.slices.push((batch, offset + len))
-                    }
-                    part
-                } else {
-                    batch
+                    Ok(batch)
+                }).await? else {
+                    return Ok(None);
                 };
                 metrics.record_output(batch.num_rows());
                 Ok(Some((
@@ -773,4 +746,24 @@ async fn a_final_conversion_error_reaches_a_late_partition() {
     let mut late = exec.join(1, &task).unwrap();
     let error = late.next(|_| Ok(())).await.unwrap_err();
     assert!(error.to_string().contains("bad final state"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_peer_can_drain_everything_while_the_first_export_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = crate::tests::export_table(&dir).await;
+    let exec = NextExec::try_new(table, vec![0], vec![], None, 2).unwrap();
+    let config = datafusion::prelude::SessionConfig::new().with_batch_size(256);
+    let task = datafusion::prelude::SessionContext::new_with_config(config).task_ctx();
+    let mut first = exec.join(0, &task).unwrap();
+    let mut peer = exec.join(1, &task).unwrap();
+    // Stop between taking the batch and handing one batch to DataFusion.
+    let held = first.next(Ok).await.unwrap().unwrap();
+    let mut rows = 0;
+    while let Some(n) = peer.next(|b| Ok(b.array.len())).await.unwrap() {
+        rows += n;
+    }
+    assert_eq!(rows, 70_000 - 256);
+    assert_eq!(held.array.len(), 256);
 }
