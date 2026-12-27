@@ -184,11 +184,16 @@ impl Work {
 
     fn scatter(mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {
         g.decoded.fetch_add(array.nbytes() as u64, Relaxed);
+        // A sparse take can still reference the entire page.
+        g.make_room(array.nbytes() as usize);
         let memory = &g.io.memory;
         let (_, backing) = backing::retain(memory.empty(), &array, &[], &self.args);
         let (array, backing) = if matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_)) {
             let mut ctx = g.ctx.clone();
-            let compact = array.execute::<VarBinViewArray>(&mut ctx)?.compact_buffers(&mut ctx)?.into_array();
+            // Normal compaction can slice a single contiguous value,
+            // keeping its entire page alive through the last batch.
+            let compact = array.execute::<VarBinViewArray>(&mut ctx)?
+                .compact_with_threshold(f64::INFINITY, &mut ctx)?.into_array();
             let (_, paid) = backing::retain(memory.empty(), &compact, &backing, &self.args);
             (compact, paid)
         } else {

@@ -311,7 +311,12 @@ impl Driver for Gather {
     fn demand(&self) -> usize {
         if self.failure.lock().is_some() { return 0 }
         let flying = self.io.link.flying();
-        if self.io.memory.debt() != 0 {
+        let free = self.io.memory.available();
+        // Drain ready inputs first under pressure. Leave the reads
+        // already flying their own size to expand on landing.
+        if free == 0 || free <= self.io.traffic.flying.load(Relaxed)
+            || (free as u64 <= self.io.bytes.load(Relaxed) && !self.ready.is_empty())
+        {
             return usize::from(flying == 0 && self.ready.is_empty());
         }
         self.depth.saturating_sub(flying)

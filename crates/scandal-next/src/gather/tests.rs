@@ -1,7 +1,7 @@
 use super::*;
 use crate::plan::{Cell, Children, ColumnPlan, Step};
 use std::sync::atomic::AtomicUsize;
-use vortex_array::arrays::{PrimitiveArray, StructArray, struct_::StructArrayExt};
+use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray, struct_::StructArrayExt};
 use vortex_array::dtype::{Nullability::NonNullable, PType, StructFields};
 use vortex_array::IntoArray;
 use vortex_session::VortexSession;
@@ -290,4 +290,23 @@ fn opened_layout_is_paid_across_the_payload_wait() {
     assert!(g.io.memory.drawn() < bytes);
     let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
     assert_eq!(values(&batch, &g), [1]);
+}
+
+#[test]
+fn a_single_string_must_not_pin_a_page() {
+    let data = VarBinViewArray::from_iter_str(std::iter::repeat_n("x".repeat(64), 16384));
+    let ty = DType::Utf8(NonNullable);
+    let schema = DType::Struct(StructFields::new(["s"].into(), vec![ty]), NonNullable);
+    let col = ColumnPlan::resident(data.into_array());
+    let plan = Plan::group(16384, schema, Children::resident(vec![col])).unwrap();
+    let config = Config::new(scandal::session::new_scan_session());
+    let g = Gather::open(Arc::new(plan), vec![0], config).unwrap();
+    g.announce(1, Arc::from([5000])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+    let mut ctx = g.ctx.clone();
+    let a = out.array.execute::<StructArray>(&mut ctx).unwrap();
+    let text = a.unmasked_field(0).clone().execute::<VarBinViewArray>(&mut ctx).unwrap();
+    assert!(text.into_array().buffers().into_iter().all(|b| b.backing_capacity() < 16384 * 64));
 }
