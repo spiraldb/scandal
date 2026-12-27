@@ -222,6 +222,13 @@ fn by_name(
     Ok((out, count, reads))
 }
 
+fn object(i: usize) -> scandal_next::plan::Object {
+    scandal_next::plan::Object {
+        name: i.to_string().into_bytes(),
+        revision: b"iceberg-immutable".to_vec(),
+    }
+}
+
 #[test]
 fn shared_positions_and_empty_projection() -> VortexResult<()> {
     let mut table = Table::default();
@@ -242,7 +249,7 @@ fn shared_positions_and_empty_projection() -> VortexResult<()> {
         table.plan(&session)?,
         &session,
         &table.objects,
-        |i| i.to_string().into_bytes(),
+        object,
         vec![AggRequest::row_count()],
         Some(eq(col("part"), lit(1_i32))),
     );
@@ -565,15 +572,7 @@ fn shares_match_source() {
         .objects
         .iter()
         .enumerate()
-        .map(|(i, bytes)| {
-            (
-                scandal_next::plan::Object {
-                    name: i.to_string().into_bytes(),
-                    revision: b"iceberg-immutable".to_vec(),
-                },
-                bytes,
-            )
-        })
+        .map(|(i, bytes)| (object(i), bytes))
         .collect();
     let key = table
         .plan(&session)
@@ -1135,7 +1134,7 @@ fn count_star_over_deletes_uses_puffin_manifest_counts_without_io() -> VortexRes
         table.plan(&session)?,
         &session,
         &table.objects,
-        |i| i.to_string().into_bytes(),
+        object,
         vec![AggRequest::row_count()],
         None,
     );
@@ -1172,7 +1171,7 @@ fn count_star_over_deletes_uses_puffin_manifest_counts_without_io() -> VortexRes
         table.plan(&session)?,
         &session,
         &table.objects,
-        |i| i.to_string().into_bytes(),
+        object,
         vec![AggRequest::row_count()],
         None,
     );
@@ -1196,7 +1195,7 @@ fn count_star_over_deletes_uses_puffin_manifest_counts_without_io() -> VortexRes
         plan,
         &session,
         &table.objects,
-        |i| i.to_string().into_bytes(),
+        object,
         vec![count_y],
         None,
     );

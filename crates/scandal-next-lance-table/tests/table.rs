@@ -48,6 +48,13 @@ struct Output {
     bytes: u64,
 }
 
+fn object(root: &Path, path: &str) -> scandal_next::plan::Object {
+    scandal_next::plan::Object {
+        name: root.join(path).into_os_string().into_encoded_bytes(),
+        revision: b"lance-table-immutable".to_vec(),
+    }
+}
+
 fn listing(
     root: &Path,
     manifest: &Manifest,
@@ -552,7 +559,7 @@ async fn exact_renamed_column_after_deletes() -> Result<()> {
         table.plan.clone(),
         &session,
         &files,
-        |i| paths[i].as_bytes().to_vec(),
+        |i| object(root, &paths[i]),
         requests.clone().into(),
         None,
     );
@@ -581,10 +588,7 @@ async fn shares_match_source() -> Result<()> {
             .iter()
             .map(|path| {
                 Ok((
-                    scandal_next::plan::Object {
-                        name: root.join(path).into_os_string().into_encoded_bytes(),
-                        revision: b"lance-table-immutable".to_vec(),
-                    },
+                    object(&root, path),
                     fs::read(root.join(path))?,
                 ))
             })
@@ -643,7 +647,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         Arc::clone(&table.plan),
         &session,
         &files,
-        |i| paths[i].as_bytes().to_vec(),
+        |i| object(&root, &paths[i]),
         vec![AggRequest::row_count()],
         None,
     );
@@ -662,7 +666,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         Arc::clone(&table.plan),
         &session,
         &files,
-        |i| paths[i].as_bytes().to_vec(),
+        |i| object(&root, &paths[i]),
         vec![AggRequest::row_count()],
         None,
     );
@@ -695,7 +699,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         Arc::clone(&table.plan),
         &session,
         &files,
-        |i| paths[i].as_bytes().to_vec(),
+        |i| object(&root, &paths[i]),
         vec![AggRequest::row_count()],
         None,
     );
@@ -723,7 +727,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
             Arc::clone(&table.plan),
             &session,
             &files,
-            |i| paths[i].as_bytes().to_vec(),
+            |i| object(&root, &paths[i]),
             vec![AggRequest::row_count()],
             None,
         );
@@ -759,15 +763,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         let share_files = paths
             .iter()
             .zip(&files)
-            .map(|(path, bytes)| {
-                (
-                    scandal_next::plan::Object {
-                        name: root.join(path).into_os_string().into_encoded_bytes(),
-                        revision: b"lance-table-immutable".to_vec(),
-                    },
-                    bytes.as_slice(),
-                )
-            })
+            .map(|(path, bytes)| (object(&root, path), bytes.as_slice()))
             .collect::<Vec<_>>();
         shares::check(
             || Arc::clone(&table.plan),
@@ -811,7 +807,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         Arc::clone(&table.plan),
         &session,
         &files,
-        |i| paths[i].as_bytes().to_vec(),
+        |i| object(&root, &paths[i]),
         vec![AggRequest::row_count()],
         None,
     );
@@ -837,7 +833,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         Arc::clone(&table.plan),
         &session,
         &files,
-        |i| paths[i].as_bytes().to_vec(),
+        |i| object(&root, &paths[i]),
         vec![count_derived],
         None,
     );
@@ -898,7 +894,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         Arc::clone(&stacked),
         &session,
         &frag0_files,
-        |i| frag0_paths[i].as_bytes().to_vec(),
+        |i| object(&root, &frag0_paths[i]),
         vec![AggRequest::row_count()],
         None,
     );

@@ -115,7 +115,7 @@ pub fn reduce(
     plan: Arc<Plan>,
     session: &VortexSession,
     files: &[impl AsRef<[u8]>],
-    name: impl Fn(usize) -> Vec<u8>,
+    object: impl Fn(usize) -> Object,
     requests: Vec<AggRequest>,
     filter: Option<Expression>,
 ) -> (Vec<Scalar>, Vec<usize>) {
@@ -131,12 +131,7 @@ pub fn reduce(
         ordered: true,
         wanted: Wanted::All,
     };
-    let sources: Vec<_> = (0..files.len())
-        .map(|i| Object {
-            name: name(i),
-            revision: vec![],
-        })
-        .collect();
+    let sources: Vec<_> = (0..files.len()).map(object).collect();
     let mut reads = vec![0; files.len()];
     let setup = Setup {
         sources: sources.clone(),
