@@ -31,7 +31,7 @@ struct Page {
 
 enum Values {
     Paths(Vec<(Range<u64>, String)>),
-    Positions(PrimitiveArray),
+    Positions { array: PrimitiveArray, sorted: bool },
 }
 
 fn column(
@@ -66,34 +66,52 @@ fn column(
                 Shape::Concat {..} => plan.get(i)?,
                 _ => plan.as_ref().clone(),
             };
-            let zone = zones.as_ref().map(|z| z.claim(if z.row_ends().len() == 1 { 0 } else { i }, &mut ctx)).transpose()?.unwrap_or_default();
-            let session = session.clone();
-            let values = Cell::read(page.array_value()?, move |array| {
-                let mut ctx = ExecutionCtx::new(session.clone());
-                vortex_ensure!(array.all_valid(&mut ctx)?, "null position delete");
-                if names {
-                    let paths = array.as_ref().clone().execute::<VarBinViewArray>(&mut ctx)?;
-                    let mut runs = vec![];
-                    let mut i = 0;
-                    let mut weight = 0;
-                    while i < array.len() {
-                        let path = paths.bytes_at(i);
-                        let mut j = i+1;
-                        while j < array.len() && paths.bytes_at(j) == path { j+=1 }
-                        weight += size_of::<(Range<u64>,String)>() + path.len();
-                        runs.push((base+i as u64..base+j as u64, std::str::from_utf8(path.as_slice()).map_err(|e|vortex_err!("invalid file path: {e}"))?.to_owned()));
-                        i=j;
-                    }
-                    Ok(Step::Ready(Values::Paths(runs),weight))
-                } else {
-                    let pos = array.as_ref().clone().execute::<PrimitiveArray>(&mut ctx)?;
-                    Ok(Step::Ready(Values::Positions(pos), 0))
-                }
-            });
-            pages.push(Page {rows: base..start+end,zone,values});
+            let zone = match &zones {
+                Some(z) => z.claim(if z.row_ends().len() == 1 { 0 } else { i }, &mut ctx)?,
+                None => Zone::default(),
+            };
+            let values = values(&page, base, names, session.clone())?;
+            pages.push(Page { rows: base..start + end, zone, values });
             base = start+end;
         }
         Ok(Step::Ready(Column(pages),ends.len()*size_of::<Page>()))
+    }))
+}
+
+fn values(
+    page: &ColumnPlan,
+    base: u64,
+    names: bool,
+    session: VortexSession,
+) -> VortexResult<Cell<Values>> {
+    Ok(Cell::read(page.array_value()?, move |array| {
+        let mut ctx = ExecutionCtx::new(session.clone());
+        vortex_ensure!(array.all_valid(&mut ctx)?, "null position delete");
+        if !names {
+            let array = array.as_ref().clone().execute::<PrimitiveArray>(&mut ctx)?;
+            let sorted = array.as_slice::<i64>().is_sorted();
+            return Ok(Step::Ready(Values::Positions { array, sorted }, 0));
+        }
+        // Keep one name per run. A shared page can serve thousands of files.
+        let paths = array.as_ref().clone().execute::<VarBinViewArray>(&mut ctx)?;
+        let mut runs = vec![];
+        let mut i = 0;
+        let mut weight = 0;
+        while i < array.len() {
+            let path = paths.bytes_at(i);
+            let mut j = i + 1;
+            while j < array.len() && paths.bytes_at(j) == path {
+                j += 1;
+            }
+            weight += size_of::<(Range<u64>, String)>() + path.len();
+            let name = std::str::from_utf8(path.as_slice())
+                .map_err(|e| vortex_err!("invalid file path: {e}"))?;
+            runs.push((base + i as u64..base + j as u64, name.to_owned()));
+            i = j;
+        }
+        // Stable so repeated runs of one path retain delete-file order.
+        runs.sort_by(|a, b| a.1.cmp(&b.1));
+        Ok(Step::Ready(Values::Paths(runs), weight))
     }))
 }
 
@@ -174,25 +192,42 @@ impl Positions {
                 return Ok(Step::More(wanted.iter().map(|p|p.values.clone()).collect()))
             }
             // Match actual path runs to the independently paged positions.
-            let mut runs=vec![];
-            let mut positions=vec![];
-            for (page,value) in wanted.into_iter().zip(values) {
+            let mut runs = vec![];
+            let mut positions = vec![];
+            for (page, value) in wanted.into_iter().zip(values) {
                 match value.as_ref() {
-                    Values::Paths(paths) => runs.extend(paths.iter().filter(|(_,name)|name==path.as_ref()).map(|(r,_)|r.clone())),
-                    Values::Positions(_) => positions.push((page.rows.clone(),value)),
+                    Values::Paths(paths) => {
+                        let first = paths.partition_point(|(_, p)| p.as_str() < path.as_ref());
+                        runs.extend(paths[first..].iter()
+                            .take_while(|(_, p)| p == path.as_ref())
+                            .map(|(r, _)| r.clone()));
+                    }
+                    Values::Positions { .. } => positions.push((page.rows.clone(), value)),
                 }
             }
-            let mut gone=vec![];
-            let mut first=0;
-            for (page,value) in positions {
-                let Values::Positions(pos)=value.as_ref() else {unreachable!()};
-                while first<runs.len() && runs[first].end<=page.start {first+=1}
-                for range in runs[first..].iter().take_while(|r|r.start<page.end) {
-                    let start=(range.start.max(page.start)-page.start) as usize;
-                    let end=(range.end.min(page.end)-page.start) as usize;
-                    for &i in &pos.as_slice::<i64>()[start..end] {
-                        vortex_ensure!(i>=0 && (i as u64)<rows,"delete outside {path}");
-                        if live.contains(i as u64) {gone.push(i as u64)}
+            let mut gone = vec![];
+            let mut first = 0;
+            for (page, value) in positions {
+                let Values::Positions { array, sorted } = value.as_ref() else { unreachable!() };
+                while first < runs.len() && runs[first].end <= page.start {
+                    first += 1;
+                }
+                for range in runs[first..].iter().take_while(|r| r.start < page.end) {
+                    let start = (range.start.max(page.start) - page.start) as usize;
+                    let end = (range.end.min(page.end) - page.start) as usize;
+                    let mut slice = &array.as_slice::<i64>()[start..end];
+                    if *sorted && let Some(bounds) = live.bounds() {
+                        vortex_ensure!(slice[0] >= 0 && (slice[slice.len()-1] as u64) < rows,
+                            "delete outside {path}");
+                        let lo = slice.partition_point(|&i| (i as u64) < bounds.start);
+                        let hi = slice.partition_point(|&i| (i as u64) < bounds.end);
+                        slice = &slice[lo..hi];
+                    }
+                    for &i in slice {
+                        vortex_ensure!(i >= 0 && (i as u64) < rows, "delete outside {path}");
+                        if live.contains(i as u64) {
+                            gone.push(i as u64);
+                        }
                     }
                 }
             }

@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use crate::plan::Object;
 use crate::plan::{AnyCell, Evidence, Need, Retained, SortKey};
-use std::sync::Weak;
+use std::sync::{OnceLock, Weak};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Source {
@@ -84,8 +84,7 @@ pub(crate) struct Scope<W> {
     keys: Mutex<Keys<W>>,
     orders: Vec<SortKey>,
     made: Mutex<FxHashMap<usize, Weak<Shared>>>,
-    held: Vec<Arc<Shared>>,
-    discovered: Mutex<Vec<Arc<Shared>>>,
+    held: OnceLock<Mutex<Vec<Arc<Shared>>>>,
     lent: Vec<Retained>,
     above: Option<Arc<Scope<W>>>,
 }
@@ -98,8 +97,7 @@ impl<W> Default for Scope<W> {
             keys: Mutex::default(),
             orders: vec![],
             made: Mutex::default(),
-            held: vec![],
-            discovered: Mutex::default(),
+            held: OnceLock::new(),
             lent: vec![],
             above: None,
         }
@@ -133,7 +131,7 @@ impl<W> Scope<W> {
         if objects.is_empty() {
             return;
         }
-        if !self.held.is_empty() || !self.lent.is_empty() {
+        if self.held.get().is_some() || !self.lent.is_empty() {
             *self = Self::below(&Arc::new(std::mem::take(self)));
         }
         self.names.add(objects.iter().cloned());
@@ -148,26 +146,45 @@ impl<W> Scope<W> {
     }
 
     pub(crate) fn keep(&mut self, slots: Vec<Arc<Shared>>) {
-        self.held.extend(slots);
+        if !slots.is_empty() {
+            self.held.get_or_init(Mutex::default).lock().extend(slots);
+        }
     }
 
     pub(crate) fn hold(&mut self, cells: Vec<Arc<dyn AnyCell>>) {
+        let mut lent = std::mem::take(&mut self.lent);
         for cell in cells {
-            if let Some(value) = cell.ready() {
-                self.lent.extend(value.downcast_ref::<Retained>().cloned());
-                continue;
-            }
-            if self.find(&cell).is_some() {
-                continue;
-            }
-            self.held.push(self.intern(cell.clone()));
-            for need in cell.inputs() {
-                match need {
-                    Need::Value(child) => self.hold(vec![child.clone()]),
-                    Need::Bytes(span) => {
-                        let key = self.bind(*span);
-                        self.keys.get_mut().entry(key).or_default();
-                    }
+            self.declare(&cell, &mut lent);
+        }
+        self.lent = lent;
+    }
+
+    // Step::More can disclose new cells after the directory has opened.
+    // Use exactly the same slots and range keys as a static declaration.
+    // The enclosing file supplies its own trailer to the resolving turn.
+    pub(crate) fn pin(&self, cell: &Arc<dyn AnyCell>) {
+        self.declare(cell, &mut Vec::new());
+    }
+
+    fn declare(&self, cell: &Arc<dyn AnyCell>, lent: &mut Vec<Retained>) {
+        if let Some(value) = cell.ready() {
+            lent.extend(value.downcast_ref::<Retained>().cloned());
+            return;
+        }
+        if self.find(cell).is_some() {
+            return;
+        }
+        let mut held = self.held.get_or_init(Mutex::default).lock();
+        if self.find(cell).is_some() {
+            return;
+        }
+        held.push(self.intern(cell.clone()));
+        drop(held);
+        for need in cell.inputs() {
+            match need {
+                Need::Value(child) => self.declare(child, lent),
+                Need::Bytes(span) => {
+                    self.keys.lock().entry(self.bind(*span)).or_default();
                 }
             }
         }
@@ -199,21 +216,6 @@ impl<W> Scope<W> {
             *entry = Arc::downgrade(&shared);
             shared
         })
-    }
-
-    pub(crate) fn pin(&self, cell: &Arc<dyn AnyCell>) {
-        let mut pins = self.discovered.lock();
-        if self.find(cell).is_none() {
-            pins.push(self.intern(cell.clone()));
-            drop(pins);
-            for need in cell.inputs() {
-                match need {
-                    Need::Bytes(span) => {self.keys.lock().entry(self.bind(*span)).or_default();}
-                    Need::Value(child) if child.ready().is_none() => self.pin(child),
-                    _ => {}
-                }
-            }
-        }
     }
 
     pub(crate) fn share(&self, cells: Vec<Arc<dyn AnyCell>>) -> Vec<Arc<Shared>> {
@@ -283,7 +285,7 @@ impl<W> Scope<W> {
         {
             return Some(keys);
         }
-        if self.held.is_empty() {
+        if self.held.get().is_none() {
             return None;
         }
         let keys = self.keys.lock();
