@@ -429,12 +429,12 @@ impl<'a> Arrived<'a> {
                 }
                 #[cfg(feature = "counters")]
                 crate::counters::codec();
-                let array = first.codec().decode_erased(&pieces, ctx)?;
+                let array = first.codec().decode_erased(&pieces, wanted.lengths, ctx)?;
                 vortex_ensure!(
                     array.dtype() == plan.dtype() && array.len() == count,
                     "invalid decoded page"
                 );
-                Some(if anywhere {
+                Some(if anywhere || wanted.lengths {
                     array
                 } else {
                     array.execute::<Canonical>(ctx)?.into_array()
@@ -1077,6 +1077,9 @@ impl Program {
     ) -> VortexResult<Option<Decoded>> {
         let mut ctx = self.ctx.clone();
         let mut wanted = self.query.wanted(index, self.limit);
+        wanted.lengths = (self.query.columns[index].dtype.is_utf8() || matches!(self.query.columns[index].dtype, DType::Binary(_)))
+            && matches!(&self.query.projection, Some((_, Output::Project(expr)))
+                if self.query.columns[index].reads_byte_length(expr));
         let membership = self.membership.as_ref().filter(|_| index == 0);
         wanted.membership = membership.filter(|_| matches!(plan.shape(), Shape::List { .. }));
         let mut array = at.chunk(plan, base, &selected, &wanted, &mut ctx)?;

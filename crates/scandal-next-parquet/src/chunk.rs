@@ -14,6 +14,7 @@ use scandal_next::plan::{
 use scandal_parquet::chunk::{data_page_encodings, is_all_dictionary_encoded, uses_dictionary};
 use scandal_parquet::pages::array_reader::try_decode_flat_column_via_array_reader;
 use scandal_parquet::pages::decompress::FastPageDecompressor;
+use scandal_parquet::pages::vortex_page::{ParquetPage, ParquetPageData};
 use scandal_parquet::pages::vortex_page::decode::{
     PageAccumulator, PageLayout, is_supported_encoding, try_decode_single_plain_zero_copy,
 };
@@ -21,6 +22,7 @@ use scandal_parquet::pages::{
     DefLevelSplitter, PageRangePlanner, PageValidity, ParquetPageDecoder,
 };
 use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::{arrays::ChunkedArray, IntoArray};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::{BufferAllocatorRef, ByteBuffer};
@@ -385,6 +387,23 @@ impl Codec for Pages {
     }
 
     fn decode(&self, run: Run<'_, Page>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        if run.reads_byte_length() && !self.codes && matches!(self.dtype, DType::Utf8(_) | DType::Binary(_))
+            && run.iter().all(|p| p.opened.encoding == Encoding::PLAIN
+                && p.opened.validity.is_all_present() && p.mask.all_true()
+                && p.rows == (0..p.opened.validity.logical_len() as u64))
+        {
+            let chunks = run.iter().map(|p| {
+                let data = ParquetPageData::new(
+                    p.opened.values.clone(), Encoding::PLAIN, PhysicalType::BYTE_ARRAY,
+                    0, p.mask.len(), None,
+                );
+                ParquetPage::try_new(data, self.dtype.clone(), p.mask.len())
+            }).collect::<VortexResult<Vec<_>>>()?;
+            if let [only] = chunks.as_slice() {
+                return Ok(only.clone());
+            }
+            return Ok(ChunkedArray::try_new(chunks, self.dtype.clone())?.into_array());
+        }
         let selected = run.iter().map(|p| p.mask.true_count()).sum();
         self.decode_run(selected, run.iter(), ctx)
     }

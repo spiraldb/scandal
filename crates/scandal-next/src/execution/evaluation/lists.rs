@@ -41,6 +41,7 @@ pub(crate) struct Wanted<'a> {
     pub masks: Vec<FieldMask>,
     pub keep: Option<&'a Keep>,
     limit: Option<u64>,
+    pub lengths: bool,
     pub membership: Option<&'a Membership>,
 }
 impl From<Vec<FieldMask>> for Wanted<'_> {
@@ -429,6 +430,7 @@ impl crate::query::BoundQuery {
                     keep: unnest.keep.as_ref(),
                     limit,
                     membership: None,
+                    lengths: false,
                 };
             }
             // The name of the list means the element there.

@@ -22,6 +22,7 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 use vortex_error::{VortexResult, vortex_err};
+use vortex_functions::byte_length::ByteLengthKernel;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -106,6 +107,31 @@ fn bit_packed_codes(bit_width: u8, codes: &[u32]) -> Bytes {
         out.push(u8::try_from(acc & 0xFF).unwrap_or(0));
     }
     Bytes::from(out)
+}
+
+#[test]
+fn plain_lengths_respect_slices_and_validate_selected_strings() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(test_session());
+    let bytes = plain_byte_array_bytes(&[b"skip", b"", "é".as_bytes(), &[b'x'; 128], &[0xff]]);
+    let page = |bytes, ty, start, len| {
+        let mut data = ParquetPageData::new(
+            bytes, Encoding::PLAIN, PhysicalType::BYTE_ARRAY, 0, 5, None,
+        );
+        data.slice_offset = start;
+        ParquetPage::try_new(data, ty, len)
+    };
+    let mut lengths = |array: ArrayRef| -> VortexResult<_> {
+        let values = ParquetPage::byte_length(array.as_opt::<ParquetPage>().unwrap(), &mut ctx)?
+            .expect("PLAIN length kernel");
+        Ok(values.execute::<PrimitiveArray>(&mut ctx)?.as_slice::<u64>().to_vec())
+    };
+    let text = DType::Utf8(Nullability::Nullable);
+    assert_eq!(lengths(page(bytes.clone(), text.clone(), 1, 3)?)?, [0, 2, 128]);
+    assert!(lengths(page(bytes.clone(), text, 4, 1)?).is_err());
+    let binary = DType::Binary(Nullability::NonNullable);
+    assert_eq!(lengths(page(bytes.clone(), binary.clone(), 4, 1)?)?, [1]);
+    assert!(lengths(page(bytes.slice(..bytes.len() - 1), binary, 4, 1)?).is_err());
+    Ok(())
 }
 
 #[test]

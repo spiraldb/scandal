@@ -62,6 +62,7 @@ impl<'a> PlainByteArrays<'a> {
         Ok(())
     }
 
+    #[inline]
     fn advance(&mut self, validate: bool) -> VortexResult<(usize, u32)> {
         let end = self
             .offset
@@ -573,6 +574,21 @@ impl PlainDecoder {
         }
         cursor.validate_run(cursor.offset)?;
         Ok(cursor.has_non_inlined)
+    }
+
+    /// Read only the lengths, with the same bounds and UTF-8 checks as view construction.
+    pub(super) fn plain_lengths(
+        buffer: &[u8], check_utf8: bool, start: usize, count: usize, out: &mut BufferMut<u64>,
+    ) -> VortexResult<()> {
+        let mut cursor = PlainByteArrays::new(buffer, check_utf8);
+        for _ in 0..start {
+            cursor.advance(false)?;
+        }
+        cursor.run_start = cursor.offset;
+        for _ in 0..count {
+            out.push(u64::from(cursor.advance(true)?.1));
+        }
+        cursor.validate_run(cursor.offset)
     }
 
     /// Validates UTF-8 across `present_count` `PLAIN`-encoded `BYTE_ARRAY` items in `buffer`.
