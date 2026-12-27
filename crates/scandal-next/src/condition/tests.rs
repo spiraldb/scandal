@@ -262,6 +262,41 @@ fn predicate(rng: &mut Rng, mode: CompareMode, depth: usize) -> Expression {
             _ => {}
         }
     }
+    if rng.one_in(5) {
+        let field = rng.pick(&[0, 2, 3]);
+        let count = if rng.one_in(64) { 32768 } else { rng.below(12) };
+        let dtype = root_dtype(Nullability::NonNullable)
+            .as_struct_fields()
+            .field_by_index(field)
+            .unwrap();
+        let mut keys = (0..count)
+            .map(|i| {
+                if rng.one_in(12) {
+                    return Scalar::null(dtype.clone());
+                }
+                let value = match field {
+                    0 => Scalar::from(if count > 12 {
+                        i as i32 * 2
+                    } else {
+                        rng.below(10) as i32
+                    }),
+                    2 => Scalar::from(rng.pick(&FLOATS)),
+                    _ => Scalar::from(rng.pick(&STRINGS)),
+                };
+                value.cast(&dtype).unwrap()
+            })
+            .collect::<Vec<_>>();
+        if rng.one_in(2) {
+            keys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        }
+        let list = lit(Scalar::list(dtype, keys, Nullability::NonNullable));
+        let x = col(NAMES[field]);
+        return if rng.one_in(2) {
+            InList.new_expr(mode, [x, list])
+        } else {
+            ListContains.new_expr(mode, [list, x])
+        };
+    }
     let op = rng.pick(&OPS);
     match rng.below(6) {
         0 => is_null(col(rng.pick(&NAMES))),
@@ -363,11 +398,14 @@ fn proofs_agree_with_exact_filters() -> VortexResult<()> {
     let mut floats = [0_u64; 4];
     for case in 0..3000 {
         let nullable_root = rng.one_in(3);
-        let mode = CompareMode::new(if case % 2 == 0 {
-            FloatOrder::TotalOrder
-        } else {
-            FloatOrder::Ieee754
-        });
+        let mode = CompareMode::new(
+            [
+                FloatOrder::TotalOrder,
+                FloatOrder::Ieee754,
+                FloatOrder::ZerosEqual,
+                FloatOrder::Canonical,
+            ][case % 4],
+        );
         let dtype = root_dtype(nullable_root.into());
         let rows = 1 + rng.below(40);
         let table = table(&mut rng, rows, nullable_root);

@@ -1,7 +1,7 @@
 //! Resolve local numbers before flattening a recipe. A parser sees its numbered arguments,
 //! while the byte registry and the queue see the revision named by the declaring scope.
 use super::*;
-use crate::plan::{AnyCell, Need, Retained};
+use crate::plan::{AnyCell, Evidence, Need, Retained, SortKey};
 use std::sync::Weak;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -77,6 +77,7 @@ pub(crate) struct Scope {
     pub(super) resident: Option<crate::scan::Lend>,
     pub(super) names: Sources,
     keys: Mutex<Keys>,
+    orders: Vec<SortKey>,
     made: Mutex<FxHashMap<usize, Weak<pages::Shared>>>,
     held: Vec<Arc<pages::Shared>>,
     lent: Vec<Retained>,
@@ -90,6 +91,21 @@ impl Scope {
             above: Some(above.clone()),
             ..Self::default()
         }
+    }
+
+    // A child is a contiguous part of every enclosing sorted run, even
+    // when a single-child catalog is flattened before we open the file.
+    pub(super) fn inherit(&mut self, plan: &Plan) {
+        self.orders
+            .extend(plan.evidence().iter().filter_map(|e| match e {
+                Evidence::Sorted(keys) => keys.first().copied(),
+                _ => None,
+            }));
+    }
+
+    pub(super) fn orders(&self) -> impl Iterator<Item = SortKey> + '_ {
+        std::iter::successors(Some(self), |s| s.above.as_deref())
+            .flat_map(|s| s.orders.iter().copied())
     }
 
     pub(super) fn list(&mut self, objects: &[(u32, Object)]) {

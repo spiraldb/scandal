@@ -4082,6 +4082,7 @@ dependencies = [
  "vortex-expr",
  "vortex-functions",
  "vortex-mask",
+ "vortex-sequence",
  "vortex-session",
 ]
 

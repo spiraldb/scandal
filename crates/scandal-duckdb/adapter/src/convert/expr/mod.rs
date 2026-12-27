@@ -13,6 +13,7 @@ pub use self::functions::try_from_projection_expression;
 use self::functions::can_push_cast;
 use self::functions::try_from_bound_function;
 
+use scandal::compile::membership::in_list_of;
 use tracing::debug;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
@@ -27,7 +28,6 @@ use vortex::expr::and;
 use vortex::expr::and_collect;
 use vortex::expr::cast;
 use vortex::expr::col;
-use vortex::expr::in_list_of_with_mode;
 use vortex::expr::is_not_null;
 use vortex::expr::is_null;
 use vortex::expr::lit;
@@ -431,7 +431,7 @@ fn try_from_compare_in(
     };
     let element_dtype = list_elements[0].dtype().clone();
     let mode = compare_mode(&element_dtype);
-    let expr = in_list_of_with_mode(element, element_dtype, list_elements, mode)?;
+    let expr = in_list_of(element, element_dtype, list_elements, mode)?;
     Ok(Some(if not_in { not(expr) } else { expr }))
 }
 

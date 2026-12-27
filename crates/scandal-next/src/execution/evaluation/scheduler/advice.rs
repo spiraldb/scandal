@@ -39,7 +39,7 @@ impl Program {
 
     pub(super) fn test_rows(
         &self,
-        id: ConditionId,
+        (id, search): (ConditionId, Option<&crate::condition::Search>),
         cols: &[Column],
         span: &Range<u64>,
         under: &RowSet,
@@ -49,6 +49,17 @@ impl Program {
         let start = now();
         // A stable unary test on a whole page can serve both neighbours.
         let c = self.query.conditions.get(id);
+        let unary = |rows: &Range<u64>, array: &ArrayRef| {
+            let mut ctx = self.ctx.clone();
+            let ordinary = |ctx: &mut vortex_array::ExecutionCtx| {
+                let batch = c.input.build(array.len(), |_| Ok(array.clone()))?;
+                c.filter(&batch, ctx)
+            };
+            match search.filter(|s| s.current(c)) {
+                Some(s) => s.filter(rows, array, &mut ctx, now, ordinary),
+                None => ordinary(&mut ctx),
+            }
+        };
         let hits = if let [col] = c.input.columns[..]
             && !c.is_advice()
             && !c.can_fail()
@@ -63,13 +74,17 @@ impl Program {
                 let mut value = page.get().unwrap().lock();
                 let PageData { rows, array, advice: cache, .. } = value.as_mut().unwrap();
                 if cache.as_ref().is_none_or(|(key, _)| *key != id) {
-                    let batch = c.input.build(rows.len() as usize, |_| Ok(array.clone()))?;
-                    let mask = c.filter(&batch, &mut self.ctx.clone())?;
+                    let mask = unary(&page.rows, array)?;
                     *cache = Some((id, rows.try_intersect_by_rank(&mask)?));
                 }
                 hits.push(cache.as_ref().unwrap().1.intersect(under));
             }
             RowSet::union_all(hits)
+        } else if let [col] = c.input.columns[..]
+            && search.is_some()
+        {
+            let array = selected(&cols[col], span, under)?;
+            under.try_intersect_by_rank(&unary(span, &array)?)?
         } else {
             let batch = c.input.build(under.len() as usize, |col| {
                 selected(&cols[col], span, under)
@@ -123,7 +138,14 @@ impl File {
         while !facts.1.is_empty() && !facts.0.is_empty() {
             let best = self.pick(d, i, &facts, None).expect("only resident tests");
             let id = facts.1.remove(best);
-            facts.0 = d.program.test_rows(id, cols, rows, &facts.0, seat, now)?;
+            facts.0 = d.program.test_rows(
+                (id, d.program.query.conditions.get(id).search().as_ref()),
+                cols,
+                rows,
+                &facts.0,
+                seat,
+                now,
+            )?;
             d.records.late(seat);
         }
         // Other stretches can use the observed selectivity while this

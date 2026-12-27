@@ -45,7 +45,7 @@ pub(super) struct File {
     strips: planning::Layout,
     tables: Mutex<plan::Tables>,
     cold: Vec<Table>,
-    proofs: ArcSwapOption<(u64, Tests)>,
+    proofs: ArcSwapOption<Answers>,
     partition: OnceLock<Partition>,
     through: AtomicUsize,
     remaining: AtomicUsize,
@@ -116,25 +116,19 @@ impl Scheduler {
             set.intersect(&RowSet::from_range(base..end))
                 .shifted_back(base)
         });
-        let skip = selected_rows.as_ref().is_some_and(RowSet::is_empty) || {
-            let mut ctx = program.ctx.clone();
-            // Catalog paths describe data columns only. The synthetic delete flag
-            // has its own schema, whose ordinal zero aliases the first data field.
-            program
-                .query
-                .conditions
-                .iter()
-                .skip(usize::from(program.query.deletes))
-                .map(|c| {
-                    Ok(c.judge(&self.catalog, base..end, false, &mut ctx)?
-                        .reject
-                        .len()
-                        == end - base)
-                })
-                .collect::<VortexResult<Vec<_>>>()?
-                .contains(&true)
+        let opening = self.opening[g].lock().take();
+        let (opening, mut tables) = match opening {
+            Some((root, args, scope, t)) => (Some((root, args, scope)), *t),
+            None => (None, plan::Tables::default()),
         };
-        let (mut root, mut args, mut scope) = match self.opening[g].lock().take() {
+        let skip = selected_rows.as_ref().is_some_and(RowSet::is_empty)
+            || self.catalog.excludes(program, base..end, &mut tables)?;
+        if !skip {
+            for key in parent.orders() {
+                tables.declare(program, 0..end - base, key);
+            }
+        }
+        let (mut root, mut args, mut scope) = match opening {
             Some(turn) => turn,
             None => {
                 self.records.file();
@@ -150,8 +144,7 @@ impl Scheduler {
                 (child, vec![], Scope::below(&parent))
             }
         };
-        let (mut rows, mut cols, mut strips, mut tables, mut cold) =
-            (0, vec![], vec![0..0], vec![], vec![]);
+        let (mut rows, mut cols, mut strips, mut cold) = (0, vec![], vec![0..0], vec![]);
         if !skip {
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
             let read = |s: &Address| io::bytes(&args, s);
@@ -189,7 +182,7 @@ impl Scheduler {
                 }
             }
             let layout = if seen.missing.borrow().is_empty() && root.rows() > 0 {
-                program.columns_of(&root, &seen, &self.records)?
+                program.columns_of(&root, &seen, &self.records, &mut tables)?
             } else {
                 None
             };
@@ -198,15 +191,16 @@ impl Scheduler {
             if missing.is_empty()
                 && let Some((c, s, found)) = layout
                 && !s.is_empty()
-                && let Some((t, more)) = program.zone_inputs(root.rows(), found, &seen, false)?
+                && let Some(more) =
+                    program.zone_inputs(root.rows(), found, &seen, false, &mut tables)?
             {
                 match if !self.prefix && selected_rows.is_none() {
-                    program.answer(root.rows(), &t, &c, &seen)?
+                    program.answer(root.rows(), &mut tables, &c, &seen)?
                 } else {
                     None
                 } {
                     Some(answer) => partial = Some(answer),
-                    None => (rows, cols, strips, tables, cold) = (root.rows(), c, s, t, more),
+                    None => (rows, cols, strips, cold) = (root.rows(), c, s, more),
                 }
             }
             // A single-input reduction can trade its data read for one map read.
@@ -245,7 +239,7 @@ impl Scheduler {
                 scope.keep(seen.cells.take());
                 args.extend(wave.iter().cloned());
                 let mut opening = self.opening[g].lock();
-                *opening = Some((root, args, scope));
+                *opening = Some((root, args, scope, Box::new(tables)));
                 drop(opening);
                 request(&wave);
                 return Ok(());
@@ -253,7 +247,12 @@ impl Scheduler {
             scope.hold(held);
             if let Some(answer) = partial {
                 let Some(credit) = self.output_credit(op, &answer, &[], || {
-                    *self.opening[g].lock() = Some((root, args, std::mem::take(&mut scope)));
+                    *self.opening[g].lock() = Some((
+                        root,
+                        args,
+                        std::mem::take(&mut scope),
+                        Box::new(std::mem::take(&mut tables)),
+                    ));
                     after.delay(op, 0)
                 }) else {
                     return Ok(());
@@ -281,10 +280,7 @@ impl Scheduler {
                 }
             })
             .collect();
-        let proofs = ArcSwapOption::from(Some(Arc::new((
-            self.proof_version(),
-            program.judge(&tables)?,
-        ))));
+        let proofs = ArcSwapOption::from(Some(program.judge(&mut tables)?));
         let strips: planning::Layout = strips.into_iter().map(|r| (r, OnceLock::new())).collect();
         let through = AtomicUsize::new(strips.len());
         let known: Arc<[_]> = cols
@@ -473,8 +469,8 @@ impl File {
             // The same resident evidence can exclude a different set of pages after a delivery.
             let mut proofs = self.proofs.load_full().unwrap();
             if proofs.0 != version {
-                let tables = self.tables.lock();
-                proofs = Arc::new((version, program.judge(&tables)?));
+                let mut tables = self.tables.lock();
+                proofs = program.judge(&mut tables)?;
                 self.proofs.store(Some(proofs.clone()));
             }
             let mut state = self.strip(i).state.lock();
@@ -706,7 +702,14 @@ impl File {
                     }
                     let c = tests.get(id);
                     let version = c.generation();
-                    let hits = match program.test_rows(id, cols, &strip.rows, &under, seat, now) {
+                    let hits = match program.test_rows(
+                        (id, facts.as_ref().unwrap().2[id.0 as usize].as_ref()),
+                        cols,
+                        &strip.rows,
+                        &under,
+                        seat,
+                        now,
+                    ) {
                         // The rows before the failure may be all that a limit needs.
                         Err(cause) if d.prefix => {
                             let (hits, end) =

@@ -8,7 +8,9 @@ use parquet::file::metadata::ParquetMetaData;
 use scandal::compile::MembershipClause;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::{Membership, ZoneColumns, ZoneTable};
-use scandal_next::plan::{Cell, Children, Evidence, FieldPath, Plan, Step};
+use scandal_next::plan::{
+    Cell, Children, Evidence, FieldPath, FloatOrder, NullsOrder, Plan, SortDirection, SortKey, Step,
+};
 use scandal_parquet::ParquetBloom;
 use scandal_parquet::metadata::arrow_schema_to_vortex_dtype;
 use vortex_array::VortexSessionExecute;
@@ -192,7 +194,53 @@ impl File {
                 },
             ))
         }));
-        Ok((fields, vec![zones]))
+        let mut evidence = vec![zones];
+        let metadata = self.metadata().row_group(self.groups[group]);
+        if let Some(order) = metadata.sorting_columns() {
+            // SortingColumn numbers physical leaves. A missing component
+            // ends the prefix, even if later components survive projection.
+            let keys: Vec<_> = order
+                .iter()
+                .map_while(|key| {
+                    let leaf = usize::try_from(key.column_idx).ok()?;
+                    let schema = self.metadata().file_metadata().schema_descr();
+                    if leaf >= schema.num_columns() {
+                        return None;
+                    }
+                    let column = schema.column(leaf);
+                    if column.path().parts().len() != 1 || column.max_rep_level() != 0 {
+                        return None;
+                    }
+                    let original = schema.get_column_root_idx(leaf);
+                    let i = match &self.projection {
+                        Some(p) => p.roots.iter().position(|r| *r == original)?,
+                        None => original,
+                    };
+                    let dtype = self.dtype.as_struct_fields().field_by_index(i)?;
+                    if !dtype.is_int() && !matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
+                        return None;
+                    }
+                    Some(SortKey {
+                        field: FieldOrdinal(i),
+                        direction: if key.descending {
+                            SortDirection::Descending
+                        } else {
+                            SortDirection::Ascending
+                        },
+                        nulls: Some(if key.nulls_first {
+                            NullsOrder::First
+                        } else {
+                            NullsOrder::Last
+                        }),
+                        comparator: FloatOrder::TotalOrder,
+                    })
+                })
+                .collect();
+            if !keys.is_empty() {
+                evidence.push(Evidence::Sorted(keys.into()));
+            }
+        }
+        Ok((fields, evidence))
     }
 
     /// A table may promote flat values after decoding. Pruning bounds stay in the physical domain.
