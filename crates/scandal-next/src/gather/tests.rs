@@ -171,3 +171,29 @@ fn a_short_read_fails_the_live_user() {
     assert!(g.turn().is_err());
     assert!(g.pop().is_err());
 }
+
+#[test]
+fn a_late_lane_uses_paid_bytes_until_evicted() {
+    let (g, _) = fixture(1 << 20);
+    for id in 0..3 {
+        g.announce(id, Arc::from([id])).unwrap();
+        while g.turn().unwrap() {}
+        if id == 1 {
+            assert!(g.next_read(0).is_none());
+        } else {
+            land(g.next_read(0).unwrap());
+        }
+        while g.turn().unwrap() {}
+        let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+        assert_eq!(values(&out, &g), [id as i64]);
+        drop(out);
+        assert!(g.io.memory.drawn() >= 3);
+        if id == 1 {
+            g.make_room(1 << 20);
+            assert_eq!(g.io.memory.drawn(), 0);
+        }
+    }
+    g.end();
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
+    assert_eq!(g.io.memory.drawn(), 0);
+}

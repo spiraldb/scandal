@@ -6,7 +6,7 @@ mod output;
 mod tests;
 
 use crate::decode::scope::Scope;
-use crate::plan::{Plan, Shape, Span};
+use crate::plan::{Plan, Retained, Shape, Span};
 use crate::reads::{Driver, Flight, Reads};
 use crate::scan::Config;
 use block::{Block, Hit};
@@ -15,8 +15,8 @@ pub use output::Delivery;
 use output::Batch;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use scandal_next_core::{Estimate, Link, work::Memory};
-use std::collections::VecDeque;
+use scandal_next_core::{Estimate, Link, work::{Charge, Memory}};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering::*}};
 use std::task::Poll;
 use vortex_array::{ExecutionCtx, dtype::DType};
@@ -25,7 +25,12 @@ use vortex_error::{VortexError, VortexResult, vortex_ensure};
 
 type User = Weak<Block>;
 
+// Only on this pinned plan, whose object numbers never change. The
+// underlying paid allocation owns the credit, even across evictions.
+type Recent = BTreeMap<(u32, u64), (Retained, Charge)>;
+
 pub struct Gather {
+    recent: Arc<Mutex<Recent>>,
     plan: Arc<Plan>,
     columns: Vec<usize>,
     ctx: ExecutionCtx,
@@ -46,7 +51,14 @@ impl Gather {
         let fields = plan.dtype().as_struct_fields();
         vortex_ensure!(columns.iter().all(|&i| i < fields.names().len()), "unknown field");
         let mut scope = Scope::default();
-        scope.resident = config.resident;
+        let recent = Arc::new(Mutex::new(Recent::new()));
+        let retained = recent.clone();
+        let host = config.resident;
+        scope.resident = Some(Arc::new(move |span| {
+            let loan = retained.lock().range(..=(span.object, span.offset)).next_back()
+                .and_then(|(_, (r, _))| r.lend(span));
+            loan.or_else(|| host.as_ref()?(span))
+        }));
         scope.names.add(config.objects.into_iter().enumerate().map(|(i, o)| (i as u32, o)));
         scope.list(plan.objects());
         scope.hold(plan.held().to_vec());
@@ -65,7 +77,7 @@ impl Gather {
                 }
             });
             Self {
-                plan, columns, scope: Arc::new(scope),
+                plan, columns, recent, scope: Arc::new(scope),
                 ctx: ExecutionCtx::new(config.session),
                 io: Reads::new(memory, wake, link, config.reader, Arc::default()),
                 depth: config.reads.max(1),
@@ -123,6 +135,7 @@ impl Gather {
         let width = self.columns.iter().map(|&i| {
             width(&fields.field_by_index(i).unwrap()) + size_of::<Hit>() + size_of::<u64>()
         }).sum::<usize>();
+        self.make_room(head.positions.len() * width * 2);
         let mut working = self.io.memory.available();
         let marks = self.columns.len() * (size_of::<Hit>() + size_of::<u64>());
         for batch in q.iter_mut() {
@@ -196,7 +209,11 @@ impl Gather {
         if let Some(e) = self.failure.lock().clone() { return Err(e) }
         let mut q = self.order.lock();
         let Some(head) = q.front() else {
-            return Ok(if self.ended.load(Acquire) { Poll::Ready(None) } else { Poll::Pending });
+            if self.ended.load(Acquire) {
+                self.recent.lock().clear();
+                return Ok(Poll::Ready(None));
+            }
+            return Ok(Poll::Pending);
         };
         if !head.admitted.load(Acquire) || head.left.load(Acquire) != 0 {
             return Ok(Poll::Pending);
@@ -209,8 +226,16 @@ impl Gather {
         Ok(Poll::Ready(Some(result)))
     }
 
+    fn make_room(&self, need: usize) {
+        if self.io.memory.available() < need {
+            let mut recent = self.recent.lock();
+            while self.io.memory.available() < need && recent.pop_first().is_some() {}
+        }
+    }
+
     pub fn decoded(&self) -> u64 { self.decoded.load(Relaxed) }
     pub fn next_read(self: &Arc<Self>, now: u64) -> Option<Read> {
+        self.make_room(self.io.bytes.load(Relaxed) as usize);
         Driver::next_read(self, now).map(|f| Read(Some(f)))
     }
     pub fn more_reads(&self) -> usize { self.io.ask.arm(|| self.more()) }
@@ -232,6 +257,13 @@ fn width(dtype: &DType) -> usize {
 impl Driver for Gather {
     type User = User;
     fn reads(&self) -> &Reads<User> { &self.io }
+    fn remember(&self, span: Span, bytes: &ByteBuffer) {
+        let mut credit = self.io.memory.empty();
+        if credit.extend(size_of::<((u32, u64), Retained, Charge)>()) {
+            let entry = Retained { object: span.object, offset: span.offset, bytes: bytes.clone() };
+            self.recent.lock().insert((span.object, span.offset), (entry, credit));
+        }
+    }
     fn landed(user: User) { Block::landed(user) }
     fn demand(&self) -> usize {
         if self.failure.lock().is_some() { return 0 }

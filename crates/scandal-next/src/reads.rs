@@ -186,11 +186,16 @@ impl<D: Driver> Flight<D> {
         };
         d.reads().link.land(n, start, now);
         d.reads().landed.fetch_add(1, Relaxed);
+        let mut first = true;
         for (addr, piece) in pieces {
             let s = addr.span;
             let Some(slot) = piece.upgrade() else {
                 continue;
             };
+            if first {
+                d.remember(span, &bytes.0);
+                first = false;
+            }
             let at = (s.offset - span.offset) as usize;
             slot.land(Ok(bytes.slice(at..at + s.len as usize)), D::landed);
         }
@@ -223,6 +228,7 @@ pub(crate) trait Driver: Sized {
     fn priority(&self) -> impl Fn(&Self::User) -> bool;
     fn constrained(&self) -> bool { false }
     fn settled(&self) {}
+    fn remember(&self, _span: Span, _bytes: &ByteBuffer) {}
     fn track(&self) -> bool { false }
     fn wanted(&self, _piece: &Piece<Self::User>) -> bool { true }
 
