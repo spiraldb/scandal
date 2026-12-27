@@ -1,0 +1,55 @@
+# Who reads, and on whose threads
+
+Scandal starts no thread, task or timer and does no I/O. It decides how many reads are under way,
+which ones, how large, and how much memory they hold. The host decides who performs them and with
+what means, and states an upper limit (`Config.reads`).
+
+## The contract (`scandal_next::scan::Scan`)
+
+- `next_read(now) -> Option<Read>` forms one read. The present and the cursor engine only then
+  look at everything that is wanted, drop what the end of the scan or a met limit made useless,
+  take the first place, join its neighbours and mark them as being read. Until then a want is only a want.
+- `more_reads()` is how many more it would hand out now. It is a count. Nothing is joined or bound for it.
+- `Config.reader` is called when there are more than the host was last told, by either call. It runs
+  on the thread that stepped the scan or settled a read, which looks again afterwards.
+- `Read::complete(now, result)` hands over bytes or an error, on the host's clock. An error fails the scan.
+  Dropping a read makes it wantable again. After the end of the scan either does nothing.
+- `seam::Load` does the same for a footer before there is a scan: `step`, `next_read`, `land`.
+
+Memory is reserved when a stretch is planned, before its bytes are wanted, and not in `next_read`.
+A dropped read keeps that reservation, because its stretch still waits for it.
+
+## DataFusion (`scandal-next-datafusion/src/host.rs`, `files.rs`)
+
+- Partitions step the scan on the runtime threads that poll them. None of them blocks or reads.
+- After each step, and in each reader, the execution starts as many readers as `more_reads` asks for.
+  Each calls `next_read` when it runs and goes on until it gets `None`.
+- Local files: Rust files on Tokio's blocking pool of the runtime that polls (`spawn_blocking`).
+  Everything else: a future on that runtime which reads through the object store that the session's
+  `RuntimeEnv` has for the URL (`NextTable::open_in`), and checks the version with each read.
+- Limit: the larger of `datafusion.execution.meta_fetch_concurrency` and the number of partitions.
+- Memory: the limit of the task's memory pool, or 1 GiB for each scan if it has none.
+- The readers belong to the execution. When its last stream goes they are aborted. A blocking call
+  that has begun runs to its end, and its bytes are dropped.
+- If the runtime shuts down, the next partition that is polled elsewhere starts new readers there.
+- Opening a table reads the first footer in the same two ways.
+
+## DuckDB (`scandal-duckdb/adapter/src/table_scan/{next,readers}.rs`, `cpp/file_system.cpp`)
+
+- Files are opened with `FileSystem::GetFileSystem(context).OpenFile` and read with
+  `FileHandle::Read(buffer, len, offset)`, which blocks. One call to `std::fs::metadata` remains, for the
+  change time that DuckDB's `Stats` leaves out.
+- Local files: a pipeline task that is polled steps the scan, and performs a read itself when `next_read` has
+  one. If there are more it wakes one that sleeps. Limit: the pipeline tasks of the scan. DuckDB runs no
+  more of them, so this is a limit of the host and not of Scandal.
+- Remote files (`FileSystem::IsRemoteFile`): tasks of a `TaskExecutor` on DuckDB's async pool, as many as
+  `more_reads` asks for. A turn of a task is one `next_read`, one blocking read and its completion. It then
+  returns `TASK_NOT_FINISHED`, so that other queries get the thread. Limit: `async_threads`.
+- No scan waits for those tasks. A pipeline task with nothing to do returns `BLOCKED` without tasks and is
+  rescheduled through a copy of its `InterruptState` when what it needs has landed.
+- With `async_threads = 0` pipeline tasks read remote files as they do local ones. In a synchronous scan the
+  worker reads as well, next to the async tasks, and sleeps on its thread when there is nothing left to read.
+- The global state ends the executor (`CancelAndDrain`) before it lets go of its files. That waits for
+  blocking reads that have begun, because DuckDB's file system cannot cancel them.
+- Memory: a quarter of `memory_limit` for each scan of the cursor.
+- Bind reads the first footer on the binding thread, one read at a time.
