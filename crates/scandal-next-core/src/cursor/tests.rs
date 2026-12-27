@@ -189,7 +189,7 @@ mod models {
             let called = Arc::new(AtomicUsize::new(0));
             let bell = called.clone();
             let ask = Arc::new(Ask::new(move || { bell.fetch_add(1,Relaxed); }));
-            assert_eq!(ask.told(||0),0);
+            assert_eq!(ask.arm(||0),0);
             let threads:Vec<_> = (0..2).map(|_| {
                 let (ask,wanted) = (ask.clone(),wanted.clone());
                 thread::spawn(move || {
@@ -198,7 +198,7 @@ mod models {
                 })
             }).collect();
             let seen = called.load(Relaxed);
-            let told = ask.told(|| wanted.load(Relaxed));
+            let told = ask.arm(|| wanted.load(Relaxed));
             for t in threads { t.join().unwrap() }
             assert!(told==2 || called.load(Relaxed)>seen,"told {told} of 2 and never called");
         });
@@ -213,13 +213,13 @@ mod models {
             let called = Arc::new(AtomicUsize::new(0));
             let bell = called.clone();
             let ask = Arc::new(Ask::new(move || bell.store(1,Relaxed)));
-            assert_eq!(ask.told(||1),1);
+            assert_eq!(ask.arm(||1),1);
             let (writer,queue) = (ask.clone(),wanted.clone());
             let t = thread::spawn(move || {
                 queue.store(1,Relaxed);
                 writer.changed(||queue.load(Relaxed));
             });
-            let none = ask.told(||wanted.load(Relaxed))==0;
+            let none = ask.arm(||wanted.load(Relaxed))==0;
             t.join().unwrap();
             if none { assert_eq!(called.load(Relaxed),1) }
         });
@@ -240,7 +240,7 @@ mod models {
                 a.changed(|| w.load(Relaxed));
                 true
             });
-            let told = ask.told(|| wanted.load(Relaxed));
+            let told = ask.arm(|| wanted.load(Relaxed));
             t.join().unwrap();
             assert!(told==1 || called.load(Relaxed)==1);
         });
@@ -310,4 +310,18 @@ fn a_prefetch_cannot_swallow_the_only_maker() {
     makers.pop().unwrap().1.land(Arc::from([7]),Resume::landed);
     let resumed = worker.run_io(|op,_,_,_,_| { assert_eq!(*op,1); Ok(()) },|_,_| {});
     assert!(matches!(resumed,Poll::Ready(Ok(true))));
+}
+
+#[cfg(not(all(loom,feature="loom")))]
+#[test]
+fn sampling_a_joinable_batch_cannot_consume_a_miss_wake() {
+    let rings = Arc::new(AtomicUsize::new(0));
+    let seen = rings.clone();
+    let ask = Ask::new(move || { seen.fetch_add(1,Relaxed); });
+    assert_eq!(ask.arm(||0),0);
+    // A second host samples adjacent spans between their insertion and notification.
+    // It has neither taken a read nor promised to start any calls.
+    assert_eq!(ask.arm(||65),65);
+    ask.changed(||65);
+    assert_eq!(rings.load(Relaxed),1);
 }

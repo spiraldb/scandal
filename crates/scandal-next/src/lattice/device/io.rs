@@ -135,8 +135,8 @@ impl Device {
     pub(super) fn next_read(self:&Arc<Self>,now:u64) -> Option<Flight> {
         loop {
             let flight = self.form(now);
-            if flight.is_some() { self.ask.used(); return flight }
-            if self.ask.told(|| self.more())==0 { return None }
+            if flight.is_some() { return flight }
+            if self.ask.arm(|| self.more())==0 { return None }
         }
     }
 

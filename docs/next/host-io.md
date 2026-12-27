@@ -9,12 +9,13 @@ what means, and states an upper limit (`Config.reads`).
 - `next_read(now) -> Option<Read>` forms one read. The first engine and the cursor only then
   look at everything that is wanted, drop what the end of the scan or a met limit made useless,
   take the first place, join its neighbours and mark them as being read. Until then a want is only a want.
-- `more_reads()` is how many more it would hand out now. It is a count. Nothing is joined or bound for it.
-- `Config.reader` is called when there are more than the host was last told, by either call. It runs
-  on the thread that stepped the scan or settled a read, which looks again afterwards.
-- `Read::complete(now, result)` hands over bytes or an error, on the host's clock. An error fails the scan.
-  Dropping a read makes it wantable again. After the end of the scan either does nothing.
-- `seam::Load` does the same for a footer before there is a scan: `step`, `next_read`, `land`.
+- `more_reads()` invites up to that many calls. Nothing is reserved. Joining alone can turn 65 wants into one read.
+- Only `next_read() == None` ends a pull round. Latch `Config.reader` before asking and wait only
+  after None. A concurrent sample cannot consume that wake. Never call back into the scan from it.
+- `Read::complete(now, result)` hands over bytes or an error. A required read error fails the scan.
+  Dropping a read returns the parts still wanted. The cursor ignores a failure after all demand goes away.
+- `seam::Load` uses the same token for a footer. Drive `step`, pull with `next_read`, then complete
+  the token. Bind errors surface on the next step.
 
 Memory is reserved when a stretch is planned, before its bytes are wanted, and not in `next_read`.
 A dropped read keeps that reservation, because its stretch still waits for it.

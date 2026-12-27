@@ -24,7 +24,7 @@ impl Outside {
         self.root.load().as_deref()?.as_ref().ok()?.next_read(now)
     }
     pub fn more_reads(&self) -> usize {
-        self.root.load().as_deref().and_then(|r|r.as_ref().ok()).map_or(0,|d|d.ask.told(||d.more()))
+        self.root.load().as_deref().and_then(|r|r.as_ref().ok()).map_or(0,|d|d.ask.arm(||d.more()))
     }
     pub fn cancel(&self,e:VortexError) { self.close(Some(e)) }
     fn close(&self,error:Option<VortexError>) {

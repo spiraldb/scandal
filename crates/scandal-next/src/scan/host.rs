@@ -108,8 +108,8 @@ pub struct Config {
     /// The same for the one worker with this [`Worker::seat`], if a worker that saw [`Progress::Idle`]
     /// steps again or drops its seat once called. Without it everyone is notified.
     pub ring: Option<Arc<dyn Fn(usize) + Send + Sync>>,
-    /// There are more reads to have than [`Scan::more_reads`] said, or [`Scan::next_read`] when it
-    /// had none. It is called like `notify`, and must not call back in either.
+    /// A caller that got None from [`Scan::next_read`] may ask again. Latch the wake
+    /// before asking. As with `notify`, do not call back into the scan here.
     pub reader: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -353,7 +353,7 @@ impl Scan {
     /// should be under way than there are, or nothing is wanted. [`Config::reader`] is called once
     /// there is one again. The time is on the clock of [`Worker::step`].
     ///
-    /// A host asks after every step and every landing, or keeps [`Self::more_reads`] askers going.
+    /// Ask after each step and landing, or pull until None before sleeping on the reader wake.
     pub fn next_read(&self, now_ns: u64) -> Option<Read> {
         match &self.0 {
             Side::Present(scan) => scan.next_read(now_ns),
@@ -361,9 +361,10 @@ impl Scan {
         }
     }
 
-    /// How many more reads the scan would hand out now. It is a count, and nothing is set aside
-    /// for it. [`Config::reader`] is called once it is greater than what was last told, less the
-    /// reads taken since.
+    /// An invitation to try [`Self::next_read`] up to this many times. Nothing is reserved.
+    /// Joining, cancellation or other callers may exhaust the work in fewer calls.
+    /// Only None from a pull ends a round and lets a caller wait for [`Config::reader`].
+    /// Hosts queuing calls can use [`super::ReaderQueue`] after every step and landing.
     pub fn more_reads(&self) -> usize {
         match &self.0 {
             Side::Present(scan) => scan.more_reads(),

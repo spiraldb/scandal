@@ -213,7 +213,7 @@ impl Present {
     pub fn stats(&self) -> Stats { self.0.enter(|shared| shared.stats()) }
 
     pub fn next_read(&self, now_ns: u64) -> Option<Read> { self.0.enter(|shared| shared.next_read(now_ns)) }
-    pub fn more_reads(&self) -> usize { self.0.enter(|shared| shared.ask.told(|| shared.more())) }
+    pub fn more_reads(&self) -> usize { self.0.enter(|shared| shared.ask.arm(|| shared.more())) }
 }
 
 impl Drop for Present {
@@ -489,13 +489,12 @@ impl Shared {
             let read = self.issue(&|| now_ns, 1, !self.holds(), &mut ExecutionCtx::new(self.session.clone())).pop();
             if read.is_some() {
                 self.stuck.store(false, Release);
-                self.ask.used();
                 return read;
             }
             // A mixed run is left until those who were informed have looked at it.
             if self.holds() { break }
         }
-        self.ask.told(|| self.more());
+        if self.ask.arm(|| self.more())!=0 { self.changed() }
         None
     }
 
