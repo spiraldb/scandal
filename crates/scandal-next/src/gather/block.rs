@@ -98,11 +98,11 @@ impl Block {
     }
 
     pub(super) fn landed(user: User) {
-        if let Some(block) = user.upgrade()
+        if let Some(block) = user.0.upgrade()
             && block.left.fetch_sub(1, AcqRel) == 1
             && let Some(g) = block.owner.upgrade()
         {
-            g.ready.push(Ready::Block(user));
+            g.ready.push(Ready::Block(user.0.clone()));
             (g.notify)();
         }
     }
@@ -126,16 +126,16 @@ impl Block {
             return Ok(());
         }
         let Some(inputs) = result? else { return Ok(()) };
-        let subscribers = work.hits.chunk_by(|a, b| a.batch == b.batch)
-            .map(|same| work.users[same[0].batch as usize].clone()).collect::<Vec<_>>();
+        let waiter = Arc::new((Arc::downgrade(&self), work.hits.chunk_by(|a, b| a.batch == b.batch)
+            .map(|same| work.users[same[0].batch as usize].clone()).collect::<Box<[_]>>()));
         *self.work.lock() = Some(work);
         self.left.store(inputs.len(), Release);
         let mut makers = vec![];
         for input in &inputs {
-            input.1.require(Arc::downgrade(&self), &mut makers, input, Self::landed);
+            input.1.require(Arc::clone(&waiter), &mut makers, input, Self::landed);
         }
         // Cancellation may have crossed this worker turn.
-        for user in &*subscribers {
+        for user in &waiter.1 {
             if !live(user) {
                 self.withdraw(user.as_ptr());
             }

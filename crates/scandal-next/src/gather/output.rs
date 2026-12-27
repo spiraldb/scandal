@@ -15,7 +15,7 @@ struct Column {
     indices: Vec<u64>,
 }
 
-pub(super) struct Batch {
+pub(crate) struct Batch {
     _receipt: Charge,
     pub unfunded: usize,
     pub id: u64,
@@ -50,7 +50,7 @@ impl Batch {
         }
     }
 
-    pub fn put(&self, col: usize, value: &Value, hits: &[Hit]) {
+    pub(super) fn put(&self, col: usize, value: &Value, hits: &[Hit]) {
         let mut dest = self.columns[col].lock();
         if dest.indices.is_empty() {
             dest.indices.resize(self.positions.len(), 0);

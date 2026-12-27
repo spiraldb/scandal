@@ -25,7 +25,9 @@ use vortex_array::{dtype::DType, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_ensure};
 
-type User = Weak<Block>;
+// Slot waiters can test urgency under the pull queue without taking
+// ownership of a block or acquiring the announcement lock.
+type User = Arc<(Weak<Block>, Box<[Weak<Batch>]>)>;
 
 // Only on this pinned plan, whose object numbers never change. The
 // underlying paid allocation owns the credit, even across evictions.
@@ -36,7 +38,7 @@ type Recent = Vec<(usize, Arc<Paid>)>;
 // Scatter can finish many batches on one landing. Let the same
 // workers compact them independently before the consumer polls.
 enum Ready {
-    Block(User),
+    Block(Weak<Block>),
     Batch(Weak<Batch>),
 }
 
@@ -45,6 +47,7 @@ pub struct Gather {
     incoming: SegQueue<(usize, Arc<Paid>)>,
     index: Arc<arc_swap::ArcSwap<Index>>,
     active: AtomicBool,
+    head: std::sync::atomic::AtomicPtr<Batch>,
     plan: Arc<Plan>,
     columns: Vec<usize>,
     ctx: ExecutionCtx,
@@ -116,7 +119,7 @@ impl Gather {
                 }
             });
             Self {
-                plan, columns, index, active: false.into(),
+                plan, columns, index, active: false.into(), head: Default::default(),
                 recent: Default::default(), incoming: Default::default(), scope: Arc::new(scope),
                 ctx: ExecutionCtx::new(config.session),
                 io: Reads::new(memory, wake, link, config.reader, Arc::default()),
@@ -145,6 +148,7 @@ impl Gather {
         if let Some(e) = self.failure.get().cloned() { return Err(e) }
         vortex_ensure!(!self.ended.load(Acquire), "input closed");
         vortex_ensure!(!order.iter().any(|b| b.id == id), "duplicate batch id");
+        if order.is_empty() { self.head.store(Arc::as_ptr(&batch).cast_mut(), Release); }
         order.push_back(batch);
         drop(order);
         (self.notify)();
@@ -167,7 +171,7 @@ impl Gather {
         let mut q = self.order.lock();
         if let Some(i) = q.iter().position(|b| b.id == id) {
             let batch = q.remove(i).unwrap();
-            if i == 0 { self.active.store(q.front().is_some_and(|b| b.admitted.load(Acquire)), Release); }
+            if i == 0 { self.advance(&q); }
             drop(q);
             batch.cancelled.store(true, Release);
             let blocks = std::mem::take(&mut *batch.blocks.lock());
@@ -178,6 +182,11 @@ impl Gather {
             self.changed();
             (self.notify)();
         }
+    }
+
+    fn advance(&self, q: &VecDeque<Arc<Batch>>) {
+        self.head.store(q.front().map_or(std::ptr::null_mut(), |b| Arc::as_ptr(b).cast_mut()), Release);
+        self.active.store(q.front().is_some_and(|b| b.admitted.load(Acquire)), Release);
     }
 
     fn admit(self: &Arc<Self>) -> VortexResult<bool> {
@@ -370,7 +379,7 @@ impl Gather {
         self.output_bytes.fetch_add(result.array.nbytes() as u64, Relaxed);
         self.delivered.fetch_add(head.positions.len() as u64, Relaxed);
         let retired = q.pop_front();
-        self.active.store(q.front().is_some_and(|b| b.admitted.load(Acquire)), Release);
+        self.advance(&q);
         drop(q);
         drop(retired);
         self.io.memory.handoff(&self.io.wake);
@@ -538,13 +547,9 @@ impl Driver for Gather {
         move |_| limit
     }
     fn priority(&self) -> impl Fn(&User) -> bool {
-        let head = std::cell::OnceCell::new();
-        move |u| {
-            let blocks = head.get_or_init(|| self.order.lock().front().map(|b| {
-                b.blocks.lock().iter().map(Arc::as_ptr).collect::<rustc_hash::FxHashSet<_>>()
-            }));
-            blocks.as_ref().is_some_and(|set| set.contains(&u.as_ptr()))
-        }
+        // Identity only. Each weak subscriber pins its address.
+        let head = self.head.load(Acquire).cast_const();
+        move |u| u.1.iter().any(|b| b.as_ptr() == head)
     }
 }
 
