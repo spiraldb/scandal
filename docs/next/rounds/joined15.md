@@ -1,15 +1,34 @@
 # Joined 15
 
-One Scan. Group-key subscriptions and extrema belong to the program.
-The scheduler adds each new zone proof once while the filter stays
-the same. Both hosts bound batches by the worker share of the input.
+TPC-H merged as d247e45e7, pruning as dc91a2e5e. One Scan.
 
-DuckDB Vortex T10 has the same joins. The build barriers separate orders,
-lineitem and customer. In one eight-worker trace the scans handed off
-6, 12 and 3 batches on 6, 8 and 3 workers. Current Scandal gave all
-eight workers 23, 46 and 12 batches respectively. The two customer
-tests used only 2.3 worker ms. The coarsest tested field set the
-stretch. We split individual opens but kept its entire projection
-together, then sliced it after assembly. On a filtered 150k-row file
-the seven slices made DuckDB prepare 1,678,012 string positions for
-239,716 values.
+DuckDB Vortex T10 kept the same joins. Build barriers separate orders,
+lineitem and customer. In an eight-worker trace, 6, 12 and 3 batches
+reached 6, 7 and 3 workers. Current Scandal can bisect runs and steal
+morsels. It handed off 23, 46 and 12 batches across all eight workers.
+The customer tests took only 2.5 worker ms. The coarsest tested field
+set two stretches. Opens were shared but projection built one array
+per stretch. Each slice made DuckDB prepare even the chunks outside it.
+On a 150k-row customer file filtered by market segment, seven slices
+prepared 1,678,012 string positions for 239,716 values.
+
+Keep the tests and reads together. When ready work falls below demand
+and the survivors exceed a host batch, split unordered projection
+before assembly at one output field's page ends, up to one piece per
+worker. The last taker retires the same slots. Splitting before tests
+also helped T10 but took 124 reads against 71 in that comparison.
+
+DuckDB Vortex, Ohm release, five alternating runs. Median ms before
+and after, then current Scandal. All answers agreed.
+
+| Query | 8 workers | 16 workers |
+|---|---:|---:|
+| T10 | 89.7 → 66.4 / 60.4 | 79.5 → 65.5 / 66.8 |
+| T22 | 51.4 → 42.2 / 43.4 | 53.0 → 41.9 / 42.6 |
+| T4 | 44.2 → 44.7 / 40.5 | 45.3 → 44.1 / 41.4 |
+| T3 | 52.4 → 51.4 / 48.2 | 53.6 → 55.0 / 46.2 |
+| Filtered customer | 43.8 → 17.9 / 15.3 | 46.3 → 17.8 / 15.6 |
+
+T10 at eight took 77 → 76 reads and 332 → 298 CPU ms. One worker
+never splits. T22 CPU rose 10% in one session and 3% with order
+reversed, with identical reads. No repeatable loss on one worker.
