@@ -31,6 +31,8 @@ pub(super) struct Keys {
     nan: bool,
     empty: bool,
     prices: [AtomicU64; 2],
+    materialize: [AtomicU64; 2],
+    entries: usize,
 }
 
 enum Values {
@@ -105,6 +107,8 @@ impl Keys {
             null: j == 1 && raw.iter().any(Option::is_none),
             empty: raw.is_empty(),
             prices: Default::default(),
+            materialize: Default::default(),
+            entries: raw.len(),
         })
     }
 

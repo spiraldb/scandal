@@ -2,7 +2,7 @@
 //! No ordering claim survives a run boundary.
 use std::cmp::Ordering;
 use std::ops::Range;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use scandal::kernel::gallop::Walk;
 use vortex_array::arrays::{Constant, Dict, PrimitiveArray, VarBinViewArray};
@@ -14,7 +14,60 @@ use vortex_mask::Mask;
 use super::{Search, Values};
 use crate::plan::{NullsOrder, SortDirection};
 
+fn price(unit: &AtomicU64) -> f64 {
+    f64::from_bits(unit.load(Relaxed))
+}
+
+fn observe(unit: &AtomicU64, elapsed: u64, work: f64) {
+    if elapsed > 0 {
+        let sample = elapsed as f64 / work;
+        let old = price(unit);
+        let updated = if old == 0. {
+            sample
+        } else {
+            old.midpoint(sample)
+        };
+        unit.store(updated.to_bits(), Relaxed);
+    }
+}
+
 impl Search {
+    /// On encoded input the ordinary evaluator can avoid materialization.
+    /// Only risk a trial if expanding its literal list fits in the space
+    /// of one decoded page. Compare the two paths including decode time.
+    pub(crate) fn filter(
+        &self,
+        rows: &Range<u64>,
+        array: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+        now: &dyn Fn() -> u64,
+        ordinary: impl FnOnce(&mut ExecutionCtx) -> VortexResult<Mask>,
+    ) -> VortexResult<Mask> {
+        let keys = self.keys();
+        let trial = matches!(&keys.values, Values::Integers(a)
+            if keys.entries.saturating_mul(size_of::<Scalar>()) <= array.len().saturating_mul(a.ptype().byte_width()))
+            && !keys.empty
+            && !(keys.null && self.negated)
+            && !array.is_canonical()
+            && !array.is::<Dict>()
+            && !array.is::<Constant>();
+        let [direct, decoded] = &keys.materialize;
+        let start = if trial { now() } else { 0 };
+        if trial && price(direct) <= price(decoded) {
+            let mask = ordinary(ctx)?;
+            observe(direct, now().saturating_sub(start), array.len() as f64);
+            return Ok(mask);
+        }
+        let mask = match self.decoded(rows, array, ctx, now)? {
+            Some(mask) => mask,
+            None => ordinary(ctx)?,
+        };
+        if trial {
+            observe(decoded, now().saturating_sub(start), array.len() as f64);
+        }
+        Ok(mask)
+    }
+
     /// None leaves the existing expression responsible. Dictionary order
     /// says nothing about the order of codes or vice versa.
     pub(crate) fn decoded(
@@ -150,10 +203,7 @@ impl Search {
             return Some(vec![]);
         }
         let prices = &self.keys().prices;
-        let cost = |walk: Walk| {
-            let price = f64::from_bits(prices[walk as usize].load(Relaxed));
-            walk.work(n, k) * price
-        };
+        let cost = |walk: Walk| walk.work(n, k) * price(&prices[walk as usize]);
         let walk = match (cost(Walk::Merge), cost(Walk::Gallop)) {
             (0., 0.) if Walk::Gallop.work(n, k) < Walk::Merge.work(n, k) => Walk::Gallop,
             (merge, gallop) if merge <= gallop => Walk::Merge,
@@ -168,17 +218,7 @@ impl Search {
             |i| hits.push(run.start + i),
         );
         let elapsed = now().saturating_sub(start);
-        if elapsed != 0 {
-            let price = &prices[walk as usize];
-            let sample = elapsed as f64 / walk.work(n, k);
-            let old = f64::from_bits(price.load(Relaxed));
-            let unit = if old == 0. {
-                sample
-            } else {
-                old.midpoint(sample)
-            };
-            price.store(unit.to_bits(), Relaxed);
-        }
+        observe(&prices[walk as usize], elapsed, walk.work(n, k));
         Some(hits)
     }
 }

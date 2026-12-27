@@ -1,7 +1,8 @@
+use std::cell::Cell;
 use std::sync::Arc;
 
 use scandal::FieldOrdinal;
-use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
+use vortex_array::arrays::{ChunkedArray, PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::dtype::Nullability::{NonNullable, Nullable};
 use vortex_array::scalar::Scalar;
 use vortex_array::{IntoArray, VortexSessionExecute};
@@ -62,10 +63,26 @@ fn gallop_skips_zones_without_losing_ties() -> VortexResult<()> {
                     comparator: FloatOrder::TotalOrder,
                 },
             );
+            // The split crosses a tie. Both the expression on the original
+            // chunks and a materialized intersection must keep both sides.
+            let chunks = ChunkedArray::try_new(
+                vec![column.slice(0..2)?, column.slice(2..column.len())?],
+                column.dtype().clone(),
+            )?
+            .into_array();
+            let input = StructArray::try_from_iter([("x", chunks.clone())])?.into_array();
+            let expected = c.filter(&rows, &mut ctx)?;
+            let time = Cell::new(0);
+            let now = || time.replace(time.get() + 1);
+            for _ in 0..3 {
+                let mask = search.filter(&(0..n), &chunks, &mut ctx, &now, |ctx| {
+                    c.filter(&input, ctx)
+                })?;
+                assert_eq!(mask, expected);
+            }
             let before = ZONES.get();
             let proof = search.zones(c, 0..n, &table, &mut ctx)?.unwrap();
             assert!(ZONES.get() - before < rows.len() / 10);
-            let expected = c.filter(&rows, &mut ctx)?;
             for (i, v) in values.iter().enumerate() {
                 let row = i as u64;
                 assert_eq!(proof.accept.contains(row), expected.value(i));

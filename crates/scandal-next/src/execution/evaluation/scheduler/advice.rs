@@ -51,13 +51,14 @@ impl Program {
         let c = self.query.conditions.get(id);
         let unary = |rows: &Range<u64>, array: &ArrayRef| {
             let mut ctx = self.ctx.clone();
-            if let Some(s) = search.filter(|s| s.current(c))
-                && let Some(mask) = s.decoded(rows, array, &mut ctx, now)?
-            {
-                return Ok(mask);
+            let ordinary = |ctx: &mut vortex_array::ExecutionCtx| {
+                let batch = c.input.build(array.len(), |_| Ok(array.clone()))?;
+                c.filter(&batch, ctx)
+            };
+            match search.filter(|s| s.current(c)) {
+                Some(s) => s.filter(rows, array, &mut ctx, now, ordinary),
+                None => ordinary(&mut ctx),
             }
-            let batch = c.input.build(array.len(), |_| Ok(array.clone()))?;
-            c.filter(&batch, &mut ctx)
         };
         let hits = if let [col] = c.input.columns[..]
             && !c.is_advice()
