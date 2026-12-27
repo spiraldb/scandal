@@ -12,10 +12,10 @@ use vortex::buffer::Buffer;
 use vortex::dtype::BigCast;
 use vortex::dtype::DecimalDType;
 use vortex::dtype::DecimalType;
-use vortex::dtype::NativeDecimalType;
+use vortex::dtype::{NativeDecimalType, i256};
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
-use vortex::error::vortex_bail;
+use vortex::error::{vortex_bail, vortex_err};
 
 use crate::duckdb::VectorBuffer;
 use crate::duckdb::VectorRef;
@@ -45,18 +45,30 @@ pub(crate) fn new_exporter(
         values_type,
         values,
     } = array.into_data_parts();
-    // A grouped wide integer sum is bound as HUGEINT. All i128 values
-    // fit, including those beyond the precision of DECIMAL(38, 0).
-    let dest_values_type = if decimal_dtype == DecimalDType::new(39, 0) && values_type == DecimalType::I128 {
-        DecimalType::I128
-    } else {
-        precision_to_duckdb_storage_size(&decimal_dtype)?
-    };
-
     if validity.definitely_all_null() {
         return Ok(all_invalid::new_exporter());
     }
 
+    // A wide signed integer sum is bound as HUGEINT. Vortex stores
+    // precision 39 in i256. Check the conversion before passing the buffer
+    // to DuckDB, including values beyond the range of DECIMAL(38, 0).
+    if decimal_dtype == DecimalDType::new(39, 0) {
+        if values_type != DecimalType::I256 {
+            vortex_bail!("expected 256-bit precision-39 values");
+        }
+        let mask = validity.execute_mask(len, ctx)?;
+        let source = Buffer::<i256>::from_byte_buffer(values.into_host_sync());
+        let values = source.iter().enumerate().map(|(i, &value)| {
+            if !mask.value(i) { return Ok(0); }
+            <i128 as BigCast>::from(value)
+                .ok_or_else(|| vortex_err!("wide integer sum exceeds i128 range"))
+        }).collect::<VortexResult<Vec<_>>>()?;
+        let values = Buffer::from(values);
+        let shared_buffer = VectorBuffer::new(values.clone());
+        let exporter = Box::new(DecimalZeroCopyExporter { values, shared_buffer });
+        return Ok(validity::new_exporter_with_mask(mask, exporter));
+    }
+    let dest_values_type = precision_to_duckdb_storage_size(&decimal_dtype)?;
     let exporter = if values_type == dest_values_type {
         match_each_decimal_value_type!(values_type, |D| {
             let buffer = Buffer::<D>::from_byte_buffer(values.into_host_sync());

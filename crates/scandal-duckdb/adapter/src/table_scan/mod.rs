@@ -20,8 +20,6 @@ use ::vortex::array::arrays::StructArray;
 use ::vortex::array::arrays::chunked::ChunkedArrayExt as _;
 use ::vortex::array::arrays::DecimalArray;
 use ::vortex::array::builtins::ArrayBuiltins;
-use ::vortex::array::match_each_decimal_value_type;
-use ::vortex::buffer::Buffer;
 use ::vortex::dtype::DecimalDType;
 use ::vortex::dtype::DecimalType;
 use ::vortex::error::VortexExpect;
@@ -715,21 +713,9 @@ fn export_sums(
         let dt = *field.dtype().as_decimal_opt().ok_or_else(|| vortex_err!("expected decimal sum"))?;
         let values = field.clone().execute::<DecimalArray>(ctx)?;
         if wide {
-            if values.values_type() != DecimalType::I128 {
-                let validity = values.validity()?;
-                let valid = validity.execute_mask(len, ctx)?;
-                let buf = match_each_decimal_value_type!(values.values_type(), |D| {
-                    let buf = values.buffer::<D>();
-                    buf.iter().enumerate().map(|(i, &raw)| {
-                        if !valid.value(i) { return Ok(0); }
-                        <i128 as ::vortex::dtype::BigCast>::from(raw)
-                            .ok_or_else(|| vortex_err!("wide integer sum exceeds i128 range"))
-                    }).collect::<VortexResult<Vec<_>>>()?
-                });
-                *field = DecimalArray::new(Buffer::from(buf), dt, validity, ctx).into_array();
-            } else {
-                *field = values.into_array();
-            }
+            // Materialize even a constant as a decimal vector. The exporter
+            // transfers its unscaled words into DuckDB's HUGEINT storage.
+            *field = values.into_array();
         } else {
             let output = DecimalDType::new(38, dt.scale());
             *field = if dt.precision() <= 38 && values.values_type() == DecimalType::I128 {
@@ -752,7 +738,10 @@ mod tests {
     use ::vortex::array::arrays::{Decimal, SliceArray};
     use ::vortex::array::arrays::struct_::StructArrayExt;
     use ::vortex::array::validity::Validity;
+    use ::vortex::buffer::Buffer;
     use ::vortex::dtype::{FieldNames, i256};
+    use crate::cpp::duckdb_type::DUCKDB_TYPE_HUGEINT;
+    use crate::duckdb::{DataChunk, LogicalType};
 
     #[test]
     fn populated_sums_keep_their_buffer_without_a_mask() -> VortexResult<()> {
@@ -806,23 +795,12 @@ mod tests {
         let sliced = SliceArray::try_new(table, 1..4)?.into_array();
 
         let narrowed = export_sums(sliced, &[(0, true)], &mut ctx)?;
-        let struct_arr = narrowed.execute::<StructArray>(&mut ctx)?;
-        assert_eq!(struct_arr.len(), 3);
-        let parts = struct_arr.into_data_parts();
-
-        let field = &parts.fields[0];
-        assert_eq!(
-            field.dtype().as_decimal_opt(),
-            Some(&dec39)
-        );
-        let dec = field.clone().execute::<DecimalArray>(&mut ctx)?;
-        let dec_parts = dec.into_data_parts();
-        let mask = dec_parts.validity.execute_mask(3, &mut ctx)?;
-        assert!(mask.value(0));
-        assert!(!mask.value(1));
-        assert!(mask.value(2));
-        let vals = Buffer::<i128>::from_byte_buffer(dec_parts.values.into_host_sync());
-        assert_eq!(vals.as_slice(), &[100i128, 0, -5]);
+        let mut exporter = ArrayExporter::try_new_from_array(narrowed, &ConversionCache::default(), ctx)?;
+        let mut chunk = DataChunk::new([LogicalType::new(DUCKDB_TYPE_HUGEINT)]);
+        assert!(exporter.export(&mut chunk, None)?);
+        let values = chunk.get_vector(0).as_slice_with_len::<i128>(3);
+        assert_eq!(values, &[100, 0, -5]);
+        assert!(String::try_from(&*chunk)?.contains("100, NULL, -5"));
         Ok(())
     }
 }
