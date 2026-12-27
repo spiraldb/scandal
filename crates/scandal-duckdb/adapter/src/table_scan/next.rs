@@ -287,7 +287,14 @@ impl Bound {
                 fetch: *fetch,
             });
         }
-        config.batch_rows = super::duckdb_vector_size();
+        // ArrayExporter drains a projection over as many DataChunks as it
+        // takes. Only bound the scan handoff when the next vector can
+        // change which rows are needed, or for a non-projection emit.
+        if limit.is_some() || config.top_k.is_some()
+            || !matches!(query.emit, scandal::plan::Emit::Project(_))
+        {
+            config.batch_rows = super::duckdb_vector_size();
+        }
         Host::new(
             context,
             Arc::clone(&self.files),
