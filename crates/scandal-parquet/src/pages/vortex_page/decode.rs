@@ -419,116 +419,40 @@ impl PageAccumulator {
         slice_len: usize,
         mask: Option<&Mask>,
     ) -> VortexResult<()> {
+        macro_rules! narrow {
+            ($out:expr, $physical:ty, $logical:ty) => {
+                append_plain_mapped(
+                    payload, page_rows, slice_offset, slice_len, mask,
+                    |chunk| {
+                        let value = <$physical>::from_le_bytes(chunk);
+                        let narrow = value as $logical;
+                        (narrow as _, <$physical>::from(narrow) == value)
+                    },
+                    $out,
+                )
+            };
+        }
         match (&mut self.inner, self.layout) {
             (AccumulatorInner::Fixed1(out), PageLayout::NarrowInt32(PType::I8)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 4]| {
-                        let v = i32::from_le_bytes(c);
-                        i8::try_from(v)
-                            .map(i8::cast_unsigned)
-                            .map_err(|_| vortex_err!("INT32 value {v} exceeds I8 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i32, i8)
             }
             (AccumulatorInner::Fixed1(out), PageLayout::NarrowInt32(PType::U8)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 4]| {
-                        let v = i32::from_le_bytes(c);
-                        u8::try_from(v.cast_unsigned())
-                            .map_err(|_| vortex_err!("INT32 value {v} exceeds U8 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i32, u8)
             }
             (AccumulatorInner::Fixed2(out), PageLayout::NarrowInt32(PType::I16)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 4]| {
-                        let v = i32::from_le_bytes(c);
-                        i16::try_from(v)
-                            .map(i16::cast_unsigned)
-                            .map_err(|_| vortex_err!("INT32 value {v} exceeds I16 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i32, i16)
             }
             (AccumulatorInner::Fixed2(out), PageLayout::NarrowInt32(PType::U16)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 4]| {
-                        let v = i32::from_le_bytes(c);
-                        u16::try_from(v.cast_unsigned())
-                            .map_err(|_| vortex_err!("INT32 value {v} exceeds U16 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i32, u16)
             }
             (AccumulatorInner::Fixed1(out), PageLayout::NarrowInt64(DecimalType::I8)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 8]| {
-                        let v = i64::from_le_bytes(c);
-                        i8::try_from(v)
-                            .map(i8::cast_unsigned)
-                            .map_err(|_| vortex_err!("INT64 value {v} exceeds I8 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i64, i8)
             }
             (AccumulatorInner::Fixed2(out), PageLayout::NarrowInt64(DecimalType::I16)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 8]| {
-                        let v = i64::from_le_bytes(c);
-                        i16::try_from(v)
-                            .map(i16::cast_unsigned)
-                            .map_err(|_| vortex_err!("INT64 value {v} exceeds I16 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i64, i16)
             }
             (AccumulatorInner::Fixed4(out), PageLayout::NarrowInt64(DecimalType::I32)) => {
-                append_plain_mapped(
-                    payload,
-                    page_rows,
-                    slice_offset,
-                    slice_len,
-                    mask,
-                    |c: [u8; 8]| {
-                        let v = i64::from_le_bytes(c);
-                        i32::try_from(v)
-                            .map(i32::cast_unsigned)
-                            .map_err(|_| vortex_err!("INT64 value {v} exceeds I32 range"))
-                    },
-                    out,
-                )
+                narrow!(out, i64, i32)
             }
             (AccumulatorInner::Fixed4(out), PageLayout::Fixed4) => append_plain_fixed(
                 payload,

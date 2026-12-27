@@ -1225,3 +1225,36 @@ fn narrow_int_bool_flba_i64_decimal_and_dict_codes_disjoint_range() -> VortexRes
 
     Ok(())
 }
+
+#[test]
+fn plain_narrow_checks_only_selected_words() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(test_session());
+    for (ty, lo, hi) in [
+        (PType::I8, -128, 127),
+        (PType::U8, 0, 255),
+        (PType::I16, -32768, 32767),
+        (PType::U16, 0, 65535),
+    ] {
+        for bad in [lo - 1, hi + 1] {
+            let mut src = [lo; 65];
+            src[31] = bad;
+            src[64] = hi;
+            let data = ParquetPageData::new(
+                plain_i32_bytes(&src), Encoding::PLAIN, PhysicalType::INT32, 0, src.len(), None,
+            );
+            let page = ParquetPage::try_new(
+                data, DType::Primitive(ty, Nullability::NonNullable), src.len(),
+            )?;
+            assert!(page.clone().execute::<Canonical>(&mut ctx).is_err());
+            let mask = Mask::from_iter((0..src.len()).map(|i| i != 31));
+            let filtered = FilterArray::try_new(page, mask)?.into_array()
+                .execute::<Canonical>(&mut ctx)?.into_primitive();
+            assert_eq!(filtered.len(), 64);
+            for (i, expected) in [(0, lo), (63, hi)] {
+                assert_eq!(filtered.as_ref().execute_scalar(i, &mut ctx)?
+                    .as_primitive().as_::<i32>(), Some(expected));
+            }
+        }
+    }
+    Ok(())
+}
