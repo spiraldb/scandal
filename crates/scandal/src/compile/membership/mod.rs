@@ -51,10 +51,14 @@ where
         .into_iter()
         .map(|k| Some(ScalarValue::Primitive(k.into())))
         .collect();
-    let list = Scalar::try_new(
-        DType::List(dtype.into(), NonNullable),
-        Some(ScalarValue::Tuple(values)),
-    )?;
+    // SAFETY: NativePType is sealed. Each T converts to its own PValue
+    // variant, and every element and the list itself are present.
+    let list = unsafe {
+        Scalar::new_unchecked(
+            DType::List(dtype.into(), NonNullable),
+            Some(ScalarValue::Tuple(values)),
+        )
+    };
     Ok(in_list_with_mode(needle, lit(list), mode))
 }
 
