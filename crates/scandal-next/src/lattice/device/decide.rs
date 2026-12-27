@@ -36,10 +36,18 @@ impl File {
         }
         if let Some(hits) = hits { state.0 = state.0.intersect(&hits); }
         if !state.0.is_empty() && !state.1.is_empty() {
-            // A test that waits for no read may spare the others theirs.
-            let near = |id:&ConditionId| lattice.query.conditions.get(*id).input.columns.iter().all(|&col|
-                covering(&cols[col],&strip.rows).all(|j| cols[col].2[j].value.get().is_some()
-                    || self.inputs[col][j].lock().as_ref().is_some_and(|input|input.args.is_empty())));
+            // An infallible test may spare the delete read. Price the actual blob,
+            // since its decoded flags can be much smaller than its position list.
+            let bytes = |id:&ConditionId| lattice.query.conditions.get(*id).input.columns.iter().map(|&col|
+                covering(&cols[col],&strip.rows).map(|j| {
+                    let page = &cols[col].2[j];
+                    if page.value.get().is_some() { return 0. }
+                    self.inputs[col][j].lock().as_ref().map_or(0.,|input|Inputs::unread(&input.args) / self.users(page).len().max(1) as f64)
+                }).sum::<f64>()).sum::<f64>();
+            let deletes = if lattice.query.deletes && state.1.len()>1 && state.1.contains(&ConditionId(0)) {
+                bytes(&ConditionId(0))
+            } else { 0. };
+            let near = |id:&ConditionId| { let cost = bytes(id); cost==0. || cost<deletes };
             let best = lattice.choose_test(strip,&state,cols,near);
             let id = state.1.remove(best);
             let needed = state.0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);

@@ -136,7 +136,8 @@ fn two_groups_share_one_blob_of_deletes() {
         // One read of the blob serves both groups, and each group decodes its own rows of it.
         assert_eq!(scan(plan, &gone, None, at_once).unwrap(), (vec![0, 2, 3, 4, 7], [2, 1]));
         let plan = Plan::deleting(file(), blob(0..24)).unwrap();
-        assert_eq!(scan(plan, &gone, Some(at_least(2)), at_once).unwrap(), (vec![2, 3, 4, 7], [2, 1]));
+        // The filter now joins the adjacent data ranges before asking for deletes.
+        assert_eq!(scan(plan, &gone, Some(at_least(2)), at_once).unwrap(), (vec![2, 3, 4, 7], [1, 1]));
     }
 }
 
@@ -258,7 +259,6 @@ fn a_count_of_nulls_needs_no_value() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: deletes are read before the filter"]
 fn zones_or_an_infallible_filter_can_discard_the_blob() {
     let dtype = root().as_struct_fields().field_by_index(0).unwrap();
     let table = ZoneTable::from_zones(dtype, [ROWS].into(), &[Zone {
@@ -271,7 +271,8 @@ fn zones_or_an_infallible_filter_can_discard_the_blob() {
             plan.with_evidence(Evidence::Zones(Arc::new(move |_| Some(cell.clone()))))
         } else { plan };
         let plan = Plan::deleting(Arc::new(plan), blob(0..4096)).unwrap();
-        assert_eq!(scan(plan, &[], Some(at_least(8)), false).unwrap(), (vec![], [if zoned { 0 } else { 2 }, 0]));
+        // Both adjacent data ranges join in one read unless the zone excludes them.
+        assert_eq!(scan(plan, &[], Some(at_least(8)), false).unwrap(), (vec![], [if zoned { 0 } else { 1 }, 0]));
     }
 }
 

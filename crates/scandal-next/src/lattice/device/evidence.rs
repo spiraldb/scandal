@@ -14,7 +14,7 @@ pub(in crate::lattice::cursor::device) struct Inputs {
 impl Inputs {
     // A keyed span can still be waiting for its first subscriber.
     // Admission charges its maker once. Pricing counts any unlanded bytes.
-    fn unread(args:&Args) -> f64 {
+    pub(super) fn unread(args:&Args) -> f64 {
         args.iter().filter(|(_,s)|s.value.get().is_none())
             .map(|(s,_)|u64::from(s.len)).sum::<u64>() as f64
     }
