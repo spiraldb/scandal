@@ -7,7 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["gather"]
 gather = []
 audit = []
 counters = ["scandal-next-core/counts"]
