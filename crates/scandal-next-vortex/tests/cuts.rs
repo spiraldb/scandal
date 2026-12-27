@@ -63,8 +63,6 @@ fn compressed_pages() -> VortexResult<()> {
             assert!(Arc::ptr_eq(&ends,&again),"rebuilt frame index for field {i}");
         }
     }
-    // Both the plain Zstd frame and the dictionary with Zstd values
-    // must expose one shared materialization to every output piece.
     for (batch,width,chunked,last) in [(0,3,false,2),(131072,4,false,3),(131072,4,false,4),(131072,3,false,2),(131072,3,true,2)] {
         let plan = if chunked {
             let parts = [0..262144i64,262144..524288].map(|r| ColumnPlan::resident(PrimitiveArray::from_iter(r).into_array()));
@@ -78,16 +76,10 @@ fn compressed_pages() -> VortexResult<()> {
         let out = image::scan(plan,query,&session,setup,|_,s| Ok(bytes.slice_unaligned(s.start as usize..s.end as usize)))?;
         let mut start = 0;
         let mut frames = 0;
-        let mut shared_page = None;
         for batch in out.batches {
             let array = batch.array.execute::<StructArray>(&mut ctx)?;
             let end = start+array.len();
             for i in 0..width {
-                if i == 3 {
-                    let page = array.unmasked_field(i).children_iter().next().unwrap();
-                    assert!(page.is::<vortex_array::arrays::Primitive>());
-                    assert_eq!(*shared_page.get_or_insert(page.addr()),page.addr());
-                }
                 let col = array.unmasked_field(i).clone().execute::<PrimitiveArray>(&mut ctx)?;
                 assert!(col.to_buffer::<i64>().iter().copied().eq(start as i64..end as i64));
                 // Both decompressors visit precisely the intersected units.

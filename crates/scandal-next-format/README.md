@@ -144,19 +144,20 @@ fn main() -> VortexResult<()> {
                 }
             }
             Progress::Continue => {}
+            Progress::Reads(_) => unreachable!("the bank has the reads"),
             Progress::Done => break,
         }
     }
     assert_eq!(output, [7, 3]);
-    assert_eq!((requests, bytes), (1, data.len() as u64));
+    // The cursor reads the values again. It does not use the suffix that came with the count.
+    assert_eq!((requests, bytes), (2, data.len() as u64 + 12));
     Ok(())
 }
 ```
 
-The host can set `config.reads` (in-flight slots), `config.workers`,
-`config.memory` (bytes) and `config.link` (latency_ns and bytes_per_s).
-The first trailer read includes up to 64 KiB of suffix. Reused bytes
-do not count as another request. With a free slot and too few bytes in
+The bank sets the memory in bytes and the reads in flight. The host can set
+`config.workers` and `config.link` (latency_ns and bytes_per_s).
+The first trailer read includes up to 64 KiB of suffix. With a free slot and too few bytes in
 flight, the scan can fetch projected bytes before a filter settles.
 It waits for a passing selection before decoding them.
 

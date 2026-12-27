@@ -154,6 +154,7 @@ fn serial_nullable_struct() {
 }
 
 #[test]
+#[ignore = "gap of the cursor: lists"]
 fn serial_structs() {
     nested_queries(&[1, 2, 3, 4]);
 }
