@@ -60,12 +60,13 @@ impl Lattice {
         config.workers = workers;
         if let Some((memory,reads)) = budget { config.memory = memory; config.reads = reads; }
         config.objects = self.sources.clone();
-        let (seats,outside) = self.drive(config,false,ring)?;
+        let outside = self.drive(config,false,ring)?;
         let read = Arc::new(read);
-        Ok(seats.into_iter().map(|(_,mut step)| {
+        Ok((0..workers).map(|_| {
+            let mut driver = outside.driver().unwrap();
             let (outside,read) = (outside.clone(),read.clone());
             Box::new(move |now:&dyn Fn()->u64| {
-                let progress = step(now);
+                let progress = outside.step(&mut driver,now);
                 while let Some(flight) = outside.next_read(now()) { let bytes = read(flight.span()); flight.land(now(),Ok(bytes)) }
                 progress
             }) as Box<device::Drive>

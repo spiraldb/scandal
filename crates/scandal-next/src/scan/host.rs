@@ -11,8 +11,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult};
 use vortex_session::VortexSession;
 
-use crate::lattice::{Lattice,cursor::device::{self,Drive,Outside}};
-use crossbeam_queue::SegQueue;
+use crate::lattice::{Lattice,cursor::device::{self,Driver,Outside}};
 use super::{Present, PresentWorker};
 use crate::condition::Advice;
 #[cfg(test)]
@@ -107,7 +106,7 @@ pub struct Config {
     /// been notified since. It is called on any thread that uses the scan, and must not call back in.
     pub notify: Arc<dyn Fn() + Send + Sync>,
     /// The same for the one worker with this [`Worker::seat`], if a worker that saw [`Progress::Idle`]
-    /// always steps again once it is called. Without it everyone is notified.
+    /// steps again or drops its seat once called. Without it everyone is notified.
     pub ring: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     /// There are more reads to have than [`Scan::more_reads`] said, or [`Scan::next_read`] when it
     /// had none. It is called like `notify`, and must not call back in either.
@@ -302,7 +301,7 @@ pub struct Scan(Side);
 
 enum Side {
     Present(Present),
-    Cursor(Arc<SegQueue<(usize,Box<Drive>)>>,Arc<Outside>),
+    Cursor(Arc<Outside>),
 }
 
 /// The right of one thread at a time to work on a scan. Workers come and go while it runs. A worker
@@ -312,7 +311,7 @@ pub struct Worker(Hand);
 
 enum Hand {
     Present(PresentWorker),
-    Cursor(Option<(usize,Box<Drive>)>,Arc<SegQueue<(usize,Box<Drive>)>>,Arc<Outside>),
+    Cursor(Option<Driver>,Arc<Outside>),
 }
 
 impl Scan {
@@ -333,15 +332,15 @@ impl Scan {
         lattice.batch = config.batch_rows.max(1) as u64;
         let notify = config.notify.clone();
         let ring = config.ring.take().unwrap_or_else(|| Arc::new(move |_| notify()));
-        let (workers, outside) = lattice.drive(config, ordered, move |seat| ring(seat))?;
-        Ok(Self(Side::Cursor(Arc::new(workers), outside)))
+        let outside = lattice.drive(config, ordered, move |seat| ring(seat))?;
+        Ok(Self(Side::Cursor(outside)))
     }
 
     /// One for each thread, or each partition, that is to work on it.
     pub fn worker(&self) -> Worker {
         Worker(match &self.0 {
             Side::Present(scan) => Hand::Present(scan.worker()),
-            Side::Cursor(seats,outside) => Hand::Cursor(seats.pop(),seats.clone(),outside.clone()),
+            Side::Cursor(outside) => Hand::Cursor(outside.driver(),outside.clone()),
         })
     }
 
@@ -354,7 +353,7 @@ impl Scan {
     pub fn next_read(&self, now_ns: u64) -> Option<Read> {
         match &self.0 {
             Side::Present(scan) => scan.next_read(now_ns),
-            Side::Cursor(_,outside) => outside.next_read(now_ns).map(Read::cursor),
+            Side::Cursor(outside) => outside.next_read(now_ns).map(Read::cursor),
         }
     }
 
@@ -364,7 +363,7 @@ impl Scan {
     pub fn more_reads(&self) -> usize {
         match &self.0 {
             Side::Present(scan) => scan.more_reads(),
-            Side::Cursor(_,outside) => outside.more_reads(),
+            Side::Cursor(outside) => outside.more_reads(),
         }
     }
 
@@ -373,21 +372,21 @@ impl Scan {
     pub fn cancel(&self, error: VortexError) {
         match &self.0 {
             Side::Present(scan) => scan.cancel(error),
-            Side::Cursor(_,outside) => outside.cancel(error),
+            Side::Cursor(outside) => outside.cancel(error),
         }
     }
 
     pub fn stats(&self) -> Stats {
         match &self.0 {
             Side::Present(scan) => scan.stats(),
-            Side::Cursor(_,outside) => outside.stats(),
+            Side::Cursor(outside) => outside.stats(),
         }
     }
 
     /// Memory that a cursor holds.
     #[cfg(test)]
     pub(crate) fn drawn(&self) -> usize {
-        match &self.0 { Side::Cursor(_,outside) => outside.drawn(), _ => unreachable!("only of a cursor") }
+        match &self.0 { Side::Cursor(outside) => outside.drawn(), _ => unreachable!("only of a cursor") }
     }
 
     #[cfg(test)]
@@ -402,13 +401,7 @@ impl Scan {
 impl Drop for Scan {
     fn drop(&mut self) {
         // The present engine's side ends itself when it is dropped.
-        if let Side::Cursor(_,outside) = &self.0 { outside.cancel(VortexError::external("scan dropped")) }
-    }
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        if let Hand::Cursor(step,seats,_) = &mut self.0 && let Some(step) = step.take() { seats.push(step) }
+        if let Side::Cursor(outside) = &self.0 { outside.cancel(VortexError::external("scan dropped")) }
     }
 }
 
@@ -416,7 +409,7 @@ impl Worker {
     /// Whom [`Config::ring`] means. Only the cursor engine rings one worker.
     pub fn seat(&self) -> usize {
         match &self.0 {
-            Hand::Cursor(step,..) => step.as_ref().unwrap().0,
+            Hand::Cursor(step,..) => step.as_ref().unwrap().seat(),
             _ => 0,
         }
     }
@@ -430,12 +423,12 @@ impl Worker {
     pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
         match &mut self.0 {
             Hand::Present(worker) => worker.step(now_ns, max_reads),
-            Hand::Cursor(step,seats,outside) => {
+            Hand::Cursor(step,outside) => {
                 let read = || if max_reads == 0 { None } else { outside.next_read(now_ns()).map(|read| Progress::Reads(vec![Read::cursor(read)])) };
                 if let Some(read) = read() { return Ok(read) }
-                if step.is_none() { *step = seats.pop() }
+                if step.is_none() { *step = outside.driver() }
                 let step = step.as_mut().ok_or_else(|| vortex_error::vortex_err!("more workers step a cursor than it has seats"))?;
-                match step.1(&now_ns)? {
+                match outside.step(step,&now_ns)? {
                     Progress::Idle => Ok(read().unwrap_or(Progress::Idle)),
                     progress => Ok(progress),
                 }

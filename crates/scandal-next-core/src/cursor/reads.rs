@@ -83,16 +83,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static,K:Kinds> Cursor<T,S,K> 
 
 pub type Await<'a,T,B> = dyn Fn(Option<T>,usize,u64,&[Input<B>],&mut dyn FnMut(usize)) + 'a;
 
-impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> crate::Worker<Arc<Cursor<T,S,K>>> {
-    /// Before a caller goes away without having looked for work. A ring for this seat
-    /// must not wait until it comes back, so another one gets it.
-    pub fn leave(&mut self) {
-        let (id,scan) = (self.id,&self.scan);
-        let bits = usize::BITS as usize;
-        scan.armed[id/bits].fetch_and(!(1usize<<(id%bits)),AcqRel);
-        if scan.available() { scan.wake(false); }
-    }
-
+impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> crate::Worker<T,S,K> {
     /// Only a live take may subscribe. Neither the publication right nor
     /// the obligation to finish is ever handed to the device or host.
     pub fn run_io(&mut self, take:impl FnOnce(&T, Range<usize>, &mut S,
@@ -100,8 +91,10 @@ impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> crate::Worker<A
         last:impl FnOnce(&T,&super::Push<'_,T>),
     ) -> std::task::Poll<Result<bool,crate::seam::Failure<K>>> {
         let (id,scan) = (self.id,&self.scan);
-        scan.run(id,|op,r,s,push| take(op,r,s,push,
+        let result = scan.run(id,|op,r,s,push| take(op,r,s,push,
             &|next,i,from,inputs,start| scan.after(next,i,from,inputs,start),
-            &|next,i,gate| scan.after(Some(next),i,0,&[gate],|_|{})),last)
+            &|next,i,gate| scan.after(Some(next),i,0,&[gate],|_|{})),last);
+        self.parked = result.is_pending();
+        result
     }
 }

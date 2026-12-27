@@ -2,11 +2,19 @@
 //! slots. Its last row handoff drops the directory for the whole group.
 use super::*;
 use planning::overlaps;
-type Host = (SegQueue<(usize,Box<Drive>)>, Arc<Outside>);
+pub(crate) struct Driver {
+    worker: Worker<Op,Seat,Engine>,
+    left: Option<u64>,
+}
+
+impl Driver {
+    pub fn seat(&self) -> usize { self.worker.id() }
+}
 
 /// The scan may still be cancelled after the last take, while the host drains output.
 /// Only the first terminal result survives the device.
 pub(crate) struct Outside {
+    scan:Arc<Scan>,
     root: ArcSwapOption<VortexResult<Arc<Device>>>,
     records: Arc<Records>,
 }
@@ -99,7 +107,7 @@ struct Device {
     output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize,
 }
 impl Lattice {
-    pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
+    pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Arc<Outside>> {
         let mut lattice = self;
         if let Some(heap) = config.top_k { lattice.top_k(heap) }
         // The host's objects, under those that the table lists. A host that starts reads itself
@@ -144,29 +152,29 @@ impl Lattice {
             output:Default::default(),sequence:Default::default(),drain:Default::default(),
             movement:Default::default(),host:Default::default(),
         });
-        let seats = SegQueue::<(usize,Box<Drive>)>::new();
-        let scan = device.scan.clone();
-        // The scan ends by letting go of the device. A step holds on to it until it returns.
-        let outside = Arc::new(Outside { root:ArcSwapOption::new(Some(Arc::new(Ok(device)))), records });
-        for seat in 0..workers {
-            let outside = outside.clone();
-            let mut worker = scan.seat().unwrap();
-            let mut left = None;
-            seats.push((seat,Box::new(move |now| loop {
-                let active = outside.root.load();
-                let device = match active.as_deref() {
-                    None => return Ok(Progress::Done),
-                    Some(Err(e)) => return Err(e.clone()),
-                    Some(Ok(device)) => device,
-                };
-                match device.poll(&mut worker,&mut left,now) {
-                    Ok(Progress::Done) => outside.close(None),
-                    Err(e) => outside.cancel(e),
-                    step => return step,
-                }
-            })));
+        Ok(Arc::new(Outside { scan:device.scan.clone(), root:ArcSwapOption::new(Some(Arc::new(Ok(device)))), records }))
+    }
+}
+
+impl Outside {
+    pub fn driver(&self) -> Option<Driver> {
+        Some(Driver { worker:self.scan.seat()?,left:None })
+    }
+
+    pub fn step(&self,driver:&mut Driver,now:&dyn Fn()->u64) -> VortexResult<Progress> {
+        loop {
+            let active = self.root.load();
+            let device = match active.as_deref() {
+                None => return Ok(Progress::Done),
+                Some(Err(e)) => return Err(e.clone()),
+                Some(Ok(device)) => device,
+            };
+            match device.poll(&mut driver.worker,&mut driver.left,now) {
+                Ok(Progress::Done) => self.close(None),
+                Err(e) => self.cancel(e),
+                step => return step,
+            }
         }
-        Ok((seats,outside))
     }
 }
 
@@ -282,7 +290,7 @@ impl Device {
             expose(k,Goal::Visible(0),0,self.groups[k].2);
         }
     }
-    fn poll(&self,worker:&mut Worker<Arc<Scan>>,left:&mut Option<u64>,now:&dyn Fn()->u64) -> VortexResult<Progress> {
+    fn poll(&self,worker:&mut Worker<Op,Seat,Engine>,left:&mut Option<u64>,now:&dyn Fn()->u64) -> VortexResult<Progress> {
         // The caller tells a failure from the end.
         if self.scan.failure().is_some() { return Ok(Progress::Done) }
         let polled = now();
@@ -291,7 +299,6 @@ impl Device {
         }
         if let Some(out) = self.output.pop() {
             *left = Some(polled);
-            worker.leave();
             return Ok(Progress::Output(out.0))
         }
         if self.schedule(!self.scan.available()) { return Ok(Progress::Continue) }

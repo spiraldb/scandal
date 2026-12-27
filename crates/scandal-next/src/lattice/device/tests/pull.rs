@@ -211,3 +211,23 @@ fn rank_releases_unpulled_and_in_flight_wants_in_the_same_file() {
         assert!(matches!(advance(&mut worker),Ok(Progress::Done)));
     }
 }
+
+#[test]
+fn returning_a_parked_seat_passes_on_even_a_consumed_ring() {
+    for early in [false,true] {
+        let rings = Arc::new(AtomicUsize::new(0));
+        let seen = rings.clone();
+        let scan = paged(1,1,Wanted::All,Config { workers:2,
+            ring:Some(Arc::new(move |i| { seen.fetch_or(1<<i,Relaxed); })),..config() });
+        let mut a = scan.worker();
+        let mut b = scan.worker();
+        assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
+        let read = scan.next_read(1).unwrap();
+        assert!(matches!(advance(&mut b),Ok(Progress::Idle)));
+        rings.store(0,Relaxed);
+        if early { read.complete(2,Ok(vec![0].into())); drop(a) }
+        else { drop(a); read.complete(2,Ok(vec![0].into())) }
+        assert_ne!(rings.load(Relaxed)&(1<<b.seat()),0);
+        assert_eq!(finish(&scan,&mut b).unwrap(),[0]);
+    }
+}

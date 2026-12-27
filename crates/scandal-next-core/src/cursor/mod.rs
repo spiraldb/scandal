@@ -23,7 +23,25 @@ type Run<T> = (T, usize, usize, AtomicUsize, AtomicUsize);
 pub type Push<'a,T> = dyn Fn(T, Range<usize>, usize) + 'a;
 
 /// The right of one caller at a time to work on a seat of a scan.
-pub struct Worker<C> { id: usize, scan: C }
+pub struct Worker<T,S,K:Kinds> { id:usize, scan:Arc<Cursor<T,S,K>>, parked:bool }
+
+impl<T,S,K:Kinds> Worker<T,S,K> {
+    pub fn id(&self) -> usize { self.id }
+}
+
+impl<T,S,K:Kinds> Drop for Worker<T,S,K> {
+    fn drop(&mut self) {
+        if self.parked {
+            let bits = usize::BITS as usize;
+            let bit = 1usize << (self.id%bits);
+            let old = self.scan.armed[self.id/bits].fetch_and(!bit,AcqRel);
+            // A cleared bit means we already took a ring. Pass on even a
+            // nudge for unqueued work (admission or output).
+            if old&bit==0 || self.scan.available() { self.scan.nudge() }
+        }
+        self.scan.free.lock().unwrap().push(self.id);
+    }
+}
 
 /// Each seat has a stable doorbell. The host must latch a ring until
 /// its next poll. A caller may leave between polls, even after Pending.
@@ -34,7 +52,7 @@ pub struct Cursor<T,S,K: Kinds> {
     live: AtomicUsize,
     end: AtomicUsize,
     armed: Vec<AtomicUsize>,
-    issued: AtomicUsize,
+    free: Mutex<Vec<usize>>,
     partition: Partition,
     cause: OnceLock<Failure<K>>,
     ring: Box<dyn Fn(usize) + Send + Sync>,
@@ -47,11 +65,11 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         let scan = Self {
             ready: Default::default(),
             armed: (0..seats.len().div_ceil(usize::BITS as usize)).map(|_| AtomicUsize::new(0)).collect(),
+            free: Mutex::new((0..seats.len()).rev().collect()),
             seats: seats.into_iter().map(Mutex::new).collect(),
             drivers: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
             end: AtomicUsize::new(0),
-            issued: AtomicUsize::new(0),
             partition: Partition::new(rows),
             cause: OnceLock::new(),
             ring: Box::new(ring),
@@ -146,9 +164,9 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
 
     pub fn partition(&self) -> &Partition { &self.partition }
 
-    pub fn seat(self:&Arc<Self>) -> Option<Worker<Arc<Self>>> {
-        let id = self.issued.fetch_add(1,Relaxed);
-        (id < self.seats.len()).then(|| Worker { id, scan:self.clone() })
+    pub fn seat(self:&Arc<Self>) -> Option<Worker<T,S,K>> {
+        let id = self.free.lock().unwrap().pop()?;
+        Some(Worker { id, scan:self.clone(), parked:false })
     }
 
     fn close(&self, state: usize) {

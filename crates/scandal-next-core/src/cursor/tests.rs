@@ -168,11 +168,12 @@ mod models {
             let bells = rung.clone();
             let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![(),()], move |seat| { bells.fetch_or(1<<seat,Relaxed); }, (),0..1,1,0));
             let mut leaver = scan.seat().unwrap();
+            let mut stayer = scan.seat().unwrap();
             let parent = scan.pop().unwrap();
-            for seat in 0..2 { assert!(scan.run(seat,|_,_,_,_| Ok(()),|_,_| {}).is_pending()) }
+            for w in [&mut leaver,&mut stayer] { assert!(w.run_io(|_,_,_,_,_,_| Ok(()),|_,_| {}).is_pending()) }
             let s = scan.clone();
             let t = thread::spawn(move || s.finish(&parent,1,|_,push| push((),0..1,1)));
-            leaver.leave();
+            drop(leaver);
             t.join().unwrap();
             assert!(scan.available());
             assert_ne!(rung.load(Acquire)&2,0);
