@@ -372,8 +372,11 @@ fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
 #[test]
 fn the_queue_keeps_a_sliced_allocation_until_the_last_handoff() {
     let bank = Memory::new(1);
-    let field = ColumnPlan::array(4,DType::from(PType::U8),Span { object:0,offset:0,len:1 },|_| {
+    let capacity = Arc::new(AtomicUsize::new(0));
+    let measured = capacity.clone();
+    let field = ColumnPlan::array(4,DType::from(PType::U8),Span { object:0,offset:0,len:1 },move |_| {
         let backing = ByteBuffer::copy_from(vec![0;4096]);
+        measured.store(backing.backing_capacity(),Relaxed);
         Ok(PrimitiveArray::new(backing.slice(1..5),vortex_array::validity::Validity::NonNullable).into_array())
     });
     let plan = table(vec![Arc::new(field)]);
@@ -387,7 +390,9 @@ fn the_queue_keeps_a_sliced_allocation_until_the_last_handoff() {
     for i in 0..4 {
         let Progress::Output(batch) = advance(&mut w).unwrap() else { panic!("missing output") };
         out.push(batch);
-        assert_eq!(bank.drawn(),if i<3 {4096} else {0});
+        let retained = capacity.load(Relaxed);
+        assert!(retained>=4096);
+        assert_eq!(bank.drawn(),if i<3 {retained} else {0});
     }
     assert!(matches!(advance(&mut w),Ok(Progress::Done)));
 }
