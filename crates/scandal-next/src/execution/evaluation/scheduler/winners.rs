@@ -45,7 +45,15 @@ impl Ranking {
             for (col, c) in file.cols[..file.known.len()].iter().enumerate() {
                 for j in covering(c, &file.strips[i].0) {
                     if !rows.overlaps_range(c.2[j].rows.clone()) { continue }
-                    let guard = file.inputs[col][j].lock();
+                    let slot = &file.inputs[col][j];
+                    if d.program.winner_only(col) && slot.lock().is_none() {
+                        // A provisional winner never makes a layout error mandatory.
+                        let Ok(input) = file.page_input(col, j, Some(&rows)) else { continue };
+                        let mut guard = slot.lock();
+                        if self.left.load(Acquire) == 0 { continue }
+                        guard.get_or_insert(input);
+                    }
+                    let guard = slot.lock();
                     // A refinement still needs the final rows to choose its inputs.
                     if let Some(input) = guard.as_ref().filter(|p| p.finer.is_none()) {
                         for arg in &input.args {
