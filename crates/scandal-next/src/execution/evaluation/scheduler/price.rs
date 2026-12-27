@@ -318,8 +318,14 @@ mod tests {
             };
             for _ in 0..3 { h.observe(buy, 0., 0., 0); }
             let (mut retries, mut regular) = (0, false);
-            // Three misses need seven credits at p = 1/8.
-            for _ in 0..=56 {
+            // Three misses need seven credits at p = 1/8. Behind
+            // the cheap filter only (40 - 30.016)/30.016 accrues.
+            // One hit gives 3/4, just shy of 30.016/40, so allow
+            // a second retry at that probability.
+            let credit = ((plan.base().1 - buy.cost) / buy.cost).min(1.);
+            let first = (7. * 8. / credit).ceil() as usize;
+            let second = (1. / (0.75 * credit)).ceil() as usize;
+            for turn in 1..=first + second + 1 {
                 let p = h.get(0).p();
                 let mut offers = [Offer {
                     k: 0, next: Next::Map(0, None), key, buy, joined: false,
@@ -327,6 +333,7 @@ mod tests {
                 }];
                 let mut seen = [Seen::default(), Seen::default()];
                 let (_, choice) = choose(&plan, &[], &mut offers, &mut seen, &learning);
+                if turn <= first { assert_eq!(choice.is_some(), turn == first); }
                 if choice.is_none() { continue }
                 let b = offers[0].buy;
                 if advice { assert_eq!(b.gain, 100.) }
