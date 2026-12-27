@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 use scandal::compile::membership::prepare_membership;
 use scandal::compile::{DictPushdownCompiler, MembershipClause, ScanMasks, ScanProgram};
 use scandal::kernel::RowSet;
+use scandal::plan::BoundFieldExt;
 use scandal::{DynamicExprUpdates, FieldOrdinal};
 use smallvec::SmallVec;
 use vortex_array::arrays::bool::BoolArrayExt;
@@ -57,6 +58,16 @@ pub type Generation = u64;
 pub struct Advice(BoundExpression);
 
 impl Advice {
+    /// A partial can be rechecked only by its group keys. A measure or
+    /// a component of a computed key can vary within a surviving group.
+    pub(crate) fn on_keys(&self, keys: &[BoundExpression]) -> bool {
+        let masks = ScanMasks::referenced_field_masks(&self.0);
+        !masks.is_empty() && masks.iter().all(|mask| {
+            let (FieldMask::Exact(path) | FieldMask::Prefix(path)) = mask else { return false };
+            keys.iter().any(|key| key.pure_field_path().as_ref() == Some(path))
+        })
+    }
+
     /// Refuses what may fail on some value, since rows that the host would never have looked at would then
     /// end the scan, and a dynamic part below anything but AND and OR, because it could loosen.
     pub fn new(expr: BoundExpression) -> VortexResult<Self> {

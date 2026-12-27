@@ -377,3 +377,42 @@ fn a_child_dictionary_cannot_describe_its_parent() {
     };
     assert_eq!(ask.positions().unwrap(), [0, 1]);
 }
+
+#[test]
+fn a_group_can_only_recheck_advice_on_its_keys() {
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let root = DType::Struct(
+        StructFields::new(["x", "y"].into(), vec![dtype.clone(), dtype]),
+        NonNullable,
+    );
+    let columns = [[1, 2, 3], [3, 2, 1]]
+        .map(|xs| ColumnPlan::resident(PrimitiveArray::from_iter(xs.map(i64::from)).into_array()));
+    let plan = Plan::group(3, root.clone(), Children::resident(columns.to_vec())).unwrap();
+    let key = vortex_expr::col("x").bind(&root).unwrap();
+    let advice = ["x", "y"].map(|name| {
+        let test = vortex_expr::lt(vortex_expr::col(name), vortex_expr::lit(3i64));
+        Advice::new(test.bind(&root).unwrap()).unwrap()
+    });
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::Candidates(advice.to_vec()),
+        emit: Emit::grouped_aggregate(vec![key], vec![AggRequest::row_count()]).unwrap(),
+    };
+    let config = Config {
+        engine: scan::Engine::Cursor,
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
+    let mut worker = scan.worker();
+    let mut groups = 0;
+    loop {
+        match advance(&mut worker).unwrap() {
+            Progress::Output(batch) => groups += batch.array.len(),
+            Progress::Done => break,
+            _ => panic!("resident keys stalled"),
+        }
+    }
+    assert_eq!(groups, 2);
+}
