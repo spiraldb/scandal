@@ -9,14 +9,13 @@ use crate::store::Remote;
 use parking_lot::{Condvar, Mutex};
 use rustix::time::{ClockId, clock_gettime};
 use scandal::host::LocalFileDriver;
-use vortex_array::ExecutionCtx;
 use vortex_array::ArrayRef;
+use vortex_array::ExecutionCtx;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{SharedVortexResult, VortexResult};
 
-pub enum Progress<R> {
+pub enum Progress {
     Batch(ArrayRef),
-    Reads(Vec<R>),
     Continue,
     Idle,
     Done,
@@ -38,8 +37,8 @@ pub trait Job: Sync {
     fn bell<'a>(&'a self, worker: &'a Self::Worker) -> &'a Bell;
     /// Wakes every worker, because there is room for reads again.
     fn ring(&self);
-    /// Returns no more than `max_reads`.
-    fn step(&self, worker: &mut Self::Worker, ctx: &mut ExecutionCtx, max_reads: usize) -> VortexResult<Progress<Self::Read>>;
+    fn readers(&self, capacity: usize) -> Vec<Self::Read>;
+    fn step(&self, worker: &mut Self::Worker, ctx: &mut ExecutionCtx) -> VortexResult<Progress>;
     fn serve(&self, read: Self::Read, disk: &Disk);
 }
 
@@ -78,7 +77,9 @@ pub enum Format {
     Vortex,
     Lance,
     /// One table of a database file.
-    DuckDb { table: String },
+    DuckDb {
+        table: String,
+    },
 }
 
 /// Everything read from the file, the footer included.
@@ -93,7 +94,12 @@ pub struct Disk {
 }
 
 impl Disk {
-    pub fn read(&self, offset: u64, len: usize, align: Alignment) -> SharedVortexResult<ByteBuffer> {
+    pub fn read(
+        &self,
+        offset: u64,
+        len: usize,
+        align: Alignment,
+    ) -> SharedVortexResult<ByteBuffer> {
         let n = self.reads.fetch_add(1, SeqCst);
         self.bytes.fetch_add(len as u64, SeqCst);
         if self.trace {
@@ -110,6 +116,10 @@ pub struct Pool {
 }
 
 /// Runs the scan to its end. `sink` sees every batch on the worker that made it.
+#[expect(
+    clippy::expect_used,
+    reason = "The comparison harness fails immediately on invalid setup or test data."
+)]
 pub fn run<J: Job>(
     job: &J,
     disk: &Disk,
@@ -137,14 +147,20 @@ pub fn run<J: Job>(
         loop {
             let seen = job.bell(&worker).epoch();
             let start = disk.trace.then(thread_ns);
-            let max_reads = match &disk.remote {
+            let capacity = match &disk.remote {
                 Some(remote) => remote.store.limit,
-                None => pool.io.saturating_sub(queued.load(SeqCst)),
+                None => pool.io.max(1).saturating_sub(queued.load(SeqCst)),
             };
-            let mut progress = job.step(&mut worker, &mut ctx, max_reads)?;
-            // A worker that has to read by itself does what it can first.
-            if disk.remote.is_none() && pool.io == 0 && matches!(progress, Progress::Idle) {
-                progress = job.step(&mut worker, &mut ctx, 8)?;
+            let progress = job.step(&mut worker, &mut ctx)?;
+            let readers = job.readers(capacity);
+            let issued = !readers.is_empty();
+            for reader in readers {
+                if pool.io == 0 {
+                    job.serve(reader, disk)
+                } else {
+                    queued.fetch_add(1, SeqCst);
+                    send.send(reader).expect("readers outlive workers");
+                }
             }
             if let Some(start) = start {
                 steps += 1;
@@ -154,7 +170,9 @@ pub fn run<J: Job>(
                 Progress::Batch(array) => {
                     if let Some(epoch) = epoch {
                         last_us = epoch.elapsed().as_micros();
-                        if batches == 0 { first_us = last_us; }
+                        if batches == 0 {
+                            first_us = last_us;
+                        }
                         batches += 1;
                     }
                     let start = disk.trace.then(thread_ns);
@@ -164,15 +182,13 @@ pub fn run<J: Job>(
                     }
                 }
                 Progress::Continue => {}
-                Progress::Reads(reads) if pool.io == 0 => reads.into_iter().for_each(|read| job.serve(read, disk)),
-                Progress::Reads(reads) => for read in reads {
-                    queued.fetch_add(1, SeqCst);
-                    send.send(read).expect("readers outlive workers");
-                }
+                Progress::Idle if issued => continue,
                 Progress::Idle => {
                     idle += 1;
                     let wait = disk.trace.then(Instant::now);
-                    if disk.trace && let Some(remote) = &disk.remote {
+                    if disk.trace
+                        && let Some(remote) = &disk.remote
+                    {
                         if parked.fetch_add(1, SeqCst) + 1 == pool.workers {
                             eprintln!("idle {}", remote.store.us());
                         }
@@ -183,11 +199,15 @@ pub fn run<J: Job>(
                     } else {
                         job.bell(&worker).wait(seen);
                     }
-                    if let Some(wait) = wait { wait_us += wait.elapsed().as_micros(); }
+                    if let Some(wait) = wait {
+                        wait_us += wait.elapsed().as_micros();
+                    }
                 }
                 Progress::Done => {
                     if disk.trace {
-                        eprintln!("worker steps={steps} idle={idle} step_ns={step_ns} sink_ns={sink_ns} batches={batches} first_us={first_us} last_us={last_us} wait_us={wait_us}");
+                        eprintln!(
+                            "worker steps={steps} idle={idle} step_ns={step_ns} sink_ns={sink_ns} batches={batches} first_us={first_us} last_us={last_us} wait_us={wait_us}"
+                        );
                     }
                     return Ok(());
                 }
@@ -202,7 +222,7 @@ pub fn run<J: Job>(
         for _ in 0..pool.io {
             scope.spawn(|| {
                 // Ends when the last worker does.
-                while let Ok(read) = { let next = receive.lock().recv(); next } {
+                while let Ok(read) = { receive.lock().recv() } {
                     if queued.fetch_sub(1, SeqCst) == pool.io {
                         job.ring();
                     }
@@ -210,8 +230,15 @@ pub fn run<J: Job>(
                 }
             });
         }
-        let handles: Vec<_> = (0..pool.workers).map(|_| { let send = send.clone(); scope.spawn(move || work(send)) }).collect();
+        let handles: Vec<_> = (0..pool.workers)
+            .map(|_| {
+                let send = send.clone();
+                scope.spawn(move || work(send))
+            })
+            .collect();
         drop(send);
-        handles.into_iter().map(|handle| handle.join().expect("worker")).collect()
+        handles
+            .into_iter()
+            .try_for_each(|handle| handle.join().expect("worker"))
     })
 }

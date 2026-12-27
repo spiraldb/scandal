@@ -1,0 +1,714 @@
+//! Drive cursor work through the host scheduler. A group owns its column
+//! slots. Its last row handoff drops the directory for the whole group.
+use super::*;
+use planning::overlaps;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Frontier,
+    Cpu,
+}
+
+type OpeningSlot = Mutex<Option<(Arc<Plan>, Args, Scope, Box<plan::Tables>)>>;
+
+pub(crate) struct WorkerState {
+    last: Option<Role>,
+    worker: Worker<Op, Seat, ScanTypes>,
+    left: Option<u64>,
+}
+
+impl WorkerState {
+    pub fn seat(&self) -> usize {
+        self.worker.id()
+    }
+}
+
+/// The scan may still be cancelled after the last take, while the host drains output.
+/// Only the first terminal result survives the scheduler.
+pub(crate) struct ScanState {
+    scan: Arc<WorkCursor>,
+    root: ArcSwapOption<VortexResult<Arc<Scheduler>>>,
+    records: Arc<Records>,
+    bank: Arc<Memory>,
+    link: Arc<Link>,
+}
+
+impl ScanState {
+    pub fn next_read(&self, now: u64) -> Option<Flight> {
+        self.root.load().as_deref()?.as_ref().ok()?.next_read(now)
+    }
+    pub fn more_reads(&self) -> usize {
+        self.root
+            .load()
+            .as_deref()
+            .and_then(|r| r.as_ref().ok())
+            .map_or(0, |d| d.io.ask.arm(|| d.more()))
+    }
+    pub fn cancel(&self, e: VortexError) {
+        self.close(Some(e))
+    }
+    fn close(&self, error: Option<VortexError>) {
+        self.root.rcu(|old| {
+            let Some(Ok(d)) = old.as_deref() else {
+                return old.clone();
+            };
+            if let Some(e) = &error {
+                d.scan.fail(Failure::Format(e.clone()))
+            }
+            let cause = match d.scan.failure() {
+                Some(Failure::Format(e)) => Some(e.clone()),
+                Some(e) => Some(vortex_err!("cursor failed: {e:?}")),
+                None => error.clone(),
+            };
+            cause.map(|e| Arc::new(Err(e)))
+        });
+    }
+    pub fn stats(&self) -> Stats {
+        let link = self.link.estimate();
+        let active = self.root.load();
+        let queued_bytes = active
+            .as_deref()
+            .and_then(|r| r.as_ref().ok())
+            .map_or(0, |d| d.io.bytes.load(Acquire) as usize);
+        Stats {
+            link_bytes_per_s: link.bytes_per_s,
+            link_latency_ns: link.latency_ns,
+            queued_bytes,
+            ready: self.scan.stock(),
+            peak_bytes: self.bank.peak(),
+            debt_bytes: self.bank.debt(),
+            ..self.records.snapshot()
+        }
+    }
+    #[cfg(test)]
+    pub fn drawn(&self) -> usize {
+        self.root
+            .load()
+            .as_deref()
+            .and_then(|r| r.as_ref().ok())
+            .map_or(0, |d| d.io.memory.drawn())
+    }
+}
+use crate::decode::scope;
+use crate::plan::Plan;
+#[cfg(test)]
+use crate::scan::Query;
+use crate::scan::{Batch, Config, Progress, Stats};
+use crossbeam_queue::SegQueue;
+use scandal::kernel::group_by::eval_grouped_partials;
+use scandal_next_core::work::{Await, Push};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use vortex_error::{VortexError, VortexResult, vortex_err};
+
+mod io;
+use crate::reads::{Driver, Reads};
+pub(crate) type Flight = crate::reads::Flight<Scheduler>;
+use io::Args;
+use scandal_next_core::{Link, work::Memory};
+use std::collections::BTreeMap;
+
+pub(crate) type Op = (usize, Goal);
+type WorkCursor = Cursor<Op, Seat, ScanTypes>;
+type PlanInputs = Mutex<Option<file::Inputs>>;
+type Tests = Vec<(ConditionId, RowSet, RowSet)>;
+
+type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
+mod catalog;
+
+mod learn;
+use crate::ledger::Kind;
+use learn::{Learn, Purchase};
+use rustc_hash::FxHashMap;
+use scandal_next_core::work::Input;
+mod file;
+pub(super) mod plan;
+pub(super) mod records;
+use file::File;
+pub(super) use file::Strip;
+use records::Records;
+pub(crate) use scope::Address;
+pub(crate) type Scope = scope::Scope<Resume<Op>>;
+
+pub(super) use crate::decode::backing::Backing;
+use scandal_next_core::work::{Charge, Resume};
+type Path = BTreeMap<u64, Arc<AtomicU64>>;
+
+type Expose<'a> = dyn Fn(usize, Goal, usize, u64) + 'a;
+type SendWork<'a> = Push<'a, Op>;
+#[derive(Clone)]
+enum Want {
+    Page(usize, usize, bool),
+    Proof(usize, usize),
+    Values(usize, Args),
+}
+type Fields = Vec<Want>;
+
+fn halfway(mean: u64, ns: u64) -> u64 {
+    if mean == 0 { ns } else { mean.midpoint(ns) }
+}
+
+pub(crate) struct Scheduler {
+    program: Program,
+    scan: Arc<WorkCursor>,
+    workers: usize,
+    ordered: bool,
+    prefix: bool,
+    speculative: bool,
+    advice: Vec<Option<ConditionId>>,
+    records: Arc<Records>,
+    groups: Vec<plan::Group>,
+    active: Vec<ArcSwapOption<File>>,
+    boundaries: Vec<AtomicUsize>,
+    opening: Vec<OpeningSlot>,
+    planning: AtomicUsize,
+    front: SegQueue<(u64, Option<usize>, scandal_next_core::work::Resume)>,
+    history: Mutex<Path>,
+    width: AtomicUsize,
+    needed: AtomicU64,
+    until: AtomicU64,
+    tail: AtomicU64,
+    catalog: catalog::Catalog,
+    retry: SegQueue<Resume>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+    /// What is wanted, how many reads the host says it can have under way, and those that are.
+    io: Reads<Resume<Op>>,
+    reads: usize,
+    learning: FxHashMap<(ConditionId, usize, Kind), Learn>,
+    spent: [AtomicU64; 2],
+    grown: Vec<[AtomicU64; 2]>,
+    movement: AtomicU64,
+    host: AtomicU64,
+    output: SegQueue<(Batch, Vec<Backing>)>,
+    sequence: AtomicU64,
+    drain: AtomicUsize,
+}
+impl Program {
+    pub(crate) fn drive(self, config: Config, ordered: bool) -> VortexResult<Arc<ScanState>> {
+        let (bank, link) = config.resources();
+        let mut program = self;
+        if let Some(heap) = config.top_k {
+            program.top_k(heap)
+        }
+        // The host's objects, under those that the table lists. A host that starts reads itself
+        // knows an object by its number, as the format does.
+        let mut scope = Scope::default();
+        scope.resident = config.resident;
+        scope.names.add((0..).zip(config.objects));
+        let mut catalog = catalog::Catalog::default();
+        let groups = program.enter(ordered, scope, &mut catalog)?;
+        if !program.plan.is_dense() {
+            program.query.drop_deleted()?
+        }
+        program
+            .query
+            .unnest(&program.plan.dtype().clone(), &mut program.ctx.clone())?;
+
+        let grown = program
+            .query
+            .columns
+            .iter()
+            .map(|_| Default::default())
+            .collect();
+        let tests = &program.query.conditions;
+        let advice: Vec<_> = (0..program.query.projected)
+            .map(|col| {
+                tests
+                    .iter()
+                    .find(|c| c.is_advice() && c.input.columns.contains(&col))
+                    .map(|c| c.id())
+            })
+            .collect();
+        let prefix = program.limit != u64::MAX;
+        let speculative = prefix || tests.iter().any(|c| c.is_advice());
+        let width = AtomicUsize::new(if speculative {
+            config.workers
+        } else {
+            usize::MAX
+        });
+
+        let workers = config.workers;
+        let notify = config.notify.clone();
+        let shared = config.ring.is_none();
+        let ring = config.ring.unwrap_or_else(|| Arc::new(move |_| notify()));
+        let scan = Cursor::new(
+            (0..workers).map(|_| Seat::default()).collect(),
+            move |seat| ring(seat),
+            (0, Goal::Describe),
+            0..1,
+            1,
+            program.plan.rows(),
+        );
+        let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
+        let records = Arc::new(Records::new(program.query.columns.len()));
+        let (notify, reader) = (config.notify.clone(), config.reader.clone());
+        let mut learning = FxHashMap::default();
+        for test in tests.iter() {
+            for &col in &test.input.columns {
+                for kind in [
+                    Kind::TreeZones,
+                    Kind::ColumnZones,
+                    Kind::Membership,
+                    Kind::Dictionary,
+                    Kind::Refinement,
+                ] {
+                    learning.insert((test.id(), col, kind), Learn::default());
+                }
+            }
+        }
+        let scheduler = Arc::new_cyclic(|weak: &std::sync::Weak<Scheduler>| Scheduler {
+            needed: AtomicU64::new(program.limit),
+            until: AtomicU64::new(u64::MAX),
+            active: groups.iter().map(|_| ArcSwapOption::empty()).collect(),
+            opening: groups.iter().map(|_| Mutex::default()).collect(),
+            boundaries: (0..=groups.len()).map(|_| AtomicUsize::new(0)).collect(),
+            learning,
+            program,
+            ordered,
+            scan,
+            workers,
+            prefix,
+            speculative,
+            advice,
+            records: records.clone(),
+            groups,
+            width,
+            planning: Default::default(),
+            front: Default::default(),
+            history: Default::default(),
+            tail: Default::default(),
+            catalog,
+            retry: Default::default(),
+            io: Reads::new(
+                bank.clone(),
+                {
+                    let weak = weak.clone();
+                    Arc::new(move || {
+                        if let Some(d) = weak.upgrade() {
+                            d.retry()
+                        }
+                    })
+                },
+                link.clone(),
+                reader,
+                records.traffic.clone(),
+            ),
+            notify,
+            reads: config.reads.max(1),
+            grown,
+            spent: Default::default(),
+            output: Default::default(),
+            sequence: Default::default(),
+            drain: Default::default(),
+            movement: Default::default(),
+            host: Default::default(),
+        });
+        Ok(Arc::new(ScanState {
+            scan: scheduler.scan.clone(),
+            root: ArcSwapOption::new(Some(Arc::new(Ok(scheduler)))),
+            bank,
+            link,
+            records,
+        }))
+    }
+}
+
+impl ScanState {
+    pub fn driver(&self) -> Option<WorkerState> {
+        Some(WorkerState {
+            last: None,
+            worker: self.scan.seat()?,
+            left: None,
+        })
+    }
+
+    pub fn step(&self, driver: &mut WorkerState, now: &dyn Fn() -> u64) -> VortexResult<Progress> {
+        loop {
+            let active = self.root.load();
+            let scheduler = match active.as_deref() {
+                None => return Ok(Progress::Done),
+                Some(Err(e)) => return Err(e.clone()),
+                Some(Ok(scheduler)) => scheduler,
+            };
+            match scheduler.poll(driver, now) {
+                Ok(Progress::Done) => self.close(None),
+                Err(e) => self.cancel(e),
+                step => return step,
+            }
+        }
+    }
+}
+
+/// Every worker has left, or the scan has ended. Nothing that is still wanted is read.
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        self.scan.cancel();
+        self.io.memory.handoff(&self.io.wake)
+    }
+}
+
+impl Scheduler {
+    fn proof_version(&self) -> u64 {
+        self.program
+            .query
+            .conditions
+            .iter()
+            .map(|c| c.generation())
+            .sum()
+    }
+
+    // Only the first delivery can extend the borrowing path. Count its
+    // direct dependencies, never the independent suffix in later files.
+    fn exposure(path: &Path, start: u64) -> (bool, usize) {
+        let Some((_, first)) = path.first_key_value() else {
+            return (true, 0);
+        };
+        let end = first.load(Acquire);
+        (start < end, path.len() - path.range(..end).count())
+    }
+    fn heap(&self) -> bool {
+        self.program.order.is_some() && !self.ordered && !self.prefix
+    }
+    fn admit(&self, start: u64, file: Option<usize>) -> bool {
+        let path = self.history.lock();
+        let (head, ahead) = Self::exposure(&path, start);
+        let first = path.first_key_value().map(|(&at, _)| at);
+        drop(path);
+        let row_file = self.planning.load(Acquire);
+        let lead = file.unwrap_or_default().saturating_sub(row_file);
+        if start >= self.until.load(Acquire) || head && lead == 0 {
+            return true;
+        }
+        // A refund can lift a read refusal while the head still owes memory.
+        // Only grow its dependency chain until there is room for other work.
+        if self.io.memory.available() == 0 {
+            return false;
+        }
+        // Without catalog evidence a heap still needs the descriptions
+        // after a bound arrives. They occupy reader capacity, no row bets.
+        if lead > 0 && self.heap() && self.catalog.is_empty() {
+            return lead <= self.reads && !self.io.blocked.load(Acquire);
+        }
+        if self.prefix {
+            let from = first.unwrap_or(self.groups[row_file].2);
+            let book = self.program.rates.load();
+            let survive = self
+                .program
+                .query
+                .conditions
+                .iter()
+                .map(|c| book.filter(Goal::Test(c.id()), 0))
+                .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
+                .map(|(_, cut, _)| 1. - cut)
+                .product::<f64>();
+            if start.saturating_sub(from) as f64 * survive >= self.needed.load(Acquire) as f64 {
+                return false;
+            }
+        }
+        // File descriptions supply reads too. A worker can cover the
+        // measured wait with independent files before their rows run.
+        (lead < self.workers || lead < self.need())
+            && ahead.saturating_add(lead) < self.width.load(Acquire)
+            && !self.io.blocked.load(Acquire)
+    }
+    // 1. Worker ns per completed turn and per landed read.
+    fn cover(&self) -> (u64, u64) {
+        let [spent, units] = self.spent.each_ref().map(|n| n.load(Relaxed));
+        let unit = spent.checked_div(units).unwrap_or(0);
+        let read = spent.checked_div(self.io.landed.load(Relaxed)).unwrap_or(0);
+        (unit, read)
+    }
+
+    fn need(&self) -> usize {
+        // 2. Mean issue-to-landing time of completed reads.
+        let wait = self.io.link.mean_ns();
+        let (unit, read) = self.cover();
+        let ready = self.scan.stock();
+        let deficit = self.workers.saturating_sub(ready);
+        // 3. Reserve one turn per worker. Only surplus work covers the wait.
+        let reserve = ready.saturating_sub(self.workers) as u64;
+        let uncovered = wait
+            .saturating_mul(self.workers as u64)
+            .saturating_sub(reserve.saturating_mul(unit));
+        let extra = if read == 0 {
+            0
+        } else {
+            // During the uncovered wait a read needs both reader
+            // bandwidth and a share of the workers. The slower limits
+            // the refill, even when almost no CPU work has landed yet.
+            let link = self.io.link.estimate();
+            let transfer = link.cost_ns(self.io.link.mean_bytes(), 0., 0, 0.);
+            let interval = read.max((transfer * self.workers as f64) as u64);
+            uncovered.div_ceil(interval) as usize
+        };
+        // 4. Until a bound arrives, none of the observed work includes its
+        // pruning. Replace a missing turn but risk only one further read.
+        let unpriced = self.speculative
+            && self.advice.iter().any(Option::is_some)
+            && self.proof_version() == 0;
+        let extra = if unpriced { extra.min(1) } else { extra };
+        deficit
+            .saturating_add(extra)
+            .min(self.reads)
+            .saturating_sub(self.io.link.flying())
+    }
+
+    // A reader gets first refusal on its next pull. For other seats,
+    // defer a switch while downstream work covers moving and landing a
+    // read. Queued wants count towards coverage only for the frontier.
+    // An empty take always retries without the preference.
+    fn stay(&self, last: Option<Role>, next: Role) -> bool {
+        let Some(last) = last else { return false };
+        if last == next || self.workers == 1 {
+            return false;
+        }
+        let stock = self.scan.stock();
+        let moving = self.movement.load(Relaxed);
+        let (turn, read) = self.cover();
+        let queued = self.io.count.load(Acquire);
+        let draining = |n: usize, cost: u64| cost.saturating_mul(n as u64) / self.workers as u64;
+        let output = draining(self.output.len(), self.host.load(Relaxed));
+        let ready = draining(stock, turn).saturating_add(output);
+        let flights = draining(self.io.link.flying(), read);
+        let delay = self.io.link.mean_ns().saturating_add(moving);
+        match last {
+            Role::Cpu if stock != 0 => {
+                let incoming = flights.saturating_add(draining(queued, read));
+                ready.saturating_add(incoming) >= delay
+            }
+            Role::Frontier => {
+                !self.front.is_empty()
+                    && queued < self.need()
+                    && ready.saturating_add(flights) >= delay
+            }
+            _ => false,
+        }
+    }
+
+    // 5. Refill together when demand exceeds queued spans. A bound can stop the next stretch.
+    fn schedule(&self, idle: bool, last: Option<Role>) -> bool {
+        let wants = self.io.count.load(Acquire);
+        if wants > 0 {
+            self.changed()
+        }
+        if self.front.is_empty() {
+            return false;
+        }
+        if !self.io.blocked.load(Acquire) && (!idle || self.io.link.flying() > 0 || wants > 0) {
+            if !idle && self.stay(last, Role::Frontier) {
+                return false;
+            }
+            if self.need() <= wants {
+                return false;
+            }
+        }
+        for _ in 0..self.front.len() {
+            let Some((start, file, gate)) = self.front.pop() else {
+                break;
+            };
+            if self.admit(start, file) {
+                gate.landed();
+                return true;
+            }
+            self.front.push((start, file, gate));
+            // Retirement may have found the queue empty while this gate
+            // was in our hands. Publish before checking admission again.
+            if self.admit(start, file) {
+                self.scan.nudge()
+            }
+        }
+        false
+    }
+    /// `places` has the row of each occurrence, if a row can put out any other number than one.
+    fn rank(&self, rows: &mut RowSet, places: Option<&[usize]>) -> bool {
+        if !self.prefix {
+            return false;
+        }
+        let left = self.needed.load(Acquire);
+        let n = places.map_or(rows.len(), |p| p.len() as u64).min(left);
+        let last = if n == 0 {
+            0
+        } else {
+            places.map_or(n, |p| p[n as usize - 1] as u64 + 1)
+        };
+        *rows = rows.delivery_prefix(last, false);
+        self.needed.store(left - n, Release);
+        if left == n {
+            self.tail.store(n, Release);
+        }
+        left == n
+    }
+    fn enqueue(&self, start: u64, rows: RowSet, array: ArrayRef, credit: Vec<Backing>) {
+        let sequence = self.sequence.fetch_add(1, Relaxed);
+        self.output.push((
+            Batch {
+                start,
+                rows,
+                array,
+                sequence,
+            },
+            credit,
+        ));
+        // The producer can leave after this turn. A parked peer must be
+        // able to take the batch and return its memory grant.
+        self.scan.nudge()
+    }
+    fn resize_window(&self, lost: bool) {
+        if !self.speculative {
+            return;
+        }
+        let _ = self.width.try_update(AcqRel, Acquire, |w| {
+            Some(if lost {
+                (w / 2).max(self.workers)
+            } else {
+                w.saturating_mul(2)
+            })
+        });
+    }
+    fn advance(&self, k: usize, expose: &Expose<'_>) {
+        if k >= self.groups.len() {
+            return;
+        }
+        self.planning.store(k, Release);
+        self.promoted();
+        self.begin_file(k, expose)
+    }
+    fn begin_file(&self, k: usize, expose: &Expose<'_>) {
+        if k == 0 || self.boundaries[k].fetch_or(4, AcqRel) & 4 != 0 {
+            let (g, i) = self.first(k);
+            expose(g, Goal::Visible(0), i, self.groups[k].2);
+        }
+    }
+    fn poll(&self, driver: &mut WorkerState, now: &dyn Fn() -> u64) -> VortexResult<Progress> {
+        let WorkerState { worker, left, last } = driver;
+        // The caller tells a failure from the end.
+        if self.scan.failure().is_some() {
+            return Ok(Progress::Done);
+        }
+        let polled = now();
+        if let Some(t) = left.take() {
+            self.host.store(
+                halfway(self.host.load(Relaxed), polled.saturating_sub(t)),
+                Relaxed,
+            );
+        }
+        if let Some(out) = self.output.pop() {
+            *left = Some(polled);
+            return Ok(Progress::Output(out.0));
+        }
+        if self.schedule(!self.scan.available(), *last) {
+            *last = Some(Role::Frontier);
+            return Ok(Progress::Continue);
+        }
+        let polled = now();
+        let result = worker.run_io(
+            |&(g, goal), range, seat, push, after| {
+                *last = Some(
+                    if matches!(goal, Goal::Visible(_) | Goal::Entries | Goal::Describe) {
+                        Role::Frontier
+                    } else {
+                        Role::Cpu
+                    },
+                );
+                let begin = now();
+                self.movement.store(
+                    halfway(self.movement.load(Relaxed), begin.saturating_sub(polled)),
+                    Relaxed,
+                );
+                let Some(&(_, _, base, _)) = self.groups.get(g) else {
+                    return Ok(());
+                };
+                if self.program.plan.rows() == 0 || base >= self.until.load(Acquire) {
+                    return Ok(());
+                }
+                let expose = |g, op, i, start| {
+                    let gate = after.delay((g, op), i);
+                    self.front
+                        .push((start, (op == Goal::Describe).then_some(g), gate));
+                    self.scan.nudge();
+                };
+                if matches!(goal, Goal::Describe) {
+                    self.describe(g, &expose, after)?;
+                } else if let Some(file) = self.active[g].load_full() {
+                    let mut fields = vec![];
+                    file.run(
+                        self,
+                        goal,
+                        range,
+                        after,
+                        push,
+                        &expose,
+                        &mut fields,
+                        seat,
+                        now,
+                    )?;
+                    if !fields.is_empty() {
+                        self.offer(file.offer(self, fields, after))
+                    }
+                }
+                // The reads include file descriptions, so their work
+                // must contribute to CPU per landing too.
+                let took = now().saturating_sub(begin);
+                if !matches!(goal, Goal::Visible(_) | Goal::Entries) {
+                    self.spent[0].fetch_add(took, Relaxed);
+                    self.spent[1].fetch_add(1, Relaxed);
+                }
+                Ok(())
+            },
+            |_, _| {},
+        );
+        if self.scan.failure().is_some() {
+            return Ok(Progress::Done);
+        }
+        match result {
+            // A producer may have nudged us between the first output
+            // check and arming the bell. Recheck both queues after arming.
+            Poll::Pending if !self.output.is_empty() => Ok(Progress::Continue),
+            Poll::Pending if self.schedule(true, None) => {
+                *last = Some(Role::Frontier);
+                Ok(Progress::Continue)
+            }
+            Poll::Pending => Ok(Progress::Idle),
+            Poll::Ready(Err(_)) => Ok(Progress::Done),
+            Poll::Ready(Ok(true)) => Ok(Progress::Continue),
+            Poll::Ready(Ok(false)) => self.finish(),
+        }
+    }
+    fn finish(&self) -> VortexResult<Progress> {
+        if let Some((out, _)) = self.output.pop() {
+            return Ok(Progress::Output(out));
+        }
+        let Some(Output::Aggregate { keys, requests }) = self.program.query.aggregate() else {
+            return Ok(Progress::Done);
+        };
+        if !keys.is_empty() {
+            return Ok(Progress::Done);
+        }
+        loop {
+            let i = self.drain.fetch_add(1, Relaxed);
+            if i >= self.workers {
+                if i == self.workers && self.sequence.load(Relaxed) == 0 {
+                    let array = self.program.query.empty_group()?.unwrap();
+                    return Ok(Progress::Output(Batch {
+                        start: 0,
+                        rows: RowSet::empty(),
+                        array,
+                        sequence: 0,
+                    }));
+                }
+                return Ok(Progress::Done);
+            }
+            if let Some((sequence, mut acc)) = self.scan.drain(i).0 {
+                let array = acc.flush_partials(group_by_field_names(0, requests.len()))?;
+                return Ok(Progress::Output(Batch {
+                    start: 0,
+                    rows: RowSet::empty(),
+                    array,
+                    sequence,
+                }));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests;

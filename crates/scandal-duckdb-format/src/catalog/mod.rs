@@ -334,10 +334,7 @@ impl DuckDbCatalog {
     }
 
     /// The entries of all tables, without their `RowGroup` directories.
-    pub fn entries(
-        header: DuckDbFileHeader,
-        store: &MetadataBlockStore,
-    ) -> MetaResult<Self> {
+    pub fn entries(header: DuckDbFileHeader, store: &MetadataBlockStore) -> MetaResult<Self> {
         if !header.active_db.has_meta_block() {
             return Ok(Self {
                 header,

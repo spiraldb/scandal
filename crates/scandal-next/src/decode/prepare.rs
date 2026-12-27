@@ -1,0 +1,144 @@
+//! Prepare decoded values before splitting them among consumers.
+use super::*;
+use vortex_array::arrays::{Chunked, Constant, Dict, Map, PrimitiveArray, RunEnd};
+use vortex_array::arrays::{ListViewArray, VarBinViewArray, listview::list_from_list_view};
+
+/// Share boundary values and cut only the piecewise run indices.
+pub(crate) fn split_runs(array: &mut ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    if let Some(runs) = array.as_opt::<RunEnd>() {
+        *array = runs.into_owned().to_dict(ctx)?.into_array();
+    }
+    Ok(())
+}
+
+/// A page serving several vectors can retain its prepared representation.
+/// Before output is known, only compact filtered primitive test pages.
+pub(crate) fn selected(
+    array: &ArrayRef,
+    under: &RowSet,
+    wanted: &RowSet,
+    batch: Option<u64>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<ArrayRef>> {
+    let compact = if let Some(batch) = batch {
+        // A single take exports several vectors from this page.
+        // Keep directly exportable encodings and shared domains intact.
+        if wanted.len() <= batch
+            || !matches!(
+                array.dtype(),
+                DType::Utf8(_) | DType::Binary(_) | DType::Decimal(..)
+            )
+            || array.is_canonical()
+            || array.is::<Constant>()
+            || array.is::<Dict>()
+            || array.is::<Chunked>()
+        {
+            return Ok(None);
+        }
+        if wanted.len() == under.len() {
+            array.clone()
+        } else {
+            array.filter(under.subset_positional_mask(wanted))?
+        }
+    } else {
+        if wanted.len() == under.len() || !array.dtype().is_primitive() {
+            return Ok(None);
+        }
+        let mask = under.subset_positional_mask(wanted);
+        // A contiguous filter can be a view pinning the entire page.
+        // Gather that run explicitly. Otherwise pass the bitmap through.
+        match (mask.first(), mask.last()) {
+            (Some(a), Some(b)) if b - a + 1 == mask.true_count() => {
+                array.take(PrimitiveArray::from_iter(a as u64..=b as u64).into_array())?
+            }
+            _ => array.filter(mask)?,
+        }
+    };
+    Ok(Some(compact.execute::<Canonical>(ctx)?.into_array()))
+}
+
+/// A filtered output may outlive the scan. Compare each field with its
+/// detached representation, so a compact dictionary in one column never
+/// prevents another column from releasing a large page.
+pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn held(a: &ArrayRef) -> usize {
+        a.depth_first_traversal()
+            .map(|part| {
+                part.buffers()
+                    .into_iter()
+                    .map(|b| b.backing_capacity())
+                    .sum::<usize>()
+            })
+            .sum()
+    }
+    let mut slots = array.slots().to_vec();
+    for field in slots.iter_mut().flatten() {
+        let bytes = held(field);
+        if bytes == 0
+            || field
+                .statistics()
+                .compute_uncompressed_size_in_bytes(ctx)
+                .is_some_and(|n| n >= bytes)
+        {
+            continue;
+        }
+        let packed = compact(field.clone(), ctx)?;
+        if held(&packed) < bytes {
+            *field = packed;
+        }
+    }
+    // SAFETY: each replacement has identical values, length and dtype.
+    unsafe { array.with_slots(slots.into()) }
+}
+
+/// Canonicalize children too. A list may still name every element of
+/// the page, and a dictionary or a sliced bitmap may keep its input.
+pub(crate) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    let mut array = match array.dtype() {
+        DType::Utf8(_) | DType::Binary(_) => array
+            .execute::<VarBinViewArray>(ctx)?
+            .compact_with_threshold(f64::INFINITY, ctx)?
+            .into_array(),
+        DType::List(..) => {
+            list_from_list_view(array.execute::<ListViewArray>(ctx)?, ctx)?.into_array()
+        }
+        _ => array.execute::<Canonical>(ctx)?.into_array(),
+    };
+    if !array.slots().is_empty() {
+        let children = array
+            .slots()
+            .iter()
+            .map(|slot| {
+                let Some(child) = slot else { return Ok(None) };
+                let packed = compact(child.clone(), ctx)?;
+                // A map requires its entries to be a ListView even when
+                // compaction has made their offsets contiguous.
+                Ok::<_, vortex_error::VortexError>(Some(if array.is::<Map>() {
+                    packed.execute::<ListViewArray>(ctx)?.into_array()
+                } else {
+                    packed
+                }))
+            })
+            .collect::<VortexResult<_>>()?;
+        // SAFETY: materialization preserves every child's values, type and length.
+        array = unsafe { array.with_slots(children)? };
+    }
+    let mut buffers = array.buffer_handles();
+    let mut copied = false;
+    for b in &mut buffers {
+        let bytes = b.as_host();
+        if bytes.backing_capacity() > bytes.len() {
+            *b = vortex_array::buffer::BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                bytes.as_slice(),
+                bytes.alignment(),
+            ));
+            copied = true;
+        }
+    }
+    // SAFETY: the only changed buffers are byte-for-byte copies at the same alignment.
+    if copied {
+        unsafe { array.with_buffers(buffers) }
+    } else {
+        Ok(array)
+    }
+}

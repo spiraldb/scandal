@@ -22,7 +22,9 @@ pub use self::init::build_partials;
 pub use self::init::convert_result;
 pub use self::init::finalize_scan;
 pub use self::init::init_scan;
-pub(crate) use self::init::{bind_output, init_scan_with_projection, write_aggregates, accepts_parallel};
+pub(crate) use self::init::{
+    accepts_parallel, bind_output, init_scan_with_projection, write_aggregates,
+};
 pub use self::serde::deserialize;
 pub use self::serde::serialize;
 #[cfg(feature = "_extension")]
@@ -106,14 +108,16 @@ pub struct BindState {
     pub extension_mode: Option<u32>,
     // Non-None iff `TryPushdownUnnest` (`v3+opt`) rewrote a `LOGICAL_UNNEST` into this scan.
     pub unnest: Option<UnnestPushdown>,
-    // Advisory `(column, descending, nulls_first)` hint from a `LOGICAL_TOP_N` above the scan.
-    pub topk_zone_order: Option<(String, bool, bool)>,
+    // Advisory `(column, descending, nulls_first, fetch)` hint from a `LOGICAL_TOP_N` above the scan.
+    pub topk_zone_order: Option<(String, bool, bool, u64)>,
 }
 assert_impl_all!(BindState: Send, Clone);
 
 impl BindState {
     pub(crate) fn needs_survivor_limit(&self) -> bool {
-        !self.pinned_reader || self.first_cardinality.exact_rows().is_none() || !self.filters.required.is_empty()
+        !self.pinned_reader
+            || self.first_cardinality.exact_rows().is_none()
+            || !self.filters.required.is_empty()
     }
 
     pub fn empty() -> Self {
@@ -291,7 +295,8 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
     }
 
     if !bind_data.aggregates().is_empty() {
-        let aggregations = bind_data.aggregates()
+        let aggregations = bind_data
+            .aggregates()
             .iter()
             .map(|agg| match agg {
                 ColumnAggregate::Real {
@@ -314,7 +319,7 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
         return;
     }
 
-    if let Some((col, descending, nulls_first)) = &bind_data.topk_zone_order {
+    if let Some((col, descending, nulls_first, _)) = &bind_data.topk_zone_order {
         let dir = if *descending { "DESC" } else { "ASC" };
         let nulls = if *nulls_first {
             "NULLS FIRST"

@@ -11,7 +11,6 @@ default = []
 arrow = ["dep:arrow-array", "dep:arrow-schema", "dep:vortex-arrow", "dep:vortex-session"]
 
 [dependencies]
-scandal-next-core = { path = "../scandal-next-core" }
 arc-swap = { workspace = true }
 arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
@@ -31,8 +30,6 @@ vortex-session = { workspace = true, optional = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
-rustix = { version = "1", features = ["time"] }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 vortex-expr = { workspace = true }
 

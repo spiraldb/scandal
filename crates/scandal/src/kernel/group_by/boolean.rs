@@ -59,5 +59,11 @@ pub(super) fn eval_group_by(
         active: &active,
         reorderable_floats: opts.reorderable_floats,
     }
-    .aggregate_with_sums(batch, vec![keys.into_array()], aggs, &mut opts.scratch.groups.sums, ctx)
+    .aggregate_with_sums(
+        batch,
+        vec![keys.into_array()],
+        aggs,
+        &mut opts.scratch.groups.sums,
+        ctx,
+    )
 }

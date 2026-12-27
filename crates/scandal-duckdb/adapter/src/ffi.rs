@@ -36,6 +36,7 @@ use crate::table_function::pushdown_projection_aggregates;
 use crate::table_function::pushdown_projection_expression;
 use crate::table_function::serialize;
 use crate::table_function::to_string;
+use crate::table_scan::Reader;
 use crate::table_scan::TableBindState;
 use crate::table_scan::TableGlobalState;
 use crate::table_scan::TableLocalState;
@@ -168,7 +169,9 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_grouped_aggregate
         // An unconverted predicate must leave the original GET untouched.
         let mut candidate = bind.clone();
         if predicates_len != 0 {
-            if !candidate.pinned_reader { return Ok(false) }
+            if !candidate.pinned_reader {
+                return Ok(false);
+            }
             for &expr in unsafe { std::slice::from_raw_parts(predicates, predicates_len) } {
                 if !pushdown_complex_filter(&mut candidate, unsafe { Expression::borrow(expr) })? {
                     return Ok(false);
@@ -176,7 +179,14 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_grouped_aggregate
             }
         }
         let rows = (offset != 0 || limit != u64::MAX).then_some(offset..limit);
-        if !pushdown_grouped_aggregates(&mut candidate, &key_exprs, &measures, table_filters, col_ids, rows)? {
+        if !pushdown_grouped_aggregates(
+            &mut candidate,
+            &key_exprs,
+            &measures,
+            table_filters,
+            col_ids,
+            rows,
+        )? {
             return Ok(false);
         }
         *bind = candidate;
@@ -202,6 +212,7 @@ pub unsafe extern "C-unwind" fn duckdb_vx_set_zone_order(
     column_len: usize,
     descending: bool,
     nulls_first: bool,
+    fetch: u64,
 ) {
     let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
     if bind.unnest.is_some() || bind.has_reduction() {
@@ -209,7 +220,7 @@ pub unsafe extern "C-unwind" fn duckdb_vx_set_zone_order(
     }
     let bytes = unsafe { std::slice::from_raw_parts(column.cast::<u8>(), column_len) };
     if let Ok(name) = std::str::from_utf8(bytes) {
-        bind.topk_zone_order = Some((name.to_owned(), descending, nulls_first));
+        bind.topk_zone_order = Some((name.to_owned(), descending, nulls_first, fetch));
     }
 }
 
@@ -309,6 +320,18 @@ pub unsafe extern "C-unwind" fn duckdb_io_task_free(task: *mut c_void) {
     drop(unsafe { Box::from_raw(task.cast::<DuckDbReadTask>()) });
 }
 
+/// One read at most of a task on DuckDB's async pool.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_reader_execute(reader: *mut c_void) {
+    // SAFETY: ReaderTask transfers its unique pointer here instead of freeing it.
+    unsafe { Box::from_raw(reader.cast::<Reader>()) }.execute()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_reader_free(reader: *mut c_void) {
+    drop(unsafe { Box::from_raw(reader.cast::<Reader>()) });
+}
+
 /// Reads `count` UTF-8 strings given as parallel pointer and length arrays.
 ///
 /// # Safety
@@ -368,9 +391,10 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
             *uses_snapshot = bind.bind.pinned_reader || bind.snapshot().is_some();
             // SAFETY: the binder provides a second writable output flag.
             unsafe {
-                *has_row_ids = bind.bind.pinned_reader || bind
-                    .snapshot()
-                    .is_some_and(|node| node.row_domain().exact_rows().is_some())
+                *has_row_ids = bind.bind.pinned_reader
+                    || bind
+                        .snapshot()
+                        .is_some_and(|node| node.row_domain().exact_rows().is_some())
             };
         }
         Ok(Data::from(Box::new(bind)).as_ptr())
@@ -429,6 +453,10 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_cardinality(
     }));
     if let Ok(rows) = rows {
         report_cardinality(rows, stats);
+        if let Some(limit) = table.max_rows() {
+            stats.has_max_cardinality = true;
+            stats.max_cardinality = limit;
+        }
     }
 }
 

@@ -1,0 +1,99 @@
+//! A cursor usually offers one operation, and workers take prefixes when a grouped handoff offers several row pieces.
+use super::{Book, Bytes, ConditionId, Goal, Output, Program, ScanTypes, Shape, ZoneTable};
+use crate::condition::Dictionary;
+use scandal::kernel::AccumulatorSet;
+use scandal::kernel::group_by::group_by_field_names;
+use scandal_next_core::work::{Cursor, Partition, Slot, Stretch, intersections};
+use std::sync::{Arc, OnceLock};
+use std::task::Poll;
+use vortex_array::ArrayRef;
+mod elements;
+use crate::decode::lists;
+mod pages;
+pub(crate) use elements::Membership;
+mod planning;
+pub(crate) mod unnest;
+use crate::plan::ColumnPlan;
+#[cfg(test)]
+use crate::plan::Span;
+
+use arc_swap::ArcSwapOption;
+pub(crate) type Arrived<'a> =
+    crate::decode::Arrived<'a, scandal_next_core::work::Resume<scheduler::Op>>;
+pub(super) use pages::extrema;
+use pages::page_at;
+use parking_lot::Mutex;
+use planning::{covering, selected};
+use scandal::kernel::RowSet;
+use scandal_next_core::Worker;
+use scandal_next_core::seam::Failure;
+pub(crate) use scheduler::{Address, Scope};
+use std::ops::Range;
+#[cfg(test)]
+use vortex_buffer::ByteBuffer;
+use vortex_error::VortexResult;
+
+#[cfg(test)]
+mod fallible;
+#[cfg(test)]
+mod listed;
+#[cfg(test)]
+mod tests;
+
+type Decoded = Mutex<Option<PageData>>;
+struct PageData {
+    rows: RowSet,
+    array: ArrayRef,
+    advice: Option<(ConditionId, RowSet)>,
+    held: Vec<scheduler::Backing>,
+    values: Vec<scandal::kernel::project::Evaluated>,
+    ranks: Option<Box<scandal::kernel::row_set::RowRanks>>,
+}
+
+fn decoded(rows: RowSet, array: ArrayRef) -> Decoded {
+    Mutex::new(Some(PageData {
+        rows,
+        array,
+        advice: None,
+        held: vec![],
+        values: vec![],
+        ranks: None,
+    }))
+}
+
+type User = (Option<ConditionId>, usize);
+type Page = Slot<Decoded, User>;
+#[derive(Clone, Default)]
+struct Seen {
+    generation: u64,
+    residual: Option<f64>,
+    entries: bool,
+    credited: Vec<(usize, crate::ledger::Kind)>,
+}
+
+/// The rows still live, the tests to come, what they saw of advice, and why the rows end early under a limit.
+type Facts = (
+    RowSet,
+    Vec<ConditionId>,
+    Vec<Seen>,
+    Option<vortex_error::VortexError>,
+);
+struct Decision {
+    rows: Range<u64>,
+    claim: OnceLock<Stretch<RowSet, Decoded, User>>,
+}
+impl Decision {
+    fn decided(&self) -> Option<&RowSet> {
+        self.claim.get()?.decided()
+    }
+}
+use scheduler::records::Counts;
+type Column = (usize, Arc<ColumnPlan>, Arc<[Page]>, Counts);
+use scheduler::Strip;
+type Seat = (
+    Option<(u64, AccumulatorSet)>,
+    scandal::kernel::group_by::GroupScratch,
+    Vec<(Goal, u64, u64, u64, u64)>,
+);
+
+pub(crate) mod scheduler;

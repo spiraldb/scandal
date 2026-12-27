@@ -1,8 +1,18 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::tests_outside_test_module,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 #[path = "../../scandal-next/tests/support/host_aggregates.rs"]
 mod cases;
 
+use hashbrown::HashSet;
 use std::sync::Arc;
 
+use arrow_array::{Array, Int64Array, RecordBatch};
 use datafusion::common::ScalarValue;
 use datafusion::datasource::MemTable;
 use datafusion::execution::SessionStateBuilder;
@@ -12,24 +22,168 @@ use scandal_next_datafusion::{NextTable, register_rules};
 use tempfile::tempdir;
 
 async fn query(ctx: &SessionContext, sql: &str, pushed: &mut usize) -> cases::Answer {
-    let plan = ctx.sql(sql).await.map_err(|e|e.to_string())?
-        .create_physical_plan().await.map_err(|e|e.to_string())?;
+    let plan = ctx
+        .sql(sql)
+        .await
+        .map_err(|e| e.to_string())?
+        .create_physical_plan()
+        .await
+        .map_err(|e| e.to_string())?;
     let desc = displayable(plan.as_ref()).indent(false).to_string();
     *pushed += usize::from(desc.contains("emit=aggregate") || desc.contains("emit=group_by"));
-    let types = plan.schema().fields().iter().map(|f|format!("{:?}",f.data_type()).replace("Utf8View","Utf8")).collect::<Vec<_>>();
+    let types = plan
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| format!("{:?}", f.data_type()).replace("Utf8View", "Utf8"))
+        .collect::<Vec<_>>();
     let mut rows = vec![];
-    for batch in collect(plan, ctx.task_ctx()).await.map_err(|e|e.to_string())? {
+    for batch in collect(plan, ctx.task_ctx())
+        .await
+        .map_err(|e| e.to_string())?
+    {
         for row in 0..batch.num_rows() {
-            rows.push(batch.columns().iter().map(|a| {
-                match ScalarValue::try_from_array(a,row).unwrap() {
-                    ScalarValue::Float64(Some(x)) => format!("{x:.12e}"),
-                    value => format!("{value:?}").replace("Utf8View(", "Utf8("),
-                }
-            }).collect::<Vec<_>>());
+            rows.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|a| match ScalarValue::try_from_array(a, row).unwrap() {
+                        ScalarValue::Float64(Some(x)) => format!("{x:.12e}"),
+                        value => format!("{value:?}").replace("Utf8View(", "Utf8("),
+                    })
+                    .collect::<Vec<_>>(),
+            );
         }
     }
     rows.sort();
     Ok((types.join(","), rows))
+}
+
+/// Whether an answer over `LIMIT cap OFFSET skip` without an order is one that SQL allows: the right
+/// number of rows, all from the table and none twice, and the aggregates of exactly these.
+fn legal_slice(
+    batch: &RecordBatch,
+    seed: usize,
+    sql: &str,
+    (types, rows): &(String, Vec<Vec<String>>),
+) -> Result<(), String> {
+    let (cap, skip) = cases::window(seed);
+    let taken = batch.num_rows().saturating_sub(skip).min(cap);
+    let text = |col: &str, i: usize| {
+        format!(
+            "{:?}",
+            ScalarValue::try_from_array(batch.column_by_name(col).unwrap(), i).unwrap()
+        )
+    };
+    let v = batch
+        .column_by_name("v")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let positive = |i: usize| v.is_valid(i) && v.value(i) > 0;
+    let filtered = sql.ends_with("where v>0");
+    let mut seen = HashSet::new();
+    let mut keys = HashSet::new();
+    for row in rows {
+        let (key, sum, count, named) = match &row[..] {
+            [key, sum, count, named] if !filtered => (Some(key), sum, count, named),
+            [sum, count, named] if filtered => (None, sum, count, named),
+            _ => return Err(format!("{types}: {row:?}")),
+        };
+        let ids: Vec<usize> = named.split('"').nth(1).map_or(vec![], |ids| {
+            ids.split(',').map(|i| i.parse().unwrap()).collect()
+        });
+        for &i in &ids {
+            if i >= batch.num_rows() || !seen.insert(i) {
+                return Err(format!("row {i} is not of the table, or comes twice"));
+            }
+            if key.is_some_and(|key| *key != text("k", i)) || filtered && !positive(i) {
+                return Err(format!("row {i} is not of its group"));
+            }
+        }
+        if key.is_some_and(|key| ids.is_empty() || !keys.insert(key)) {
+            return Err(format!("group {key:?} is empty or comes twice"));
+        }
+        let total = (!ids.is_empty()).then(|| ids.iter().sum::<usize>() as i64);
+        let expected = [
+            ScalarValue::Int64(total),
+            ScalarValue::Int64(Some(ids.len() as i64)),
+        ]
+        .map(|value| format!("{value:?}"));
+        if [sum, count] != [&expected[0], &expected[1]] {
+            return Err(format!("{row:?} for the rows {ids:?}"));
+        }
+    }
+    // The filter is above the limit. The rows it dropped must exist too.
+    let dropped = if filtered {
+        (0..batch.num_rows()).filter(|&i| !positive(i)).count()
+    } else {
+        0
+    };
+    if seen.len() > taken || seen.len() + dropped < taken {
+        return Err(format!(
+            "{} rows for {taken}, {dropped} could be dropped",
+            seen.len()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_illegal_slice_is_seen() {
+    let dir = tempdir().unwrap();
+    let (seed, batch) = (100..200)
+        .map(|seed| (seed, cases::input(seed, &dir.path().join("t.parquet"))))
+        .find(|(seed, batch)| {
+            let (cap, skip) = cases::window(*seed);
+            cap > 2 && batch.num_rows() > cap + skip
+        })
+        .unwrap();
+    let (cap, skip) = cases::window(seed);
+    let keys = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let answer = |ids: Vec<usize>| {
+        let mut groups = std::collections::BTreeMap::<Option<i64>, Vec<usize>>::new();
+        for i in ids {
+            groups
+                .entry(keys.is_valid(i).then(|| keys.value(i)))
+                .or_default()
+                .push(i);
+        }
+        (
+            String::new(),
+            groups
+                .into_iter()
+                .map(|(key, ids)| {
+                    vec![
+                        format!("{:?}", ScalarValue::Int64(key)),
+                        format!("Int64({})", ids.iter().sum::<usize>()),
+                        format!("Int64({})", ids.len()),
+                        format!(
+                            "Utf8({:?})",
+                            ids.iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        ),
+                    ]
+                })
+                .collect(),
+        )
+    };
+    let check = |ids| legal_slice(&batch, seed, "", &answer(ids));
+    check((skip..skip + cap).collect()).unwrap();
+    check((0..cap).rev().collect()).unwrap();
+    assert!(check((0..cap - 1).collect()).is_err());
+    assert!(check((0..=cap).collect()).is_err());
+    assert!(check((0..cap - 1).chain([0]).collect()).is_err());
+    let mut wrong = answer((0..cap).collect());
+    wrong.1[0][1] = "Int64(-1)".into();
+    assert!(legal_slice(&batch, seed, "", &wrong).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -41,17 +195,46 @@ async fn generated_aggregates() {
     for seed in 100..200 {
         let path = dir.path().join(format!("{seed}.parquet"));
         let batch = cases::input(seed, &path);
-        let config = SessionConfig::new().with_target_partitions(if seed%2 == 0 { 1 } else { 4 });
+        let config = SessionConfig::new().with_target_partitions(if seed % 2 == 0 { 1 } else { 4 });
         let native = SessionContext::new_with_config(config.clone());
-        let next = SessionContext::new_with_state(register_rules(
-            SessionStateBuilder::new().with_config(config).with_default_features()).build());
-        native.register_table("t", Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap())).unwrap();
-        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap())).unwrap();
-        for (j,sql) in cases::queries(seed, false).iter().enumerate() {
-            let expected = query(&native,sql,&mut 0).await;
-            let actual = query(&next,sql,&mut pushed).await;
+        let next = SessionContext::new_with_state(
+            register_rules(
+                SessionStateBuilder::new()
+                    .with_config(config)
+                    .with_default_features(),
+            )
+            .build(),
+        );
+        native
+            .register_table(
+                "t",
+                Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch.clone()]]).unwrap()),
+            )
+            .unwrap();
+        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
+            .unwrap();
+        for (j, sql) in cases::queries(seed, false).iter().enumerate() {
+            let expected = query(&native, sql, &mut 0).await;
+            let actual = query(&next, sql, &mut pushed).await;
             errors += usize::from(expected.is_err() && actual.is_err());
-            if !cases::compare(seed*50+j, sql, expected, actual) { failures += 1; }
+            if sql.contains("from t limit")
+                && let (Ok(expected), Ok(actual)) = (&expected, &actual)
+            {
+                legal_slice(&batch, seed, sql, expected).unwrap();
+                let legal = if expected.0 == actual.0 {
+                    legal_slice(&batch, seed, sql, actual)
+                } else {
+                    Err(actual.0.clone())
+                };
+                if let Err(why) = legal {
+                    eprintln!("FAIL {seed} {sql} | {why} | {:?}", actual.1);
+                    failures += 1;
+                }
+                continue;
+            }
+            if !cases::compare(seed * 50 + j, sql, expected, actual) {
+                failures += 1;
+            }
         }
     }
     eprintln!("5000 comparisons, {errors} both errored, {pushed} pushed");
@@ -62,12 +245,16 @@ async fn generated_aggregates() {
 async fn in_place_refresh_must_not_mix_snapshots() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("refreshed.parquet");
-    cases::replace(&path,10);
-    let next = SessionContext::new_with_state(register_rules(
-        SessionStateBuilder::new().with_default_features()).build());
-    next.register_table("t", Arc::new(NextTable::open([&path]).await.unwrap())).unwrap();
-    cases::replace(&path,20);
-    let err = query(&next, "select max(x),sum(x) from t", &mut 0).await.unwrap_err();
+    cases::replace(&path, 10);
+    let next = SessionContext::new_with_state(
+        register_rules(SessionStateBuilder::new().with_default_features()).build(),
+    );
+    next.register_table("t", Arc::new(NextTable::open([&path]).await.unwrap()))
+        .unwrap();
+    cases::replace(&path, 20);
+    let err = query(&next, "select max(x),sum(x) from t", &mut 0)
+        .await
+        .unwrap_err();
     assert!(err.contains("refreshed.parquet"), "{err}");
 }
 
@@ -76,17 +263,27 @@ async fn in_place_refresh_must_not_mix_snapshots() {
 async fn shared_files_distinguish_rewrites_with_restored_mtime() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("shared.parquet");
-    let ctx = SessionContext::new_with_state(register_rules(
-        SessionStateBuilder::new().with_default_features()).build());
+    let ctx = SessionContext::new_with_state(
+        register_rules(SessionStateBuilder::new().with_default_features()).build(),
+    );
     for (name, value) in [("before_write", 10), ("after_write", 20)] {
         cases::replace(&path, value);
-        std::fs::File::options().write(true).open(&path).unwrap()
-            .set_modified(std::time::UNIX_EPOCH).unwrap();
-        ctx.register_table(name, Arc::new(NextTable::open([&path]).await.unwrap())).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        ctx.register_table(name, Arc::new(NextTable::open([&path]).await.unwrap()))
+            .unwrap();
     }
-    let error = query(&ctx, "select max(x) from before_write", &mut 0).await.unwrap_err();
+    let error = query(&ctx, "select max(x) from before_write", &mut 0)
+        .await
+        .unwrap_err();
     assert!(error.contains("shared.parquet"), "{error}");
-    let (_, rows) = query(&ctx, "select max(x) from after_write", &mut 0).await.unwrap();
+    let (_, rows) = query(&ctx, "select max(x) from after_write", &mut 0)
+        .await
+        .unwrap();
     assert_eq!(rows, [vec!["Int64(21)"]]);
 }
 
@@ -97,10 +294,12 @@ async fn exact_averages() {
         let path = dir.path().join(format!("avg{p}.parquet"));
         let (batch, select) = cases::averages(p, &path);
         let native = SessionContext::new();
-        let next = SessionContext::new_with_state(register_rules(
-            SessionStateBuilder::new().with_default_features()).build());
+        let next = SessionContext::new_with_state(
+            register_rules(SessionStateBuilder::new().with_default_features()).build(),
+        );
         native.register_batch("t", batch).unwrap();
-        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap())).unwrap();
+        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
+            .unwrap();
         for group in ["", " group by k"] {
             let sql = format!("select {select} from t{group}");
             let mut pushed = 0;
@@ -122,10 +321,14 @@ async fn wrapping_sum() {
     ] {
         let path = dir.path().join(format!("sum{seed}.parquet"));
         let native = SessionContext::new();
-        native.register_batch("t", cases::input(seed, &path)).unwrap();
-        let next = SessionContext::new_with_state(register_rules(
-            SessionStateBuilder::new().with_default_features()).build());
-        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap())).unwrap();
+        native
+            .register_batch("t", cases::input(seed, &path))
+            .unwrap();
+        let next = SessionContext::new_with_state(
+            register_rules(SessionStateBuilder::new().with_default_features()).build(),
+        );
+        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
+            .unwrap();
         let mut pushed = 0;
         let expected = query(&native, sql, &mut 0).await.unwrap();
         let actual = query(&next, sql, &mut pushed).await.unwrap();

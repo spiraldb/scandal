@@ -10,14 +10,14 @@ use vortex_mask::Mask;
 use super::*;
 use crate::morsel::CanonicalSlots;
 
-struct DictionaryCodes {
+pub(super) struct DictionaryCodes {
     codes: PrimitiveArray,
     valid: Mask,
     dict_len: usize,
 }
 
 impl DictionaryCodes {
-    fn new(dict: ArrayView<'_, Dict>, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+    pub(super) fn new(dict: ArrayView<'_, Dict>, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
         let codes = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
         let valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
         Ok(Self {
@@ -44,7 +44,7 @@ impl DictionaryCodes {
     }
 
     /// Reserve the extra slot only for null codes. Null payloads are arbitrary.
-    fn for_each(&self, mut visit: impl FnMut(usize)) -> VortexResult<()> {
+    pub(super) fn for_each(&self, mut visit: impl FnMut(usize)) -> VortexResult<()> {
         let all_valid = self.valid.all_true();
         match_each_integer_ptype!(self.codes.ptype(), |C| {
             for (row, &code) in self.codes.as_slice::<C>().iter().enumerate() {

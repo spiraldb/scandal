@@ -1,17 +1,27 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::clone_on_ref_ptr,
+        clippy::panic,
+        clippy::tests_outside_test_module,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 //! Against rows held in memory by DataFusion.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow_array::ListArray;
+use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::common::ScalarValue;
-use datafusion::execution::SessionStateBuilder;
-use arrow_array::ListArray;
-use arrow_array::types::Int64Type;
 use datafusion::common::stats::Precision;
 use datafusion::datasource::MemTable;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect, displayable};
@@ -25,37 +35,79 @@ use tempfile::TempDir;
 /// `a` ascends, `b` is spread out and is zero or null in places.
 fn batch(from: i64, rows: i64) -> RecordBatch {
     let a = Int64Array::from_iter_values(from..from + rows);
-    let b: Int64Array = (from..from + rows).map(|i| (i % 11 != 0).then_some(i * 7919 % 1000)).collect();
+    let b: Int64Array = (from..from + rows)
+        .map(|i| (i % 11 != 0).then_some(i * 7919 % 1000))
+        .collect();
     let s = StringArray::from_iter_values((from..from + rows).map(|i| format!("s{}", i % 97)));
-    RecordBatch::try_from_iter_with_nullable([("a", Arc::new(a) as ArrayRef, false), ("b", Arc::new(b), true), ("s", Arc::new(s), false)]).unwrap()
+    RecordBatch::try_from_iter_with_nullable([
+        ("a", Arc::new(a) as ArrayRef, false),
+        ("b", Arc::new(b), true),
+        ("s", Arc::new(s), false),
+    ])
+    .unwrap()
 }
 
 fn write(dir: &TempDir, files: usize, rows: i64) -> (Vec<PathBuf>, Vec<RecordBatch>) {
     let batches: Vec<_> = (0..files as i64).map(|i| batch(i * rows, rows)).collect();
-    let paths = batches.iter().enumerate().map(|(i, batch)| {
-        let path = dir.path().join(format!("{i}.parquet"));
-        let props = WriterProperties::builder().set_max_row_group_row_count(Some(20_000)).set_data_page_row_count_limit(1_000).set_write_batch_size(500).build();
-        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), Some(props)).unwrap();
-        writer.write(batch).unwrap();
-        writer.close().unwrap();
-        path
-    }).collect();
+    let paths = batches
+        .iter()
+        .enumerate()
+        .map(|(i, batch)| {
+            let path = dir.path().join(format!("{i}.parquet"));
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(20_000))
+                .set_data_page_row_count_limit(1_000)
+                .set_write_batch_size(500)
+                .build();
+            let mut writer = ArrowWriter::try_new(
+                std::fs::File::create(&path).unwrap(),
+                batch.schema(),
+                Some(props),
+            )
+            .unwrap();
+            writer.write(batch).unwrap();
+            writer.close().unwrap();
+            path
+        })
+        .collect();
     (paths, batches)
 }
 
-async fn contexts(files: usize, rows: i64, partitions: usize) -> (TempDir, SessionContext, SessionContext) {
+async fn contexts(
+    files: usize,
+    rows: i64,
+    partitions: usize,
+) -> (TempDir, SessionContext, SessionContext) {
     let dir = TempDir::new().unwrap();
     let (paths, batches) = write(&dir, files, rows);
     let config = SessionConfig::new().with_target_partitions(partitions);
-    let (ours, theirs) = (SessionContext::new_with_config(config.clone()), SessionContext::new_with_config(config));
-    ours.register_table("t", Arc::new(NextTable::open(paths).await.unwrap())).unwrap();
-    theirs.register_table("t", Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap())).unwrap();
+    let (ours, theirs) = (
+        SessionContext::new_with_config(config.clone()),
+        SessionContext::new_with_config(config),
+    );
+    ours.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
+        .unwrap();
+    theirs
+        .register_table(
+            "t",
+            Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap()),
+        )
+        .unwrap();
     (dir, ours, theirs)
 }
 
 async fn text(ctx: &SessionContext, sql: &str) -> String {
-    let run = async { ctx.sql(sql).await.unwrap().collect().await.unwrap_or_else(|error| panic!("{sql}: {error}")) };
-    let batches = tokio::time::timeout(Duration::from_secs(60), run).await.unwrap_or_else(|_| panic!("{sql} hangs"));
+    let run = async {
+        ctx.sql(sql)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    };
+    let batches = tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .unwrap_or_else(|_| panic!("{sql} hangs"));
     pretty_format_batches(&batches).unwrap().to_string()
 }
 
@@ -83,7 +135,11 @@ async fn rows_are_equal() {
         let (_dir, ours, theirs) = contexts(files, rows, partitions).await;
         for sql in QUERIES {
             let expected = text(&theirs, sql).await;
-            assert_eq!(text(&ours, sql).await, expected, "{sql} on {partitions} partitions");
+            assert_eq!(
+                text(&ours, sql).await,
+                expected,
+                "{sql} on {partitions} partitions"
+            );
         }
     }
 }
@@ -93,20 +149,61 @@ async fn aggregate_partitions_merge_across_files() {
     let dir = TempDir::new().unwrap();
     let (paths, batches) = write(&dir, 3, 80_000);
     let config = SessionConfig::new().with_target_partitions(4);
-    let state = scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_config(config.clone()).with_default_features());
+    let state = scandal_next_datafusion::register_rules(
+        SessionStateBuilder::new()
+            .with_config(config.clone())
+            .with_default_features(),
+    );
     let ours = SessionContext::new_with_state(state.build());
     let native = SessionContext::new_with_config(config);
-    ours.register_table("t", Arc::new(NextTable::open(paths).await.unwrap())).unwrap();
-    native.register_table("t", Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap())).unwrap();
+    ours.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
+        .unwrap();
+    native
+        .register_table(
+            "t",
+            Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap()),
+        )
+        .unwrap();
     for (sql, marker) in [
-        ("SELECT count(DISTINCT b), count(DISTINCT a), min(a), sum(b) FROM t", "emit=aggregate"),
-        ("SELECT s, count(b), avg(a), sum(b) FROM t GROUP BY s ORDER BY s", "emit=group_by"),
-        ("SELECT a, b, a + b FROM t ORDER BY a LIMIT 5", "ProjectionExec"),
+        (
+            "SELECT count(DISTINCT b), count(DISTINCT a), min(a), sum(b) FROM t",
+            "emit=aggregate",
+        ),
+        (
+            "SELECT s, count(b), avg(a), sum(b) FROM t GROUP BY s ORDER BY s",
+            "emit=group_by",
+        ),
+        // b moves from projected slot 0 to table slot 1 when the
+        // partial replaces the scan. The join still checks every key.
+        (
+            "SELECT k, n FROM (VALUES (7), (321)) AS keys(k) \
+             JOIN (SELECT b, count(*) n FROM t GROUP BY b) g ON k=b ORDER BY k",
+            "dynamic=[DynamicFilter",
+        ),
+        (
+            "SELECT a, b, a + b FROM t ORDER BY a LIMIT 5",
+            "ProjectionExec",
+        ),
     ] {
-        let plan = ours.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = ours
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         let plan = displayable(plan.as_ref()).indent(false).to_string();
         assert!(plan.contains(marker), "{sql}\n{plan}");
-        if marker == "ProjectionExec" { assert!(!plan.contains("emit=project"), "{plan}"); }
+        if marker == "dynamic=[DynamicFilter" {
+            assert!(
+                plan.lines()
+                    .any(|l| l.contains("emit=group_by") && l.contains(marker)),
+                "{plan}"
+            );
+        }
+        if marker == "ProjectionExec" {
+            assert!(!plan.contains("emit=project"), "{plan}");
+        }
         assert_eq!(text(&ours, sql).await, text(&native, sql).await, "{sql}");
     }
 }
@@ -122,15 +219,24 @@ async fn one_thread_is_enough() {
 }
 
 fn leaf(plan: &Arc<dyn ExecutionPlan>) -> &NextExec {
-    plan.downcast_ref::<NextExec>().unwrap_or_else(|| leaf(plan.children()[0]))
+    plan.downcast_ref::<NextExec>()
+        .unwrap_or_else(|| leaf(plan.children()[0]))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_stream_leaves_its_rows_to_others() {
     let (_dir, ctx, _) = contexts(3, 100_000, 4).await;
-    let plan = ctx.sql("SELECT a, s FROM t").await.unwrap().create_physical_plan().await.unwrap();
+    let plan = ctx
+        .sql("SELECT a, s FROM t")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
     assert_eq!(plan.output_partitioning().partition_count(), 4);
-    let streams: Vec<_> = (0..4).map(|p| plan.execute(p, ctx.task_ctx()).unwrap()).collect();
+    let streams: Vec<_> = (0..4)
+        .map(|p| plan.execute(p, ctx.task_ctx()).unwrap())
+        .collect();
     assert!(plan.execute(0, ctx.task_ctx()).is_err());
     let mut streams = streams.into_iter();
     let mut first = streams.next().unwrap();
@@ -144,15 +250,28 @@ async fn a_dropped_stream_leaves_its_rows_to_others() {
         }
     }
     assert_eq!(rows, 300_000);
-    let rows: usize = collect(reset_plan_states(plan).unwrap(), ctx.task_ctx()).await.unwrap().iter().map(RecordBatch::num_rows).sum();
+    let rows: usize = collect(reset_plan_states(plan).unwrap(), ctx.task_ctx())
+        .await
+        .unwrap()
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
     assert_eq!(rows, 300_000);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_last_stream_cancels_the_scan() {
     let (_dir, ctx, _) = contexts(3, 400_000, 2).await;
-    let plan = ctx.sql("SELECT a, b, s FROM t").await.unwrap().create_physical_plan().await.unwrap();
-    let mut streams: Vec<_> = (0..2).map(|p| plan.execute(p, ctx.task_ctx()).unwrap()).collect();
+    let plan = ctx
+        .sql("SELECT a, b, s FROM t")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let mut streams: Vec<_> = (0..2)
+        .map(|p| plan.execute(p, ctx.task_ctx()).unwrap())
+        .collect();
     streams[0].next().await.unwrap().unwrap();
     drop(streams);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -162,9 +281,17 @@ async fn the_last_stream_cancels_the_scan() {
     assert_eq!(stopped.reads, later.reads);
     let plan = reset_plan_states(plan).unwrap();
     let all = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
-    assert_eq!(all.iter().map(RecordBatch::num_rows).sum::<usize>(), 1_200_000);
+    assert_eq!(
+        all.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        1_200_000
+    );
     let full = leaf(&plan).stats().unwrap();
-    assert!(stopped.bytes_read < full.bytes_read, "{} of {}", stopped.bytes_read, full.bytes_read);
+    assert!(
+        stopped.bytes_read < full.bytes_read,
+        "{} of {}",
+        stopped.bytes_read,
+        full.bytes_read
+    );
 }
 
 /// What DataFusion no longer does itself, and what it still does.
@@ -172,14 +299,40 @@ async fn the_last_stream_cancels_the_scan() {
 async fn work_moves_into_the_scan() {
     let (_dir, ctx, _) = contexts(1, 1_000, 1).await;
     for (sql, scan, above) in [
-        ("SELECT b FROM t WHERE a > 5 AND s = 's1' LIMIT 3", r#"projection=[b], filters=[($.a > 5i64), ($.s = "s1")], limit=3"#, None),
-        ("SELECT b FROM t WHERE a > 5 AND md5(s) < '8' LIMIT 3", "projection=[b, s], filters=[($.a > 5i64)]", Some("FilterExec: md5")),
-        ("SELECT b FROM t ORDER BY a DESC LIMIT 3", "projection=[a, b], dynamic=[DynamicFilter [ empty ]]", Some("TopK(fetch=3)")),
+        (
+            "SELECT b FROM t WHERE a > 5 AND s = 's1' LIMIT 3",
+            r#"projection=[b], filters=[($.a > 5i64), ($.s = "s1")], limit=3"#,
+            None,
+        ),
+        (
+            "SELECT b FROM t WHERE a > 5 AND md5(s) < '8' LIMIT 3",
+            "projection=[b, s], filters=[($.a > 5i64)]",
+            Some("FilterExec: md5"),
+        ),
+        (
+            "SELECT b FROM t ORDER BY a DESC LIMIT 3",
+            "projection=[a, b], dynamic=[DynamicFilter [ empty ]]",
+            Some("TopK(fetch=3)"),
+        ),
     ] {
-        let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         let text = displayable(plan.as_ref()).indent(false).to_string();
-        assert!(text.trim_end().ends_with(&format!("NextExec: partitions=1, {scan}")), "{text}");
-        assert_eq!(above.is_some(), text.contains("FilterExec") || text.contains("SortExec"), "{text}");
+        assert!(
+            text.trim_end()
+                .ends_with(&format!("NextExec: partitions=1, {scan}")),
+            "{text}"
+        );
+        assert_eq!(
+            above.is_some(),
+            text.contains("FilterExec") || text.contains("SortExec"),
+            "{text}"
+        );
         assert!(above.is_none_or(|above| text.contains(above)), "{text}");
     }
 }
@@ -188,34 +341,78 @@ async fn work_moves_into_the_scan() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_filter_guards_the_next() {
     let (_dir, ours, theirs) = contexts(3, 50_000, 4).await;
-    let expected = text(&theirs, "SELECT a FROM t WHERE 1000 / nullif(b, 0) > 300 ORDER BY a").await;
-    assert_eq!(text(&ours, "SELECT a FROM t WHERE b <> 0 AND 1000 / b > 300 ORDER BY a").await, expected);
+    let expected = text(
+        &theirs,
+        "SELECT a FROM t WHERE 1000 / nullif(b, 0) > 300 ORDER BY a",
+    )
+    .await;
+    assert_eq!(
+        text(
+            &ours,
+            "SELECT a FROM t WHERE b <> 0 AND 1000 / b > 300 ORDER BY a"
+        )
+        .await,
+        expected
+    );
 }
 
 #[tokio::test]
-async fn footer_statistics_across_files() {
+async fn planning_reads_only_the_schema_footer() {
     let dir = TempDir::new().unwrap();
-    let (paths, _) = write(&dir, 2, 20_001);
+    let (paths, batches) = write(&dir, 2, 20_001);
+    let single = NextTable::open(&paths[..1]).await.unwrap();
+    let schema_io = single.files().io();
+    drop(single);
     let table = NextTable::open(paths).await.unwrap();
     let before = table.files().io();
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(table.clone())).unwrap();
-    let plan = ctx.sql("SELECT b, a FROM t").await.unwrap().create_physical_plan().await.unwrap();
-    let stats = StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new()).unwrap();
-    assert_eq!(stats.num_rows, Precision::Exact(40_002));
-    assert_eq!(stats.column_statistics[0].null_count, Precision::Exact(3637));
-    assert_eq!(stats.column_statistics[1].min_value, Precision::Exact(ScalarValue::Int64(Some(0))));
-    assert_eq!(stats.column_statistics[1].max_value, Precision::Exact(ScalarValue::Int64(Some(40_001))));
+    let plan = ctx
+        .sql("SELECT b, a FROM t")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let stats = StatisticsContext::new()
+        .compute(plan.as_ref(), &StatisticsArgs::new())
+        .unwrap();
+    assert_eq!(before, schema_io);
+    assert_eq!(stats.num_rows, Precision::Absent);
+    assert_eq!(stats.column_statistics[0].null_count, Precision::Absent);
+    assert_eq!(stats.column_statistics[1].max_value, Precision::Absent);
     for sql in ["SELECT a FROM t WHERE a > 100", "SELECT a FROM t LIMIT 5"] {
-        let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         let scan = leaf(&plan);
-        let stats = StatisticsContext::new().compute(scan, &StatisticsArgs::new()).unwrap();
-        assert_ne!(stats.column_statistics[0].min_value.is_exact(), Some(true), "{sql}");
+        let stats = StatisticsContext::new()
+            .compute(scan, &StatisticsArgs::new())
+            .unwrap();
+        assert_ne!(
+            stats.column_statistics[0].min_value.is_exact(),
+            Some(true),
+            "{sql}"
+        );
         let partition = StatisticsArgs::new().with_partition(Some(0));
         let stats = StatisticsContext::new().compute(scan, &partition).unwrap();
         assert_eq!(stats.num_rows, Precision::Absent);
     }
     assert_eq!(table.files().io(), before);
+    let expected = SessionContext::new();
+    expected
+        .register_table(
+            "t",
+            Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap()),
+        )
+        .unwrap();
+    let sql = "SELECT count(*), count(b), min(a), max(a) FROM t";
+    assert_eq!(text(&ctx, sql).await, text(&expected, sql).await);
+    assert!(table.files().io().0 > before.0);
 }
 
 #[tokio::test]
@@ -236,12 +433,23 @@ async fn uncertain_bounds_cannot_answer_aggregates() {
     let floats = Float64Array::from(vec![1., f64::NAN, 2.]);
     let finite = Float64Array::from(vec![1., 2., 3.]);
     let batch = RecordBatch::try_from_iter([
-        ("s", Arc::new(strings) as ArrayRef), ("f", Arc::new(floats)), ("finite", Arc::new(finite)),
-    ]).unwrap();
+        ("s", Arc::new(strings) as ArrayRef),
+        ("f", Arc::new(floats)),
+        ("finite", Arc::new(finite)),
+    ])
+    .unwrap();
     let paths = [EnabledStatistics::Chunk, EnabledStatistics::None].map(|mode| {
         let path = dir.path().join(format!("{mode:?}.parquet"));
-        let props = WriterProperties::builder().set_statistics_enabled(mode).set_statistics_truncate_length(Some(2)).build();
-        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), Some(props)).unwrap();
+        let props = WriterProperties::builder()
+            .set_statistics_enabled(mode)
+            .set_statistics_truncate_length(Some(2))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            batch.schema(),
+            Some(props),
+        )
+        .unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         path
@@ -250,17 +458,37 @@ async fn uncertain_bounds_cannot_answer_aggregates() {
         let table = NextTable::open(&paths[..n]).await.unwrap();
         let ctx = SessionContext::new();
         ctx.register_table("t", Arc::new(table)).unwrap();
-        let plan = ctx.sql("SELECT * FROM t").await.unwrap().create_physical_plan().await.unwrap();
-        let stats = StatisticsContext::new().compute(plan.as_ref(), &StatisticsArgs::new()).unwrap();
-        let [s, f, finite] = stats.column_statistics.as_slice() else { panic!() };
+        let plan = ctx
+            .sql("SELECT * FROM t")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let stats = StatisticsContext::new()
+            .compute(plan.as_ref(), &StatisticsArgs::new())
+            .unwrap();
+        let [s, f, finite] = stats.column_statistics.as_slice() else {
+            panic!()
+        };
         if n == 1 {
-            assert_eq!(finite.max_value, Precision::Exact(ScalarValue::Float64(Some(3.))));
+            assert_eq!(
+                finite.max_value,
+                Precision::Exact(ScalarValue::Float64(Some(3.)))
+            );
         } else {
             assert_eq!(finite.max_value, Precision::Absent);
         }
         assert_ne!(s.min_value.is_exact(), Some(true));
         assert_ne!(f.max_value.is_exact(), Some(true));
-        assert_eq!(s.null_count, if n == 1 { Precision::Exact(1) } else { Precision::Absent });
+        assert_eq!(
+            s.null_count,
+            if n == 1 {
+                Precision::Exact(1)
+            } else {
+                Precision::Absent
+            }
+        );
     }
 }
 
@@ -269,35 +497,81 @@ async fn mixed_projection_and_filtered_unnest() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("lists.parquet");
     let lists = ListArray::from_iter_primitive::<Int64Type, _, _>([
-        Some(vec![Some(1), Some(2), None]), Some(vec![]), None, Some(vec![Some(2), Some(5), Some(6)]),
+        Some(vec![Some(1), Some(2), None]),
+        Some(vec![]),
+        None,
+        Some(vec![Some(2), Some(5), Some(6)]),
     ]);
     let batch = RecordBatch::try_from_iter([
-        ("id", Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef),
-        ("s", Arc::new(StringArray::from(vec![Some("é"), None, Some("x"), Some("abc")]))),
+        (
+            "id",
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+        ),
+        (
+            "s",
+            Arc::new(StringArray::from(vec![
+                Some("a repeated out of line value"),
+                None,
+                Some("x"),
+                Some("a repeated out of line value"),
+            ])),
+        ),
         ("xs", Arc::new(lists)),
-    ]).unwrap();
-    let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
-    let state = scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_default_features());
+    let state =
+        scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_default_features());
     let ctx = SessionContext::new_with_state(state.build());
-    ctx.register_table("t", Arc::new(NextTable::open([path]).await.unwrap())).unwrap();
+    ctx.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
+        .unwrap();
     let oracle = SessionContext::new();
     oracle.register_batch("t", batch).unwrap();
+    let slice = "SELECT id, s, xs FROM t WHERE id BETWEEN 3 AND 4 ORDER BY id";
+    assert_eq!(text(&ctx, slice).await, text(&oracle, slice).await);
     for (sql, marker) in [
-        ("SELECT id > 1 AS s, md5(s) AS h FROM t ORDER BY 1, 2", "emit=project"),
-        ("SELECT id + 1, CAST(id AS DOUBLE) FROM t ORDER BY 1", "ProjectionExec"),
-        ("SELECT count(DISTINCT id), min(id), count(*) FROM t", "emit=aggregate"),
-        ("SELECT s, count(*), sum(id) FROM t GROUP BY s ORDER BY s", "emit=group_by"),
-        ("SELECT sum(id), count(id), avg(id) FROM t WHERE id < 0", "emit=aggregate"),
+        (
+            "SELECT id > 1 AS s, md5(s) AS h FROM t ORDER BY 1, 2",
+            "emit=project",
+        ),
+        (
+            "SELECT id + 1, CAST(id AS DOUBLE) FROM t ORDER BY 1",
+            "ProjectionExec",
+        ),
+        (
+            "SELECT count(DISTINCT id), min(id), count(*) FROM t",
+            "emit=aggregate",
+        ),
+        (
+            "SELECT s, count(*), sum(id) FROM t GROUP BY s ORDER BY s",
+            "emit=group_by",
+        ),
+        (
+            "SELECT sum(id), count(id), avg(id) FROM t WHERE id < 0",
+            "emit=aggregate",
+        ),
         ("SELECT sum(octet_length(s)) FROM t", "emit=aggregate"),
-        ("SELECT id, x FROM (SELECT id, unnest(xs) AS x FROM t) WHERE x > 1 AND x > id ORDER BY id, x", "element_filter=Some"),
+        (
+            "SELECT id, x FROM (SELECT id, unnest(xs) AS x FROM t) WHERE x > 1 AND x > id ORDER BY id, x",
+            "element_filter=Some",
+        ),
         ("SELECT id, unnest(xs) FROM t ORDER BY 1, 2", "emit=unnest"),
     ] {
-        let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         let plan = displayable(plan.as_ref()).indent(false).to_string();
         assert!(plan.contains(marker), "{sql}\n{plan}");
-        if marker == "ProjectionExec" { assert!(!plan.contains("emit=project"), "{plan}"); }
+        if marker == "ProjectionExec" {
+            assert!(!plan.contains("emit=project"), "{plan}");
+        }
         assert_eq!(text(&ctx, sql).await, text(&oracle, sql).await, "{sql}");
     }
 }
@@ -311,13 +585,27 @@ async fn next_typed_partials() {
                      (0,-4.00,NULL,'1970-01-01 00:01:00'),
                      (1,NULL,NULL,NULL)) v(k,p,d,t)").await.unwrap().collect().await.unwrap();
     let path = dir.path().join("typed.parquet");
-    let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), data[0].schema(), None).unwrap();
-    for batch in &data { writer.write(batch).unwrap(); }
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(),
+        data[0].schema(),
+        None,
+    )
+    .unwrap();
+    for batch in &data {
+        writer.write(batch).unwrap();
+    }
     writer.close().unwrap();
-    native.register_table("t", Arc::new(MemTable::try_new(data[0].schema(), vec![data]).unwrap())).unwrap();
-    let state = scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_default_features());
+    native
+        .register_table(
+            "t",
+            Arc::new(MemTable::try_new(data[0].schema(), vec![data]).unwrap()),
+        )
+        .unwrap();
+    let state =
+        scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_default_features());
     let ours = SessionContext::new_with_state(state.build());
-    ours.register_table("t", Arc::new(NextTable::open(vec![path]).await.unwrap())).unwrap();
+    ours.register_table("t", Arc::new(NextTable::open(vec![path]).await.unwrap()))
+        .unwrap();
     let mut missing = vec![];
     for sql in [
         "SELECT k, sum(p*(1-d)) FROM t GROUP BY k ORDER BY k",
@@ -325,8 +613,18 @@ async fn next_typed_partials() {
         "SELECT extract(minute from t), count(*) FROM t GROUP BY 1 ORDER BY 1",
         "SELECT date_trunc('minute',t), count(*) FROM t GROUP BY 1 ORDER BY 1",
     ] {
-        let plan = ours.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
-        if !displayable(plan.as_ref()).indent(false).to_string().contains("emit=group_by") {
+        let plan = ours
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        if !displayable(plan.as_ref())
+            .indent(false)
+            .to_string()
+            .contains("emit=group_by")
+        {
             missing.push(sql);
         }
         assert_eq!(text(&ours, sql).await, text(&native, sql).await, "{sql}");
@@ -341,26 +639,132 @@ async fn reductions_keep_their_input_domain() {
     let mut missed = vec![];
     for partitions in [1, 4] {
         let config = SessionConfig::new().with_target_partitions(partitions);
-        let state = scandal_next_datafusion::register_rules(SessionStateBuilder::new().with_config(config.clone()).with_default_features());
+        let state = scandal_next_datafusion::register_rules(
+            SessionStateBuilder::new()
+                .with_config(config.clone())
+                .with_default_features(),
+        );
         let ours = SessionContext::new_with_state(state.build());
         let native = SessionContext::new_with_config(config);
-        ours.register_table("t", Arc::new(NextTable::open(paths.clone()).await.unwrap())).unwrap();
-        native.register_table("t", Arc::new(MemTable::try_new(batches[0].schema(), vec![batches.clone()]).unwrap())).unwrap();
+        ours.register_table("t", Arc::new(NextTable::open(paths.clone()).await.unwrap()))
+            .unwrap();
+        native
+            .register_table(
+                "t",
+                Arc::new(MemTable::try_new(batches[0].schema(), vec![batches.clone()]).unwrap()),
+            )
+            .unwrap();
         for (sql, marker) in [
-            ("SELECT sum(a), max(a), count(*) FROM (SELECT a FROM t LIMIT 80003)", "emit=aggregate"),
-            ("SELECT sum(a), count(*) FROM (SELECT a FROM t LIMIT 80003 OFFSET 100)", "emit=aggregate"),
-            ("SELECT s, sum(a) FROM (SELECT a, s FROM t LIMIT 40003) GROUP BY s ORDER BY s", "emit=group_by"),
-            ("SELECT s, count(DISTINCT b), sum(a), avg(b), count(*) FROM t GROUP BY s ORDER BY s", "emit=group_by"),
-            ("SELECT s, count(DISTINCT a+b), count(*), count(DISTINCT b) FROM t GROUP BY s ORDER BY s", "emit=group_by"),
-            ("SELECT count(DISTINCT a+b), count(*), count(DISTINCT b) FROM t", "emit=group_by"),
-            ("SELECT count(DISTINCT s), sum(a), count(b) FROM t", "emit=group_by"),
-            ("SELECT count(*), avg(a), count(DISTINCT b) FROM t WHERE a < 0", "emit="),
+            (
+                "SELECT sum(a), max(a), count(*) FROM (SELECT a FROM t LIMIT 80003)",
+                "emit=aggregate",
+            ),
+            (
+                "SELECT sum(a), count(*) FROM (SELECT a FROM t LIMIT 80003 OFFSET 100)",
+                "emit=aggregate",
+            ),
+            (
+                "SELECT s, sum(a) FROM (SELECT a, s FROM t LIMIT 40003) GROUP BY s ORDER BY s",
+                "emit=group_by",
+            ),
+            (
+                "SELECT s, count(DISTINCT b), sum(a), avg(b), count(*) FROM t GROUP BY s ORDER BY s",
+                "emit=group_by",
+            ),
+            (
+                "SELECT s, count(DISTINCT a+b), count(*), count(DISTINCT b) FROM t GROUP BY s ORDER BY s",
+                "emit=group_by",
+            ),
+            (
+                "SELECT count(DISTINCT a+b), count(*), count(DISTINCT b) FROM t",
+                "emit=group_by",
+            ),
+            (
+                "SELECT count(DISTINCT s), sum(a), count(b) FROM t",
+                "emit=group_by",
+            ),
+            (
+                "SELECT count(*), avg(a), count(DISTINCT b) FROM t WHERE a < 0",
+                "emit=",
+            ),
         ] {
-            let plan = ours.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+            let plan = ours
+                .sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
             let plan = displayable(plan.as_ref()).indent(false).to_string();
-            if !plan.contains(marker) { missed.push(format!("{sql}\n{plan}")); }
+            if !plan.contains(marker) {
+                missed.push(format!("{sql}\n{plan}"));
+            }
             assert_eq!(text(&ours, sql).await, text(&native, sql).await, "{sql}");
         }
     }
     assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+#[tokio::test]
+async fn a_local_heap_can_reject_the_rest_of_its_first_group() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _) = write(&dir, 1, 20_000);
+    let config = SessionConfig::new().with_target_partitions(1);
+    let state = scandal_next_datafusion::register_rules(
+        SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features(),
+    );
+    let ctx = SessionContext::new_with_state(state.build());
+    let table = NextTable::open(paths).await.unwrap();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    let plan = ctx
+        .sql("SELECT a FROM t WHERE a >= 17 ORDER BY a LIMIT 3 OFFSET 2")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let output = collect(plan.clone(), ctx.task_ctx()).await.unwrap();
+    let keys = output.iter().flat_map(|batch| {
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .values()
+            .iter()
+            .copied()
+    });
+    assert_eq!(keys.collect::<Vec<_>>(), [19, 20, 21]);
+    let sent = leaf(&plan).metrics().unwrap().output_rows().unwrap();
+    assert_eq!(sent, 5, "{}", displayable(plan.as_ref()).indent(false));
+}
+
+#[tokio::test]
+async fn later_files_are_pinned_only_when_requested() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _) = write(&dir, 2, 100);
+    let saved = dir.path().join("saved");
+    std::fs::rename(&paths[1], &saved).unwrap();
+    let table = NextTable::open(&paths).await.unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    let sql = "SELECT a FROM t";
+    let plan = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    std::fs::rename(&saved, &paths[1]).unwrap();
+    let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        200
+    );
+    std::fs::write(&paths[1], []).unwrap();
+    let result = ctx.sql(sql).await.unwrap().collect().await.unwrap_err();
+    assert!(result.to_string().contains("changed"), "{result}");
 }

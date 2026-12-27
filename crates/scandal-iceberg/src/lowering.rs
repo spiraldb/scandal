@@ -315,10 +315,13 @@ impl DataFile {
         schema: &SchemaEvolution,
         iceberg: Option<&Schema>,
     ) -> FxHashMap<FieldOrdinal, ZoneStats> {
-        (0..schema.fields().len()).filter_map(|i| {
-            let ordinal = FieldOrdinal(i);
-            self.column_bound(schema, iceberg, ordinal).map(|stats| (ordinal, stats))
-        }).collect()
+        (0..schema.fields().len())
+            .filter_map(|i| {
+                let ordinal = FieldOrdinal(i);
+                self.column_bound(schema, iceberg, ordinal)
+                    .map(|stats| (ordinal, stats))
+            })
+            .collect()
     }
 
     /// Decode just the requested field, with the same checks as the full manifest.
@@ -363,9 +366,7 @@ impl DataFile {
             None
         };
         let (nulls, nans) = match (nulls, nans) {
-            (Some(nc), Some(nn))
-                if nc.checked_add(nn).is_none_or(|sum| sum > self.row_count) =>
-            {
+            (Some(nc), Some(nn)) if nc.checked_add(nn).is_none_or(|sum| sum > self.row_count) => {
                 (None, None)
             }
             pair => pair,
@@ -373,7 +374,14 @@ impl DataFile {
         if min.is_none() && max.is_none() && nulls.is_none() && nans.is_none() {
             return None;
         }
-        Some(ZoneStats::from_raw_bounds(min, max, nulls, nans, false, &field.dtype))
+        Some(ZoneStats::from_raw_bounds(
+            min,
+            max,
+            nulls,
+            nans,
+            false,
+            &field.dtype,
+        ))
     }
 }
 

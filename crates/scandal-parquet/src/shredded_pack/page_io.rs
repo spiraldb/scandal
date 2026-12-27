@@ -220,7 +220,11 @@ pub fn nested_pages(
     let len = parquet::file::reader::Length::len(reader.as_ref());
     let pages = PooledColumnPageReader::try_new_with_window(
         reader,
-        ColMetaHandle::File { metadata, row_group_idx, col_idx },
+        ColMetaHandle::File {
+            metadata,
+            row_group_idx,
+            col_idx,
+        },
         len,
         rows,
         locations,
@@ -232,5 +236,7 @@ pub fn nested_pages(
         false,
         None,
     )?;
-    Ok(Box::new(SingleChunkPageIterator { reader: Some(Box::new(pages)) }))
+    Ok(Box::new(SingleChunkPageIterator {
+        reader: Some(Box::new(pages)),
+    }))
 }

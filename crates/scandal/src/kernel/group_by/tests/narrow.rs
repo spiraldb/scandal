@@ -1,11 +1,15 @@
 use super::*;
+use crate::kernel::decimal::{WIDE_CALLS, arithmetic};
 use crate::plan::{IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::combined::PairOptions;
 use vortex_array::aggregate_fn::fns::{mean::Mean, sum::Sum};
 use vortex_array::arrays::DecimalArray;
 use vortex_array::dtype::DecimalDType;
+use vortex_array::dtype::i256;
 use vortex_array::scalar::DecimalValue;
+use vortex_array::scalar::NumericOperator;
 use vortex_array::stats::{Precision, Stat};
+use vortex_expr::col;
 
 #[test]
 fn reused_group_storage_survives_key_changes_and_releases_outliers() -> VortexResult<()> {
@@ -14,7 +18,13 @@ fn reused_group_storage_survives_key_changes_and_releases_outliers() -> VortexRe
     let mut run = |scratch: &mut GroupScratch, n: usize, stride: i64| -> VortexResult<_> {
         let keys = PrimitiveArray::from_iter((0..n).map(|i| (i % 17) as i64 * stride)).into_array();
         let values = PrimitiveArray::from_iter((0..n).map(|i| i as i32)).into_array();
-        let batch = StructArray::try_new(group_by_field_names(1, 1), [keys, values], n, Validity::NonNullable)?.into_array();
+        let batch = StructArray::try_new(
+            group_by_field_names(1, 1),
+            [keys, values],
+            n,
+            Validity::NonNullable,
+        )?
+        .into_array();
         let key = get_item("k0", root()).bind(batch.dtype())?;
         let v = get_item("a0", root()).bind(batch.dtype())?;
         let req = AggRequest::expr(v, Sum.bind(Default::default()));
@@ -23,7 +33,13 @@ fn reused_group_storage_survives_key_changes_and_releases_outliers() -> VortexRe
         assert_eq!(a.len(), 17);
         for i in 0..17 {
             let sum = (i..n).step_by(17).sum::<usize>() as i64;
-            assert_eq!(a.unmasked_field(1).execute_scalar(i, &mut ctx)?.as_primitive().as_::<i64>(), Some(sum));
+            assert_eq!(
+                a.unmasked_field(1)
+                    .execute_scalar(i, &mut ctx)?
+                    .as_primitive()
+                    .as_::<i64>(),
+                Some(sum)
+            );
         }
         Ok(a)
     };
@@ -33,11 +49,17 @@ fn reused_group_storage_survives_key_changes_and_releases_outliers() -> VortexRe
     let allocations = (scratch.groups.rows.as_ptr(), scratch.table.as_ptr());
     run(&mut scratch, 16384, 1)?;
     run(&mut scratch, 32768, 100000)?;
-    assert_eq!(allocations, (scratch.groups.rows.as_ptr(), scratch.table.as_ptr()));
+    assert_eq!(
+        allocations,
+        (scratch.groups.rows.as_ptr(), scratch.table.as_ptr())
+    );
     scratch.groups.rows.reserve(5 << 20);
     run(&mut scratch, 500, 1)?;
     assert!(scratch.groups.rows.capacity() <= 4 << 20);
-    assert_eq!(previous.unmasked_field(0).execute_scalar(1, &mut ctx)?, 100000i64.into());
+    assert_eq!(
+        previous.unmasked_field(0).execute_scalar(1, &mut ctx)?,
+        100000i64.into()
+    );
     Ok(())
 }
 
@@ -55,8 +77,12 @@ fn batch_sum_width_preserves_types_prefix_overflow_and_counts() -> VortexResult<
         ([0, 0, 0], true),
     ] {
         let input = PrimitiveArray::from_iter(values).into_array();
-        input.statistics().set(Stat::Min, Precision::exact(*values.iter().min().unwrap()));
-        input.statistics().set(Stat::Max, Precision::exact(*values.iter().max().unwrap()));
+        input
+            .statistics()
+            .set(Stat::Min, Precision::exact(*values.iter().min().unwrap()));
+        input
+            .statistics()
+            .set(Stat::Max, Precision::exact(*values.iter().max().unwrap()));
         assert_eq!(SumWidth::Wide.narrow(&input), fits);
         let v = get_item("a0", root()).bind(one_key(&input)?.dtype())?;
         let reqs = [
@@ -67,8 +93,14 @@ fn batch_sum_width_preserves_types_prefix_overflow_and_counts() -> VortexResult<
         ];
         let out = by_one_key(&input, &reqs, &mut scratch, &mut ctx)?;
         let wide = out.unmasked_field(1).execute_scalar(0, &mut ctx)?;
-        assert_eq!(IntegerSum::wide_value(&wide)?, Some(values.into_iter().map(i128::from).sum()));
-        assert_eq!(scratch.groups.sums == [values.into_iter().fold(0i64, i64::wrapping_add)], fits);
+        assert_eq!(
+            IntegerSum::wide_value(&wide)?,
+            Some(values.into_iter().map(i128::from).sum())
+        );
+        assert_eq!(
+            scratch.groups.sums == [values.into_iter().fold(0i64, i64::wrapping_add)],
+            fits
+        );
     }
     Ok(())
 }
@@ -87,8 +119,12 @@ fn decimal_product_and_mean_widen_only_at_export_when_bounded() -> VortexResult<
         let mut scratch = GroupScratch::default();
         // The checked attempt and the resident-bounds path have the same contract.
         by_one_key(&input, &reqs, &mut scratch, &mut ctx)?;
-        input.statistics().set(Stat::Min, Precision::exact(DecimalValue::I128(-1)));
-        input.statistics().set(Stat::Max, Precision::exact(DecimalValue::I128(x)));
+        input
+            .statistics()
+            .set(Stat::Min, Precision::exact(DecimalValue::I128(-1)));
+        input
+            .statistics()
+            .set(Stat::Max, Precision::exact(DecimalValue::I128(x)));
         assert_eq!(SumWidth::Wide.narrow(&input), x == 1234567);
         by_one_key(&input, &reqs, &mut scratch, &mut ctx)?;
         if x == 1234567 {
@@ -100,21 +136,120 @@ fn decimal_product_and_mean_widen_only_at_export_when_bounded() -> VortexResult<
 
 fn one_key(input: &ArrayRef) -> VortexResult<ArrayRef> {
     let key = PrimitiveArray::from_iter([1i32; 3]).into_array();
-    Ok(StructArray::try_new(group_by_field_names(1, 1), [key, input.clone()], 3, Validity::NonNullable)?.into_array())
+    Ok(StructArray::try_new(
+        group_by_field_names(1, 1),
+        [key, input.clone()],
+        3,
+        Validity::NonNullable,
+    )?
+    .into_array())
 }
 
 fn by_one_key(
-    input: &ArrayRef, reqs: &[AggRequest], scratch: &mut GroupScratch, ctx: &mut ExecutionCtx,
+    input: &ArrayRef,
+    reqs: &[AggRequest],
+    scratch: &mut GroupScratch,
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<StructArray> {
     let batch = one_key(input)?;
     let key = get_item("k0", root()).bind(batch.dtype())?;
-    let out = eval_grouped_partials(&batch, &[key], reqs, scratch, ctx)?
-        .execute::<StructArray>(ctx)?;
+    let out =
+        eval_grouped_partials(&batch, &[key], reqs, scratch, ctx)?.execute::<StructArray>(ctx)?;
     for (i, req) in reqs.iter().enumerate() {
         let mut oracle = req.func().accumulator(input.dtype())?;
         oracle.accumulate(input, ctx)?;
-        assert_eq!(out.unmasked_field(i + 1).dtype(), &req.partial_dtype().unwrap());
-        assert_eq!(out.unmasked_field(i + 1).execute_scalar(0, ctx)?, oracle.flush()?);
+        assert_eq!(
+            out.unmasked_field(i + 1).dtype(),
+            &req.partial_dtype().unwrap()
+        );
+        assert_eq!(
+            out.unmasked_field(i + 1).execute_scalar(0, ctx)?,
+            oracle.flush()?
+        );
     }
     Ok(out)
+}
+
+#[test]
+fn scalar_products_promote_only_after_proving_each_operation_and_prefix() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let d = DecimalDType::new(38, 0);
+    let wide = DecimalDType::new(39, 0);
+    for (x, y) in [
+        (i128::from(i32::MAX), 2i128),
+        (i128::from(i64::MAX), 1),
+        (i128::from(i64::MIN), -1),
+        (10i128.pow(19), 10i128.pow(19)),
+        (10i128.pow(20), 10i128.pow(19)),
+    ] {
+        let values = |v| DecimalArray::from_iter([v, v], d).into_array();
+        let batch = StructArray::from_fields(&[("x", values(x)), ("y", values(y))])?.into_array();
+        let expr = arithmetic(NumericOperator::Mul, d, d, wide, [col("x"), col("y")]).unwrap();
+        let req = AggRequest::expr(expr.bind(batch.dtype())?, SumV2.bind(Default::default()));
+        let mut scratch = GroupScratch::default();
+        WIDE_CALLS.set(0);
+        let out = scratch.scalar_partials(&batch, std::slice::from_ref(&req), &mut ctx);
+        let Some(product) = x.checked_mul(y) else {
+            assert!(
+                out.is_err(),
+                "i128 overflow must not be hidden by a wide partial"
+            );
+            continue;
+        };
+        // A result wider than i64 still needs no canonical product
+        // array when both the expression and the batch fit in i128.
+        assert_eq!(WIDE_CALLS.get() == 0, product.checked_mul(2).is_some());
+        let result = out?
+            .execute::<StructArray>(&mut ctx)?
+            .unmasked_field(0)
+            .execute_scalar(0, &mut ctx)?;
+        let mut acc = req.func().accumulator(&req.input_dtype())?;
+        acc.combine_partials(&result)?;
+        let sum = acc
+            .finish()?
+            .as_decimal()
+            .decimal_value()
+            .unwrap()
+            .cast::<i256>()
+            .unwrap();
+        let v = i256::from_i128(product);
+        assert_eq!(sum, v.wrapping_add(v));
+        assert_eq!(
+            !scratch.groups.sums.is_empty(),
+            product
+                .checked_mul(2)
+                .is_some_and(|s| i64::try_from(s).is_ok())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn nullable_sum_keeps_zero_and_rejects_prefix_overflow() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let mut scratch = GroupScratch::default();
+    let opts = NumericalAggregateOpts::include_nans();
+    for (values, expected) in [
+        ([None, None, None], Ok(None)),
+        ([Some(7), None, Some(-7)], Ok(Some(0))),
+        ([Some(i64::MAX), Some(1), Some(-1)], Err(())),
+    ] {
+        let input = PrimitiveArray::from_option_iter(values).into_array();
+        let v = get_item("a0", root()).bind(one_key(&input)?.dtype())?;
+        let sum = AggRequest::expr(v, crate::plan::NullableSum.bind(opts));
+        let result = by_one_key(&input, std::slice::from_ref(&sum), &mut scratch, &mut ctx);
+        let Ok(expected) = expected else {
+            assert!(result.is_err());
+            continue;
+        };
+        let field = result?.unmasked_field(1).clone();
+        assert_eq!(Some(field.dtype()), sum.partial_dtype().as_ref());
+        let mut acc = AccumulatorSet::try_new(&[sum])?;
+        acc.merge_planned_partial(0, &field.execute_scalar(0, &mut ctx)?)?;
+        assert_eq!(
+            acc.finish()?.remove(0).as_primitive().typed_value::<i64>(),
+            expected
+        );
+    }
+    Ok(())
 }

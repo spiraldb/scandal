@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 use super::reduction::{Measure, Reduction};
-use vortex::expr::proto::ExprSerializeProtoExt;
 use scandal::plan::AggRequest;
 use scandal::plan::IntegerSum;
 use scandal::plan::SumWidth;
@@ -14,11 +13,12 @@ use vortex::aggregate_fn::fns::count::Count;
 use vortex::aggregate_fn::fns::max::Max;
 use vortex::aggregate_fn::fns::mean::Mean;
 use vortex::aggregate_fn::fns::min::Min;
-use vortex::aggregate_fn::fns::sum_v2::SumV2;
+use scandal::plan::NullableSum;
 use vortex::dtype::DType;
 use vortex::dtype::PType;
 use vortex::error::VortexResult;
 use vortex::expr::Expression;
+use vortex::expr::proto::ExprSerializeProtoExt;
 
 use crate::convert::try_from_grouped_expression;
 use crate::duckdb::ExpressionRef;
@@ -45,18 +45,22 @@ pub enum GroupedMeasure {
     Count(Expression),
     Min(Expression),
     Max(Expression),
-    /// Emits Vortex `SumV2` partial struct `{sum, is_overflow, is_empty}`.
+    /// Nullable grouped sum.
     Sum(Expression),
     DecimalSum(Expression),
-    /// Emits Vortex `Mean` partial struct `{sum, count}`.
+    /// Scalar only. Grouped means are a sum followed by a count.
     Mean(Expression),
-    /// Emits Vortex `IntegerSum(SumWidth::Wide)` (`Decimal(39, 0)`, narrowed to
-    /// `Decimal(38, 0)` on export) for overflow-free `AVG(BIGINT)`.
+    /// Emits Vortex `IntegerSum(SumWidth::Wide)` as DuckDB HUGEINT.
     WideSum(Expression),
 }
 
 impl GroupedMeasure {
-    pub(super) fn bind(kind: &str, vx_expr: Expression, scope: &DType, scalar: bool) -> VortexResult<Option<Self>> {
+    pub(super) fn bind(
+        kind: &str,
+        vx_expr: Expression,
+        scope: &DType,
+        scalar: bool,
+    ) -> VortexResult<Option<Self>> {
         let dtype = vx_expr.return_dtype(scope)?;
         let measure = match kind {
             "decimal_sum" if dtype.is_decimal() => GroupedMeasure::DecimalSum(vx_expr),
@@ -78,10 +82,10 @@ impl GroupedMeasure {
                 }
                 GroupedMeasure::Max(vx_expr)
             }
-            // SumV2 emits {sum, is_overflow, is_empty}; restrict to widths that
+            // Restrict to widths that
             // cannot overflow i64 within a single batch (plus f32/f64).
             "mean" if scalar && dtype.is_signed_int() => GroupedMeasure::Mean(vx_expr),
-            "sum" | "mean" => {
+            "sum" | "mean" if scalar || kind == "sum" => {
                 if !matches!(
                     dtype,
                     DType::Primitive(
@@ -99,7 +103,7 @@ impl GroupedMeasure {
             }
             // Overflow-free i128 sum for grouped AVG(BIGINT).
             "wide_sum" => {
-                if !matches!(dtype, DType::Primitive(PType::I64, _)) {
+                if !matches!(dtype, DType::Primitive(PType::I32 | PType::I64, _)) {
                     return Ok(None);
                 }
                 GroupedMeasure::WideSum(vx_expr)
@@ -112,7 +116,6 @@ impl GroupedMeasure {
         }
         Ok(Some(measure))
     }
-
 
     pub(super) fn kind_str(&self) -> &'static str {
         match self {
@@ -155,7 +158,7 @@ impl GroupedMeasure {
             Self::Count(_) => Count.bind(opts),
             Self::Min(_) => Min.bind(opts),
             Self::Max(_) => Max.bind(opts),
-            Self::Sum(_) | Self::DecimalSum(_) => SumV2.bind(opts),
+            Self::Sum(_) | Self::DecimalSum(_) => NullableSum.bind(opts),
             Self::Mean(_) => Mean::combined().bind(PairOptions(opts, opts)),
             Self::WideSum(_) => IntegerSum.bind(SumWidth::Wide),
         };
@@ -192,7 +195,20 @@ pub fn pushdown_grouped_aggregates(
 ) -> VortexResult<bool> {
     if bind_data.unnest.is_some()
         || bind_data.has_reduction()
-        || (key_exprs.is_empty() && (measures_in.is_empty() || (!bind_data.pinned_reader && measures_in.iter().any(|(kind, _)| *kind != "decimal_sum"))))
+        || (key_exprs.is_empty()
+            && (measures_in.is_empty()
+                || (!bind_data.pinned_reader
+                    && measures_in.iter().any(|(kind, _)| *kind != "decimal_sum"))))
+    {
+        return Ok(false);
+    }
+
+    // The original reader accepts decimal sums as scalar reductions, but its
+    // grouped scan requires reorderable partials (see init_scan_with_projection).
+    // Decline before changing the GET so DuckDB can aggregate the scan output.
+    if !bind_data.pinned_reader
+        && !key_exprs.is_empty()
+        && measures_in.iter().any(|(kind, _)| *kind == "decimal_sum")
     {
         return Ok(false);
     }
@@ -235,7 +251,11 @@ pub fn pushdown_grouped_aggregates(
         if !duckdb_type_matches(expr.return_type(), &dtype) {
             return Ok(false);
         }
-        measures.push(Measure { kind: kind.into(), expr: Some(vx_expr.serialize_proto()?), column: None });
+        measures.push(Measure {
+            kind: kind.into(),
+            expr: Some(vx_expr.serialize_proto()?),
+            column: None,
+        });
     }
 
     let Some(filters) = convert_table_filters(bind_data, table_filters, |scan_index| {

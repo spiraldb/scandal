@@ -15,23 +15,37 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
+use super::compute::{
+    ComputeSnapshot, MorselExecution, PlanPath, decode_plan_at_plan_path, decode_plan_with_masks,
+    eval_expr_with_dict_pushdown, resolve_path_in_struct_ref, subset_positional_mask,
+};
 use crate::compile::{CompiledConjunct, CompiledUnnest, EvidenceEvaluator, ScanProgram};
-use crate::kernel::unnest::{self, Evaluation, ParentListEntry, build_unnest_final_plan, filter_elements,
-    materialize_filter_preserving_encodings, synth_null_passes_elem_filter};
+use crate::kernel::unnest::{
+    self, Evaluation, ParentListEntry, build_unnest_final_plan, filter_elements,
+    materialize_filter_preserving_encodings, synth_null_passes_elem_filter,
+};
 pub(crate) use crate::kernel::unnest::{UnnestResume, execute_unnest_on_decoded_batch};
-use crate::plan::{FieldMaskExt, FieldOrdinal, IoContext, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSource};
-use super::compute::{ComputeSnapshot, MorselExecution, PlanPath, decode_plan_at_plan_path,
-    decode_plan_with_masks, eval_expr_with_dict_pushdown, resolve_path_in_struct_ref, subset_positional_mask};
+use crate::plan::{
+    FieldMaskExt, FieldOrdinal, IoContext, Plan, ReadBuffers, RowSet, ZoneBounds, ZoneSource,
+};
 
 pub(crate) type UnnestOffsetsPlan = unnest::UnnestOffsetsPlan<ReadBuffers>;
 pub(crate) type UnnestFinalPlan = unnest::UnnestFinalPlan<ReadBuffers>;
 
 impl Evaluation for ComputeSnapshot {
-    fn program(&self) -> &ScanProgram { &self.bindings.program }
+    fn program(&self) -> &ScanProgram {
+        &self.bindings.program
+    }
     fn row_indices(&self, start: u64, rows: &RowSet) -> VortexResult<ArrayRef> {
         self.row_indices(start, rows)
     }
-    fn project(&self, expr: &BoundExpression, input: &ArrayRef, ids: Option<&ArrayRef>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn project(
+        &self,
+        expr: &BoundExpression,
+        input: &ArrayRef,
+        ids: Option<&ArrayRef>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         eval_expr_with_dict_pushdown(expr, input, ids, self, ctx)
     }
 }

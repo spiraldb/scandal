@@ -211,8 +211,8 @@ mod tests {
     use vortex::buffer::Buffer;
     use vortex::buffer::buffer;
     use vortex::error::VortexResult;
-    use vortex::session::VortexSession;
     use vortex::mask::Mask;
+    use vortex::session::VortexSession;
 
     use crate::SESSION;
     use crate::cpp;
@@ -236,8 +236,11 @@ mod tests {
         let cache = ConversionCache::default();
         let mut ctx = SESSION.create_execution_ctx();
         let values = buffer![13i64, 27].into_array();
-        let a = values.take(buffer![0u8, 1, 0, 1].into_array())?.slice(1..4)?;
-        let b = values.take(buffer![1u16, 0, 1, 0].into_array())?
+        let a = values
+            .take(buffer![0u8, 1, 0, 1].into_array())?
+            .slice(1..4)?;
+        let b = values
+            .take(buffer![1u16, 0, 1, 0].into_array())?
             .filter(Mask::from_iter([true, false, true, true]))?;
         let a = new_array_exporter(a, &cache, &mut ctx)?;
         let b = new_array_exporter(b, &cache, &mut ctx)?;

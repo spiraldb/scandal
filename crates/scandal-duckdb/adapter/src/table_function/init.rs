@@ -34,12 +34,12 @@ use vortex::dtype::PType;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
-use vortex::expr::{BoundExpression, Expression};
 use vortex::expr::and_collect;
 use vortex::expr::get_item;
 use vortex::expr::lit;
 use vortex::expr::pack;
 use vortex::expr::root;
+use vortex::expr::{BoundExpression, Expression};
 use vortex::functions::dynamic::DynamicComparison;
 use vortex::scalar::Scalar;
 use vortex::scalar_fn::builtin::operators::CompareOperator;
@@ -113,7 +113,11 @@ pub fn finalize_scan(global: &GlobalState, chunk: &mut DataChunkRef) -> VortexRe
     Ok(true)
 }
 
-pub(crate) fn write_aggregates(aggregates: &[ColumnAggregate], scalars: Vec<Scalar>, chunk: &mut DataChunkRef) -> VortexResult<bool> {
+pub(crate) fn write_aggregates(
+    aggregates: &[ColumnAggregate],
+    scalars: Vec<Scalar>,
+    chunk: &mut DataChunkRef,
+) -> VortexResult<bool> {
     for (idx, (aggregate, scalar)) in aggregates.iter().zip(scalars).enumerate() {
         let value = match aggregate {
             ColumnAggregate::CountStar => {
@@ -135,8 +139,10 @@ pub(crate) fn write_aggregates(aggregates: &[ColumnAggregate], scalars: Vec<Scal
 }
 
 pub(crate) fn accepts_parallel(request: &AggRequest) -> bool {
-    request.is_floating_sum() || request.func().is::<Combined<IntegerMean>>()
-        || (request.func().is::<SumV2>() && (request.input_dtype().is_boolean() || request.input_dtype().is_decimal()))
+    request.is_floating_sum()
+        || request.func().is::<Combined<IntegerMean>>()
+        || ((request.func().is::<SumV2>() || request.func().is::<scandal::plan::NullableSum>())
+            && (request.input_dtype().is_boolean() || request.input_dtype().is_decimal()))
 }
 
 fn bind_aggregates(bind_data: &BindState) -> VortexResult<Emit> {
@@ -206,7 +212,10 @@ fn build_unnest_elem_projection_expr(
 
 /// DuckDB's output slots and filters bind before the choice of scan engine.
 pub(crate) fn bind_output(
-    init_input: &TableInitInput, use_scandal: bool, output_columns: &[u64], projection_ids: &[u64],
+    init_input: &TableInitInput,
+    use_scandal: bool,
+    output_columns: &[u64],
+    projection_ids: &[u64],
 ) -> VortexResult<(Filter, Option<BoundExpression>, Emit, Option<usize>)> {
     let bind_data = init_input.bind_data();
     let rows = !bind_data.has_reduction();
@@ -235,14 +244,23 @@ pub(crate) fn bind_output(
         &bind_data.dtype,
         expansion.as_ref().map(|(u, _, elem)| (u.storage_idx, elem)),
     )?;
-    let Projection { projection, file_row_number_column_pos } = if rows {
-        Projection::new(ProjectionInput {
-            column_ids: output_columns,
-            projection_ids,
-            column_fields: &columns,
-        }, bind_data.pinned_reader)
+    let Projection {
+        projection,
+        file_row_number_column_pos,
+    } = if rows {
+        Projection::new(
+            ProjectionInput {
+                column_ids: output_columns,
+                projection_ids,
+                column_fields: &columns,
+            },
+            bind_data.pinned_reader,
+        )
     } else if use_scandal || bind_data.grouped_agg().is_some() {
-        Projection { projection: root(), file_row_number_column_pos: None }
+        Projection {
+            projection: root(),
+            file_row_number_column_pos: None,
+        }
     } else {
         Projection::new_aggregate(bind_data.aggregates(), &bind_data.columns)
     };
@@ -257,9 +275,14 @@ pub(crate) fn bind_output(
     );
 
     let emit = if let Some((unnest, list_path, elem_dtype)) = expansion {
-        let virtual_dtype = UnnestSpec::virtual_row_dtype(&bind_data.dtype, &list_path, UnnestNullHandling::Drop)?;
+        let virtual_dtype =
+            UnnestSpec::virtual_row_dtype(&bind_data.dtype, &list_path, UnnestNullHandling::Drop)?;
         let projection = optimize_and_bind(projection, &virtual_dtype)?;
-        let elements = unnest.element_filters.iter().cloned().chain(dynamic_elem_filters);
+        let elements = unnest
+            .element_filters
+            .iter()
+            .cloned()
+            .chain(dynamic_elem_filters);
         let elem_filter = and_collect(elements)
             .map(|expr| optimize_and_bind(expr, &elem_dtype))
             .transpose()?;
@@ -275,7 +298,12 @@ pub(crate) fn bind_output(
     } else {
         Emit::Project(optimize_and_bind(projection, &bind_data.dtype)?)
     };
-    Ok((filter, if rows { advisory } else { None }, emit, file_row_number_column_pos))
+    Ok((
+        filter,
+        if rows { advisory } else { None },
+        emit,
+        file_row_number_column_pos,
+    ))
 }
 
 pub fn init_scan(
@@ -306,7 +334,8 @@ pub(crate) fn init_scan_with_projection(
         build_partials(bind_data.aggregates(), &bind_data.columns, &bind_data.dtype)?;
     }
     #[cfg(feature = "_extension")]
-    let has_count_star = bind_data.aggregates()
+    let has_count_star = bind_data
+        .aggregates()
         .iter()
         .any(|a| matches!(a, ColumnAggregate::CountStar));
 
@@ -337,71 +366,67 @@ pub(crate) fn init_scan_with_projection(
             .unwrap_or_else(|| default_io_limits(bind_data.is_remote));
         DuckDbIo::new(Arc::new(IoScheduler::new(limits, Some(budget))), reader)
     });
-    let base_request =
-        if use_scandal {
-            if matches!(emit, Emit::Unnest(_)) {
-                Some(ScanRequest::new_with_session(filter.filter.clone(), emit, &bind_data.session))
-            } else if emit.is_grouped_aggregate() {
-                Some(
-                    ScanRequest::new_with_session(
-                        filter.filter.clone(),
-                        emit,
-                        &bind_data.session,
-                    )
+    let base_request = if use_scandal {
+        if matches!(emit, Emit::Unnest(_)) {
+            Some(ScanRequest::new_with_session(
+                filter.filter.clone(),
+                emit,
+                &bind_data.session,
+            ))
+        } else if emit.is_grouped_aggregate() {
+            Some(
+                ScanRequest::new_with_session(filter.filter.clone(), emit, &bind_data.session)
                     .with_reorderable_aggregates(|request| {
                         request.is_floating_sum() || request.input_dtype().is_signed_int()
                     }),
-                )
-            } else if bind_data.aggregates().is_empty() {
-                // Prefer an explicit Top-N order hint (which carries exact NULLS FIRST/LAST);
-                // otherwise infer direction from a tightening dynamic bound comparison.
-                // Strictly advisory: DuckDB owns the comparison (including ties/NaNs) and final order.
-                let topk_hint = bind_data.topk_zone_order.as_ref().and_then(
-                    |(name, descending, nulls_first)| {
-                        let bound = vortex::expr::col(name.as_str())
-                            .bind(&bind_data.dtype)
-                            .ok()?;
-                        Some(ZoneRankingHint {
-                            column: bound.physical_field(&bind_data.dtype)?,
-                            descending: *descending,
-                            nulls_first: *nulls_first,
-                        })
-                    },
-                );
-                let zone_order = topk_hint.or_else(|| {
-                    advisory.as_ref().and_then(|expr| {
-                        let descending = match expr.as_opt::<DynamicComparison>()?.operator() {
-                            CompareOperator::Lt | CompareOperator::Lte => false,
-                            CompareOperator::Gt | CompareOperator::Gte => true,
-                            _ => return None,
-                        };
-                        Some(ZoneRankingHint {
-                            column: expr.child(0).physical_field(&bind_data.dtype)?,
-                            descending,
-                            nulls_first: false,
-                        })
+            )
+        } else if bind_data.aggregates().is_empty() {
+            // Prefer an explicit Top-N order hint (which carries exact NULLS FIRST/LAST);
+            // otherwise infer direction from a tightening dynamic bound comparison.
+            // Strictly advisory: DuckDB owns the comparison (including ties/NaNs) and final order.
+            let topk_hint = bind_data.topk_zone_order.as_ref().and_then(
+                |(name, descending, nulls_first, _)| {
+                    let bound = vortex::expr::col(name.as_str())
+                        .bind(&bind_data.dtype)
+                        .ok()?;
+                    Some(ZoneRankingHint {
+                        column: bound.physical_field(&bind_data.dtype)?,
+                        descending: *descending,
+                        nulls_first: *nulls_first,
                     })
-                });
-                let mut request = ScanRequest::new_with_advisory_filter(
-                    filter.filter.clone(),
-                    advisory,
-                    emit,
-                    &bind_data.session,
-                );
-                request.hints.zone_order = zone_order;
-                Some(request)
-            } else {
-                let request = ScanRequest::new_with_session(
-                    filter.filter.clone(),
-                    emit,
-                    &bind_data.session,
-                )
-                .with_reorderable_aggregates(accepts_parallel);
-                Some(request)
-            }
+                },
+            );
+            let zone_order = topk_hint.or_else(|| {
+                advisory.as_ref().and_then(|expr| {
+                    let descending = match expr.as_opt::<DynamicComparison>()?.operator() {
+                        CompareOperator::Lt | CompareOperator::Lte => false,
+                        CompareOperator::Gt | CompareOperator::Gte => true,
+                        _ => return None,
+                    };
+                    Some(ZoneRankingHint {
+                        column: expr.child(0).physical_field(&bind_data.dtype)?,
+                        descending,
+                        nulls_first: false,
+                    })
+                })
+            });
+            let mut request = ScanRequest::new_with_advisory_filter(
+                filter.filter.clone(),
+                advisory,
+                emit,
+                &bind_data.session,
+            );
+            request.hints.zone_order = zone_order;
+            Some(request)
         } else {
-            None
-        };
+            let request =
+                ScanRequest::new_with_session(filter.filter.clone(), emit, &bind_data.session)
+                    .with_reorderable_aggregates(accepts_parallel);
+            Some(request)
+        }
+    } else {
+        None
+    };
     let mut aggregate_state = AggregateState::default();
     if let Some(request) = &base_request
         && request.emit().is_scalar_aggregate()

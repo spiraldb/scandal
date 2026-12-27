@@ -1,3 +1,10 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_possible_truncation,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 //! `scandal_vortex`, `scandal_parquet` and `scandal_duckdb` over several files: each scan is one
 //! `Plan::Concat` of lazily opened files, so these compare every format against the same rows
 //! in a native DuckDB table, through globs and path lists, with filters and projections.
@@ -9,8 +16,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
@@ -19,8 +26,8 @@ use futures::future::BoxFuture;
 use parquet::arrow::ArrowWriter;
 use scandal::format::FileFormat;
 use scandal::io::ObjectSpec;
-use scandal::plan::{ConstantLeaf, Plan};
 use scandal::plan::IoContext;
+use scandal::plan::{ConstantLeaf, Plan};
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
 use scandal_duckdb_adapter::PlanBinding;
 use tempfile::tempdir;
@@ -34,6 +41,8 @@ mod limit;
 mod next;
 #[path = "table_scan_multi_file/pushdowns.rs"]
 mod pushdowns;
+#[path = "table_scan_multi_file/slow.rs"]
+mod slow;
 
 /// Rows per file; three files differ in every column so a dropped or repeated file shows.
 const ROWS_PER_FILE: i64 = 70_000;
@@ -738,7 +747,45 @@ fn explain_names_the_table_scan() -> VortexResult<()> {
 }
 
 /// Serves `dir` over HTTP/1.1 with `HEAD` and single-range `GET`, until the guard drops.
+/// How a server delays the ranges that it is asked for.
+#[derive(Default)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "Preserve poison detection in the threaded test harness."
+)]
+struct Gate {
+    delay_ms: AtomicU64,
+    /// Ranges that touch it wait until it is empty.
+    held: Mutex<std::ops::Range<usize>>,
+    blocked: AtomicUsize,
+    live: AtomicUsize,
+    most: AtomicUsize,
+}
+
+impl Gate {
+    fn pass(&self, range: &std::ops::RangeInclusive<usize>) {
+        self.most.fetch_max(
+            self.live.fetch_add(1, Ordering::SeqCst) + 1,
+            Ordering::SeqCst,
+        );
+        std::thread::sleep(Duration::from_millis(self.delay_ms.load(Ordering::SeqCst)));
+        let is_held = || {
+            let held = self.held.lock().unwrap();
+            held.start <= *range.end() && *range.start() < held.end
+        };
+        if is_held() {
+            self.blocked.fetch_add(1, Ordering::SeqCst);
+            while is_held() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.blocked.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct FileServer {
+    gate: Arc<Gate>,
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     gets: Arc<AtomicUsize>,
@@ -759,6 +806,8 @@ impl FileServer {
         let server_gets = Arc::clone(&gets);
         let heads = Arc::new(AtomicUsize::new(0));
         let server_heads = Arc::clone(&heads);
+        let gate = Arc::new(Gate::default());
+        let server_gate = Arc::clone(&gate);
         let thread = std::thread::spawn(move || {
             while !server_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
@@ -766,7 +815,10 @@ impl FileServer {
                         let dir = dir.clone();
                         let count = Arc::clone(&server_gets);
                         let heads = Arc::clone(&server_heads);
-                        std::thread::spawn(move || drop(serve(stream, &dir, &count, &heads)));
+                        let gate = Arc::clone(&server_gate);
+                        std::thread::spawn(move || {
+                            drop(serve(stream, &dir, &count, &heads, &gate))
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(1));
@@ -776,6 +828,7 @@ impl FileServer {
             }
         });
         Ok(Self {
+            gate,
             addr,
             stop,
             gets,
@@ -799,6 +852,7 @@ fn serve(
     dir: &Path,
     gets: &AtomicUsize,
     heads: &AtomicUsize,
+    gate: &Gate,
 ) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -848,6 +902,7 @@ fn serve(
         match range {
             Some(range) if !head => {
                 let slice = &body[range.clone()];
+                gate.pass(&range);
                 write!(
                     stream,
                     "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{len}\r\nAccept-Ranges: bytes\r\n{etag}\r\n",

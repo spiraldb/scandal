@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+hashbrown.workspace = true
 arrow-array.workspace = true
 arrow-buffer.workspace = true
 arrow-data.workspace = true
@@ -21,7 +22,6 @@ vortex-error.workspace = true
 vortex-session.workspace = true
 
 [dev-dependencies]
-scandal-next-core = { path = "../scandal-next-core" }
 arrow-row.workspace = true
 bytes.workspace = true
 scandal-next = { path = "../scandal-next", features = ["audit", "counters"] }

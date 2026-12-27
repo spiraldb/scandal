@@ -9,8 +9,10 @@ use bytes::Bytes;
 use futures::stream::{self, BoxStream};
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
-use object_store::{CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+};
 use parking_lot::Mutex;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{Semaphore, watch};
@@ -51,7 +53,9 @@ struct Held {
 struct Payload(Bytes, Arc<Held>);
 
 impl AsRef<[u8]> for Payload {
-    fn as_ref(&self) -> &[u8] { &self.0 }
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 impl Drop for Payload {
@@ -84,18 +88,45 @@ pub struct Remote {
 }
 
 impl Remote {
-    pub fn new(file: &str, rate: usize, limit: usize, seed: u64, trace: bool) -> VortexResult<Self> {
-        let runtime = Builder::new_multi_thread().worker_threads(4).enable_time().build()?;
+    pub fn new(
+        file: &str,
+        rate: usize,
+        limit: usize,
+        seed: u64,
+        trace: bool,
+    ) -> VortexResult<Self> {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_time()
+            .build()?;
         let path = Path::from_filesystem_path(file).map_err(|e| vortex_err!("{e}"))?;
         let start = Instant::now();
         let rate = rate as u64 * 1_000_000;
         let store = Arc::new(Store {
-            local: LocalFileSystem::new(), path, rate, limit, permits: Semaphore::new(limit),
-            link: Mutex::new(Link { last: start, active: 0, served: 0., capacity: rate as f64 }),
-            changed: watch::channel(()).0, start, seed, trace,
-            reads: 0.into(), bytes: 0.into(), held: Arc::default(),
+            local: LocalFileSystem::new(),
+            path,
+            rate,
+            limit,
+            permits: Semaphore::new(limit),
+            link: Mutex::new(Link {
+                last: start,
+                active: 0,
+                served: 0.,
+                capacity: rate as f64,
+            }),
+            changed: watch::channel(()).0,
+            start,
+            seed,
+            trace,
+            reads: 0.into(),
+            bytes: 0.into(),
+            held: Arc::default(),
         });
-        Ok(Self { runtime, store, tasks: Mutex::default() })
+        Ok(Self {
+            runtime,
+            store,
+            tasks: Mutex::default(),
+        })
     }
 
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
@@ -123,10 +154,16 @@ impl Drop for Transfer<'_> {
 }
 
 impl Store {
-    pub fn us(&self) -> u128 { self.start.elapsed().as_micros() }
+    pub fn us(&self) -> u128 {
+        self.start.elapsed().as_micros()
+    }
 
     pub fn counts(&self) -> (u64, u64, u64) {
-        (self.reads.load(Relaxed), self.bytes.load(Relaxed), self.held.peak.load(Relaxed))
+        (
+            self.reads.load(Relaxed),
+            self.bytes.load(Relaxed),
+            self.held.peak.load(Relaxed),
+        )
     }
 
     async fn transfer(&self, len: u64) {
@@ -144,7 +181,9 @@ impl Store {
                 changed.borrow_and_update();
                 let mut link = self.link.lock();
                 link.advance(Instant::now());
-                if link.served >= end { break }
+                if link.served >= end {
+                    break;
+                }
                 Duration::from_secs_f64((end - link.served) / link.rate())
             };
             tokio::select! {
@@ -167,17 +206,26 @@ fn latency(mut x: u64) -> u64 {
 }
 
 impl fmt::Display for Store {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("local latency simulator") }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("local latency simulator")
+    }
 }
 
 #[async_trait]
 impl ObjectStore for Store {
+    #[expect(
+        clippy::expect_used,
+        reason = "The comparison harness fails immediately on invalid setup or test data."
+    )]
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
         let asked = ASKED.try_with(|t| *t).unwrap_or_else(|_| self.us());
         let _permit = self.permits.acquire().await.expect("open semaphore");
         let issued = self.us();
         let id = self.reads.fetch_add(1, Relaxed);
-        let delay = latency(self.seed.wrapping_add((id + 1).wrapping_mul(0x9e3779b97f4a7c15)));
+        let delay = latency(
+            self.seed
+                .wrapping_add((id + 1).wrapping_mul(0x9e3779b97f4a7c15)),
+        );
         sleep(Duration::from_millis(delay)).await;
         let result = self.local.get_opts(path, opts).await?;
         let range = result.range.clone();
@@ -187,25 +235,53 @@ impl ObjectStore for Store {
         let attributes = result.attributes.clone();
         let extensions = result.extensions.clone();
         let (data, ()) = tokio::join!(result.bytes(), self.transfer(len));
-        let payload = Payload(data?, self.held.clone());
+        let payload = Payload(data?, Arc::clone(&self.held));
         let live = self.held.live.fetch_add(len, Relaxed) + len;
         self.held.peak.fetch_max(live, Relaxed);
         if self.trace {
-            eprintln!("get {id} {} {len} {asked} {issued} {} {delay}", range.start, self.us());
+            eprintln!(
+                "get {id} {} {len} {asked} {issued} {} {delay}",
+                range.start,
+                self.us()
+            );
         }
         let bytes = Bytes::from_owner(payload);
         let payload = GetResultPayload::Stream(Box::pin(stream::once(async move { Ok(bytes) })));
-        Ok(GetResult { meta, range, attributes, extensions, payload })
+        Ok(GetResult {
+            meta,
+            range,
+            attributes,
+            extensions,
+            payload,
+        })
     }
 
     async fn put_opts(&self, _: &Path, _: PutPayload, _: PutOptions) -> Result<PutResult> {
-        Err(object_store::Error::NotImplemented { operation: "put_opts".into(), implementer: "Store".into() })
+        Err(object_store::Error::NotImplemented {
+            operation: "put_opts".into(),
+            implementer: "Store".into(),
+        })
     }
-    async fn put_multipart_opts(&self, _: &Path, _: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
-        Err(object_store::Error::NotImplemented { operation: "put_multipart_opts".into(), implementer: "Store".into() })
+    async fn put_multipart_opts(
+        &self,
+        _: &Path,
+        _: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        Err(object_store::Error::NotImplemented {
+            operation: "put_multipart_opts".into(),
+            implementer: "Store".into(),
+        })
     }
-    fn delete_stream(&self, _: BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>> {
-        Box::pin(stream::once(async { Err(object_store::Error::NotImplemented { operation: "delete_stream".into(), implementer: "Store".into() }) }))
+    fn delete_stream(
+        &self,
+        _: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        Box::pin(stream::once(async {
+            Err(object_store::Error::NotImplemented {
+                operation: "delete_stream".into(),
+                implementer: "Store".into(),
+            })
+        }))
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         self.local.list(prefix)
@@ -214,7 +290,10 @@ impl ObjectStore for Store {
         self.local.list_with_delimiter(prefix).await
     }
     async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> Result<()> {
-        Err(object_store::Error::NotImplemented { operation: "copy_opts".into(), implementer: "Store".into() })
+        Err(object_store::Error::NotImplemented {
+            operation: "copy_opts".into(),
+            implementer: "Store".into(),
+        })
     }
 }
 
@@ -226,7 +305,12 @@ mod tests {
     #[test]
     fn transfers_change_rate_when_another_download_ends() {
         let now = Instant::now();
-        let mut link = Link { last: now, active: 20, served: 0., capacity: 1e9 };
+        let mut link = Link {
+            last: now,
+            active: 20,
+            served: 0.,
+            capacity: 1e9,
+        };
         link.advance(now + Duration::from_millis(10));
         assert_eq!(link.served, 500_000.);
         link.active = 10;
@@ -235,13 +319,20 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unwrap_used,
+        reason = "The comparison harness fails immediately on invalid setup or test data."
+    )]
     fn single_permit_and_slice_lifetime() {
         let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
         let remote = Remote::new(file, 1000, 1, 0, false).unwrap();
         let store = &remote.store;
         let start = Instant::now();
         let (first, second) = remote.runtime.block_on(async {
-            tokio::join!(store.get_range(&store.path, 0..10), store.get_range(&store.path, 10..20))
+            tokio::join!(
+                store.get_range(&store.path, 0..10),
+                store.get_range(&store.path, 10..20)
+            )
         });
         assert!(start.elapsed() >= Duration::from_millis(60));
         let slice = first.unwrap().slice(2..5);

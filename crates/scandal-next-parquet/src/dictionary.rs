@@ -1,21 +1,22 @@
 //! A dictionary page, and columns that stay encoded with it.
 
 use std::sync::Arc;
+use vortex_error::VortexExpect;
 
 use bytes::Bytes;
 use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
-use scandal_next::plan::{Cell, ColumnPlan, Buffer, Step};
+use scandal_next::plan::{Buffer, Cell, ColumnPlan, Step};
 use scandal_parquet::pages::decompress::FastPageDecompressor;
 use scandal_parquet::pages::vortex_page::decode::finalize_validity;
 use scandal_parquet::pages::vortex_page::dict_array::append_dict_codes;
 use scandal_parquet::pages::{PageValidity, ParquetDictDecoder};
-use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, Canonical, IntoArray};
-use vortex_buffer::{ByteBuffer, BitBufferMut, BufferAllocatorRef, BufferMut};
+use vortex_buffer::{BitBufferMut, BufferAllocatorRef, BufferMut, ByteBuffer};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 
@@ -27,10 +28,19 @@ pub(crate) struct Dictionary {
 }
 
 impl Dictionary {
-    pub fn new(span: Buffer<Cell<ByteBuffer>>, offset: u64, meta: &ColumnChunkMetaData, dtype: &DType, output: &DType) -> Self {
+    pub fn new(
+        span: Buffer<Cell<ByteBuffer>>,
+        offset: u64,
+        meta: &ColumnChunkMetaData,
+        dtype: &DType,
+        output: &DType,
+    ) -> Self {
         let owner = meta.clone();
         let page = Cell::read(span, move |input| {
-            let bytes = match input { Buffer::Read(b) => b.clone(), Buffer::Shared(b) => b.as_ref().clone() };
+            let bytes = match input {
+                Buffer::Read(b) => b.clone(),
+                Buffer::Shared(b) => b.as_ref().clone(),
+            };
             let page = Self::page(&bytes.into_bytes(), offset, &owner)?;
             let weight = page.buffer().len();
             Ok(Step::Ready(page, weight))
@@ -38,21 +48,36 @@ impl Dictionary {
         Self::from_page(page, meta, dtype, output)
     }
 
-    pub(crate) fn from_page(page: Cell<Page>, meta: &ColumnChunkMetaData, dtype: &DType, output: &DType) -> Self {
-        let (column, target, ty) = (meta.column_descr_ptr(), dtype.clone(), output.as_nonnullable());
-        let values = ColumnPlan::read_entries(ty.clone(),page.clone(), move |page| {
+    pub(crate) fn from_page(
+        page: Cell<Page>,
+        meta: &ColumnChunkMetaData,
+        dtype: &DType,
+        output: &DType,
+    ) -> Self {
+        let (column, target, ty) = (
+            meta.column_descr_ptr(),
+            dtype.clone(),
+            output.as_nonnullable(),
+        );
+        let values = ColumnPlan::read_entries(ty.clone(), page.clone(), move |page| {
             let array = Self::decode(&page, &column, &target, &ty)?;
             // BYTE_ARRAY views share the payload charged to the page.
             let weight = if column.physical_type() == parquet::basic::Type::BYTE_ARRAY {
                 array.len() * size_of::<BinaryView>()
-            } else { array.nbytes() as usize };
+            } else {
+                usize::try_from(array.nbytes()).vortex_expect("buffer fits the address space")
+            };
             Ok(Step::Ready(array, weight))
         });
         Self { page, values }
     }
 
-    pub(crate) fn decode(page: &Page, column: &parquet::schema::types::ColumnDescPtr,
-        target: &DType, ty: &DType) -> VortexResult<ArrayRef> {
+    pub(crate) fn decode(
+        page: &Page,
+        column: &parquet::schema::types::ColumnDescPtr,
+        target: &DType,
+        ty: &DType,
+    ) -> VortexResult<ArrayRef> {
         // The general decoder adds a placeholder for null codes. Keep the
         // actual cardinality here for both evidence and code validation.
         if matches!(page, Page::DictionaryPage { num_values: 0, .. }) {
@@ -60,14 +85,17 @@ impl Dictionary {
             return Ok(Canonical::empty(ty).into_array());
         }
         let array = ParquetDictDecoder::decode_eager_values(page, column, target)?;
-        if array.dtype() == ty { Ok(array) } else { array.cast(ty.clone()) }
+        if array.dtype() == ty {
+            Ok(array)
+        } else {
+            array.cast(ty.clone())
+        }
     }
 
     pub fn page(raw: &Bytes, offset: u64, meta: &ColumnChunkMetaData) -> VortexResult<Page> {
         FastPageDecompressor::try_decode_page(raw, offset, meta)?
             .ok_or_else(|| vortex_err!("malformed Parquet dictionary page at {offset}"))
     }
-
 }
 
 /// Codes of the selected rows of consecutive pages.
@@ -84,10 +112,22 @@ impl Codes {
         // store past the selected rows. Leave it room on the last page so
         // the preceding pages never move to make space for that store.
         let capacity = expected + 64 / size_of::<u32>();
-        Self { codes: allocator.with_capacity(capacity), scratch: BufferMut::empty(), validity: None, expected }
+        Self {
+            codes: allocator.with_capacity(capacity),
+            scratch: BufferMut::empty(),
+            validity: None,
+            expected,
+        }
     }
 
-    pub fn append(&mut self, page: &[u8], valid: &PageValidity, from: usize, len: usize, mask: Option<&Mask>) -> VortexResult<()> {
+    pub fn append(
+        &mut self,
+        page: &[u8],
+        valid: &PageValidity,
+        from: usize,
+        len: usize,
+        mask: Option<&Mask>,
+    ) -> VortexResult<()> {
         append_dict_codes(
             page,
             valid.logical_len(),
@@ -127,17 +167,20 @@ mod tests {
     #[test]
     fn filtered_tail_keeps_the_first_pages_codes_in_place() {
         let ctx = ExecutionCtx::new(scandal::session::new_scan_session());
-        let mut out = Codes::new(192,ctx.allocator());
+        let mut out = Codes::new(192, ctx.allocator());
         let valid = PageValidity::NonNullable(128);
         // Hybrid RLE, width one. A full page of zeros, then two runs of 64.
-        out.append(&[1,128,2,0],&valid,0,128,None).unwrap();
+        out.append(&[1, 128, 2, 0], &valid, 0, 128, None).unwrap();
         let first = out.codes.as_ptr();
         let mask = Mask::from_iter((0..128).map(|i| i % 2 == 0));
-        out.append(&[1,128,1,0,128,1,1],&valid,0,128,Some(&mask)).unwrap();
-        assert_eq!(first,out.codes.as_ptr());
-        assert_eq!(out.codes.as_slice(),&[[0u32;160].as_slice(),&[1;32]].concat());
+        out.append(&[1, 128, 1, 0, 128, 1, 1], &valid, 0, 128, Some(&mask))
+            .unwrap();
+        assert_eq!(first, out.codes.as_ptr());
+        assert_eq!(
+            out.codes.as_slice(),
+            &[[0u32; 160].as_slice(), &[1; 32]].concat()
+        );
     }
-
 
     #[test]
     fn dictionary_page_and_values_have_independent_charges() {
@@ -148,38 +191,64 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         let file = Bytes::from(file);
-        let metadata = ParquetMetaDataReader::new().parse_and_finish(&file).unwrap();
+        let metadata = ParquetMetaDataReader::new()
+            .parse_and_finish(&file)
+            .unwrap();
         let meta = metadata.row_group(0).column(0);
         let first = meta.dictionary_page_offset().unwrap() as u64;
         let raw = file.slice(first as usize..meta.data_page_offset() as usize);
-        let span = Span { object: 0, offset: first, len: raw.len() as u32 };
+        let span = Span {
+            object: 0,
+            offset: first,
+            len: raw.len() as u32,
+        };
         let ty = DType::Utf8(Nullability::NonNullable);
         let dictionary = Dictionary::new(Buffer::Read(span), first, meta, &ty, &ty);
         let page = dictionary.page.erase();
         let input = [Input::Bytes(ByteBuffer::from(raw))];
-        let Step::Ready(value, weight) = page.parse(&Inputs(&input)).unwrap() else { panic!() };
+        let Step::Ready(value, weight) = page.parse(&Inputs(&input)).unwrap() else {
+            panic!()
+        };
         assert_eq!(weight, value.downcast_ref::<Page>().unwrap().buffer().len());
         // A dummy value for null codes must never make code 0 legal.
         let empty = Page::DictionaryPage {
-            buf: Bytes::new(), num_values: 0, encoding: Encoding::PLAIN, is_sorted: false,
+            buf: Bytes::new(),
+            num_values: 0,
+            encoding: Encoding::PLAIN,
+            is_sorted: false,
         };
         let empty = Inputs(&[Input::Value(Arc::new(empty))]);
         let extent = dictionary.values.refinement().unwrap().erase();
-        let [Need::Value(values)] = extent.inputs() else { panic!() };
-        let Step::Ready(entries, _) = values.parse(&empty).unwrap() else { panic!() };
+        let [Need::Value(values)] = extent.inputs() else {
+            panic!()
+        };
+        let Step::Ready(entries, _) = values.parse(&empty).unwrap() else {
+            panic!()
+        };
         let input = [Input::Value(entries)];
-        let Step::Ready(plan, _) = extent.parse(&Inputs(&input)).unwrap() else { panic!() };
-        assert_eq!(plan.downcast_ref::<Arc<ColumnPlan>>().unwrap().rows(),0);
+        let Step::Ready(plan, _) = extent.parse(&Inputs(&input)).unwrap() else {
+            panic!()
+        };
+        assert_eq!(plan.downcast_ref::<Arc<ColumnPlan>>().unwrap().rows(), 0);
         let invalid = Page::DictionaryPage {
-            buf: Bytes::from_static(b"\x01\x00\x00\x00\xff"), num_values: 1,
-            encoding: Encoding::PLAIN, is_sorted: false,
+            buf: Bytes::from_static(b"\x01\x00\x00\x00\xff"),
+            num_values: 1,
+            encoding: Encoding::PLAIN,
+            is_sorted: false,
         };
         let invalid = Inputs(&[Input::Value(Arc::new(invalid))]);
         let input = [Input::Value(value)];
-        let [Need::Value(shared)] = values.inputs() else { panic!() };
+        let [Need::Value(shared)] = values.inputs() else {
+            panic!()
+        };
         assert!(Arc::ptr_eq(&page, shared));
-        let Step::Ready(_, weight) = values.parse(&Inputs(&input)).unwrap() else { panic!() };
+        let Step::Ready(_, weight) = values.parse(&Inputs(&input)).unwrap() else {
+            panic!()
+        };
         assert_eq!(weight, 16 * 2000);
-        assert!(values.parse(&invalid).is_err(), "deferred validation until row decode");
+        assert!(
+            values.parse(&invalid).is_err(),
+            "deferred validation until row decode"
+        );
     }
 }

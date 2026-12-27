@@ -2,14 +2,16 @@
 
 use std::sync::Arc;
 
-use scandal_next::plan::{Children, Codec, Evidence, ColumnPlan as Plan};
+use scandal_next::plan::{Children, Codec, ColumnPlan as Plan, Evidence};
 use vortex_array::dtype::DType;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::dict::Dict;
 use vortex_layout::layouts::flat::Flat;
-use vortex_layout::layouts::list::{List, ELEMENTS_CHILD_INDEX, OFFSETS_CHILD_INDEX, VALIDITY_CHILD_INDEX};
+use vortex_layout::layouts::list::{
+    ELEMENTS_CHILD_INDEX, List, OFFSETS_CHILD_INDEX, VALIDITY_CHILD_INDEX,
+};
 use vortex_layout::layouts::struct_::{Struct, StructLayout};
 use vortex_layout::layouts::zoned::{LegacyStats, Zoned};
 
@@ -26,19 +28,26 @@ pub(crate) struct Column {
 
 /// The child that a layout always has.
 pub(crate) fn child(layout: &LayoutRef, slot: usize) -> VortexResult<LayoutRef> {
-    layout.slot(slot)?.ok_or_else(|| vortex_err!("a {} layout without child {slot}", layout.encoding_id()))
+    layout
+        .slot(slot)?
+        .ok_or_else(|| vortex_err!("a {} layout without child {slot}", layout.encoding_id()))
 }
 
 impl Column {
     pub fn new(file: &Arc<File>, layout: &LayoutRef) -> Self {
-        Self { file: Arc::clone(file), dtype: layout.dtype().clone() }
+        Self {
+            file: Arc::clone(file),
+            dtype: layout.dtype().clone(),
+        }
     }
 
     /// Of a layout that holds the values.
     pub fn plan(&self, layout: &LayoutRef) -> VortexResult<Plan> {
         if layout.is::<Zoned>() {
             let plan = self.plan(&child(layout, 0)?)?;
-            let Some(zones) = stats::zones(&self.file, layout)? else { return Ok(plan) };
+            let Some(zones) = stats::zones(&self.file, layout)? else {
+                return Ok(plan);
+            };
             return Ok(plan.with_evidence(Evidence::zones(zones)));
         }
         if layout.is::<Dict>() || layout.is::<List>() {
@@ -46,13 +55,24 @@ impl Column {
                 let node = child(layout, slot)?;
                 Self::new(&self.file, &node).plan(&node).map(Arc::new)
             };
-            if layout.is::<Dict>() { return Plan::dict(part(1)?, part(0)?) }
-            let list = Plan::list(self.dtype.as_nonnullable(),part(OFFSETS_CHILD_INDEX)?,part(ELEMENTS_CHILD_INDEX)?,None)?;
+            if layout.is::<Dict>() {
+                return Plan::dict(part(1)?, part(0)?);
+            }
+            let list = Plan::list(
+                self.dtype.as_nonnullable(),
+                part(OFFSETS_CHILD_INDEX)?,
+                part(ELEMENTS_CHILD_INDEX)?,
+                None,
+            )?;
             return if self.dtype.is_nullable() {
-                Plan::nullable(Arc::new(list),part(VALIDITY_CHILD_INDEX)?)
-            } else { Ok(list) };
+                Plan::nullable(Arc::new(list), part(VALIDITY_CHILD_INDEX)?)
+            } else {
+                Ok(list)
+            };
         }
-        if layout.is::<Struct>() { return Self::structure(&self.file, layout) }
+        if layout.is::<Struct>() {
+            return Self::structure(&self.file, layout);
+        }
         if layout.is::<Flat>() {
             return self.leaf(&self.codec(layout, false), 0, layout);
         }
@@ -66,24 +86,41 @@ impl Column {
     }
 
     /// Of a struct layout. A field that is not supported fails when it is read.
-    pub fn structure<const R: bool>(file: &Arc<File>, layout: &LayoutRef) -> VortexResult<scandal_next::plan::Plan<R>> {
+    pub fn structure<const R: bool>(
+        file: &Arc<File>,
+        layout: &LayoutRef,
+    ) -> VortexResult<scandal_next::plan::Plan<R>> {
         let part = |file: &Arc<File>, layout: LayoutRef| Self::new(file, &layout).plan(&layout);
-        let validity = layout.slot(0)?.map(|validity| part(file, validity)).transpose()?;
+        let validity = layout
+            .slot(0)?
+            .map(|validity| part(file, validity))
+            .transpose()?;
         let dtype = layout.dtype().clone();
         let names = dtype.as_struct_fields().names().clone();
         let (file, columns) = (Arc::clone(file), Arc::clone(layout));
         let fields = Children::new(move |field| {
-            let plan = child(&columns, StructLayout::field_slot(field)).and_then(|layout| part(&file, layout));
-            plan.map(Arc::new).map_err(|e| e.with_context(format!("Vortex column {}", names[field])))
+            let plan = child(&columns, StructLayout::field_slot(field))
+                .and_then(|layout| part(&file, layout));
+            plan.map(Arc::new)
+                .map_err(|e| e.with_context(format!("Vortex column {}", names[field])))
         });
-        let validity = validity.map(Arc::new).or_else(|| dtype.is_nullable().then(|| scandal_next::fields::all_valid(layout.row_count())));
+        let validity = validity.map(Arc::new).or_else(|| {
+            dtype
+                .is_nullable()
+                .then(|| scandal_next::fields::all_valid(layout.row_count()))
+        });
         scandal_next::plan::Plan::structure(layout.row_count(), dtype, fields, validity)
     }
 
     fn chunks(&self, layout: &LayoutRef) -> VortexResult<Plan> {
         let mut rows = 0;
         let typed = layout.as_::<Chunked>();
-        let row_ends: Vec<_> = (0..typed.nchildren()).map(|i| { rows += typed.child_row_count(i); rows }).collect();
+        let row_ends: Vec<_> = (0..typed.nchildren())
+            .map(|i| {
+                rows += typed.child_row_count(i);
+                rows
+            })
+            .collect();
         let (column, codec, chunks) = (self.clone(), self.codec(layout, true), Arc::clone(layout));
         let children = move |i| {
             let chunk = child(&chunks, i)?;
@@ -97,7 +134,12 @@ impl Column {
 
     /// Of a flat layout, or of all flat chunks of a layout.
     fn codec(&self, layout: &LayoutRef, chunked: bool) -> Arc<Blocks> {
-        Arc::new(Blocks { file: Arc::clone(&self.file), layout: Arc::clone(layout), dtype: self.dtype.clone(), chunked })
+        Arc::new(Blocks {
+            file: Arc::clone(&self.file),
+            layout: Arc::clone(layout),
+            dtype: self.dtype.clone(),
+            chunked,
+        })
     }
 
     fn leaf(&self, codec: &Arc<Blocks>, part: usize, layout: &LayoutRef) -> VortexResult<Plan> {
@@ -105,6 +147,9 @@ impl Column {
             vortex_bail!("a struct in a flat layout is not supported");
         }
         let span = self.file.segment(layout.as_::<Flat>().segment_id())?;
-        Ok(Plan::leaf(layout.row_count(), codec.leaf(u32::try_from(part)?, span)))
+        Ok(Plan::leaf(
+            layout.row_count(),
+            codec.leaf(u32::try_from(part)?, span),
+        ))
     }
 }

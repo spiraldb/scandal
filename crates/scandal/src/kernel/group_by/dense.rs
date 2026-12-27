@@ -82,7 +82,8 @@ impl Groups {
                 self.rows.push(code as u32);
             }
         }
-        self.first.extend(self.active.iter().map(|&code| self.ids[code]));
+        self.first
+            .extend(self.active.iter().map(|&code| self.ids[code]));
         Some(())
     }
 
@@ -102,7 +103,10 @@ impl Groups {
             self.active.extend(0..len);
         }
         let take = PrimitiveArray::from_iter(self.first.iter().copied()).into_array();
-        let cols = keys.iter().map(|key| key.take(take.clone())).collect::<VortexResult<_>>()?;
+        let cols = keys
+            .iter()
+            .map(|key| key.take(take.clone()))
+            .collect::<VortexResult<_>>()?;
         let slots = Slots {
             rows: &self.rows,
             counts: &self.counts,
@@ -112,7 +116,8 @@ impl Groups {
         match self.integers.take() {
             Some(ints) => ints.finish(&slots, aggs, cols, &self.sums),
             None => slots.aggregate_with_sums(batch, cols, aggs, &mut self.sums, ctx),
-        }.map(Some)
+        }
+        .map(Some)
     }
 }
 
@@ -130,7 +135,9 @@ pub(super) fn resident_domain(key: &ArrayRef) -> Option<(i128, usize)> {
     let bound = |stat| {
         let value = stats.get(stat).into_inner()?;
         let prim = value.as_primitive_opt()?;
-        prim.as_opt::<i64>().flatten().map(i128::from)
+        prim.as_opt::<i64>()
+            .flatten()
+            .map(i128::from)
             .or_else(|| prim.as_opt::<u64>().flatten().map(i128::from))
     };
     match key.dtype() {
@@ -142,17 +149,24 @@ pub(super) fn resident_domain(key: &ArrayRef) -> Option<(i128, usize)> {
 
 /// Loose or absent bounds cost a batch reduction.
 pub(super) fn domain<T: Copy + Into<i128> + Ord>(
-    key: &ArrayRef, values: &[T], valid: &Mask,
+    key: &ArrayRef,
+    values: &[T],
+    valid: &Mask,
 ) -> Option<(i128, usize)> {
     if let Some(domain) = resident_domain(key) {
         return Some(domain);
     }
     if valid.all_true() {
         let &start = values.first()?;
-        let (lo, hi) = values.iter().fold((start, start), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        let (lo, hi) = values
+            .iter()
+            .fold((start, start), |(lo, hi), &v| (lo.min(v), hi.max(v)));
         return range(lo.into(), hi.into(), values.len());
     }
-    let mut present = values.iter().enumerate().filter(|(i, _)| valid.value(*i))
+    let mut present = values
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| valid.value(*i))
         .map(|(_, &v)| v.into());
     let start = present.next().unwrap_or(0);
     let (lo, hi) = present.fold((start, start), |(lo, hi), v| (lo.min(v), hi.max(v)));
@@ -167,12 +181,16 @@ pub(super) fn try_integer_groups(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let [key] = keys else { return Ok(None) };
-    if batch.len() > u32::MAX as usize { return Ok(None); }
+    if batch.len() > u32::MAX as usize {
+        return Ok(None);
+    }
     // A host may already have truncated a timestamp. Test alignment
     // before treating its minute numbers as lossless integer keys.
     if let Some(unit) = crate::kernel::minute::ticks(key.dtype()) {
         let prim = integer_storage(key, ctx)?;
-        if !prim.all_valid(ctx)? { return Ok(None); }
+        if !prim.all_valid(ctx)? {
+            return Ok(None);
+        }
         let ticks = prim.as_slice::<i64>();
         let aligned = match unit {
             60 => aligned_minutes::<60>(ticks),
@@ -181,13 +199,22 @@ pub(super) fn try_integer_groups(
             60_000_000_000 => aligned_minutes::<60_000_000_000>(ticks),
             _ => unreachable!(),
         };
-        let Some(ordinals) = aligned else { return Ok(None) };
+        let Some(ordinals) = aligned else {
+            return Ok(None);
+        };
         let Some((lo, size)) = domain(key, &ordinals, &Mask::new_true(ticks.len())) else {
             return Ok(None);
         };
-        let codes = ordinals.iter().map(|&v| (v as usize).wrapping_sub(lo as usize));
+        let codes = ordinals
+            .iter()
+            .map(|&v| (v as usize).wrapping_sub(lo as usize));
         let groups = &mut opts.scratch.groups;
-        if groups.indexed(size, codes, (batch, aggs), |_, _| true).is_none() { return Ok(None); }
+        if groups
+            .indexed(size, codes, (batch, aggs), |_, _| true)
+            .is_none()
+        {
+            return Ok(None);
+        }
         return groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx);
     }
     if !key.dtype().is_int() {
@@ -200,11 +227,17 @@ pub(super) fn try_integer_groups(
         let values = prim.as_slice::<T>();
         domain(key, values, &valid).and_then(|(lo, size)| {
             if valid.all_true() {
-                let codes = values.iter().map(|&v| (v as usize).wrapping_sub(lo as usize));
+                let codes = values
+                    .iter()
+                    .map(|&v| (v as usize).wrapping_sub(lo as usize));
                 groups.indexed(size, codes, (batch, aggs), |_, _| true)
             } else {
                 let codes = values.iter().enumerate().map(|(i, &v)| {
-                    if valid.value(i) { (i128::from(v) - lo) as usize } else { size }
+                    if valid.value(i) {
+                        (i128::from(v) - lo) as usize
+                    } else {
+                        size
+                    }
                 });
                 groups.indexed(size + 1, codes, (batch, aggs), |_, _| true)
             }
@@ -215,6 +248,11 @@ pub(super) fn try_integer_groups(
 }
 
 fn aligned_minutes<const UNIT: i64>(ticks: &[i64]) -> Option<Vec<i64>> {
-    if ticks.first()? % UNIT != 0 { return None; }
-    ticks.iter().map(|&v| (v % UNIT == 0).then_some(v / UNIT)).collect()
+    if ticks.first()? % UNIT != 0 {
+        return None;
+    }
+    ticks
+        .iter()
+        .map(|&v| (v % UNIT == 0).then_some(v / UNIT))
+        .collect()
 }

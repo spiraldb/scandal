@@ -33,7 +33,8 @@ impl DuckDbFile {
         let dtype = self.column_dtype(col)?;
         if let Some(Some(base)) = self.table.table_stats.get(col.0)
             && let Some(stats) = base.table_zone(self.live_rows, dtype)
-            && let Some(answer) = request.metadata_partial(Some(&stats), self.live_rows, Some(dtype))
+            && let Some(answer) =
+                request.metadata_partial(Some(&stats), self.live_rows, Some(dtype))
         {
             return Some(answer);
         }

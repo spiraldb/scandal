@@ -5,8 +5,8 @@ use super::sums::SlotSum;
 use super::*;
 use crate::plan::{IntegerSum, SumWidth};
 use std::cmp::Ordering;
-use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::{BoolArray, DecimalArray, VarBinViewArray};
 use vortex_array::dtype::{NativeDecimalType, NativePType};
 use vortex_array::match_each_decimal_value_type;
@@ -63,8 +63,9 @@ impl FastAggKind {
             return match input_dtype {
                 DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(Ordering::Less)),
                 DType::Bool(_) => Some(Self::Boolean(IntegerOp::Min)),
-                DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() =>
-                    Some(Self::Integer(IntegerOp::Min)),
+                DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() => {
+                    Some(Self::Integer(IntegerOp::Min))
+                }
                 DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Min)),
                 DType::Decimal(..) => Some(Self::Decimal(DecimalOp::Min)),
                 DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MinF64 {
@@ -77,8 +78,9 @@ impl FastAggKind {
             return match input_dtype {
                 DType::Utf8(_) | DType::Binary(_) => Some(Self::ByteExtremum(Ordering::Greater)),
                 DType::Bool(_) => Some(Self::Boolean(IntegerOp::Max)),
-                DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() =>
-                    Some(Self::Integer(IntegerOp::Max)),
+                DType::Extension(ext) if ext.metadata_opt::<AnyTemporal>().is_some() => {
+                    Some(Self::Integer(IntegerOp::Max))
+                }
                 DType::Primitive(p, _) if p.is_int() => Some(Self::Integer(IntegerOp::Max)),
                 DType::Decimal(..) => Some(Self::Decimal(DecimalOp::Max)),
                 DType::Primitive(PType::F32 | PType::F64, _) => Some(Self::MaxF64 {
@@ -261,12 +263,17 @@ impl Slots<'_> {
                 }
             }
             FastAggKind::Boolean(operation) => {
-                let arr = input_arr.ok_or_else(|| vortex_err!("missing boolean input"))?
+                let arr = input_arr
+                    .ok_or_else(|| vortex_err!("missing boolean input"))?
                     .execute::<BoolArray>(ctx)?;
                 let valid = BoolArrayExt::validity(&arr).execute_mask(arr.len(), ctx)?;
                 let mut states = vec![None; num_slots];
                 let min = matches!(operation, IntegerOp::Min);
-                for ((&slot, x), present) in row_slots.iter().zip(arr.bit_buffer_view().iter()).zip(valid.iter()) {
+                for ((&slot, x), present) in row_slots
+                    .iter()
+                    .zip(arr.bit_buffer_view().iter())
+                    .zip(valid.iter())
+                {
                     if present {
                         let v = states[slot as usize].get_or_insert(min);
                         *v = if min { *v && x } else { *v || x };
@@ -275,7 +282,8 @@ impl Slots<'_> {
                 Ok(BoolArray::from_iter(active_slots.iter().map(|&s| states[s])).into_array())
             }
             FastAggKind::Integer(operation) => {
-                let input = input_arr.ok_or_else(|| vortex_err!("missing integer aggregate input"))?;
+                let input =
+                    input_arr.ok_or_else(|| vortex_err!("missing integer aggregate input"))?;
                 let prim = integer_storage(&input, ctx)?;
                 let valid = prim.validity()?.execute_mask(prim.len(), ctx)?;
                 macro_rules! accumulate {
@@ -375,7 +383,11 @@ impl Slots<'_> {
                 macro_rules! total {
                     ($t:ty) => {
                         self.integers(prim.as_slice::<$t>(), &vmask, |a: $t, b: $t| {
-                            if a.total_cmp(&b).is_lt() == is_min { a } else { b }
+                            if a.total_cmp(&b).is_lt() == is_min {
+                                a
+                            } else {
+                                b
+                            }
                         })
                     };
                 }

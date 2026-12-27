@@ -11,11 +11,13 @@ use vortex_buffer::BitBufferMut;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_mask::Mask;
 
-use crate::compile::{ScanProgram, apply_bound_rebound, rebind_bound_expr};
-use crate::kernel::project::{apply_bound_with_row_idx, execute_projected_array, expr_contains_row_idx};
-use crate::plan::{RowSet, UnnestSpec};
-use super::{Evaluation, UnnestFinalPlan};
 use super::filter::{filter_virtual_row_preserving_run_end, materialize_gather_take};
+use super::{Evaluation, UnnestFinalPlan};
+use crate::compile::{ScanProgram, apply_bound_rebound, rebind_bound_expr};
+use crate::kernel::project::{
+    apply_bound_with_row_idx, execute_projected_array, expr_contains_row_idx,
+};
+use crate::plan::{RowSet, UnnestSpec};
 
 impl<B> UnnestFinalPlan<B> {
     pub(crate) fn assemble_elements(
@@ -52,10 +54,12 @@ impl<B> UnnestFinalPlan<B> {
         snapshot: &impl Evaluation,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        let spec = snapshot.program()
+        let spec = snapshot
+            .program()
             .unnest_spec()
             .ok_or_else(|| vortex_err!("Missing UNNEST spec"))?;
-        let cu = snapshot.program()
+        let cu = snapshot
+            .program()
             .compiled_unnest()
             .ok_or_else(|| vortex_err!("Missing compiled UNNEST"))?;
         let virtual_row = VirtualRows {
@@ -273,17 +277,11 @@ fn finish_unnest_virtual_row(
             wrap_in_run_end(active_ends, parent_ids_arr, virtual_row.len())
         };
         let rebound = rebind_bound_expr(proj_expr, virtual_row.dtype())?;
-        let applied = snapshot.project(
-            &rebound,
-            &virtual_row,
-            Some(&row_ids_arr),
-            exec_ctx,
-        )?;
+        let applied = snapshot.project(&rebound, &virtual_row, Some(&row_ids_arr), exec_ctx)?;
         execute_projected_array(applied, exec_ctx)?
     } else {
         let rebound = rebind_bound_expr(proj_expr, virtual_row.dtype())?;
-        let applied =
-            snapshot.project(&rebound, &virtual_row, None, exec_ctx)?;
+        let applied = snapshot.project(&rebound, &virtual_row, None, exec_ctx)?;
         execute_projected_array(applied, exec_ctx)?
     };
 
@@ -293,4 +291,3 @@ fn finish_unnest_virtual_row(
         Ok(Some(out_arr))
     }
 }
-

@@ -74,7 +74,9 @@ pub(super) fn convert_table_filters(
         let column_id = column_id_at(scan_index);
         let field = bind_data.columns.get(column_id)?;
         let column = field.expression();
-        filters.collect_table_filter(filter, &column, &bind_data.dtype).ok()?;
+        filters
+            .collect_table_filter(filter, &column, &bind_data.dtype)
+            .ok()?;
     }
     // DuckDB still checks optional bounds (including Top-N on a group
     // key). They cannot become required filters on the aggregate input.

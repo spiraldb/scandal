@@ -42,7 +42,8 @@ impl BlockPayloadMap {
     /// Adds the blocks of `other`, sharing their bytes.
     pub fn extend(&mut self, other: &Self) {
         let blocks = other.blocks.iter();
-        self.blocks.extend(blocks.map(|(&id, block)| (id, block.clone())));
+        self.blocks
+            .extend(blocks.map(|(&id, block)| (id, block.clone())));
     }
 
     /// Returns `true` iff `block_id` is already present.

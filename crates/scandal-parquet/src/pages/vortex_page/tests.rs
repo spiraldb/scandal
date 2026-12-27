@@ -18,6 +18,7 @@ use vortex_array::arrays::filter::FilterArray;
 use vortex_array::arrays::slice::SliceArray;
 use vortex_array::arrays::{DecimalArray, ExtensionArray, PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, DecimalDType, Nullability, PType};
+use vortex_array::stats::{Precision, Stat, StatsProviderExt};
 use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_buffer::{BitBuffer, BufferAllocatorRef};
@@ -25,7 +26,10 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use super::{ParquetPage, ParquetPageData, ParquetPageDict, register_parquet_page_kernels};
+use super::decode::{PageAccumulator, PageLayout};
+use super::{
+    PageValidity, ParquetPage, ParquetPageData, ParquetPageDict, register_parquet_page_kernels,
+};
 use crate::ParquetSession;
 use crate::metadata::ParquetSchemaMap;
 use crate::pages::array_reader::try_decode_flat_column_via_array_reader;
@@ -51,6 +55,46 @@ fn plain_byte_array_bytes(vals: &[&[u8]]) -> Bytes {
         out.extend_from_slice(v);
     }
     Bytes::from(out)
+}
+
+#[test]
+fn byte_order_proof_must_cross_pages_and_resolve_prefixes() -> VortexResult<()> {
+    let a = b"abcdefgh-long-a".as_slice();
+    let b = b"abcdefgi-long-b".as_slice();
+    let c = b"abcdefgj-long-c".as_slice();
+    for (last, proven) in [
+        (c, true),
+        (a, false),
+        (b"abcdefgi-long-a", false),
+        (b"x", false),
+    ] {
+        let mut out = PageAccumulator::new(
+            PageLayout::ByteArray { utf8: true },
+            3,
+            BufferAllocatorRef::static_ref(),
+        );
+        for values in [&[a, b][..], &[last][..]] {
+            out.append_page(
+                &plain_byte_array_bytes(values),
+                Encoding::PLAIN,
+                values.len(),
+                &PageValidity::NonNullable(values.len()),
+                None,
+                0,
+                values.len(),
+                None,
+            )?;
+        }
+        let array = out.finish(&DType::Utf8(Nullability::NonNullable), None)?;
+        assert_eq!(
+            matches!(
+                array.statistics().get_as::<bool>(Stat::IsSorted),
+                Precision::Exact(true)
+            ),
+            proven
+        );
+    }
+    Ok(())
 }
 
 fn rle_single_run(bit_width: u8, value: u32, count: usize) -> Bytes {

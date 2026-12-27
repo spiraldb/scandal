@@ -1,3 +1,8 @@
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::unwrap_used,
+    reason = "Fail fast on invalid inputs to this standalone measurement tool."
+)]
 //! Linux whole-query comparison. Set VORTEX_BENCH_DIR to vortex-bench for SQL.
 //! duckdb_native_suites <parquet|vortex|duckdb|tpch|tpchv> <threads> <reps> <data stem or TPCH directory> [query numbers...]
 //! Use "copy" as the format to make stem.vortex from stem.parquet.
@@ -8,13 +13,19 @@ mod answer;
 mod pairs;
 
 use pairs::io;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(not(feature = "upstream"))]
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use answer::Answer;
+#[cfg(not(feature = "upstream"))]
 use scandal_duckdb::{ConnectionRef, Database, ExtractedValue as Cell, ScanEngineMode};
+#[cfg(not(feature = "upstream"))]
 use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
+#[cfg(feature = "upstream")]
+use vortex_duckdb::duckdb::{ConnectionRef, Database, ExtractedValue as Cell};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 
 fn bench_root() -> VortexResult<PathBuf> {
@@ -85,14 +96,79 @@ fn cpu_us() -> i64 {
     unsafe { clock() }
 }
 
+#[cfg(feature = "upstream")]
 fn counters() -> [u64; 8] {
-    [&IO.file_reads, &IO.file_bytes, &IO.parked, &IO.next_advice,
-     &IO.next_migrations, &IO.next_rows, &IO.next_bytes, &IO.blocked_on_reads]
-        .map(|counter| counter.load(Ordering::Relaxed))
+    [0; 8]
 }
 
-fn run(conn: &ConnectionRef, sql: &str, id: &str, engine: &str, rep: usize,
-       reference: Option<&Answer>) -> VortexResult<Answer> {
+fn open_files() -> u64 {
+    #[cfg(feature = "upstream")]
+    return 0;
+    #[cfg(not(feature = "upstream"))]
+    IO.open_files.load(Ordering::Relaxed)
+}
+
+// Keep strings lossless, including embedded separators. Ignore decimal storage width.
+#[expect(
+    clippy::use_debug,
+    reason = "The comparison harness uses the exact debug representation as an answer key."
+)]
+fn save(answer: &Answer, ordered: bool, path: std::ffi::OsString) -> std::io::Result<()> {
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    if answer.rows > 0 {
+        let mut rows = Vec::new();
+        for row in answer
+            .cells
+            .chunks(answer.cells.len() / answer.rows as usize)
+        {
+            let mut data = Vec::new();
+            for cell in row {
+                match cell {
+                    Cell::Double(v) => write!(data, "D{v:.9e}")?,
+                    Cell::Float(v) => write!(data, "F{v:.5e}")?,
+                    Cell::Decimal(_, s, v) => write!(data, "Decimal({s},{v})")?,
+                    Cell::Varchar(v) => write!(data, "{:?}", v.as_str())?,
+                    Cell::Blob(v) => write!(data, "{:?}", &v[..])?,
+                    _ => write!(data, "{cell:?}")?,
+                }
+                data.push(0);
+            }
+            rows.push(data);
+        }
+        if !ordered {
+            rows.sort_unstable();
+        }
+        for row in rows {
+            file.write_all(&row)?;
+            file.write_all(b"\n")?;
+        }
+    }
+    file.flush()
+}
+
+#[cfg(not(feature = "upstream"))]
+fn counters() -> [u64; 8] {
+    [
+        &IO.file_reads,
+        &IO.file_bytes,
+        &IO.parked,
+        &IO.next_advice,
+        &IO.next_migrations,
+        &IO.next_rows,
+        &IO.next_bytes,
+        &IO.blocked_on_reads,
+    ]
+    .map(|counter| counter.load(Ordering::Relaxed))
+}
+
+fn run(
+    conn: &ConnectionRef,
+    sql: &str,
+    id: &str,
+    engine: &str,
+    rep: usize,
+    reference: Option<&Answer>,
+) -> VortexResult<Answer> {
     let before = counters();
     let (calls, bytes, overhead) = io();
     let cpu = cpu_us();
@@ -105,13 +181,42 @@ fn run(conn: &ConnectionRef, sql: &str, id: &str, engine: &str, rep: usize,
     for (v, base) in delta.iter_mut().zip(before) {
         *v -= base;
     }
-    let [requests, requested, parks, advice, moves, output, handed, blocked] = delta;
+    let [
+        requests,
+        requested,
+        parks,
+        advice,
+        moves,
+        output,
+        handed,
+        blocked,
+    ] = delta;
     let answer = Answer::collect(result, id, engine)?;
+    if let Some(path) = std::env::var_os("SCANDAL_ANSWER") {
+        let rows = if matches!(engine, "cursor") {
+            output.to_string()
+        } else {
+            String::new()
+        };
+        println!(
+            "sample,{}000,{}000,{},{},{rows}",
+            us,
+            cpu,
+            reads - calls - 1,
+            chars - bytes - overhead
+        );
+        save(&answer, sql.to_ascii_uppercase().contains("ORDER BY"), path)?;
+        return Ok(answer);
+    }
     if let Some(expected) = reference {
         expected.verify(&answer, id, engine)?;
     }
-    println!("{id},{engine},{rep},{us},{cpu},{},{},{requests},{requested},{parks},{advice},{moves},{output},{handed},{blocked},{}",
-        reads - calls - 1, chars - bytes - overhead, answer.rows);
+    println!(
+        "{id},{engine},{rep},{us},{cpu},{},{},{requests},{requested},{parks},{advice},{moves},{output},{handed},{blocked},{}",
+        reads - calls - 1,
+        chars - bytes - overhead,
+        answer.rows
+    );
     Ok(answer)
 }
 
@@ -122,53 +227,88 @@ fn check_files(before: u64, after: u64) -> VortexResult<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "Keep the ordering of the benchmark arms explicit."
+)]
 fn main() -> VortexResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [suite, threads, reps, path, filter @ ..] = args.as_slice() else {
         vortex_bail!("expected suite threads repetitions path [queries...]")
     };
-    let reps: usize = reps.parse().unwrap();
+    let reps: usize = reps
+        .parse()
+        .map_err(|e| vortex_error::vortex_err!("invalid repetition count: {e}"))?;
+    #[cfg(not(feature = "upstream"))]
     scandal_duckdb::set_scan_mode(ScanEngineMode::V1);
     let tpch = matches!(suite.as_str(), "tpch" | "tpchv");
-    let format = match suite.as_str() { "tpch" => "parquet", "tpchv" => "vortex", other => other };
+    let format = match suite.as_str() {
+        "tpch" => "parquet",
+        "tpchv" => "vortex",
+        other => other,
+    };
     let mut connections = Vec::new();
-    let control = std::env::var("DISABLE_OPTIMIZERS").ok();
     let emit = std::env::var_os("COMPARE_EMIT").is_some();
     let phase = std::env::var("SCANDAL_PAIRS").ok();
     let modes = std::env::var("MODES").ok();
-    let engines = if phase.is_some() { ["native", "present", "candidate"] } else if emit { ["read", "off", "next"] } else { ["read", "scandal", "next"] };
+    let engines = if phase.is_some() {
+        ["native", "scandal", "cursor"]
+    } else if emit {
+        ["read", "off", "cursor"]
+    } else {
+        ["read", "scandal", "cursor"]
+    };
     for (arm, engine) in engines.into_iter().enumerate() {
-        let engine = if !emit && engine == "next" && control.is_some() { "control" } else { engine };
-        let function = if phase.is_some() { pairs::reader(arm, "read", "next", "next") } else { match engine { "control" => "scandal", "off" => "next", _ => engine } };
+        let function = if phase.is_some() {
+            pairs::reader(arm, "read", "scandal", "next")
+        } else {
+            match engine {
+                "off" | "cursor" => "next",
+                _ => engine,
+            }
+        };
         if let Some(modes) = &modes
             && !modes.split(',').any(|mode| mode == engine)
         {
             continue;
         }
         let db = Database::open_in_memory()?;
+        #[cfg(feature = "upstream")]
+        {
+            assert_eq!(engine, "read");
+            vortex_duckdb::initialize(&db)?;
+        }
+        #[cfg(not(feature = "upstream"))]
         scandal_duckdb::initialize(&db)?;
         let conn = db.connect()?;
         conn.query(&format!("SET threads={threads}"))?;
-        if phase.is_some() && arm == 2 {
-            conn.query("SET scandal_next_owner=true")?;
+        if path.starts_with("http://") {
+            conn.query("LOAD httpfs")?;
+            conn.query("SET GLOBAL enable_external_file_cache=false")?;
         }
         if engine == "off" {
             conn.query("SET scandal_aggregate_pushdown=false")?;
         }
-        if engine == "control" {
-            conn.query(&format!("SET disabled_optimizers='{}'", control.as_deref().unwrap()))?;
-        }
         if suite == "copy" {
-            conn.query(&format!("COPY (FROM '{path}.parquet') TO '{path}.vortex' (FORMAT vortex)"))?;
+            conn.query(&format!(
+                "COPY (FROM '{path}.parquet') TO '{path}.vortex' (FORMAT vortex)"
+            ))?;
             return Ok(());
         }
         let tables: &[&str] = if tpch {
-            &["customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier"]
+            &[
+                "customer", "lineitem", "nation", "orders", "part", "partsupp", "region",
+                "supplier",
+            ]
         } else {
             &["hits"]
         };
         for table in tables {
-            let base = if tpch { format!("{path}/{table}") } else { path.clone() };
+            let base = if tpch {
+                format!("{path}/{table}")
+            } else {
+                path.clone()
+            };
             let source = match (format, engine) {
                 ("duckdb", "read") => {
                     conn.query(&format!("ATTACH '{base}.duckdb' AS original (READ_ONLY)"))?;
@@ -181,7 +321,9 @@ fn main() -> VortexResult<()> {
         }
         connections.push((engine, db, conn));
     }
-    if connections.is_empty() { vortex_bail!("MODES selected no engines") }
+    if connections.is_empty() {
+        vortex_bail!("MODES selected no engines")
+    }
     let root = bench_root()?.join("sql");
     let queries = if tpch {
         load_tpch_queries(&root.join("tpch"))?
@@ -189,7 +331,11 @@ fn main() -> VortexResult<()> {
         load_clickbench_queries(&root.join("clickbench_queries.sql"))?
     };
     assert_eq!(queries.len(), if tpch { 22 } else { 43 });
-    if phase.is_none() { println!("suite,threads,q,engine,rep,us,cpu_us,reads,bytes,requests,requested,parks,advice,moves,output,handed,blocked,rows"); }
+    if phase.is_none() {
+        println!(
+            "suite,threads,q,engine,rep,us,cpu_us,reads,bytes,requests,requested,parks,advice,moves,output,handed,blocked,rows"
+        );
+    }
     let mut failed = false;
     for (q, sql) in queries {
         if !filter.is_empty() && !filter.contains(&q.to_string()) {
@@ -197,7 +343,11 @@ fn main() -> VortexResult<()> {
         }
         let sql = if tpch {
             let sql = sql.trim().trim_end_matches(';');
-            if q == 11 { format!("{sql}, ps_partkey") } else { sql.to_owned() }
+            if q == 11 {
+                format!("{sql}, ps_partkey")
+            } else {
+                sql.to_owned()
+            }
         } else {
             ordered(q, sql)
         };
@@ -214,30 +364,45 @@ fn main() -> VortexResult<()> {
                 let mut samples = [pairs::Sample::default(); 3];
                 for arm in pass.order() {
                     let (engine, _, conn) = &connections[arm];
-                    let files = IO.open_files.load(Ordering::Relaxed);
+                    let files = open_files();
                     let (calls, chars, overhead) = io();
                     let clock = timed.then(|| (cpu_us(), Instant::now()));
                     let result = conn.query(&sql)?;
                     let (wall, cpu) = clock.map_or((0, 0), |(cpu, start)| {
-                        (start.elapsed().as_nanos() as u64, (cpu_us() - cpu) as u64 * 1000)
+                        (
+                            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            (cpu_us() - cpu) as u64 * 1000,
+                        )
                     });
                     let (reads, bytes, _) = io();
                     let answer = Answer::collect(result, &id, engine)?;
                     if !timed {
-                        check_files(files, IO.open_files.load(Ordering::Relaxed))?;
+                        check_files(files, open_files())?;
                     }
-                    samples[arm] = pairs::Sample { reads: reads - calls - 1,
-                        bytes: bytes - chars - overhead, batches: answer.batches, cpu, wall };
+                    samples[arm] = pairs::Sample {
+                        reads: reads - calls - 1,
+                        bytes: bytes - chars - overhead,
+                        batches: answer.batches,
+                        cpu,
+                        wall,
+                    };
                     if let Some(expected) = &reference {
                         Answer::verify(expected, &answer, &id, engine)?;
                     } else {
                         reference = Some(answer);
                     }
                 }
-                if !pass.record(samples) { break; }
+                if !pass.record(samples) {
+                    break;
+                }
             }
             let name = format!("{}{q}", if tpch { "T" } else { "C" });
-            pass.emit(&name, reference.unwrap().rows);
+            pass.emit(
+                &name,
+                reference
+                    .unwrap_or_else(|| unreachable!("reference answer required"))
+                    .rows,
+            );
             continue;
         }
         let mut invalid = false;

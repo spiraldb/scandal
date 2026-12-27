@@ -6,11 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[features]
-format-differential = []
-
 [dependencies]
-scandal-next-format = { path = "../scandal-next-format" }
 arrow-array = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-schema = { workspace = true }
@@ -29,7 +25,6 @@ vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
 [dev-dependencies]
-scandal-next-core = { path = "../scandal-next-core" }
 arrow-buffer.workspace = true
 scandal-next = { path = "../scandal-next", features = ["audit","counters"] }
 arrow-row = { workspace = true }

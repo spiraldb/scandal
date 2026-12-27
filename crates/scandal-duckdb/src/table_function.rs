@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use crate::ScanEngineMode;
 use crate::duckdb::TableInitInput;
 use crate::exporter::ArrayExporter;
 use crate::file_reader::FileScanState;
@@ -9,7 +10,6 @@ use custom_labels::CURRENT_LABELSET;
 #[cfg(target_os = "linux")]
 use custom_labels::sys;
 use futures::future::BoxFuture;
-use crate::ScanEngineMode;
 use scandal_duckdb_adapter::extension::table_function::GlobalState as ScanState;
 pub use scandal_duckdb_adapter::extension::table_function::*;
 use std::ops::Deref;

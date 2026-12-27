@@ -92,9 +92,7 @@ pub fn pushdown_projection_aggregates(
     bind_data: &mut BindState,
     input: &AggregatePushdownInputRef,
 ) -> VortexResult<bool> {
-    if bind_data.unnest.is_some()
-        || bind_data.has_reduction()
-    {
+    if bind_data.unnest.is_some() || bind_data.has_reduction() {
         return Ok(false);
     }
     let len = input.len();

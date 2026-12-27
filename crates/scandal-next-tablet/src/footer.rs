@@ -6,9 +6,10 @@ pub const MAGIC: u32 = 0x5442_4C54;
 pub const TRAILER: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Range64 { pub off: u64, pub len: u64 }
-
-impl Range64 { pub fn end(&self) -> u64 { self.off + self.len } }
+pub struct Range64 {
+    pub off: u64,
+    pub len: u64,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Group {
@@ -33,11 +34,32 @@ pub struct Group {
 pub struct Cursor<'a>(&'a [u8]);
 
 impl<'a> Cursor<'a> {
-    pub fn new(b: &'a [u8]) -> Self { Self(b) }
-    pub fn u32(&mut self) -> VortexResult<u32> { Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap())) }
-    pub fn u64(&mut self) -> VortexResult<u64> { Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap())) }
-    pub fn i64(&mut self) -> VortexResult<i64> { Ok(self.u64()? as i64) }
-    fn range(&mut self) -> VortexResult<Range64> { Ok(Range64 { off: self.u64()?, len: self.u64()? }) }
+    pub fn new(b: &'a [u8]) -> Self {
+        Self(b)
+    }
+    pub fn u32(&mut self) -> VortexResult<u32> {
+        Ok(u32::from_le_bytes(
+            self.take(4)?
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("fixed-width field")),
+        ))
+    }
+    pub fn u64(&mut self) -> VortexResult<u64> {
+        Ok(u64::from_le_bytes(
+            self.take(8)?
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("fixed-width field")),
+        ))
+    }
+    pub fn i64(&mut self) -> VortexResult<i64> {
+        Ok(self.u64()? as i64)
+    }
+    fn range(&mut self) -> VortexResult<Range64> {
+        Ok(Range64 {
+            off: self.u64()?,
+            len: self.u64()?,
+        })
+    }
     fn take(&mut self, n: usize) -> VortexResult<&'a [u8]> {
         vortex_ensure!(self.0.len() >= n, "footer truncated");
         let (a, b) = self.0.split_at(n);
@@ -57,13 +79,25 @@ pub fn footer_len(tail: &[u8]) -> VortexResult<u64> {
 pub fn parse_footer(footer: &[u8]) -> VortexResult<Vec<Group>> {
     let mut c = Cursor::new(footer);
     let n = c.u32()?;
-    (0..n).map(|_| Ok(Group {
-        rows: c.u64()?,
-        id: c.range()?, id_min: c.i64()?, id_max: c.i64()?,
-        dict: c.range()?, dict_len: c.u64()?,
-        codes: c.range()?, codes_index: c.range()?, present: c.range()?,
-        price: c.range()?, price_index: c.range()?,
-        offsets: c.range()?, elements: c.range()?, element_count: c.u64()?,
-        deletes: c.range()?,
-    })).collect()
+    (0..n)
+        .map(|_| {
+            Ok(Group {
+                rows: c.u64()?,
+                id: c.range()?,
+                id_min: c.i64()?,
+                id_max: c.i64()?,
+                dict: c.range()?,
+                dict_len: c.u64()?,
+                codes: c.range()?,
+                codes_index: c.range()?,
+                present: c.range()?,
+                price: c.range()?,
+                price_index: c.range()?,
+                offsets: c.range()?,
+                elements: c.range()?,
+                element_count: c.u64()?,
+                deletes: c.range()?,
+            })
+        })
+        .collect()
 }

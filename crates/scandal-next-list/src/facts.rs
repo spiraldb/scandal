@@ -32,7 +32,10 @@ impl Not for Truth {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Quantifier { Any, All }
+pub enum Quantifier {
+    Any,
+    All,
+}
 
 /// Indexed runs in the same coordinates as the list. Use packed facts for
 /// Resolved::lists(), physical facts for Mapping::list().
@@ -55,7 +58,9 @@ impl Facts {
             for (i, set) in facts.excluded.iter_mut().enumerate() {
                 let bit = Truth(1 << i);
                 if !outcomes.allows(bit) {
-                    if let Some(end) = set.last_mut() && end.end == r.start {
+                    if let Some(end) = set.last_mut()
+                        && end.end == r.start
+                    {
                         end.end = r.end;
                     } else {
                         set.push(r.clone());
@@ -70,7 +75,9 @@ impl Facts {
 
     /// ANY is OR, ALL is AND. Negate the lifted result with !.
     pub fn lift(&self, list: &List, quantifier: Quantifier) -> Truth {
-        let Some(len) = list.length() else { return Truth::NULL };
+        let Some(len) = list.length() else {
+            return Truth::NULL;
+        };
         let (witness, identity) = match quantifier {
             Quantifier::Any => (0, 1),
             Quantifier::All => (1, 0),
@@ -83,13 +90,20 @@ impl Facts {
         let hits = |set: &Vec<Range<u64>>| set.get(first(set)).is_some_and(|s| s.start < r.end);
         let possible = |i: usize| {
             let set = &self.excluded[i];
-            set.get(first(set)).is_none_or(|s| s.start > r.start || s.end < r.end)
+            set.get(first(set))
+                .is_none_or(|s| s.start > r.start || s.end < r.end)
         };
         // NULL needs a possible NULL somewhere and no decisive witness anywhere.
         let mut result = 0;
-        if possible(witness) { result |= 1 << witness; }
-        if !hits(&self.excluded[identity]) { result |= 1 << identity; }
-        if possible(2) && !hits(&self.forced[witness]) { result |= 4; }
+        if possible(witness) {
+            result |= 1 << witness;
+        }
+        if !hits(&self.excluded[identity]) {
+            result |= 1 << identity;
+        }
+        if possible(2) && !hits(&self.forced[witness]) {
+            result |= 4;
+        }
         Truth(result)
     }
 }

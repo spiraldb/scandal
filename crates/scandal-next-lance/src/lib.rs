@@ -1,3 +1,12 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_possible_truncation,
+        clippy::tests_outside_test_module,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 //! Lance files described for `scandal-next`.
 //!
 //! The footer, the metadata of each column and the chunk index of each page are cells. Pages become
@@ -9,8 +18,8 @@ mod constant;
 mod file;
 mod full_zip;
 mod mini_block;
-mod page;
 mod nested;
+mod page;
 mod values;
 
 use vortex_error::{VortexError, vortex_err};

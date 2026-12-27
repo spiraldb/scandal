@@ -5,7 +5,6 @@ edition.workspace = true
 publish = false
 
 [dependencies]
-scandal-next-format = { path = "../scandal-next-format" }
 scandal-next = { path = "../scandal-next" }
 vortex-array.workspace = true
 vortex-error.workspace = true
@@ -15,7 +14,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dev-dependencies]
-scandal-next-core = { path = "../scandal-next-core" }
 scandal = { path = "../scandal", default-features = false }
 vortex-expr.workspace = true
 vortex-functions.workspace = true

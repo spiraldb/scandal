@@ -26,9 +26,9 @@ use super::*;
 
 mod boolean;
 mod delivery;
-mod packed;
-mod narrow;
 mod fused;
+mod narrow;
+mod packed;
 mod stream;
 
 /// Merge through the same typed partial contract used by downstream consumers.
@@ -903,10 +903,23 @@ fn peeled_constant_key_hits_dict_fast_path_and_all_constant_folds_to_one_group()
 fn sparse_views_release_unselected_strings() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
     let strings = VarBinViewArray::from_iter_str((0..4096).map(|i| format!("outlined string {i}")))
-        .into_array().slice(0..64)?;
-    let batch = StructArray::try_new(FieldNames::from(["key"]), vec![strings], 64, Validity::NonNullable)?.into_array();
+        .into_array()
+        .slice(0..64)?;
+    let batch = StructArray::try_new(
+        FieldNames::from(["key"]),
+        vec![strings],
+        64,
+        Validity::NonNullable,
+    )?
+    .into_array();
     let key = get_item("key", root()).bind(batch.dtype())?;
-    let out = eval_grouped_partials(&batch, &[key], &[AggRequest::row_count()], &mut GroupScratch::default(), &mut ctx)?;
+    let out = eval_grouped_partials(
+        &batch,
+        &[key],
+        &[AggRequest::row_count()],
+        &mut GroupScratch::default(),
+        &mut ctx,
+    )?;
     assert_eq!(out.len(), 64);
     assert!(out.nbytes() < 4096, "retained {} bytes", out.nbytes());
     Ok(())
@@ -915,11 +928,28 @@ fn sparse_views_release_unselected_strings() -> VortexResult<()> {
 #[test]
 fn sparse_dictionary_groups_only_referenced_codes() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
-    let values = VarBinViewArray::from_iter_str((0..4096).map(|i| format!("outlined string {i}"))).into_array();
-    let key = DictArray::try_new(PrimitiveArray::from_iter([2u32, 1, 2, 1]).into_array(), values)?.into_array();
-    let batch = StructArray::try_new(FieldNames::from(["key"]), vec![key], 4, Validity::NonNullable)?.into_array();
+    let values = VarBinViewArray::from_iter_str((0..4096).map(|i| format!("outlined string {i}")))
+        .into_array();
+    let key = DictArray::try_new(
+        PrimitiveArray::from_iter([2u32, 1, 2, 1]).into_array(),
+        values,
+    )?
+    .into_array();
+    let batch = StructArray::try_new(
+        FieldNames::from(["key"]),
+        vec![key],
+        4,
+        Validity::NonNullable,
+    )?
+    .into_array();
     let key = get_item("key", root()).bind(batch.dtype())?;
-    let out = eval_grouped_partials(&batch, &[key], &[AggRequest::row_count()], &mut GroupScratch::default(), &mut ctx)?;
+    let out = eval_grouped_partials(
+        &batch,
+        &[key],
+        &[AggRequest::row_count()],
+        &mut GroupScratch::default(),
+        &mut ctx,
+    )?;
     assert_eq!(out.len(), 2);
     assert!(out.nbytes() < 1024);
     Ok(())
@@ -931,13 +961,29 @@ fn short_scattered_tuple_reduces_wide_partial_states() -> VortexResult<()> {
     let n = 8192;
     let a = VarBinViewArray::from_iter_str(["N", "R", "A"].into_iter().cycle().take(n));
     let b = VarBinViewArray::from_iter_str(["F", "O"].into_iter().cycle().take(n));
-    let batch = StructArray::try_new(FieldNames::from(["a", "b", "price"]),
-        vec![a.into_array(), b.into_array(), PrimitiveArray::from_iter(0..n as i32).into_array()],
-        n, Validity::NonNullable)?.into_array();
+    let batch = StructArray::try_new(
+        FieldNames::from(["a", "b", "price"]),
+        vec![
+            a.into_array(),
+            b.into_array(),
+            PrimitiveArray::from_iter(0..n as i32).into_array(),
+        ],
+        n,
+        Validity::NonNullable,
+    )?
+    .into_array();
     let keys = ["a", "b"].map(|name| get_item(name, root()).bind(batch.dtype()).unwrap());
-    let sum = AggRequest::expr(get_item("price", root()).bind(batch.dtype())?,
-        SumV2.bind(NumericalAggregateOpts::default()));
-    let out = eval_grouped_partials(&batch, &keys, &[sum, AggRequest::row_count()], &mut GroupScratch::default(), &mut ctx)?;
+    let sum = AggRequest::expr(
+        get_item("price", root()).bind(batch.dtype())?,
+        SumV2.bind(NumericalAggregateOpts::default()),
+    );
+    let out = eval_grouped_partials(
+        &batch,
+        &keys,
+        &[sum, AggRequest::row_count()],
+        &mut GroupScratch::default(),
+        &mut ctx,
+    )?;
     assert_eq!(out.len(), 6);
     assert!(out.nbytes() < 1024);
     Ok(())

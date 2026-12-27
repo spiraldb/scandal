@@ -135,7 +135,10 @@ impl ParquetColumnPageTable {
 
         let is_float = ParquetStatsExtractor::is_float_column(col_descr.as_ref());
         let order_sound = ParquetStatsExtractor::bounds_sound(
-            metadata, self.leaf, &col_descr, self.signed_decimal_bytes,
+            metadata,
+            self.leaf,
+            &col_descr,
+            self.signed_decimal_bytes,
         );
         let page_type_untruncated =
             ParquetStatsExtractor::is_page_type_untruncated(col_descr.as_ref());

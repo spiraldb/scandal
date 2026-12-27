@@ -12,21 +12,22 @@ use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use scandal_datafusion::expr::is_infallible;
-use scandal_datafusion::{PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr};
+use scandal_datafusion::{
+    PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr,
+};
 use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Cell, Evidence, Plan};
-use scandal_next::scan::Engine;
-use scandal_next::seam::load_many;
+use scandal_next::plan::{Cell, Directory, Plan};
+use scandal_next::scan::Memory;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
 use crate::exec::NextExec;
-use crate::files::Files;
+use crate::files::{Files, Location};
 use crate::to_df;
 
-/// A table over local Parquet or Vortex files of one type.
+/// A table over Parquet or Vortex files of one type.
 #[derive(Clone)]
-pub struct NextTable(pub(crate) Arc<Inner>, bool, Option<Engine>);
+pub struct NextTable(pub(crate) Arc<Inner>, bool);
 
 pub(crate) struct Inner {
     pub files: Arc<Files>,
@@ -38,51 +39,105 @@ pub(crate) struct Inner {
 }
 
 impl fmt::Debug for NextTable {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "NextTable({:?})", self.0.plan) }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NextTable({:?})", self.0.plan)
+    }
 }
 
 impl NextTable {
-    /// Reads the footer of every file.
+    /// A table over local files. Reads the first footer for the schema. Other files are checked when scanned.
     pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
-        let paths: Vec<PathBuf> = paths.into_iter().map(Into::into).collect();
+        Self::open_all(
+            paths
+                .into_iter()
+                .map(|path| Location::Path(path.into()))
+                .collect(),
+            Memory::new(usize::MAX),
+        )
+        .await
+    }
+
+    /// The same for anything that the session has an object store for.
+    pub async fn open_in(
+        state: &dyn Session,
+        locations: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Self> {
+        let pool = &state.runtime_env().memory_pool;
+        let limit = crate::host::memory_limit(pool.memory_limit());
+        Self::open_all(
+            locations
+                .into_iter()
+                .map(|location| Location::parse(state, location.as_ref()))
+                .collect::<Result<_>>()?,
+            Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit),
+        )
+        .await
+    }
+
+    async fn open_all(places: Vec<Location>, bank: Arc<Memory>) -> Result<Self> {
         let session = default_scandal_session();
-        let opening = tokio::task::spawn_blocking(move || {
-            let (files, root) = Files::open(paths, &session)?;
-            let plan = load_many(&root, &session, &files.objects, 8, |span| files.read(span))?;
-            Ok((Arc::new(files), Arc::clone(&*plan), session))
-        });
-        let (files, plan, session) = opening.await.map_err(|error| DataFusionError::External(Box::new(error)))?.map_err(to_df)?;
-        let schema = Arc::new(session.arrow().to_arrow_schema(plan.dtype()).map_err(to_df)?);
-        let columns = plan.is_dense().then(|| vec![OnceLock::new(); schema.fields().len()]);
+        let files = Files::open(places).await.map_err(to_df)?;
+        let root = files
+            .footer(0, &session)
+            .ok_or_else(|| DataFusionError::Execution("missing schema footer".into()))?;
+        let first = files.load(&root, &session, bank).await.map_err(to_df)?;
+        let directory = Arc::clone(&files);
+        let recipes = session.clone();
+        let plan = Directory::discover(Arc::clone(&first), files.len(), move |i| {
+            directory.footer(i, &recipes)
+        })
+        .map_err(to_df)?;
+        let schema = Arc::new(
+            session
+                .arrow()
+                .to_arrow_schema(plan.dtype())
+                .map_err(to_df)?,
+        );
+        let columns = plan
+            .is_dense()
+            .then(|| vec![OnceLock::new(); schema.fields().len()]);
         // Only a single file shares coordinates with the table. Publish
         // conversions already done for DataFusion, never force a new one.
         let zones: Arc<[_]> = if files.len() == 1 {
-            (0..schema.fields().len()).map(|_| OnceLock::<Cell<ZoneTable>>::new()).collect()
-        } else { Arc::from([]) };
-        let plan = if zones.is_empty() { plan } else {
-            let catalog = zones.clone();
-            let evidence = Evidence::Zones(Arc::new(move |path| {
-                let [field] = path else { return None };
-                catalog.get(field.0)?.get().cloned()
-            }));
-            let table = Plan::concat(plan.dtype().clone(), vec![plan]).map_err(to_df)?;
-            Arc::new(table.with_evidence(evidence))
+            (0..schema.fields().len())
+                .map(|_| OnceLock::<Cell<ZoneTable>>::new())
+                .collect()
+        } else {
+            Arc::from([])
         };
-        Ok(Self(Arc::new(Inner { files, plan, schema, session, columns, zones }), true, None))
+        let plan = if zones.is_empty() {
+            plan
+        } else {
+            let catalog = Arc::clone(&zones);
+            plan.with_catalog(move |i| catalog.get(i)?.get().cloned())
+                .map_err(to_df)?
+        };
+        Ok(Self(
+            Arc::new(Inner {
+                files,
+                plan,
+                schema,
+                session,
+                columns,
+                zones,
+            }),
+            true,
+        ))
     }
 
     /// Allow DataFusion to hand scalar output expressions to the scan.
-    pub fn with_projection_pushdown(mut self, enabled: bool) -> Self { self.1 = enabled; self }
+    pub fn with_projection_pushdown(mut self, enabled: bool) -> Self {
+        self.1 = enabled;
+        self
+    }
 
-    pub(crate) fn projection_pushdown(&self) -> bool { self.1 }
+    pub(crate) fn projection_pushdown(&self) -> bool {
+        self.1
+    }
 
-    /// The engine that runs the scans of this table, for comparing the two in one process. It goes
-    /// with the switch.
-    pub fn with_engine(mut self, engine: Engine) -> Self { self.2 = Some(engine); self }
-
-    pub(crate) fn engine(&self) -> Option<Engine> { self.2 }
-
-    pub fn files(&self) -> &Files { &self.0.files }
+    pub fn files(&self) -> &Files {
+        &self.0.files
+    }
 
     fn translate(&self, filter: &Expr) -> TranslatedFilter {
         // The optimizer asks with the name of the table on every column.
@@ -90,7 +145,11 @@ impl NextTable {
         let translated = translate_logical_expr(filter, &self.0.schema, &self.0.session);
         // The type that is scanned may differ from what the schema converts back to.
         match &translated {
-            TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p) if p.bind(self.0.plan.dtype()).is_err() => TranslatedFilter::Unsupported,
+            TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p)
+                if p.bind(self.0.plan.dtype()).is_err() =>
+            {
+                TranslatedFilter::Unsupported
+            }
             _ => translated,
         }
     }
@@ -98,11 +157,18 @@ impl NextTable {
 
 #[async_trait]
 impl TableProvider for NextTable {
-    fn schema(&self) -> SchemaRef { Arc::clone(&self.0.schema) }
-    fn table_type(&self) -> TableType { TableType::Base }
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.0.schema)
+    }
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
 
     /// Exact filters are evaluated here on every row. DataFusion evaluates the others again.
-    fn supports_filters_pushdown(&self, filters: &[&Expr]) -> Result<Vec<TableProviderFilterPushDown>> {
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> Result<Vec<TableProviderFilterPushDown>> {
         // A filter that can fail may rely on those before it, so all of them have to be here in full.
         let mut guarded = true;
         Ok(filters.iter().map(|filter| {
@@ -118,15 +184,36 @@ impl TableProvider for NextTable {
         }).collect())
     }
 
-    async fn scan(&self, state: &dyn Session, projection: Option<&[usize]>, filters: &[Expr], limit: Option<usize>) -> Result<Arc<dyn ExecutionPlan>> {
-        self.0.files.validate().map_err(to_df)?;
-        let translated: Vec<_> = filters.iter().map(|filter| self.translate(filter)).collect();
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.0.files.validate(None).await.map_err(to_df)?;
+        let translated: Vec<_> = filters
+            .iter()
+            .map(|filter| self.translate(filter))
+            .collect();
         // Rows that DataFusion still has to reject must not count.
         let limit = limit.filter(|_| translated.iter().all(TranslatedFilter::is_exact));
-        let filters: Vec<PushedPredicate> = translated.into_iter().filter_map(TranslatedFilter::into_predicate).collect();
-        let projection = projection.map_or_else(|| (0..self.0.schema.fields().len()).collect(), <[usize]>::to_vec);
-        let partitions = NextExec::useful_partitions(self.0.plan.rows(), state.config().target_partitions());
-        Ok(Arc::new(NextExec::try_new(self.clone(), projection, filters, limit, partitions)?))
+        let filters: Vec<PushedPredicate> = translated
+            .into_iter()
+            .filter_map(TranslatedFilter::into_predicate)
+            .collect();
+        let projection = projection.map_or_else(
+            || (0..self.0.schema.fields().len()).collect(),
+            <[usize]>::to_vec,
+        );
+        let partitions = state.config().target_partitions();
+        Ok(Arc::new(NextExec::try_new(
+            self.clone(),
+            projection,
+            filters,
+            limit,
+            partitions,
+        )?))
     }
 }
 

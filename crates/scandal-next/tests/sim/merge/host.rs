@@ -27,7 +27,9 @@ pub(super) struct Input<'a> {
 }
 
 impl Input<'_> {
-    pub fn head(&self) -> Option<Row> { self.batch.get(self.at).copied() }
+    pub fn head(&self) -> Option<Row> {
+        self.batch.get(self.at).copied()
+    }
 
     pub fn advance(&mut self) {
         self.at += 1;
@@ -37,15 +39,21 @@ impl Input<'_> {
         }
     }
 
-    pub fn missing(&self) -> bool { !self.done && self.batch.is_empty() }
+    pub fn missing(&self) -> bool {
+        !self.done && self.batch.is_empty()
+    }
 
     fn step(&mut self, ctx: &mut ExecutionCtx, now: u64, capacity: usize) -> Vec<Read> {
         while self.missing() {
-            match self.worker.step(|| now, capacity).unwrap() {
+            if capacity > 0
+                && let Some(read) = self.scan.next_read(now)
+            {
+                return vec![read];
+            }
+            match self.worker.step(|| now).unwrap() {
                 Progress::Continue => continue,
                 Progress::Idle => break,
                 Progress::Done => self.done = true,
-                Progress::Reads(reads) => return reads,
                 Progress::Output(batch) => {
                     let (n, cols) = batch_columns(&batch.array, &[ID, A], ctx);
                     let value = |f: usize, r: usize| int(cols[f][r].as_ref().unwrap());
@@ -80,29 +88,64 @@ impl Host {
         Self {
             session: session.clone(),
             workers: std::array::from_fn(|_| ExecutionCtx::new(session.clone())),
-            now: 0, device: Device::new(PROFILES[2]), budget, work: Work::default(),
+            now: 0,
+            device: Device::new(PROFILES[2]),
+            budget,
+            work: Work::default(),
         }
     }
 
     pub fn open<'a>(
-        &self, toy: &'a Toy, plan: Arc<Plan>, k: usize, floor: Option<Arc<AtomicI64>>,
+        &self,
+        toy: &'a Toy,
+        plan: Arc<Plan>,
+        k: usize,
+        floor: Option<Arc<AtomicI64>>,
     ) -> Input<'a> {
-        let hint = floor.map(|x| dynamic(
-            CompareOperator::Gte, move || Some(x.load(Relaxed).into()),
-            DType::Primitive(PType::I64, Nullability::NonNullable), true, field_expr(ID),
-        ));
+        let hint = floor.map(|x| {
+            dynamic(
+                CompareOperator::Gte,
+                move || Some(x.load(Relaxed).into()),
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+                true,
+                field_expr(ID),
+            )
+        });
         let hint = hint.map(|expr| expr.bind(plan.dtype()).unwrap());
-        let wanted = hint.map_or(Wanted::All, |expr| Wanted::Candidates(vec![Advice::new(expr).unwrap()]));
+        let wanted = hint.map_or(Wanted::All, |expr| {
+            Wanted::Candidates(vec![Advice::new(expr).unwrap()])
+        });
         let query = Query {
             rows: None,
-            filter: None, ordered: true, wanted,
-            emit: scandal_next::fields::Path::project(plan.dtype(), [ID, A].map(|f| path(f).as_slice().into()).into()).unwrap(),
+            filter: None,
+            ordered: true,
+            wanted,
+            emit: scandal_next::fields::Path::project(
+                plan.dtype(),
+                [ID, A].map(|f| path(f).as_slice().into()).into(),
+            )
+            .unwrap(),
         };
         let config = Config {
-            memory: self.budget / k, link: LinkEstimate::OBJECT_STORE, ..Config::new(self.session.clone())
+            objects: (0..toy.objects.len())
+                .map(|i| scandal_next::plan::Object {
+                    name: i.to_le_bytes().to_vec(),
+                    revision: vec![],
+                })
+                .collect(),
+            memory: self.budget / k,
+            link: LinkEstimate::OBJECT_STORE,
+            ..Config::new(self.session.clone())
         };
         let scan = Scan::open(plan, query, config).unwrap();
-        Input { toy, worker: scan.worker(), scan, batch: Box::default(), at: 0, done: false }
+        Input {
+            toy,
+            worker: scan.worker(),
+            scan,
+            batch: Box::default(),
+            at: 0,
+            done: false,
+        }
     }
 
     pub fn fill(&mut self, inputs: &mut [Input<'_>]) {
@@ -111,11 +154,14 @@ impl Host {
                 assert!(input.step(&mut self.workers[i % 2], self.now, 0).is_empty());
             }
             // Count backing rows even if just one remains, plus issued, unopened bytes.
-            let held: usize = inputs.iter().map(|x| {
-                size_of_val(&*x.batch) + x.scan.stats().unread_bytes
-            }).sum();
+            let held: usize = inputs
+                .iter()
+                .map(|x| size_of_val(&*x.batch) + x.scan.stats().bytes_in_flight)
+                .sum();
             self.work.peak = self.work.peak.max(held);
-            if !inputs.iter().any(Input::missing) { break }
+            if !inputs.iter().any(Input::missing) {
+                break;
+            }
 
             // Admit a whole queue at a time to avoid stranding two half-read heads.
             let mut wave = vec![];
@@ -138,7 +184,9 @@ impl Host {
             let mut flights = vec![];
             let mut bytes = 0;
             for i in wave {
-                if self.device.room() == 0 { break }
+                if self.device.room() == 0 {
+                    break;
+                }
                 for read in inputs[i].step(&mut self.workers[i % 2], self.now, self.device.room()) {
                     bytes += read.span().len as usize;
                     let first = self.device.start(self.now, None);

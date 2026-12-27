@@ -1,0 +1,394 @@
+//! Who reads, how many at a time, and what is left when a read or a runtime ends early.
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use datafusion::error::Result;
+use datafusion::physical_plan::ExecutionPlanProperties;
+use futures::FutureExt;
+use futures::stream::BoxStream;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::Semaphore;
+
+use super::*;
+
+/// An object store that answers when the test lets it.
+#[derive(Debug)]
+struct Gate {
+    inner: InMemory,
+    open: Semaphore,
+    live: AtomicUsize,
+    most: AtomicUsize,
+    asked: AtomicUsize,
+    fails: AtomicBool,
+}
+
+impl Gate {
+    fn free(&self) {
+        self.open.add_permits(1 << 20)
+    }
+}
+
+impl fmt::Display for Gate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("gate")
+    }
+}
+
+struct Live<'a>(&'a AtomicUsize);
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
+#[async_trait]
+impl ObjectStore for Gate {
+    async fn put_opts(
+        &self,
+        at: &Path,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(at, payload, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        at: &Path,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(at, options).await
+    }
+    async fn get_opts(&self, at: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        if options.head {
+            return self.inner.get_opts(at, options).await;
+        }
+        self.asked.fetch_add(1, SeqCst);
+        self.most
+            .fetch_max(self.live.fetch_add(1, SeqCst) + 1, SeqCst);
+        let _live = Live(&self.live);
+        self.open.acquire().await.unwrap().forget();
+        if self.fails.load(SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "gate",
+                source: "the disk is gone".into(),
+            });
+        }
+        self.inner.get_opts(at, options).await
+    }
+    fn delete_stream(
+        &self,
+        at: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(at)
+    }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+const ROWS: usize = 400_000;
+
+fn runtime() -> Runtime {
+    Builder::new_current_thread().enable_all().build().unwrap()
+}
+
+/// One plain column in eight row groups behind a gate that is open for as long as the table is.
+async fn gated(
+    partitions: usize,
+    concurrency: usize,
+) -> (Arc<Gate>, SessionContext, Arc<dyn ExecutionPlan>) {
+    gated_projection(partitions, concurrency, &["b"], "b").await
+}
+
+async fn gated_projection(
+    partitions: usize,
+    concurrency: usize,
+    columns: &[&str],
+    projection: &str,
+) -> (Arc<Gate>, SessionContext, Arc<dyn ExecutionPlan>) {
+    let values = Arc::new(Int64Array::from_iter_values(0..ROWS as i64)) as ArrayRef;
+    let batch =
+        RecordBatch::try_from_iter(columns.iter().map(|name| (*name, values.clone()))).unwrap();
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_offset_index_disabled(true)
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::None)
+        .set_max_row_group_row_count(Some(ROWS / 8))
+        .build();
+    let mut bytes = vec![];
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let gate = Arc::new(Gate {
+        inner: InMemory::new(),
+        open: Semaphore::new(1 << 20),
+        live: AtomicUsize::new(0),
+        most: AtomicUsize::new(0),
+        asked: AtomicUsize::new(0),
+        fails: AtomicBool::new(false),
+    });
+    gate.put(&"t.parquet".into(), bytes.into()).await.unwrap();
+    let config = SessionConfig::new()
+        .with_target_partitions(partitions)
+        .set_usize("datafusion.execution.meta_fetch_concurrency", concurrency);
+    let ctx = SessionContext::new_with_config(config);
+    ctx.register_object_store(&"gate://disk".try_into().unwrap(), gate.clone());
+    let table = NextTable::open_in(&ctx.state(), ["gate://disk/t.parquet"])
+        .await
+        .unwrap();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    let plan = ctx
+        .sql(&format!("SELECT {projection} FROM t"))
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    assert_eq!(plan.output_partitioning().partition_count(), partitions);
+    gate.open.forget_permits(usize::MAX);
+    gate.asked.store(0, SeqCst);
+    gate.most.store(0, SeqCst);
+    (gate, ctx, plan)
+}
+
+type Stream = datafusion::execution::SendableRecordBatchStream;
+
+async fn drain(stream: &mut Stream) -> Result<usize> {
+    let mut rows = 0;
+    while let Some(batch) = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("the stream hangs")
+    {
+        rows += batch?.num_rows()
+    }
+    Ok(rows)
+}
+
+/// Polls it until as many reads are under way as it wants, none of which ends.
+async fn begin(stream: &mut Stream, gate: &Gate) -> usize {
+    let mut last = 0;
+    for _ in 0..200 {
+        assert!(
+            stream.next().now_or_never().is_none(),
+            "no byte is there yet"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        last = gate.live.load(SeqCst);
+    }
+    last
+}
+
+#[test]
+fn metadata_fetch_concurrency_does_not_throttle_scan_reads() {
+    runtime().block_on(async {
+        // Two skipped columns between reads prevent coalescing.
+        let columns = ["a", "b", "c", "d", "e", "f", "g"];
+        let (gate, ctx, plan) = gated_projection(1, 1, &columns, "a, d, g").await;
+        let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
+        // The scan can request several columns immediately or measure
+        // one slow read first. The host must allow both schedules.
+        let initial = begin(&mut stream, &gate).await;
+        assert!(initial > 0);
+        let mut rows = 0;
+        if initial == 1 {
+            gate.open.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while gate.live.load(SeqCst) < 2 {
+                    if let Some(Some(batch)) = stream.next().now_or_never() {
+                        rows += batch.unwrap().num_rows();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("scan reads stayed serialized");
+        }
+        assert!(gate.live.load(SeqCst) > 1);
+        gate.free();
+        assert_eq!(rows + drain(&mut stream).await.unwrap(), ROWS);
+        assert_eq!(gate.live.load(SeqCst), 0);
+    });
+}
+
+#[test]
+fn one_partition_that_is_polled_ends_the_scan() {
+    runtime().block_on(async {
+        let (gate, ctx, plan) = gated(4, 4).await;
+        let mut streams: Vec<_> = (0..4)
+            .map(|p| plan.execute(p, ctx.task_ctx()).unwrap())
+            .collect();
+        // Every one begins, and all but one are never polled again.
+        for stream in &mut streams {
+            begin(stream, &gate).await;
+        }
+        gate.free();
+        assert_eq!(drain(&mut streams[2]).await.unwrap(), ROWS);
+    });
+}
+
+#[test]
+fn a_failed_read_fails_every_partition() {
+    runtime().block_on(async {
+        let (gate, ctx, plan) = gated(2, 4).await;
+        let mut streams = [0, 1].map(|p| plan.execute(p, ctx.task_ctx()).unwrap());
+        begin(&mut streams[0], &gate).await;
+        gate.fails.store(true, SeqCst);
+        gate.free();
+        for stream in &mut streams {
+            let error = drain(stream).await.unwrap_err().to_string();
+            assert!(error.contains("the disk is gone"), "{error}");
+        }
+    });
+}
+
+#[test]
+fn the_last_partition_to_leave_cancels_the_reads() {
+    runtime().block_on(async {
+        let (gate, ctx, plan) = gated(2, 4).await;
+        let mut streams = [0, 1].map(|p| plan.execute(p, ctx.task_ctx()).unwrap());
+        assert!(begin(&mut streams[0], &gate).await > 0);
+        let asked = gate.asked.load(SeqCst);
+        let [first, second] = streams;
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(
+            gate.live.load(SeqCst) > 0,
+            "the other partition waits for them"
+        );
+        drop(second);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(
+            (gate.live.load(SeqCst), gate.asked.load(SeqCst)),
+            (0, asked)
+        );
+    });
+}
+
+/// The reads go with their runtime and are done again on the one that polls next.
+#[test]
+fn a_scan_outlives_the_runtime_that_read_for_it() {
+    let (first, second) = (runtime(), runtime());
+    let (gate, _ctx, mut stream) = first.block_on(async {
+        let (gate, ctx, plan) = gated(1, 4).await;
+        let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
+        assert!(begin(&mut stream, &gate).await > 0);
+        (gate, ctx, stream)
+    });
+    first.shutdown_background();
+    assert_eq!(gate.live.load(SeqCst), 0);
+    gate.free();
+    assert_eq!(second.block_on(drain(&mut stream)).unwrap(), ROWS);
+}
+
+#[test]
+fn two_scans_of_a_file_do_not_wait_for_each_other() {
+    runtime().block_on(async {
+        let (gate, ctx, plan) = gated(1, 2).await;
+        let other = datafusion::physical_plan::execution_plan::reset_plan_states(Arc::clone(&plan))
+            .unwrap();
+        let mut streams = [plan, other].map(|plan| plan.execute(0, ctx.task_ctx()).unwrap());
+        for stream in &mut streams {
+            begin(stream, &gate).await;
+        }
+        let [kept, mut other] = streams;
+        gate.free();
+        // The first is not polled while the other runs to its end.
+        assert_eq!(drain(&mut other).await.unwrap(), ROWS);
+        drop(kept);
+    });
+}
+
+#[test]
+fn a_store_that_has_another_version_of_the_file_fails_the_scan() {
+    runtime().block_on(async {
+        let (gate, ctx, plan) = gated(1, 4).await;
+        gate.put(&"t.parquet".into(), vec![0u8; 10].into())
+            .await
+            .unwrap();
+        gate.free();
+        assert!(
+            drain(&mut plan.execute(0, ctx.task_ctx()).unwrap())
+                .await
+                .is_err()
+        );
+    });
+}
+
+#[tokio::test]
+async fn a_second_object_needs_no_head_until_the_scan_visits_it() {
+    let (gate, ctx, _) = gated(1, 1).await;
+    gate.free();
+    let table = NextTable::open_in(
+        &ctx.state(),
+        ["gate://disk/t.parquet", "gate://disk/later.parquet"],
+    )
+    .await
+    .unwrap();
+    assert!(table.files().bytes_total().is_none());
+    ctx.register_table("both_files", Arc::new(table.clone()))
+        .unwrap();
+    let bytes = gate
+        .inner
+        .get(&"t.parquet".into())
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    gate.put(&"later.parquet".into(), bytes.clone().into())
+        .await
+        .unwrap();
+    let plan = ctx
+        .sql("SELECT b FROM both_files")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    assert!(table.files().bytes_total().is_none());
+    let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        2 * ROWS
+    );
+    assert_eq!(table.files().bytes_total(), Some(2 * bytes.len() as u64));
+    gate.delete(&"later.parquet".into()).await.unwrap();
+    let error = ctx
+        .sql("SELECT b FROM both_files")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("later.parquet"), "{error}");
+}
+
+#[tokio::test]
+async fn a_late_partition_replaces_aborted_reads() {
+    let (gate, ctx, plan) = gated(2, 1).await;
+    let mut early = plan.execute(0, ctx.task_ctx()).unwrap();
+    assert!(begin(&mut early, &gate).await > 0);
+    drop(early);
+    gate.free();
+    let mut late = plan.execute(1, ctx.task_ctx()).unwrap();
+    assert_eq!(drain(&mut late).await.unwrap(), ROWS);
+}

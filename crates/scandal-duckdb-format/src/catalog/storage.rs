@@ -70,7 +70,10 @@ impl DuckDbRowGroupMeta {
     /// Where the committed deletes start, if the `RowGroup` has any.
     #[must_use]
     pub fn delete_root(&self) -> Option<MetaBlockPointer> {
-        self.delete_pointers.first().copied().filter(MetaBlockPointer::is_valid)
+        self.delete_pointers
+            .first()
+            .copied()
+            .filter(MetaBlockPointer::is_valid)
     }
 
     /// Committed deletes, as rows of this `RowGroup`.
@@ -302,7 +305,7 @@ mod tests {
     /// Before 1.5, `start` is a row of the table (`RowVersionManager::SetStart` in the DuckDB source).
     /// Later versions write a row of the group, or 0.
     #[test]
-    fn deletes_are_rows_of_the_group_whoever_wrote_them() {
+    fn deletes_are_rows_of_the_group_whoever_wrote_them() -> MetaResult<()> {
         const GROUP: u64 = 122_880;
         let deleted = |group_start: u64| {
             let mut raw = u64::MAX.to_le_bytes().to_vec(); // No further block.
@@ -319,11 +322,13 @@ mod tests {
             raw.resize(4088 * 64, 0);
             let store = MetadataBlockStore::new(4088);
             store.insert(5, Bytes::from(raw));
-            parse_row_version_deletes(&store, MetaBlockPointer::new(5, 0), GROUP).unwrap().to_runs_vec()
+            parse_row_version_deletes(&store, MetaBlockPointer::new(5, 0), GROUP)
+                .map(|rows| rows.to_runs_vec())
         };
         let want = vec![2048..4096, 6151..6152, 6153..6154];
-        assert_eq!(deleted(0), want);
-        assert_eq!(deleted(GROUP), want);
-        assert_eq!(deleted(2 * 2048), want, "a short group before this one");
+        assert_eq!(deleted(0)?, want);
+        assert_eq!(deleted(GROUP)?, want);
+        assert_eq!(deleted(2 * 2048)?, want, "a short group before this one");
+        Ok(())
     }
 }

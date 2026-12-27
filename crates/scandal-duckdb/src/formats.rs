@@ -64,18 +64,22 @@ impl ScandalFormat {
 
 impl ScandalFormat {
     pub(crate) fn next(self) -> TableScan {
-        let scan = TableScan::next(self.extension(), self.arguments().len(), move |input, object, len, size| {
-            Ok(match self {
-                Self::Vortex => scandal_next_vortex::open(object, len, input.session),
-                Self::Parquet => scandal_next_parquet::open(object, len, input.session),
-                Self::DuckDb => {
-                    for wal in scandal_next_duckdb::wal_paths(&input.paths[0]) {
-                        scandal_next_duckdb::ensure_checkpointed(&wal, size(&wal)?)?;
+        let scan = TableScan::next(
+            self.extension(),
+            self.arguments().len(),
+            move |input, object, len, size| {
+                Ok(match self {
+                    Self::Vortex => scandal_next_vortex::open(object, len, input.session),
+                    Self::Parquet => scandal_next_parquet::open(object, len, input.session),
+                    Self::DuckDb => {
+                        for wal in scandal_next_duckdb::wal_paths(&input.paths[0]) {
+                            scandal_next_duckdb::ensure_checkpointed(&wal, size(&wal)?)?;
+                        }
+                        scandal_next_duckdb::open(object, &input.args[0], input.session)
                     }
-                    scandal_next_duckdb::open(object, &input.args[0], input.session)
-                }
-            })
-        })
+                })
+            },
+        )
         .with_session(SESSION.clone())
         .with_file_replay();
         match self {

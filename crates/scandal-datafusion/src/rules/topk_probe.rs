@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::{ArrayRef as ArrowArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{Schema, SchemaRef, SortOptions};
-use async_trait::async_trait;
 use arrow_select::concat::concat_batches;
+use async_trait::async_trait;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result as DFResult};
@@ -22,7 +22,7 @@ use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr,
 };
-use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::{PhysicalOptimizerRule, filter_pushdown::FilterPushdown};
 use datafusion::physical_plan::execution_plan::{
     Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
 };
@@ -69,46 +69,86 @@ pub trait TopKSource: ExecutionPlan + Sized + 'static {
     fn topk_input(&self) -> Option<(&Self, Option<&ProjectionExec>)>;
     fn table_projection(&self) -> &[usize];
     fn dynamic_columns(&self) -> Vec<usize>;
+    /// Table columns already needed in the first pass.
+    fn required_columns(&self) -> Vec<usize> {
+        self.dynamic_columns()
+    }
+    /// Sources that know their block layout can price the second pass.
+    /// Otherwise use the configured fetch and projection limits.
+    fn worth_fetching(&self, _k: usize, _deferred: &[usize]) -> Option<bool> {
+        None
+    }
     fn narrow(&self, columns: Vec<usize>, hint: Option<(usize, SortOptions)>) -> DFResult<Self>;
     fn fetch_source(&self) -> Arc<Self>;
     fn reset_source(&self) -> Arc<Self>;
     fn file_count(&self) -> usize;
     /// Return the deferred columns in winner order.
-    async fn fetch_rows(&self, context: &TaskContext, columns: &[usize], rows: Vec<u64>,
-        counters: &HydrateMetrics) -> DFResult<RecordBatch>;
+    async fn fetch_rows(
+        &self,
+        context: Arc<TaskContext>,
+        columns: &[usize],
+        rows: Vec<u64>,
+        counters: &HydrateMetrics,
+    ) -> DFResult<RecordBatch>;
 }
 
 #[async_trait]
 impl TopKSource for ScandalExec {
     fn topk_input(&self) -> Option<(&Self, Option<&ProjectionExec>)> {
-        if self.limit().is_some() { return None }
+        if self.limit().is_some() {
+            return None;
+        }
         let (scan, projection) = match self.emit() {
             ScanEmit::Columns => (self, None),
             ScanEmit::Project(p) => (p.source_columns()?, Some(p.df_projection().as_ref())),
             _ => return None,
         };
-        (scan.table().is_reusable() && !scan.has_row_address()
+        (scan.table().is_reusable()
+            && !scan.has_row_address()
             && scan.table().plan().row_domain().exact_rows().is_some()
-            && !scan.is_lazy_files() && scan.nested_field_masks().is_none()
-            && scan.storage().num_files() > 0).then_some((scan, projection))
+            && !scan.is_lazy_files()
+            && scan.nested_field_masks().is_none()
+            && scan.storage().num_files() > 0)
+            .then_some((scan, projection))
     }
 
-    fn table_projection(&self) -> &[usize] { self.projection() }
+    fn table_projection(&self) -> &[usize] {
+        self.projection()
+    }
     fn dynamic_columns(&self) -> Vec<usize> {
-        extract_dynamic_field_ordinals(self.dynamic_filters(), self.projection(), self.table_schema())
-            .into_iter().map(|field| field.0).collect()
+        extract_dynamic_field_ordinals(
+            self.dynamic_filters(),
+            self.projection(),
+            self.table_schema(),
+        )
+        .into_iter()
+        .map(|field| field.0)
+        .collect()
     }
     fn narrow(&self, columns: Vec<usize>, hint: Option<(usize, SortOptions)>) -> DFResult<Self> {
         let scan = self.clone_with_projection_and_row_address(columns, true)?;
-        Ok(hint.and_then(|(slot, options)| TopKZoneOrderRule::hinted_scan(&scan, slot, options)).unwrap_or(scan))
+        Ok(hint
+            .and_then(|(slot, options)| TopKZoneOrderRule::hinted_scan(&scan, slot, options))
+            .unwrap_or(scan))
     }
-    fn fetch_source(&self) -> Arc<Self> { Arc::new(self.clone_clean_for_probe()) }
-    fn reset_source(&self) -> Arc<Self> { self.reset_scan() }
-    fn file_count(&self) -> usize { self.storage().num_files() }
+    fn fetch_source(&self) -> Arc<Self> {
+        Arc::new(self.clone_clean_for_probe())
+    }
+    fn reset_source(&self) -> Arc<Self> {
+        self.reset_scan()
+    }
+    fn file_count(&self) -> usize {
+        self.storage().num_files()
+    }
 
-    async fn fetch_rows(&self, context: &TaskContext, columns: &[usize], rows: Vec<u64>,
-        counters: &HydrateMetrics) -> DFResult<RecordBatch> {
-        hydrate_deferred_columns_via_random_probe(context, self, columns, rows, counters).await
+    async fn fetch_rows(
+        &self,
+        context: Arc<TaskContext>,
+        columns: &[usize],
+        rows: Vec<u64>,
+        counters: &HydrateMetrics,
+    ) -> DFResult<RecordBatch> {
+        hydrate_deferred_columns_via_random_probe(&context, self, columns, rows, counters).await
     }
 }
 
@@ -124,7 +164,11 @@ pub struct TopKRule<S> {
 
 impl<S> Clone for TopKRule<S> {
     fn clone(&self) -> Self {
-        Self { source: PhantomData, max_fetch: self.max_fetch, min_payload_cols: self.min_payload_cols }
+        Self {
+            source: PhantomData,
+            max_fetch: self.max_fetch,
+            min_payload_cols: self.min_payload_cols,
+        }
     }
 }
 
@@ -135,8 +179,7 @@ impl<S> Default for TopKRule<S> {
 }
 
 impl<S> TopKRule<S> {
-    /// Creates a [`TopKLateMaterializeProbeRule`] with default thresholds (`max_fetch = 1024`,
-    /// `min_payload_cols = 4`).
+    /// Default limits apply to sources without a cost estimate.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -146,14 +189,14 @@ impl<S> TopKRule<S> {
         }
     }
 
-    /// Overrides the maximum `LIMIT k` (`fetch`) eligible for two-phase probe hydration.
+    /// Overrides the fallback maximum fetch.
     #[must_use]
     pub const fn with_max_fetch(mut self, max_fetch: usize) -> Self {
         self.max_fetch = max_fetch;
         self
     }
 
-    /// Overrides the minimum number of deferred payload columns required to trigger rewriting.
+    /// Overrides the fallback minimum number of deferred columns.
     #[must_use]
     pub const fn with_min_payload_cols(mut self, min_payload_cols: usize) -> Self {
         self.min_payload_cols = min_payload_cols;
@@ -165,12 +208,13 @@ impl<S: TopKSource> PhysicalOptimizerRule for TopKRule<S> {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let max_k = self.max_fetch;
         let min_payload = self.min_payload_cols;
         let transformed = plan.transform_down(|node| {
-            if let Some(rewritten) = try_rewrite_topk_probe::<S>(&node, max_k, min_payload)? {
+            if let Some(rewritten) = try_rewrite_topk_probe::<S>(&node, max_k, min_payload, config)?
+            {
                 return Ok(Transformed::yes(rewritten));
             }
             Ok(Transformed::no(node))
@@ -462,7 +506,9 @@ impl<S: TopKSource> ExecutionPlan for ScandalProbeHydrateExec<S> {
 
             let rows: Vec<u64> = row_idxs.values().to_vec();
 
-            let hydrated = probe_source.fetch_rows(&context, &deferred_table_cols, rows, &counters).await?;
+            let hydrated = probe_source
+                .fetch_rows(context, &deferred_table_cols, rows, &counters)
+                .await?;
 
             if hydrated.num_rows() != num_rows {
                 return Err(DataFusionError::Internal(format!(
@@ -634,6 +680,7 @@ fn try_rewrite_topk_probe<S: TopKSource>(
     node: &Arc<dyn ExecutionPlan>,
     max_fetch: usize,
     min_payload_cols: usize,
+    config: &ConfigOptions,
 ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
     let Some(input) = SortedInput::<S>::recognize(node) else {
         return Ok(None);
@@ -645,7 +692,7 @@ fn try_rewrite_topk_probe<S: TopKSource>(
     let Some(k) = eff_fetch else {
         return Ok(None);
     };
-    if k == 0 || k > max_fetch {
+    if k == 0 {
         return Ok(None);
     }
 
@@ -730,7 +777,7 @@ fn try_rewrite_topk_probe<S: TopKSource>(
             kept_table_cols.push(tbl_col);
         }
     }
-    for fid in scandal.dynamic_columns() {
+    for fid in scandal.required_columns() {
         if !kept_table_cols.contains(&fid) {
             kept_table_cols.push(fid);
         }
@@ -744,7 +791,11 @@ fn try_rewrite_topk_probe<S: TopKSource>(
     }
     deferred_table_cols.sort_unstable();
 
-    if deferred_table_cols.len() < min_payload_cols {
+    if deferred_table_cols.is_empty()
+        || !scandal
+            .worth_fetching(k, &deferred_table_cols)
+            .unwrap_or(k <= max_fetch && deferred_table_cols.len() >= min_payload_cols)
+    {
         return Ok(None);
     }
 
@@ -758,7 +809,8 @@ fn try_rewrite_topk_probe<S: TopKSource>(
     }
 
     let primary_sort = &sort_exprs_in_scan_slots[0];
-    let hint = (primary_sort.expr.as_ref() as &dyn Any).downcast_ref::<Column>()
+    let hint = (primary_sort.expr.as_ref() as &dyn Any)
+        .downcast_ref::<Column>()
         .and_then(|key| old_slot_to_narrow.get(&key.index()))
         .map(|&slot| (slot, primary_sort.options));
     let narrow_scandal = scandal.narrow(kept_table_cols.clone(), hint)?;
@@ -821,6 +873,9 @@ fn try_rewrite_topk_probe<S: TopKSource>(
             )
         };
 
+    // The replacement sort owns a new heap. Push its live bound through
+    // the remapped input before hydration hides that subtree.
+    let narrow_topk = FilterPushdown::new_post_optimization().optimize(narrow_topk, config)?;
     let row_idx_col_idx = kept_table_cols.len();
     let clean_probe_source = scandal.fetch_source();
 

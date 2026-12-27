@@ -2,7 +2,9 @@
 
 use vortex_array::aggregate_fn::combined::Combined;
 use vortex_array::aggregate_fn::fns::mean::Mean;
+#[cfg(test)]
 use vortex_array::aggregate_fn::fns::sum::Sum;
+#[cfg(test)]
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::expr::BoundExpression;
@@ -45,10 +47,7 @@ impl AggRequest {
     ) -> bool {
         // Mean combines Sum and Count, dividing only after both have merged.
         // SumV2 additionally tracks emptiness and overflow.
-        if !(self.func().is::<Sum>()
-            || self.func().is::<SumV2>()
-            || self.func().is::<Combined<Mean>>())
-        {
+        if !(self.is_checked_sum() || self.func().is::<Combined<Mean>>()) {
             return false;
         }
         let Some(input) = self.input() else {

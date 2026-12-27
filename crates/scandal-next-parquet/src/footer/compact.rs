@@ -14,15 +14,21 @@ pub(super) const LIST: u8 = 9;
 pub(super) const STRUCT: u8 = 12;
 
 impl<'a> Compact<'a> {
-    fn byte(&mut self) -> Option<u8> { self.0.split_off_first().copied() }
+    fn byte(&mut self) -> Option<u8> {
+        self.0.split_off_first().copied()
+    }
 
     fn unsigned(&mut self) -> Option<u64> {
         let mut value = 0;
         for shift in (0..64).step_by(7) {
             let byte = self.byte()?;
-            if shift == 63 && byte > 1 { return None }
+            if shift == 63 && byte > 1 {
+                return None;
+            }
             value |= u64::from(byte & 127) << shift;
-            if byte < 128 { return Some(value) }
+            if byte < 128 {
+                return Some(value);
+            }
         }
         None
     }
@@ -39,10 +45,18 @@ impl<'a> Compact<'a> {
 
     pub fn field(&mut self, prev: &mut i16) -> Option<Option<(i16, u8)>> {
         let header = self.byte()?;
-        if header == 0 { return Some(None) }
+        if header == 0 {
+            return Some(None);
+        }
         let delta = header >> 4;
-        let id = if delta == 0 { self.int()?.try_into().ok()? } else { prev.checked_add(delta.into())? };
-        if id <= *prev { return None }
+        let id = if delta == 0 {
+            self.int()?.try_into().ok()?
+        } else {
+            prev.checked_add(delta.into())?
+        };
+        if id <= *prev {
+            return None;
+        }
         *prev = id;
         Some(Some((id, header & 15)))
     }
@@ -61,24 +75,41 @@ impl<'a> Compact<'a> {
         (ty == kind).then_some(0..n)
     }
 
-    pub fn skip(&mut self, ty: u8) -> Option<()> { self.skip_nested(ty, 32) }
+    pub fn skip(&mut self, ty: u8) -> Option<()> {
+        self.skip_nested(ty, 32)
+    }
 
     fn skip_nested(&mut self, ty: u8, depth: usize) -> Option<()> {
         let next = depth.checked_sub(1)?;
         match ty {
             TRUE | FALSE => {}
-            3 => { self.byte()?; }
-            I16..=I64 => { self.unsigned()?; }
-            7 => { self.0.split_off(..8)?; }
-            BINARY => { self.bytes()?; }
+            3 => {
+                self.byte()?;
+            }
+            I16..=I64 => {
+                self.unsigned()?;
+            }
+            7 => {
+                self.0.split_off(..8)?;
+            }
+            BINARY => {
+                self.bytes()?;
+            }
             LIST => {
                 let (elem, n) = self.list_header()?;
-                if elem == TRUE || elem == FALSE { self.0.split_off(..n)?; }
-                else { for _ in 0..n { self.skip_nested(elem, next)? } }
+                if elem == TRUE || elem == FALSE {
+                    self.0.split_off(..n)?;
+                } else {
+                    for _ in 0..n {
+                        self.skip_nested(elem, next)?
+                    }
+                }
             }
             STRUCT => {
                 let mut id = 0;
-                while let Some((_, ty)) = self.field(&mut id)? { self.skip_nested(ty, next)? }
+                while let Some((_, ty)) = self.field(&mut id)? {
+                    self.skip_nested(ty, next)?
+                }
             }
             _ => return None,
         }

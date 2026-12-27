@@ -16,6 +16,17 @@ pub(crate) mod float_extremum;
 pub(crate) mod float_sum;
 pub mod gallop;
 pub mod group_by;
+
+/// Cold CPU prices for the planner and partial aggregation. The host
+/// consumes each exported field and performs one table probe per row.
+pub mod cost {
+    pub const FIELD_NS: f64 = 3.;
+    pub const GATHER_NS: f64 = 2.;
+
+    pub fn host_row_ns(fields: usize) -> f64 {
+        FIELD_NS * (fields + 1) as f64
+    }
+}
 pub use crate::scan::agg::AccumulatorSet;
 pub(crate) mod integer;
 pub mod key_runs;
@@ -31,11 +42,11 @@ pub(crate) mod partitions;
 pub(crate) mod prefix;
 pub mod probe;
 pub mod project;
-pub mod unnest;
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub mod row_key;
 pub mod row_set;
 mod sorted_array;
+pub mod unnest;
 pub use sorted_array::{ParsedProbeKeys, ProbeAccess, ProbeBounds, SegmentProbe};
 pub(crate) mod split_advice;
 pub(crate) mod zone_set;

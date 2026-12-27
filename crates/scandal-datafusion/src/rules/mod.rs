@@ -22,9 +22,9 @@ mod fetch;
 pub mod nested_projection;
 #[cfg(feature = "probe")]
 pub mod probe;
+mod projection;
 pub mod runtime_bloom;
 mod sorted_input;
-mod projection;
 pub use projection::ScalarInputs;
 pub mod topk_probe;
 pub mod topk_zone_order;
@@ -162,7 +162,9 @@ impl ScandalOptimizerRules {
         if self.enable_aggregate_pushdown {
             out.push(Arc::new(AggregatePushdownRule::new()));
         }
-        out.push(Arc::new(ScalarInputs(|plan| plan.is::<crate::ScandalExec>())));
+        out.push(Arc::new(ScalarInputs(|plan| {
+            plan.is::<crate::ScandalExec>()
+        })));
         out
     }
 

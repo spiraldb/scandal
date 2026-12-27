@@ -10,6 +10,7 @@ mod overflow;
 mod stats;
 mod table;
 mod validity;
+mod zstd;
 
 pub use scandal_duckdb_format::{ensure_checkpointed, wal_paths};
 pub use table::open;

@@ -13,18 +13,24 @@ use crate::table::Table;
 /// The rows of a table.
 pub(crate) fn plan(table: Arc<Table>) -> VortexResult<Arc<Plan>> {
     let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
-    for (ordinal, group) in table.meta.row_groups.iter().enumerate().filter(|(_, group)| group.tuple_count > 0) {
+    for (ordinal, group) in table
+        .meta
+        .row_groups
+        .iter()
+        .enumerate()
+        .filter(|(_, group)| group.tuple_count > 0)
+    {
         rows += group.tuple_count;
         row_ends.push(rows);
         groups.push(ordinal);
     }
     let dtype = table.meta.struct_dtype.clone();
-    let catalog = table.clone();
+    let catalog = Arc::clone(&table);
     let evidence = Evidence::Zones(Arc::new(move |path| {
         let [field] = path else { return None };
         stats::catalog(&catalog, field.0, rows).map(Cell::ready)
     }));
-    let owner = table.clone();
+    let owner = Arc::clone(&table);
     let groups = move |group| row_group(&owner, groups[group]).map(Arc::new);
     let plan = Plan::lazy(dtype, row_ends.into(), groups)?.with_evidence(evidence);
     Ok(Arc::new(table.blocks.holding(plan)))
@@ -32,11 +38,15 @@ pub(crate) fn plan(table: Arc<Table>) -> VortexResult<Arc<Plan>> {
 
 fn row_group(table: &Arc<Table>, ordinal: usize) -> VortexResult<Plan> {
     let meta = &table.meta.row_groups[ordinal];
+    let delete_bytes = usize::try_from(meta.tuple_count.div_ceil(8))?;
     let read = move |table: &Table, store: &_| {
         let group = &table.meta.row_groups[ordinal];
-        Ok((group.read_deletes(store)?, group.tuple_count.div_ceil(8) as usize))
+        Ok((group.read_deletes(store)?, delete_bytes))
     };
-    let deletes = meta.delete_root().map(|root| table.metadata(root, read)).transpose()?;
+    let deletes = meta
+        .delete_root()
+        .map(|root| table.metadata(root, read))
+        .transpose()?;
     let owner = Arc::clone(table);
     let fields = Children::new(move |field| column(&owner, ordinal, field).map(Arc::new));
     let group = Plan::group(meta.tuple_count, table.meta.struct_dtype.clone(), fields)?;
@@ -50,11 +60,16 @@ fn row_group(table: &Arc<Table>, ordinal: usize) -> VortexResult<Plan> {
 fn column(table: &Arc<Table>, ordinal: usize, column: usize) -> VortexResult<Plan<false>> {
     let group = &table.meta.row_groups[ordinal];
     let rows = group.tuple_count;
-    let start = *group.column_pointers.get(column).ok_or_else(|| vortex_err!("DuckDB row group {ordinal} has no column {column}"))?;
+    let start = *group
+        .column_pointers
+        .get(column)
+        .ok_or_else(|| vortex_err!("DuckDB row group {ordinal} has no column {column}"))?;
     let segments = table.metadata(start, move |table, store| {
         let segments = table.meta.parse_column_segments(store, ordinal, column)?;
-        let segments = segments.ok_or_else(|| vortex_err!("DuckDB column segments are cached elsewhere"))?;
-        let weight = (segments.data.len() + segments.validity.len()) * size_of::<DuckDbSegmentDesc>();
+        let segments =
+            segments.ok_or_else(|| vortex_err!("DuckDB column segments are cached elsewhere"))?;
+        let weight =
+            (segments.data.len() + segments.validity.len()) * size_of::<DuckDbSegmentDesc>();
         Ok((segments, weight))
     })?;
     let owner = Arc::clone(table);
@@ -72,5 +87,7 @@ fn column(table: &Arc<Table>, ordinal: usize, column: usize) -> VortexResult<Pla
         Ok(Step::Ready(Arc::new(plan), weight))
     });
     let dtype = table.meta.columns[column].vortex_dtype.clone();
-    Ok(Plan::unopened(rows, dtype, refine).holding(&segments).with_evidence(Evidence::zones(zones)))
+    Ok(Plan::unopened(rows, dtype, refine)
+        .holding(&segments)
+        .with_evidence(Evidence::zones(zones)))
 }

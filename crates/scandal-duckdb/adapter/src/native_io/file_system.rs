@@ -6,6 +6,8 @@
 use crate::scan_v3::is_remote_path;
 use crate::table_scan::{FooterBinding, FooterVersion, cacheable_local_version};
 use std::collections::VecDeque;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -18,7 +20,7 @@ use scandal::io::{ObjectId, ObjectIdentity, ObjectRevision};
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::BufferAllocatorRef;
 use vortex::error::VortexResult;
-use vortex::error::vortex_bail;
+use vortex::error::{vortex_bail, vortex_err};
 use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -29,9 +31,6 @@ use super::read_with;
 use crate::DuckDbAllocator;
 use crate::cpp;
 use crate::duckdb::check_vx_error;
-
-#[path = "../device.rs"]
-pub(crate) mod device;
 
 /// The most exclusive non-local handles a query keeps open between reads.
 const MAX_IDLE_FILES: usize = 2048;
@@ -77,13 +76,6 @@ pub(crate) struct LocalFileIdentity {
     pub(crate) mtime_us: i64,
     pub(crate) dev: u64,
     pub(crate) ino: u64,
-}
-
-impl LocalFileIdentity {
-    /// As the device compares it with the file that it opens by name.
-    pub(crate) fn revision(&self) -> Vec<u8> {
-        [self.dev.to_le_bytes(), self.ino.to_le_bytes(), self.len.to_le_bytes(), self.mtime_us.to_le_bytes()].concat()
-    }
 }
 
 #[derive(Default)]
@@ -164,32 +156,6 @@ impl DuckDbFileSystem {
         drop(removed);
     }
 
-    /// Size and footer reads must refer to the same open object.
-    pub(crate) fn open_file(&self, id: ObjectId, path: &str) -> VortexResult<u64> {
-        let file = FsFile::open(self.client_context.0, path)?;
-        let len = file.size()?;
-        match SharedLocalFsFile::try_from_fs_file(file) {
-            Ok(shared) => drop(self.insert_local_shared(id, shared)),
-            Err(file) => self.give_back_exclusive(id, file),
-        }
-        Ok(len)
-    }
-
-    pub(crate) fn sidecar_size(&self, path: &str) -> VortexResult<u64> {
-        let mut error = ptr::null_mut();
-        let mut size = 0;
-        // SAFETY: bind holds the context and the path throughout this call.
-        let state = unsafe {
-            cpp::duckdb_vx_sidecar_size(self.client_context.0, path.as_ptr().cast(), path.len(),
-                &raw mut size, &raw mut error)
-        };
-        unsafe { check_vx_error(error) }?;
-        if state != cpp::duckdb_state::DuckDBSuccess {
-            vortex_bail!("DuckDB could not check {path}");
-        }
-        Ok(size)
-    }
-
     fn take_idle_exclusive(&self, object_id: ObjectId) -> Option<FsFile> {
         let mut idle = self.idle.lock();
         let file = idle.by_id.get_mut(&object_id).and_then(Vec::pop)?;
@@ -243,14 +209,14 @@ impl DuckDbFileSystem {
         validate: Option<&str>,
     ) -> VortexResult<Option<(ObjectRevision, u64)>> {
         let file = match validate {
-            Some(path) => FsFile::open(self.client_context.0, path)?,
+            Some(path) => FsFile::open_path(self.client_context.0, path)?,
             None => match self.take_idle_exclusive(id) {
                 Some(opened) => opened,
                 None => return Ok(None),
             },
         };
         let version = file
-            .version()?
+            .revision()?
             .map(|revision| file.size().map(|len| (revision, len)))
             .transpose()?;
         self.give_back_exclusive(id, file);
@@ -273,15 +239,16 @@ impl DuckDbFileSystem {
             .find(|(object, _)| *object == id)
             .map(|(_, f)| Arc::clone(f));
         if let Some(file) = local {
-            let revision = file.local_stats()?.map(|stats| stats.revision()).unwrap_or_default();
-            return Ok(Some(SnapshotReader::Pinned(Arc::new(HandleReader {
-                file,
-                allocator: self.local_allocator.clone(),
-                identity: identity.clone(),
-            }), revision)));
+            return Ok(Some(SnapshotReader::Pinned(
+                Arc::new(HandleReader {
+                    file,
+                    allocator: self.local_allocator.clone(),
+                    identity: identity.clone(),
+                }),
+            )));
         }
         if let Some(file) = self.take_idle_exclusive(id) {
-            if let Some(revision) = file.version()? {
+            if let Some(revision) = file.revision()? {
                 let size = file.size()?;
                 self.give_back_exclusive(id, file);
                 return Ok(Some(SnapshotReader::Version(
@@ -334,7 +301,7 @@ impl DuckDbFileSystem {
         let Some(path) = validate else {
             return Ok(None);
         };
-        let opened = FsFile::open(self.client_context.0, path)?;
+        let opened = FsFile::open_path(self.client_context.0, path)?;
         match SharedLocalFsFile::try_from_fs_file(opened) {
             Ok(shared) => {
                 let handle = self.insert_local_shared(id, shared);
@@ -353,7 +320,7 @@ impl DuckDbFileSystem {
         shared: &SharedLocalFsFile,
         read: ByteRead,
     ) -> VortexResult<PhysicalReadResult> {
-        let result = shared.read_at(&self.local_allocator, read);
+        let result = shared.0.local_read(&self.local_allocator, read);
         if result.is_err() {
             self.evict_local_on_err(object_id, shared as *const SharedLocalFsFile);
         }
@@ -367,7 +334,7 @@ impl DuckDbFileSystem {
         read: ByteRead,
     ) -> VortexResult<PhysicalReadResult> {
         // Keep initialized storage for third-party filesystems, which return no byte count.
-        let result = file.read(&self.session, read);
+        let result = file.read_bytes(&self.session, read);
         if result.is_ok() {
             self.give_back_exclusive(object_id, file);
         }
@@ -381,6 +348,18 @@ impl ObjectReader for DuckDbFileSystem {
         object_id: ObjectId,
         identity: &ObjectIdentity,
         read: ByteRead,
+    ) -> VortexResult<PhysicalReadResult> {
+        self.read_checked(object_id, identity, read, self.expected.as_ref().map(|(id, v, n)| (id, v, *n)))
+    }
+}
+
+impl DuckDbFileSystem {
+    fn read_checked(
+        &self,
+        object_id: ObjectId,
+        identity: &ObjectIdentity,
+        read: ByteRead,
+        expected: Option<(&ObjectIdentity, &ObjectRevision, u64)>,
     ) -> VortexResult<PhysicalReadResult> {
         // OpenFile and positional Read take no revision precondition. A
         // handle's optional version tag cannot pin reads across reopens.
@@ -396,17 +375,17 @@ impl ObjectReader for DuckDbFileSystem {
             return self.read_exclusive(object_id, file, read);
         }
 
-        let opened = FsFile::open(self.client_context.0, &identity.location)?;
-        if let Some((expected_identity, revision, size)) = &self.expected
+        let opened = FsFile::open_path(self.client_context.0, &identity.location)?;
+        if let Some((expected_identity, revision, size)) = expected
             && identity == expected_identity
-            && (opened.version()?.as_ref() != Some(revision) || opened.size()? != *size)
+            && (opened.revision()?.as_ref() != Some(revision) || opened.size()? != size)
         {
-            vortex_bail!("object changed since DuckDB bound its statistics");
+            vortex_bail!("object changed since DuckDB bound its statistics: {}", identity.location);
         }
         if let Some(footers) = self.footers.get() {
             let version = if is_remote_path(&identity.location) {
                 opened
-                    .version()?
+                    .revision()?
                     .map(|rev| opened.size().map(|len| FooterVersion::Remote(rev, len)))
                     .transpose()?
             } else {
@@ -432,30 +411,109 @@ unsafe impl Send for ClientContextPtr {}
 // SAFETY: see `Send`.
 unsafe impl Sync for ClientContextPtr {}
 
+impl ClientContextPtr {
+    pub(crate) fn sidecar_size(&self, path: &str) -> VortexResult<u64> {
+        let mut error = ptr::null_mut();
+        let mut size = 0;
+        // SAFETY: DuckDB holds the context and the path throughout this call.
+        let state = unsafe {
+            cpp::duckdb_vx_sidecar_size(
+                self.0,
+                path.as_ptr().cast(),
+                path.len(),
+                &raw mut size,
+                &raw mut error,
+            )
+        };
+        unsafe { check_vx_error(error) }?;
+        if state != cpp::duckdb_state::DuckDBSuccess {
+            vortex_bail!("DuckDB could not check {path}");
+        }
+        Ok(size)
+    }
+}
+
 /// A `LocalFileSystem` `FsFile` proven by C++ (`duckdb_vx_fs_is_local_parallel_safe`) to be a
 /// concrete, uncompressed, on-disk handle opened with `FILE_FLAGS_PARALLEL_ACCESS`, whose
 /// positional `Read(buffer, nr_bytes, location)` (`pread` / `OVERLAPPED`) and `GetFileSize()` are
 /// stateless and safe to invoke concurrently across threads.
 struct SharedLocalFsFile(FsFile);
 
+/// The cache, footer recipe and reads all use this same observation.
+/// No descriptor is kept for an idle local file.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Snapshot(FooterVersion, Option<(i64, i64)>);
+
+impl Snapshot {
+    pub(crate) fn open(context: &ClientContextPtr, path: &str) -> VortexResult<(FsFile, Self)> {
+        let file = FsFile::open_path(context.0, path)?;
+        let snapshot = Self::observe(&file, path)?;
+        #[cfg(unix)]
+        if let FooterVersion::Local(meta) = &snapshot.0 {
+            let id = file.local_stats()?.ok_or_else(|| vortex_err!("no stable identity for {path}"))?;
+            if (meta.dev, meta.ino) != (id.dev, id.ino) {
+                vortex_bail!("file changed while opening {path}")
+            }
+        }
+        Ok((file, snapshot))
+    }
+
+    pub(crate) fn observe(file: &FsFile, path: &str) -> VortexResult<Self> {
+        if !file.is_local_parallel_safe() {
+            let version = file.revision()?.ok_or_else(|| vortex_err!("no stable version for {path}"))?;
+            return Ok(Self(FooterVersion::Remote(version, file.size()?), None));
+        }
+        #[cfg(unix)]
+        return Self::at_path(path);
+        #[cfg(not(unix))]
+        Ok(Self(FooterVersion::Local(file.local_stats()?
+            .ok_or_else(|| vortex_err!("no stable identity for {path}"))?), None))
+    }
+
+    pub(crate) fn check_local(_context: &ClientContextPtr, path: &str) -> VortexResult<Self> {
+        #[cfg(unix)]
+        return Self::at_path(path);
+        #[cfg(not(unix))]
+        Ok(Self::open(_context, path)?.1)
+    }
+
+    #[cfg(unix)]
+    fn at_path(path: &str) -> VortexResult<Self> {
+        // DuckDB identifies the opened inode but Stats lacks ctime.
+        // Once matched, the held descriptor keeps that same inode.
+        let meta = std::fs::metadata(path).map_err(|e| vortex_err!("{path}: {e}"))?;
+        let version = LocalFileIdentity {
+            len: meta.len(),
+            mtime_us: meta.mtime().saturating_mul(1_000_000).saturating_add(meta.mtime_nsec() / 1000),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        Ok(Self(FooterVersion::Local(version), Some((meta.ctime(), meta.ctime_nsec()))))
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        match &self.0 {
+            FooterVersion::Local(id) => id.len,
+            FooterVersion::Remote(_, len) => *len,
+        }
+    }
+
+    pub(crate) fn cacheable(&self) -> bool {
+        match &self.0 {
+            FooterVersion::Local(id) => cacheable_local_version(*id).is_some(),
+            FooterVersion::Remote(..) => true,
+        }
+    }
+
+    pub(crate) fn local(&self) -> bool { matches!(self.0, FooterVersion::Local(_)) }
+}
+
 pub(crate) enum SnapshotReader {
-    /// The handle of the bind, and its file as a device knows it.
-    Pinned(Arc<dyn ObjectReader>, Vec<u8>),
+    Pinned(Arc<HandleReader>),
     Version(VortexSession, ObjectIdentity, ObjectRevision, u64),
 }
 
 impl SnapshotReader {
-    /// What a device that opens the file by name must find: the state of a local file, or the
-    /// tag of an object. Empty if the bind saw neither, and the device keeps to its first handle.
-    pub(crate) fn revision(&self) -> Vec<u8> {
-        match self {
-            Self::Pinned(_, revision) => revision.clone(),
-            Self::Version(_, _, revision, _) => {
-                revision.validators().and_then(|v| v.etag()).unwrap_or_default().as_bytes().to_vec()
-            }
-        }
-    }
-
     /// # Safety
     /// The execution's client context must outlive the returned reader.
     pub(crate) unsafe fn for_execution(
@@ -463,7 +521,7 @@ impl SnapshotReader {
         context: cpp::duckdb_client_context,
     ) -> Arc<dyn ObjectReader> {
         match self {
-            Self::Pinned(reader, _) => Arc::clone(reader),
+            Self::Pinned(reader) => Arc::<HandleReader>::clone(reader),
             Self::Version(session, identity, revision, size) => {
                 // SAFETY: the caller guarantees the execution context lifetime.
                 let mut reader = unsafe { DuckDbFileSystem::new(context, session.clone()) };
@@ -474,7 +532,7 @@ impl SnapshotReader {
     }
 }
 
-struct HandleReader {
+pub(crate) struct HandleReader {
     file: Arc<SharedLocalFsFile>,
     allocator: BufferAllocatorRef,
     identity: ObjectIdentity,
@@ -490,26 +548,36 @@ impl ObjectReader for HandleReader {
         if identity != &self.identity {
             vortex_bail!("bound reader cannot serve another object");
         }
-        self.file.read_at(&self.allocator, read)
+        self.file.0.local_read(&self.allocator, read)
     }
 }
 
-impl SharedLocalFsFile {
-    fn read_at(
+impl FsFile {
+    pub(crate) fn range(
+        &self, session: &VortexSession, allocator: &BufferAllocatorRef, read: ByteRead,
+    ) -> VortexResult<PhysicalReadResult> {
+        if self.is_local_parallel_safe() {
+            self.local_read(allocator, read)
+        } else {
+            self.read_bytes(session, read)
+        }
+    }
+
+    fn local_read(
         &self,
         allocator: &BufferAllocatorRef,
         read: ByteRead,
     ) -> VortexResult<PhysicalReadResult> {
         read_resolved(
             read,
-            || self.0.size(),
+            || self.size(),
             |offset, len, alignment| {
                 let mut buffer = allocator.with_capacity_aligned::<u8>(len, alignment);
                 let dst = &mut buffer.spare_capacity_mut()[..len];
                 // SAFETY: SharedLocalFsFile guarantees exact local positional reads.
                 // Publish the writable bytes only after DuckDB confirms success.
                 unsafe {
-                    self.0.read_at(dst.as_mut_ptr().cast(), len, offset)?;
+                    self.read_at(dst.as_mut_ptr().cast(), len, offset)?;
                     buffer.set_len(len);
                 }
                 Ok(buffer)
@@ -517,6 +585,9 @@ impl SharedLocalFsFile {
         )
     }
 
+}
+
+impl SharedLocalFsFile {
     fn try_from_fs_file(file: FsFile) -> Result<Self, FsFile> {
         if file.is_local_parallel_safe() {
             Ok(Self(file))
@@ -538,13 +609,13 @@ impl SharedLocalFsFile {
 unsafe impl Sync for SharedLocalFsFile {}
 
 /// A file open through DuckDB's file system. Closed on drop.
-struct FsFile(cpp::duckdb_vx_fs_file);
+pub(crate) struct FsFile(cpp::duckdb_vx_fs_file);
 
 // SAFETY: a DuckDB file handle may move between threads; it is used by one thread at a time.
 unsafe impl Send for FsFile {}
 
 impl FsFile {
-    fn read(&self, session: &VortexSession, read: ByteRead) -> VortexResult<PhysicalReadResult> {
+    fn read_bytes(&self, session: &VortexSession, read: ByteRead) -> VortexResult<PhysicalReadResult> {
         read_with(
             session,
             read,
@@ -554,7 +625,7 @@ impl FsFile {
         )
     }
 
-    fn open(client_context: cpp::duckdb_client_context, location: &str) -> VortexResult<Self> {
+    fn open_path(client_context: cpp::duckdb_client_context, location: &str) -> VortexResult<Self> {
         let mut error: cpp::duckdb_vx_error = ptr::null_mut();
         let file = unsafe {
             cpp::duckdb_vx_fs_open(
@@ -606,7 +677,7 @@ impl FsFile {
         }))
     }
 
-    fn version(&self) -> VortexResult<Option<ObjectRevision>> {
+    fn revision(&self) -> VortexResult<Option<ObjectRevision>> {
         let mut error = ptr::null_mut();
         let mut tag = ptr::null();
         let mut len = 0;
@@ -645,7 +716,9 @@ impl FsFile {
         // SAFETY: the handle is live and the caller provides the destination.
         if cfg!(any(test, feature = "_test-harness")) {
             NATIVE_IO_STATS.file_reads.fetch_add(1, Ordering::Relaxed);
-            NATIVE_IO_STATS.file_bytes.fetch_add(len as u64, Ordering::Relaxed);
+            NATIVE_IO_STATS
+                .file_bytes
+                .fetch_add(len as u64, Ordering::Relaxed);
         }
         let state = unsafe {
             cpp::duckdb_vx_fs_read(

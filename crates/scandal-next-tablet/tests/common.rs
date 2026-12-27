@@ -1,15 +1,23 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_possible_truncation,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 //! A tablet writer and a serial in-memory host that counts reads.
 
 use std::sync::Arc;
 
 use scandal::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::fields::Path;
+use scandal_next::scan::Config;
 use scandal_next::scan::{LinkEstimate, Progress, Query, Scan, Wanted};
-use scandal_next_format::File;
 use scandal_next_tablet::{MAGIC, plan, schema};
+use vortex_array::ExecutionCtx;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::ExecutionCtx;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_expr::Expression;
@@ -32,24 +40,31 @@ pub enum Cell {
 
 impl Row {
     pub fn cells(&self, fields: &[usize]) -> Vec<Cell> {
-        fields.iter().map(|f| match f {
-            0 => Cell::I(self.id),
-            1 => Cell::S(self.city.clone()),
-            2 => Cell::F(self.price),
-            _ => Cell::L(self.tags.clone()),
-        }).collect()
+        fields
+            .iter()
+            .map(|f| match f {
+                0 => Cell::I(self.id),
+                1 => Cell::S(self.city.clone()),
+                2 => Cell::F(self.price),
+                _ => Cell::L(self.tags.clone()),
+            })
+            .collect()
     }
 }
 
 pub const CITY_PAGE: usize = 100;
 pub const PRICE_PAGE: usize = 64;
 
-fn put64(out: &mut Vec<u8>, v: u64) { out.extend(v.to_le_bytes()); }
+fn put64(out: &mut Vec<u8>, v: u64) {
+    out.extend(v.to_le_bytes());
+}
 
 fn bitmap(bits: impl Iterator<Item = bool>) -> Vec<u8> {
     let mut out = vec![];
     for (i, b) in bits.enumerate() {
-        if i % 8 == 0 { out.push(0); }
+        if i % 8 == 0 {
+            out.push(0);
+        }
         *out.last_mut().unwrap() |= (b as u8) << (i % 8);
     }
     out
@@ -59,7 +74,11 @@ fn bitmap(bits: impl Iterator<Item = bool>) -> Vec<u8> {
 pub fn write(groups: &[Vec<Row>], deletes: &[Option<Vec<bool>>]) -> Vec<u8> {
     let mut out = vec![];
     let mut footer = vec![];
-    let live: Vec<_> = groups.iter().enumerate().filter(|(_, g)| !g.is_empty()).collect();
+    let live: Vec<_> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| !g.is_empty())
+        .collect();
     footer.extend((live.len() as u32).to_le_bytes());
     for (gi, rows) in live {
         let put = |out: &mut Vec<u8>, bytes: &[u8]| -> (u64, u64) {
@@ -73,13 +92,28 @@ pub fn write(groups: &[Vec<Row>], deletes: &[Option<Vec<bool>>]) -> Vec<u8> {
         let mut dict: Vec<String> = rows.iter().filter_map(|r| r.city.clone()).collect();
         dict.sort();
         dict.dedup();
-        if dict.is_empty() { dict.push(String::new()); }
+        if dict.is_empty() {
+            dict.push(String::new());
+        }
         let mut d = (dict.len() as u32).to_le_bytes().to_vec();
-        for s in &dict { d.extend((s.len() as u32).to_le_bytes()); d.extend(s.as_bytes()); }
+        for s in &dict {
+            d.extend((s.len() as u32).to_le_bytes());
+            d.extend(s.as_bytes());
+        }
         let dict_r = put(&mut out, &d);
-        let codes: Vec<u16> = rows.iter().map(|r| r.city.as_ref().map_or(0, |c| dict.binary_search(c).unwrap() as u16)).collect();
+        let codes: Vec<u16> = rows
+            .iter()
+            .map(|r| {
+                r.city
+                    .as_ref()
+                    .map_or(0, |c| dict.binary_search(c).unwrap() as u16)
+            })
+            .collect();
         let (mut cbytes, mut cix) = (vec![], vec![]);
-        for page in codes.chunks(CITY_PAGE).scan(0u64, |n, p| { *n += p.len() as u64; Some((*n, p)) }) {
+        for page in codes.chunks(CITY_PAGE).scan(0u64, |n, p| {
+            *n += p.len() as u64;
+            Some((*n, p))
+        }) {
             cbytes.extend(page.1.iter().flat_map(|c| c.to_le_bytes()));
             put64(&mut cix, page.0);
             put64(&mut cix, cbytes.len() as u64);
@@ -105,21 +139,43 @@ pub fn write(groups: &[Vec<Row>], deletes: &[Option<Vec<bool>>]) -> Vec<u8> {
         let price_r = put(&mut out, &pbytes);
         let pix_r = put(&mut out, &pix);
         let mut offsets = vec![0u32];
-        for r in rows { offsets.push(offsets.last().unwrap() + r.tags.len() as u32); }
-        let off_r = put(&mut out, &offsets.iter().flat_map(|o| o.to_le_bytes()).collect::<Vec<_>>());
-        let elems: Vec<u8> = rows.iter().flat_map(|r| r.tags.iter().flat_map(|t| t.to_le_bytes())).collect();
+        for r in rows {
+            offsets.push(offsets.last().unwrap() + r.tags.len() as u32);
+        }
+        let off_r = put(
+            &mut out,
+            &offsets
+                .iter()
+                .flat_map(|o| o.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let elems: Vec<u8> = rows
+            .iter()
+            .flat_map(|r| r.tags.iter().flat_map(|t| t.to_le_bytes()))
+            .collect();
         let el_r = put(&mut out, &elems);
         let del_r = match deletes.get(gi).and_then(|d| d.as_ref()) {
             Some(d) => put(&mut out, &bitmap(d.iter().copied())),
             None => (out.len() as u64, 0),
         };
         put64(&mut footer, rows.len() as u64);
-        for (a, b) in [id_r] { put64(&mut footer, a); put64(&mut footer, b); }
+        {
+            let (a, b) = id_r;
+            put64(&mut footer, a);
+            put64(&mut footer, b);
+        }
         put64(&mut footer, rows.iter().map(|r| r.id).min().unwrap() as u64);
         put64(&mut footer, rows.iter().map(|r| r.id).max().unwrap() as u64);
-        for (a, b) in [dict_r] { put64(&mut footer, a); put64(&mut footer, b); }
+        {
+            let (a, b) = dict_r;
+            put64(&mut footer, a);
+            put64(&mut footer, b);
+        }
         put64(&mut footer, dict.len() as u64);
-        for (a, b) in [codes_r, cix_r, present_r, price_r, pix_r, off_r, el_r] { put64(&mut footer, a); put64(&mut footer, b); }
+        for (a, b) in [codes_r, cix_r, present_r, price_r, pix_r, off_r, el_r] {
+            put64(&mut footer, a);
+            put64(&mut footer, b);
+        }
         put64(&mut footer, rows.iter().map(|r| r.tags.len() as u64).sum());
         put64(&mut footer, del_r.0);
         put64(&mut footer, del_r.1);
@@ -143,7 +199,12 @@ pub fn run(data: &[u8], filter: Option<Expression>, fields: &[usize]) -> VortexR
     run_on(data, filter, fields, LinkEstimate::LOCAL_DISK)
 }
 
-pub fn run_on(data: &[u8], filter: Option<Expression>, fields: &[usize], link: LinkEstimate) -> VortexResult<Outcome> {
+pub fn run_on(
+    data: &[u8],
+    filter: Option<Expression>,
+    fields: &[usize],
+    link: LinkEstimate,
+) -> VortexResult<Outcome> {
     scan(data, filter, Some(fields), link)
 }
 
@@ -152,44 +213,68 @@ pub fn count(data: &[u8]) -> VortexResult<(u64, u64)> {
     Ok((out.count, out.bytes))
 }
 
-fn scan(data: &[u8], filter: Option<Expression>, fields: Option<&[usize]>, link: LinkEstimate) -> VortexResult<Outcome> {
-    let file = File { object: 0, len: data.len() as u64 };
+fn scan(
+    data: &[u8],
+    filter: Option<Expression>,
+    fields: Option<&[usize]>,
+    link: LinkEstimate,
+) -> VortexResult<Outcome> {
     let schema = schema();
     let query = Query {
-        rows: None, ordered: true, wanted: Wanted::All,
+        rows: None,
+        ordered: true,
+        wanted: Wanted::All,
         filter: filter.map(|f| f.bind(&schema)).transpose()?,
         emit: match fields {
-            Some(fields) => Path::project(&schema, fields.iter().map(|f| FieldOrdinal(*f as _).into()).collect())?,
+            Some(fields) => Path::project(
+                &schema,
+                fields
+                    .iter()
+                    .map(|f| FieldOrdinal(*f as _).into())
+                    .collect(),
+            )?,
             None => Emit::scalar_aggregate(vec![AggRequest::row_count()]),
         },
     };
     let session = scandal::session::new_scan_session();
-    let mut config = File::config(session.clone(), &[(file, b"tablet", b"v1")])?;
+    let mut config = Config::new(session.clone());
     config.link = link;
-    let scan = Scan::open(Arc::new(plan(file)?), query, config)?;
+    let scan = Scan::open(Arc::new(plan(0, data.len() as u64)?), query, config)?;
     let mut ctx = ExecutionCtx::new(session);
-    if std::env::var_os("TABLET_TRACE").is_some() { println!("-- query"); }
+    if std::env::var_os("TABLET_TRACE").is_some() {
+        println!("-- query");
+    }
     let mut spans = vec![];
     let mut count = 0;
     let (mut rows, mut reads, mut bytes) = (vec![], 0, 0);
+    let mut worker = scan.worker();
     loop {
-        match scan.worker().step(|| 0, 1)? {
-            Progress::Reads(rs) => for read in rs {
-                let span = read.span();
-                let start = span.offset as usize;
-                if std::env::var_os("TABLET_TRACE").is_some() { println!("  read {}..{} ({})", span.offset, span.offset + span.len as u64, span.len); }
-                spans.push(start..start + span.len as usize);
-                reads += 1;
-                bytes += span.len as u64;
-                read.complete(0, Ok(ByteBuffer::copy_from(&data[start..start + span.len as usize])));
-            },
+        match worker.step(|| 0)? {
+            Progress::Idle => {
+                while let Some(read) = scan.next_read(0) {
+                    let s = read.span();
+                    let span = s.offset as usize..s.offset as usize + s.len as usize;
+                    if std::env::var_os("TABLET_TRACE").is_some() {
+                        println!("  read {span:?} ({})", span.len());
+                    }
+                    reads += 1;
+                    bytes += span.len() as u64;
+                    read.complete(0, Ok(ByteBuffer::copy_from(&data[span.clone()])));
+                    spans.push(span);
+                }
+            }
             Progress::Output(batch) => {
                 let array = batch.array.execute::<StructArray>(&mut ctx)?;
                 for r in 0..array.len() {
                     let Some(fields) = fields else {
-                        let n = array.unmasked_field(0).execute_scalar(r, &mut ctx)?.as_primitive().as_::<u64>().unwrap();
+                        let n = array
+                            .unmasked_field(0)
+                            .execute_scalar(r, &mut ctx)?
+                            .as_primitive()
+                            .as_::<u64>()
+                            .unwrap();
                         count += n;
-                        continue
+                        continue;
                     };
                     let mut row = vec![];
                     for (k, f) in fields.iter().enumerate() {
@@ -198,16 +283,28 @@ fn scan(data: &[u8], filter: Option<Expression>, fields: Option<&[usize]>, link:
                             0 => Cell::I(s.as_primitive().as_::<i64>().unwrap()),
                             1 => Cell::S(s.as_utf8().value().map(|v| v.to_string())),
                             2 => Cell::F(s.as_primitive().as_::<f64>().unwrap()),
-                            _ => Cell::L(s.as_list().elements().unwrap().iter().map(|e| e.as_primitive().as_::<i32>().unwrap()).collect()),
+                            _ => Cell::L(
+                                s.as_list()
+                                    .elements()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|e| e.as_primitive().as_::<i32>().unwrap())
+                                    .collect(),
+                            ),
                         });
                     }
                     rows.push(row);
                 }
             }
             Progress::Continue => {}
-            Progress::Idle => panic!("idle with no reads"),
             Progress::Done => break,
         }
     }
-    Ok(Outcome { rows, count, reads, bytes, spans })
+    Ok(Outcome {
+        rows,
+        count,
+        reads,
+        bytes,
+        spans,
+    })
 }

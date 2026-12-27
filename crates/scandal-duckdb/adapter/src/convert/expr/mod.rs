@@ -13,6 +13,7 @@ pub use self::functions::try_from_projection_expression;
 use self::functions::can_push_cast;
 use self::functions::try_from_bound_function;
 
+use scandal::compile::membership::in_list_of;
 use tracing::debug;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
@@ -27,7 +28,6 @@ use vortex::expr::and;
 use vortex::expr::and_collect;
 use vortex::expr::cast;
 use vortex::expr::col;
-use vortex::expr::in_list_of_with_mode;
 use vortex::expr::is_not_null;
 use vortex::expr::is_null;
 use vortex::expr::lit;
@@ -99,14 +99,19 @@ pub fn try_from_grouped_expression(
 ) -> VortexResult<Option<Expression>> {
     if let Some([condition, yes, no]) = value.single_case() {
         // Restrict branches to values that can safely be evaluated eagerly.
-        if ![yes, no].iter().all(|e| matches!(e.as_class(), Some(BoundColumnRef(_) | BoundConstant(_)))) {
+        if ![yes, no]
+            .iter()
+            .all(|e| matches!(e.as_class(), Some(BoundColumnRef(_) | BoundConstant(_))))
+        {
             return Ok(None);
         }
         let (Some(test), Some(a), Some(b)) = (
             try_from_grouped_expression(condition, fields)?,
             try_from_grouped_expression(yes, fields)?,
             try_from_grouped_expression(no, fields)?,
-        ) else { return Ok(None) };
+        ) else {
+            return Ok(None);
+        };
         return Ok(Some(vortex::expr::case_when(test, a, b)));
     }
     try_from_expression_inner(
@@ -230,7 +235,11 @@ fn try_from_expression_inner(
         }
         BoundColumnRef(col_ref) => {
             let name = col_ref.name.as_ref();
-            if name == "file_row_number" && !ctx.fields.is_some_and(|fields| fields.iter().any(|field| field.name == name)) {
+            if name == "file_row_number"
+                && !ctx
+                    .fields
+                    .is_some_and(|fields| fields.iter().any(|field| field.name == name))
+            {
                 return Ok(Some(row_idx()));
             }
 
@@ -422,7 +431,7 @@ fn try_from_compare_in(
     };
     let element_dtype = list_elements[0].dtype().clone();
     let mode = compare_mode(&element_dtype);
-    let expr = in_list_of_with_mode(element, element_dtype, list_elements, mode)?;
+    let expr = in_list_of(element, element_dtype, list_elements, mode)?;
     Ok(Some(if not_in { not(expr) } else { expr }))
 }
 

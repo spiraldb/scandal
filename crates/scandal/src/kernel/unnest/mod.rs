@@ -25,21 +25,37 @@ use crate::compile::{CompiledConjunct, CompiledUnnest, ScanProgram, apply_bound_
 use crate::kernel::project::apply_bound_with_row_idx;
 use crate::plan::{ListSelection, RowSet};
 pub(crate) use filter::materialize_filter_preserving_encodings;
-pub(crate) use offsets::{ParentListEntry, UnnestFinalPlan, UnnestOffsetsPlan, UnnestResume, build_unnest_final_plan};
+pub(crate) use offsets::{
+    ParentListEntry, UnnestFinalPlan, UnnestOffsetsPlan, UnnestResume, build_unnest_final_plan,
+};
 
 /// The shipped engine additionally has a row-id base and a dictionary cache.
 pub(crate) trait Evaluation {
     fn program(&self) -> &ScanProgram;
     fn row_indices(&self, start: u64, rows: &RowSet) -> VortexResult<ArrayRef>;
-    fn project(&self, expr: &BoundExpression, input: &ArrayRef, ids: Option<&ArrayRef>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+    fn project(
+        &self,
+        expr: &BoundExpression,
+        input: &ArrayRef,
+        ids: Option<&ArrayRef>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef>;
 }
 
 impl Evaluation for ScanProgram {
-    fn program(&self) -> &ScanProgram { self }
+    fn program(&self) -> &ScanProgram {
+        self
+    }
     fn row_indices(&self, start: u64, rows: &RowSet) -> VortexResult<ArrayRef> {
         Ok(rows.row_ids(start, Validity::NonNullable)?.into_array())
     }
-    fn project(&self, expr: &BoundExpression, input: &ArrayRef, ids: Option<&ArrayRef>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn project(
+        &self,
+        expr: &BoundExpression,
+        input: &ArrayRef,
+        ids: Option<&ArrayRef>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         match ids {
             Some(ids) => apply_bound_with_row_idx(expr, input, ids),
             None => input.clone().apply_bound(expr),
@@ -49,8 +65,15 @@ impl Evaluation for ScanProgram {
 
 impl ScanProgram {
     /// Expand a batch whose rows are packed in the order of their parent addresses.
-    pub fn unnest_decoded(&self, decoded: ArrayRef, rows: &RowSet, ctx: &mut ExecutionCtx) -> VortexResult<Option<ArrayRef>> {
-        if rows.len() != decoded.len() as u64 { vortex_bail!("UNNEST parent count mismatch") }
+    pub fn unnest_decoded(
+        &self,
+        decoded: ArrayRef,
+        rows: &RowSet,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if rows.len() != decoded.len() as u64 {
+            vortex_bail!("UNNEST parent count mismatch")
+        }
         execute_unnest_on_decoded_batch(decoded, rows, 0, self, ctx)
     }
 }
@@ -313,4 +336,3 @@ fn extract_list_array_and_ancestor_validity(
     }
     Ok((cur, valid_bits))
 }
-

@@ -1,20 +1,45 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_possible_truncation,
+        clippy::clone_on_ref_ptr,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::tests_outside_test_module,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 mod common;
 
+use scandal_next::gather::Gather;
+use scandal_next::plan::Directory;
+use std::sync::Arc;
+use std::task::Poll;
 
-use arrow_array::{Array, Int32Array, Int64Array, StructArray};
-use arrow_schema::{DataType, Field};
+use apache_avro::{Schema as AvroSchema, Writer, types::Value as AvroValue};
+use arrow_array::{
+    Array, ArrayRef as ArrowRef, Decimal128Array, Float32Array, Int32Array, Int64Array,
+    RecordBatch, StringArray, StructArray,
+};
+use arrow_schema::{DataType, Field, Schema};
+use parquet::arrow::ArrowWriter;
+use parquet::file::metadata::{ParquetMetaDataReader, ParquetMetaDataWriter};
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::plan::FieldOrdinal;
 use scandal::session::new_scan_session;
+use scandal_next::plan::Plan;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
-use scandal_next::seam::core::serial::Serial;
-use scandal_next::seam::core::{Name, Span};
-use scandal_next::seam::{Bytes, Engine, Lattice};
+use scandal_next_iceberg::metadata::{SnapshotSelector, TableMetadata};
 use serde_json::json;
+use vortex_array::dtype::{DecimalDType, Nullability};
+use vortex_array::scalar::{DecimalValue, Scalar};
+use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
 use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_err};
-use vortex_expr::{Expression, col, eq, gt, is_not_null, lit, lt, not};
+use vortex_error::VortexResult;
+use vortex_expr::{Expression, col, compare_with_mode, eq, gt, is_not_null, lit, lt, not};
 
 use common::{Row, Table};
 
@@ -23,10 +48,19 @@ struct ResultSet {
     rows: Vec<Row>,
     count: usize,
     reads: Vec<Vec<usize>>,
+    peak: usize,
     bytes: u64,
 }
 
 fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResult<ResultSet> {
+    drive(table, filter, project, false)
+}
+fn drive(
+    table: &Table,
+    filter: Option<Expression>,
+    project: bool,
+    work: bool,
+) -> VortexResult<ResultSet> {
     let session = new_scan_session();
     let plan = table.plan(&session)?;
     let schema = session.arrow().to_arrow_schema(plan.dtype())?;
@@ -35,31 +69,60 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
     let query = Query {
         rows: None,
         filter,
-        emit: scandal_next::fields::Path::project(plan.dtype(), (0..if project { 4 } else { 0 }).map(|i| FieldOrdinal(i).into()).collect())?,
-        ordered: true, wanted: Wanted::All,
+        emit: scandal_next::fields::Path::project(
+            plan.dtype(),
+            (0..if project {
+                4
+            } else if work {
+                1
+            } else {
+                0
+            })
+                .map(|i| FieldOrdinal(i).into())
+                .collect(),
+        )?,
+        ordered: true,
+        wanted: Wanted::All,
     };
     let config = Config {
-        memory: 1 << 20, link: LinkEstimate::OBJECT_STORE, ..Config::new(session.clone())
+        memory: if work { 64 << 20 } else { 1 << 20 },
+        link: LinkEstimate::OBJECT_STORE,
+
+        ..Config::new(session.clone())
     };
     let scan = Scan::open(plan, query, config)?;
     let (mut worker, _other) = (scan.worker(), scan.worker());
     // One step can issue just part of a wave. Complete the whole wave in reverse.
     let mut pending = Vec::new();
     let mut ctx = session.create_execution_ctx();
-    let mut out = ResultSet { reads: vec![vec![]; table.objects.len()], ..Default::default() };
+    let mut out = ResultSet {
+        reads: vec![vec![]; table.objects.len()],
+        ..Default::default()
+    };
     let mut wave = 0;
     loop {
-        match worker.step(|| 0, 1024 - pending.len())? {
+        let action = worker.step(|| 0)?;
+        if pending.len() < 1024
+            && matches!(action, Progress::Continue | Progress::Idle)
+            && let Some(read) = scan.next_read(0)
+        {
+            pending.push(read);
+            continue;
+        }
+        match action {
             Progress::Output(batch) => {
                 out.count += batch.array.len();
-                if project { rows(batch.array, &target, &mut ctx, &mut out.rows)?; }
+                if project {
+                    rows(batch.array, &target, &mut ctx, &mut out.rows)?;
+                }
             }
             Progress::Continue => {}
             Progress::Done => {
                 assert_eq!(out.bytes, scan.stats().bytes_read);
+                out.peak = scan.stats().peak_bytes;
                 return Ok(out);
             }
-            Progress::Reads(reads) => pending.extend(reads),
+
             Progress::Idle => {
                 assert!(!pending.is_empty());
                 for read in pending.drain(..).rev() {
@@ -77,20 +140,43 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
     }
 }
 
-fn rows(batch: vortex_array::ArrayRef, target: &Field, ctx: &mut ExecutionCtx, out: &mut Vec<Row>) -> VortexResult<()> {
+fn rows(
+    batch: vortex_array::ArrayRef,
+    target: &Field,
+    ctx: &mut ExecutionCtx,
+    out: &mut Vec<Row>,
+) -> VortexResult<()> {
     let array = batch.execute_arrow(Some(target), ctx)?;
     let rows = array.as_any().downcast_ref::<StructArray>().unwrap();
-    let int = |i| rows.column(i).as_any().downcast_ref::<Int32Array>().unwrap();
-    let x = rows.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    let int = |i| {
+        rows.column(i)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+    };
+    let x = rows
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
     for i in 0..rows.len() {
-        out.push((x.value(i), int(1).is_valid(i).then(|| int(1).value(i)), int(2).value(i), int(3).value(i)));
+        out.push((
+            x.value(i),
+            int(1).is_valid(i).then(|| int(1).value(i)),
+            int(2).value(i),
+            int(3).value(i),
+        ));
     }
     Ok(())
 }
 
-/// The snapshot on the serial runner of the seam, which is given no object: every file is read
+/// The snapshot through the scan, which is given no object: every file is read
 /// by the name that the plan lists it under. The rows, their number, and the reads of each file.
-fn by_name(table: &Table, filter: Option<Expression>, project: bool) -> VortexResult<(Vec<Row>, usize, Vec<usize>)> {
+fn by_name(
+    table: &Table,
+    filter: Option<Expression>,
+    project: bool,
+) -> VortexResult<(Vec<Row>, usize, Vec<usize>)> {
     let session = new_scan_session();
     let plan = table.plan(&session)?;
     let schema = session.arrow().to_arrow_schema(plan.dtype())?;
@@ -98,23 +184,33 @@ fn by_name(table: &Table, filter: Option<Expression>, project: bool) -> VortexRe
     let query = Query {
         rows: None,
         filter: filter.map(|expr| expr.bind(plan.dtype())).transpose()?,
-        emit: scandal_next::fields::Path::project(plan.dtype(), (0..if project { 4 } else { 0 }).map(|i| FieldOrdinal(i).into()).collect())?,
-        ordered: true, wanted: Wanted::All,
+        emit: scandal_next::fields::Path::project(
+            plan.dtype(),
+            (0..if project { 4 } else { 0 })
+                .map(|i| FieldOrdinal(i).into())
+                .collect(),
+        )?,
+        ordered: true,
+        wanted: Wanted::All,
     };
-    let frontier = Lattice::new(b"snapshot", plan, query, session.clone())?;
     let mut reads = vec![0; table.objects.len()];
-    let mut fetch = |name: Name<'_>, span: &Span| {
-        let id: usize = std::str::from_utf8(name.object).unwrap().parse().unwrap();
+    let answer = image::scan(plan, query, &session, Default::default(), |name, span| {
+        let id: usize = std::str::from_utf8(name.name.as_slice())
+            .unwrap()
+            .parse()
+            .unwrap();
         reads[id] += 1;
-        Ok(Bytes(ByteBuffer::copy_from(&table.objects[id][span.bytes.start as usize..span.bytes.end as usize])))
-    };
-    let outcome = Serial::<Engine> { fetch: &mut fetch, pick: None, clock: &|| 0 }.run(&frontier).map_err(|broken| vortex_err!("{broken:?}"))?;
+        Ok(ByteBuffer::copy_from(
+            &table.objects[id][span.start as usize..span.end as usize],
+        ))
+    })?;
     let (mut out, mut count, mut ctx) = (vec![], 0, session.create_execution_ctx());
-    for batch in outcome.batches {
-        let batch = batch.map_err(|failure| vortex_err!("{failure:?}"))?;
-        let array = batch.value.downcast_ref::<vortex_array::ArrayRef>().unwrap().clone();
+    for batch in answer.batches {
+        let array = batch.array;
         count += array.len();
-        if project { rows(array, &target, &mut ctx, &mut out)?; }
+        if project {
+            rows(array, &target, &mut ctx, &mut out)?;
+        }
     }
     Ok((out, count, reads))
 }
@@ -123,14 +219,26 @@ fn by_name(table: &Table, filter: Option<Expression>, project: bool) -> VortexRe
 fn shared_positions_and_empty_projection() -> VortexResult<()> {
     let mut table = Table::default();
     for part in [1, 1, 2] {
-        table.data(&(0..12).map(|x| (x, None, 13, part)).collect::<Vec<_>>(), 2, false, false, false);
+        table.data(
+            &(0..12).map(|x| (x, None, 13, part)).collect::<Vec<_>>(),
+            2,
+            false,
+            false,
+            false,
+        );
     }
     let shared = table.positions(1, None, &[(0, 1), (0, 2), (1, 11)]);
     let excluded = table.vector(2, 2, &[0, 10]);
     let out = scan(&table, Some(eq(col("part"), lit(1_i32))), false)?;
     let session = new_scan_session();
-    let (states, reads) = lattice::reduce(table.plan(&session)?, &session, &table.objects, |i| i.to_string().into_bytes(),
-        vec![AggRequest::row_count()], Some(eq(col("part"), lit(1_i32))));
+    let (states, reads) = image::reduce(
+        table.plan(&session)?,
+        &session,
+        &table.objects,
+        |i| i.to_string().into_bytes(),
+        vec![AggRequest::row_count()],
+        Some(eq(col("part"), lit(1_i32))),
+    );
     assert_eq!(states[0], 21u64.into());
     assert_eq!(reads[shared], 1);
     assert_eq!((reads[2], reads[excluded]), (0, 0));
@@ -166,7 +274,12 @@ fn invalid_delete_is_required_only_for_surviving_files() -> VortexResult<()> {
     table.objects[dv][12] ^= 1;
     let skipped = scan(&table, Some(lt(col("x"), lit(3_i64))), true)?;
     assert_eq!(skipped.bytes, 0);
-    assert!(scan(&table, None, false).unwrap_err().to_string().contains("CRC"));
+    assert!(
+        scan(&table, None, false)
+            .unwrap_err()
+            .to_string()
+            .contains("CRC")
+    );
     Ok(())
 }
 
@@ -178,11 +291,19 @@ fn overlapping_positions_are_a_union_and_out_of_bounds_fails() -> VortexResult<(
     table.positions(2, Some(0), &[(0, 0), (0, 3), (0, 7)]);
     table.positions(2, Some(0), &[(0, 3), (0, 4), (0, 15)]);
     let out = scan(&table, None, true)?;
-    let live: Vec<_> = rows.into_iter().filter(|r| ![0, 3, 4, 7, 15].contains(&r.0)).collect();
+    let live: Vec<_> = rows
+        .into_iter()
+        .filter(|r| ![0, 3, 4, 7, 15].contains(&r.0))
+        .collect();
     assert_eq!(out.rows, live);
     assert_eq!((out.reads[1].len(), out.reads[2].len()), (1, 1));
     table.positions(2, Some(0), &[(0, 16)]);
-    assert!(scan(&table, None, false).unwrap_err().to_string().contains("outside"));
+    assert!(
+        scan(&table, None, false)
+            .unwrap_err()
+            .to_string()
+            .contains("outside")
+    );
     Ok(())
 }
 
@@ -194,11 +315,19 @@ fn many_groups_beyond_the_tail() -> VortexResult<()> {
     let positions = (0..40_000).step_by(3).collect::<Vec<_>>();
     table.vector(0, 1, &positions);
     let out = scan(&table, Some(gt(col("x"), lit(513_i64))), true)?;
-    let live: Vec<_> = rows.into_iter().filter(|r| r.0 > 513 && r.0 % 3 != 0).collect();
+    let live: Vec<_> = rows
+        .into_iter()
+        .filter(|r| r.0 > 513 && r.0 % 3 != 0)
+        .collect();
     assert_eq!(out.rows, live);
     assert!(out.reads[0].len() > 1);
     assert_eq!(out.reads[1].len(), 1);
-    eprintln!("40 groups: {} data reads, {} delete reads, {} bytes", out.reads[0].len(), out.reads[1].len(), out.bytes);
+    eprintln!(
+        "40 groups: {} data reads, {} delete reads, {} bytes",
+        out.reads[0].len(),
+        out.reads[1].len(),
+        out.bytes
+    );
     Ok(())
 }
 
@@ -209,8 +338,13 @@ fn random_snapshots() {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
         (state >> 32) % n
     };
-    let (mut files, mut opened, mut deletes, mut read, mut bytes, mut together) = (0, 0, 0, 0, 0, 0);
-    for case in 0..300 {
+    let (mut files, mut opened, mut deletes, mut read, mut bytes, mut together) =
+        (0, 0, 0, 0, 0, 0);
+    let cases = std::env::var("SCANDAL_CASE_COUNT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
+    for case in 0..cases {
         let mut table = Table::default();
         let mut naive = vec![];
         let mut expected_reads = vec![];
@@ -245,7 +379,13 @@ fn random_snapshots() {
                     naive.push(row);
                 }
             }
-            let file = table.data(&rows, 1 + pick(9) as usize, pick(2) == 0, pick(3) == 0, stored);
+            let file = table.data(
+                &rows,
+                1 + pick(9) as usize,
+                pick(2) == 0,
+                pick(3) == 0,
+                stored,
+            );
             let delete = if removed.is_empty() {
                 None
             } else if pick(2) == 0 {
@@ -261,25 +401,41 @@ fn random_snapshots() {
             };
             expected_reads.push((file, delete, excluded));
         }
-        let out = scan(&table, Some(filter.clone()), true).unwrap_or_else(|e| panic!("case {case}: {e}"));
+        let out =
+            scan(&table, Some(filter.clone()), true).unwrap_or_else(|e| panic!("case {case}: {e}"));
         assert_eq!(out.rows, naive, "case {case}");
-        let (named, _, reads) = by_name(&table, Some(filter), true).unwrap_or_else(|e| panic!("case {case} by name: {e}"));
+        let (named, _, reads) = by_name(&table, Some(filter), true)
+            .unwrap_or_else(|e| panic!("case {case} by name: {e}"));
         assert_eq!(named, naive, "case {case} by name");
         // Without the predicate every name must resolve. With it, a
         // manifest exclusion should also prune the named scan.
-        let (_, _, all) = by_name(&table, None, true).unwrap_or_else(|e| panic!("case {case} unfiltered: {e}"));
+        let (_, _, all) =
+            by_name(&table, None, true).unwrap_or_else(|e| panic!("case {case} unfiltered: {e}"));
         assert!(all.iter().all(|reads| *reads > 0), "case {case}: {all:?}");
         bytes += out.bytes;
         for (file, delete, excluded) in expected_reads {
-            assert_eq!(reads[file] > 0, !excluded, "case {case} by name, file {file}, {reads:?}");
-            if excluded && let Some(id) = delete { assert_eq!(reads[id], 0, "case {case} by name, delete {id}"); }
+            assert_eq!(
+                reads[file] > 0,
+                !excluded,
+                "case {case} by name, file {file}, {reads:?}"
+            );
+            if excluded && let Some(id) = delete {
+                assert_eq!(reads[id], 0, "case {case} by name, delete {id}");
+            }
             files += 1;
             opened += out.reads[file].len();
-            assert_eq!(out.reads[file].len(), usize::from(!excluded), "case {case}, file {file}");
+            assert_eq!(
+                out.reads[file].len(),
+                usize::from(!excluded),
+                "case {case}, file {file}"
+            );
             if let Some(id) = delete {
                 deletes += 1;
                 read += out.reads[id].len();
-                assert!(out.reads[id].len() <= usize::from(!excluded), "case {case}, delete {id}");
+                assert!(
+                    out.reads[id].len() <= usize::from(!excluded),
+                    "case {case}, delete {id}"
+                );
                 if kind <= 2 && !excluded {
                     assert_eq!(out.reads[id].len(), 1);
                 }
@@ -289,14 +445,19 @@ fn random_snapshots() {
             }
         }
     }
-    eprintln!("300 snapshots: opened {opened}/{files}, deletes {read}/{deletes}, together {together}, {bytes} bytes");
+    eprintln!(
+        "{cases} snapshots: opened {opened}/{files}, deletes {read}/{deletes}, together {together}, {bytes} bytes"
+    );
 }
 
 #[test]
 fn promoted_column_in_footer_read() -> VortexResult<()> {
     let rows = [(-7, None, 13, 1), (42, None, 13, 1)];
     for delta in [false, true] {
-        let mut table = Table { delta, ..Table::default() };
+        let mut table = Table {
+            delta,
+            ..Table::default()
+        };
         table.data(&rows, rows.len(), true, false, false);
         assert!(table.objects[0].len() <= 64 << 10);
         let out = scan(&table, None, true)?;
@@ -306,10 +467,10 @@ fn promoted_column_in_footer_read() -> VortexResult<()> {
     Ok(())
 }
 
-#[path = "../../scandal-next/tests/support/lattice.rs"]
-mod lattice;
 #[path = "../../scandal-next/tests/support/aggregate.rs"]
 mod aggregate;
+#[path = "../../scandal-next/tests/support/image.rs"]
+mod image;
 use scandal::plan::{AggRequest, IntegerSum, SumWidth};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::{max::Max, min::Min};
@@ -320,18 +481,587 @@ fn exact_uses_logical_fields_and_live_rows() -> VortexResult<()> {
     let mut table = Table::default();
     // old (i32, no id) -> x (i64), absent y and z. The next file
     // physically supplies z despite its initial default.
-    table.data(&[(-99, None, 13, 1), (2, None, 13, 1)], 2, true, true, false);
+    table.data(
+        &[(-99, None, 13, 1), (2, None, 13, 1)],
+        2,
+        true,
+        true,
+        false,
+    );
     table.vector(0, 1, &[0]);
-    table.data(&[(7, Some(5), 41, 2), (100, None, 2, 2)], 2, false, false, true);
+    table.data(
+        &[(7, Some(5), 41, 2), (100, None, 2, 2)],
+        2,
+        false,
+        false,
+        true,
+    );
     table.positions(2, Some(2), &[(2, 1)]);
     let plan = table.plan(&session)?;
     let field = |i, f| AggRequest::top_field(plan.dtype(), FieldOrdinal(i), f);
     let sum = IntegerSum.bind(SumWidth::Wide);
-    let requests = vec![field(0, Min.bind(Default::default()))?, field(0, Max.bind(Default::default()))?,
-        field(1, sum.clone())?, field(2, sum)?];
+    let requests = vec![
+        field(0, Min.bind(Default::default()))?,
+        field(0, Max.bind(Default::default()))?,
+        field(1, sum.clone())?,
+        field(2, sum)?,
+    ];
     let (v, _) = aggregate::reduce(plan, &session, &table.objects, requests, None, None);
     assert_eq!(v[..2], [2i64.into(), 7i64.into()]);
     assert_eq!(IntegerSum::wide_value(&v[2])?, Some(5));
     assert_eq!(IntegerSum::wide_value(&v[3])?, Some(54));
+    Ok(())
+}
+
+#[path = "../../scandal-next/tests/support/shares.rs"]
+mod shares;
+
+#[test]
+fn shares_match_source() {
+    let session = new_scan_session();
+    let mut table = Table::default();
+    for part in [1, 2, 3] {
+        let rows = (0..3000_i64).map(|x| {
+            (
+                (x * 7919 + i64::from(part)) % 9001,
+                (x % 5 != 0).then_some(x as i32),
+                13,
+                part,
+            )
+        });
+        table.data(&rows.collect::<Vec<_>>(), 700, part == 2, false, false);
+    }
+    table.positions(1, None, &(0..900).map(|i| (0, i * 3)).collect::<Vec<_>>());
+    table.vector(1, 2, &(1000..2000).collect::<Vec<_>>());
+    let files: Vec<_> = table
+        .objects
+        .iter()
+        .enumerate()
+        .map(|(i, bytes)| {
+            (
+                scandal_next::plan::Object {
+                    name: i.to_string().into_bytes(),
+                    revision: vec![],
+                },
+                bytes,
+            )
+        })
+        .collect();
+    let key = table
+        .plan(&session)
+        .unwrap()
+        .dtype()
+        .as_struct_fields()
+        .names()[0]
+        .to_string();
+    shares::check(
+        || table.plan(&session).unwrap(),
+        &files,
+        &session,
+        &key,
+        &[0, 1, 2, 3],
+        (1..=3i32).flat_map(|part| {
+            (0..3000i64)
+                .filter(move |&x| {
+                    !(part == 1 && x < 2700 && x % 3 == 0 || part == 2 && (1000..2000).contains(&x))
+                })
+                .map(move |x| {
+                    let at = (part - 1) as u64 * scandal_next::plan::Directory::STRIDE + x as u64;
+                    (
+                        at,
+                        vec![
+                            ((x * 7919 + i64::from(part)) % 9001).into(),
+                            None::<i32>.into(),
+                            13i32.into(),
+                            part.into(),
+                        ],
+                    )
+                })
+        }),
+    );
+}
+
+#[test]
+fn widened_columns_keep_exact_group_zones_and_drop_inexact_bounds() -> VortexResult<()> {
+    let avro = |schema: &str, rows: Vec<serde_json::Value>| -> Vec<u8> {
+        let schema = AvroSchema::parse_str(schema).unwrap();
+        let mut writer = Writer::new(&schema, Vec::new()).unwrap();
+        for row in rows {
+            writer
+                .append_value(AvroValue::try_from(row).unwrap().resolve(&schema).unwrap())
+                .unwrap();
+        }
+        writer.into_inner().unwrap()
+    };
+
+    // Group 0..4 matches distinct narrow types; padding keeps every data chunk outside the 64 KiB footer tail.
+    let n = 8usize;
+    let mut x_vals = Vec::new();
+    let mut f_vals = Vec::new();
+    let mut d_vals = Vec::new();
+    let mut s_vals = Vec::new();
+    for g in 0..4 {
+        for i in 0..n {
+            x_vals.push((g * 100 + i) as i32);
+            f_vals.push(match (g, i) {
+                // Group 0: negative and positive values <= -1.0
+                (0, _) => Some(-10.0_f32 + i as f32),
+                // Group 1: signed zeros (-0.0 and -2.0..-0.0) -> max is -0.0, widened to +0.0!
+                (1, 0) => Some(-0.0_f32),
+                (1, _) => Some(-(i as f32)),
+                // Group 2: contains NaN alongside small values
+                (2, 0) => Some(f32::NAN),
+                (2, _) => Some(1.0_f32 + i as f32),
+                // Group 3: clean positive range 50.0..57.0 with one null
+                (3, 0) => None,
+                (3, _) => Some(50.0_f32 + i as f32),
+                _ => unreachable!(),
+            });
+            d_vals.push(if i == 1 && g == 3 {
+                None
+            } else {
+                Some(((g * 1000 + i) * 25) as i128)
+            });
+            // Long strings so truncated string bounds (truncate_length = 4) are inexact.
+            s_vals.push(format!("grp{g}_payload_{i:04}"));
+        }
+    }
+
+    let field_with_id = |name: &str, dt: DataType, nullable: bool, id: i32| {
+        let mut f = Field::new(name, dt, nullable);
+        f.metadata_mut().insert("PARQUET:field_id", id.to_string());
+        f
+    };
+    let phys_schema = Arc::new(Schema::new(vec![
+        field_with_id("x", DataType::Int32, false, 1),
+        field_with_id("f", DataType::Float32, true, 2),
+        field_with_id("d", DataType::Decimal128(9, 2), true, 3),
+        field_with_id("s", DataType::Utf8, false, 4),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&phys_schema),
+        vec![
+            Arc::new(Int32Array::from(x_vals.clone())) as ArrowRef,
+            Arc::new(Float32Array::from(f_vals.clone())),
+            Arc::new(
+                Decimal128Array::from(d_vals.clone())
+                    .with_precision_and_scale(9, 2)
+                    .unwrap(),
+            ),
+            Arc::new(StringArray::from(s_vals.clone())),
+        ],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(n))
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_statistics_truncate_length(Some(4))
+        .build();
+    let mut parquet_bytes = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut parquet_bytes, phys_schema, Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    // Place 64 KiB of zero padding between the data/index section and the rewritten footer so
+    // the initial 64 KiB trailer read fetches the complete footer in 1 read while every data
+    // chunk sits before the tail and requires its own read when not pruned.
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&ByteBuffer::copy_from(&parquet_bytes).into_bytes())
+        .unwrap();
+    parquet_bytes.resize(parquet_bytes.len() + (1 << 16), 0);
+    ParquetMetaDataWriter::new(&mut parquet_bytes, &meta)
+        .finish()
+        .unwrap();
+
+    // Table schema widens: int -> long, float -> double, decimal(9,2) -> decimal(18,2),
+    // required string -> optional string (whose 4-byte truncated max bound is inexact!).
+    let table_json = br#"{
+        "format-version":3,"table-uuid":"widen","next-row-id":1000,
+        "current-schema-id":1,"current-snapshot-id":10,
+        "snapshots":[{"snapshot-id":10,"manifest-list":"list","schema-id":1,"sequence-number":1}],
+        "partition-specs":[{"spec-id":0,"fields":[]}],
+        "schemas":[{"schema-id":1,"fields":[
+            {"id":1,"name":"x","type":"long","required":true},
+            {"id":2,"name":"f","type":"double","required":false},
+            {"id":3,"name":"d","type":"decimal(18, 2)","required":false},
+            {"id":4,"name":"s","type":"string","required":false}]}]
+    }"#;
+    let list_schema = r#"{"type":"record","name":"manifest_file","fields":[
+        {"name":"manifest_path","type":"string"},{"name":"manifest_length","type":"long"},
+        {"name":"partition_spec_id","type":"int"},{"name":"content","type":"int"},
+        {"name":"sequence_number","type":"long"},{"name":"added_snapshot_id","type":"long"}]}"#;
+    let manifest_schema = r#"{"type":"record","name":"entry","fields":[
+        {"name":"status","type":"int"},
+        {"name":"data_file","type":{"type":"record","name":"file","fields":[
+            {"name":"content","type":"int"},{"name":"file_format","type":"string"},
+            {"name":"file_path","type":"string"},{"name":"record_count","type":"long"},
+            {"name":"file_size_in_bytes","type":"long"},
+            {"name":"partition","type":{"type":"record","name":"partition","fields":[]}}
+        ]}}]}"#;
+    let manifest_bytes = avro(
+        manifest_schema,
+        vec![json!({"status":1,"data_file":{
+            "content":0,"file_format":"PARQUET","file_path":"0",
+            "record_count":batch.num_rows(),"file_size_in_bytes":parquet_bytes.len(),
+            "partition":{}}})],
+    );
+    let list_bytes = avro(
+        list_schema,
+        vec![json!({
+            "manifest_path":"m0","manifest_length":manifest_bytes.len(),
+            "partition_spec_id":0,"content":0,"sequence_number":1,"added_snapshot_id":10})],
+    );
+    let session = new_scan_session();
+    let make_plan = || -> VortexResult<Arc<Plan>> {
+        let mut selected = TableMetadata::parse(table_json)?.select(SnapshotSelector::Current)?;
+        let manifests = selected
+            .manifests(&list_bytes)?
+            .into_iter()
+            .map(|m| m.decode(&manifest_bytes))
+            .collect::<VortexResult<_>>()?;
+        scandal_next_iceberg::plan(selected, manifests, |p| Ok(p.parse().unwrap()), &session)
+    };
+    let objects = [parquet_bytes];
+
+    let run_filter = |filter: Expression| -> VortexResult<(Vec<i64>, Vec<std::ops::Range<u64>>)> {
+        let plan = make_plan()?;
+        let query = Query {
+            rows: None,
+            filter: Some(filter.bind(plan.dtype())?),
+            emit: scandal_next::fields::Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+            ordered: true,
+            wanted: Wanted::All,
+        };
+        let mut spans = Vec::new();
+        let answer = image::scan(plan, query, &session, Default::default(), |_, span| {
+            spans.push(span.clone());
+            Ok(ByteBuffer::copy_from(
+                &objects[0][span.start as usize..span.end as usize],
+            ))
+        })?;
+        let mut ctx = session.create_execution_ctx();
+        let target = Field::new(
+            "",
+            DataType::Struct(vec![Field::new("x", DataType::Int64, false)].into()),
+            false,
+        );
+        let mut got = Vec::new();
+        for b in answer.batches {
+            let arr = b.array.execute_arrow(Some(&target), &mut ctx)?;
+            let st = arr.as_any().downcast_ref::<StructArray>().unwrap();
+            got.extend(
+                st.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied(),
+            );
+        }
+        Ok((got, spans))
+    };
+
+    let group_span = |g: usize, col_idx: usize| -> std::ops::Range<u64> {
+        let (start, len) = meta.row_group(g).column(col_idx).byte_range();
+        start..start + len
+    };
+    let overlaps = |spans: &[std::ops::Range<u64>], r: std::ops::Range<u64>| {
+        spans.iter().any(|s| s.start < r.end && r.start < s.end)
+    };
+
+    // 1. Widened int -> long skips all 4 row groups from the footer alone (1 read = footer only)
+    // when out of range, and reads only matching group 3 (skipping groups 0..3) when selective.
+    let (got, spans) = run_filter(gt(col("x"), lit(1000_i64)))?;
+    assert!(got.is_empty());
+    assert_eq!(spans.len(), 1);
+    for g in 0..4 {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+    }
+
+    let (got, spans) = run_filter(gt(col("x"), lit(250_i64)))?;
+    let expected: Vec<i64> = x_vals
+        .iter()
+        .map(|&v| i64::from(v))
+        .filter(|&v| v > 250)
+        .collect();
+    assert_eq!(got, expected);
+    assert_eq!(spans.len(), 2);
+    for g in 0..3 {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+    }
+    assert!(overlaps(&spans, group_span(3, 0)));
+
+    // 2. Widened decimal(9, 2) -> decimal(18, 2) skips groups 0..3 and keeps null counts.
+    let dec_bound = Scalar::decimal(
+        DecimalValue::I128(75_075),
+        DecimalDType::new(18, 2),
+        Nullability::Nullable,
+    );
+    let (got, spans) = run_filter(gt(col("d"), lit(dec_bound)))?;
+    let expected: Vec<i64> = x_vals
+        .iter()
+        .zip(&d_vals)
+        .filter(|(_, d)| d.is_some_and(|v| v > 75_075))
+        .map(|(&x, _)| i64::from(x))
+        .collect();
+    assert_eq!(got, expected);
+    for g in 0..3 {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+        assert!(!overlaps(&spans, group_span(g, 2)));
+    }
+    assert!(overlaps(&spans, group_span(3, 0)));
+    assert!(overlaps(&spans, group_span(3, 2)));
+
+    // Null-count preservation on widened decimal: IS NULL skips groups 0..3 (null_count == 0).
+    let (got, spans) = run_filter(not(is_not_null(col("d"))))?;
+    assert_eq!(got, vec![301]);
+    for g in 0..3 {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+        assert!(!overlaps(&spans, group_span(g, 2)));
+    }
+    assert!(overlaps(&spans, group_span(3, 0)));
+    assert!(overlaps(&spans, group_span(3, 2)));
+
+    // 3. Widened float -> double:
+    // - Total-order `f == +0.0` MUST NOT skip group 1 (whose physical max is -0.0, widened upper bound +0.0),
+    //   and MUST NOT falsely accept rows from -0.0; group 2 has NaN (dropped bounds) so it is inspected too,
+    //   while groups 0 and 3 are skipped!
+    let pos_zero = compare_with_mode(
+        CompareOperator::Eq,
+        CompareMode::TOTAL_ORDER,
+        col("f"),
+        lit(0.0_f64),
+    );
+    let (got, spans) = run_filter(pos_zero)?;
+    assert!(got.is_empty());
+    assert!(!overlaps(&spans, group_span(0, 1)));
+    assert!(overlaps(&spans, group_span(1, 1)));
+    assert!(overlaps(&spans, group_span(2, 1)));
+    assert!(!overlaps(&spans, group_span(3, 1)));
+    for g in 0..4 {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+    }
+
+    let neg_zero = compare_with_mode(
+        CompareOperator::Eq,
+        CompareMode::TOTAL_ORDER,
+        col("f"),
+        lit(-0.0_f64),
+    );
+    let (got, spans) = run_filter(neg_zero)?;
+    assert_eq!(got, vec![100]);
+    assert!(!overlaps(&spans, group_span(0, 1)));
+    assert!(overlaps(&spans, group_span(1, 1)));
+    assert!(overlaps(&spans, group_span(2, 1)));
+    assert!(!overlaps(&spans, group_span(3, 1)));
+
+    // Total-order `f > 100.0` matches the NaN row in group 2 (must not be pruned!) while pruning groups 0, 1, 3.
+    let gt_hundred = compare_with_mode(
+        CompareOperator::Gt,
+        CompareMode::TOTAL_ORDER,
+        col("f"),
+        lit(100.0_f64),
+    );
+    let (got, spans) = run_filter(gt_hundred)?;
+    assert_eq!(got, vec![200]);
+    for g in [0, 1, 3] {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+        assert!(!overlaps(&spans, group_span(g, 1)));
+    }
+    assert!(overlaps(&spans, group_span(2, 0)));
+    assert!(overlaps(&spans, group_span(2, 1)));
+
+    // Null-count preservation on widened float: IS NULL skips groups 0, 1, 2 (null_count == 0).
+    let (got, spans) = run_filter(not(is_not_null(col("f"))))?;
+    assert_eq!(got, vec![300]);
+    for g in 0..3 {
+        assert!(!overlaps(&spans, group_span(g, 0)));
+        assert!(!overlaps(&spans, group_span(g, 1)));
+    }
+    assert!(overlaps(&spans, group_span(3, 0)));
+    assert!(overlaps(&spans, group_span(3, 1)));
+
+    // 4. Nullability widening on truncated string (`required` -> `optional`, max truncated to 4 bytes
+    // and rounded up to `"grp1"`, `"grp2"`, `"grp3"`, `"grp4"`):
+    // Directional bounds still prune groups 0..3 while `max_exact` stays false so `"grp3_payload_0005"` is not missed!
+    let (got, spans) = run_filter(gt(col("s"), lit("grp3_payload_0005")))?;
+    assert_eq!(got, vec![306, 307]);
+    for g in 0..3 {
+        assert!(!overlaps(&spans, group_span(g, 3)));
+    }
+    assert!(overlaps(&spans, group_span(3, 3)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "1 GB position-delete work comparison"]
+fn position_work() -> VortexResult<()> {
+    let mut table = Table::default();
+    table.data(&[(0, None, 0, 1)], 1, false, false, false);
+    let mut field = Field::new("old", DataType::Int64, false);
+    field
+        .metadata_mut()
+        .insert("PARQUET:field_id", "1".to_owned());
+    let schema = Arc::new(arrow_schema::Schema::new(vec![field]));
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_max_row_group_row_count(Some(125000))
+        .build();
+    let mut writer = ArrowWriter::try_new(vec![], schema.clone(), Some(props)).unwrap();
+    for g in 0..1000 {
+        let values = Int64Array::from_iter_values(g * 125000..(g + 1) * 125000);
+        writer
+            .write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap())
+            .unwrap();
+    }
+    table.objects[0] = writer.into_inner().unwrap();
+    table.data[0]["data_file"]["record_count"] = json!(125000000);
+    table.data[0]["data_file"]["file_size_in_bytes"] = json!(table.objects[0].len());
+    table.position_groups(
+        1,
+        Some(0),
+        &(0..1250000).map(|i| (0, i * 100)).collect::<Vec<_>>(),
+        1250000,
+    );
+    eprintln!(
+        "data={} delete={}",
+        table.objects[0].len(),
+        table.objects[1].len()
+    );
+    let cpu = || {
+        std::fs::read_to_string("/proc/thread-self/schedstat")
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    for _ in 0..3 {
+        for n in [125000i64, 125000000] {
+            let start = cpu();
+            let out = drive(
+                &table,
+                (n == 125000).then(|| lt(col("x"), lit(n))),
+                false,
+                true,
+            )?;
+            let elapsed = cpu() - start;
+            assert_eq!(out.count, n as usize * 99 / 100);
+            eprintln!(
+                "n={n} cpu={elapsed} reads={:?} bytes={} peak={}",
+                out.reads.iter().map(Vec::len).collect::<Vec<_>>(),
+                out.bytes,
+                out.peak
+            );
+        }
+    }
+    Ok(())
+}
+
+fn gather(table: &Table, positions: Vec<u64>) -> VortexResult<(Vec<u32>, Vec<usize>)> {
+    let session = new_scan_session();
+    let mut config = Config::new(session.clone());
+    config.memory = 64 << 10;
+    let g = Gather::open(table.plan(&session)?, vec![0], config)?;
+    g.announce(0, positions.into())?;
+    g.end();
+    let mut reads = vec![0; table.objects.len()];
+    loop {
+        let mut progress = g.turn()?;
+        while let Some(read) = g.next_read(0) {
+            let span = read.span();
+            let id = span.object as usize;
+            let start = span.offset as usize;
+            reads[id] += 1;
+            let data = &table.objects[id][start..start + span.len as usize];
+            read.complete(0, Ok(ByteBuffer::copy_from(data)));
+            progress = true;
+        }
+        if let Poll::Ready(Some(batch)) = g.pop()? {
+            return Ok((batch.missing().to_vec(), reads));
+        }
+        assert!(progress, "stalled gather");
+    }
+}
+
+#[test]
+fn position_file_shared_by_a_thousand_files() -> VortexResult<()> {
+    let mut table = Table::default();
+    for i in 0..1000 {
+        table.data(
+            &[(i, None, 13, 1), (i + 1, None, 13, 1)],
+            2,
+            false,
+            false,
+            false,
+        );
+    }
+    let mut deletes = (0..1000).map(|i| (i, 1)).collect::<Vec<_>>();
+    deletes.sort_by_key(|(i, _)| i.to_string());
+    let shared = table.position_groups(1, None, &deletes, 1000);
+    let out = scan(&table, None, false)?;
+    assert_eq!(out.count, 1000);
+    assert_eq!(out.reads[shared].len(), 1);
+    let positions = (0..1000)
+        .flat_map(|i| {
+            let start = i * Directory::STRIDE;
+            [start + 1, start, start + 1]
+        })
+        .collect();
+    let (missing, reads) = gather(&table, positions)?;
+    assert_eq!(
+        missing,
+        (0..3000).filter(|i| i % 3 != 1).collect::<Vec<_>>()
+    );
+    assert_eq!(reads[shared], 1);
+    Ok(())
+}
+
+#[test]
+fn position_many_sources_for_one_file() -> VortexResult<()> {
+    let mut table = Table::default();
+    table.data(
+        &(0..64).map(|i| (i, None, 13, 1)).collect::<Vec<_>>(),
+        4,
+        false,
+        false,
+        false,
+    );
+    for i in 0..32 {
+        table.positions(1, Some(0), &[(0, 0), (0, 2 * i), (0, 2 * i)]);
+    }
+    let out = scan(&table, None, true)?;
+    assert_eq!(
+        out.rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+        (1..64).step_by(2).collect::<Vec<_>>()
+    );
+    let (missing, reads) = gather(&table, (0..64).rev().collect())?;
+    assert_eq!(missing, (1..64).step_by(2).collect::<Vec<_>>());
+    assert!(reads.iter().all(|&n| n == 1));
+    Ok(())
+}
+
+#[test]
+fn position_page_required_only_for_live_addresses() -> VortexResult<()> {
+    let mut table = Table::default();
+    let rows = (0..120_000).map(|i| (i, None, 13, 1)).collect::<Vec<_>>();
+    table.data(&rows, 10_000, false, false, false);
+    let deletes = (0..60_000).map(|i| (0, 2 * i)).collect::<Vec<_>>();
+    let id = table.position_groups(1, Some(0), &deletes, 60_000);
+    let bytes = &mut table.objects[id];
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&ByteBuffer::copy_from(&*bytes).into_bytes())
+        .unwrap();
+    let at = meta.row_group(0).column(1).data_page_offset() as usize;
+    bytes[at..at + 16].fill(0);
+    let none = scan(&table, Some(lt(col("x"), lit(-1_i64))), false)?;
+    assert!(none.reads[id].is_empty());
+    let last = scan(&table, Some(gt(col("x"), lit(109_999_i64))), false)?;
+    assert_eq!(last.count, 5000);
+    assert_eq!(gather(&table, vec![119_999, 119_998])?.0, [1]);
+    assert!(scan(&table, None, false).is_err());
+    assert!(gather(&table, vec![0]).is_err());
     Ok(())
 }

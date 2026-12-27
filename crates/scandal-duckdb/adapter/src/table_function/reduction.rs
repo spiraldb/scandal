@@ -8,7 +8,9 @@ use vortex::expr::Expression;
 use vortex::proto::{dtype as dtype_pb, expr as expr_pb};
 
 use super::aggregate::can_push_projection_aggregate;
-use super::{BindState, ColumnAggregate, GroupedAggregatePushdown, GroupedMeasure, COUNT_STAR_KIND};
+use super::{
+    BindState, COUNT_STAR_KIND, ColumnAggregate, GroupedAggregatePushdown, GroupedMeasure,
+};
 use crate::convert::PushedAggregate;
 use crate::duckdb::LogicalType;
 use crate::projection::DuckdbField;
@@ -39,7 +41,11 @@ pub(super) struct Measure {
 
 impl Measure {
     pub(super) fn star() -> Self {
-        Self { kind: COUNT_STAR_KIND.into(), expr: None, column: None }
+        Self {
+            kind: COUNT_STAR_KIND.into(),
+            expr: None,
+            column: None,
+        }
     }
 }
 
@@ -86,7 +92,8 @@ impl Reduction {
     }
 
     pub(super) fn bind(self, bind: &mut BindState) -> VortexResult<bool> {
-        if bind.reduction.is_some() || bind.unnest.is_some()
+        if bind.reduction.is_some()
+            || bind.unnest.is_some()
             || self.schema != Some(dtype_pb::DType::try_from(&bind.dtype)?)
             || (self.end.is_some() && bind.needs_survivor_limit())
             || (self.keys.is_empty() && self.measures.is_empty())
@@ -94,7 +101,11 @@ impl Reduction {
             return Ok(false);
         }
         let decode = |expr| Expression::from_proto(expr, &bind.session);
-        let keys = self.keys.iter().map(decode).collect::<VortexResult<Vec<_>>>()?;
+        let keys = self
+            .keys
+            .iter()
+            .map(decode)
+            .collect::<VortexResult<Vec<_>>>()?;
         for key in &keys {
             if !crate::convert::supports_scalar_export(&key.return_dtype(&bind.dtype)?) {
                 return Ok(false);
@@ -111,11 +122,20 @@ impl Reduction {
                     if !can_push_projection_aggregate(&aggregate, bind, projection_id, None) {
                         return Ok(false);
                     }
-                    scalar.push(ColumnAggregate::Real { projection_id, aggregate });
+                    scalar.push(ColumnAggregate::Real {
+                        projection_id,
+                        aggregate,
+                    });
                     continue;
                 }
                 (Some(expr), None) => {
-                    let Some(measure) = GroupedMeasure::bind(&spec.kind, decode(expr)?, &bind.dtype, keys.is_empty())? else {
+                    let Some(measure) = GroupedMeasure::bind(
+                        &spec.kind,
+                        decode(expr)?,
+                        &bind.dtype,
+                        keys.is_empty(),
+                    )?
+                    else {
                         return Ok(false);
                     };
                     measure
@@ -134,8 +154,9 @@ impl Reduction {
                 GroupedMeasure::Count(e) => (e, PushedAggregate::Count),
                 GroupedMeasure::Min(e) => (e, PushedAggregate::Min),
                 GroupedMeasure::Max(e) => (e, PushedAggregate::Max),
-                GroupedMeasure::Sum(e) | GroupedMeasure::DecimalSum(e) | GroupedMeasure::WideSum(e) =>
-                    (e, PushedAggregate::Sum),
+                GroupedMeasure::Sum(e)
+                | GroupedMeasure::DecimalSum(e)
+                | GroupedMeasure::WideSum(e) => (e, PushedAggregate::Sum),
                 GroupedMeasure::Mean(e) => (e, PushedAggregate::Mean),
             };
             let dtype = expr.return_dtype(&bind.dtype)?;
@@ -146,11 +167,18 @@ impl Reduction {
                 dtype,
                 projection_expr: Some(expr),
             });
-            scalar.push(ColumnAggregate::Real { projection_id, aggregate });
+            scalar.push(ColumnAggregate::Real {
+                projection_id,
+                aggregate,
+            });
         }
         bind.columns.extend(fields);
         let grouped = (!keys.is_empty()).then_some(GroupedAggregatePushdown { keys, measures });
-        bind.reduction = Some(BoundReduction { description: self, scalar, grouped });
+        bind.reduction = Some(BoundReduction {
+            description: self,
+            scalar,
+            grouped,
+        });
         Ok(true)
     }
 }

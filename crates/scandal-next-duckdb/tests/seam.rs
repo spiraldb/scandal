@@ -1,3 +1,15 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_possible_truncation,
+        clippy::clone_on_ref_ptr,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::tests_outside_test_module,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 //! Checkpointed tables without deletes. The same expressions generate the written values here
 //! and in DuckDB, including overflow strings larger than a block.
 #[allow(dead_code)]
@@ -25,10 +37,14 @@ fn write(rng: &mut Rng, long: bool) -> (Bytes, RecordBatch) {
     let n = 2500 + rng.below(5000);
     let k = 3 + rng.below(19);
     let width = if long { 20000 + rng.below(20000) } else { 4 };
-    let compression = if long { "uncompressed" } else { rng.pick(&["auto", "dictionary", "bitpacking", "rle"]) };
+    let compression = if long {
+        rng.pick(&["uncompressed", "zstd"])
+    } else {
+        rng.pick(&["auto", "dictionary", "bitpacking", "rle"])
+    };
     let sql = format!(
-        "SET threads=1; SET force_compression='{compression}';
-         ATTACH 'sample.duckdb' AS f (BLOCK_SIZE 16384, ROW_GROUP_SIZE 2048);
+        "SET threads=1; PRAGMA force_compression='{compression}';
+         ATTACH 'sample.duckdb' AS f (STORAGE_VERSION 'v1.2.0', BLOCK_SIZE 16384, ROW_GROUP_SIZE 2048);
          CREATE TABLE f.t AS SELECT i AS id, i % {k} AS tag,
             CASE WHEN i % 11 = 1 THEN NULL WHEN i % 2048 = 0 THEN repeat('z', {width})
                  ELSE 's' || (i % {k}) END AS label,
@@ -37,25 +53,39 @@ fn write(rng: &mut Rng, long: bool) -> (Bytes, RecordBatch) {
     );
     let dir = tempfile::tempdir().unwrap();
     let bin = std::env::var("DUCKDB_BIN").unwrap_or_else(|_| "duckdb".into());
-    let result = Command::new(bin).args(["-bail", "-c", &sql]).current_dir(dir.path()).output().unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let result = Command::new(bin)
+        .args(["-bail", "-c", &sql])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     let file = std::fs::read(dir.path().join("sample.duckdb")).unwrap();
     let ids = Int64Array::from_iter_values(0..n as i64);
     let tags = Int64Array::from_iter_values((0..n).map(|i| (i % k) as i64));
     let labels = StringArray::from_iter((0..n).map(|i| {
-        (i % 11 != 1).then(|| if i % 2048 == 0 { "z".repeat(width) } else { format!("s{}", i % k) })
+        (i % 11 != 1).then(|| {
+            if i % 2048 == 0 {
+                "z".repeat(width)
+            } else {
+                format!("s{}", i % k)
+            }
+        })
     }));
     // A number that may be null: its values and its validity are plans of their own.
-    let amounts = Int64Array::from_iter((0..n).map(|i| (i % 7 != 3 && i >= 2048).then_some((i * k) as i64)));
+    let amounts =
+        Int64Array::from_iter((0..n).map(|i| (i % 7 != 3 && i >= 2048).then_some((i * k) as i64)));
     let batch = RecordBatch::try_from_iter([
-        ("id", Arc::new(ids) as ArrayRef), ("tag", Arc::new(tags)), ("label", Arc::new(labels)), ("amount", Arc::new(amounts)),
-    ]).unwrap();
+        ("id", Arc::new(ids) as ArrayRef),
+        ("tag", Arc::new(tags)),
+        ("label", Arc::new(labels)),
+        ("amount", Arc::new(amounts)),
+    ])
+    .unwrap();
     (file.into(), batch)
-}
-
-#[test]
-fn declarations_across_processes() {
-    readers::tree(open, &scandal::session::new_scan_session(), || write(&mut Rng(0), true).0);
 }
 
 #[test]

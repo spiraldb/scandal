@@ -59,8 +59,8 @@ fn snapshot_preserves_numbered_fields_inside_inputs() -> VortexResult<()> {
         Nullability::NonNullable,
     );
     for first in [col("1"), not(col("1"))] {
-        let expr = dynamic_expression(Arc::new(BothInputs), [first.clone(), col("0")])
-            .bind(&dtype)?;
+        let expr =
+            dynamic_expression(Arc::new(BothInputs), [first.clone(), col("0")]).bind(&dtype)?;
         assert_eq!(
             ScanProgram::snapshot_dynamic_expr(&expr),
             and(first, col("0")).bind(&dtype)?

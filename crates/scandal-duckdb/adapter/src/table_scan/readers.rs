@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Who reads for a scan. A pipeline task reads itself when it is polled. For files that are not
+//! local, tasks on DuckDB's async pool read as well, one read each at a time, as many as the scan asks for.
+
+use std::ops::Deref;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::{self, NonNull};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Weak};
+
+use parking_lot::{Condvar, Mutex};
+use scandal::sync::WaitQueue;
+use scandal_next::files::Reader as FileReader;
+use scandal_next::scan::{QueuedReader, ReaderQueue, Scan};
+use vortex::error::{VortexResult, vortex_err};
+
+use super::next::File;
+use crate::cpp;
+use crate::duckdb::check_vx_error;
+use crate::native_io::{FsFile, NATIVE_IO_STATS, panic_message};
+
+/// Drain must wait for ScheduleTask to return, even on unwind. A call
+/// into DuckDB can itself run a task, so it cannot hold the drain lock.
+#[derive(Default)]
+struct Submissions {
+    queue: ReaderQueue,
+    state: Mutex<Submitting>,
+    idle: Condvar,
+}
+
+#[derive(Default)]
+struct Submitting {
+    active: usize,
+    closed: bool,
+}
+
+struct Submission<'a>(&'a Submissions);
+
+impl Drop for Submission<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.active -= 1;
+        if state.active == 0 && state.closed {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+impl Submissions {
+    fn submit(&self, schedule: impl FnOnce(&ReaderQueue)) {
+        let mut state = self.state.lock();
+        if state.closed {
+            return;
+        }
+        state.active += 1;
+        drop(state);
+        let _submission = Submission(self);
+        schedule(&self.queue);
+    }
+
+    fn drain(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        while state.active != 0 {
+            self.idle.wait(&mut state);
+        }
+    }
+}
+
+/// DuckDB's executor for the async tasks of one scan.
+pub(super) struct AsyncPool {
+    executor: NonNull<cpp::duckdb_vx_readers_>,
+    queue: Submissions,
+}
+
+// SAFETY: DuckDB schedules tasks from any thread.
+unsafe impl Send for AsyncPool {}
+// SAFETY: as above.
+unsafe impl Sync for AsyncPool {}
+
+impl AsyncPool {
+    /// Nothing if DuckDB has no async threads. Otherwise also how many it has.
+    ///
+    /// # Safety
+    /// The context must be live, and stay so until this is dropped.
+    pub unsafe fn new(context: cpp::duckdb_client_context) -> Option<(Self, usize)> {
+        let mut threads = 0;
+        // SAFETY: the caller's.
+        let pool = unsafe { cpp::duckdb_vx_readers_new(context, &raw mut threads) };
+        Some((
+            Self {
+                executor: NonNull::new(pool)?,
+                queue: Submissions::default(),
+            },
+            usize::try_from(threads).unwrap_or(usize::MAX),
+        ))
+    }
+}
+
+impl Drop for AsyncPool {
+    // SAFETY: it is ours, and freed once.
+    fn drop(&mut self) {
+        unsafe { cpp::duckdb_vx_readers_free(self.executor.as_ptr()) }
+    }
+}
+
+/// Where each worker waits, so that a ring wakes no other.
+pub(super) struct Bells(pub Box<[WaitQueue]>);
+
+impl Bells {
+    pub fn new(workers: usize) -> Self {
+        Self((0..workers).map(|_| WaitQueue::new()).collect())
+    }
+
+    /// One that waits. If none does, those that are about to look again.
+    pub fn ring_one(&self) {
+        match self.0.iter().find(|bell| bell.waiter_count() > 0) {
+            Some(bell) => {
+                bell.notify_all();
+            }
+            None => {
+                for bell in &self.0 {
+                    bell.notify_all();
+                }
+            }
+        }
+    }
+}
+
+/// A scan with its files and those who read them.
+pub(super) struct Reading {
+    pub scan: Scan,
+    pub file: File,
+    pub bells: Arc<Bells>,
+    pool: Option<AsyncPool>,
+}
+
+impl Reading {
+    pub fn new(scan: Scan, file: File, bells: Arc<Bells>, pool: Option<AsyncPool>) -> Self {
+        Self {
+            scan,
+            file,
+            bells,
+            pool,
+        }
+    }
+
+    pub fn has_tasks(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    /// Does the read that the scan wants most now, if it wants one.
+    pub fn read_one(&self, reader: &mut FileReader<FsFile>) -> bool {
+        let Some(read) = self.scan.next_read(self.file.now()) else {
+            return false;
+        };
+        if cfg!(any(test, feature = "_test-harness")) {
+            NATIVE_IO_STATS.inline_reads.fetch_add(1, Relaxed);
+        }
+        // Tasks are kept coming by the caller.
+        if !self.has_tasks() && self.scan.more_reads() > 0 {
+            self.bells.ring_one()
+        }
+        let bytes = self.perform(&read, reader);
+        read.complete(self.file.now(), bytes);
+        true
+    }
+
+    fn perform(&self, read: &scandal_next::scan::Read, reader: &mut FileReader<FsFile>) -> VortexResult<vortex::buffer::ByteBuffer> {
+        catch_unwind(AssertUnwindSafe(|| self.file.fetch_read(read, reader)))
+            .unwrap_or_else(|panic| Err(vortex_err!("a read panicked: {}", panic_message(&*panic))))
+    }
+
+    /// After a pipeline step or async completion. Only queued calls count against demand.
+    pub fn keep_reading(self: &Arc<Self>) {
+        let Some(pool) = &self.pool else { return };
+        pool.queue.submit(|queue| {
+            for queued in queue.fill(&self.scan) {
+                let task = Box::into_raw(Box::new(Reader(Arc::downgrade(self), queued)));
+                let mut error = ptr::null_mut();
+                // SAFETY: the pool is live, and DuckDB frees the task.
+                let _ = unsafe {
+                    cpp::duckdb_vx_readers_schedule(pool.executor.as_ptr(), task.cast(), &raw mut error)
+                };
+                // SAFETY: DuckDB made the error, or none.
+                if let Err(error) = unsafe { check_vx_error(error) } {
+                    return self.scan.cancel(error);
+                }
+            }
+        });
+    }
+
+    /// No task runs or will run after it.
+    fn end(&self) {
+        if let Some(pool) = &self.pool {
+            // Close demand, then wait for submissions that already took a
+            // batch. A landing inside CancelAndDrain must see an empty queue.
+            self.scan.cancel(vortex_err!("DuckDB stopped reading"));
+            pool.queue.drain();
+            // SAFETY: the pool is live. This is not one of its threads.
+            unsafe { cpp::duckdb_vx_readers_end(pool.executor.as_ptr()) }
+        }
+    }
+}
+
+/// A queued task owns no file. DuckDB executes it once or drops it during cancellation.
+pub(crate) struct Reader(Weak<Reading>, QueuedReader);
+
+impl Reader {
+    pub(crate) fn execute(self) {
+        let Some(reading) = self.0.upgrade() else {
+            return;
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if reading.file.interrupted() {
+                return reading.scan.cancel(vortex_err!("DuckDB query interrupted"));
+            }
+            let Some(read) = self.1.next_read(&reading.scan, reading.file.now()) else {
+                return;
+            };
+            NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
+            let mut reader = FileReader::default();
+            let mut current = read;
+            loop {
+                let bytes = reading.perform(&current, &mut reader);
+                current.complete(reading.file.now(), bytes);
+                if reading.file.interrupted() {
+                    return reading.scan.cancel(vortex_err!("DuckDB query interrupted"));
+                }
+                let Some(next) = reading.scan.next_read(reading.file.now()) else { break };
+                current = next;
+                NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
+                reading.keep_reading();
+            }
+            reading.keep_reading();
+        }));
+        if let Err(panic) = result {
+            reading.scan.cancel(vortex_err!(
+                "a read task panicked: {}",
+                panic_message(&*panic)
+            ));
+        }
+    }
+}
+
+/// The scan as a pipeline sees it. Its tasks end before anything that they use.
+pub(super) struct Readers(Arc<Reading>);
+
+impl Readers {
+    pub fn new(reading: Reading) -> Self {
+        Self(Arc::new(reading))
+    }
+}
+
+impl Deref for Readers {
+    type Target = Arc<Reading>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for Readers {
+    fn drop(&mut self) {
+        self.0.end()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scheduling_does_not_hold_the_drain_lock() {
+    let queue = Submissions::default();
+    queue.submit(|_| {
+        assert_eq!(queue.state.try_lock().unwrap().active, 1);
+        queue.submit(|_| assert_eq!(queue.state.try_lock().unwrap().active, 2));
+    });
+    queue.drain();
+    queue.submit(|_| panic!("scheduled after drain"));
+}

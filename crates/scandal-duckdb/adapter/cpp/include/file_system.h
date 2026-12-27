@@ -25,10 +25,8 @@ duckdb_vx_fs_file duckdb_vx_fs_open(duckdb_client_context client_context,
                                     duckdb_vx_error *error_out);
 
 bool duckdb_vx_interrupted(duckdb_client_context context);
-// Whether `SET scandal_next_owner=true` holds: next_* scans run on the new engine. It goes with the switch.
-bool duckdb_vx_next_owner(duckdb_client_context context);
 // The `memory_limit` of the database, in bytes.
-uint64_t duckdb_vx_memory_limit(duckdb_client_context context);
+uint64_t duckdb_vx_memory_limit(duckdb_client_context context, uintptr_t *manager);
 duckdb_state duckdb_vx_sidecar_size(duckdb_client_context context, const char *path, size_t len,
                                      idx_t *size, duckdb_vx_error *error_out);
 
@@ -82,6 +80,25 @@ void duckdb_vx_async_tasks_push(duckdb_vx_async_tasks tasks, void *task, idx_t i
 // fails, and frees it.
 void duckdb_io_task_execute(void *task, duckdb_vx_error *error_out);
 void duckdb_io_task_free(void *task);
+
+// The tasks that read for one scan on DuckDB's async pool, next to the tasks of the pipelines.
+// No scan waits for them as a whole: whoever needs what one has read is woken on its own.
+typedef struct duckdb_vx_readers_ *duckdb_vx_readers;
+
+// The readers of a scan in `context`, or null if DuckDB has no async threads. `threads` is how
+// many there are.
+duckdb_vx_readers duckdb_vx_readers_new(duckdb_client_context context, idx_t *threads);
+
+// Takes ownership. Either executes the reader once or frees it without running it.
+duckdb_state duckdb_vx_readers_schedule(duckdb_vx_readers readers, void *reader, duckdb_vx_error *error_out);
+
+// Drops those that have not begun a step and waits for the steps that run. No step begins later.
+void duckdb_vx_readers_end(duckdb_vx_readers readers);
+void duckdb_vx_readers_free(duckdb_vx_readers readers);
+
+// Both consume the reader.
+void duckdb_reader_execute(void *reader);
+void duckdb_reader_free(void *reader);
 
 // The interrupt state of a DuckDB task, through which a parked task is rescheduled.
 typedef struct duckdb_vx_interrupt_ *duckdb_vx_interrupt;

@@ -83,10 +83,7 @@ impl VortexFileZoneSource {
 
     /// The same sanitized physical column is used for pruning, ranking and
     /// exact aggregate fallback. A non-nullable column needs no stored count.
-    pub fn physical_column_stats(
-        stats: &AggregateStats,
-        dtype: &DType,
-    ) -> Option<ZoneStats> {
+    pub fn physical_column_stats(stats: &AggregateStats, dtype: &DType) -> Option<ZoneStats> {
         let mut facts = zone_stats_from_aggregate_stats(stats, dtype)?;
         if !dtype.is_nullable() {
             facts.null_count = Some(0);

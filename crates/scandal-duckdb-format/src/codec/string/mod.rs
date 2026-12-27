@@ -60,7 +60,10 @@ impl SegmentDictCache {
     /// Dictionary values that are already decoded, one slot per data segment.
     #[must_use]
     pub fn from_values(values: Vec<Option<ArrayRef>>) -> Self {
-        let slots = values.into_iter().map(|v| v.map_or_else(OnceLock::new, OnceLock::from)).collect();
+        let slots = values
+            .into_iter()
+            .map(|v| v.map_or_else(OnceLock::new, OnceLock::from))
+            .collect();
         Self { slots }
     }
 
@@ -112,7 +115,11 @@ impl<'a> UncompressedStrings<'a> {
             "Uncompressed string layout out of bounds (offsets_end={offsets_end}, dict_end={dict_end}, len={})",
             bytes.len()
         );
-        Ok(Self { bytes, offsets_end, dict_end })
+        Ok(Self {
+            bytes,
+            offsets_end,
+            dict_end,
+        })
     }
 
     /// The bytes of row `idx`, and whether they say where the string is instead of holding it.
@@ -127,13 +134,19 @@ impl<'a> UncompressedStrings<'a> {
             raw_cur != i32::MIN && raw_prev != i32::MIN,
             "Corrupt INT32_MIN string offset"
         );
-        let (cur, prev) = (raw_cur.unsigned_abs() as usize, raw_prev.unsigned_abs() as usize);
+        let (cur, prev) = (
+            raw_cur.unsigned_abs() as usize,
+            raw_prev.unsigned_abs() as usize,
+        );
         vortex_ensure!(
             cur >= prev && self.dict_end >= self.offsets_end + cur,
             "Corrupt Uncompressed string offset at row {idx}"
         );
         let start = self.dict_end - cur;
-        Ok((&self.bytes[start..start + cur - prev], raw_cur < 0 && cur > prev))
+        Ok((
+            &self.bytes[start..start + cur - prev],
+            raw_cur < 0 && cur > prev,
+        ))
     }
 }
 
@@ -366,12 +379,24 @@ impl StringDecoder {
     }
 
     fn indices(
-        data: &[u8], count: usize, width: u8, len: usize, rows: &RowSet, validity: &DecodedValidity,
+        data: &[u8],
+        count: usize,
+        width: u8,
+        len: usize,
+        rows: &RowSet,
+        validity: &DecodedValidity,
     ) -> VortexResult<PrimitiveArray> {
-        let mut codes = unpack_selected_u32_codes(data, count, width, rows, usize::try_from(rows.len())?)?;
-        vortex_ensure!(codes.iter().all(|&c| (c as usize) < len), "invalid DuckDB dictionary index");
+        let mut codes =
+            unpack_selected_u32_codes(data, count, width, rows, usize::try_from(rows.len())?)?;
+        vortex_ensure!(
+            codes.iter().all(|&c| (c as usize) < len),
+            "invalid DuckDB dictionary index"
+        );
         apply_validity_to_zero_code(&mut codes, validity);
-        Ok(PrimitiveArray::new(Buffer::from(codes), Validity::NonNullable))
+        Ok(PrimitiveArray::new(
+            Buffer::from(codes),
+            Validity::NonNullable,
+        ))
     }
 
     /// The decoded dictionary of a `Dictionary` or `DictFsst` segment, `None` if it has none.
@@ -421,8 +446,14 @@ impl StringDecoder {
         })?;
 
         let codes_arr = Self::indices(
-            &seg_bytes[20..header.index.start], seg_count, header.width, header.count, local_rows, validity,
-        )?.into_array();
+            &seg_bytes[20..header.index.start],
+            seg_count,
+            header.width,
+            header.count,
+            local_rows,
+            validity,
+        )?
+        .into_array();
         Ok(DictArray::try_new(codes_arr, values_arr)?.into_array())
     }
 
@@ -504,8 +535,14 @@ impl StringDecoder {
         })?;
 
         let codes_arr = Self::indices(
-            header.indices_bytes, seg_count, header.indices_width, header.dict_count, local_rows, validity,
-        )?.into_array();
+            header.indices_bytes,
+            seg_count,
+            header.indices_width,
+            header.dict_count,
+            local_rows,
+            validity,
+        )?
+        .into_array();
         Ok(DictArray::try_new(codes_arr, values_arr)?.into_array())
     }
 

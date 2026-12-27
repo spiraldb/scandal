@@ -16,8 +16,11 @@ pub fn cell(file: &DeletionFile, rows: u64, span: Span) -> Cell<RowSet> {
             DeletionFileType::Bitmap => RoaringBitmap::deserialize_from(&bytes[..])?,
             DeletionFileType::Array => arrow(bytes)?,
         };
-        vortex_ensure!(bitmap.max().is_none_or(|last| u64::from(last) < rows)
-            && count.is_none_or(|n| n as u64 == bitmap.len()), "invalid Lance deletion offsets");
+        vortex_ensure!(
+            bitmap.max().is_none_or(|last| u64::from(last) < rows)
+                && count.is_none_or(|n| n as u64 == bitmap.len()),
+            "invalid Lance deletion offsets"
+        );
         let weight = bitmap.serialized_size();
         let set = RowSet::from_roaring(RoaringTreemap::from_bitmaps([(0, bitmap)]))?;
         Ok(Step::Ready(set, weight))
@@ -27,11 +30,20 @@ pub fn cell(file: &DeletionFile, rows: u64, span: Span) -> Cell<RowSet> {
 fn arrow(bytes: &[u8]) -> VortexResult<RoaringBitmap> {
     let mut reader = FileReader::try_new(Cursor::new(bytes), None)
         .map_err(|e| vortex_err!("Lance deletion IPC: {e}"))?;
-    let batch = reader.next().ok_or_else(|| vortex_err!("empty Lance deletion file"))?
+    let batch = reader
+        .next()
+        .ok_or_else(|| vortex_err!("empty Lance deletion file"))?
         .map_err(|e| vortex_err!("Lance deletion batch: {e}"))?;
-    vortex_ensure!(reader.next().is_none() && batch.num_columns() == 1
-        && batch.schema().field(0).name() == "row_id", "invalid Lance deletion file");
-    let offsets = batch.column(0).as_any().downcast_ref::<UInt32Array>()
+    vortex_ensure!(
+        reader.next().is_none()
+            && batch.num_columns() == 1
+            && batch.schema().field(0).name() == "row_id",
+        "invalid Lance deletion file"
+    );
+    let offsets = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<UInt32Array>()
         .ok_or_else(|| vortex_err!("expected UInt32 Lance deletion offsets"))?;
     vortex_ensure!(offsets.null_count() == 0, "null Lance deletion offset");
     Ok(offsets.values().iter().copied().collect())

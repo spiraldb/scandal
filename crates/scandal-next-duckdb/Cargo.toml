@@ -16,11 +16,11 @@ vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-session = { workspace = true }
+zstd = "0.14"
 
 [dev-dependencies]
-scandal-next-core = { path = "../scandal-next-core" }
 arrow-cast.workspace = true
-scandal-next = { path = "../scandal-next", features = ["audit"] }
+scandal-next = { path = "../scandal-next", features = ["audit", "counters"] }
 arrow-array = { workspace = true }
 arrow-row = { workspace = true }
 arrow-schema = { workspace = true }

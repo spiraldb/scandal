@@ -1,3 +1,10 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::tests_outside_test_module,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
@@ -14,25 +21,44 @@ async fn fallible_filters_match_datafusion() -> Result<(), Box<dyn std::error::E
     let dir = tempdir()?;
     let path = dir.path().join("conditions.parquet");
     let batch = RecordBatch::try_from_iter([
-        ("x", Arc::new(Int64Array::from_iter_values((0..8192).map(|i| i % 3))) as ArrayRef),
-        ("s", Arc::new(StringArray::from_iter_values((0..8192).map(|i| {
-            if i % 3 == 0 { "bad" } else { "2" }
-        })))),
+        (
+            "x",
+            Arc::new(Int64Array::from_iter_values((0..8192).map(|i| i % 3))) as ArrayRef,
+        ),
+        (
+            "s",
+            Arc::new(StringArray::from_iter_values(
+                (0..8192).map(|i| if i % 3 == 0 { "bad" } else { "2" }),
+            )),
+        ),
     ])?;
     let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, batch.schema(), None)?;
     writer.write(&batch)?;
     writer.close()?;
-    let ctx = SessionContext::new_with_state(register_rules(SessionStateBuilder::new().with_default_features()).build());
+    let ctx = SessionContext::new_with_state(
+        register_rules(SessionStateBuilder::new().with_default_features()).build(),
+    );
     ctx.register_batch("native", batch)?;
-    ctx.register_table("present", Arc::new(ScandalTableProvider::try_from_local_paths(
-        ScandalFormat::Parquet, [path.clone()], ScandalTableConfig::default(),
-    ).await?))?;
+    ctx.register_table(
+        "present",
+        Arc::new(
+            ScandalTableProvider::try_from_local_paths(
+                ScandalFormat::Parquet,
+                [path.clone()],
+                ScandalTableConfig::default(),
+            )
+            .await?,
+        ),
+    )?;
     ctx.register_table("next_scan", Arc::new(NextTable::open([path]).await?))?;
     for (condition, fails) in [
         ("1 / x > 0", true),
         ("CAST(s AS INTEGER) > 0", true),
         ("CASE WHEN x = 0 THEN false ELSE 1 / x > 0 END", false),
-        ("CASE WHEN s = 'bad' THEN false ELSE CAST(s AS INTEGER) > 0 END", false),
+        (
+            "CASE WHEN s = 'bad' THEN false ELSE CAST(s AS INTEGER) > 0 END",
+            false,
+        ),
     ] {
         let mut reference = None;
         for table in ["native", "present", "next_scan"] {

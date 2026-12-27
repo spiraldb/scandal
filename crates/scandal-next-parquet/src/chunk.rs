@@ -8,14 +8,18 @@ use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::schema::types::ColumnDescPtr;
 use scandal::plan::RowSet;
-use scandal_next::plan::{Bound, Buffer, Cell, Codec, Opening, ColumnPlan as Plan, Piece, Run, Span, Step};
+use scandal_next::plan::{
+    Bound, Buffer, Cell, Codec, ColumnPlan as Plan, Opening, Piece, Run, Span, Step,
+};
 use scandal_parquet::chunk::{data_page_encodings, is_all_dictionary_encoded, uses_dictionary};
 use scandal_parquet::pages::array_reader::try_decode_flat_column_via_array_reader;
 use scandal_parquet::pages::decompress::FastPageDecompressor;
 use scandal_parquet::pages::vortex_page::decode::{
     PageAccumulator, PageLayout, is_supported_encoding, try_decode_single_plain_zero_copy,
 };
-use scandal_parquet::pages::{DefLevelSplitter, PageRangePlanner, PageValidity, ParquetPageDecoder};
+use scandal_parquet::pages::{
+    DefLevelSplitter, PageRangePlanner, PageValidity, ParquetPageDecoder,
+};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::{ArrayRef, ExecutionCtx};
@@ -63,7 +67,13 @@ pub(crate) struct Pages {
 }
 
 impl Chunk {
-    pub fn try_new(footer: &Arc<Footer>, group: usize, leaf: usize, dtype: DType, target: Option<&DType>) -> VortexResult<Self> {
+    pub fn try_new(
+        footer: &Arc<Footer>,
+        group: usize,
+        leaf: usize,
+        dtype: DType,
+        target: Option<&DType>,
+    ) -> VortexResult<Self> {
         let mut chunk = Self::physical(footer, group, leaf, dtype, target)?;
         let meta = chunk.meta();
         if chunk.layout.is_some() && meta.dictionary_page_offset().is_some() {
@@ -75,7 +85,13 @@ impl Chunk {
         Ok(chunk)
     }
 
-    pub fn physical(footer: &Arc<Footer>, group: usize, leaf: usize, dtype: DType, target: Option<&DType>) -> VortexResult<Self> {
+    pub fn physical(
+        footer: &Arc<Footer>,
+        group: usize,
+        leaf: usize,
+        dtype: DType,
+        target: Option<&DType>,
+    ) -> VortexResult<Self> {
         let group_meta = footer.metadata.row_group(group);
         let meta = group_meta.column(leaf);
         let column = meta.column_descr_ptr();
@@ -126,31 +142,71 @@ impl Chunk {
             return None;
         }
         Some(self.footer.need(&(self.bytes.start..first)).map(|span| {
-            let dictionary = Dictionary::new(Buffer::Read(span), span.offset, self.meta(), &self.dtype, &self.output);
-            Self { dictionary: Some(dictionary), data_start: first, ..self.clone() }
+            let dictionary = Dictionary::new(
+                Buffer::Read(span),
+                span.offset,
+                self.meta(),
+                &self.dtype,
+                &self.output,
+            );
+            Self {
+                dictionary: Some(dictionary),
+                data_start: first,
+                ..self.clone()
+            }
         }))
     }
 
     pub fn whole(self: &Arc<Self>) -> VortexResult<Plan> {
         let coded = self.all_dictionary && self.dictionary.is_some();
-        let start = if coded { self.data_start } else { self.bytes.start };
+        let start = if coded {
+            self.data_start
+        } else {
+            self.bytes.start
+        };
         let bytes = self.footer.need(&(start..self.bytes.end))?;
         if self.layout.is_none() {
             let chunk = Arc::clone(self);
-            return Ok(Plan::array(self.rows, self.output.clone(), bytes, move |raw| chunk.decode_whole(&raw.clone().into_bytes())));
+            return Ok(Plan::array(
+                self.rows,
+                self.output.clone(),
+                bytes,
+                move |raw| chunk.decode_whole(&raw.clone().into_bytes()),
+            ));
         }
-        let owner = self.clone();
+        let owner = Arc::clone(self);
         let contents = Cell::read(bytes, move |raw| {
             let plan = owner.split(raw, bytes.offset, coded)?;
             Ok(Step::Ready(Arc::new(plan), raw.len()))
         });
         let plan = Plan::packed(self.rows, self.decoder(coded).dtype(), contents);
-        if coded { Plan::dict(Arc::new(plan), self.dictionary.as_ref().unwrap().values.clone()) } else { Ok(plan) }
+        if coded {
+            Plan::dict(
+                Arc::new(plan),
+                Arc::clone(
+                    &self
+                        .dictionary
+                        .as_ref()
+                        .vortex_expect("dictionary encoded column")
+                        .values,
+                ),
+            )
+        } else {
+            Ok(plan)
+        }
     }
 
     pub fn decoder(self: &Arc<Self>, codes: bool) -> Arc<Pages> {
-        let dtype = if codes { DType::Primitive(PType::U32, self.output.nullability()) } else { self.output.clone() };
-        Arc::new(Pages { chunk: self.clone(), dtype, codes })
+        let dtype = if codes {
+            DType::Primitive(PType::U32, self.output.nullability())
+        } else {
+            self.output.clone()
+        };
+        Arc::new(Pages {
+            chunk: Arc::clone(self),
+            dtype,
+            codes,
+        })
     }
 
     /// Coarse reads reveal page boundaries before any decompression.
@@ -159,53 +215,90 @@ impl Chunk {
         let mut dict = None;
         let (mut at, mut rows, mut pages) = (0, 0, vec![]);
         while rows < self.rows {
-            let head = FastPageDecompressor::page_head(&raw[at..]).filter(|h| h.len <= raw.len() - at && h.len > 0)
+            let head = FastPageDecompressor::page_head(&raw[at..])
+                .filter(|h| h.len <= raw.len() - at && h.len > 0)
                 .ok_or_else(|| vortex_err!("malformed Parquet page at {}", offset + at as u64))?;
             let start = at;
             at += head.len;
             let input = Buffer::Shared(Cell::ready(raw.slice(start..at)));
             let Some(count) = head.values else {
                 vortex_ensure!(dict.is_none() && rows == 0, "unexpected dictionary page");
-                dict = Some(Dictionary::new(input, offset + start as u64, self.meta(), &self.dtype, &self.output));
+                dict = Some(Dictionary::new(
+                    input,
+                    offset + start as u64,
+                    self.meta(),
+                    &self.dtype,
+                    &self.output,
+                ));
                 continue;
             };
-            if count == 0 { continue }
+            if count == 0 {
+                continue;
+            }
             let encoded = uses_dictionary(head.encoding);
             vortex_ensure!(!coded || encoded, "expected dictionary codes");
             let codec = if encoded { &keys } else { &plain };
             let leaf = Plan::leaf(count.into(), codec.leaf(count, input));
             let plan = if encoded && !coded {
-                let dict = dict.as_ref().ok_or_else(|| vortex_err!("missing Parquet dictionary"))?;
-                Plan::dict(Arc::new(leaf), dict.values.clone())?
-            } else { leaf };
+                let dict = dict
+                    .as_ref()
+                    .ok_or_else(|| vortex_err!("missing Parquet dictionary"))?;
+                Plan::dict(Arc::new(leaf), Arc::clone(&dict.values))?
+            } else {
+                leaf
+            };
             rows += u64::from(count);
             if pages.is_empty() && rows == self.rows {
                 // The header established the whole extent. A single page
                 // already names the only legal run and its decoder.
                 let dtype = if coded { &keys.dtype } else { &self.output };
                 vortex_ensure!(plan.dtype() == dtype, "wrong Parquet page type");
-                return Ok(plan)
+                return Ok(plan);
             }
             pages.push(Arc::new(plan));
         }
         vortex_ensure!(rows == self.rows, "wrong Parquet chunk length");
-        Plan::concat(if coded { keys.dtype() } else { self.output.clone() }, pages)
+        Plan::concat(
+            if coded {
+                keys.dtype()
+            } else {
+                self.output.clone()
+            },
+            pages,
+        )
     }
 
-    pub fn page(self: &Arc<Self>, plain: &Arc<Pages>, keys: &Arc<Pages>, rows: u64, bytes: Span) -> VortexResult<Plan> {
+    pub fn page(
+        self: &Arc<Self>,
+        plain: &Arc<Pages>,
+        keys: &Arc<Pages>,
+        rows: u64,
+        bytes: Span,
+    ) -> VortexResult<Plan> {
         let n = u32::try_from(rows)?;
-        let Some(dict) = &self.dictionary else { return Ok(Plan::leaf(rows, plain.leaf(n, Buffer::Read(bytes)))) };
-        let values = dict.values.clone();
+        let Some(dict) = &self.dictionary else {
+            return Ok(Plan::leaf(rows, plain.leaf(n, Buffer::Read(bytes))));
+        };
+        let values = Arc::clone(&dict.values);
         if self.all_dictionary {
-            return Plan::dict(Arc::new(Plan::leaf(rows, keys.leaf(n, Buffer::Read(bytes)))), values);
+            return Plan::dict(
+                Arc::new(Plan::leaf(rows, keys.leaf(n, Buffer::Read(bytes)))),
+                values,
+            );
         }
-        let (plain, keys) = (plain.clone(), keys.clone());
-        let contents = Cell::read_likely(bytes, vec![dict.page.clone()], move |raw| {
-            let head = FastPageDecompressor::page_head(raw).ok_or_else(|| vortex_err!("malformed Parquet page"))?;
+        let (plain, keys) = (Arc::clone(plain), Arc::clone(keys));
+        let contents = Cell::read(bytes, move |raw| {
+            let head = FastPageDecompressor::page_head(raw)
+                .ok_or_else(|| vortex_err!("malformed Parquet page"))?;
             let input = Buffer::Shared(Cell::ready(raw.clone()));
             let plan = if uses_dictionary(head.encoding) {
-                Plan::dict(Arc::new(Plan::leaf(rows, keys.leaf(n, input))), values.clone())?
-            } else { Plan::leaf(rows, plain.leaf(n, input)) };
+                Plan::dict(
+                    Arc::new(Plan::leaf(rows, keys.leaf(n, input))),
+                    Arc::clone(&values),
+                )?
+            } else {
+                Plan::leaf(rows, plain.leaf(n, input))
+            };
             Ok(Step::Ready(Arc::new(plan), raw.len()))
         });
         Ok(Plan::packed(rows, self.output.clone(), contents))
@@ -235,9 +328,12 @@ impl Chunk {
     }
 
     fn promote(&self, array: ArrayRef) -> VortexResult<ArrayRef> {
-        if self.output == self.dtype { Ok(array) } else { array.cast(self.output.clone()) }
+        if self.output == self.dtype {
+            Ok(array)
+        } else {
+            array.cast(self.output.clone())
+        }
     }
-
 }
 
 /// Whether the page decoder knows it.
@@ -256,20 +352,34 @@ fn has_known_encodings(meta: &ColumnChunkMetaData, layout: PageLayout) -> bool {
         return pages.all(known);
     }
     #[allow(deprecated)]
-    let levels = |encoding| layout != PageLayout::Bool && matches!(encoding, Encoding::RLE | Encoding::BIT_PACKED);
-    meta.column_type() != PhysicalType::INT96 && meta.encodings().all(|encoding| known(encoding) || levels(encoding))
+    let levels = |encoding| {
+        layout != PageLayout::Bool && matches!(encoding, Encoding::RLE | Encoding::BIT_PACKED)
+    };
+    meta.column_type() != PhysicalType::INT96
+        && meta
+            .encodings()
+            .all(|encoding| known(encoding) || levels(encoding))
 }
 
 impl Codec for Pages {
     type Inputs = Buffer<Cell<ByteBuffer>>;
     type Opened = Page;
-    fn dtype(&self) -> DType { self.dtype.clone() }
+    fn dtype(&self) -> DType {
+        self.dtype.clone()
+    }
 
     fn open(&self, rows: u32, raw: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
-        let raw = match raw { Buffer::Read(b) => b.clone(), Buffer::Shared(b) => b.as_ref().clone() };
+        let raw = match raw {
+            Buffer::Read(b) => b.clone(),
+            Buffer::Shared(b) => b.as_ref().clone(),
+        };
         let page = self.decompress(raw)?;
         let validity = &page.validity;
-        vortex_ensure!(validity.logical_len() == rows as usize, "Parquet page has {} rows, offset index says {rows}", validity.logical_len());
+        vortex_ensure!(
+            validity.logical_len() == rows as usize,
+            "Parquet page has {} rows, offset index says {rows}",
+            validity.logical_len()
+        );
         let weight = page.weight;
         Ok(Step::Ready(page, weight))
     }
@@ -280,49 +390,96 @@ impl Codec for Pages {
     }
 }
 
-impl Page {
-    pub(crate) fn len(&self) -> u64 { self.validity.logical_len() as u64 }
-}
-
 impl Pages {
-    pub(crate) fn output(&self) -> DType { self.dtype.clone() }
-
     pub(crate) fn decompress(&self, raw: ByteBuffer) -> VortexResult<Page> {
         let chunk = &self.chunk;
-        let decoded = FastPageDecompressor::try_decode_page(&raw.into_bytes(), chunk.data_start, chunk.meta())?
-            .ok_or_else(|| vortex_err!("malformed Parquet page in column {}", chunk.column.path()))?;
+        let decoded = FastPageDecompressor::try_decode_page(
+            &raw.into_bytes(),
+            chunk.data_start,
+            chunk.meta(),
+        )?
+        .ok_or_else(|| vortex_err!("malformed Parquet page in column {}", chunk.column.path()))?;
         let encoding = decoded.encoding();
-        vortex_ensure!(self.codes == uses_dictionary(encoding) && is_known_encoding(chunk.layout.unwrap(), encoding),
-            "Parquet column {} has unlisted encoding {}", chunk.column.path(), encoding);
-        let (values, validity) = DefLevelSplitter::split_flat_page(&decoded, chunk.column.max_def_level())?;
+        vortex_ensure!(
+            self.codes == uses_dictionary(encoding)
+                && is_known_encoding(
+                    chunk.layout.vortex_expect("parsed chunk has a page layout"),
+                    encoding
+                ),
+            "Parquet column {} has unlisted encoding {}",
+            chunk.column.path(),
+            encoding
+        );
+        let (values, validity) =
+            DefLevelSplitter::split_flat_page(&decoded, chunk.column.max_def_level())?;
         let mut weight = decoded.buffer().len();
-        if let PageValidity::Nullable { valid, .. } = &validity { weight += valid.len().div_ceil(8) }
-        Ok(Page { encoding, values, validity, weight })
+        if let PageValidity::Nullable { valid, .. } = &validity {
+            weight += valid.len().div_ceil(8)
+        }
+        Ok(Page {
+            encoding,
+            values,
+            validity,
+            weight,
+        })
     }
 
-    pub(crate) fn decode_run<'a>(&self, selected: usize, run: impl ExactSizeIterator<Item = Piece<&'a Page>>,
-        ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    pub(crate) fn decode_run<'a>(
+        &self,
+        selected: usize,
+        run: impl ExactSizeIterator<Item = Piece<&'a Page>>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         let single = run.len() == 1;
         let layout = self.chunk.layout.vortex_expect("pages have a layout");
         if self.codes {
             let mut codes = Codes::new(selected, ctx.allocator());
             for p in run {
-                codes.append(&p.opened.values, &p.opened.validity, p.rows.start as usize, p.mask.len(), (!p.mask.all_true()).then_some(&p.mask))?;
+                codes.append(
+                    &p.opened.values,
+                    &p.opened.validity,
+                    usize::try_from(p.rows.start)?,
+                    p.mask.len(),
+                    (!p.mask.all_true()).then_some(&p.mask),
+                )?;
             }
             return codes.finish(&self.dtype);
         }
         let mut out = PageAccumulator::new(layout, selected, ctx.allocator());
         for p in run {
-            let Page { encoding, values, validity, .. } = p.opened;
-            let from = p.rows.start as usize;
+            let Page {
+                encoding,
+                values,
+                validity,
+                ..
+            } = p.opened;
+            let from = usize::try_from(p.rows.start)?;
             let mask = (!p.mask.all_true()).then_some(&p.mask);
-            if single && *encoding == Encoding::PLAIN
-                && let Some(a) = try_decode_single_plain_zero_copy(layout, values, validity.logical_len(), validity,
-                    &self.chunk.dtype, from, p.mask.len(), mask)?
+            if single
+                && *encoding == Encoding::PLAIN
+                && let Some(a) = try_decode_single_plain_zero_copy(
+                    layout,
+                    values,
+                    validity.logical_len(),
+                    validity,
+                    &self.chunk.dtype,
+                    from,
+                    p.mask.len(),
+                    mask,
+                )?
             {
                 return self.chunk.promote(a);
             }
-            out.append_page(values, *encoding, validity.logical_len(), validity, None, from, p.mask.len(), mask)?;
+            out.append_page(
+                values,
+                *encoding,
+                validity.logical_len(),
+                validity,
+                None,
+                from,
+                p.mask.len(),
+                mask,
+            )?;
         }
         self.chunk.promote(out.finish(&self.chunk.dtype, None)?)
     }

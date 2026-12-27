@@ -21,22 +21,44 @@ use scandal::plan::FieldOrdinal;
 use super::{downcast_plan, has_global_sort_prefix, is_buffer, supports_minmax_or_count_col};
 use crate::exec::{ScanEmit, ScandalExec};
 
+type Attach = fn(
+    &dyn ExecutionPlan,
+    usize,
+    arrow_schema::SortOptions,
+    usize,
+) -> Option<Arc<dyn ExecutionPlan>>;
+
 /// Asks the scan beneath `SortExec(fetch=K)` to visit promising regions first
 /// (`min` ASC / `max` DESC) so the sort can tighten its dynamic filter early.
 /// The sort still determines the winners when bounds are missing or arrive late.
-#[derive(Debug, Default, Clone)]
-pub struct TopKZoneOrderRule;
+#[derive(Debug, Clone)]
+pub struct TopKZoneOrderRule(Attach);
+
+impl Default for TopKZoneOrderRule {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl TopKZoneOrderRule {
     /// Creates a new [`TopKZoneOrderRule`].
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self(|plan, slot, options, _| {
+            let scan = plan.downcast_ref::<ScandalExec>()?;
+            Self::hinted_scan(scan, slot, options).map(|s| Arc::new(s) as _)
+        })
+    }
+
+    /// Share the sort and projection walk with another scan implementation.
+    pub const fn with_scan(attach: Attach) -> Self {
+        Self(attach)
     }
 
     /// A projection between a local sort and its merge preserves row counts.
     /// Follow it to the sort, whose expression is bound against its own input.
     fn hint_sort(
+        &self,
         plan: &Arc<dyn ExecutionPlan>,
         merge: Option<&SortPreservingMergeExec>,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
@@ -57,12 +79,18 @@ impl TopKZoneOrderRule {
             let Some(col) = (primary.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
                 return Ok(None);
             };
-            try_attach_zone_sort(Arc::clone(sort.input()), col.index(), primary.options)?
+            try_attach_zone_sort(
+                Arc::clone(sort.input()),
+                col.index(),
+                primary.options,
+                k,
+                self.0,
+            )?
         } else if (downcast_plan::<ProjectionExec>(plan).is_some() || is_buffer(plan))
             && plan.fetch().is_none()
             && let [child] = plan.children().as_slice()
         {
-            Self::hint_sort(child, merge)?
+            self.hint_sort(child, merge)?
         } else {
             return Ok(None);
         };
@@ -111,7 +139,7 @@ impl PhysicalOptimizerRule for TopKZoneOrderRule {
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let transformed = plan.transform_up(|node| {
             if let Some(merge) = downcast_plan::<SortPreservingMergeExec>(&node) {
-                if let Some(input) = Self::hint_sort(merge.input(), Some(merge))? {
+                if let Some(input) = self.hint_sort(merge.input(), Some(merge))? {
                     let updated = node.replace_children(
                         vec![input],
                         ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
@@ -119,7 +147,7 @@ impl PhysicalOptimizerRule for TopKZoneOrderRule {
                     return Ok(Transformed::yes(updated));
                 }
             } else if downcast_plan::<SortExec>(&node).is_some()
-                && let Some(updated) = Self::hint_sort(&node, None)?
+                && let Some(updated) = self.hint_sort(&node, None)?
             {
                 return Ok(Transformed::yes(updated));
             }
@@ -141,16 +169,15 @@ fn try_attach_zone_sort(
     plan: Arc<dyn ExecutionPlan>,
     projected_col_idx: usize,
     options: arrow_schema::SortOptions,
+    k: usize,
+    attach: Attach,
 ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
     let cur = plan;
     if cur.fetch().is_some() {
         return Ok(None);
     }
-    if let Some(scandal) = downcast_plan::<ScandalExec>(&cur) {
-        return Ok(
-            TopKZoneOrderRule::hinted_scan(scandal, projected_col_idx, options)
-                .map(|scan| Arc::new(scan) as Arc<dyn ExecutionPlan>),
-        );
+    if let Some(scan) = attach(cur.as_ref(), projected_col_idx, options, k) {
+        return Ok(Some(scan));
     }
 
     if let Some(filter) = downcast_plan::<FilterExec>(&cur) {
@@ -163,7 +190,8 @@ fn try_attach_zone_sort(
             }
             None => projected_col_idx,
         };
-        let Some(new_child) = try_attach_zone_sort(Arc::clone(filter.input()), inner_idx, options)?
+        let Some(new_child) =
+            try_attach_zone_sort(Arc::clone(filter.input()), inner_idx, options, k, attach)?
         else {
             return Ok(None);
         };
@@ -182,8 +210,13 @@ fn try_attach_zone_sort(
         let Some(inner_col) = (proj_expr.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
             return Ok(None);
         };
-        let Some(new_child) =
-            try_attach_zone_sort(Arc::clone(proj.input()), inner_col.index(), options)?
+        let Some(new_child) = try_attach_zone_sort(
+            Arc::clone(proj.input()),
+            inner_col.index(),
+            options,
+            k,
+            attach,
+        )?
         else {
             return Ok(None);
         };
@@ -202,7 +235,8 @@ fn try_attach_zone_sort(
         && cur.children().len() == 1
     {
         let child = Arc::clone(cur.children()[0]);
-        let Some(new_child) = try_attach_zone_sort(child, projected_col_idx, options)? else {
+        let Some(new_child) = try_attach_zone_sort(child, projected_col_idx, options, k, attach)?
+        else {
             return Ok(None);
         };
         return cur

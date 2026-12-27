@@ -26,17 +26,26 @@ struct Run {
     probe: Arc<Probe>,
     plan: Arc<Plan>,
     bounds: Vec<(i64, i64)>, // supplied by the writer
-    rows: Vec<Row>, // oracle only
+    rows: Vec<Row>,          // oracle only
 }
 
 impl Run {
     fn new(session: &VortexSession, source: usize, keys: Vec<i64>) -> Self {
         assert!(keys.windows(2).all(|w| w[0] < w[1]));
-        let rows: Vec<_> = keys.into_iter().enumerate()
-            .map(|(r, key)| (key, ((source as i64) << 32) + r as i64)).collect();
+        let rows: Vec<_> = keys
+            .into_iter()
+            .enumerate()
+            .map(|(r, key)| (key, ((source as i64) << 32) + r as i64))
+            .collect();
         let shape = Shape {
-            files: 1, groups: rows.len() / GROUP, pages: 1, page_rows: GROUP, open: true,
-            layout: Layout::Exact, refine: false, pads: [0; 6],
+            files: 1,
+            groups: rows.len() / GROUP,
+            pages: 1,
+            page_rows: GROUP,
+            open: true,
+            layout: Layout::Exact,
+            refine: false,
+            pads: [0; 6],
         };
         let (_, mut toy) = study::build(source as u64, shape, |rng, field, r| match field {
             ID => V::I(rows[r].0),
@@ -44,7 +53,10 @@ impl Run {
             _ => study::cell(rng, field, r),
         });
         toy.options.bare_root = true;
-        let costs = Costs { open_ps_per_byte: 0, decode_ps_per_value: 0 };
+        let costs = Costs {
+            open_ps_per_byte: 0,
+            decode_ps_per_value: 0,
+        };
         let probe = Arc::new(Probe::default());
         let plan = toy.plan(&probe, costs, session).unwrap();
         assert_eq!(plan.rows() as usize, rows.len());
@@ -53,7 +65,9 @@ impl Run {
         let names = ["id", "a"].into_iter().collect();
         let fields = StructFields::new(names, vec![field_dtype(ID), field_dtype(A)]);
         let dtype = DType::Struct(fields, Nullability::NonNullable);
-        let Node::Concat { row_ends, .. } = plan.shape() else { unreachable!() };
+        let Node::Concat { row_ends, .. } = plan.shape() else {
+            unreachable!()
+        };
         let groups = Arc::clone(&plan);
         let schema = dtype.clone();
         let children = move |i| {
@@ -62,18 +76,37 @@ impl Run {
                 Node::Deletes { child, deleted } => (Arc::clone(child), Some(deleted.clone())),
                 _ => (Arc::clone(&over), None),
             };
-            let Node::Struct { fields, .. } = group.shape() else { unreachable!() };
+            let Node::Struct { fields, .. } = group.shape() else {
+                unreachable!()
+            };
             let projected = Plan::group(group.rows(), schema.clone(), fields.clone()).unwrap();
-            let projected = group.evidence().iter().cloned().fold(projected, Plan::with_evidence);
+            let projected = group
+                .evidence()
+                .iter()
+                .cloned()
+                .fold(projected, Plan::with_evidence);
             Ok(Arc::new(match deletes {
                 Some(flags) => Plan::deletes(Arc::new(projected), flags).unwrap(),
                 None => projected,
             }))
         };
         let root = Plan::lazy(dtype, row_ends.clone(), children).unwrap();
-        let root = plan.evidence().iter().cloned().fold(root, Plan::with_evidence);
-        let bounds = rows.chunks(GROUP).map(|g| (g[0].0, g.last().unwrap().0)).collect();
-        Self { toy, probe, plan: Arc::new(root), bounds, rows }
+        let root = plan
+            .evidence()
+            .iter()
+            .cloned()
+            .fold(root, Plan::with_evidence);
+        let bounds = rows
+            .chunks(GROUP)
+            .map(|g| (g[0].0, g.last().unwrap().0))
+            .collect();
+        Self {
+            toy,
+            probe,
+            plan: Arc::new(root),
+            bounds,
+            rows,
+        }
     }
 }
 
@@ -86,22 +119,33 @@ impl Host {
             while let Some((i, _)) = tree.peek_winner() {
                 emit(inputs[i].head().unwrap());
                 let mut refill = false;
-                tree.next_step(|j| {
-                    let input = &mut inputs[j];
-                    input.advance();
-                    refill |= input.missing();
-                    input.head().map(|r| r.0)
-                }, i64::cmp);
+                tree.next_step(
+                    |j| {
+                        let input = &mut inputs[j];
+                        input.advance();
+                        refill |= input.missing();
+                        input.head().map(|r| r.0)
+                    },
+                    i64::cmp,
+                );
                 // A placeholder None is safe only until the current tie group is drained.
-                if refill { break }
+                if refill {
+                    break;
+                }
             }
-            if !inputs.iter().any(Input::missing) { return }
+            if !inputs.iter().any(Input::missing) {
+                return;
+            }
         }
     }
 }
 
 fn oracle(runs: &[Run]) -> Vec<Row> {
-    let mut rows: Vec<_> = runs.iter().rev().flat_map(|r| r.rows.iter().copied()).collect();
+    let mut rows: Vec<_> = runs
+        .iter()
+        .rev()
+        .flat_map(|r| r.rows.iter().copied())
+        .collect();
     rows.sort_by_key(|r| r.0);
     rows.dedup_by_key(|r| r.0);
     rows
@@ -116,11 +160,17 @@ fn compare(session: &VortexSession, name: &str, runs: &[Run], budget: usize) -> 
         assert_eq!(expected.next(), None);
     }
     let mut host = Host::new(session, budget);
-    let inputs = runs.iter().map(|r| host.open(&r.toy, r.plan.clone(), runs.len(), None)).collect();
+    let inputs = runs
+        .iter()
+        .map(|r| host.open(&r.toy, r.plan.clone(), runs.len(), None))
+        .collect();
     let mut expected = oracle(runs).into_iter();
     host.merge(inputs, |row| assert_eq!(Some(row), expected.next()));
     assert_eq!(expected.next(), None);
-    eprintln!("{name} {budget} serial {:?} merge {:?}", serial.work, host.work);
+    eprintln!(
+        "{name} {budget} serial {:?} merge {:?}",
+        serial.work, host.work
+    );
     assert_eq!(host.work.bytes, serial.work.bytes);
     host
 }
@@ -128,7 +178,9 @@ fn compare(session: &VortexSession, name: &str, runs: &[Run], budget: usize) -> 
 #[test]
 fn overlapping() {
     let session = new_scan_session();
-    let runs: Vec<_> = (0..4).map(|i| Run::new(&session, i, (0..512).collect())).collect();
+    let runs: Vec<_> = (0..4)
+        .map(|i| Run::new(&session, i, (0..512).collect()))
+        .collect();
     let ample = compare(&session, "equal", &runs, 32 << 10);
     assert_eq!(ample.work.forced, 0);
     let shared = compare(&session, "equal", &runs, 6144);
@@ -142,10 +194,14 @@ fn overlapping() {
 #[test]
 fn interleaved_with_ties() {
     let session = new_scan_session();
-    let runs: Vec<_> = (0..5).map(|i| {
-        let keys = (0..(4 + i) * GROUP).map(|r| (r * 5 + i % 3) as i64).collect();
-        Run::new(&session, i, keys)
-    }).collect();
+    let runs: Vec<_> = (0..5)
+        .map(|i| {
+            let keys = (0..(4 + i) * GROUP)
+                .map(|r| (r * 5 + i % 3) as i64)
+                .collect();
+            Run::new(&session, i, keys)
+        })
+        .collect();
     compare(&session, "interleaved", &runs, 32 << 10);
     compare(&session, "interleaved", &runs, 3072);
 }
@@ -171,7 +227,9 @@ fn skip() {
         floor.store(900, Relaxed);
         let mut suffix = vec![];
         host.merge(vec![input], |row| {
-            if row.0 >= 900 { suffix.push(row) }
+            if row.0 >= 900 {
+                suffix.push(row)
+            }
         });
         assert_eq!(suffix, run.rows[900..]);
         eprintln!("skip {budget} hint={hint} before={issued} {:?}", host.work);
@@ -187,7 +245,11 @@ fn skip() {
 // This operator accepts full, uniform, sorted inputs with known physical group
 // ends and enclosing non-null bounds. Use the same source order for both trees.
 enum Output {
-    Copy { source: usize, plan: Arc<Plan>, rows: Range<u64> },
+    Copy {
+        source: usize,
+        plan: Arc<Plan>,
+        rows: Range<u64>,
+    },
     Decoded(Row),
 }
 
@@ -203,25 +265,36 @@ impl Host {
             // Touching endpoints count as overlap, even through a third group.
             let mut first = BTreeMap::new();
             while let Some((i, &start)) = tree.peek_winner() {
-                if start > end { break }
+                if start > end {
+                    break;
+                }
                 first.entry(i).or_insert(group[i]);
                 end = end.max(runs[i].bounds[group[i]].1);
-                tree.next_step(|j| {
-                    group[j] += 1;
-                    lower(j, group[j])
-                }, i64::cmp);
+                tree.next_step(
+                    |j| {
+                        group[j] += 1;
+                        lower(j, group[j])
+                    },
+                    i64::cmp,
+                );
             }
             let k = first.len();
             let mut inputs = Vec::with_capacity(k);
             for (i, start) in first {
                 let run = &runs[i];
-                let Node::Concat { row_ends, .. } = run.plan.shape() else { unreachable!() };
+                let Node::Concat { row_ends, .. } = run.plan.shape() else {
+                    unreachable!()
+                };
                 let base = if start == 0 { 0 } else { row_ends[start - 1] };
                 let selected = if group[i] == start + 1 {
                     let child = run.plan.get(start).unwrap();
                     if k == 1 && matches!(child.shape(), Node::Struct { .. }) {
                         let rows = base..row_ends[start];
-                        emit(Output::Copy { source: i, plan: run.plan.clone(), rows });
+                        emit(Output::Copy {
+                            source: i,
+                            plan: run.plan.clone(),
+                            rows,
+                        });
                         continue;
                     }
                     child
@@ -234,7 +307,9 @@ impl Host {
                 };
                 inputs.push(self.open(&run.toy, selected, k, None));
             }
-            if inputs.is_empty() { continue }
+            if inputs.is_empty() {
+                continue;
+            }
             self.merge(inputs, |row| emit(Output::Decoded(row)));
         }
     }
@@ -243,7 +318,11 @@ impl Host {
 fn check_compaction(session: &VortexSession, name: &str, runs: &[Run], copies: usize) {
     let scan = compare(session, name, runs, 32 << 10);
     let mut host = Host::new(session, 32 << 10);
-    let decoded = || runs.iter().map(|r| r.probe.decoded.load(Relaxed)).sum::<u64>();
+    let decoded = || {
+        runs.iter()
+            .map(|r| r.probe.decoded.load(Relaxed))
+            .sum::<u64>()
+    };
     let before = decoded();
     let mut actual = vec![];
     let mut copied = 0;
@@ -260,7 +339,10 @@ fn check_compaction(session: &VortexSession, name: &str, runs: &[Run], copies: u
     let values = decoded() - before;
     let groups = runs.iter().map(|r| r.bounds.len()).sum::<usize>();
     assert_eq!(values as usize, 2 * GROUP * (groups - copies));
-    eprintln!("{name} compact {copied} copies {values} decoded {:?}", host.work);
+    eprintln!(
+        "{name} compact {copied} copies {values} decoded {:?}",
+        host.work
+    );
     assert!(host.work.bytes < scan.work.bytes);
     if copied == groups {
         assert_eq!(host.work.reads, 0);
@@ -270,10 +352,16 @@ fn check_compaction(session: &VortexSession, name: &str, runs: &[Run], copies: u
 #[test]
 fn passthrough() {
     let session = new_scan_session();
-    let disjoint: Vec<_> = (0..4).map(|i| {
-        let start = (3 - i) * 512;
-        Run::new(&session, i, (start..start + 512).map(|k| k as i64).collect())
-    }).collect();
+    let disjoint: Vec<_> = (0..4)
+        .map(|i| {
+            let start = (3 - i) * 512;
+            Run::new(
+                &session,
+                i,
+                (start..start + 512).map(|k| k as i64).collect(),
+            )
+        })
+        .collect();
     check_compaction(&session, "disjoint", &disjoint, 32);
 
     // A competitor touches two consecutive groups of the older run, including

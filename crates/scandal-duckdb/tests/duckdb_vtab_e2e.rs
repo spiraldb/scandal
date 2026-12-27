@@ -853,11 +853,14 @@ fn fallible_filters_only_see_live_rows_and_taken_branches() -> VortexResult<()> 
     let conn = db.connect()?;
     scandal_duckdb::initialize(&db)?;
     conn.query("SET max_vacuum_tasks=0")?;
-    conn.query("CREATE TABLE t AS SELECT i % 3 AS x,
+    conn.query(
+        "CREATE TABLE t AS SELECT i % 3 AS x,
         CASE WHEN i = 42 THEN 'bad' ELSE (i % 3)::VARCHAR END AS s
-        FROM range(250000) r(i)")?;
+        FROM range(250000) r(i)",
+    )?;
     conn.query("CHECKPOINT")?;
-    let sources = ["scandal", "next"].map(|host| format!("{host}_duckdb('{}', 't')", path.display()));
+    let sources =
+        ["scandal", "next"].map(|host| format!("{host}_duckdb('{}', 't')", path.display()));
     for condition in [
         "1 / x > 0",
         "CASE WHEN x = 0 THEN true ELSE 1 / x > 0 END",
@@ -866,7 +869,11 @@ fn fallible_filters_only_see_live_rows_and_taken_branches() -> VortexResult<()> 
         let sql = |table: &str| format!("SELECT count(*) FROM {table} WHERE {condition}");
         let expected = query_i64(&conn, &sql("t"))?;
         for source in &sources {
-            assert_eq!(query_i64(&conn, &sql(source))?, expected, "{source} {condition}");
+            assert_eq!(
+                query_i64(&conn, &sql(source))?,
+                expected,
+                "{source} {condition}"
+            );
         }
     }
     let sql = |table: &str| format!("SELECT count(*) FROM {table} WHERE CAST(s AS INTEGER) >= 0");

@@ -113,9 +113,8 @@ impl DuckDbStats {
         if !self.has_null && !self.has_no_null {
             return None;
         }
-        let mut stats = Self::merge_row_group_zone_stats(
-            std::slice::from_ref(self), &[], rows, dtype, false,
-        )?;
+        let mut stats =
+            Self::merge_row_group_zone_stats(std::slice::from_ref(self), &[], rows, dtype, false)?;
         stats.is_exact = false;
         Some(stats)
     }

@@ -1,27 +1,44 @@
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicI32, Ordering as Atomic};
 
+use scandal::ArrayExprExt;
+use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::dtype::{FieldNames, Nullability, PType, StructFields};
+use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
 use vortex_array::validity::Validity;
 use vortex_expr::{Expression, ScalarFnExprExt, and, binary, col, compare_with_mode, lit, not, or};
 use vortex_functions::expr::{dynamic, is_null};
 use vortex_functions::list_contains::{InList, ListContains};
-use scandal::ArrayExprExt;
-use vortex_array::scalar::NumericOperator;
 
 use super::*;
 
-struct Answer { proven_true: RowSet, proven_false: RowSet }
+struct Answer {
+    proven_true: RowSet,
+    proven_false: RowSet,
+}
 
 impl Conclusion {
-    fn answer(self) -> Answer { Answer { proven_false: self.reject, proven_true: self.accept } }
+    fn answer(self) -> Answer {
+        Answer {
+            proven_false: self.reject,
+            proven_true: self.accept,
+        }
+    }
 }
 
 impl Condition {
-    fn zones(&self, tables: &[(&Path, &ZoneTable)], ctx: &mut ExecutionCtx) -> VortexResult<Answer> {
-        let n = tables.iter().filter_map(|(_, t)| t.row_ends().last().copied()).max().unwrap_or_default();
+    fn zones(
+        &self,
+        tables: &[(&Path, &ZoneTable)],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Answer> {
+        let n = tables
+            .iter()
+            .filter_map(|(_, t)| t.row_ends().last().copied())
+            .max()
+            .unwrap_or_default();
         Ok(self.prove(0..n, tables, ctx)?.answer())
     }
 }
@@ -80,7 +97,15 @@ struct Table {
     validity: Vec<bool>,
 }
 
-const FLOATS: [f64; 7] = [f64::NEG_INFINITY, -1.0, -0.0, 0.0, 1.0, f64::INFINITY, f64::NAN];
+const FLOATS: [f64; 7] = [
+    f64::NEG_INFINITY,
+    -1.0,
+    -0.0,
+    0.0,
+    1.0,
+    f64::INFINITY,
+    f64::NAN,
+];
 const STRINGS: [&str; 8] = ["", "a", "ab", "abc", "abd", "b", "ba", "bab"];
 
 fn table(rng: &mut Rng, rows: usize, nullable_root: bool) -> Table {
@@ -136,7 +161,11 @@ impl Table {
         fn ints(values: &[Option<i32>]) -> Zone {
             Zone {
                 min: values.iter().flatten().min().map(|&v| v.into()),
-                upper: values.iter().flatten().max().map(|&v| InclusiveUpper(v.into())),
+                upper: values
+                    .iter()
+                    .flatten()
+                    .max()
+                    .map(|&v| InclusiveUpper(v.into())),
                 null_count: Some(values.iter().filter(|v| v.is_none()).count() as u64),
                 ..Default::default()
             }
@@ -148,7 +177,13 @@ impl Table {
                 let real = || values.iter().flatten().filter(|v| !v.is_nan()).copied();
                 // The sign of a zero bound depends on row order, as in real writers.
                 let ends = |keep: Ordering| {
-                    real().reduce(|a, b| if b.partial_cmp(&a) == Some(keep) { b } else { a })
+                    real().reduce(|a, b| {
+                        if b.partial_cmp(&a) == Some(keep) {
+                            b
+                        } else {
+                            a
+                        }
+                    })
                 };
                 let nans = values.iter().flatten().filter(|v| v.is_nan()).count();
                 let bound = |v: Option<f64>, rng: &mut Rng| {
@@ -227,13 +262,53 @@ fn predicate(rng: &mut Rng, mode: CompareMode, depth: usize) -> Expression {
             _ => {}
         }
     }
+    if rng.one_in(5) {
+        let field = rng.pick(&[0, 2, 3]);
+        let count = if rng.one_in(64) { 32768 } else { rng.below(12) };
+        let dtype = root_dtype(Nullability::NonNullable)
+            .as_struct_fields()
+            .field_by_index(field)
+            .unwrap();
+        let mut keys = (0..count)
+            .map(|i| {
+                if rng.one_in(12) {
+                    return Scalar::null(dtype.clone());
+                }
+                let value = match field {
+                    0 => Scalar::from(if count > 12 {
+                        i as i32 * 2
+                    } else {
+                        rng.below(10) as i32
+                    }),
+                    2 => Scalar::from(rng.pick(&FLOATS)),
+                    _ => Scalar::from(rng.pick(&STRINGS)),
+                };
+                value.cast(&dtype).unwrap()
+            })
+            .collect::<Vec<_>>();
+        if rng.one_in(2) {
+            keys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        }
+        let list = lit(Scalar::list(dtype, keys, Nullability::NonNullable));
+        let x = col(NAMES[field]);
+        return if rng.one_in(2) {
+            InList.new_expr(mode, [x, list])
+        } else {
+            ListContains.new_expr(mode, [list, x])
+        };
+    }
     let op = rng.pick(&OPS);
     match rng.below(6) {
         0 => is_null(col(rng.pick(&NAMES))),
         1 => compare_with_mode(op, mode, col("a"), col("b")),
         2 => compare_with_mode(op, mode, col("f"), lit(rng.pick(&FLOATS))),
         3 => compare_with_mode(op, mode, col("s"), lit(rng.pick(&STRINGS))),
-        _ => compare_with_mode(op, mode, col(rng.pick(&["a", "b"])), lit(rng.below(8) as i32)),
+        _ => compare_with_mode(
+            op,
+            mode,
+            col(rng.pick(&["a", "b"])),
+            lit(rng.below(8) as i32),
+        ),
     }
 }
 
@@ -250,29 +325,63 @@ fn unicode_prefix_needs_an_upper_limit() -> VortexResult<()> {
         null_count: Some(0),
         ..Default::default()
     };
-    let table = ZoneTable::from_zones(DType::Utf8(Nullability::Nullable), [2].into(), &[zone], &mut ctx)?;
+    let table = ZoneTable::from_zones(
+        DType::Utf8(Nullability::Nullable),
+        [2].into(),
+        &[zone],
+        &mut ctx,
+    )?;
     let field = Path::from(FieldOrdinal(3));
-    let proof = conditions.iter().next().unwrap().zones(&[(&field, &table)], &mut ctx)?;
+    let proof = conditions
+        .iter()
+        .next()
+        .unwrap()
+        .zones(&[(&field, &table)], &mut ctx)?;
     assert!(!proof.proven_true.contains(1));
     Ok(())
 }
 
 #[test]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "One interval, including its boundaries, is the input."
+)]
 fn missing_and_outward_upper_bounds() -> VortexResult<()> {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = root_dtype(Nullability::NonNullable);
-    let filter = compare_with_mode(CompareOperator::Eq, CompareMode::TOTAL_ORDER, col("s"), lit("zebra")).bind(&dtype)?;
+    let filter = compare_with_mode(
+        CompareOperator::Eq,
+        CompareMode::TOTAL_ORDER,
+        col("s"),
+        lit("zebra"),
+    )
+    .bind(&dtype)?;
     let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
     let zones = [
         // ["apple", "zebra"] with only the prefixes "a" and "z". Omit "z".
-        Zone { min: Some("a".into()), ..Default::default() },
+        Zone {
+            min: Some("a".into()),
+            ..Default::default()
+        },
         // ["apple"] rounded up to "b", even without a lower bound.
-        Zone { upper: Some(InclusiveUpper("b".into())), ..Default::default() },
+        Zone {
+            upper: Some(InclusiveUpper("b".into())),
+            ..Default::default()
+        },
     ];
-    let table = ZoneTable::from_zones(DType::Utf8(Nullability::Nullable), [2, 3].into(), &zones, &mut ctx)?;
+    let table = ZoneTable::from_zones(
+        DType::Utf8(Nullability::Nullable),
+        [2, 3].into(),
+        &zones,
+        &mut ctx,
+    )?;
     let field = Path::from(FieldOrdinal(3));
-    let proof = conditions.iter().next().unwrap().zones(&[(&field, &table)], &mut ctx)?;
+    let proof = conditions
+        .iter()
+        .next()
+        .unwrap()
+        .zones(&[(&field, &table)], &mut ctx)?;
     assert_eq!(proof.proven_false.to_runs_vec(), [2..3]);
     Ok(())
 }
@@ -289,11 +398,14 @@ fn proofs_agree_with_exact_filters() -> VortexResult<()> {
     let mut floats = [0_u64; 4];
     for case in 0..3000 {
         let nullable_root = rng.one_in(3);
-        let mode = CompareMode::new(if case % 2 == 0 {
-            FloatOrder::TotalOrder
-        } else {
-            FloatOrder::Ieee754
-        });
+        let mode = CompareMode::new(
+            [
+                FloatOrder::TotalOrder,
+                FloatOrder::Ieee754,
+                FloatOrder::ZerosEqual,
+                FloatOrder::Canonical,
+            ][case % 4],
+        );
         let dtype = root_dtype(nullable_root.into());
         let rows = 1 + rng.below(40);
         let table = table(&mut rng, rows, nullable_root);
@@ -332,7 +444,10 @@ fn proofs_agree_with_exact_filters() -> VortexResult<()> {
         let stats_at = |row: usize| -> Vec<_> {
             raw.iter()
                 .map(|(f, ends, stats)| {
-                    (*f, stats[ends.partition_point(|&end| end <= row as u64)].clone())
+                    (
+                        *f,
+                        stats[ends.partition_point(|&end| end <= row as u64)].clone(),
+                    )
                 })
                 .collect()
         };
@@ -356,15 +471,31 @@ fn proofs_agree_with_exact_filters() -> VortexResult<()> {
                         stats_at(row)
                     )
                 };
-                assert!(!(hit && proof.proven_false.contains(row as u64)), "{}", context());
-                assert!(hit || !proof.proven_true.contains(row as u64), "{}", context());
+                assert!(
+                    !(hit && proof.proven_false.contains(row as u64)),
+                    "{}",
+                    context()
+                );
+                assert!(
+                    hit || !proof.proven_true.contains(row as u64),
+                    "{}",
+                    context()
+                );
             }
             let mut counts = [proof.proven_false.len(), 0, proof.proven_true.len(), 0];
             let mut start = 0;
             for &end in shared.iter().flat_map(|ends| ends.iter()) {
                 let zone = exact.slice(std::mem::replace(&mut start, end as usize)..end as usize);
-                counts[1] += if zone.all_false() { zone.len() as u64 } else { 0 };
-                counts[3] += if zone.all_true() { zone.len() as u64 } else { 0 };
+                counts[1] += if zone.all_false() {
+                    zone.len() as u64
+                } else {
+                    0
+                };
+                counts[3] += if zone.all_true() {
+                    zone.len() as u64
+                } else {
+                    0
+                };
             }
             if shared.is_none() {
                 counts = [0; 4];
@@ -389,9 +520,14 @@ fn proofs_agree_with_exact_filters() -> VortexResult<()> {
             .to_mask_fill_null_false(&mut ctx)?;
         assert_eq!(all, whole, "case {case} {filter}");
     }
-    println!("proven of provable, false then true: single {single:?} joint {joint:?} floats {floats:?}");
+    println!(
+        "proven of provable, false then true: single {single:?} joint {joint:?} floats {floats:?}"
+    );
     for [no, all_no, yes, all_yes] in [single, joint, floats] {
-        assert!(no * 10 > all_no && yes * 5 > all_yes, "{no}/{all_no} {yes}/{all_yes}");
+        assert!(
+            no * 10 > all_no && yes * 5 > all_yes,
+            "{no}/{all_no} {yes}/{all_yes}"
+        );
     }
     Ok(())
 }
@@ -403,7 +539,12 @@ fn guarded_division_waits_for_its_guard() -> VortexResult<()> {
     let dtype = root_dtype(Nullability::NonNullable);
     let ratio = binary(NumericOperator::Div, lit(12_i32), col("a"));
     let filter = and(
-        compare_with_mode(CompareOperator::NotEq, CompareMode::TOTAL_ORDER, col("a"), lit(0)),
+        compare_with_mode(
+            CompareOperator::NotEq,
+            CompareMode::TOTAL_ORDER,
+            col("a"),
+            lit(0),
+        ),
         and(
             compare_with_mode(CompareOperator::Gt, CompareMode::TOTAL_ORDER, ratio, lit(2)),
             is_null(col("b")),
@@ -430,6 +571,10 @@ fn guarded_division_waits_for_its_guard() -> VortexResult<()> {
 }
 
 #[test]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "One interval, including its boundaries, is the input."
+)]
 fn two_fields_prove_jointly_across_cuts() -> VortexResult<()> {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
@@ -444,7 +589,10 @@ fn two_fields_prove_jointly_across_cuts() -> VortexResult<()> {
     let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
     let condition = conditions.get(ConditionId(0));
     let [first, second] = [0, 1].map(|f| Path::from(FieldOrdinal(f)));
-    assert_eq!(condition.fields().cloned().collect::<Vec<_>>(), [first.clone(), second.clone()]);
+    assert_eq!(
+        condition.fields().cloned().collect::<Vec<_>>(),
+        [first.clone(), second.clone()]
+    );
     let mut table = |ends: [u64; 3], values: [(i32, i32); 3]| {
         let zones = values.map(|(min, max)| Zone {
             min: Some(min.into()),
@@ -461,8 +609,7 @@ fn two_fields_prove_jointly_across_cuts() -> VortexResult<()> {
     let proof = condition.zones(&[(&first, &a), (&second, &b)], &mut ctx)?;
     assert_eq!(proof.proven_true.to_runs_vec(), [0..10]);
     assert_eq!(proof.proven_false.to_runs_vec(), [20..30]);
-    let proof =
-        condition.zones(&[(&first, &a), (&second, &moved)], &mut ctx)?;
+    let proof = condition.zones(&[(&first, &a), (&second, &moved)], &mut ctx)?;
     assert_eq!(proof.proven_true.to_runs_vec(), [0..10]);
     assert_eq!(proof.proven_false.to_runs_vec(), [20..30]);
     Ok(())
@@ -488,37 +635,86 @@ fn values_decide_only_what_holds_for_all_rows() -> VortexResult<()> {
         (is_null(col("a")), vec![1, 3], false, open),
         (is_null(col("a")), vec![1, 3], true, no),
         (is_null(col("a")), vec![], false, yes),
-        (or(is_null(col("a")), op(CompareOperator::Gt, 0)), vec![1, 3], false, yes),
+        (
+            or(is_null(col("a")), op(CompareOperator::Gt, 0)),
+            vec![1, 3],
+            false,
+            yes,
+        ),
         // It would fail on an entry that a guard keeps out.
-        (compare_with_mode(CompareOperator::Gt, CompareMode::TOTAL_ORDER, ratio, lit(2)), vec![0], true, open),
-        (compare_with_mode(CompareOperator::Lt, CompareMode::TOTAL_ORDER, col("a"), col("b")), vec![0], true, open),
+        (
+            compare_with_mode(CompareOperator::Gt, CompareMode::TOTAL_ORDER, ratio, lit(2)),
+            vec![0],
+            true,
+            open,
+        ),
+        (
+            compare_with_mode(
+                CompareOperator::Lt,
+                CompareMode::TOTAL_ORDER,
+                col("a"),
+                col("b"),
+            ),
+            vec![0],
+            true,
+            open,
+        ),
     ];
     for (expr, values, not_null, want) in cases {
-        for (dtype, not_null) in [(root_dtype(Nullability::NonNullable), not_null), (nullable_root.clone(), false)] {
+        for (dtype, not_null) in [
+            (root_dtype(Nullability::NonNullable), not_null),
+            (nullable_root.clone(), false),
+        ] {
             let filter = expr.bind(&dtype)?;
             let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
-            let values = PrimitiveArray::from_option_iter(values.iter().copied().map(Some)).into_array();
+            let values =
+                PrimitiveArray::from_option_iter(values.iter().copied().map(Some)).into_array();
             let condition = conditions.get(ConditionId(0));
             let mut prove = |valid| {
                 let mut facts = Facts::default();
                 if let Some(path) = condition.decided_by() {
-                    facts.meet(0..10, &Runs::values(path.clone(), 10, Dictionary::from_array(&values)), None);
+                    facts.meet(
+                        0..10,
+                        &Runs::values(path.clone(), 10, Dictionary::from_array(&values)),
+                    );
                     if valid {
-                        let count = Zone { null_count: Some(0), ..Default::default() };
-                        let table = ZoneTable::from_zones(values.dtype().clone(), [10].into(), &[count], &mut ctx).unwrap();
-                        facts.meet(0..10, &Runs::zones(path.clone(), 0, &table, &mut ctx).unwrap(), None);
+                        let count = Zone {
+                            null_count: Some(0),
+                            ..Default::default()
+                        };
+                        let table = ZoneTable::from_zones(
+                            values.dtype().clone(),
+                            [10].into(),
+                            &[count],
+                            &mut ctx,
+                        )
+                        .unwrap();
+                        facts.meet(
+                            0..10,
+                            &Runs::zones(path.clone(), 0, &table, &mut ctx).unwrap(),
+                        );
                     }
                 }
-                condition.judge(&facts, 0..10, false, &mut ctx).unwrap().answer()
+                condition
+                    .judge(&facts, 0..10, false, &mut ctx)
+                    .unwrap()
+                    .answer()
             };
             let proof = prove(not_null);
-            let got = (proof.proven_false.len() == 10, proof.proven_true.len() == 10);
+            let got = (
+                proof.proven_false.len() == 10,
+                proof.proven_true.len() == 10,
+            );
             if !dtype.is_nullable() {
                 assert_eq!(got, want, "{expr}");
             } else {
                 // Statistics of the field do not speak for rows whose struct is null.
                 let claimed = prove(true);
-                assert_eq!((claimed.proven_false, claimed.proven_true), (proof.proven_false, proof.proven_true), "{expr}");
+                assert_eq!(
+                    (claimed.proven_false, claimed.proven_true),
+                    (proof.proven_false, proof.proven_true),
+                    "{expr}"
+                );
             }
         }
     }
@@ -526,6 +722,10 @@ fn values_decide_only_what_holds_for_all_rows() -> VortexResult<()> {
 }
 
 #[test]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "One interval, including its boundaries, is the input."
+)]
 fn dynamic_bound_tightens() -> VortexResult<()> {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
@@ -541,13 +741,18 @@ fn dynamic_bound_tightens() -> VortexResult<()> {
         col("a"),
     )
     .bind(&dtype)?;
-    assert!(Conditions::compile(&dtype, Some(&filter), &[], &session).is_err(), "a filter that changes");
+    assert!(
+        Conditions::compile(&dtype, Some(&filter), &[], &session).is_err(),
+        "a filter that changes"
+    );
     let conditions = Conditions::compile(&dtype, None, &[Advice::new(filter)?], &session)?;
     let condition = conditions.get(ConditionId(0));
     assert!(condition.is_advice());
     let columns = ZoneColumns {
         min: Some(PrimitiveArray::from_iter([0_i32, 10, 20]).into_array()),
-        upper: Some(InclusiveUpper(PrimitiveArray::from_iter([9_i32, 19, 29]).into_array())),
+        upper: Some(InclusiveUpper(
+            PrimitiveArray::from_iter([9_i32, 19, 29]).into_array(),
+        )),
         null_count: Some(PrimitiveArray::from_iter([0_u64, 0, 0]).into_array()),
         ..Default::default()
     };
@@ -567,16 +772,43 @@ fn null_in_a_literal_list_under_not() -> VortexResult<()> {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = DType::Primitive(PType::I32, Nullability::Nullable);
-    let rows = StructArray::try_from_iter([("a", PrimitiveArray::from_option_iter(
-        [Some(1_i32), Some(2), None]).into_array())])?.into_array();
-    let list = lit(Scalar::list(Arc::new(dtype.clone()), vec![Scalar::from(1_i32).cast(&dtype)?,
-        Scalar::null(dtype.clone())], Nullability::NonNullable));
-    let point = |i: i32| Zone { min: Some(i.into()), upper: Some(InclusiveUpper(i.into())),
-        null_count: Some(0), ..Default::default() };
-    let table = ZoneTable::from_zones(dtype, [1, 2, 3].into(),
-        &[point(1), point(2), Zone { null_count: Some(1), ..Default::default() }], &mut ctx)?;
+    let rows = StructArray::try_from_iter([(
+        "a",
+        PrimitiveArray::from_option_iter([Some(1_i32), Some(2), None]).into_array(),
+    )])?
+    .into_array();
+    let list = lit(Scalar::list(
+        Arc::new(dtype.clone()),
+        vec![
+            Scalar::from(1_i32).cast(&dtype)?,
+            Scalar::null(dtype.clone()),
+        ],
+        Nullability::NonNullable,
+    ));
+    let point = |i: i32| Zone {
+        min: Some(i.into()),
+        upper: Some(InclusiveUpper(i.into())),
+        null_count: Some(0),
+        ..Default::default()
+    };
+    let table = ZoneTable::from_zones(
+        dtype,
+        [1, 2, 3].into(),
+        &[
+            point(1),
+            point(2),
+            Zone {
+                null_count: Some(1),
+                ..Default::default()
+            },
+        ],
+        &mut ctx,
+    )?;
     let mode = CompareMode::TOTAL_ORDER;
-    for expr in [InList.new_expr(mode, [col("a"), list.clone()]), ListContains.new_expr(mode, [list, col("a")])] {
+    for expr in [
+        InList.new_expr(mode, [col("a"), list.clone()]),
+        ListContains.new_expr(mode, [list, col("a")]),
+    ] {
         let filter = not(expr).bind(rows.dtype())?;
         let conditions = Conditions::compile(rows.dtype(), Some(&filter), &[], &session)?;
         let c = conditions.get(ConditionId(0));
@@ -590,125 +822,398 @@ fn null_in_a_literal_list_under_not() -> VortexResult<()> {
 }
 
 #[test]
-fn map_masks_match_scalar_claims() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
-    let mut ctx = ExecutionCtx::new(session.clone());
-    let root = root_dtype(Nullability::NonNullable);
-    let mut rng = Rng(753719);
-    let values = table(&mut rng, 734, false);
-    for field in [0,2,3] {
-        let ends = cuts(&mut rng,734);
-        let mut start = 0;
-        let stats: Vec<_> = ends.iter().map(|&end| {
-            let rows = std::mem::replace(&mut start,end as usize)..end as usize;
-            values.zone(&mut rng,field,rows)
-        }).collect();
-        let dtype = root.as_struct_fields().field_by_index(field).unwrap();
-        let table = Arc::new(ZoneTable::from_zones(dtype,ends,&stats,&mut ctx)?);
-        let path = Path::from(FieldOrdinal(field));
-        for order in [FloatOrder::TotalOrder,FloatOrder::Ieee754,FloatOrder::Canonical] {
-            for op in OPS {
-                let rhs = match field {
-                    0 => lit(3i32),
-                    2 => lit(rng.pick(&FLOATS)),
-                    _ => lit("ab"),
-                };
-                let expr = compare_with_mode(op,CompareMode::new(order),col(NAMES[field]),rhs).bind(&root)?;
-                let cs = Conditions::compile(&root,Some(&expr),&[],&session)?;
-                let c = cs.get(ConditionId(0));
-                let expected = c.prove(37..771,&[(&path,&table)],&mut ctx)?;
-                crate::tests::work::ZONES.set(0);
-                let mut facts = Facts::default();
-                let runs = Runs::map(path.clone(),37,table.clone(),&ctx);
-                facts.meet(37..771,&runs,None);
-                crate::lattice::work::measured();
-                let got = c.judge(&facts,37..771,false,&mut ctx)?;
-                assert_eq!(crate::lattice::work::measured().generic_comparisons,0);
-                assert_eq!(got.reject,expected.reject,"{expr}");
-                assert_eq!(got.accept,expected.accept,"{expr}");
-                assert_eq!(crate::tests::work::ZONES.get(),0,"scalar extraction for {expr}");
-
-                // A second, coarser map can supply missing counts or
-                // either half of a point. Its cuts need not line up.
-                let coarse: Vec<_> = (0..734).step_by(17)
-                    .map(|i| values.zone(&mut rng,field,i..(i+17).min(734))).collect();
-                let ends = (0..734).step_by(17).map(|i| (i+17).min(734)).collect();
-                let coarse = Arc::new(ZoneTable::from_zones(table.dtype().clone(),ends,&coarse,&mut ctx)?);
-                let expected = c.prove(37..771,&[(&path,&table),(&path,&coarse)],&mut ctx)?;
-                crate::tests::work::ZONES.set(0);
-                facts.meet(37..771,&Runs::map(path.clone(),37,coarse,&ctx),None);
-                crate::lattice::work::measured();
-                let got = c.judge(&facts,37..771,false,&mut ctx)?;
-                assert_eq!(crate::lattice::work::measured().generic_comparisons,0);
-                assert_eq!(got.reject,expected.reject,"joint {expr}");
-                assert_eq!(got.accept,expected.accept,"joint {expr}");
-                assert_eq!(crate::tests::work::ZONES.get(),0,"joint scalar extraction for {expr}");
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn tightening_does_not_revisit_the_map() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
-    let mut ctx = ExecutionCtx::new(session.clone());
-    let root = root_dtype(Nullability::NonNullable);
-    let bound = Arc::new(AtomicI32::new(80));
-    let live = bound.clone();
-    let filter = dynamic(CompareOperator::Lt,move || Some(live.load(Atomic::SeqCst).into()),
-        DType::Primitive(PType::I32,Nullability::NonNullable),true,col("a")).bind(&root)?;
-    let cs = Conditions::compile(&root,None,&[Advice::new(filter)?],&session)?;
-    let c = cs.get(ConditionId(0));
-    let minima = (0..101).map(|i| i*41%101).collect::<Vec<i32>>();
-    let table = Arc::new(ZoneTable::try_new(root.as_struct_fields().field_by_index(0).unwrap(),
-        (1..=101).collect::<Vec<_>>().into(),ZoneColumns {
-            min:Some(PrimitiveArray::from_iter(minima.clone()).into_array()),..Default::default()
-        },&mut ctx)?);
-    let mut facts = Facts::default();
-    facts.meet(0..101,&Runs::map(FieldOrdinal(0).into(),0,table,&ctx),None);
-    crate::tests::work::ZONES.set(0);
-    crate::tests::work::FACTS.set(0);
-    ZONE_TRIALS.set(0);
-    for limit in (0..=80).rev() {
-        bound.store(limit,Atomic::SeqCst);
-        let got = c.judge(&facts,0..101,false,&mut ctx)?;
-        assert!(got.accept.is_empty());
-        for (i,&v) in minima.iter().enumerate() {
-            assert_eq!(got.reject.contains(i as u64),v >= limit);
-        }
-    }
-    assert!(crate::tests::work::FACTS.get() <= 101,"rescanned domains");
-    assert_eq!(ZONE_TRIALS.get(),1,"re-evaluated the map");
-    Ok(())
-}
-
-#[test]
 fn page_bounds_and_row_group_counts_work_together() -> VortexResult<()> {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let root = root_dtype(Nullability::NonNullable);
-    let expr = compare_with_mode(CompareOperator::Lt,CompareMode::TOTAL_ORDER,col("a"),lit(2)).bind(&root)?;
-    let cs = Conditions::compile(&root,Some(&expr),&[],&session)?;
+    let expr = compare_with_mode(
+        CompareOperator::Lt,
+        CompareMode::TOTAL_ORDER,
+        col("a"),
+        lit(2),
+    )
+    .bind(&root)?;
+    let cs = Conditions::compile(&root, Some(&expr), &[], &session)?;
     let field = root.as_struct_fields().field_by_index(0).unwrap();
-    let group = ZoneTable::from_zones(field.clone(),[12].into(),&[
-        Zone { null_count:Some(0),..Default::default() }
-    ],&mut ctx)?;
-    let pages = ZoneTable::from_zones(field,[4,8,12].into(),&[
-        Zone { upper:Some(InclusiveUpper(1.into())),..Default::default() },
-        Zone::default(),
-        Zone { min:Some(2.into()),..Default::default() },
-    ],&mut ctx)?;
+    let group = ZoneTable::from_zones(
+        field.clone(),
+        [12].into(),
+        &[Zone {
+            null_count: Some(0),
+            ..Default::default()
+        }],
+        &mut ctx,
+    )?;
+    let pages = ZoneTable::from_zones(
+        field,
+        [4, 8, 12].into(),
+        &[
+            Zone {
+                upper: Some(InclusiveUpper(1.into())),
+                ..Default::default()
+            },
+            Zone::default(),
+            Zone {
+                min: Some(2.into()),
+                ..Default::default()
+            },
+        ],
+        &mut ctx,
+    )?;
     let path = Path::from(FieldOrdinal(0));
-    let runs = [group,pages].map(|table| Runs::map(path.clone(),5,Arc::new(table),&ctx));
-    crate::tests::work::ZONES.set(0);
-    for order in [[0,1],[1,0]] {
+    let runs = [
+        Runs::zones(path.clone(), 5, &group, &mut ctx)?,
+        Runs::zones(path.clone(), 5, &pages, &mut ctx)?,
+    ];
+    for order in [[0, 1], [1, 0]] {
         let mut facts = Facts::default();
-        for i in order { facts.meet(5..17,&runs[i],None); }
-        let result = cs.get(ConditionId(0)).judge(&facts,6..16,false,&mut ctx)?;
-        assert_eq!(result.accept,RowSet::from_range(6..9));
-        assert_eq!(result.reject,RowSet::from_range(13..16));
+        for i in order {
+            facts.meet(5..17, &runs[i]);
+        }
+        let result = cs
+            .get(ConditionId(0))
+            .judge(&facts, 6..16, false, &mut ctx)?;
+        assert_eq!(result.accept, RowSet::from_range(6..9));
+        assert_eq!(result.reject, RowSet::from_range(13..16));
     }
-    assert_eq!(crate::tests::work::ZONES.get(),0);
+    Ok(())
+}
+
+#[test]
+fn a_membership_index_is_asked_once_across_zones() -> VortexResult<()> {
+    #[derive(Debug)]
+    struct Absent(Arc<AtomicI32>);
+    impl Membership for Absent {
+        fn excludes(&self, _: &MembershipClause) -> bool {
+            self.0.fetch_add(1, Atomic::Relaxed);
+            true
+        }
+    }
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let root = root_dtype(Nullability::NonNullable);
+    let expr = compare_with_mode(
+        CompareOperator::Eq,
+        CompareMode::TOTAL_ORDER,
+        col("a"),
+        lit(2),
+    )
+    .bind(&root)?;
+    let cs = Conditions::compile(&root, Some(&expr), &[], &session)?;
+    let field = root.as_struct_fields().field_by_index(0).unwrap();
+    let calls = Arc::new(AtomicI32::new(0));
+    let table = ZoneTable::from_zones(
+        field,
+        [4, 8].into(),
+        &[Zone::default(), Zone::default()],
+        &mut ctx,
+    )?
+    .with_membership(Absent(calls.clone()));
+    let path = Path::from(FieldOrdinal(0));
+    let c = cs.get(ConditionId(0));
+    let result = c.prove(5..13, &[(&path, &table)], &mut ctx)?;
+    assert_eq!(result.reject, RowSet::from_range(5..13));
+    assert_eq!(calls.swap(0, Atomic::Relaxed), 1);
+    let mut facts = Facts::default();
+    facts.meet(5..13, &Runs::zones(path.clone(), 5, &table, &mut ctx)?);
+    assert_eq!(
+        c.judge(&facts, 6..12, false, &mut ctx)?.reject,
+        RowSet::from_range(6..12)
+    );
+    assert_eq!(calls.swap(0, Atomic::Relaxed), 1);
+    // Meeting a dictionary materializes the map. Its index still applies.
+    let values = PrimitiveArray::from_iter([1i32, 2, 3]).into_array();
+    facts.meet(
+        5..13,
+        &Runs::values(path, 13, Dictionary::from_array(&values)),
+    );
+    assert_eq!(
+        c.judge(&facts, 5..13, true, &mut ctx)?.reject,
+        RowSet::from_range(5..13)
+    );
+    assert_eq!(calls.load(Atomic::Relaxed), 1);
+    Ok(())
+}
+
+impl Table {
+    fn rows(&self, at: &[usize]) -> Self {
+        Self {
+            ints: [0, 1].map(|i| at.iter().map(|&r| self.ints[i][r]).collect()),
+            floats: at.iter().map(|&r| self.floats[r]).collect(),
+            strings: at.iter().map(|&r| self.strings[r].clone()).collect(),
+            validity: at.iter().map(|&r| self.validity[r]).collect(),
+        }
+    }
+
+    fn is_null(&self, field: usize, row: usize) -> bool {
+        match field {
+            2 => self.floats[row].is_none(),
+            3 => self.strings[row].is_none(),
+            i => self.ints[i][row].is_none(),
+        }
+    }
+}
+
+/// A conjunct over one column. Division fails on the entry 0.
+fn conjunct(rng: &mut Rng, mode: CompareMode, field: usize, depth: usize) -> Expression {
+    if depth > 0 && rng.one_in(2) {
+        let (a, b) = (
+            conjunct(rng, mode, field, depth - 1),
+            conjunct(rng, mode, field, depth - 1),
+        );
+        return match rng.below(3) {
+            0 => not(a),
+            1 => or(a, b),
+            _ => and(a, b),
+        };
+    }
+    let op = rng.pick(&OPS);
+    match (field, rng.below(8)) {
+        (_, 0) => is_null(col(NAMES[field])),
+        (0, 1) => compare_with_mode(
+            op,
+            mode,
+            binary(NumericOperator::Div, lit(12_i32), col("a")),
+            lit(2_i32),
+        ),
+        (0, _) => compare_with_mode(op, mode, col("a"), lit(rng.below(8) as i32)),
+        (2, _) => compare_with_mode(op, mode, col("f"), lit(rng.pick(&FLOATS))),
+        _ => compare_with_mode(op, mode, col("s"), lit(rng.pick(&STRINGS))),
+    }
+}
+
+#[test]
+fn dictionary_evidence_matches_every_entry_that_a_zone_allows() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let mut rng = Rng(0x5DEE_CE66_D051_F00D);
+    let root = root_dtype(Nullability::NonNullable);
+    let (mut decided, mut fallible, mut by_bounds) = (0, 0, 0);
+    for case in 0..3000 {
+        let mode = CompareMode::new(rng.pick(&[FloatOrder::TotalOrder, FloatOrder::Ieee754]));
+        let field = rng.pick(&[0, 2, 3]);
+        let path = Path::from(FieldOrdinal(field));
+        let rows = 1 + rng.below(40);
+        // Entries that no row refers to can only withhold a proof.
+        let spare = rng.below(6);
+        let all = table(&mut rng, rows + spare, false);
+        let mut seen = vec![];
+        let order: Vec<_> = (0..rows + spare)
+            .filter(|&r| {
+                let v = match field {
+                    2 => format!("{:?}", all.floats[r]),
+                    3 => format!("{:?}", all.strings[r]),
+                    i => format!("{:?}", all.ints[i][r]),
+                };
+                let new = !seen.contains(&v);
+                if new {
+                    seen.push(v)
+                }
+                new && (r >= rows || !all.is_null(field, r))
+            })
+            .collect();
+        let entries = all.rows(&order);
+        let input = entries.array(false, std::slice::from_ref(&path));
+        let nothing = Table {
+            ints: [vec![None], vec![None]],
+            floats: vec![None],
+            strings: vec![None],
+            validity: vec![true],
+        };
+        let filter = (0..1 + rng.below(3))
+            .map(|_| conjunct(&mut rng, mode, field, 2))
+            .reduce(and)
+            .unwrap();
+        let conditions = Conditions::compile(&root, Some(&filter.bind(&root)?), &[], &session)?;
+        let ends = cuts(&mut rng, rows);
+        let mut start = 0;
+        let stats: Vec<_> = ends
+            .iter()
+            .map(|&end| {
+                let rows = std::mem::replace(&mut start, end as usize)..end as usize;
+                all.zone(&mut rng, field, rows)
+            })
+            .collect();
+        let dtype = root.as_struct_fields().field_by_index(field).unwrap();
+        let zones = Runs::zones(
+            path.clone(),
+            0,
+            &ZoneTable::from_zones(dtype.clone(), ends.clone(), &stats, &mut ctx)?,
+            &mut ctx,
+        )?;
+        let column = {
+            let s = input.clone().execute::<StructArray>(&mut ctx)?;
+            s.unmasked_field(0).clone()
+        };
+        let shared = Dictionary::from_array(&column);
+        // Tiny runs need not pay to sort entries. Exercise completeness once a
+        // previous large run has justified building the ordered index.
+        if let Some(zone) = stats.iter().find(|z| z.min.is_some() || z.upper.is_some()) {
+            shared.between(
+                zone.min.as_ref(),
+                zone.upper.as_ref().map(|upper| &upper.0),
+                u64::MAX,
+                &mut ctx,
+            )?;
+        }
+        for c in conditions.iter() {
+            if c.fields().count() != 1 {
+                continue;
+            }
+            let hits = c.filter(&input, &mut ctx);
+            let null = c.filter(&nothing.array(false, std::slice::from_ref(&path)), &mut ctx);
+            let rows_input = all
+                .rows(&(0..rows).collect::<Vec<_>>())
+                .array(false, std::slice::from_ref(&path));
+            for (zoned, first) in [(false, false), (true, false), (true, true)] {
+                let values = Runs::values(path.clone(), rows as u64, shared.clone());
+                let mut facts = Facts::default();
+                if zoned && first {
+                    facts.meet(0..rows as u64, &zones);
+                }
+                facts.meet(0..rows as u64, &values);
+                if zoned && !first {
+                    facts.meet(0..rows as u64, &zones);
+                }
+                let proof = c.judge(&facts, 0..rows as u64, false, &mut ctx)?.answer();
+                if c.fallible {
+                    fallible += 1;
+                    assert!(
+                        proof.proven_false.is_empty() && proof.proven_true.is_empty(),
+                        "{}",
+                        c.expr()
+                    );
+                    continue;
+                }
+                let (hits, null) = (hits.as_ref().unwrap(), null.as_ref().unwrap().value(0));
+                let exact = c.filter(&rows_input, &mut ctx)?;
+                for row in 0..rows {
+                    let zone = &stats[ends.partition_point(|&end| end <= row as u64)];
+                    let from = ends[..ends.partition_point(|&end| end <= row as u64)]
+                        .last()
+                        .map_or(0, |&e| e);
+                    let len = ends[ends.partition_point(|&end| end <= row as u64)] - from;
+                    let nulls = if zoned { zone.null_count } else { None };
+                    let mut possible = vec![];
+                    let mut free = vec![];
+                    for e in 0..order.len() {
+                        if entries.is_null(field, e) || nulls == Some(len) {
+                            continue;
+                        }
+                        let v = column.execute_scalar(e, &mut ctx)?;
+                        free.push(hits.value(e));
+                        // The order of floats belongs to the host, so only their counts join.
+                        if zoned
+                            && field != 2
+                            && (zone.min.as_ref().is_some_and(|lo| v < *lo)
+                                || zone.upper.as_ref().is_some_and(|hi| v > hi.0))
+                        {
+                            continue;
+                        }
+                        possible.push(hits.value(e));
+                    }
+                    if nulls != Some(0) {
+                        possible.push(null);
+                        free.push(null);
+                    }
+                    let (no, yes) = (
+                        proof.proven_false.contains(row as u64),
+                        proof.proven_true.contains(row as u64),
+                    );
+                    let context = || {
+                        format!(
+                            "case {case} row {row} zoned {zoned} {} {zone:?} {possible:?}",
+                            c.expr()
+                        )
+                    };
+                    assert!(
+                        !(no && exact.value(row)) && !(yes && !exact.value(row)),
+                        "{}",
+                        context()
+                    );
+                    let settled =
+                        |p: &[bool]| p.first().is_some_and(|&v| p.iter().all(|&w| w == v));
+                    if settled(&possible) {
+                        assert!(if possible[0] { yes } else { no }, "missed: {}", context());
+                        decided += 1;
+                        by_bounds += usize::from(!settled(&free));
+                    }
+                }
+            }
+        }
+    }
+    println!("decided {decided}, only with the bounds {by_bounds}, fallible {fallible}");
+    assert!(decided > 10_000 && by_bounds > 1000 && fallible > 100);
+    Ok(())
+}
+
+#[test]
+fn a_dictionary_is_evaluated_once_per_conjunct_whatever_the_zones() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let root = root_dtype(Nullability::NonNullable);
+    let rows = 1_u64 << 16;
+    let path = Path::from(FieldOrdinal(0));
+    let field = root.as_struct_fields().field_by_index(0).unwrap();
+    let op = |op, v| compare_with_mode(op, CompareMode::TOTAL_ORDER, col("a"), lit(v));
+    let filter = and(
+        op(CompareOperator::NotEq, 7),
+        or(op(CompareOperator::Lt, 3), op(CompareOperator::Gt, 5)),
+    )
+    .bind(&root)?;
+    for (entries, probes) in [(16, 16), (4096, 0)] {
+        for zones in [1, 64, 4096] {
+            for pieces in [1, 16] {
+                let conditions = Conditions::compile(&root, Some(&filter), &[], &session)?;
+                assert_eq!(conditions.iter().count(), 2);
+                let dict = Dictionary::from_array(
+                    &PrimitiveArray::from_option_iter((0..entries).map(Some)).into_array(),
+                );
+                let zone = Zone {
+                    min: Some(1.into()),
+                    upper: Some(InclusiveUpper(12.into())),
+                    null_count: Some(0),
+                    ..Default::default()
+                };
+                let ends = (1..=zones).map(|i| i * rows / zones).collect::<Vec<_>>();
+                let table = Arc::new(ZoneTable::from_zones(
+                    field.clone(),
+                    ends.into(),
+                    &vec![zone; zones as usize],
+                    &mut ctx,
+                )?);
+                TRIALS.set(0);
+                BITMAP_EVALS.set(0);
+                crate::tests::work::PROBES.set(0);
+                for piece in 0..pieces {
+                    let span = piece * rows / pieces..(piece + 1) * rows / pieces;
+                    let mut facts = Facts::default();
+                    facts.meet(
+                        span.clone(),
+                        &Runs::zones(path.clone(), 0, &table, &mut ctx)?,
+                    );
+                    facts.meet(
+                        span.clone(),
+                        &Runs::values(path.clone(), rows, dict.clone()),
+                    );
+                    for c in conditions.iter() {
+                        let answer = c.judge(&facts, span.clone(), false, &mut ctx)?;
+                        assert!(answer.accept.is_empty() && answer.reject.is_empty());
+                    }
+                }
+                assert_eq!(
+                    (TRIALS.get(), BITMAP_EVALS.get()),
+                    (2, 2),
+                    "{entries} entries, {zones} zones, {pieces} pieces"
+                );
+                // The order of the entries is found once too, and only where it is cheap beside the codes.
+                assert_eq!(
+                    crate::tests::work::PROBES.get(),
+                    probes,
+                    "{entries} entries, {zones} zones, {pieces} pieces"
+                );
+            }
+        }
+    }
     Ok(())
 }

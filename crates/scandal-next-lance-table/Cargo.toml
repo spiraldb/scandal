@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+hashbrown.workspace = true
 vortex-expr.workspace = true
 scandal-next = { path = "../scandal-next" }
 scandal-next-lance = { path = "../scandal-next-lance" }

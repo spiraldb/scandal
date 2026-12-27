@@ -6,11 +6,11 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
 use scandal::plan::FieldOrdinal;
 pub use scandal_iceberg::metadata;
-use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
-use scandal_next::plan::{Cell, Directory, Evidence, Object, Plan, Span};
+use scandal_next::plan::{Cell, Directory, Evidence, Object, Plan};
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
@@ -28,8 +28,15 @@ pub fn plan(
     let listed = RefCell::new(BTreeMap::new());
     let object = |path: &str| -> VortexResult<u32> {
         let number = object(path)?;
-        let named = Object { name: path.as_bytes().to_vec(), revision: vec![] };
-        let same = *listed.borrow_mut().entry(number).or_insert_with(|| named.clone()) == named;
+        let named = Object {
+            name: path.as_bytes().to_vec(),
+            revision: vec![],
+        };
+        let same = *listed
+            .borrow_mut()
+            .entry(number)
+            .or_insert_with(|| named.clone())
+            == named;
         vortex_ensure!(same, "object {number} is two files");
         Ok(number)
     };
@@ -46,71 +53,139 @@ pub fn plan(
         if delete.targets.is_empty() {
             continue;
         }
-        let span = Span { object: object(&delete.path)?, offset: 0, len: u32::try_from(delete.file_size)? };
-        let cell = deletes::positions(span, delete.row_count);
+        let cell = deletes::positions(
+            object(&delete.path)?,
+            delete.file_size,
+            delete.row_count,
+            session,
+        );
         for &index in &delete.targets {
             inputs[index].push(cell.clone());
         }
-        if delete.targets.len() > 1 {
-            shared.push(cell);
-        }
+        shared.push(cell.index);
     }
     for (data, positions) in snapshot.files.iter().zip(inputs) {
-        vortex_ensure!(data.file_format.eq_ignore_ascii_case("parquet"), "expected Parquet data");
-        vortex_ensure!(data.row_count <= Directory::STRIDE, "too many rows in {}", data.path);
+        vortex_ensure!(
+            data.file_format.eq_ignore_ascii_case("parquet"),
+            "expected Parquet data"
+        );
+        vortex_ensure!(
+            data.row_count <= Directory::STRIDE,
+            "too many rows in {}",
+            data.path
+        );
         let mut evolution = table.clone();
         partitions.apply(data, &mut evolution)?;
         for (has, field) in available.iter_mut().zip(&schema.fields) {
             let id = field.id;
-            *has |= evolution.missing_default(id).is_some() || data.lower_bounds.contains_key(&id)
-                || data.upper_bounds.contains_key(&id) || data.null_counts.contains_key(&id) || data.nan_counts.contains_key(&id);
+            *has |= evolution.missing_default(id).is_some()
+                || data.lower_bounds.contains_key(&id)
+                || data.upper_bounds.contains_key(&id)
+                || data.null_counts.contains_key(&id)
+                || data.nan_counts.contains_key(&id);
         }
         let deletes = deletes::for_file(data, positions, &object)?;
-        files.push((object(&data.path)?, data.file_size, data.row_count, evolution, deletes));
+        files.push((
+            object(&data.path)?,
+            data.file_size,
+            data.row_count,
+            evolution,
+            deletes,
+        ));
     }
     let files = Arc::new(files);
-    let metrics = Cell::ready((snapshot.files, snapshot.snapshot.schema, table.clone(), files.clone()));
+    let metrics = Cell::ready((
+        snapshot.files,
+        snapshot.snapshot.schema,
+        table.clone(),
+        Arc::clone(&files),
+    ));
     let mapping = snapshot.snapshot.name_mapping;
     let footer_session = session.clone();
+    let plan_session = session.clone();
     let mut directory = Directory::lazy(table.table_dtype().clone(), count, move |i| {
         let (object, size, rows, evolution, deletes) = files[i].clone();
         let mapping = mapping.clone();
+        let bind_session = plan_session.clone();
         scandal_next_parquet::open_with(object, size, &footer_session, move |file| {
-            vortex_ensure!(file.row_ends().last().copied().unwrap_or(0) == rows, "manifest and footer disagree on row count");
-            file::bind(file, &evolution, mapping.as_deref(), deletes.clone())
+            vortex_ensure!(
+                file.row_ends().last().copied().unwrap_or(0) == rows,
+                "manifest and footer disagree on row count"
+            );
+            file::bind(
+                file,
+                &evolution,
+                mapping.as_deref(),
+                deletes.clone(),
+                &bind_session,
+            )
         })
     });
-    for cell in shared { directory = directory.holding(&cell); }
+    for cell in shared {
+        directory = directory.holding(&cell);
+    }
     let mut directory = directory.with_objects(listed.into_inner())?;
     if available.contains(&true) {
         let ends = Directory::row_ends(count);
-        let zones = available.into_iter().enumerate().map(|(i, has)| {
-            if !has { return None }
-            let (ends, session) = (ends.clone(), session.clone());
-            Some(Cell::zones(metrics.clone(), move |(data, schema, table, files)| {
-                let id = schema.fields[i].id;
-                let zones = data.iter().zip(files.iter()).map(|(data, (_, _, _, evolution, _))| {
-                    // Counts used for proofs refer to directory addresses, including holes.
-                    if let Some(value) = evolution.missing_default(id) {
-                        Zone {
-                            min: Some(value.clone()),
-                            upper: Some(InclusiveUpper(value.clone())),
-                            null_count: Some(if value.is_null() { Directory::STRIDE } else { 0 }),
-                            ..Zone::default()
-                        }
-                    } else if let Some(s) = data.column_bound(table, Some(schema), FieldOrdinal(i)) {
-                        Zone {
-                            min: s.min,
-                            upper: s.max.map(InclusiveUpper),
-                            null_count: s.null_count.map(|n| if n == data.row_count { Directory::STRIDE } else { n }),
-                            nan_count: s.nan_count,
-                            ..Zone::default()
-                        }
-                    } else { Zone::default() }
-                }).collect::<Vec<_>>();
-                ZoneTable::from_zones(table.fields()[i].dtype.clone(), ends.clone(), &zones, &mut ExecutionCtx::new(session.clone()))
-            }))
-        }).collect::<Vec<_>>();
+        let zones = available
+            .into_iter()
+            .enumerate()
+            .map(|(i, has)| {
+                if !has {
+                    return None;
+                }
+                let (ends, session) = (Arc::clone(&ends), session.clone());
+                Some(Cell::zones(
+                    metrics.clone(),
+                    move |(data, schema, table, files)| {
+                        let id = schema.fields[i].id;
+                        let zones = data
+                            .iter()
+                            .zip(files.iter())
+                            .map(|(data, (_, _, _, evolution, _))| {
+                                // Counts used for proofs refer to directory addresses, including holes.
+                                if let Some(value) = evolution.missing_default(id) {
+                                    Zone {
+                                        min: Some(value.clone()),
+                                        upper: Some(InclusiveUpper(value.clone())),
+                                        null_count: Some(if value.is_null() {
+                                            Directory::STRIDE
+                                        } else {
+                                            0
+                                        }),
+                                        ..Zone::default()
+                                    }
+                                } else if let Some(s) =
+                                    data.column_bound(table, Some(schema), FieldOrdinal(i))
+                                {
+                                    Zone {
+                                        min: s.min,
+                                        upper: s.max.map(InclusiveUpper),
+                                        null_count: s.null_count.map(|n| {
+                                            if n == data.row_count {
+                                                Directory::STRIDE
+                                            } else {
+                                                n
+                                            }
+                                        }),
+                                        nan_count: s.nan_count,
+                                        ..Zone::default()
+                                    }
+                                } else {
+                                    Zone::default()
+                                }
+                            })
+                            .collect::<Vec<_>>();
+                        ZoneTable::from_zones(
+                            table.fields()[i].dtype.clone(),
+                            Arc::clone(&ends),
+                            &zones,
+                            &mut ExecutionCtx::new(session.clone()),
+                        )
+                    },
+                ))
+            })
+            .collect::<Vec<_>>();
         directory = directory.with_evidence(Evidence::Zones(Arc::new(move |path| {
             let [field] = path else { return None };
             zones.get(field.0)?.clone()

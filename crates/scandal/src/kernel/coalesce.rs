@@ -71,12 +71,17 @@ impl CoalesceConfig {
         ranges.sort_unstable();
         let (mut sum, mut previous, mut start, mut end, mut gaps) = (0, None, 0, 0, 0);
         for &(object, offset, len) in ranges.iter() {
-            if len == 0 { continue }
+            if len == 0 {
+                continue;
+            }
             let to = offset.saturating_add(u64::from(len));
             let gap = offset.saturating_sub(end);
             let size = end.max(to) - start.min(offset);
-            if previous != Some(object) || size > self.max_span_bytes || gap > self.max_gap_bytes
-                || gap > self.unconditional_gap_bytes && gaps + gap > size / 2 {
+            if previous != Some(object)
+                || size > self.max_span_bytes
+                || gap > self.max_gap_bytes
+                || gap > self.unconditional_gap_bytes && gaps + gap > size / 2
+            {
                 sum += end - start;
                 previous = Some(object);
                 start = offset;

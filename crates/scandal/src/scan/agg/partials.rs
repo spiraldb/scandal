@@ -5,8 +5,8 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_array::ArrayRef;
+use vortex_array::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::AccumulatorSet;

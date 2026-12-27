@@ -1,291 +1,401 @@
-//! One bind-time value. A single sealed region asks the entire required
-//! dependency graph. The core joins adjacent spans, holds prior inputs
-//! through More and refills the host's read slots as replies arrive.
+//! One bind-time value, read before there is a scan: the footer of a file or the listing of a table.
+//! A host steps it, asks for each read when it can start one, and hands over what lands. Nothing
+//! here waits or runs on its own.
 
+use crate::scan::{Memory, Read, paid};
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use parking_lot::Mutex;
+use scandal_next_core::work::Charge;
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, mpsc};
-use std::task::Poll;
-use std::thread;
+use std::sync::{Arc, Weak};
 
-use rustc_hash::FxHashMap;
-use scandal_next_core::{Bank, Config, Scan, Turned, Worker};
+use rustc_hash::FxHashSet;
+use vortex_array::ExecutionCtx;
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_ensure, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
-use super::{Bytes, Engine, Object, Rows};
-use super::core::{Ask, Failure, Frontier, Input, Inputs, Layout, Made, Name, Node,
-    Recipes, Region, Selection, Source, Span, Standings, Step, Taken, Value, Work};
-use crate::plan::{self, AnyCell, Cell, Need};
+use super::Object;
+use crate::execution::evaluation::{Arrived, Scope};
+use crate::plan::{AnyCell, Cell, Need, Span};
 
 #[cfg(test)]
 mod tests;
 
-/// A read of this bind. The exchange takes each as it leaves the queue.
-type Request = Taken<Engine>;
-type Reply = (Request, VortexResult<Bytes>);
-
-/// Load an individual cell with a synchronous reader of numbered spans.
+/// Load an individual cell with a synchronous reader of numbered spans, one read at a time.
 pub fn load<T: Send + Sync + 'static>(
-    root: &Cell<T>, session: &VortexSession, mut read: impl FnMut(plan::Span) -> VortexResult<ByteBuffer>,
+    root: &Cell<T>,
+    session: &VortexSession,
+    read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
 ) -> VortexResult<Arc<T>> {
-    let bind = Bind::new(root.erase(), session, None)?;
-    bind.run(1, |reads| {
-        Ok(reads.into_iter().map(|request| bind.fetch(request, &mut read)).collect())
-    })
+    Load::new(root, session, &[]).run(read, || unreachable!("private unlimited bank"))
 }
 
-/// Open a table over the host's pinned objects. The host supplies the number
-/// of simultaneous blocking reads it accepts. All calls end inside this bind.
-pub fn load_many<T: Send + Sync + 'static>(
-    root: &Cell<T>, session: &VortexSession, objects: &[Object], slots: usize,
-    read: impl Fn(plan::Span) -> VortexResult<ByteBuffer> + Sync,
-) -> VortexResult<Arc<T>> {
-    vortex_ensure!(slots > 0, "bind needs a read slot");
-    let bind = Bind::new(root.erase(), session, Some(objects))?;
-    thread::scope(|scope| {
-        let (send, replies) = mpsc::channel();
-        let mut idle = Vec::new();
-        let mut workers = Vec::<mpsc::Sender<Request>>::new();
-        bind.run(slots, |reads| {
-            // A single outstanding read needs no helper thread.
-            if workers.len() == idle.len() && reads.len() == 1 {
-                return Ok(reads.into_iter().map(|r| bind.fetch(r, &read)).collect())
-            }
-            for request in reads {
-                let worker = match idle.pop() {
-                    Some(worker) => worker,
-                    None => {
-                        let id = workers.len();
-                        let (tx, rx) = mpsc::channel();
-                        let (bind, read, send) = (&bind, &read, send.clone());
-                        thread::Builder::new().spawn_scoped(scope, move || {
-                            while let Ok(request) = rx.recv() {
-                                if send.send((id, bind.fetch(request, read))).is_err() { break }
-                            }
-                        })?;
-                        workers.push(tx);
-                        id
-                    }
-                };
-                workers[worker].send(request).map_err(|_| vortex_err!("bind reader left"))?;
-            }
-            vortex_ensure!(workers.len() != idle.len(), "Stuck: no outstanding bind reads");
-            let first = replies.recv().map_err(|_| vortex_err!("bind readers left"))?;
-            Ok(std::iter::once(first).chain(replies.try_iter()).map(|(worker, reply)| {
-                idle.push(worker);
-                reply
-            }).collect())
-        })
-    })
-}
-
-// Each object number refers to one pinned handle for this bind. Callers
-// without a catalogue use the numbers themselves as bind-local names.
-struct Bind<'a> {
-    session: &'a VortexSession,
+/// A value on its way, with every cell that it needs.
+pub struct Load<T> {
     cells: Vec<Arc<dyn AnyCell>>,
-    slots: FxHashMap<usize, u32>,
-    objects: FxHashMap<u32, Object>,
-    numbers: FxHashMap<Source, u32>,
+    objects: Vec<Arc<Object>>,
+    ctx: ExecutionCtx,
+    bank: Arc<Memory>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    landed: Landed,
+    scope: Scope,
+    /// What the last step lacked, and what the host reads now.
+    io: Arc<Mutex<Requests>>,
+    value: PhantomData<fn() -> T>,
 }
 
-fn address(cell: &Arc<dyn AnyCell>) -> usize { Arc::as_ptr(cell).cast::<()>() as usize }
+// Only a cacheable bind has transferable credit. A weak reference
+// neither keeps a discarded input alive nor extends its charge.
+type Transfer = Weak<Mutex<Option<Charge>>>;
 
-impl<'a> Bind<'a> {
-    fn new(root: Arc<dyn AnyCell>, session: &'a VortexSession, objects: Option<&[Object]>) -> VortexResult<Self> {
-        let mut bind = Self { session, cells: vec![], slots: FxHashMap::default(),
-            objects: FxHashMap::default(), numbers: FxHashMap::default() };
-        bind.visit(root)?;
-        match objects {
-            Some(objects) => for (i, file) in objects.iter().enumerate() {
-                bind.objects.insert(i.try_into()?, Object { name: file.name.clone(), revision: file.revision.clone() });
-            },
-            None => {
-                let mut number = |i: u32| {
-                    bind.objects.entry(i).or_insert_with(|| Object { name: format!("object {i}").into_bytes(), revision: vec![] });
+#[derive(Default)]
+struct Requests {
+    wanted: Vec<Span>,
+    flying: Vec<Span>,
+    completed: Vec<(Span, VortexResult<ByteBuffer>)>,
+    transfers: Option<Vec<(usize, Transfer)>>,
+}
+
+pub(crate) struct Bind {
+    io: Weak<Mutex<Requests>>,
+    credit: Charge,
+    pub object: Option<Arc<Object>>,
+}
+
+impl Bind {
+    pub(crate) fn finish(self, span: Span, result: Option<VortexResult<ByteBuffer>>) {
+        let Some(io) = self.io.upgrade() else { return };
+        let mut io = io.lock();
+        io.flying.retain(|s| *s != span);
+        match result {
+            Some(Ok(bytes)) => {
+                let bytes = if let Some(transfers) = &mut io.transfers {
+                    let credit = Arc::new(Mutex::new(Some(self.credit)));
+                    transfers.push((span.len as usize, Arc::downgrade(&credit)));
+                    paid(bytes, credit)
+                } else {
+                    paid(bytes, self.credit)
                 };
-                number(0);
-                for cell in &bind.cells {
-                    for need in cell.inputs() {
-                        if let Need::Bytes(s) = need { number(s.object); }
-                    }
+                io.completed.push((span, Ok(bytes)));
+            }
+            Some(Err(error)) => io.completed.push((span, Err(error))),
+            None => io.wanted.push(span),
+        }
+    }
+}
+
+/// What has landed, without overlaps.
+#[derive(Default)]
+struct Landed(Vec<(Span, ByteBuffer)>);
+
+fn end(span: &Span) -> u64 {
+    span.offset + u64::from(span.len)
+}
+
+impl Landed {
+    fn get(&self, span: Span) -> Option<ByteBuffer> {
+        let mut parts = vec![];
+        let mut at = span.offset;
+        while at < end(&span) {
+            let (piece, bytes) = self
+                .0
+                .iter()
+                .find(|(s, _)| s.object == span.object && (s.offset..end(s)).contains(&at))?;
+            let stop = end(piece).min(end(&span));
+            parts.push(
+                bytes.slice_unaligned((at - piece.offset) as usize..(stop - piece.offset) as usize),
+            );
+            at = stop;
+        }
+        if parts.len() == 1 {
+            return parts.pop();
+        }
+        Some(ByteBuffer::from(
+            parts
+                .iter()
+                .flat_map(|part| part.iter().copied())
+                .collect::<Vec<_>>(),
+        ))
+    }
+}
+
+/// The bytes that are missing and not on their way, with adjacent ones joined.
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "One interval, including its boundaries, is the input."
+)]
+fn union(mut missing: Vec<Span>, known: &[Span]) -> Vec<Span> {
+    missing.sort_unstable();
+    let mut out = Vec::<Span>::new();
+    for span in missing {
+        let mut free: Vec<Range<u64>> = vec![span.offset..end(&span)];
+        for k in known.iter().chain(&out).filter(|k| k.object == span.object) {
+            free = free
+                .into_iter()
+                .flat_map(|r| [r.start..r.end.min(k.offset), r.start.max(end(k))..r.end])
+                .filter(|r| !r.is_empty())
+                .collect();
+        }
+        for r in free {
+            let len = (r.end - r.start) as u32;
+            match out.last_mut() {
+                Some(last)
+                    if last.object == span.object
+                        && end(last) == r.start
+                        && last.len.checked_add(len).is_some() =>
+                {
+                    last.len += len
                 }
+                _ => out.push(Span {
+                    object: span.object,
+                    offset: r.start,
+                    len,
+                }),
             }
         }
-        for (&i, file) in &bind.objects {
-            bind.numbers.insert(Source::new(&file.name, &file.revision), i);
-        }
-        Ok(bind)
+    }
+    out
+}
+
+impl<T: Send + Sync + 'static> Load<T> {
+    /// `objects` are those that the spans count. Without any, spans are not checked and errors name none.
+    pub fn new(root: &Cell<T>, session: &VortexSession, objects: &[Object]) -> Self {
+        Self::with_bank(root, session, objects, Memory::new(usize::MAX), || {})
     }
 
-    // Allocation identity wires references only. Work is keyed by declaration.
-    fn visit(&mut self, cell: Arc<dyn AnyCell>) -> VortexResult<()> {
-        if self.slots.contains_key(&address(&cell)) { return Ok(()) }
-        for need in cell.inputs() {
-            if let Need::Value(child) = need { self.visit(child.clone())?; }
-        }
-        self.slots.insert(address(&cell), self.cells.len().try_into()?);
-        self.cells.push(cell);
-        Ok(())
-    }
-
-    fn scope(&self) -> VortexResult<super::core::Scope<Engine>> {
-        let node = Node::root(b"bind");
-        let mut layout = Layout::new(0, node.id(), 0..1);
-        let sources = self.objects.iter().map(|(&i, file)| {
-            (i, layout.source(Name { object: &file.name, revision: &file.revision }))
-        }).collect();
-        let recipes = Cells { cells: self.cells.clone(), session: self.session.clone(), sources };
-        for cell in &self.cells {
-            let (mut inputs, mut spans) = (vec![], vec![]);
+    /// Bind on a host bank. A load has one delivery, the root. Only
+    /// its required inputs can borrow, one outstanding read at a time.
+    /// Latch the wake before pulling if another scan can hold the bank.
+    pub fn with_bank(
+        root: &Cell<T>,
+        session: &VortexSession,
+        objects: &[Object],
+        bank: Arc<Memory>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        // Children first, so that a failure is the failure of the cell that made it.
+        fn visit(
+            cell: Arc<dyn AnyCell>,
+            seen: &mut FxHashSet<usize>,
+            cells: &mut Vec<Arc<dyn AnyCell>>,
+        ) {
+            if !seen.insert(Arc::as_ptr(&cell).cast::<()>() as usize) {
+                return;
+            }
             for need in cell.inputs() {
-                match need {
-                    Need::Bytes(s) => spans.push(recipes.span(*s)?),
-                    Need::Value(v) => inputs.push(Input { scope: 0, slot: self.slots[&address(v)], required: true }),
+                if let Need::Value(child) = need {
+                    visit(child.clone(), seen, cells)
                 }
             }
-            layout.slot(Work::Cell(node.declare()), 0..1, &inputs, &spans);
+            cells.push(cell);
         }
-        layout.seal();
-        Ok(layout.with(Box::new(recipes)))
+        let mut cells = vec![];
+        visit(root.erase(), &mut FxHashSet::default(), &mut cells);
+        Self {
+            cells,
+            objects: objects.iter().cloned().map(Arc::new).collect(),
+            ctx: ExecutionCtx::new(session.clone()),
+            bank,
+            wake: Arc::new(wake),
+            landed: Landed::default(),
+            scope: Scope::default(),
+            io: Default::default(),
+            value: PhantomData,
+        }
     }
 
-    fn fetch(&self, request: Request, read: impl FnOnce(plan::Span) -> VortexResult<ByteBuffer>) -> Reply {
-        let span = request.span();
-        let result = (|| {
-            let s = plan::Span { object: self.numbers[&span.source], offset: span.bytes.start, len: span.len().try_into()? };
-            catch_unwind(AssertUnwindSafe(|| read(s))).map_err(|_| vortex_err!("reader panicked"))?.map(Bytes)
-        })().map_err(|e: VortexError| vortex_err!("{} {:?}: {e}", String::from_utf8_lossy(request.name().object), span.bytes));
-        (request, result)
+    /// Parses what has landed. Without a value there is a read to ask for or one to wait for.
+    pub fn step(&mut self) -> VortexResult<Option<Arc<T>>> {
+        let completed = std::mem::take(&mut self.io.lock().completed);
+        for (span, result) in completed {
+            let bytes = result
+                .and_then(|bytes| {
+                    if bytes.len() == span.len as usize {
+                        Ok(bytes)
+                    } else {
+                        Err(vortex_err!("short read of {} bytes", bytes.len()))
+                    }
+                })
+                .map_err(|e| self.named(Some(span.object), &format!(" {span:?}"), e))?;
+            self.landed.0.push((span, bytes));
+        }
+        let (landed, mut root, mut missing) = (&self.landed, None, vec![]);
+        let read =
+            |address: &crate::execution::evaluation::Address| landed.get(address.span).map(Ok);
+        let seen = Arrived::new(&read, &self.ctx, &self.scope);
+        for cell in &self.cells {
+            root = catch_unwind(AssertUnwindSafe(|| seen.value(cell)))
+                .unwrap_or_else(|_| Err(vortex_err!("a parser panicked")))
+                .map_err(|e| {
+                    let object = cell.inputs().iter().find_map(|need| match need {
+                        Need::Bytes(span) => Some(span.object),
+                        Need::Value(_) => None,
+                    });
+                    self.named(object, "", e)
+                })?;
+            missing.extend(seen.missing.take().into_iter().map(|address| address.span));
+        }
+        self.scope.keep(seen.cells.take());
+        if let Some(value) = root {
+            return value
+                .downcast()
+                .map(Some)
+                .map_err(|_| vortex_err!("wrong bind result type"));
+        }
+        if !self.objects.is_empty()
+            && let Some(span) = missing
+                .iter()
+                .find(|span| span.object as usize >= self.objects.len())
+        {
+            vortex_bail!("unknown object {}", span.object)
+        }
+        // A read can finish during parsing. Its result belongs to the next step.
+        let mut io = self.io.lock();
+        let known: Vec<_> = self
+            .landed
+            .0
+            .iter()
+            .map(|(span, _)| *span)
+            .chain(io.flying.iter().copied())
+            .chain(io.completed.iter().map(|(s, _)| *s))
+            .collect();
+        io.wanted = union(missing, &known);
+        io.wanted.reverse();
+        if io.wanted.is_empty() && io.flying.is_empty() && io.completed.is_empty() {
+            vortex_bail!("a footer waits for nothing")
+        }
+        Ok(None)
     }
 
-    fn failure(&self, failure: Failure<Engine>) -> VortexError {
-        let object = match &failure {
-            Failure::Short(span) | Failure::Dropped(span) => self.numbers.get(&span.source).copied(),
-            Failure::EmptyMore(Work::Cell(decl)) => self.object(decl.index()),
-            _ => None,
+    /// The next read for a host that can start one now. Dropping it returns
+    /// the request to this load. Completion errors surface on the next step.
+    pub fn next_read(&mut self) -> Option<Read> {
+        let mut io = self.io.lock();
+        let span = *io.wanted.last()?;
+        let credit = match self
+            .bank
+            .take(span.len as usize, io.flying.is_empty(), &self.wake)
+        {
+            Ok(credit) => credit,
+            Err(waiter) => {
+                drop(io);
+                waiter.park();
+                return None;
+            }
         };
-        let file = object.or_else(|| (self.objects.len() == 1).then_some(0))
-            .and_then(|i| self.objects.get(&i));
-        let name = file.map_or_else(|| "bind".into(), |f| String::from_utf8_lossy(&f.name));
-        match failure {
-            Failure::Format(error) => vortex_err!("{name} Format: {error}"),
-            other => vortex_err!("{name} {other:?}"),
-        }
+        io.wanted.pop();
+        io.flying.push(span);
+        Some(Read::bind(
+            span,
+            Bind {
+                io: Arc::downgrade(&self.io),
+                credit,
+                object: self.objects.get(span.object as usize).cloned(),
+            },
+        ))
     }
 
-    fn object(&self, slot: u32) -> Option<u32> {
-        self.cells[slot as usize].inputs().iter().find_map(|n| match n {
-            Need::Bytes(s) => Some(s.object),
-            Need::Value(_) => None,
-        })
-    }
-
-    fn run<T: Send + Sync + 'static>(
-        &self, slots: usize, mut exchange: impl FnMut(Vec<Request>) -> VortexResult<Vec<Reply>>,
+    /// Offer a completed bind and its physical weight to a host cache.
+    /// Only successful admission transfers the bill. If refused, retained
+    /// buffers keep their original charge through the last view.
+    pub fn run_cached(
+        self,
+        read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
+        wait: impl FnMut() -> VortexResult<()>,
+        admit: impl FnOnce(&Arc<T>, usize) -> VortexResult<bool>,
     ) -> VortexResult<Arc<T>> {
-        // The device of this bind: what the bank submits waits here for the next exchange.
-        let submitted = Arc::new(parking_lot::Mutex::new(vec![]));
-        let queue = Arc::clone(&submitted);
-        let bank = Arc::new(Mutex::new(Bank::new(usize::MAX, slots, move |reads| queue.lock().extend(reads))));
-        let scan = Scan::open(self, bank, Config::default());
-        let mut worker = Worker::new(0);
-        loop {
-            if let Poll::Ready(item) = scan.next(0) {
-                let batch = item.ok_or_else(|| vortex_err!("bind closed without a result"))?
-                    .map_err(|failure| self.failure(failure))?;
-                return batch.value.downcast_ref::<plan::Value>().and_then(|v| v.clone().downcast().ok())
-                    .ok_or_else(|| vortex_err!("wrong bind result type"));
-            }
-            let turned = scan.turn(&mut worker, &|| 0);
-            let take = || std::mem::take(&mut *submitted.lock()).into_iter().map(|r: super::core::Read<Engine>| r.take(0)).collect::<Vec<_>>();
-            let mut reads = take();
-            if reads.is_empty() && !matches!(turned, Turned::Idle) { continue }
-            loop {
-                let replies = exchange(reads)?;
-                vortex_ensure!(!replies.is_empty(), "Stuck: no outstanding bind reads");
-                Taken::complete_all(replies, 0);
-                reads = take();
-                if reads.is_empty() { break }
-            }
-        }
-    }
-}
-
-enum Phase { Enter, Ask, Wait }
-
-impl Frontier<Engine> for Bind<'_> {
-    type Facts = Phase;
-
-    fn open(&self) -> (Range<u64>, Phase) { (0..1, Phase::Enter) }
-
-    fn split(&self, _: &Region, _: Phase, _: u64) -> (Phase, Phase) { unreachable!("one cell") }
-
-    fn next(&self, _: &Region, phase: &mut Phase, made: &[Made<'_, Engine>], _: &dyn Standings) -> Ask<Engine> {
-        match phase {
-            Phase::Enter => {
-                *phase = Phase::Ask;
-                self.scope().map_or_else(Ask::Fail, Ask::Enter)
-            }
-            Phase::Ask => {
-                *phase = Phase::Wait;
-                Ask::Slots((0..self.cells.len() as u32).map(|slot| (0, slot, Rows::all(0..1))).collect())
-            }
-            Phase::Wait => {
-                for m in made {
-                    if let Err(Failure::Format(error)) = m.value
-                        && let Some(file) = self.object(m.slot).and_then(|i| self.objects.get(&i)) {
-                        return Ask::Fail(vortex_err!("{}: {error}", String::from_utf8_lossy(&file.name)))
-                    }
-                    if m.value.is_err() || m.slot as usize + 1 == self.cells.len() {
-                        return Ask::Close(Rows::all(0..1), Some((0, m.slot)))
-                    }
+        let io = Arc::clone(&self.io);
+        io.lock().transfers = Some(vec![]);
+        let value = self.run(read, wait)?;
+        let transfers = io.lock().transfers.take().unwrap();
+        let weight = transfers.iter().map(|(bytes, _)| bytes).sum();
+        if admit(&value, weight)? {
+            for (_, credit) in transfers {
+                if let Some(credit) = credit.upgrade() {
+                    let refund = credit.lock().take();
+                    drop(refund);
                 }
-                Ask::Wait
             }
         }
+        Ok(value)
     }
-}
 
-struct Cells {
-    session: VortexSession,
-    cells: Vec<Arc<dyn AnyCell>>,
-    sources: FxHashMap<u32, Source>,
-}
-
-impl Cells {
-    fn span(&self, span: plan::Span) -> VortexResult<Span> {
-        let source = self.sources.get(&span.object).ok_or_else(|| vortex_err!("unknown object {}", span.object))?;
-        let end = span.offset.checked_add(span.len.into()).ok_or_else(|| vortex_err!("overflow in {span:?}"))?;
-        Ok(Span::new(*source, span.offset..end))
-    }
-}
-
-impl Recipes<Engine> for Cells {
-    fn run(&self, slot: u32, inputs: Inputs<'_, Engine>) -> VortexResult<Step> {
-        let cell = &self.cells[slot as usize];
-        let mut bytes = inputs.bytes.iter().map(|b| b.clone().input());
-        let mut values = inputs.values.iter();
-        let mut args = Vec::with_capacity(inputs.bytes.len() + inputs.values.len());
-        for need in cell.inputs() {
-            args.push(match need {
-                Need::Bytes(_) => bytes.next().expect("one buffer per span"),
-                Need::Value(_) => {
-                    let value = values.next().copied().flatten().and_then(Value::downcast_ref::<plan::Value>)
-                        .ok_or_else(|| vortex_err!("missing required cell"))?;
-                    plan::Input::Value(value.clone())
+    /// To the end on this thread, for a host that reads where it stands.
+    /// The host must latch the wake passed to with_bank, even when it
+    /// precedes wait. Returning an error from wait interrupts the bind.
+    pub fn run(
+        mut self,
+        mut read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
+        mut wait: impl FnMut() -> VortexResult<()>,
+    ) -> VortexResult<Arc<T>> {
+        self.drive(async |load| {
+            let mut progress = false;
+            while let Some(request) = load.next_read() {
+                progress = true;
+                let result = read(request.span());
+                let failed = result.is_err();
+                request.complete(0, result);
+                if failed {
+                    break;
                 }
-            });
-        }
-        args.extend(bytes);
-        Ok(match cell.parse_in(&plan::Inputs(&args), Some(&self.session))? {
-            plan::Step::Ready(value, weight) => Step::Ready(Value::new(value), weight),
-            plan::Step::More(needs) => Step::More(needs.into_iter().map(|need| match need {
-                Need::Bytes(span) => self.span(span),
-                Need::Value(_) => vortex_bail!("More must name bytes"),
-            }).collect::<VortexResult<_>>()?),
+            }
+            if progress { Ok(()) } else { wait() }
         })
+        .now_or_never()
+        .expect("synchronous load")
+    }
+
+    pub async fn run_async<R, W>(
+        mut self,
+        mut read: impl FnMut(Span) -> R,
+        mut wait: impl FnMut() -> W,
+    ) -> VortexResult<Arc<T>>
+    where
+        R: Future<Output = VortexResult<ByteBuffer>>,
+        W: Future<Output = ()>,
+    {
+        let mut reads = FuturesUnordered::new();
+        self.drive(async |load| {
+            while let Some(request) = load.next_read() {
+                let future = read(request.span());
+                reads.push(async move { request.complete(0, future.await) });
+            }
+            if reads.next().await.is_none() {
+                wait().await;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn drive(
+        &mut self,
+        mut advance: impl AsyncFnMut(&mut Self) -> VortexResult<()>,
+    ) -> VortexResult<Arc<T>> {
+        loop {
+            if let Some(value) = self.step()? {
+                return Ok(value);
+            }
+            advance(self).await?;
+        }
+    }
+
+    fn named(&self, object: Option<u32>, place: &str, e: VortexError) -> VortexError {
+        let name = object
+            .and_then(|i| self.objects.get(i as usize))
+            .map_or_else(
+                || "bind".into(),
+                |o| String::from_utf8_lossy(&o.name).into_owned(),
+            );
+        vortex_err!("{name}{place}: {e}")
+    }
+}
+
+impl<T> Drop for Load<T> {
+    fn drop(&mut self) {
+        self.bank.handoff(&self.wake);
     }
 }

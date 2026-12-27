@@ -94,11 +94,21 @@ impl PlanBinding {
 
 type Factory<T> = Box<dyn Fn(BindInput<'_>) -> VortexResult<T> + Send + Sync>;
 
-pub(crate) type NextOpen = dyn Fn(BindInput<'_>, u32, u64, &dyn Fn(&str) -> VortexResult<u64>)
-    -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>> + Send + Sync;
+pub(crate) type NextOpen = dyn Fn(
+        BindInput<'_>,
+        u32,
+        u64,
+        &dyn Fn(&str) -> VortexResult<u64>,
+    ) -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>>
+    + Send
+    + Sync;
 
 pub(crate) enum Source {
-    Next { extension: String, open: Box<NextOpen>, plans: Option<PlanCache> },
+    Next {
+        extension: String,
+        open: Arc<NextOpen>,
+        plans: Option<PlanCache>,
+    },
     Files {
         extension: String,
         bind: Factory<Arc<dyn FileFormat>>,
@@ -120,7 +130,8 @@ pub struct TableScan {
 
 impl TableScan {
     fn new(arguments: usize, source: Source) -> Self {
-        let footer = matches!(source, Source::Files { .. }).then(|| Arc::new(LastFooter::default()));
+        let footer =
+            matches!(source, Source::Files { .. }).then(|| Arc::new(LastFooter::default()));
         Self {
             arguments,
             session: crate::SESSION.clone(),
@@ -146,10 +157,24 @@ impl TableScan {
     pub fn next(
         extension: &str,
         arguments: usize,
-        open: impl Fn(BindInput<'_>, u32, u64, &dyn Fn(&str) -> VortexResult<u64>)
-            -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>> + Send + Sync + 'static,
+        open: impl Fn(
+            BindInput<'_>,
+            u32,
+            u64,
+            &dyn Fn(&str) -> VortexResult<u64>,
+        ) -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
-        Self::new(arguments, Source::Next { extension: extension.into(), open: Box::new(open), plans: None })
+        Self::new(
+            arguments,
+            Source::Next {
+                extension: extension.into(),
+                open: Arc::new(open),
+                plans: None,
+            },
+        )
     }
 
     /// Register a configured reader with a path or list of paths.

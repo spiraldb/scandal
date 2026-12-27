@@ -1,0 +1,1151 @@
+//! A host asks for each read when it can start one.
+use super::*;
+use std::collections::BTreeSet;
+
+/// One row a page, `pages` of them in each file, two bytes apart in one object.
+fn paged(files: u64, pages: u64, wanted: Wanted, config: Config) -> scan::Scan {
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let root = DType::Struct(
+        StructFields::new(["x"].into(), vec![dtype.clone()]),
+        NonNullable,
+    );
+    let files = (0..files)
+        .map(|f| {
+            let column = (0..pages)
+                .map(|p| {
+                    Arc::new(Plan::array(
+                        1,
+                        dtype.clone(),
+                        Span {
+                            object: 0,
+                            offset: f * 1_000_000 + p * step(pages),
+                            len: 1,
+                        },
+                        move |_| {
+                            Ok(PrimitiveArray::from_iter([(f * pages + p) as i64]).into_array())
+                        },
+                    ))
+                })
+                .collect();
+            Arc::new(
+                Plan::group(
+                    pages,
+                    root.clone(),
+                    Children::resident(vec![Arc::new(
+                        ColumnPlan::concat(dtype.clone(), column).unwrap(),
+                    )]),
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted,
+        emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let config = Config {
+        objects: vec![Object {
+            name: vec![1],
+            revision: vec![],
+        }],
+        ..config
+    };
+    scan::Scan::open(
+        Arc::new(Plan::concat(root.clone(), files).unwrap()),
+        query,
+        config,
+    )
+    .unwrap()
+}
+/// Pages of a file with more than two are too far from each other to share a read.
+fn step(pages: u64) -> u64 {
+    if pages > 2 { 10_000 } else { 1 }
+}
+
+fn config() -> Config {
+    Config {
+        memory: 1 << 20,
+        reads: 8,
+        workers: 4,
+        ..Config::new(scandal::session::new_scan_session())
+    }
+}
+
+fn bytes(read: &scan::Read) -> ByteBuffer {
+    vec![0; read.span().len as usize].into()
+}
+
+/// Reads whatever is asked for to the end.
+fn finish(scan: &scan::Scan, worker: &mut scan::Worker) -> VortexResult<Vec<u64>> {
+    let mut rows = vec![];
+    for _ in 0..10_000 {
+        match worker.step(|| 9)? {
+            Progress::Output(batch) => rows.extend(batch.positions()),
+            Progress::Done => {
+                rows.sort_unstable();
+                return Ok(rows);
+            }
+            Progress::Continue => (),
+            _ => {
+                for read in reads(scan) {
+                    let b = bytes(&read);
+                    read.complete(9, Ok(b))
+                }
+            }
+        }
+    }
+    panic!("stalled")
+}
+
+#[test]
+fn wants_that_come_in_pieces_before_the_host_asks_are_one_read() {
+    let scan = paged(1, 2, Wanted::All, config());
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    // Two pages asked for one after the other. Neither had been joined or counted as a read.
+    assert_eq!((scan.stats().reads, scan.more_reads() > 0), (0, true));
+    let read = scan.next_read(1).unwrap();
+    assert_eq!((read.span().offset, read.span().len), (0, 2));
+    assert!(scan.next_read(1).is_none());
+    read.complete(2, Ok(vec![0, 0].into()));
+    assert_eq!(finish(&scan, &mut worker).unwrap(), [0, 1]);
+    assert_eq!(scan.stats().reads, 1);
+}
+
+#[test]
+fn what_is_cancelled_before_the_host_asks_is_never_read() {
+    // By the host.
+    let scan = paged(1, 2, Wanted::All, config());
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    assert!(scan.more_reads() > 0);
+    scan.cancel(vortex_err!("enough"));
+    assert_eq!(
+        (scan.more_reads(), scan.next_read(1).is_none(), scan.drawn()),
+        (0, true, 0)
+    );
+    // By a limit that the first file meets while the second is wanted.
+    let scan = paged(
+        3,
+        2,
+        Wanted::First(2),
+        Config {
+            workers: 4,
+            reads: 1,
+            ..config()
+        },
+    );
+    let mut worker = scan.worker();
+    assert_eq!(finish(&scan, &mut worker).unwrap().len(), 2);
+    assert_eq!((scan.stats().reads, scan.next_read(1).is_none()), (1, true));
+}
+
+#[test]
+fn a_dropped_read_can_be_read_again_and_holds_no_memory() {
+    let scan = paged(2, 2, Wanted::All, config());
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let held = scan.drawn();
+    assert_eq!(held, 0);
+    for _ in 0..100 {
+        let spans: Vec<_> = reads(&scan).iter().map(scan::Read::span).collect();
+        assert_eq!(
+            spans.iter().map(|s| (s.offset, s.len)).collect::<Vec<_>>(),
+            [(0, 2), (1_000_000, 2)]
+        );
+        assert_eq!(scan.drawn(), held);
+    }
+    assert_eq!(finish(&scan, &mut worker).unwrap(), [0, 1, 2, 3]);
+    assert_eq!(scan.drawn(), 0);
+}
+
+#[test]
+fn a_read_that_ends_after_the_scan_is_harmless() {
+    for drop_it in [false, true] {
+        let scan = paged(1, 2, Wanted::All, config());
+        let mut worker = scan.worker();
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+        let read = scan.next_read(1).unwrap();
+        scan.cancel(vortex_err!("enough"));
+        if drop_it {
+            drop(read)
+        } else {
+            read.complete(2, Ok(vec![0, 0].into()))
+        }
+        assert!(scan.next_read(3).is_none());
+        assert!(matches!(advance(&mut worker),Err(e) if e.to_string().contains("enough")));
+    }
+}
+
+#[test]
+fn a_host_that_was_told_none_hears_of_the_next_want() {
+    let heard = Arc::new(AtomicUsize::new(0));
+    let bell = heard.clone();
+    let scan = paged(
+        1,
+        2,
+        Wanted::All,
+        Config {
+            reader: Arc::new(move || {
+                bell.fetch_add(1, Relaxed);
+            }),
+            ..config()
+        },
+    );
+    let mut worker = scan.worker();
+    assert!(scan.next_read(0).is_none());
+    assert_eq!(heard.load(Relaxed), 0);
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    assert_eq!(heard.load(Relaxed), 1);
+    // Told of none again while its only read is out, and that read comes back unread.
+    let read = scan.next_read(1).unwrap();
+    assert!(scan.next_read(1).is_none());
+    drop(read);
+    assert_eq!(heard.load(Relaxed), 2);
+    assert_eq!(finish(&scan, &mut worker).unwrap(), [0, 1]);
+}
+
+/// A host that keeps as many askers as the scan says, up to its own limit.
+#[test]
+fn the_reads_under_way_follow_the_count_up_and_down() {
+    for limit in [1, 3, 8] {
+        let rises = Arc::new(AtomicUsize::new(0));
+        let bell = rises.clone();
+        let scan = paged(
+            4,
+            64,
+            Wanted::All,
+            Config {
+                reads: limit,
+                workers: limit,
+                reader: Arc::new(move || {
+                    bell.fetch_add(1, Relaxed);
+                }),
+                ..config()
+            },
+        );
+        let mut worker = scan.worker();
+        let (mut under_way, mut seen, mut rows) = (vec![], BTreeSet::new(), 0);
+        for turn in 1..100_000 {
+            let more = scan.more_reads();
+            assert!(
+                under_way.len() + more <= limit,
+                "{} and {more} more of {limit}",
+                under_way.len()
+            );
+            for _ in 0..more {
+                under_way.extend(scan.next_read(turn))
+            }
+            assert!(under_way.len() <= limit);
+            seen.insert(under_way.len());
+            let before = rises.load(Relaxed);
+            let idle = match worker.step(|| turn).unwrap() {
+                Progress::Output(batch) => {
+                    rows += batch.rows.len();
+                    false
+                }
+                Progress::Done => break,
+                progress => matches!(progress, Progress::Idle),
+            };
+            if idle {
+                if rises.load(Relaxed) == before {
+                    assert!(!under_way.is_empty(), "nobody was told")
+                }
+                if !under_way.is_empty() {
+                    let read = under_way.swap_remove(turn as usize % under_way.len());
+                    let b = bytes(&read);
+                    read.complete(turn + 1, Ok(b))
+                }
+            }
+            assert!(turn < 99_999);
+        }
+        assert_eq!((rows, under_way.len(), scan.more_reads()), (256, 0, 0));
+        assert_eq!(
+            (*seen.first().unwrap(), *seen.last().unwrap()),
+            (0, limit),
+            "{seen:?}"
+        );
+    }
+}
+
+/// Askers and workers on their own threads. Each asker leaves when it is told there is none, and
+/// only the scan's call brings another.
+#[test]
+fn askers_that_leave_are_called_back() {
+    for seed in 0..200 {
+        let (send, calls) = std::sync::mpsc::channel();
+        let scan = paged(
+            8,
+            8,
+            Wanted::All,
+            Config {
+                reads: 1 + seed % 4,
+                workers: 3,
+                reader: Arc::new(move || {
+                    let _ = send.send(());
+                }),
+                ..config()
+            },
+        );
+        let rows = AtomicUsize::new(0);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                let mut worker = scan.worker();
+                let (rows, done) = (&rows, &done);
+                scope.spawn(move || {
+                    loop {
+                        match worker.step(|| 1).unwrap() {
+                            Progress::Output(batch) => {
+                                rows.fetch_add(batch.rows.len() as usize, Relaxed);
+                            }
+                            Progress::Done => {
+                                done.store(true, Release);
+                                break;
+                            }
+                            _ => std::thread::yield_now(),
+                        }
+                    }
+                });
+            }
+            while !done.load(Acquire) {
+                if calls
+                    .recv_timeout(std::time::Duration::from_millis(20))
+                    .is_err()
+                {
+                    continue;
+                }
+                for _ in 0..scan.more_reads() {
+                    let scan = &scan;
+                    scope.spawn(move || {
+                        while let Some(read) = scan.next_read(1) {
+                            let b = bytes(&read);
+                            if b.len() % 3 == seed % 3 {
+                                std::thread::yield_now()
+                            }
+                            read.complete(2, Ok(b))
+                        }
+                    });
+                }
+            }
+        });
+        assert_eq!(rows.load(Relaxed), 64);
+    }
+}
+
+#[test]
+fn interior_empty_chunk_is_neither_a_user_nor_an_arrival() {
+    let plan = table(vec![ints(0..4, &[4], 0), ints(0..4, &[2, 2, 4], 100)]);
+    let emit = Path::project(
+        plan.dtype(),
+        vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+    )
+    .unwrap();
+    let scan = scan::Scan::open(
+        plan,
+        Query {
+            emit,
+            rows: None,
+            filter: None,
+            ordered: true,
+            wanted: Wanted::All,
+        },
+        Config { ..config() },
+    )
+    .unwrap();
+    assert_eq!(finish(&scan, &mut scan.worker()).unwrap(), [0, 1, 2, 3]);
+}
+
+#[test]
+fn rank_releases_unpulled_and_in_flight_wants_in_the_same_file() {
+    for pull in [0, 1, 2, 3] {
+        let plan = table(vec![ints(0..8, &[4, 8], 0)]);
+        let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
+        let filter = Some(
+            vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit(-1i64))
+                .bind(plan.dtype())
+                .unwrap(),
+        );
+        let scan = scan::Scan::open(
+            plan,
+            Query {
+                emit,
+                rows: None,
+                filter,
+                ordered: true,
+                wanted: Wanted::First(3),
+            },
+            Config { ..config() },
+        )
+        .unwrap();
+        let mut worker = scan.worker();
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+        let head = scan.next_read(1).unwrap();
+        assert_eq!(head.span().offset, 0);
+        let tail = (pull != 0).then(|| scan.next_read(1).unwrap());
+        head.complete(2, Ok(vec![0].into()));
+        let Progress::Output(batch) = advance(&mut worker).unwrap() else {
+            panic!("missing prefix")
+        };
+        assert_eq!(batch.positions(), [0, 1, 2]);
+        assert!(scan.next_read(3).is_none());
+        if pull == 1 {
+            tail.unwrap()
+                .complete(4, Err(vortex_err!("unwanted suffix")))
+        } else if pull == 2 {
+            drop(tail);
+            assert!(scan.next_read(4).is_none())
+        } else {
+            assert!(matches!(advance(&mut worker), Ok(Progress::Done)));
+            drop(tail);
+        }
+        assert!(matches!(advance(&mut worker), Ok(Progress::Done)));
+    }
+}
+
+#[test]
+fn returning_a_parked_seat_passes_on_even_a_consumed_ring() {
+    for early in [false, true] {
+        let rings = Arc::new(AtomicUsize::new(0));
+        let seen = rings.clone();
+        let scan = paged(
+            1,
+            1,
+            Wanted::All,
+            Config {
+                workers: 2,
+                ring: Some(Arc::new(move |i| {
+                    seen.fetch_or(1 << i, Relaxed);
+                })),
+                ..config()
+            },
+        );
+        let mut a = scan.worker();
+        let mut b = scan.worker();
+        assert!(matches!(advance(&mut a), Ok(Progress::Idle)));
+        let read = scan.next_read(1).unwrap();
+        assert!(matches!(advance(&mut b), Ok(Progress::Idle)));
+        rings.store(0, Relaxed);
+        if early {
+            read.complete(2, Ok(vec![0].into()));
+            drop(a)
+        } else {
+            drop(a);
+            read.complete(2, Ok(vec![0].into()))
+        }
+        assert_ne!(rings.load(Relaxed) & (1 << b.seat().unwrap()), 0);
+        assert_eq!(finish(&scan, &mut b).unwrap(), [0]);
+    }
+}
+
+#[test]
+fn adjacent_spans_of_one_revision_join_across_local_ordinals() {
+    let key = Object {
+        name: b"same".to_vec(),
+        revision: b"v2".to_vec(),
+    };
+    let plan = Arc::try_unwrap(table(vec![Arc::new(ColumnPlan::array(
+        1,
+        DType::from(PType::I64),
+        (
+            Span {
+                object: 7,
+                offset: 0,
+                len: 1,
+            },
+            Span {
+                object: 9,
+                offset: 1,
+                len: 1,
+            },
+        ),
+        |(a, b)| Ok(PrimitiveArray::from_iter([i64::from(a[0]) + i64::from(b[0])]).into_array()),
+    ))]))
+    .ok()
+    .unwrap()
+    .with_objects([(7, key.clone()), (9, key.clone())])
+    .unwrap();
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
+    let scan = scan::Scan::open(
+        Arc::new(plan),
+        Query {
+            emit,
+            rows: None,
+            filter: None,
+            ordered: true,
+            wanted: Wanted::All,
+        },
+        Config { ..config() },
+    )
+    .unwrap();
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let read = scan.next_read(1).unwrap();
+    assert_eq!(read.object(), Some(&key));
+    assert_eq!(read.span().len, 2);
+    read.complete(2, Ok(vec![1, 2].into()));
+    assert_eq!(finish(&scan, &mut worker).unwrap(), [0]);
+}
+
+#[test]
+fn staggering_projection_pages_does_not_make_every_neighbour_urgent() {
+    for first in [1, 2] {
+        let ty = DType::Primitive(PType::I64, NonNullable);
+        let pair = DType::Struct(
+            StructFields::new(["a", "b"].into(), vec![ty.clone(); 2]),
+            NonNullable,
+        );
+        let col = |base: u64, first: u64| {
+            let mut at = 0;
+            let mut pages = vec![];
+            while at < 64 {
+                let len = if at == 0 { first } else { 2.min(64 - at) };
+                let span = Span {
+                    object: 0,
+                    offset: base + at,
+                    len: len as u32,
+                };
+                pages.push(Arc::new(ColumnPlan::array(
+                    len,
+                    ty.clone(),
+                    span,
+                    move |_| Ok(PrimitiveArray::from_iter(0..len as i64).into_array()),
+                )));
+                at += len;
+            }
+            Arc::new(ColumnPlan::concat(ty.clone(), pages).unwrap())
+        };
+        let plan = Arc::new(
+            Plan::group(
+                64,
+                pair.clone(),
+                Children::resident(vec![col(0, 2), col(64, first)]),
+            )
+            .unwrap(),
+        );
+        let config = Config {
+            memory: 1,
+            workers: 128,
+            reads: 128,
+            ..config()
+        };
+        let q = Query {
+            rows: None,
+            ordered: true,
+            wanted: Wanted::All,
+            filter: None,
+            emit: Path::project(&pair, vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()])
+                .unwrap(),
+        };
+        let scan = scan::Scan::open(plan, q, config).unwrap();
+        let mut w = scan.worker();
+        for _ in 0..500 {
+            if matches!(w.step(|| 0).unwrap(), Progress::Idle) {
+                break;
+            }
+        }
+        let pulls = reads(&scan);
+        let spans: Vec<_> = pulls
+            .iter()
+            .map(|p| (p.span().offset, p.span().len))
+            .collect();
+        assert_eq!(
+            spans,
+            if first == 1 {
+                vec![(0, 2), (64, 1), (65, 2)]
+            } else {
+                vec![(0, 2), (64, 2)]
+            }
+        );
+        drop(pulls);
+        assert_eq!(scan.drawn(), 0);
+        assert_eq!(finish(&scan, &mut w).unwrap(), (0..64).collect::<Vec<_>>());
+    }
+}
+
+fn direct_plan() -> Arc<Plan> {
+    let col = ColumnPlan::array(
+        8,
+        DType::from(PType::U8),
+        Span {
+            object: 0,
+            offset: 0,
+            len: 8,
+        },
+        |b| {
+            Ok(
+                PrimitiveArray::new(b.clone(), vortex_array::validity::Validity::NonNullable)
+                    .into_array(),
+            )
+        },
+    );
+    table(vec![Arc::new(col)])
+}
+
+fn direct(bank: &Arc<Memory>, bell: Arc<AtomicUsize>) -> scan::Scan {
+    let plan = direct_plan();
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
+    scan::Scan::open(
+        plan,
+        Query {
+            emit,
+            rows: None,
+            filter: None,
+            ordered: true,
+            wanted: Wanted::All,
+        },
+        Config {
+            bank: Some(bank.clone()),
+            reader: Arc::new(move || {
+                bell.fetch_add(1, Relaxed);
+            }),
+            ..config()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn one_borrower_and_a_refund_wakes_the_other_scan() {
+    for limit in [1, 8] {
+        let bank = Memory::new(limit);
+        let first = direct(&bank, Arc::default());
+        let bell = Arc::new(AtomicUsize::new(0));
+        let second = direct(&bank, bell.clone());
+        let (mut w, mut v) = (first.worker(), second.worker());
+        assert!(matches!(advance(&mut w), Ok(Progress::Idle)));
+        assert!(matches!(advance(&mut v), Ok(Progress::Idle)));
+        assert_eq!(bank.drawn(), 0);
+        let a = first.next_read(1).unwrap();
+        assert_eq!(bank.drawn(), 8);
+        assert_eq!(bank.debt(), 8 - limit);
+        assert_eq!(first.stats().debt_bytes, 8 - limit);
+        if limit == 1 {
+            assert!(second.next_read(1).is_none());
+            let before = bell.load(Relaxed);
+            drop(a);
+            assert!(bell.load(Relaxed) > before);
+            assert_eq!(bank.drawn(), 0);
+        } else {
+            // Owning ordinary bytes confers no privilege to borrow.
+            let b = second.next_read(1).unwrap();
+            assert_eq!(bank.debt(), 8);
+            drop((a, b));
+        }
+        let read = second.next_read(2).unwrap();
+        read.complete(3, Ok(vec![0; 8].into()));
+        let out = advance(&mut v).unwrap();
+        assert!(matches!(out, Progress::Output(_)));
+        assert_eq!(bank.drawn(), 8);
+        assert!(matches!(advance(&mut v), Ok(Progress::Done)));
+        assert_eq!(bank.drawn(), 8);
+        assert_eq!(bank.peak(), if limit == 1 { 8 } else { 16 });
+        drop(out);
+        assert_eq!(bank.drawn(), 0);
+        assert_eq!(finish(&first, &mut w).unwrap(), (0..8).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
+    // For positions, two pending bytes need another two for decoding.
+    // Sharing the spare over the two needs leaves one byte each at six.
+    for (limit, positions, joined) in [
+        (1, false, false),
+        (2, false, false),
+        (3, false, true),
+        (5, true, false),
+        (6, true, true),
+    ] {
+        let col = ColumnPlan::array(
+            1,
+            DType::from(PType::I64),
+            (
+                Span {
+                    object: 0,
+                    offset: 0,
+                    len: 1,
+                },
+                Span {
+                    object: 0,
+                    offset: 2,
+                    len: 1,
+                },
+            ),
+            |(a, b)| {
+                Ok(PrimitiveArray::from_iter([i64::from(a[0]) + i64::from(b[0])]).into_array())
+            },
+        );
+        let plan = table(vec![Arc::new(col)]);
+        let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
+        let footer = Span {
+            object: 0,
+            offset: 100,
+            len: 1,
+        };
+        let plan = crate::plan::Directory::plan(
+            plan.dtype().clone(),
+            vec![crate::plan::Cell::read(footer, move |_| {
+                Ok(Step::Ready(plan.clone(), 0))
+            })],
+        );
+        let scan = scan::Scan::open(
+            Arc::new(plan),
+            Query {
+                emit,
+                rows: positions.then(|| RowSet::from_range(0..1)),
+                filter: None,
+                ordered: true,
+                wanted: Wanted::All,
+            },
+            Config {
+                memory: limit,
+                reads: if positions { usize::MAX } else { 8 },
+                ..config()
+            },
+        )
+        .unwrap();
+        let mut worker = scan.worker();
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+        scan.next_read(1).unwrap().complete(2, Ok(vec![0].into()));
+        let tick = AtomicU64::new(2);
+        while matches!(
+            worker.step(|| tick.fetch_add(10, Relaxed)).unwrap(),
+            Progress::Continue
+        ) {}
+        let active = reads(&scan);
+        assert_eq!(active.len(), if joined { 1 } else { 2 });
+        assert_eq!(scan.drawn(), if joined { 3 } else { 2 });
+        for r in active {
+            let b = bytes(&r);
+            r.complete(4, Ok(b));
+        }
+        assert_eq!(scan.drawn(), if joined { 3 } else { 2 });
+        assert_eq!(finish(&scan, &mut worker).unwrap(), [0]);
+        assert_eq!(scan.drawn(), 0);
+    }
+}
+
+#[test]
+fn the_queue_keeps_a_sliced_allocation_until_the_last_handoff() {
+    let bank = Memory::new(1);
+    let capacity = Arc::new(AtomicUsize::new(0));
+    let measured = capacity.clone();
+    let field = ColumnPlan::array(
+        4,
+        DType::from(PType::U8),
+        Span {
+            object: 0,
+            offset: 0,
+            len: 1,
+        },
+        move |_| {
+            let backing = ByteBuffer::copy_from(vec![0; 4096]);
+            measured.store(backing.backing_capacity(), Relaxed);
+            Ok(PrimitiveArray::new(
+                backing.slice(1..5),
+                vortex_array::validity::Validity::NonNullable,
+            )
+            .into_array())
+        },
+    );
+    let plan = table(vec![Arc::new(field)]);
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
+    let scan = scan::Scan::open(
+        plan,
+        Query {
+            emit,
+            rows: None,
+            filter: None,
+            ordered: true,
+            wanted: Wanted::All,
+        },
+        Config {
+            batch_rows: 1,
+            bank: Some(bank.clone()),
+            ..config()
+        },
+    )
+    .unwrap();
+    let mut w = scan.worker();
+    assert!(matches!(advance(&mut w), Ok(Progress::Idle)));
+    scan.next_read(0).unwrap().complete(1, Ok(vec![0].into()));
+    let mut out = vec![];
+    for i in 0..4 {
+        let Progress::Output(batch) = advance(&mut w).unwrap() else {
+            panic!("missing output")
+        };
+        out.push(batch);
+        let retained = capacity.load(Relaxed);
+        assert!(retained >= 4096);
+        assert_eq!(bank.drawn(), if i < 3 { retained } else { 0 });
+    }
+    assert!(matches!(advance(&mut w), Ok(Progress::Done)));
+}
+
+#[test]
+fn a_taken_read_moves_bytes_from_queue_to_flight() {
+    let scan = paged(1, 1, Wanted::All, config());
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    assert_eq!(scan.stats().queued_bytes, 1);
+    let read = scan.next_read(1).unwrap();
+    let s = scan.stats();
+    assert_eq!((s.queued_bytes, s.bytes_in_flight, s.reads), (0, 1, 1));
+    drop(read);
+    assert_eq!(scan.stats().queued_bytes, 1);
+    assert_eq!(finish(&scan, &mut worker).unwrap(), [0]);
+    let s = scan.stats();
+    assert_eq!((s.bytes_in_flight, s.reads, s.bytes_read), (0, 2, 2));
+    assert!(s.link_bytes_per_s > 0);
+}
+
+#[test]
+fn an_unopened_file_constructs_only_the_dense_prefix() {
+    let root = table(vec![ints([1], &[1], 0)]).dtype().clone();
+    let groups = Plan::groups(root.clone(), [2, 4].into(), |i| {
+        assert_eq!(i, 0, "unneeded group");
+        Ok((Children::resident(vec![ints([1, 2], &[2], 0)]), vec![]))
+    })
+    .unwrap();
+    let file = Plan::unopened(4, root, crate::plan::Cell::ready(Arc::new(groups)));
+    let ask = Ask {
+        workers: 1,
+        plan: Arc::new(file),
+        filter: None,
+        wanted: Wanted::First(1),
+        rows: None,
+        emit: None,
+    };
+    assert_eq!(ask.positions().unwrap(), [0]);
+}
+
+#[test]
+fn a_continuation_cannot_require_its_own_cell() {
+    let root = table(vec![ints([1], &[1], 0)]).dtype().clone();
+    let owner = Arc::new(OnceLock::<crate::plan::Cell<Arc<Plan>>>::new());
+    let weak = Arc::downgrade(&owner);
+    let cell = crate::plan::Cell::read(None::<crate::plan::Cell<Arc<Plan>>>, move |_| {
+        Ok(Step::More(weak.upgrade().unwrap().get().unwrap().clone()))
+    });
+    owner.set(cell.clone()).ok().unwrap();
+    let ask = Ask {
+        workers: 1,
+        plan: Arc::new(Plan::unopened(1, root, cell)),
+        filter: None,
+        wanted: Wanted::All,
+        rows: None,
+        emit: None,
+    };
+    assert!(ask.positions().unwrap_err().contains("cyclic"));
+}
+
+#[test]
+fn sparse_test_values_shrink_while_payload_waits() {
+    let plan = table(vec![ints(0..1024, &[1024], 0), ints(0..1024, &[1024], 500)]);
+    let query = Query {
+        rows: None,
+        filter: Some(
+            vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(2i64))
+                .bind(plan.dtype())
+                .unwrap(),
+        ),
+        wanted: Wanted::All,
+        ordered: true,
+        emit: Path::project(
+            plan.dtype(),
+            vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+        )
+        .unwrap(),
+    };
+    let scan = scan::Scan::open(
+        plan,
+        query,
+        Config {
+            objects: vec![Object {
+                name: vec![1],
+                revision: vec![],
+            }],
+            ..config()
+        },
+    )
+    .unwrap();
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let test = scan.next_read(0).unwrap();
+    assert_eq!(test.span().offset, 0);
+    test.complete(1, Ok(vec![0].into()));
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    assert!(scan.drawn() < 1024 * 8, "kept the dense test page");
+    assert_eq!(finish(&scan, &mut worker).unwrap(), [0, 1]);
+}
+
+#[test]
+fn a_panicking_clock_ends_the_scan() {
+    let scan = paged(1, 2, Wanted::All, config());
+    let mut worker = scan.worker();
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        worker.step(|| panic!("clock"))
+    }));
+    assert!(panic.is_err());
+    assert!(worker.step(|| 1).is_err());
+    assert!(scan.next_read(2).is_none());
+}
+
+#[test]
+fn filtered_records_use_the_same_whole_page_price_as_positions() {
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let root = DType::Struct(
+        StructFields::new(["p", "v"].into(), vec![ty.clone(); 2]),
+        NonNullable,
+    );
+    let p = ColumnPlan::resident(PrimitiveArray::from_iter(0..32i64).into_array());
+    let whole = ColumnPlan::array(
+        32,
+        ty.clone(),
+        Span {
+            object: 0,
+            offset: 0,
+            len: 256,
+        },
+        |_| Ok(PrimitiveArray::from_iter(0..32i64).into_array()),
+    );
+    let fine = crate::plan::Cell::read(crate::plan::Cell::ready(()), move |_| {
+        let pages = (0..32)
+            .map(|i| {
+                Arc::new(ColumnPlan::array(
+                    1,
+                    ty.clone(),
+                    Span {
+                        object: 0,
+                        offset: i * 8,
+                        len: 8,
+                    },
+                    move |_| Ok(PrimitiveArray::from_iter([i as i64]).into_array()),
+                ))
+            })
+            .collect();
+        Ok(Step::Ready(
+            Arc::new(ColumnPlan::concat(ty.clone(), pages)?),
+            0,
+        ))
+    });
+    let group = Plan::group(
+        32,
+        root.clone(),
+        Children::resident(vec![p, Arc::new(whole.with_refine(fine).unwrap())]),
+    )
+    .unwrap();
+    let q = Query {
+        rows: None,
+        ordered: true,
+        wanted: Wanted::All,
+        filter: Some(
+            vortex_expr::lt(vortex_expr::col("p"), vortex_expr::lit(16i64))
+                .bind(&root)
+                .unwrap(),
+        ),
+        emit: Path::project(&root, vec![FieldOrdinal(1).into()]).unwrap(),
+    };
+    let scan = scan::Scan::open(Arc::new(group), q, config()).unwrap();
+    let mut worker = scan.worker();
+    let mut spans = vec![];
+    let mut rows = vec![];
+    for _ in 0..100 {
+        match worker.step(|| 0).unwrap() {
+            Progress::Output(b) => rows.extend(b.positions()),
+            Progress::Done => break,
+            _ => {}
+        }
+        while let Some(r) = scan.next_read(0) {
+            spans.push(r.span().len);
+            let b = bytes(&r);
+            r.complete(1, Ok(b));
+        }
+    }
+    assert_eq!(rows, (0..16).collect::<Vec<_>>());
+    assert_eq!(spans, [256]);
+}
+
+#[test]
+fn an_underestimated_page_waits_for_its_turn_to_borrow() {
+    let bank = Memory::new(16);
+    let file = |offset| {
+        table(vec![Arc::new(ColumnPlan::array(
+            4,
+            DType::from(PType::U8),
+            Span {
+                object: 0,
+                offset,
+                len: 1,
+            },
+            |_| {
+                let backing = ByteBuffer::copy_from(vec![0; 4096]);
+                Ok(PrimitiveArray::new(
+                    backing.slice(1..5),
+                    vortex_array::validity::Validity::NonNullable,
+                )
+                .into_array())
+            },
+        ))])
+    };
+    let first = file(0);
+    let emit = Path::project(first.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
+    let plan = Plan::concat(first.dtype().clone(), vec![first, file(100)]).unwrap();
+    let scan = scan::Scan::open(
+        Arc::new(plan),
+        Query {
+            emit,
+            rows: None,
+            filter: None,
+            ordered: true,
+            wanted: Wanted::All,
+        },
+        Config {
+            bank: Some(bank.clone()),
+            workers: 2,
+            reads: 2,
+            ..config()
+        },
+    )
+    .unwrap();
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let mut active = reads(&scan);
+    active.sort_by_key(|r| r.span().offset);
+    assert_eq!(active.len(), 2);
+    active.pop().unwrap().complete(2, Ok(vec![0].into()));
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    assert_eq!(bank.debt(), 0);
+    assert!(bank.peak() <= 16);
+    active.pop().unwrap().complete(3, Ok(vec![0].into()));
+    for start in [0, 4] {
+        let Progress::Output(batch) = advance(&mut worker).unwrap() else {
+            panic!("missing output")
+        };
+        assert_eq!(batch.start, start);
+    }
+    assert!(matches!(advance(&mut worker), Ok(Progress::Done)));
+    assert_eq!(scan.stats().reads, 2);
+    assert_eq!(bank.drawn(), 0);
+}
+
+#[test]
+fn grouped_pieces_wait_for_another_borrower_before_publishing() {
+    let bank = Memory::new(8);
+    let plan = direct_plan();
+    let key = vortex_expr::col("a").bind(plan.dtype()).unwrap();
+    let emit = Emit::grouped_aggregate(vec![key], vec![AggRequest::row_count()]).unwrap();
+    let scan = scan::Scan::open(
+        plan,
+        Query {
+            emit,
+            rows: None,
+            filter: None,
+            ordered: false,
+            wanted: Wanted::All,
+        },
+        Config {
+            bank: Some(bank.clone()),
+            ..config()
+        },
+    )
+    .unwrap();
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let read = scan.next_read(1).unwrap();
+    let other = direct(&bank, Arc::default());
+    assert!(matches!(advance(&mut other.worker()), Ok(Progress::Idle)));
+    let loan = other.next_read(2).unwrap();
+    read.complete(3, Ok((0..8u8).collect::<Vec<_>>().into()));
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    assert_eq!(bank.peak(), 16);
+    drop(loan);
+    let mut groups = 0;
+    loop {
+        match advance(&mut worker).unwrap() {
+            Progress::Output(batch) => groups += batch.array.len(),
+            Progress::Done => break,
+            _ => panic!("lost a parked piece"),
+        }
+    }
+    assert_eq!(groups, 8);
+    assert_eq!(scan.stats().reads, 1);
+    assert_eq!(bank.drawn(), 0);
+}
+
+#[test]
+fn an_extra_worker_can_claim_a_returned_seat_before_stepping() {
+    let scan = paged(
+        1,
+        1,
+        Wanted::All,
+        Config {
+            workers: 1,
+            ..config()
+        },
+    );
+    let holder = scan.worker();
+    let mut late = scan.worker();
+    assert!(late.seat().is_err());
+    drop(holder);
+    assert_eq!(late.seat().unwrap(), 0);
+    assert_eq!(finish(&scan, &mut late).unwrap(), [0]);
+}
+
+#[test]
+fn a_live_trailer_slice_lends_a_bridged_payload_until_its_last_owner_drops() {
+    for keep in [false, true] {
+        let byte = |offset| Span {
+            object: 0,
+            offset,
+            len: 1,
+        };
+        let col = ColumnPlan::array(1, DType::from(PType::I64), byte(1), move |b| {
+            assert_eq!(b[0], if keep { 42 } else { 0 });
+            Ok(PrimitiveArray::from_iter([i64::from(b[0])]).into_array())
+        });
+        let plan = table(vec![Arc::new(col)]);
+        let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
+        let held = Arc::new(parking_lot::Mutex::new(None));
+        let slice = held.clone();
+        let root = crate::plan::Directory::plan(
+            plan.dtype().clone(),
+            vec![Cell::read((byte(0), byte(2)), move |(a, _)| {
+                if keep {
+                    *slice.lock() = Some(a.clone());
+                }
+                Ok(Step::Ready(plan.clone(), 0))
+            })],
+        );
+        let bank = Memory::new(1 << 20);
+        let scan = scan::Scan::open(
+            Arc::new(root),
+            Query {
+                emit,
+                rows: Some(RowSet::from_range(0..1)),
+                filter: None,
+                ordered: true,
+                wanted: Wanted::All,
+            },
+            Config {
+                bank: Some(bank.clone()),
+                ..config()
+            },
+        )
+        .unwrap();
+        let mut worker = scan.worker();
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+        let read = scan.next_read(0).unwrap();
+        assert_eq!(read.span().len, 3);
+        read.complete(0, Ok(vec![1, 42, 3].into()));
+        assert_eq!(finish(&scan, &mut worker).unwrap(), [0]);
+        assert_eq!(scan.stats().reads, if keep { 1 } else { 2 });
+        assert_eq!(bank.drawn(), if keep { 3 } else { 0 });
+        held.lock().take();
+        assert_eq!(bank.drawn(), 0);
+    }
+}

@@ -35,13 +35,13 @@ use vortex::array::arrays::Chunked;
 use vortex::array::arrays::Constant;
 use vortex::array::arrays::Dict;
 use vortex::array::arrays::Filter;
-use vortex::array::optimizer::ArrayOptimizer;
 use vortex::array::arrays::List;
 use vortex::array::arrays::Slice;
 use vortex::array::arrays::Struct;
 use vortex::array::arrays::StructArray;
 use vortex::array::arrays::slice::SliceArraySlotsExt;
 use vortex::array::arrays::struct_::StructArrayExt;
+use vortex::array::optimizer::ArrayOptimizer;
 use vortex::buffer::BitChunks;
 use vortex::encodings::fastlanes::RLE;
 use vortex::encodings::runend::RunEnd;
@@ -313,6 +313,9 @@ fn new_array_exporter_with_flatten(
         Err(array) => array,
     };
 
+    if let Some(exporter) = primitive::try_widen(&array, ctx)? {
+        return Ok(exporter);
+    }
     canonical::new_exporter(array, cache, ctx)
 }
 

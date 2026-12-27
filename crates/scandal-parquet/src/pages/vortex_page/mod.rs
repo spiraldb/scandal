@@ -98,7 +98,11 @@ impl ParquetPageDict {
     /// Complete validation now and return the retained bytes excluding the input payload.
     /// Row decoding will never populate the per-entry validation bitmap.
     pub fn try_decode_eager(
-        payload: Bytes, len: usize, phys: PhysicalType, type_length: i32, dtype: &DType,
+        payload: Bytes,
+        len: usize,
+        phys: PhysicalType,
+        type_length: i32,
+        dtype: &DType,
     ) -> VortexResult<(Self, usize)> {
         let mut dict = Self::try_decode(payload, len, phys, type_length, dtype)?;
         let weight = match &mut dict.inner {
@@ -107,7 +111,12 @@ impl ParquetPageDict {
             ParquetPageDictInner::Fixed4(_) => len * 4,
             ParquetPageDictInner::Fixed8(_) => len * 8,
             ParquetPageDictInner::FlbaI128(_) => len * 16,
-            ParquetPageDictInner::ByteArray { views, backing, validated, utf8_bulk_state } => {
+            ParquetPageDictInner::ByteArray {
+                views,
+                backing,
+                validated,
+                utf8_bulk_state,
+            } => {
                 if validated.is_some() {
                     PlainDecoder::validate_plain_utf8(backing.as_ref(), len)?;
                     *utf8_bulk_state.get_mut() = DICT_UTF8_ALL_VALID;

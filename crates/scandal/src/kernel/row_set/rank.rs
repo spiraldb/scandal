@@ -163,7 +163,9 @@ impl RowRanks {
                 let mut left = position - prefix[block];
                 for i in from..bits.len().min(from + BLOCK) {
                     if bits.value(i) {
-                        if left == 0 { return Some(*base + i as u64) }
+                        if left == 0 {
+                            return Some(*base + i as u64);
+                        }
                         left -= 1;
                     }
                 }

@@ -4,12 +4,10 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Region ownership and worker scheduling for scandal-next."
+description = "Shared work, slots and reads for scandal-next."
 
 [dependencies]
-smallvec.workspace = true
-rustc-hash.workspace = true
-slab = "0.4"
+crossbeam-queue = "0.3"
 
 [features]
 counts = []

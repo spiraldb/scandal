@@ -4,44 +4,97 @@ use std::any::Any;
 use std::sync::Arc;
 
 use scandal::kernel::RowSet;
-use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::bool::BoolArrayExt;
+use vortex_array::arrays::{BoolArray, ChunkedArray};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
-use super::{AnyCell, Need, Bound, Cell, Codec, ColumnPlan, Opening, Plan, Run, Shape, Span, Step};
+use super::{AnyCell, Bound, Cell, Codec, ColumnPlan, Cuts, Need, Opening, Plan, Run, Shape, Step};
 
 /// A set of rows as a column of flags: one leaf, opened once, decoded for any range.
-struct Flags { rows: u64 }
+type Select = dyn Fn(&RowSet) -> Cell<RowSet> + Send + Sync;
+
+struct Flags {
+    select: Option<Arc<Select>>,
+    rows: u64,
+}
 
 impl Codec for Flags {
     type Inputs = Cell<RowSet>;
     type Opened = Arc<RowSet>;
 
-    fn dtype(&self) -> DType { DType::Bool(Nullability::NonNullable) }
+    fn dtype(&self) -> DType {
+        DType::Bool(Nullability::NonNullable)
+    }
+
+    fn cuts(&self, _: u32, _: Option<&Self::Opened>) -> Cuts {
+        Cuts::Anywhere
+    }
 
     fn open(&self, _: u32, set: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
         // Slicing a set into flags would silently discard out-of-range positions.
-        vortex_ensure!(set.bounds().is_none_or(|b| b.end <= self.rows), "delete outside group");
+        vortex_ensure!(
+            set.bounds().is_none_or(|b| b.end <= self.rows),
+            "delete outside group"
+        );
         Ok(Step::Ready(set, 0))
     }
 
     fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let mut flags = vec![];
-        for piece in run.iter() {
-            let rows = usize::try_from(piece.rows.end - piece.rows.start)?;
-            let gone = piece.opened.slice_to_mask(piece.rows.clone()).unwrap_or_else(|| Mask::new_false(rows));
-            flags.extend(gone.to_bit_buffer().iter().zip(piece.mask.to_bit_buffer().iter()).filter(|(_, keep)| *keep).map(|(gone, _)| gone));
+        let mut flags = run
+            .iter()
+            .map(|piece| {
+                let rows = usize::try_from(piece.rows.end - piece.rows.start)?;
+                let gone = piece
+                    .opened
+                    .slice_to_mask(piece.rows.clone())
+                    .unwrap_or_else(|| Mask::new_false(rows));
+                let gone = BoolArray::from(gone.to_bit_buffer()).into_array();
+                if piece.mask.all_true() {
+                    Ok(gone)
+                } else {
+                    gone.filter(piece.mask)
+                }
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        if flags.len() == 1 {
+            return Ok(flags.remove(0));
         }
-        Ok(BoolArray::from_iter(flags).into_array())
+        Ok(ChunkedArray::try_new(flags, self.dtype())?.into_array())
     }
 }
 
 impl ColumnPlan {
+    /// Like flags, but the recipe may omit deletes outside the requested addresses.
+    pub fn selected_flags(
+        rows: u64,
+        select: impl Fn(&RowSet) -> Cell<RowSet> + Send + Sync + 'static,
+    ) -> Self {
+        let all = select(&RowSet::from_range(0..rows));
+        Self::leaf(
+            rows,
+            Arc::new(Flags {
+                rows,
+                select: Some(Arc::new(select)),
+            })
+            .leaf(0, all),
+        )
+    }
+
+    pub(crate) fn for_selection(&self, rows: &RowSet) -> Option<Self> {
+        let Shape::Leaf(leaf) = self.shape() else {
+            return None;
+        };
+        let flags = (leaf.codec.as_ref() as &dyn Any).downcast_ref::<Flags>()?;
+        Some(Self::flags(self.rows(), flags.select.as_ref()?(rows)))
+    }
+
     /// A column that is true on the rows of `set`, which are positions in `0..rows`.
-    pub fn flags(rows: u64, set: Cell<RowSet>) -> Self { Self::leaf(rows, Arc::new(Flags { rows }).leaf(0, set)) }
+    pub fn flags(rows: u64, set: Cell<RowSet>) -> Self {
+        Self::leaf(rows, Arc::new(Flags { rows, select: None }).leaf(0, set))
+    }
 }
 
 impl Plan {
@@ -61,9 +114,20 @@ impl Plan {
     #[track_caller]
     pub fn deletes(child: Arc<Self>, deleted: Arc<ColumnPlan>) -> VortexResult<Self> {
         let rows = child.rows();
-        vortex_ensure!(!matches!(child.shape(), Shape::Unopened(_)), "deletes over a plan whose rows are not known");
-        deleted.check(&DType::Bool(Nullability::NonNullable), rows..=rows, "deleted")?;
-        Ok(Self::new(rows, child.dtype().clone(), Shape::Deletes { child, deleted }))
+        vortex_ensure!(
+            !matches!(child.shape(), Shape::Unopened(_)),
+            "deletes over a plan whose rows are not known"
+        );
+        deleted.check(
+            &DType::Bool(Nullability::NonNullable),
+            rows..=rows,
+            "deleted",
+        )?;
+        Ok(Self::new(
+            rows,
+            child.dtype().clone(),
+            Shape::Deletes { child, deleted },
+        ))
     }
 
     /// A stored position set supplies one leaf of the flag plan.
@@ -74,22 +138,55 @@ impl Plan {
 }
 
 impl ColumnPlan {
-    // Scan only. Remove with evidence::Visit, whose delete consumer
-    // takes a whole set. Lattice places the flag plan directly.
+    /// The rows that any of these columns flags, each from its own row on.
+    pub(crate) fn any_flag(rows: u64, parts: Vec<(u64, Arc<Self>)>) -> VortexResult<Self> {
+        let sets = parts
+            .iter()
+            .map(|(_, flags)| Ok(Need::Value(flags.delete_set()?)))
+            .collect::<VortexResult<_>>()?;
+        let starts: Vec<_> = parts.iter().map(|part| part.0).collect();
+        let union = Cell::recipe(sets, move |args, _| {
+            let sets = args
+                .0
+                .iter()
+                .zip(&starts)
+                .map(|(arg, &start)| {
+                    let super::Input::Value(set) = arg else {
+                        unreachable!()
+                    };
+                    set.downcast_ref::<RowSet>()
+                        .expect("a set of rows")
+                        .shifted_forward(start)
+                })
+                .collect::<VortexResult<Vec<_>>>()?;
+            Ok(Step::Ready(RowSet::union_all(sets), 0))
+        });
+        Ok(Self::flags(rows, union))
+    }
+
+    // Gather and the scan share this conversion. The delete consumer
+    // takes a whole set. Program places the flag plan directly.
     pub(crate) fn delete_set(&self) -> VortexResult<Arc<dyn AnyCell>> {
         // The set backing Flags is already the answer. A fresh cell
         // would turn resident deletes into a wait and lose pruning.
         if let Shape::Leaf(leaf) = self.shape()
             && (leaf.codec.as_ref() as &dyn Any).is::<Flags>()
-            && let [Need::Value(set)] = leaf.inputs() {
-            return Ok(set.clone())
+            && let [Need::Value(set)] = leaf.inputs()
+        {
+            return Ok(set.clone());
         }
-        Ok(Cell::bind(self.materialize()?, Vec::<Span>::new(), |flags, session| {
+        Ok(Cell::bind(self.materialize()?, |flags, session| {
             let mut ctx = Self::context(session);
-            let gone = flags.array.as_ref().clone().execute::<BoolArray>(&mut ctx)?.to_mask_fill_null_false(&mut ctx)?;
+            let gone = flags
+                .array
+                .as_ref()
+                .clone()
+                .execute::<BoolArray>(&mut ctx)?
+                .to_mask_fill_null_false(&mut ctx)?;
             let set = RowSet::from_mask(0, gone)?;
             let weight = usize::try_from(set.len())?.saturating_mul(8);
             Ok(Step::Ready(set, weight))
-        }).erase())
+        })
+        .erase())
     }
 }

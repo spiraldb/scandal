@@ -26,8 +26,8 @@ use datafusion_physical_expr_common::physical_expr::is_volatile;
 use scandal::plan::FieldOrdinal;
 
 use super::super::{downcast_plan, peel_coop, supports_minmax_or_count_col};
-use crate::exec::{ScanEmit, ScandalAggExpr};
 use super::AggregateSource;
+use crate::exec::{ScanEmit, ScandalAggExpr};
 use crate::expr::convert_table_expr;
 
 #[derive(Clone, Copy)]
@@ -59,7 +59,9 @@ pub(super) fn extract_scandal_with_proj_exprs<T: AggregateSource>(
     loop {
         cur = peel_coop(&cur);
         if let Some(limit) = downcast_plan::<GlobalLimitExec>(&cur) {
-            if !filters.is_empty() { return None }
+            if !filters.is_empty() {
+                return None;
+            }
             let n = limit.fetch().unwrap_or(usize::MAX);
             let inner = rows.take().unwrap_or(0..n);
             let shift = |i: usize| limit.skip().saturating_add(i.min(n));
@@ -69,27 +71,34 @@ pub(super) fn extract_scandal_with_proj_exprs<T: AggregateSource>(
         }
         if let Some(limit) = downcast_plan::<LocalLimitExec>(&cur) {
             // A per-partition cap is redundant only under a tighter global cap.
-            if !filters.is_empty() || !rows.as_ref().is_some_and(|r| r.end <= limit.fetch()) { return None }
+            if !filters.is_empty() || !rows.as_ref().is_some_and(|r| r.end <= limit.fetch()) {
+                return None;
+            }
             cur = Arc::clone(limit.input());
             continue;
         }
         if let Some(predicate) = downcast_plan::<FilterExec>(&cur) {
-            if predicate.fetch().is_some() { return None }
+            if predicate.fetch().is_some() {
+                return None;
+            }
             if let Some(slots) = predicate.projection() {
                 let schema = predicate.input().schema();
-                let step = slots.iter().map(|&i| {
-                    Arc::new(Column::new(schema.field(i).name(), i)) as PhysicalExprRef
-                }).collect();
+                let step = slots
+                    .iter()
+                    .map(|&i| Arc::new(Column::new(schema.field(i).name(), i)) as PhysicalExprRef)
+                    .collect();
                 compose_projection(&mut composed_proj, &mut filters, step)?;
             }
-            filters.push(predicate.predicate().clone());
+            filters.push(Arc::clone(predicate.predicate()));
             cur = Arc::clone(predicate.input());
             continue;
         }
         if let Some(n) = cur.fetch()
             && !cur.is::<T>()
         {
-            if !cur.is::<CoalescePartitionsExec>() || !filters.is_empty() { return None }
+            if !cur.is::<CoalescePartitionsExec>() || !filters.is_empty() {
+                return None;
+            }
             let outer = rows.take().unwrap_or(0..n);
             rows = Some(outer.start.min(n)..outer.end.min(n));
         }
@@ -100,12 +109,20 @@ pub(super) fn extract_scandal_with_proj_exprs<T: AggregateSource>(
                     let scan = Arc::downcast::<T>(cloned).ok()?;
                     let scan = if scan.dynamic_filters().is_empty() {
                         scan
-                    } else if scan.dynamic_filters_are_hints()
-                        || owner_agg.is_some_and(|owner| all_dynamic_filters_from_agg(&*scan, owner))
+                    } else if owner_agg
+                        .is_some_and(|owner| all_dynamic_filters_from_agg(&*scan, owner))
                     {
                         Arc::new(scan.without_dynamic_filters())
-                    } else { return None };
-                    return Some((scan.aggregate_input(rows, conjunction_opt(filters).as_ref())?, composed_proj));
+                    } else if scan.dynamic_filters_are_hints() {
+                        // A join above the reduction still owns its filter.
+                        scan
+                    } else {
+                        return None;
+                    };
+                    return Some((
+                        scan.aggregate_input(rows, conjunction_opt(filters).as_ref())?,
+                        composed_proj,
+                    ));
                 }
                 ScanEmit::Project(output) => Some(output.df_projection().as_ref()),
                 _ => return None,
@@ -156,7 +173,10 @@ fn compose_projection(
     }
     *projection = Some(match projection.take() {
         None => step,
-        Some(outer) => outer.iter().map(|expr| substitute_proj_expr(expr, &step)).collect::<Option<_>>()?,
+        Some(outer) => outer
+            .iter()
+            .map(|expr| substitute_proj_expr(expr, &step))
+            .collect::<Option<_>>()?,
     });
     Some(())
 }
@@ -311,13 +331,17 @@ pub(super) fn try_lower_aggs_full(
                 return Ok(None);
             }
             if keyed && supports_minmax_or_count_col(&dtype) {
-                let Some(expr) = convert_table_expr(&input, table_schema, scandal_exec.vortex_session())?
-                else { return Ok(None) };
+                let Some(expr) =
+                    convert_table_expr(&input, table_schema, scandal_exec.vortex_session())?
+                else {
+                    return Ok(None);
+                };
                 out.push(ScandalAggExpr::DistinctKey {
                     expr,
                     cols: collect_table_cols(&input, table_schema),
                 });
-            } else if streamed && dtype == DataType::Int64
+            } else if streamed
+                && dtype == DataType::Int64
                 && let Some(col) = direct_table_col(&input, table_schema)
             {
                 out.push(ScandalAggExpr::CountDistinct { col });
@@ -537,7 +561,10 @@ pub(super) fn try_lower_aggs_full(
             ..
         } => matches!(
             data_type,
-            DataType::Decimal32(_, _) | DataType::Decimal64(_, _) | DataType::Decimal128(_, _) | DataType::Decimal256(_, _)
+            DataType::Decimal32(_, _)
+                | DataType::Decimal64(_, _)
+                | DataType::Decimal128(_, _)
+                | DataType::Decimal256(_, _)
         ),
         _ => false,
     });

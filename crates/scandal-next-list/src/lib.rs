@@ -1,3 +1,11 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::cast_possible_truncation,
+        clippy::unwrap_used,
+        reason = "Test fixtures use bounded inputs and fail on unexpected results."
+    )
+)]
 //! D39. Selections use physical row numbers. Only lists() addresses a packed child.
 //! No allocation depends on the value of a boundary.
 
@@ -38,7 +46,9 @@ pub fn boundaries(parents: &RowSet) -> Result<RowSet, Error> {
 pub fn coalesce(rows: &RowSet, max_gap: u64) -> (RowSet, u64) {
     let mut runs: Vec<Range<u64>> = Vec::new();
     rows.visit_runs(|run| {
-        if let Some(last) = runs.last_mut() && run.start - last.end <= max_gap {
+        if let Some(last) = runs.last_mut()
+            && run.start - last.end <= max_gap
+        {
             last.end = run.end;
         } else {
             runs.push(run);
@@ -101,7 +111,9 @@ impl List {
         match self.kind {
             Kind::Elements => self.elements.end - self.elements.start,
             Kind::Null => u64::from(synthetic_passes && !matches!(policy, Policy::Drop)),
-            Kind::Empty => u64::from(synthetic_passes && matches!(policy, Policy::PreserveNullsAndEmpty)),
+            Kind::Empty => {
+                u64::from(synthetic_passes && matches!(policy, Policy::PreserveNullsAndEmpty))
+            }
         }
     }
 }
@@ -113,7 +125,11 @@ pub struct Resolved<'a, T> {
 }
 
 enum Recipe<'a, T> {
-    Dense { first: u64, offsets: &'a [T], valid: Option<&'a [bool]> },
+    Dense {
+        first: u64,
+        offsets: &'a [T],
+        valid: Option<&'a [bool]>,
+    },
     Lists(Vec<List>),
 }
 
@@ -134,7 +150,14 @@ impl<'a, T: Copy + TryInto<u64>> Mapping<'a, T> {
         self.read(i, i as u64, is_null(valid, i)?, child_len, &mut 0)
     }
 
-    fn read(self, i: usize, parent: u64, null: bool, limit: u64, previous: &mut u64) -> Result<List, Error> {
+    fn read(
+        self,
+        i: usize,
+        parent: u64,
+        null: bool,
+        limit: u64,
+        previous: &mut u64,
+    ) -> Result<List, Error> {
         let invalid = Error::InvalidSpan(parent);
         let index = |x: T| x.try_into().map_err(|_| invalid);
         let (start, end) = match self {
@@ -155,14 +178,27 @@ impl<'a, T: Copy + TryInto<u64>> Mapping<'a, T> {
         if end > limit {
             return Err(invalid);
         }
-        let kind = if null { Kind::Null } else if start == end { Kind::Empty } else { Kind::Elements };
-        Ok(List { parent, kind, elements: start..if null { start } else { end } })
+        let kind = if null {
+            Kind::Null
+        } else if start == end {
+            Kind::Empty
+        } else {
+            Kind::Elements
+        };
+        Ok(List {
+            parent,
+            kind,
+            elements: start..if null { start } else { end },
+        })
     }
 
     /// Full metadata buffers. Only selected boundaries are inspected.
-    pub fn resolve(self, parents: &RowSet, valid: Option<&'a [bool]>, child_len: u64)
-        -> Result<Resolved<'a, T>, Error>
-    {
+    pub fn resolve(
+        self,
+        parents: &RowSet,
+        valid: Option<&'a [bool]>,
+        child_len: u64,
+    ) -> Result<Resolved<'a, T>, Error> {
         let n = self.len()?;
         if valid.is_some_and(|v| v.len() != n) {
             return Err(Error::Shape);
@@ -175,9 +211,12 @@ impl<'a, T: Copy + TryInto<u64>> Mapping<'a, T> {
 
     /// Buffers decoded only at boundaries(parents), or at parents for
     /// views and validity. Original row numbers survive the gather.
-    pub fn resolve_packed(self, parents: &RowSet, valid: Option<&'a [bool]>, child_len: u64)
-        -> Result<Resolved<'a, T>, Error>
-    {
+    pub fn resolve_packed(
+        self,
+        parents: &RowSet,
+        valid: Option<&'a [bool]>,
+        child_len: u64,
+    ) -> Result<Resolved<'a, T>, Error> {
         let fits = match self {
             Self::Offsets(o) => boundaries(parents)?.len() == o.len() as u64,
             Self::Views { .. } => self.len()? as u64 == parents.len(),
@@ -188,17 +227,28 @@ impl<'a, T: Copy + TryInto<u64>> Mapping<'a, T> {
         self.build(parents, valid, child_len, true)
     }
 
-    fn build(self, parents: &RowSet, valid: Option<&'a [bool]>, child_len: u64, packed: bool)
-        -> Result<Resolved<'a, T>, Error>
-    {
-        if let Self::Offsets(o) = self && let Some(bounds) = parents.bounds()
+    fn build(
+        self,
+        parents: &RowSet,
+        valid: Option<&'a [bool]>,
+        child_len: u64,
+        packed: bool,
+    ) -> Result<Resolved<'a, T>, Error> {
+        if let Self::Offsets(o) = self
+            && let Some(bounds) = parents.bounds()
             && bounds.end - bounds.start == parents.len()
         {
-            let start = if packed { 0 } else { bounds.start as usize };
-            let end = start + parents.len() as usize;
+            let start = if packed {
+                0
+            } else {
+                usize::try_from(bounds.start).map_err(|_| Error::CountOverflow)?
+            };
+            let end = start + usize::try_from(parents.len()).map_err(|_| Error::CountOverflow)?;
             let offsets = &o[start..=end];
             let valid = valid.map(|v| &v[start..end]);
-            let base = offsets[0].try_into().map_err(|_| Error::InvalidSpan(bounds.start))?;
+            let base = offsets[0]
+                .try_into()
+                .map_err(|_| Error::InvalidSpan(bounds.start))?;
             let mut last = base;
             let mut gap = false;
             for (i, &x) in offsets[1..].iter().enumerate() {
@@ -211,16 +261,33 @@ impl<'a, T: Copy + TryInto<u64>> Mapping<'a, T> {
                 last = next;
             }
             if !gap {
-                let recipe = Recipe::Dense { first: bounds.start, offsets, valid };
-                return Ok(Resolved { rows: RowSet::from_range(base..last), recipe, filtered: false });
+                let recipe = Recipe::Dense {
+                    first: bounds.start,
+                    offsets,
+                    valid,
+                };
+                return Ok(Resolved {
+                    rows: RowSet::from_range(base..last),
+                    recipe,
+                    filtered: false,
+                });
             }
         }
-        let mut lists = Vec::with_capacity(parents.len() as usize);
+        let mut lists =
+            Vec::with_capacity(usize::try_from(parents.len()).map_err(|_| Error::CountOverflow)?);
         let mut previous = 0;
         for (run, rows) in parents.to_runs_vec().into_iter().enumerate() {
             for parent in rows {
-                let row = if packed { lists.len() } else { parent as usize };
-                let i = if packed && matches!(self, Self::Offsets(_)) { row + run } else { row };
+                let row = if packed {
+                    lists.len()
+                } else {
+                    usize::try_from(parent).map_err(|_| Error::CountOverflow)?
+                };
+                let i = if packed && matches!(self, Self::Offsets(_)) {
+                    row + run
+                } else {
+                    row
+                };
                 lists.push(self.read(i, parent, is_null(valid, row)?, child_len, &mut previous)?);
             }
         }

@@ -20,20 +20,47 @@ impl ColumnPlan {
     /// as it says and the type of an element. What a format knows of the elements, such as their
     /// least and greatest by page, is the ordinary evidence of `elements`, in its rows.
     #[track_caller]
-    pub fn list(dtype: DType, offsets: Arc<Self>, elements: Arc<Self>, sizes: Option<Arc<Self>>) -> VortexResult<Self> {
+    pub fn list(
+        dtype: DType,
+        offsets: Arc<Self>,
+        elements: Arc<Self>,
+        sizes: Option<Arc<Self>>,
+    ) -> VortexResult<Self> {
         let at = Location::caller();
-        let DType::List(element, Nullability::NonNullable) = &dtype else { vortex_bail!("lists of the type {dtype}, which is no list or is nullable, at {at}") };
+        let DType::List(element, Nullability::NonNullable) = &dtype else {
+            vortex_bail!("lists of the type {dtype}, which is no list or is nullable, at {at}")
+        };
         let counts = |plan: &Self| plan.dtype().is_int() && !plan.dtype().is_nullable();
-        vortex_ensure!(counts(&offsets), "offsets of the type {} at {at}", offsets.dtype());
+        vortex_ensure!(
+            counts(&offsets),
+            "offsets of the type {} at {at}",
+            offsets.dtype()
+        );
         let rows = match &sizes {
             Some(sizes) => {
                 vortex_ensure!(counts(sizes), "sizes of the type {} at {at}", sizes.dtype());
-                vortex_ensure!(sizes.rows() == offsets.rows(), "{} sizes for {} offsets at {at}", sizes.rows(), offsets.rows());
+                vortex_ensure!(
+                    sizes.rows() == offsets.rows(),
+                    "{} sizes for {} offsets at {at}",
+                    sizes.rows(),
+                    offsets.rows()
+                );
                 offsets.rows()
             }
-            None => offsets.rows().checked_sub(1).ok_or_else(|| vortex_err!("lists without an offset at {at}"))?,
+            None => offsets
+                .rows()
+                .checked_sub(1)
+                .ok_or_else(|| vortex_err!("lists without an offset at {at}"))?,
         };
         elements.check_type(element, "the elements of a list")?;
-        Ok(Self::new(rows, dtype, Shape::List { offsets, elements, sizes }))
+        Ok(Self::new(
+            rows,
+            dtype,
+            Shape::List {
+                offsets,
+                elements,
+                sizes,
+            },
+        ))
     }
 }

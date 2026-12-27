@@ -33,7 +33,11 @@ impl GroupByEmit {
     /// Group locally on each DISTINCT input too. Repeated local keys remain
     /// legal partials, including when two distinct sets overlap differently.
     pub fn bind_with_distinct_keys(&self, dtype: &DType) -> DFResult<Emit> {
-        if !self.aggs.iter().any(|a| matches!(a, ScandalAggExpr::DistinctKey { .. })) {
+        if !self
+            .aggs
+            .iter()
+            .any(|a| matches!(a, ScandalAggExpr::DistinctKey { .. }))
+        {
             return AggregateEmit::bind(dtype, &self.aggs, &self.key_exprs);
         }
         let mut keys = self.key_exprs.to_vec();
@@ -116,12 +120,15 @@ impl ScandalExec {
             "ScanEmit::GroupBy key_exprs and key_cols length mismatch"
         );
         let properties = build_plan_properties(&output_schema, output_partitions.max(1));
-        self.reduced(ScanEmit::GroupBy(Box::new(GroupByEmit {
-            key_exprs: key_exprs.into(),
-            key_cols: key_cols.into(),
-            key_referenced_cols,
-            aggs: aggs.into(),
-        })), properties)
+        self.reduced(
+            ScanEmit::GroupBy(Box::new(GroupByEmit {
+                key_exprs: key_exprs.into(),
+                key_cols: key_cols.into(),
+                key_referenced_cols,
+                aggs: aggs.into(),
+            })),
+            properties,
+        )
     }
 
     pub(super) fn init_group_by_state(

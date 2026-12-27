@@ -245,8 +245,14 @@ impl ScalarFnVTable for DataFusionExprFn {
 
     /// A probe of a join's hash table with plain columns. Other expressions may fail on some value.
     fn is_infallible(&self, options: &Self::Options) -> bool {
-        expr_any(&options.expr).downcast_ref::<HashTableLookupExpr>()
-            .is_some_and(|lookup| lookup.children().into_iter().all(|key| expr_any(key).is::<PhysicalColumn>()))
+        expr_any(&options.expr)
+            .downcast_ref::<HashTableLookupExpr>()
+            .is_some_and(|lookup| {
+                lookup
+                    .children()
+                    .into_iter()
+                    .all(|key| expr_any(key).is::<PhysicalColumn>())
+            })
     }
 
     fn execute(

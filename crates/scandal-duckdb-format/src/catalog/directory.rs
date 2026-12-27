@@ -45,7 +45,13 @@ impl DirectoryCursor {
         while let Some(table) = catalog.tables.get_mut(self.table) {
             if table.table_pointer.is_valid() {
                 let (columns, stats) = (&table.columns, &mut table.table_stats);
-                self.read_table(table.table_pointer, columns, store, stats, &mut table.row_groups)?;
+                self.read_table(
+                    table.table_pointer,
+                    columns,
+                    store,
+                    stats,
+                    &mut table.row_groups,
+                )?;
             }
             self.table += 1;
             self.position = DirectoryPosition::Start;
@@ -89,10 +95,19 @@ impl DirectoryCursor {
     /// the size of those that were read. None before the first one.
     #[must_use]
     pub fn blocks_left(&self, store: &MetadataBlockStore) -> Option<usize> {
-        let DirectoryPosition::Groups(GroupsPosition { first, next, count, read }) = self.position else {
+        let DirectoryPosition::Groups(GroupsPosition {
+            first,
+            next,
+            count,
+            read,
+        }) = self.position
+        else {
             return None;
         };
-        let used = next.position(store).checked_sub(first.position(store))?.checked_div(read)?;
+        let used = next
+            .position(store)
+            .checked_sub(first.position(store))?
+            .checked_div(read)?;
         let end = next.position_in_block(store) + used.checked_mul(count.checked_sub(read)?)?;
         Some(end.saturating_sub(1) / store.block_payload())
     }
@@ -121,10 +136,16 @@ impl DirectoryCursor {
                 skip_blocking_sample(&mut de, &mut self.position)?;
             }
             de.end_object()?;
-            let count = usize::try_from(mr.read_u64_raw_le()?)
-                .map_err(|e| MetaReadError::Corrupt(vortex_err!("row_group_count overflow: {e}")))?;
+            let count = usize::try_from(mr.read_u64_raw_le()?).map_err(|e| {
+                MetaReadError::Corrupt(vortex_err!("row_group_count overflow: {e}"))
+            })?;
             let first = mr.bookmark()?;
-            GroupsPosition { first, next: first, count, read: 0 }
+            GroupsPosition {
+                first,
+                next: first,
+                count,
+                read: 0,
+            }
         };
         while position.read < position.count {
             position.next = mr.bookmark()?;
@@ -132,7 +153,8 @@ impl DirectoryCursor {
             let mut de = BinaryDeserializer::new(&mut mr);
             let mut group = parse_row_group_pointer(&mut de)?;
             if !self.defer_deletes {
-                group.deleted_rows = Some(group.read_deletes(store)?).filter(|rows| !rows.is_empty());
+                group.deleted_rows =
+                    Some(group.read_deletes(store)?).filter(|rows| !rows.is_empty());
             }
             groups.push(group);
             position.read += 1;

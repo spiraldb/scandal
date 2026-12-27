@@ -288,7 +288,7 @@ fn is_direct_projection(proj_expr: &BoundExpression, decoded_dtype: &DType) -> b
     false
 }
 
-pub(crate) use crate::kernel::project::{expr_contains_row_idx, apply_bound_with_row_idx};
+pub(crate) use crate::kernel::project::{apply_bound_with_row_idx, expr_contains_row_idx};
 
 fn try_resolve_dict_target(
     node: &BoundExpression,

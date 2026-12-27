@@ -10,11 +10,11 @@ use parking_lot::Mutex;
 use scandal_next::plan::Span;
 use vortex_error::vortex_err;
 
-use crate::driver::{Act, Engine, Issued, Outcome, Setup, Stepper};
+use crate::driver::{Act, Issued, Outcome, ScanSource, Setup, Stepper};
 use crate::table::Rng;
 
 struct Host<'a> {
-    engine: &'a dyn Engine,
+    engine: &'a dyn ScanSource,
     setup: Mutex<Setup<'a>>,
     out: Mutex<Outcome>,
     cancelled: AtomicBool,
@@ -36,10 +36,23 @@ impl Host<'_> {
         if rng.one_in(2) {
             std::thread::sleep(Duration::from_micros(rng.below(50) as u64));
         }
-        let Span { object, offset, len } = read.span;
-        let (toy, fail, now) = { let setup = self.setup.lock(); (setup.toy, setup.fail, setup.clock.now()) };
-        if fail.is_some_and(|(o, at)| o == object && (offset..offset + u64::from(len)).contains(&at)) {
-            { let mut out = self.out.lock(); out.reads_failed += 1; out.bytes_failed += u64::from(len); }
+        let Span {
+            object,
+            offset,
+            len,
+        } = read.span;
+        let (toy, fail, now) = {
+            let setup = self.setup.lock();
+            (setup.toy, setup.fail, setup.clock.now())
+        };
+        if fail
+            .is_some_and(|(o, at)| o == object && (offset..offset + u64::from(len)).contains(&at))
+        {
+            {
+                let mut out = self.out.lock();
+                out.reads_failed += 1;
+                out.bytes_failed += u64::from(len);
+            }
             (read.settle)(now, Err(vortex_err!("injected failure")));
         } else {
             (read.settle)(now, Ok(toy.device(read.span)));
@@ -50,7 +63,10 @@ impl Host<'_> {
     fn lose(&self, reads: Vec<Issued>) {
         let mut out = self.out.lock();
         out.reads_failed += reads.len() as u64;
-        out.bytes_failed += reads.iter().map(|read| u64::from(read.span.len)).sum::<u64>();
+        out.bytes_failed += reads
+            .iter()
+            .map(|read| u64::from(read.span.len))
+            .sum::<u64>();
     }
 
     fn fault(&self, what: String) {
@@ -60,8 +76,18 @@ impl Host<'_> {
 
     /// Up to `most` reads at a time are done here, or by whoever listens at `elsewhere`. Leaves after
     /// `leaves` steps, once it holds no read.
-    fn work(&self, worker: &mut dyn Stepper, most: usize, elsewhere: Option<&mpsc::Sender<Issued>>, leaves: Option<u64>, rng: &mut Rng) {
-        let (bell, clock) = { let setup = self.setup.lock(); (setup.bell.clone(), setup.clock.clone()) };
+    fn work(
+        &self,
+        worker: &mut dyn Stepper,
+        most: usize,
+        elsewhere: Option<&mpsc::Sender<Issued>>,
+        leaves: Option<u64>,
+        rng: &mut Rng,
+    ) {
+        let (bell, clock) = {
+            let setup = self.setup.lock();
+            (setup.bell.clone(), setup.clock.clone())
+        };
         let mut held: Vec<Issued> = vec![];
         for own in 0.. {
             if held.is_empty() && leaves.is_some_and(|steps| own >= steps) {
@@ -74,7 +100,10 @@ impl Host<'_> {
                 let (max, workers) = (setup.max_steps, setup.workers as u64);
                 let cancel = setup.cancel_at_step == Some(step + 1);
                 drop(setup);
-                let (empty, reads) = { let out = self.out.lock(); (out.empty, out.reads) };
+                let (empty, reads) = {
+                    let out = self.out.lock();
+                    (out.empty, out.reads)
+                };
                 let busy = self.steps.load(SeqCst) - empty;
                 // A step may have news when it takes work and again when it is done.
                 if busy >= max || empty > 2 * workers * (1 + busy + reads) {
@@ -83,7 +112,13 @@ impl Host<'_> {
                 cancel
             };
             let (seen, after) = (bell.rings(), self.cancelled.load(SeqCst));
-            let progress = worker.step(&|| clock.now(), most.saturating_sub(held.len()));
+            let progress = if most > held.len()
+                && let Some(read) = self.engine.pull(clock.now())
+            {
+                Ok(Act::Reads(vec![read]))
+            } else {
+                worker.step(&|| clock.now())
+            };
             if cancel {
                 self.engine.cancel();
                 self.cancelled.store(true, SeqCst);
@@ -102,11 +137,13 @@ impl Host<'_> {
                     return self.lose(held);
                 }
                 Ok(Act::Output(batch)) => self.out.lock().batches.push(batch),
-                Ok(Act::Reads(reads)) => for read in reads {
-                    self.issue(read.span, after);
-                    match elsewhere {
-                        Some(send) => drop(send.send(read)),
-                        None => held.push(read),
+                Ok(Act::Reads(reads)) => {
+                    for read in reads {
+                        self.issue(read.span, after);
+                        match elsewhere {
+                            Some(send) => drop(send.send(read)),
+                            None => held.push(read),
+                        }
                     }
                 }
                 Ok(Act::Idle) if held.is_empty() => {
@@ -126,26 +163,52 @@ impl Host<'_> {
 }
 
 /// Reads are done by the workers or by threads that do nothing else, as the seed has it.
-pub fn run(engine: &dyn Engine, setup: Setup) -> Outcome {
+pub fn run(engine: &dyn ScanSource, setup: Setup) -> Outcome {
     let mut rng = Rng::new(setup.seed ^ 0x7EAD);
-    let (workers, readers) = (setup.workers, if rng.one_in(2) { 1 + rng.below(4) } else { 0 });
+    let (workers, readers) = (
+        setup.workers,
+        if rng.one_in(2) { 1 + rng.below(4) } else { 0 },
+    );
     let most = 1 + rng.below(4);
-    let host = Host { engine, setup: Mutex::new(setup), out: Mutex::default(), cancelled: AtomicBool::new(false), steps: AtomicU64::new(0), ended: Default::default() };
+    let host = Host {
+        engine,
+        setup: Mutex::new(setup),
+        out: Mutex::default(),
+        cancelled: AtomicBool::new(false),
+        steps: AtomicU64::new(0),
+        ended: Default::default(),
+    };
     // Handles that nobody uses, or uses any more, must not hold up the others.
-    let kept = Mutex::new((0..rng.below(2)).map(|_| engine.worker()).collect::<Vec<_>>());
+    // Reserve the advertised seats before making surplus, unused handles.
+    let active: Vec<_> = (0..workers).map(|_| engine.worker()).collect();
+    let kept = Mutex::new(
+        (0..rng.below(2))
+            .map(|_| engine.worker())
+            .collect::<Vec<_>>(),
+    );
     let (send, queue) = mpsc::channel::<Issued>();
     let queue = Mutex::new(queue);
     std::thread::scope(|scope| {
         for _ in 0..readers {
             let (mut rng, host, queue) = (Rng::new(rng.next()), &host, &queue);
-            scope.spawn(move || while let Ok(read) = { let next = queue.lock().recv(); next } { host.answer(read, &mut rng) });
+            scope.spawn(move || {
+                while let Ok(read) = { queue.lock().recv() } {
+                    host.answer(read, &mut rng)
+                }
+            });
         }
-        for id in 0..workers {
+        for (id, mut worker) in active.into_iter().enumerate() {
             let mut rng = Rng::new(rng.next());
             let leaves = (id > 0 && rng.one_in(4)).then(|| rng.next() % 40);
-            let (host, kept, send, mut worker) = (&host, &kept, send.clone(), engine.worker());
+            let (host, kept, send) = (&host, &kept, send.clone());
             scope.spawn(move || {
-                host.work(&mut *worker, most, (readers > 0).then_some(&send), leaves, &mut rng);
+                host.work(
+                    &mut *worker,
+                    most,
+                    (readers > 0).then_some(&send),
+                    leaves,
+                    &mut rng,
+                );
                 if leaves.is_some() && rng.one_in(2) {
                     kept.lock().push(worker);
                 }
@@ -158,11 +221,13 @@ pub fn run(engine: &dyn Engine, setup: Setup) -> Outcome {
     out.cancelled = host.cancelled.into_inner();
     let [done, failed] = host.ended.map(AtomicU64::into_inner);
     if done > 0 && failed > 0 && !out.cancelled {
-        out.fault.get_or_insert(format!("{done} workers saw the end of a scan that failed for {failed}"));
+        out.fault.get_or_insert(format!(
+            "{done} workers saw the end of a scan that failed for {failed}"
+        ));
     }
     out.batches.sort_by_key(|batch| batch.sequence);
     out.engine = engine.stats();
-    out.wasted = out.engine.bytes_wasted;
+    out.wasted = out.engine.bytes_abandoned;
     out.reparsed = host.setup.into_inner().probe.reparsed();
     out
 }

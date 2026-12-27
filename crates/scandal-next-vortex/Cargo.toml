@@ -7,13 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-remote = ["scandal-next-core/counts"]
-planner-work = ["join-counts", "scandal-next/planner-work"]
-join-heap = ["join-counts"]
-join-counts = ["scandal-next/counters", "scandal-next-core/counts"]
+join-counts = ["scandal-next/counters"]
 
 [dependencies]
-prost = { workspace = true }
 scandal = { workspace = true }
 scandal-next = { path = "../scandal-next" }
 scandal-vortex = { workspace = true }
@@ -31,7 +27,6 @@ futures.workspace = true
 object_store.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 scandal-tokio = { path = "../scandal-tokio" }
-scandal-next-core = { path = "../scandal-next-core" }
 scandal-next-parquet = { path = "../scandal-next-parquet" }
 rustix = { version = "1", features = ["time"] }
 scandal-next = { path = "../scandal-next", features = ["audit"] }

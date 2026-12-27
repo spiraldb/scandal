@@ -1,3 +1,7 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "Fail fast on invalid inputs to this standalone measurement tool."
+)]
 //! Make a self-contained Lance 2.2 benchmark file from one Parquet file.
 //! Intended for fixtures small enough to fit in memory.
 #[path = "../tests/support/mod.rs"]
@@ -15,8 +19,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input = File::open(args.next().ok_or("missing input")?)?;
     let output = args.next().ok_or("missing output")?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(input)?;
-    let schema = builder.schema().clone();
-    let batches = builder.with_batch_size(131072).build()?.collect::<Result<Vec<_>, _>>()?;
+    let schema = std::sync::Arc::clone(builder.schema());
+    let batches = builder
+        .with_batch_size(131072)
+        .build()?
+        .collect::<Result<Vec<_>, _>>()?;
     let table = concat_batches(&schema, &batches)?;
     let options = support::Options {
         version: ConcreteFileVersion::V2_2,

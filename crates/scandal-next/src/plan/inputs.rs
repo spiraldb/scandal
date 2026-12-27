@@ -26,15 +26,29 @@ impl Span {
     /// Initial suffix for a trailer pointing to independently readable metadata.
     pub fn trailer(object: u32, size: u64) -> Self {
         let len = size.min(64 << 10);
-        Self { object, offset: size - len, len: len as u32 }
+        Self {
+            object,
+            offset: size - len,
+            len: len as u32,
+        }
     }
 
     /// Initial suffix when metadata for the whole file is in the footer.
     pub fn footer(object: u32, size: u64) -> Self {
         const MIB: u64 = 1 << 20;
-        let goal = if size >= 256 * MIB { 4 * MIB } else if size >= 16 * MIB { MIB / 2 } else { MIB / 16 };
+        let goal = if size >= 256 * MIB {
+            4 * MIB
+        } else if size >= 16 * MIB {
+            MIB / 2
+        } else {
+            MIB / 16
+        };
         let len = size.min(goal);
-        Self { object, offset: size - len, len: len as u32 }
+        Self {
+            object,
+            offset: size - len,
+            len: len as u32,
+        }
     }
 }
 
@@ -74,28 +88,44 @@ pub trait Request: Sized + Send + Sync + 'static {
 
 impl Request for Span {
     type Result<'a> = &'a ByteBuffer;
-    fn need(self) -> Need { Need::Bytes(self) }
+    fn need(self) -> Need {
+        Need::Bytes(self)
+    }
     fn bind(input: &Input, _: sealed::Key) -> &ByteBuffer {
-        let Input::Bytes(bytes) = input else { unreachable!("span") };
+        let Input::Bytes(bytes) = input else {
+            unreachable!("span")
+        };
         bytes
     }
 }
 
 impl<T: Send + Sync + 'static> Request for Cell<T> {
     type Result<'a> = Arc<T>;
-    fn need(self) -> Need { Need::Value(self.erase()) }
+    fn need(self) -> Need {
+        Need::Value(self.erase())
+    }
     fn bind(input: &Input, _: sealed::Key) -> Arc<T> {
-        let Input::Value(value) = input else { unreachable!("cell") };
+        let Input::Value(value) = input else {
+            unreachable!("cell")
+        };
         Arc::clone(value).downcast().expect("cell type")
     }
 }
 
 /// A buffer read directly or supplied by a shared cell.
-pub enum Buffer<T, B = Span> { Read(B), Shared(T) }
+pub enum Buffer<T, B = Span> {
+    Read(B),
+    Shared(T),
+}
 
 impl<T: Send + Sync + 'static> Request for Buffer<Cell<T>> {
     type Result<'a> = Buffer<Arc<T>, &'a ByteBuffer>;
-    fn need(self) -> Need { match self { Self::Read(span) => span.need(), Self::Shared(cell) => cell.need() } }
+    fn need(self) -> Need {
+        match self {
+            Self::Read(span) => span.need(),
+            Self::Shared(cell) => cell.need(),
+        }
+    }
     fn bind(input: &Input, key: sealed::Key) -> Self::Result<'_> {
         match input {
             Input::Bytes(bytes) => Buffer::Read(bytes),
@@ -111,11 +141,17 @@ pub struct Handles<'a, R>(std::slice::Iter<'a, Input>, PhantomData<R>);
 
 impl<'a, R: Request> Iterator for Handles<'a, R> {
     type Item = R::Result<'a>;
-    fn next(&mut self) -> Option<Self::Item> { self.0.next().map(|input| R::bind(input, sealed::Key)) }
-    fn size_hint(&self) -> (usize, Option<usize>) { self.0.size_hint() }
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|input| R::bind(input, sealed::Key))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
 }
 impl<'a, R: Request> DoubleEndedIterator for Handles<'a, R> {
-    fn next_back(&mut self) -> Option<Self::Item> { self.0.next_back().map(|input| R::bind(input, sealed::Key)) }
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(|input| R::bind(input, sealed::Key))
+    }
 }
 impl<R: Request> ExactSizeIterator for Handles<'_, R> {}
 
@@ -132,11 +168,14 @@ pub trait Requests: Sized {
     type More;
     /// The callback cannot return a second wave of requests.
     #[doc(hidden)]
-    const FIXED: bool = false;
-    #[doc(hidden)]
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout);
     #[doc(hidden)]
-    fn bind<'a>(inputs: &'a [Input], layout: u32, shape: &'a Self::Layout, _: sealed::Key) -> Self::Bound<'a>;
+    fn bind<'a>(
+        inputs: &'a [Input],
+        layout: u32,
+        shape: &'a Self::Layout,
+        _: sealed::Key,
+    ) -> Self::Bound<'a>;
     #[doc(hidden)]
     fn more(request: Self::More, count: usize, layout: u32) -> VortexResult<Vec<Need>>;
 }
@@ -145,18 +184,31 @@ impl<R: Request> Requests for R {
     type Layout = ();
     type Bound<'a> = R::Result<'a>;
     type More = std::convert::Infallible;
-    const FIXED: bool = true;
-    fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) { out.push(self.need()); (0, ()) }
-    fn bind<'a>(inputs: &'a [Input], _: u32, _: &'a (), key: sealed::Key) -> Self::Bound<'a> { R::bind(&inputs[0], key) }
-    fn more(request: Self::More, _: usize, _: u32) -> VortexResult<Vec<Need>> { match request {} }
+    fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) {
+        out.push(self.need());
+        (0, ())
+    }
+    fn bind<'a>(inputs: &'a [Input], _: u32, _: &'a (), key: sealed::Key) -> Self::Bound<'a> {
+        R::bind(&inputs[0], key)
+    }
+    fn more(request: Self::More, _: usize, _: u32) -> VortexResult<Vec<Need>> {
+        match request {}
+    }
 }
 
 impl<R: Request> Requests for Option<R> {
     type Layout = ();
     type Bound<'a> = Option<R::Result<'a>>;
     type More = R;
-    fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) { if let Some(r) = self { out.push(r.need()) } (0, ()) }
-    fn bind<'a>(inputs: &'a [Input], _: u32, _: &'a (), key: sealed::Key) -> Self::Bound<'a> { inputs.first().map(|i| R::bind(i, key)) }
+    fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) {
+        if let Some(r) = self {
+            out.push(r.need())
+        }
+        (0, ())
+    }
+    fn bind<'a>(inputs: &'a [Input], _: u32, _: &'a (), key: sealed::Key) -> Self::Bound<'a> {
+        inputs.first().map(|i| R::bind(i, key))
+    }
     fn more(request: R, count: usize, _: u32) -> VortexResult<Vec<Need>> {
         vortex_ensure!(count == 0, "a populated optional input cannot request more");
         Ok(vec![request.need()])
@@ -167,8 +219,15 @@ impl<R: Request> Requests for Vec<R> {
     type Layout = ();
     type Bound<'a> = Handles<'a, R>;
     type More = Vec<R>;
-    fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) { for r in self { out.push(r.need()) } (0, ()) }
-    fn bind<'a>(inputs: &'a [Input], _: u32, _: &'a (), _: sealed::Key) -> Self::Bound<'a> { Handles(inputs.iter(), PhantomData) }
+    fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) {
+        for r in self {
+            out.push(r.need())
+        }
+        (0, ())
+    }
+    fn bind<'a>(inputs: &'a [Input], _: u32, _: &'a (), _: sealed::Key) -> Self::Bound<'a> {
+        Handles(inputs.iter(), PhantomData)
+    }
     fn more(requests: Vec<R>, _: usize, _: u32) -> VortexResult<Vec<Need>> {
         Ok(requests.into_iter().map(R::need).collect())
     }
@@ -180,16 +239,19 @@ pub struct Sparse<'a>(std::slice::Iter<'a, Option<Span>>, Handles<'a, Span>);
 impl<'a> Iterator for Sparse<'a> {
     type Item = Option<&'a ByteBuffer>;
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|span| span.map(|_| self.1.next().expect("one handle per span")))
+        self.0
+            .next()
+            .map(|span| span.map(|_| self.1.next().expect("one handle per span")))
     }
-    fn size_hint(&self) -> (usize, Option<usize>) { self.0.size_hint() }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
 }
 
 impl Requests for Vec<Option<Span>> {
     type Layout = Self;
     type Bound<'a> = Sparse<'a>;
     type More = std::convert::Infallible;
-    const FIXED: bool = true;
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self) {
         out.extend(self.iter().flatten().copied().map(Need::Bytes));
         (0, self)
@@ -197,7 +259,9 @@ impl Requests for Vec<Option<Span>> {
     fn bind<'a>(inputs: &'a [Input], _: u32, shape: &'a Self, _: sealed::Key) -> Sparse<'a> {
         Sparse(shape.iter(), Handles(inputs.iter(), PhantomData))
     }
-    fn more(request: Self::More, _: usize, _: u32) -> VortexResult<Vec<Need>> { match request {} }
+    fn more(request: Self::More, _: usize, _: u32) -> VortexResult<Vec<Need>> {
+        match request {}
+    }
 }
 
 impl<R: Request, S: Requests> Requests for (R, S) {
@@ -205,10 +269,20 @@ impl<R: Request, S: Requests> Requests for (R, S) {
     const OPTIONAL: u32 = S::OPTIONAL;
     type Bound<'a> = (R::Result<'a>, S::Bound<'a>);
     type More = S::More;
-    const FIXED: bool = S::FIXED;
-    fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) { out.push(self.0.need()); self.1.declare(out) }
-    fn bind<'a>(inputs: &'a [Input], layout: u32, shape: &'a Self::Layout, key: sealed::Key) -> Self::Bound<'a> {
-        (R::bind(&inputs[0], key), S::bind(&inputs[1..], layout, shape, key))
+    fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) {
+        out.push(self.0.need());
+        self.1.declare(out)
+    }
+    fn bind<'a>(
+        inputs: &'a [Input],
+        layout: u32,
+        shape: &'a Self::Layout,
+        key: sealed::Key,
+    ) -> Self::Bound<'a> {
+        (
+            R::bind(&inputs[0], key),
+            S::bind(&inputs[1..], layout, shape, key),
+        )
     }
     fn more(request: S::More, count: usize, layout: u32) -> VortexResult<Vec<Need>> {
         S::more(request, count - 1, layout)
@@ -220,7 +294,6 @@ impl<R: Request, S: Requests> Requests for (Option<R>, S) {
     const OPTIONAL: u32 = S::OPTIONAL + 1;
     type Bound<'a> = (Option<R::Result<'a>>, S::Bound<'a>);
     type More = S::More;
-    const FIXED: bool = S::FIXED;
     fn declare(self, out: &mut SmallVec<[Need; 2]>) -> (u32, Self::Layout) {
         let present = self.0.is_some();
         self.0.declare(out);
@@ -228,16 +301,28 @@ impl<R: Request, S: Requests> Requests for (Option<R>, S) {
         let (bits, shape) = self.1.declare(out);
         ((bits << 1) | u32::from(present), shape)
     }
-    fn bind<'a>(inputs: &'a [Input], layout: u32, shape: &'a Self::Layout, key: sealed::Key) -> Self::Bound<'a> {
+    fn bind<'a>(
+        inputs: &'a [Input],
+        layout: u32,
+        shape: &'a Self::Layout,
+        key: sealed::Key,
+    ) -> Self::Bound<'a> {
         let (head, tail) = inputs.split_at((layout & 1) as usize);
-        (head.first().map(|i| R::bind(i, key)), S::bind(tail, layout >> 1, shape, key))
+        (
+            head.first().map(|i| R::bind(i, key)),
+            S::bind(tail, layout >> 1, shape, key),
+        )
     }
     fn more(request: S::More, count: usize, layout: u32) -> VortexResult<Vec<Need>> {
         S::more(request, count - (layout & 1) as usize, layout >> 1)
     }
 }
 
-pub(super) fn erase<T, R: Requests>(step: Step<T, R::More>, count: usize, layout: u32) -> VortexResult<Step<T>> {
+pub(super) fn erase<T, R: Requests>(
+    step: Step<T, R::More>,
+    count: usize,
+    layout: u32,
+) -> VortexResult<Step<T>> {
     Ok(match step {
         Step::Ready(value, weight) => Step::Ready(value, weight),
         Step::More(needs) => Step::More(R::more(needs, count, layout)?),
@@ -250,16 +335,34 @@ mod tests {
 
     #[test]
     fn populated_option_rejects_more() {
-        let span = Span { object: 0, offset: 0, len: 1 };
+        let span = Span {
+            object: 0,
+            offset: 0,
+            len: 1,
+        };
         for initial in [None, Some(span)] {
             let cell = Cell::<()>::read((None::<Span>, (span, initial)), move |(_, (_, extra))| {
-                Ok(Step::More(if extra.is_none() { span } else { Span { offset: 1, ..span } }))
-            }).erase();
-            let bytes = [Input::Bytes(ByteBuffer::zeroed(1)), Input::Bytes(ByteBuffer::zeroed(1))];
+                Ok(Step::More(if extra.is_none() {
+                    span
+                } else {
+                    Span { offset: 1, ..span }
+                }))
+            })
+            .erase();
+            let bytes = [
+                Input::Bytes(ByteBuffer::zeroed(1)),
+                Input::Bytes(ByteBuffer::zeroed(1)),
+            ];
             if initial.is_none() {
-                assert!(matches!(cell.parse(&Inputs(&bytes[..1])), Ok(Step::More(_))));
+                assert!(matches!(
+                    cell.parse(&Inputs(&bytes[..1])),
+                    Ok(Step::More(_))
+                ));
             }
-            assert!(cell.parse(&Inputs(&bytes)).is_err(), "accepted an invisible continuation");
+            assert!(
+                cell.parse(&Inputs(&bytes)).is_err(),
+                "accepted an invisible continuation"
+            );
         }
     }
 }
