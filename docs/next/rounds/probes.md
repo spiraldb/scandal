@@ -1,0 +1,1 @@
+[Probe use cases](../probes.md). Keep position reads for wide Top-N. Both hosts reuse the snapshot and start a fresh scan. The existing one-worker Parquet measurements saved 712 MB in DataFusion and 544 MB in DuckDB on ClickBench Q23.
