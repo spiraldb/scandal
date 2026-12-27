@@ -436,7 +436,7 @@ fn returning_a_parked_seat_passes_on_even_a_consumed_ring() {
             drop(a);
             read.complete(2, Ok(vec![0].into()))
         }
-        assert_ne!(rings.load(Relaxed) & (1 << b.seat()), 0);
+        assert_ne!(rings.load(Relaxed) & (1 << b.seat().unwrap()), 0);
         assert_eq!(finish(&scan, &mut b).unwrap(), [0]);
     }
 }
@@ -992,4 +992,15 @@ fn grouped_pieces_wait_for_another_borrower_before_publishing() {
     assert_eq!(groups, 8);
     assert_eq!(scan.stats().reads, 1);
     assert_eq!(bank.drawn(), 0);
+}
+
+#[test]
+fn an_extra_worker_can_claim_a_returned_seat_before_stepping() {
+    let scan = paged(1, 1, Wanted::All, Config { workers: 1, ..config() });
+    let holder = scan.worker();
+    let mut late = scan.worker();
+    assert!(late.seat().is_err());
+    drop(holder);
+    assert_eq!(late.seat().unwrap(), 0);
+    assert_eq!(finish(&scan, &mut late).unwrap(), [0]);
 }

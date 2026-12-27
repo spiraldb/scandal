@@ -392,12 +392,10 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    pub fn seat(&self) -> usize {
-        self.1
-            .guard(|| self.0.as_ref().expect("more workers than seats").seat())
-    }
-    /// Perform one turn. The host starts reads separately through Scan::next_read.
-    pub fn step(&mut self, now_ns: impl Fn() -> u64) -> VortexResult<Progress> {
+    fn with_driver<T>(
+        &mut self,
+        run: impl FnOnce(&ScanState, &mut WorkerState) -> VortexResult<T>,
+    ) -> VortexResult<T> {
         self.1.guard(|| {
             if self.0.is_none() {
                 self.0 = self.1.driver()
@@ -406,7 +404,17 @@ impl Worker {
                 .0
                 .as_mut()
                 .ok_or_else(|| vortex_error::vortex_err!("more workers than seats"))?;
-            self.1.step(driver, &now_ns)
+            run(&self.1, driver)
         })
+    }
+
+    /// Claim a seat before arming its wakeup, retrying if none was free at creation.
+    pub fn seat(&mut self) -> VortexResult<usize> {
+        self.with_driver(|_, driver| Ok(driver.seat()))
+    }
+
+    /// Perform one turn. The host starts reads separately through Scan::next_read.
+    pub fn step(&mut self, now_ns: impl Fn() -> u64) -> VortexResult<Progress> {
+        self.with_driver(|scan, driver| scan.step(driver, &now_ns))
     }
 }

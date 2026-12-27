@@ -533,7 +533,10 @@ impl Host {
         let Reading {
             scan, file, bells, ..
         } = &**self.reading;
-        let bell = &bells.0[local.worker.seat()];
+        let bell = match local.worker.seat() {
+            Ok(seat) => &bells.0[seat],
+            Err(error) => return Polled::Ready(Some(Err(error))),
+        };
         loop {
             if file.interrupted() {
                 scan.cancel(vortex_err!("DuckDB query interrupted"));
