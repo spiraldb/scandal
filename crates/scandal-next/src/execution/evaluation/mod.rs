@@ -57,11 +57,19 @@ fn decoded(rows: RowSet, array: ArrayRef) -> Decoded {
 
 type User = (Option<ConditionId>, usize);
 type Page = Slot<Decoded, User>;
+#[derive(Clone, Default)]
+struct Seen {
+    generation: u64,
+    residual: Option<f64>,
+    entries: bool,
+    credited: Vec<(usize, crate::ledger::Kind)>,
+}
+
 /// The rows still live, the tests to come, what they saw of advice, and why the rows end early under a limit.
 type Facts = (
     RowSet,
     Vec<ConditionId>,
-    Vec<u64>,
+    Vec<Seen>,
     Option<vortex_error::VortexError>,
 );
 struct Decision {
@@ -79,7 +87,7 @@ use scheduler::Strip;
 type Seat = (
     Option<(u64, AccumulatorSet)>,
     scandal::kernel::group_by::GroupScratch,
-    Vec<(Goal, u64, u64, u64)>,
+    Vec<(Goal, u64, u64, u64, u64)>,
 );
 
 pub(crate) mod scheduler;

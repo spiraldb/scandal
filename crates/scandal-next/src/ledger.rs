@@ -2,7 +2,7 @@ use rustc_hash::FxHashMap;
 use std::hash::Hash;
 
 use crate::condition::Generation;
-use crate::fields::Path;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     TreeZones,
@@ -16,8 +16,7 @@ impl<K> Default for Rates<K> {
     fn default() -> Self {
         Self {
             filters: FxHashMap::default(),
-            evidence: FxHashMap::default(),
-            pages: FxHashMap::default(),
+                    pages: FxHashMap::default(),
         }
     }
 }
@@ -25,13 +24,15 @@ impl<K> Default for Rates<K> {
 #[derive(Clone)]
 pub(crate) struct Rates<K> {
     filters: FxHashMap<K, Filter>,
-    evidence: FxHashMap<(K, Path, Kind), Experience>,
     /// First child width of the last refinement, for estimating page coverage.
     pages: FxHashMap<usize, u64>,
 }
 
 #[derive(Default, Clone)]
 struct Filter {
+    weight: f64,
+    cut: f64,
+    cleared: f64,
     rows: u64,
     rejected: u64,
     empty: u64,
@@ -41,36 +42,20 @@ struct Filter {
     generation: Generation,
 }
 
-/// An estimate is conditional on the predicate generation. Keep how
-/// often *all* work disappeared separately from the average saving.
-#[derive(Default, Clone, Copy)]
-struct Experience {
-    generation: Generation,
-    observations: u32,
-    saved: f64,
-}
-
-impl Experience {
-    fn update(&mut self, fraction: f64) {
-        self.observations = self.observations.saturating_add(1);
-        let weight = 1.0 / f64::from(self.observations.min(8));
-        self.saved += weight * (fraction - self.saved);
-    }
-}
-
 impl<K: Eq + Hash + Copy> Rates<K> {
-    /// Before any observation, only the upper bound is known.
-    pub(crate) fn return_on(
-        &self,
-        goal: K,
-        generation: Generation,
-        path: &Path,
-        kind: Kind,
-    ) -> Option<f64> {
-        self.evidence
-            .get(&(goal, path.clone(), kind))
-            .filter(|e| e.generation == generation)
-            .map(|e| e.saved)
+    /// Compare stretches at the point the condition actually ran.
+    pub(crate) fn rejection(&self, goal: K) -> (f64, f64) {
+        let Some(f) = self.filters.get(&goal) else { return (0.5, 0.5) };
+        ((f.cut + 0.5) / (f.weight + 1.), (f.cleared + 0.5) / (f.weight + 1.))
+    }
+
+    pub(crate) fn sample(&mut self, goal: K, rows: u64, cut: u64, full: u64, ns: u64) {
+        self.filtered((goal, 0), rows, cut, ns);
+        let f = self.filters.get_mut(&goal).unwrap();
+        let original = full.max(1) as f64;
+        f.weight += rows as f64 / original;
+        f.cut += cut as f64 / original;
+        if rows == cut { f.cleared += rows as f64 / original }
     }
 
     pub(crate) fn width(&self, col: usize) -> Option<u64> {
@@ -103,34 +88,6 @@ impl<K: Eq + Hash + Copy> Rates<K> {
         (sample.and_then(|f| f.rate), saved, settled)
     }
 
-    pub fn observed(
-        &mut self,
-        key: (K, Generation),
-        path: &Path,
-        kind: Kind,
-        tested: u64,
-        decided: u64,
-    ) {
-        if tested == 0 {
-            return;
-        }
-        let inner = self;
-        let entry = inner
-            .evidence
-            .entry((key.0, path.clone(), kind))
-            .or_default();
-        if key.1 < entry.generation {
-            return;
-        }
-        if key.1 > entry.generation {
-            *entry = Experience {
-                generation: key.1,
-                ..Default::default()
-            }
-        }
-        entry.update(decided as f64 / tested as f64);
-    }
-
     pub fn filtered(
         &mut self,
         (condition, generation): (K, Generation),
@@ -158,5 +115,21 @@ impl<K: Eq + Hash + Copy> Rates<K> {
             let rate = nanos as f64 / rows as f64;
             entry.rate = Some(entry.rate.unwrap_or(rate).min(rate));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_on_a_residual_only_counts_for_the_rows_it_saw() {
+        let mut book = Rates::default();
+        book.sample(0, 65536, 65535, 65536, 1);
+        book.sample(1, 1, 1, 65536, 1);
+        let a = book.rejection(0).1;
+        let b = book.rejection(1).1;
+        assert_eq!(a, 0.25);
+        assert!(a > b / 10. && (0.5..0.501).contains(&b));
     }
 }

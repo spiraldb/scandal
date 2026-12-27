@@ -12,6 +12,7 @@ use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, Statistics, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, split_conjunction,
 };
@@ -37,7 +38,9 @@ use scandal_datafusion::exec::aggregate::{extract_row_scalars, output_agg_batch}
 use scandal_datafusion::exec::{
     AggregateEmit, ProjectEmit, ScanEmit, UnnestEmit, convert_raw_group_by_record_batch,
 };
-use scandal_datafusion::expr::{convert_dynamic_filter_to_vortex, dynamic_conjuncts};
+use scandal_datafusion::expr::{
+    convert_dynamic_filter_to_vortex, dynamic_conjuncts, rebind_columns,
+};
 use scandal_datafusion::rules::aggregate::AggregateSource;
 use scandal_datafusion::rules::unnest::{UnnestInput, UnnestSource};
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
@@ -130,8 +133,6 @@ impl NextExec {
         self.table.projection_pushdown()
             && matches!(self.emit, ScanEmit::Columns)
             && !self.positioned()
-            && self.limit.is_none()
-            && !self.filters.iter().any(PushedPredicate::has_residual)
     }
 
     fn exact_rows(&self) -> Option<u64> {
@@ -175,10 +176,10 @@ impl NextExec {
         let table = &self.table.0;
         let mut advice = vec![];
         for filter in &self.dynamic {
-            let input = if !matches!(self.emit, ScanEmit::Columns) {
-                &table.schema
-            } else {
-                &self.schema
+            let input = match &self.emit {
+                ScanEmit::Columns => &self.schema,
+                ScanEmit::Project(project) => &project.df_projection().input().schema(),
+                _ => &table.schema,
             };
             let bound = convert_dynamic_filter_to_vortex(
                 filter,
@@ -271,7 +272,7 @@ impl AggregateSource for NextExec {
         &self.table.0.schema
     }
     fn table_slot_projection(&self) -> Option<&[usize]> {
-        Some(&self.projection)
+        matches!(self.emit, ScanEmit::Columns).then_some(&self.projection)
     }
     fn vortex_session(&self) -> &VortexSession {
         &self.table.0.session
@@ -332,7 +333,10 @@ impl AggregateSource for NextExec {
 
 impl UnnestSource for NextExec {
     fn unnest_input(&self) -> Option<UnnestInput<'_>> {
-        if !self.can_emit() {
+        if !self.can_emit()
+            || self.limit.is_some()
+            || self.filters.iter().any(PushedPredicate::has_residual)
+        {
             return None;
         }
         Some(UnnestInput {
@@ -495,7 +499,7 @@ impl ExecutionPlan for NextExec {
         &self,
         projection: &ProjectionExec,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        if !self.can_emit() || !self.dynamic.is_empty() {
+        if !self.can_emit() {
             return Ok(None);
         }
         ProjectEmit::push(
@@ -546,22 +550,55 @@ impl ExecutionPlan for NextExec {
         let answer = vec![PushedDown::No; result.parent_filters.len()];
         let answer = FilterPushdownPropagation::with_parent_pushdown_result(answer);
         // They apply after the limit, and here they would come before it.
-        if self.limit.is_some() || !matches!(self.emit, ScanEmit::Columns) {
+        if self.limit.is_some()
+            || matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_))
+        {
             return Ok(answer);
         }
+        let table_schema = &self.table.0.schema;
         let mut next = self.fresh();
-        next.dynamic.extend(
-            result
-                .parent_filters
-                .iter()
-                .flat_map(|filter| split_conjunction(&filter.filter))
-                .flat_map(dynamic_conjuncts)
-                .filter(|filter| {
-                    remap_physical_expr_to_table(filter, &self.projection, &self.table.0.schema)
-                        .is_some()
-                })
-                .cloned(),
-        );
+        let incoming = result
+            .parent_filters
+            .iter()
+            .flat_map(|filter| split_conjunction(&filter.filter))
+            .flat_map(dynamic_conjuncts);
+        match &self.emit {
+            ScanEmit::Columns => next.dynamic.extend(
+                incoming
+                    .filter(|filter| {
+                        remap_physical_expr_to_table(filter, &self.projection, table_schema)
+                            .is_some()
+                    })
+                    .cloned(),
+            ),
+            ScanEmit::Project(project) => {
+                let proj = project.df_projection();
+                let input = proj.input().schema();
+                next.dynamic.extend(incoming.filter_map(|filter| {
+                    let remapped = rebind_columns(filter, &input, |slot| {
+                        proj.expr()
+                            .get(slot)?
+                            .expr
+                            .downcast_ref::<Column>()
+                            .map(Column::index)
+                    })
+                    .ok()?;
+                    remap_physical_expr_to_table(&remapped, &self.projection, table_schema)?;
+                    Some(remapped)
+                }));
+            }
+            ScanEmit::Unnest(unnest) => {
+                next.dynamic.extend(incoming.filter_map(|filter| {
+                    let remapped = rebind_columns(filter, table_schema, |slot| {
+                        unnest.parent_table_column(slot)
+                    })
+                    .ok()?;
+                    remap_physical_expr_to_table(&remapped, &self.projection, table_schema)?;
+                    Some(remapped)
+                }));
+            }
+            ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_) => {}
+        }
         Ok(if next.dynamic.len() > self.dynamic.len() {
             answer.with_updated_node(Arc::new(next))
         } else {

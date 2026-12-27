@@ -17,7 +17,6 @@ use vortex_mask::Mask;
 
 use super::truth::Truth;
 use super::{Condition, ConditionId, Generation, Path, Proofs, ZoneTable};
-use crate::policy::{BATCH_ROWS, ENTRY_ROWS, TRIAL_SHARE};
 
 pub(super) const VALUE: u8 = 1;
 pub(super) const NAN: u8 = 2;
@@ -67,7 +66,8 @@ impl Dictionary {
     }
 
     /// The bounds of a zone can leave entries that all pass or all fail. Finding out saves testing
-    /// the codes at best, and rarely does, so sorting the entries may take only the share of a trial.
+    /// the codes at best. Compare the two entry probes per sort comparison
+    /// with one code lookup per row in this judgement.
     /// None where it would take more, or where the values have no order in common.
     fn between(
         &self,
@@ -100,8 +100,8 @@ impl Dictionary {
             sorted
         } else {
             let n = self.array.len() as u64;
-            let codes = n * u64::from(n.max(2).ilog2()) * ENTRY_ROWS;
-            if codes as f64 > rows.max(BATCH_ROWS) as f64 * TRIAL_SHARE {
+            let comparisons = n.saturating_mul(u64::from(n.max(2).ilog2()));
+            if comparisons.saturating_mul(2) > rows {
                 return Ok(None);
             }
             #[cfg(test)]

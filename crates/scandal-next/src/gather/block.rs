@@ -325,7 +325,7 @@ impl Work {
                             && row_ends.len() as u64 == plan.rows()
                         {
                             let rows = selection()?;
-                            let whole = g.io.whole(&plan, 0, &rows, g.depth);
+                            let whole = g.io.whole(&plan, 0, &rows);
                             selected = Some(rows);
                             if whole { break }
                         }
@@ -415,7 +415,7 @@ impl Work {
                     if addr.source == g.scope.bind(addr.span).source
                         && let Some(Ok(bytes)) = slot.get()
                     {
-                        g.keep(addr.span, &bytes.0, next, Some(range));
+                        g.keep(&bytes.0, next, Some(range));
                     }
                 }
             }

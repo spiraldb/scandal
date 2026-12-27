@@ -1,6 +1,8 @@
 use super::*;
 use crate::plan::{Cell, Evidence};
 use crate::scan::LinkEstimate;
+use vortex_array::scalar::Scalar;
+use vortex_functions::expr::in_list;
 
 fn zoned(
     column: ColumnPlan,
@@ -45,6 +47,12 @@ fn small_keys() -> vortex_expr::Expression {
 }
 
 fn remote(plan: Arc<Plan>, filter: vortex_expr::Expression, slots: usize) -> scan::Scan {
+    remote_with_workers(plan, filter, slots, slots)
+}
+
+fn remote_with_workers(
+    plan: Arc<Plan>, filter: vortex_expr::Expression, slots: usize, workers: usize,
+) -> scan::Scan {
     let query = Query {
         rows: None,
         filter: Some(filter.bind(plan.dtype()).unwrap()),
@@ -53,7 +61,7 @@ fn remote(plan: Arc<Plan>, filter: vortex_expr::Expression, slots: usize) -> sca
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
     };
     let config = Config {
-        workers: slots,
+        workers,
         reads: slots,
         memory: 1 << 30,
         link: LinkEstimate::OBJECT_STORE,
@@ -66,6 +74,13 @@ fn first_wave(scan: scan::Scan) -> Vec<u64> {
     let mut worker = scan.worker();
     assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
     reads(&scan).iter().map(|r| r.span().offset).collect()
+}
+
+#[test]
+fn one_worker_can_overlap_a_proof_and_a_page() {
+    let scan = remote_with_workers(table(vec![pages(0)]), small_keys(), 2, 1);
+    let first = first_wave(scan);
+    assert_eq!(first, [100, 0]);
 }
 
 #[test]
@@ -138,7 +153,8 @@ fn shared_entries_do_not_pay_for_a_map_of_tiny_code_pages() {
     ));
     let dict = ColumnPlan::dict(codes, values).unwrap();
     let plan = table(vec![zoned(dict, 500_000, 500, 0..12)]);
-    assert_eq!(first_wave(remote(plan, small_keys(), 4)), [1000]);
+    let first = first_wave(remote(plan, small_keys(), 16));
+    assert!(first.contains(&0) && first.contains(&1000) && !first.contains(&500_000), "{first:?}");
 }
 
 #[test]
@@ -217,4 +233,62 @@ fn a_descending_visit_can_save_the_physically_earlier_pages() {
     };
     let first = first_wave(scan::Scan::open(plan, query, config).unwrap());
     assert!(first.contains(&22) && first.contains(&100), "{first:?}");
+}
+
+#[test]
+fn a_required_map_includes_its_adjacent_speculative_prefix() {
+    let col = Arc::try_unwrap(ints(0..12, &(1..=12).collect::<Vec<_>>(), 0)).ok().unwrap();
+    let scan = remote(table(vec![zoned(col, 1, 1, 0..12)]), small_keys(), 2);
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let wave = reads(&scan);
+    assert_eq!(wave.len(), 1);
+    assert_eq!(wave[0].span(), Span { object: 0, offset: 0, len: 2 });
+}
+
+#[test]
+fn a_thousand_keys_charge_the_next_map_for_judging() {
+    let session = scandal::session::new_scan_session();
+    let plan = table(vec![pages(0)]);
+    let keys = Scalar::list(
+        Arc::new(DType::Primitive(PType::I64, NonNullable)),
+        (1000..2000i64).map(Scalar::from).collect(),
+        NonNullable,
+    );
+    let filter = in_list(vortex_expr::col("a"), vortex_expr::lit(keys));
+    let query = Query {
+        rows: None, ordered: false, wanted: Wanted::All,
+        filter: Some(filter.bind(plan.dtype()).unwrap()),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let scan = Program::new(plan, query, session.clone()).unwrap().drive(Config {
+        link: LinkEstimate::OBJECT_STORE, workers: 2, reads: 2, ..Config::new(session)
+    }, false).unwrap();
+    let clock = AtomicU64::new(1);
+    let now = || clock.fetch_add(50_000, Relaxed);
+    let mut worker = scan.driver().unwrap();
+    while !matches!(scan.step(&mut worker, &now).unwrap(), Progress::Idle) {}
+    let root = scan.root.load_full().unwrap();
+    let d = root.as_ref().as_ref().unwrap();
+    // One byte of service per trip. Both inputs can hide a wait
+    // now, but only the unissued remainder can cover a dependent wave.
+    let link = scandal_next_core::Estimate { latency_ns: 1, bytes_per_s: 1_000_000_000 };
+    let mut outstanding = d.outstanding();
+    assert_eq!(outstanding, 2);
+    assert_eq!(d.after_wave(link), 1);
+    while let Some(read) = scan.next_read(now()) {
+        assert_eq!(d.outstanding(), outstanding, "pulling does not drain the link");
+        assert_eq!(d.after_wave(link), 0);
+        read.land(now(), Ok(vec![0].into()));
+        outstanding -= 1;
+        assert_eq!(d.outstanding(), outstanding);
+    }
+    loop {
+        match scan.step(&mut worker, &now).unwrap() {
+            Progress::Continue => (),
+            Progress::Done => break,
+            _ => panic!("the map excludes every row"),
+        }
+    }
+    assert!(d.learning.values().any(|s| s.get(0).cpu >= 50_000.));
 }

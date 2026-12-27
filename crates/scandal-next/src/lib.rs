@@ -10,6 +10,7 @@ mod execution;
 #[cfg(feature = "gather")]
 pub mod gather;
 pub mod fields;
+pub mod files;
 mod ledger;
 pub use scandal_next_core::link;
 #[cfg(feature = "counters")]

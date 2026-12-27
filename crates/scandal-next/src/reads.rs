@@ -1,4 +1,5 @@
 //! Subscription, pulling and landing. Only a pull chooses a physical extent.
+mod live;
 use crate::decode::scope::{self, Address, Args};
 use crate::plan::{ColumnPlan, Need, Object, Shape, Span};
 use scandal::kernel::RowSet;
@@ -53,6 +54,7 @@ pub(crate) struct Reads<W> {
     pub bytes: AtomicU64,
     pub blocked: AtomicBool,
     pub landed: AtomicU64,
+    live: Arc<Mutex<live::Index>>,
     queue: Mutex<Queue<W>>,
 }
 
@@ -78,13 +80,14 @@ impl<W> Reads<W> {
             bytes: Default::default(),
             blocked: Default::default(),
             landed: Default::default(),
+            live: Arc::default(),
             queue: Mutex::new(Queue { pending: BTreeMap::new(), subscriptions: vec![] }),
         }
     }
 
     /// Avoid making per-record slots only to join them back together.
     /// The leading and trailing holes count against the same price.
-    pub fn whole(&self, stream: &ColumnPlan, base: u64, rows: &RowSet, depth: usize) -> bool {
+    pub fn whole(&self, stream: &ColumnPlan, base: u64, rows: &RowSet) -> bool {
         let Shape::Leaf(leaf) = stream.shape() else { return false };
         let [Need::Bytes(span)] = leaf.inputs() else { return false };
         let Some(stride) = stream.dtype().element_size() else { return false };
@@ -100,10 +103,16 @@ impl<W> Reads<W> {
             end = run.end;
         });
         gap = gap.max((base + stream.rows()).saturating_sub(end));
-        gap * stride as u64 <= self.link.scatter_gap(depth)
+        gap * stride as u64 <= self.pull_gap()
     }
 
-    pub fn scatter_gap(&self, depth: usize, growth: (u64, u64)) -> u64 {
+    /// This pull shares a trip with the reads already under way. A host
+    /// ceiling can be unbounded and says nothing about that overlap.
+    pub fn pull_gap(&self) -> u64 {
+        self.link.scatter_gap(self.link.flying().saturating_add(1))
+    }
+
+    pub fn scatter_gap(&self, growth: (u64, u64)) -> u64 {
         // A skipped gap also competes with the remaining payload and
         // its decode. Share only the spare space among pending keys.
         let pending = self.bytes.load(Relaxed) as usize;
@@ -113,7 +122,7 @@ impl<W> Reads<W> {
             .and_then(|b| usize::try_from(b).ok()).unwrap_or(pending);
         let spare = self.memory.available().saturating_sub(pending.saturating_add(decoded));
         let gap = spare / self.count.load(Relaxed).max(1);
-        self.link.scatter_gap(depth).min(gap as u64)
+        self.pull_gap().min(gap as u64)
     }
 
     pub fn retain(&self, mark: impl FnOnce(), mut keep: impl FnMut(&Slot<VortexResult<Bytes>, W>, bool) -> bool) {
@@ -176,6 +185,16 @@ impl<D: Driver> Flight<D> {
         }
     }
 
+    pub fn more_for_object(&self) -> bool {
+        let Some(owner) = self.scheduler.upgrade() else { return false };
+        let Some(queue) = owner.reads().queue.try_lock() else { return false };
+        let mut first = self.pieces[0].0.clone();
+        first.span.offset = 0;
+        first.span.len = 0;
+        queue.pending.range(first.clone()..).take_while(|(a, _)| a.source == first.source)
+            .any(|(_, pieces)| pieces.iter().any(|p| p.strong_count() > 0))
+    }
+
     pub fn land(self, now: u64, result: VortexResult<ByteBuffer>) {
         self.records
             .flying
@@ -203,7 +222,7 @@ impl<D: Driver> Flight<D> {
             }
         });
         let bytes = match result {
-            Ok(b) => Bytes(crate::scan::paid(b, credit)),
+            Ok(b) => d.reads().paid(Address { span, ..pieces[0].0.clone() }, b, credit),
             Err(e) => {
                 // A transport failure follows the same path as a parse failure.
                 // Each consumer knows whether it can proceed without this input.
@@ -239,7 +258,7 @@ impl<D: Driver> Flight<D> {
             let mut part = bytes.slice(at..at + s.len as usize);
             if pack {
                 let copy = ByteBuffer::copy_from_aligned(part.0.as_slice(), part.0.alignment());
-                part = Bytes(crate::scan::paid(copy, copies.split(s.len as usize).unwrap()));
+                part = d.reads().paid(addr, copy, copies.split(s.len as usize).unwrap());
             }
             slot.land(Ok(part), D::landed);
         }
@@ -401,6 +420,22 @@ pub(crate) trait Driver: Sized {
         {
             seed = key;
         }
+        // A landing can cover a need already queued. Check at the pull,
+        // before borrowing, and never resume a waiter under either lock.
+        let live = self.reads().live.lock();
+        if let Some(bytes) = live.lend(seed) {
+            let key = seed.clone();
+            let slots = queue.pending.remove(&key).unwrap();
+            self.reads().bytes.fetch_sub(slots.len() as u64 * u64::from(key.span.len), AcqRel);
+            self.reads().count.store(queue.pending.len(), Release);
+            drop(live);
+            drop(urgent);
+            drop(queue);
+            for slot in slots.into_iter().filter_map(|s| s.upgrade()) {
+                slot.land(Ok(bytes.clone()), Self::landed);
+            }
+            return None;
+        }
         let size = seed.span.len as usize;
         // Reserve the observed working set before bridging gaps.
         // A declared input stays indivisible at the head.
@@ -413,6 +448,7 @@ pub(crate) trait Driver: Sized {
             Ok(credit) => credit,
             Err(waiter) => {
                 self.reads().blocked.store(required || size > room, Release);
+                drop(live);
                 drop(urgent);
                 drop(queue);
                 waiter.park();
@@ -422,7 +458,7 @@ pub(crate) trait Driver: Sized {
         self.reads().blocked.store(false, Release);
         drop(urgent);
         let physical = seed == first;
-        let seed = seed.clone();
+        let mut seed = seed.clone();
         let mut run = seed.span.offset..seed.span.offset + u64::from(seed.span.len);
         let mut pieces = vec![];
         let (mut bytes, mut bridged) = (0, 0);
@@ -449,6 +485,7 @@ pub(crate) trait Driver: Sized {
                 && (next.key().source != seed.source
                     || to - run.start > cap
                     || from.saturating_sub(run.end) > gap(next.key())
+                    || (!pieces.is_empty() && live.contains(next.key()))
                     || !credit.extend(to.saturating_sub(run.end) as usize))
             {
                 break;
@@ -471,6 +508,29 @@ pub(crate) trait Driver: Sized {
             pieces.push((address, first));
         }
 
+        // If priority chose a continuation in the middle, an earlier
+        // hint can ride on that same allocation. Preserve its credit.
+        while !physical && !pieces.is_empty() {
+            let Some((key, slots)) = queue.pending.range(..&seed).next_back() else { break };
+            let span = key.span;
+            let end = span.offset + u64::from(span.len);
+            if key.source != seed.source || end > run.end
+                || run.end - span.offset > cap
+                || run.start.saturating_sub(end) > gap(&seed)
+                || slots.iter().all(|p| p.strong_count() == 0)
+                || live.contains(key)
+                || !credit.extend((run.start - span.offset) as usize)
+            {
+                break;
+            }
+            bridged += run.start.saturating_sub(end);
+            run.start = span.offset;
+            seed = key.clone();
+            let slots = queue.pending.remove(&seed).unwrap();
+            bytes += slots.len() as u64 * u64::from(span.len);
+            pieces.extend(slots.into_iter().map(|piece| (seed.clone(), piece)));
+        }
+        drop(live);
         // Under way before it is no longer wanted.
         let len = run.end - run.start;
         self.reads().count.store(queue.pending.len(), Release);

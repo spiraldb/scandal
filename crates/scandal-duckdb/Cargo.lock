@@ -4070,6 +4070,8 @@ dependencies = [
  "arc-swap",
  "bytes",
  "crossbeam-queue",
+ "futures",
+ "once_cell",
  "parking_lot",
  "rustc-hash",
  "scandal",

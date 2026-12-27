@@ -29,3 +29,22 @@
 | Host review 8 | The last departure cancelled a newly submitted task. Validation outside Tokio panicked. | Recheck under the submission lock, detach abandoned tasks and drop outside. One local read path now reaps finished tasks and reports missing runtimes. The old cache miss counted a read attempt, not necessarily a duplicate. |
 | Host review 9 | An extra handle panicked even after a seat was freed. No evidence DuckDB exceeds MaxThreads in normal use. The submission lock was held in the callback. | Seat lookup and step now share fallible acquisition. Count calls in flight and close admission before drain. Reentrant submission, blocked HTTP, interruption and 2,000 generated worker cases passed. |
 | Host review 10 | Partition 1 of 1 panicked after starting the scan. The stats lock was unavailable during open. | Check bounds first. Publish one execution or shared error through OnceLock, with one atomic claim per partition. Stats return None during open. The row fetcher uses the same initializer. |
+
+### Linux local readers
+
+Ohm release, LTO off, 16 codegen units. Four alternating triples under quiet.sh on node 1, one-minute load 32.16–33.35. Warm SF1 lineitem. All 72 answers matched within each query.
+P selects order key, extended price and comment for part keys 100001–100020 (562 rows). DuckDB repacked Parquet with 2,048-row groups. V aggregates 14 columns of Vortex.
+Medians in ms for 9252eae4a / a849e37c4 / reader loop. Process CPU includes planning. Last column compares median paired loop CPU change against 9252eae4a with median absolute same-build variation over adjacent rounds.
+
+| Scan | Partitions | Wall | CPU | Δ / noise |
+|---|---:|---:|---:|---:|
+| P | 1 | 510 / 538 / 540 | 520 / 655 / 637 | +22.5% / 2.1% |
+| P | 8 | 251 / 276 / 258 | 882 / 1159 / 1024 | +16.1% / 1.7% |
+| P | 16 | 236 / 266 / 245 | 1041 / 1268 / 1083 | +3.0% / 1.5% |
+| V | 1 | 213 / 193 / 188 | 234 / 280 / 296 | +31.2% / 7.0% |
+| V | 8 | 88 / 98 / 93 | 386 / 371 / 375 | −1.4% / 8.7% |
+| V | 16 | 81 / 103 / 101 | 390 / 440 / 451 | +12.8% / 1.2% |
+
+The descriptor pins the inode. One post-read stat against the pinned revision catches in-place edits before publishing bytes. Four readers retained four descriptors across 3,000 files and zero on exit.
+Separate strace runs on P at 1/8/16 saw 2487/780/467 opens for 4380/4389/4390 reads, with one stat per read plus four path checks. V saw 28/8/8 opens for 59/14/14 reads. Each nonempty single-file reader needs an initial dispatch and open. Bind also opens files. Tracing changes scheduling.
+The loss is clear. Repeated dispatch is plausible but its share of CPU is unproven. Next measure queue wait and CPU by reader lifetime separately from decoding and export before changing the design.

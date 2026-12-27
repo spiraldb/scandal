@@ -553,6 +553,7 @@ pub(crate) fn page_inputs<W>(
     rows: &RowSet,
     scope: &Scope<W>,
     spans: &mut Vec<Address>,
+    shared: &mut Vec<Address>,
     cells: &mut Vec<Arc<dyn AnyCell>>,
 ) -> VortexResult<Arc<ColumnPlan>> {
     let own = |cell: Arc<dyn AnyCell>, spans: &mut Vec<Address>, cells: &mut Vec<_>| {
@@ -567,7 +568,7 @@ pub(crate) fn page_inputs<W>(
                 } else {
                     rows.intersect(&RowSet::from_range(start..row_ends[i])).shifted_back(start)
                 };
-                let child = page_inputs(&plan.get(i)?, &local, scope, spans, cells)?;
+                let child = page_inputs(&plan.get(i)?, &local, scope, spans, shared, cells)?;
                 parts.push((i, child));
             }
             Arc::new(ColumnPlan::lazy(
@@ -582,13 +583,13 @@ pub(crate) fn page_inputs<W>(
             )?)
         }
         Shape::Dict { codes, values } => {
-            let codes = page_inputs(codes, rows, scope, spans, cells)?;
-            own(values.entries().erase(), spans, cells);
+            let codes = page_inputs(codes, rows, scope, spans, shared, cells)?;
+            own(values.entries().erase(), shared, cells);
             Arc::new(ColumnPlan::dict(codes, values.clone())?)
         }
         Shape::Validity { child, valid } => Arc::new(ColumnPlan::nullable(
-            page_inputs(child, rows, scope, spans, cells)?,
-            page_inputs(valid, rows, scope, spans, cells)?,
+            page_inputs(child, rows, scope, spans, shared, cells)?,
+            page_inputs(valid, rows, scope, spans, shared, cells)?,
         )?),
         Shape::Leaf(leaf) => {
             match leaf.codec().array_cell() {
@@ -612,10 +613,10 @@ pub(crate) fn page_inputs<W>(
             } else {
                 scandal_next_list::boundaries(rows).map_err(|e| vortex_err!("offsets: {e:?}"))?
             };
-            let offsets = page_inputs(offsets, &at, scope, spans, cells)?;
+            let offsets = page_inputs(offsets, &at, scope, spans, shared, cells)?;
             let sizes = sizes
                 .as_ref()
-                .map(|s| page_inputs(s, rows, scope, spans, cells))
+                .map(|s| page_inputs(s, rows, scope, spans, shared, cells))
                 .transpose()?;
             Arc::new(ColumnPlan::list(
                 plan.dtype().clone(),

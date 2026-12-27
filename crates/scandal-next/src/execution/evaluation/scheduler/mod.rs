@@ -117,6 +117,12 @@ type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 
 type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
 mod catalog;
+
+mod learn;
+use learn::{Learn, Purchase};
+use rustc_hash::FxHashMap;
+use scandal_next_core::work::Input;
+use crate::ledger::Kind;
 mod file;
 pub(super) mod plan;
 pub(super) mod records;
@@ -170,6 +176,7 @@ pub(crate) struct Scheduler {
     /// What is wanted, how many reads the host says it can have under way, and those that are.
     io: Reads<Resume<Op>>,
     reads: usize,
+    learning: FxHashMap<(ConditionId, usize, Kind), Learn>,
     spent: [AtomicU64; 2],
     grown: Vec<[AtomicU64; 2]>,
     movement: AtomicU64,
@@ -237,12 +244,22 @@ impl Program {
         let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
         let records = Arc::new(Records::new(program.query.columns.len()));
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
+        let mut learning = FxHashMap::default();
+        for test in tests.iter() {
+            for &col in &test.input.columns {
+                for kind in [Kind::TreeZones, Kind::ColumnZones, Kind::Membership,
+                    Kind::Dictionary, Kind::Refinement] {
+                    learning.insert((test.id(), col, kind), Learn::default());
+                }
+            }
+        }
         let scheduler = Arc::new_cyclic(|weak: &std::sync::Weak<Scheduler>| Scheduler {
             needed: AtomicU64::new(program.limit),
             until: AtomicU64::new(u64::MAX),
             active: groups.iter().map(|_| ArcSwapOption::empty()).collect(),
             opening: groups.iter().map(|_| Mutex::default()).collect(),
             boundaries: (0..=groups.len()).map(|_| AtomicUsize::new(0)).collect(),
+            learning,
             program,
             ordered,
             scan,
@@ -379,7 +396,9 @@ impl Scheduler {
                 return false;
             }
         }
-        lead < self.workers
+        // File descriptions supply reads too. A worker can cover the
+        // measured wait with independent files before their rows run.
+        (lead < self.workers || lead < self.need())
             && ahead.saturating_add(lead) < self.width.load(Acquire)
             && !self.io.blocked.load(Acquire)
     }
@@ -405,7 +424,13 @@ impl Scheduler {
         let extra = if read == 0 {
             0
         } else {
-            uncovered.div_ceil(read) as usize
+            // During the uncovered wait a read needs both reader
+            // bandwidth and a share of the workers. The slower limits
+            // the refill, even when almost no CPU work has landed yet.
+            let link = self.io.link.estimate();
+            let transfer = link.cost_ns(self.io.link.mean_bytes(), 0., 0, 0.);
+            let interval = read.max((transfer * self.workers as f64) as u64);
+            uncovered.div_ceil(interval) as usize
         };
         // 4. Until a bound arrives, none of the observed work includes its
         // pruning. Replace a missing turn but risk only one further read.
@@ -594,26 +619,26 @@ impl Scheduler {
                     self.scan.nudge();
                 };
                 if matches!(goal, Goal::Describe) {
-                    return self.describe(g, &expose, after);
+                    self.describe(g, &expose, after)?;
+                } else if let Some(file) = self.active[g].load_full() {
+                    let mut fields = vec![];
+                    file.run(
+                        self,
+                        goal,
+                        range,
+                        after,
+                        push,
+                        &expose,
+                        &mut fields,
+                        seat,
+                        now,
+                    )?;
+                    if !fields.is_empty() {
+                        self.offer(file.offer(self, fields, after))
+                    }
                 }
-                let Some(file) = self.active[g].load_full() else {
-                    return Ok(());
-                };
-                let mut fields = vec![];
-                file.run(
-                    self,
-                    goal,
-                    range,
-                    after,
-                    push,
-                    &expose,
-                    &mut fields,
-                    seat,
-                    now,
-                )?;
-                if !fields.is_empty() {
-                    self.offer(file.offer(self, fields, after))
-                }
+                // The reads include file descriptions, so their work
+                // must contribute to CPU per landing too.
                 let took = now().saturating_sub(begin);
                 if !matches!(goal, Goal::Visible(_) | Goal::Entries) {
                     self.spent[0].fetch_add(took, Relaxed);

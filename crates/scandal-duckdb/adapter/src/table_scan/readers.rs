@@ -10,13 +10,14 @@ use std::sync::{Arc, Weak};
 
 use parking_lot::{Condvar, Mutex};
 use scandal::sync::WaitQueue;
+use scandal_next::files::Reader as FileReader;
 use scandal_next::scan::{QueuedReader, ReaderQueue, Scan};
 use vortex::error::{VortexResult, vortex_err};
 
 use super::next::File;
 use crate::cpp;
 use crate::duckdb::check_vx_error;
-use crate::native_io::{NATIVE_IO_STATS, panic_message};
+use crate::native_io::{FsFile, NATIVE_IO_STATS, panic_message};
 
 /// Drain must wait for ScheduleTask to return, even on unwind. A call
 /// into DuckDB can itself run a task, so it cannot hold the drain lock.
@@ -149,7 +150,7 @@ impl Reading {
     }
 
     /// Does the read that the scan wants most now, if it wants one.
-    pub fn read_one(&self) -> bool {
+    pub fn read_one(&self, reader: &mut FileReader<FsFile>) -> bool {
         let Some(read) = self.scan.next_read(self.file.now()) else {
             return false;
         };
@@ -160,13 +161,13 @@ impl Reading {
         if !self.has_tasks() && self.scan.more_reads() > 0 {
             self.bells.ring_one()
         }
-        let bytes = self.perform(&read);
+        let bytes = self.perform(&read, reader);
         read.complete(self.file.now(), bytes);
         true
     }
 
-    fn perform(&self, read: &scandal_next::scan::Read) -> VortexResult<vortex::buffer::ByteBuffer> {
-        catch_unwind(AssertUnwindSafe(|| self.file.fetch_read(read)))
+    fn perform(&self, read: &scandal_next::scan::Read, reader: &mut FileReader<FsFile>) -> VortexResult<vortex::buffer::ByteBuffer> {
+        catch_unwind(AssertUnwindSafe(|| self.file.fetch_read(read, reader)))
             .unwrap_or_else(|panic| Err(vortex_err!("a read panicked: {}", panic_message(&*panic))))
     }
 
@@ -218,7 +219,7 @@ impl Reader {
                 return;
             };
             NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
-            let bytes = reading.perform(&read);
+            let bytes = reading.perform(&read, &mut FileReader::default());
             read.complete(reading.file.now(), bytes);
             reading.keep_reading();
         }));
