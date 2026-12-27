@@ -596,3 +596,18 @@ pub(crate) fn page_inputs<W>(
         _ => vortex_bail!("unsupported scan input: {plan:?} in a page"),
     })
 }
+
+#[test]
+fn sparse_children_match_a_linear_walk() {
+    let ends = [0, 1, 1, 2, 5, 5, 6, 7, 9, 9];
+    let base = 3;
+    for bits in 0..1_u64 << 13 {
+        let selected: Vec<_> = (0..13).filter(|i| bits & (1 << i) != 0).collect();
+        let expected: Vec<_> = ends.iter().enumerate().filter_map(|(i, &end)| {
+            let start = base + if i == 0 { 0 } else { ends[i - 1] };
+            selected.iter().any(|row| (start..base + end).contains(row)).then_some((i, start))
+        }).collect();
+        let rows = RowSet::from_indices(selected).unwrap();
+        assert_eq!(selected_children(&ends, base, &rows).collect::<Vec<_>>(), expected);
+    }
+}
