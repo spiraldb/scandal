@@ -195,7 +195,9 @@ impl Program {
         // The host's objects, under those that the table lists. A host that starts reads itself
         // knows an object by its number, as the format does.
         let mut scope = Scope::default();
-        scope.store = config.store;
+        scope.store = config.store.or_else(|| {
+            (!program.plan.objects().is_empty()).then(|| crate::values::Store::with_workers(config.memory, config.workers))
+        });
         scope.link = Some(link.clone());
         scope.clock = config.clock;
         scope.names.pinned = config.pinned;

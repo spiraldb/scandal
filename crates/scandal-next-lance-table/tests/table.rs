@@ -399,7 +399,12 @@ async fn shared_footer_and_delete_across_batches() -> Result<()> {
     let f = &manifest.fragments[0];
     let deletion = relative_deletion_file_path(f.id, f.deletion_file.as_ref().unwrap());
     let [key, other, added] = std::array::from_fn(|i| manifest.schema.fields[i].id);
-    let result = scan(&root, &manifest, &[key, other], None)?;
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || scan_with(&root, &manifest, &[key, other], None, Some(store.clone()));
+    let result = run()?;
+    let warm = run()?;
+    assert_eq!(result.columns, warm.columns);
+    assert!(!warm.reads.contains_key(&deletion));
     assert_eq!(result.reads[&deletion], 1);
     assert_eq!(result.reads.len(), 2);
     assert!(

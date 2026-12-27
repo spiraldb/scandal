@@ -9,7 +9,7 @@ use scandal::plan::FieldOrdinal;
 use scandal_iceberg::PuffinDv;
 use scandal_iceberg::metadata::DataFile;
 use scandal_next::condition::{Zone, ZoneTable};
-use scandal_next::plan::{Cell, ColumnPlan, Evidence, Plan, Shape, Span, Step};
+use scandal_next::plan::{Cell, ColumnPlan, Evidence, Need, Plan, Shape, Span, Step};
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::ExecutionCtx;
@@ -32,7 +32,7 @@ struct Page {
 
 enum Values {
     Paths(Vec<(Range<u64>, String)>),
-    Positions { array: PrimitiveArray, sorted: bool },
+    Positions { array: Vec<i64>, sorted: bool },
 }
 
 fn column(
@@ -95,13 +95,29 @@ fn values(
     names: bool,
     session: VortexSession,
 ) -> VortexResult<Cell<Values>> {
-    Ok(Cell::read(page.array_value()?, move |array| {
+    // The page's data (or codes) locate its physical values in this
+    // immutable file. The dictionary is fixed by the same footer.
+    fn data(plan: &ColumnPlan) -> Option<Span> {
+        let direct = |inputs: &[Need]| inputs.iter().find_map(|n| match n {
+            Need::Bytes(span) => Some(*span),
+            Need::Value(_) => None,
+        });
+        match plan.shape() {
+            Shape::Leaf(leaf) => direct(leaf.inputs()),
+            Shape::Packed(cell) => direct(cell.erase().inputs()),
+            Shape::Dict { codes, .. } => data(&codes),
+            _ => None,
+        }
+    }
+    let cell = Cell::read(page.array_value()?, move |array| {
         let mut ctx = ExecutionCtx::new(session.clone());
         vortex_ensure!(array.all_valid(&mut ctx)?, "null position delete");
         if !names {
             let array = array.as_ref().clone().execute::<PrimitiveArray>(&mut ctx)?;
-            let sorted = array.as_slice::<i64>().is_sorted();
-            return Ok(Step::Ready(Values::Positions { array, sorted }, 0));
+            let array = array.as_slice::<i64>().to_vec();
+            let sorted = array.is_sorted();
+            let weight = size_of_val(&array[..]);
+            return Ok(Step::Ready(Values::Positions { array, sorted }, weight));
         }
         // Keep one name per run. A shared page can serve thousands of files.
         let paths = array.as_ref().clone().execute::<VarBinViewArray>(&mut ctx)?;
@@ -123,7 +139,11 @@ fn values(
         // Stable so repeated runs of one path retain delete-file order.
         runs.sort_by(|a, b| a.1.cmp(&b.1));
         Ok(Step::Ready(Values::Paths(runs), weight))
-    }))
+    });
+    Ok(match data(page) {
+        Some(span) => cell.keyed_range::<Values>(span, usize::from(names)),
+        None => cell,
+    })
 }
 
 pub fn positions(object:u32, size:u64, count:u64, session:&VortexSession) -> Positions {
@@ -240,7 +260,7 @@ impl Positions {
                 for range in runs[first..].iter().take_while(|r| r.start < page.end) {
                     let start = (range.start.max(page.start) - page.start) as usize;
                     let end = (range.end.min(page.end) - page.start) as usize;
-                    let mut slice = &array.as_slice::<i64>()[start..end];
+                    let mut slice = &array[start..end];
                     if *sorted && let Some(bounds) = live.bounds() {
                         vortex_ensure!(slice[0] >= 0 && (slice[slice.len()-1] as u64) < rows,
                             "delete outside {path}");
@@ -279,9 +299,13 @@ pub fn for_file(
             len: u32::try_from(dv.length)?,
         };
         let cardinality = dv.row_count;
-        let set = Cell::read(span, move |bytes| {
-            let set = PuffinDv::parse_for_file(bytes, rows, Some(cardinality))?;
-            Ok(Step::Ready(set, span.len as usize))
+        let parsed = Cell::read(span, move |bytes| {
+            Ok(Step::Ready(PuffinDv::parse(bytes)?, span.len as usize))
+        }).keyed_range::<PuffinDv>(span, 0);
+        let set = Cell::read(parsed, move |set| {
+            vortex_ensure!(set.len() == cardinality && set.bounds().is_none_or(|r| r.end <= rows),
+                "invalid Iceberg deletion vector");
+            Ok(Step::Ready(set.as_ref().clone(), 0))
         });
         return Ok(Some(Arc::new(ColumnPlan::flags(rows, set))));
     }

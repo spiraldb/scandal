@@ -223,15 +223,8 @@ impl<'a, W> Arrived<'a, W> {
                     return Ok(Some(value.clone()));
                 }
                 if cell.indexed() {
-                    let Need::Value(index) = &cell.inputs()[0] else { unreachable!() };
                     let Input::Value(file) = &args[1] else { unreachable!() };
                     self.hold(file.downcast_ref::<Arc<Plan>>().expect("index file"));
-                    let scope = owner.find(index).map_or(owner, |(scope, _)| scope);
-                    for need in &needs {
-                        if let Need::Value(page) = need {
-                            scope.pin(page);
-                        }
-                    }
                 }
             }
             Ok(None)

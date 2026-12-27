@@ -187,8 +187,8 @@ impl<T: Send + Sync + 'static> Cell<T> {
         Self(Arc::new(CellInner::Derived(slot, Box::new(make))))
     }
 
-    /// Request cells discovered in a shared index. Keep each requested result
-    /// in the index's scope, so other users of the same index can reuse it.
+    /// Request cells discovered in an index, with access to the file's
+    /// retained bytes. Results have the same lifetime as any other cell.
     pub fn indexed<I: Send + Sync + 'static, P: Send + Sync + 'static>(
         index: Cell<I>,
         file: Cell<Arc<Plan>>,

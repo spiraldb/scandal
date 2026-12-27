@@ -866,7 +866,7 @@ fn text_scatter_preserves_nulls_and_repeated_long_values() {
 }
 
 #[test]
-fn discovered_pages_belong_to_the_directory_for_scan_and_gather() {
+fn discovered_pages_use_the_store_for_scan_and_gather() {
     let (src, _) = fixture(1 << 20);
     let made = Arc::new(AtomicUsize::default());
     let pages = [1, 2].map(|object| {
@@ -874,7 +874,7 @@ fn discovered_pages_belong_to_the_directory_for_scan_and_gather() {
         Cell::read(Span { object, offset: 0, len: 1 }, move |bytes| {
             calls.fetch_add(1, Relaxed);
             Ok(Step::Ready(vec![bytes[0]; 49152], 49152))
-        })
+        }).keyed::<Vec<u8>>(object, 1, 0)
     });
     let file = Cell::ready(src.plan.clone());
     let index = Cell::read(file.clone(), move |_| Ok(Step::Ready(pages.clone(), 0)));
@@ -892,6 +892,8 @@ fn discovered_pages_belong_to_the_directory_for_scan_and_gather() {
     let config = || {
         let mut c = Config::new(scandal::session::new_scan_session());
         c.memory = 65536;
+        c.store = Some(Store::new(1 << 20));
+        c.objects = (0..3).map(|i| crate::plan::Object { name: vec![i], revision: vec![1] }).collect();
         c
     };
     let complete = |r: Read| {

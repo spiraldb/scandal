@@ -187,13 +187,6 @@ impl<W> Scope<W> {
         self.lent = lent;
     }
 
-    // Step::More can disclose new cells after the directory has opened.
-    // Use exactly the same slots and range keys as a static declaration.
-    // The enclosing file supplies its own trailer to the resolving turn.
-    pub(crate) fn pin(&self, cell: &Arc<dyn AnyCell>) {
-        self.declare(cell, &mut Vec::new());
-    }
-
     fn declare(&self, cell: &Arc<dyn AnyCell>, lent: &mut Vec<Retained>) {
         if let Some(value) = cell.ready() {
             lent.extend(value.downcast_ref::<Retained>().cloned());

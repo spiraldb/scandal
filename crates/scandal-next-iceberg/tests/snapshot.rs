@@ -1023,3 +1023,31 @@ fn new_snapshot_reuses_the_physical_file_but_applies_its_own_deletes() -> Vortex
     assert_eq!(next.reads[pos].len(), 1);
     Ok(())
 }
+
+#[test]
+fn repeated_delete_files_do_not_read_the_pages_or_bitmap_again() -> VortexResult<()> {
+    for bitmap in [false, true] {
+        let mut table = Table::default();
+        let rows = (0..120_000).map(|i| (i, None, 13, 1)).collect::<Vec<_>>();
+        let data = table.data(&rows, 10_000, false, false, false);
+        let id = if bitmap {
+            table.vector(data, 1, &[0, 2, 4])
+        } else {
+            let deleted = (0..60_000).map(|i| (data, 2*i)).collect::<Vec<_>>();
+            table.position_groups(1, Some(data), &deleted, deleted.len())
+        };
+        let store = scandal_next::values::Store::new(1 << 24);
+        let run = || {
+            let session = new_scan_session();
+            run_plan(&table, table.plan(&session)?, session, None, false, false, Some(store.clone()))
+        };
+        let cold = run()?;
+        let warm = run()?;
+        assert_eq!(cold.count, if bitmap { 119_997 } else { 60_000 });
+        assert_eq!(cold.count, warm.count);
+        assert!(cold.reads[id].len() > usize::from(!bitmap));
+        assert!(warm.reads[id].is_empty(), "{:?}", warm.reads[id]);
+        eprintln!("bitmap {bitmap}, delete reads {} to 0", cold.reads[id].len());
+    }
+    Ok(())
+}
