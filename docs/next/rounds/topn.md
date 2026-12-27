@@ -1,46 +1,38 @@
-# Top-N in the scan
+# Top-N in one scan
 
-`Wanted::TopN` takes a nonempty prefix of infallible order keys, direction
-and null placement per key, float order, completeness, limit and offset.
-It applies to root projections. The host sorts the candidates and applies
-offset and limit. A complete order returns up to limit + offset rows.
-An incomplete order includes all ties at that boundary. Limit zero takes none.
+DataFusion and DuckDB keep the sort and its fetch. The rules pass the
+longest supported leading order through projections to a row scan.
+A residual filter, join or aggregate in between blocks the rewrite.
+DataFusion includes offset in fetch. DuckDB passes both and disables its
+competing row-id rewrite for this shape. Neither host sends its sort
+filter to a scan that ranks. RestoreFetch protects both DataFusion readers.
 
-Each worker keeps an ordered set of encoded tuples and their positions.
-Once full it can tighten a shared inclusive tuple by compare-and-swap.
-The tuple is a dynamic condition in the existing evidence lattice. Catalog,
-zone and page tests can reject rows. Available bounds on leading fields
-also order visits. A fallible WHERE disables publication so that skipping
-a losing file cannot hide an error. No format changes.
+`Wanted::TopN` gives direction and null placement per key and the host's
+float order. Each worker partitions the leading values against its own
+worst and the batch's kth key. Only contenders enter the tuple encoder.
+A second partition keeps k rows including offset, plus all boundary ties
+for incomplete keys. The host orders the merged candidates and breaks
+remaining ties. A zero limit returns nothing.
 
-The last ranking turn merges the worker sets. A stretch retires as soon
-as it loses its last candidate. Survivors use the same projection slots,
-key pages and open file. An early projection still waits for selection
-before delivery. Ranking releases admission credit before that wait.
+A tighter tuple published by compare-and-swap feeds the same condition
+as other live bounds. It can prune files, zones and pages. Leading key
+bounds also order visits. A fallible WHERE disables publication. Local
+ranking still runs after filtering. No format changes.
 
-The scan estimates final passing rows N from the share seen so far.
-Under random arrival, a local candidate after m passing rows survives
-with probability p = min(1, max(m, limit + offset) / N). For n candidates
-on a page it estimates the chance of skipping it as (1 - p)^n. It counts
-shared unread inputs once and prices transfer, measured decode and the
-uncovered share of a trip on the scan link. Clustering and ties can skew
-this estimate. Memory is soft. An incomplete order can retain every row.
+Ranking releases non-output pages and hands back admission credit.
+A losing stretch retires when its last position leaves the worker set.
+Once all stretches have asked for keys and the read queue runs dry,
+current winners can use spare capacity alongside the last reads.
+A ranking change withdraws unpulled hints. Final positions settle shared
+pages on the same open inputs. Limits are soft, including retained
+key buffers and potentially unbounded ties.
 
-## Checks
+Worker ranking, ns per input row. Median of three 10M-row runs in batches
+of 65,536 with one ascending key. Text uses 19 decimal digits.
 
-The full-sort oracle ran 2,000 cases covering one to eight workers, filters, deletes, sparse
-positions, file groups, offset, large limits and incomplete orders.
-Separate tests cover concurrent workers, mixed keys, strings, nulls, NaNs
-and signed zeros. With eight catalog entries tied on the leading key,
-one read reaches the winner. With four successive improvements the scan
-reads each key page once and only the last payload page.
-
-## Host boundary
-
-Base 00a3eec65 includes 2feff0540. Adapters still use their previous paths.
-NextExec protects its own fetch against incoming dynamic filters. A fetch
-on FilterExec, a coalescer or HashJoinExec above it can still pass one down.
-Fetching the first of [1, 2] before joining to {2} must return nothing.
-Pushing the join filter below that fetch returns 2. The shared RestoreFetch
-guard needs to recognize NextExec subtrees. SortExec already blocks incoming
-filters. No host measurements yet.
+| key and k | random | ascending | descending |
+|---|---:|---:|---:|
+| i64 10 | 8.1 | 7.6 | 19.9 |
+| i64 100,000 | 120.7 | 8.9 | 173.5 |
+| text 10 | 14.6 | 14.4 | 41.9 |
+| text 100,000 | 197.6 | 15.4 | 192.8 |
