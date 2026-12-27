@@ -2,7 +2,7 @@ use super::*;
 use crate::condition::{Advice, InclusiveUpper, Zone};
 use crate::lattice::Engine;
 use crate::plan::{Cell, Children, Codec, Cuts, Evidence, Opening, Plan, Run, Span, Step};
-use crate::scan::Progress;
+use crate::scan::{Config, Progress, Scan};
 use crate::scan::{Query, Wanted};
 use crossbeam_queue::SegQueue;
 use scandal::plan::IntegerSum;
@@ -110,14 +110,14 @@ fn cursor_staggered() {
             ordered: false,
             wanted: Wanted::All,
         };
-        let mut l = Lattice::new(plan.clone(), query, session.clone()).unwrap();
-        l.sources = (0..2)
+        let mut l = Fixture::new(plan.clone(), query, session.clone());
+        l.config.objects = (0..2)
             .map(|i| crate::lattice::Object {
                 name: vec![i],
                 revision: vec![0],
             })
             .collect();
-        l.batch = 3;
+        l.config.batch_rows = 3;
         l
     };
     let mut value = |a: &ArrayRef| {
@@ -1055,12 +1055,12 @@ fn generated_cases() {
             ordered: false,
             wanted: Wanted::All,
         };
-        let mut l = Lattice::new(case.plan, query, session.clone()).unwrap();
-        l.sources = vec![crate::lattice::Object {
+        let mut l = Fixture::new(case.plan, query, session.clone());
+        l.config.objects = vec![crate::lattice::Object {
             name: vec![0],
             revision: vec![],
         }];
-        l.batch = 1 + pick(19);
+        l.config.batch_rows = 1 + pick(19) as usize;
         let (mut poll, finish) = l.cursors(workers, |_| {}, |s| vec![0; s.len as usize].into());
         for turn in 0..10_000 {
             match poll[pick(workers as u64) as usize](&|| 0) {
@@ -1119,8 +1119,8 @@ fn idle_seat_waits_for_the_chosen_test() {
         ordered: false,
         wanted: Wanted::All,
     };
-    let mut l = Lattice::new(plan, query, session.clone()).unwrap();
-    l.sources = (0..2)
+    let mut l = Fixture::new(plan, query, session.clone());
+    l.config.objects = (0..2)
         .map(|i| crate::lattice::Object {
             name: vec![i],
             revision: vec![0],
@@ -1219,14 +1219,14 @@ fn dense_prefix_refills_only_after_the_last_slice() {
         ordered: false,
         wanted: Wanted::All,
     };
-    let mut l = Lattice::new(plan, query, session).unwrap();
-    l.sources = (0..3)
+    let mut l = Fixture::new(plan, query, session);
+    l.config.objects = (0..3)
         .map(|i| crate::lattice::Object {
             name: vec![i],
             revision: vec![0],
         })
         .collect();
-    l.batch = 3;
+    l.config.batch_rows = 3;
     let events = Arc::new(Mutex::new(vec![]));
     let issued = events.clone();
     let delivered = events.clone();
@@ -1269,7 +1269,56 @@ fn dense_prefix_refills_only_after_the_last_slice() {
     );
 }
 
-impl Lattice {
+type Drive = dyn FnMut(&dyn Fn() -> u64) -> VortexResult<Progress> + Send;
+
+struct Fixture {
+    plan: Arc<Plan>,
+    query: Query,
+    config: Config,
+}
+
+impl Fixture {
+    fn new(plan: Arc<Plan>, query: Query, session: vortex_session::VortexSession) -> Self {
+        Self {
+            plan,
+            query,
+            config: Config::new(session),
+        }
+    }
+    /// Image host. Reads complete in the issuing call, on the same device path.
+    fn drive_cursors(
+        self,
+        workers: usize,
+        ring: impl Fn(usize) + Send + Sync + 'static,
+        read: impl Fn(Span) -> ByteBuffer + Sync + Send + 'static,
+        budget: Option<(usize, usize)>,
+    ) -> VortexResult<Vec<Box<Drive>>> {
+        let mut config = self.config;
+        config.workers = workers;
+        if let Some((memory, reads)) = budget {
+            config.memory = memory;
+            config.reads = reads;
+        }
+
+        config.ring = Some(Arc::new(ring));
+        let state = Arc::new(Scan::open(self.plan, self.query, config)?);
+        let read = Arc::new(read);
+        Ok((0..workers)
+            .map(|_| {
+                let mut driver = state.worker();
+                let (state, read) = (state.clone(), read.clone());
+                Box::new(move |now: &dyn Fn() -> u64| {
+                    let progress = driver.step(now);
+                    while let Some(flight) = state.next_read(now()) {
+                        let bytes = read(flight.span());
+                        flight.complete(now(), Ok(bytes))
+                    }
+                    progress
+                }) as Box<Drive>
+            })
+            .collect())
+    }
+
     #[expect(
         clippy::type_complexity,
         reason = "Keep the fixture and its expected values together."
@@ -1356,8 +1405,8 @@ fn only_a_whole_proven_page_skips_its_input() {
         ordered: false,
         wanted: Wanted::All,
     };
-    let mut lattice = Lattice::new(Arc::new(plan), query, session).unwrap();
-    lattice.sources.push(crate::lattice::Object {
+    let mut lattice = Fixture::new(Arc::new(plan), query, session);
+    lattice.config.objects.push(crate::lattice::Object {
         name: vec![0],
         revision: vec![0],
     });
@@ -1421,8 +1470,8 @@ fn footer_rejection_needs_neither_the_finer_map_nor_the_page() {
         ordered: false,
         wanted: Wanted::Candidates(vec![advice]),
     };
-    let mut lattice = Lattice::new(Arc::new(plan), query, session).unwrap();
-    lattice.sources.push(crate::lattice::Object {
+    let mut lattice = Fixture::new(Arc::new(plan), query, session);
+    lattice.config.objects.push(crate::lattice::Object {
         name: vec![0],
         revision: vec![0],
     });

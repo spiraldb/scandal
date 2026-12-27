@@ -55,7 +55,7 @@ pub fn open(
             memory: 1 << 30,
             workers,
             reader: Arc::new({
-                let bell = bell.clone();
+                let bell = Arc::clone(&bell);
                 move || bell.ring()
             }),
             notify: Arc::new(move || rung.ring()),
@@ -145,9 +145,12 @@ impl Job for New {
             let store = Arc::clone(&remote.store);
             let start = self.start;
             let align = self.align;
-            let scan = self.scan.clone();
+            let scan = Arc::clone(&self.scan);
             remote.spawn(async move {
-                let Some(read) = reader.next_read(&scan, start.elapsed().as_nanos() as u64) else {
+                let Some(read) = reader.next_read(
+                    &scan,
+                    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                ) else {
                     return;
                 };
                 let Span { offset, len, .. } = read.span();

@@ -87,8 +87,6 @@ impl Records {
                 _rows,
             );
             let c = &self.pages[_col];
-            #[cfg(feature = "counters")]
-            crate::counters::recipe();
             add(c, 0, 1);
             add(c, 1, _rows);
             add(c, 2, _value.lock().as_ref().unwrap().1.nbytes());

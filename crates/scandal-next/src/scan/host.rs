@@ -309,18 +309,6 @@ impl Outside {
     }
 }
 impl Scan {
-    /// Thread-local recipe calls since the last sample, for single-thread comparisons.
-    pub fn take_recipe_calls() -> Option<u64> {
-        #[cfg(feature = "counters")]
-        {
-            Some(crate::counters::take_recipes())
-        }
-        #[cfg(not(feature = "counters"))]
-        {
-            None
-        }
-    }
-
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
         let ordered = query.ordered;
         let mut lattice = Lattice::new(plan, query, config.session.clone())?;
@@ -370,6 +358,13 @@ impl Drop for Scan {
         self.cancel(VortexError::external("scan dropped"))
     }
 }
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Returning a parked seat can ring a peer.
+        self.1.guard(|| drop(self.0.take()));
+    }
+}
+
 impl Worker {
     pub fn seat(&self) -> usize {
         self.1

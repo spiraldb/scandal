@@ -53,7 +53,7 @@ pub fn scan(
         batch,
         ..Default::default()
     };
-    counters::start(|| 0);
+    counters::take();
     let outcome = image::scan(plan.clone(), query, session, setup, |_, span| {
         Ok(ByteBuffer::from(
             file.slice(span.start as usize..span.end as usize),

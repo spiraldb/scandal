@@ -446,7 +446,7 @@ fn main() {
             config.batch_rows = [usize::MAX, 8191, 3001][round]
         }
         let arrays = measure(
-            plan.clone(),
+            Arc::clone(&plan),
             query,
             config,
             bytes.clone(),

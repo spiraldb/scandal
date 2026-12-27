@@ -122,7 +122,7 @@ pub fn check(
         }),
         emit: Path::project(plan.dtype(), fields).unwrap(),
     };
-    counters::start(|| 0);
+    counters::take();
     let setup = image::Setup {
         sources: image::one(b"file"),
         ..Default::default()

@@ -462,12 +462,10 @@ fn drain(scan: &Rig, fail: impl Fn(&Read) -> bool) -> VortexResult<Vec<Vec<i64>>
 }
 
 fn run(scan: &Rig) -> Vec<Vec<i64>> {
-    let out = drain(scan, |_| false).unwrap();
-    out
+    drain(scan, |_| false).unwrap()
 }
 
 #[track_caller]
-
 fn expect(rows: u64, projection: &[usize], keep: impl Fn(u64) -> bool) -> Vec<Vec<i64>> {
     (0..rows)
         .filter(|row| keep(*row))

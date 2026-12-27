@@ -80,7 +80,7 @@ fn group(names: &[&'static str], cs: Vec<Arc<C>>) -> Arc<Plan> {
 }
 fn run(p: Arc<Plan>, q: Query, batch: usize, measure: bool) -> Vec<Vec<Scalar>> {
     let mut reads = vec![];
-    counters::start(|| 0);
+    counters::take();
     let setup = image::Setup {
         sources: image::one(b"file"),
         batch,

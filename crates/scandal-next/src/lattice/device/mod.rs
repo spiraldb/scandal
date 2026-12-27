@@ -116,9 +116,6 @@ type Scan = Cursor<Op, Seat, Engine>;
 type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 
-#[cfg(test)]
-pub(crate) type Drive = dyn FnMut(&dyn Fn() -> u64) -> VortexResult<Progress> + Send;
-
 mod file;
 mod plan;
 pub(super) mod records;

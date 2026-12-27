@@ -51,8 +51,6 @@ use crate::host::{Host, Partition};
 use crate::table::NextTable;
 use crate::to_df;
 
-/// Below this a partition does not pay for itself.
-
 /// Partitions that share one scan. Any of them may produce any row.
 pub struct NextExec {
     table: NextTable,

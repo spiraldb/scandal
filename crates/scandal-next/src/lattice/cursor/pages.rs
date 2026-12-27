@@ -320,7 +320,12 @@ impl<'a> Arrived<'a> {
                     None,
                 );
                 match self.plan(cell)? {
-                    Some(plan) => self.parts(&plan, base, rows, out),
+                    Some(plan) => {
+                        // A deferred description can bring a retained tail that
+                        // also covers the selected pages.
+                        self.hold(&plan);
+                        self.parts(&plan, base, rows, out)
+                    }
                     None => Ok(false),
                 }
             }
@@ -423,7 +428,7 @@ impl<'a> Arrived<'a> {
                     return Ok(None);
                 }
                 #[cfg(feature = "counters")]
-                let _sample = crate::counters::codec();
+                crate::counters::codec();
                 let array = first.codec().decode_erased(&pieces, ctx)?;
                 vortex_ensure!(
                     array.dtype() == plan.dtype() && array.len() == count,

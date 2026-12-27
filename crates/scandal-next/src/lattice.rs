@@ -50,8 +50,6 @@ pub struct Lattice {
     rates: ArcSwap<Book>,
     /// Most rows of a projected batch.
     pub batch: u64,
-    #[cfg(test)]
-    pub sources: Vec<Object>,
 }
 
 impl Lattice {
@@ -70,8 +68,6 @@ impl Lattice {
             ctx: ExecutionCtx::new(session),
             rates: Default::default(),
             batch: u64::MAX,
-            #[cfg(test)]
-            sources: vec![],
         })
     }
 
