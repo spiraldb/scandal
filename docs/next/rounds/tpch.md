@@ -36,3 +36,25 @@ nullable inputs did not pay. Switching to raw rows midstream would need
 a different DuckDB merge contract.
 
 Ohm, three alternating runs per isolated change, medians in ms.
+
+## All 65, eight workers
+
+New Ohm host builds and the supplied native Vortex control. One run,
+two more for pairs over 10% apart. All 2,374 samples completed.
+Hashes agreed across readers within each host and format.
+Geometric mean time ratios, cursor over current Scandal for each suite
+and over the fastest alternative per query for all 65.
+
+| Host | Format | TPC-H | ClickBench | All vs best |
+| --- | --- | ---: | ---: | ---: |
+| DataFusion | Parquet | .94 | .44 | .84 |
+| DataFusion | Vortex | .98 | .51 | .82 |
+| DuckDB | Parquet | .96 | .84 | .96 |
+| DuckDB | Vortex | 1.01 | .65 | .86 |
+
+DataFusion T17 V/P was 89/118 ms against 94/135 current. DuckDB
+V-T10 still cost 91 against 59 at 51 MB each, 306/279 CPU ms.
+Both joins filter down to the same 37,967 customers. Splitting output
+cannot parallelize the two tests on each input stretch. Against the
+best alternative DuckDB C32 V/P was 4780/4839 against 3412/3447,
+V-C39 147 against 124, DataFusion P-C6 56 against 45.
