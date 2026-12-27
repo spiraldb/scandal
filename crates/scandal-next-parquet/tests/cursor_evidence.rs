@@ -8,6 +8,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter};
+use parquet::file::page_index::index_reader::decode_offset_index;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
@@ -64,6 +65,21 @@ fn ranges(file:&Bytes,rows:Option<RowSet>,key:Option<i64>,latency:u64,expected:u
 }
 
 #[test]
+fn a_sparse_selection_buys_the_index_and_only_its_page() {
+    let (file,meta) = file(1);
+    let chunk = meta.row_group(0).column(0);
+    let index = chunk.offset_index_range().unwrap();
+    let pages = decode_offset_index(&file[index.start as usize..index.end as usize]).unwrap();
+    let page = &pages.page_locations()[1];
+    let start = page.offset as u64;
+    let row = page.first_row_index as u64;
+    let (offset,len) = chunk.byte_range();
+    for latency in [10_000,100_000,1_000_000] {
+        assert_eq!(ranges(&file,None,None,latency,GROUP),[offset..offset+len]);
+        assert_eq!(ranges(&file,Some(RowSet::from_range(row..row+1)),None,latency,1),
+            [index.clone(),start..start+page.compressed_page_size as u64]);
+    }
+}
 
 #[test]
 fn a_missing_key_costs_only_the_filter() {

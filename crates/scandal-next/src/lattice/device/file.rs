@@ -7,6 +7,9 @@ use crate::ledger::Kind;
 #[path="reduce.rs"] mod reduce;
 #[path="advice.rs"] mod advice;
 
+#[path="evidence.rs"] mod evidence;
+pub(super) use evidence::Inputs;
+
 pub(super) struct File {
     g:usize, base:u64, end:u64, at:u64, rows:u64,
     cols:Vec<Column>, known:Arc<[Arc<[Page]>]>, strips:planning::Layout,
@@ -88,7 +91,7 @@ impl Device {
             pages::needs(cell.inputs(),&scope,&mut missing,&mut vec![]);
             if *kind==Kind::Membership {
                 let mut coarse = vec![];
-                if pages::page_inputs(&cols[*i].1,range.clone(),&scope,&mut coarse,&mut vec![]).is_err() { return false }
+                if pages::page_inputs(&cols[*i].1,&RowSet::from_range(range.clone()),&scope,&mut coarse,&mut vec![]).is_err() { return false }
                 let bytes = |s:&[Span]|s.iter().map(|s|u64::from(s.len)).sum::<u64>();
                 let trip = self.link.estimate().round_trip_bytes();
                 if bytes(&missing)+trip >= bytes(&coarse)+trip { return false }
@@ -155,16 +158,16 @@ impl File {
                 if page.rows.start<span.start || page.value.get().is_some() { continue }
                 let mut input = self.inputs[col][j].lock();
                 if input.is_none() {
-                    let (mut spans,mut cells) = (vec![],vec![]);
-                    let plan = pages::page_inputs(pages::codes(&column.1),page.rows.clone(),&self.scope,&mut spans,&mut cells)?;
-                    if column.3.get().is_none() && let Shape::Dict { values,.. } = column.1.shape() {
-                        pages::needs(&[Need::Value(values.entries().erase())],&self.scope,&mut spans,&mut cells);
-                    }
-                    let (args,new_bytes) = self.scope.keyed(spans);
-                    *input = Some((plan,args,new_bytes,self.scope.share(cells)));
+                    // One outer slot can stand for a whole chunk in a file of many groups.
+                    let (base,node) = match column.1.shape() {
+                        Shape::Concat { .. } => (page.rows.start,column.1.get(j)?),
+                        _ => (0,column.1.clone()),
+                    };
+                    let rows = RowSet::from_range(page.rows.start-base..page.rows.end-base);
+                    *input = Some(Inputs::new(node,base,&rows,&self.scope)?);
                 }
-                let (plan,_,new_bytes,_) = input.as_ref().unwrap();
-                charge += 2*(page.rows.end-page.rows.start) as usize*plan.dtype().element_size().unwrap_or(16)+new_bytes;
+                let input = input.as_ref().unwrap();
+                charge += 2*(page.rows.end-page.rows.start) as usize*input.plan.dtype().element_size().unwrap_or(16)+input.new_bytes;
             }
         }
         Ok(charge.max(1))
@@ -232,15 +235,6 @@ impl File {
         Ok(())
     }
 
-    pub(super) fn offer(&self,fields:Fields,after:&Await<'_,Op,Bytes>) -> (Args,u64) {
-        let mut pending = (vec![],0);
-        for (col,i,open) in fields {
-            let input = self.inputs[col][i].lock();
-            let Some((_,args,..)) = input.as_ref() else { assert!(!open); continue };
-            io::fetch(after,&mut pending,open.then_some((self.g,Goal::Open(self.cols[col].0))),i,args);
-        }
-        pending
-    }
     pub(super) fn run(&self,d:&Device,goal:Goal,range:Range<usize>,push:&SendWork<'_>,expose:&Expose<'_>,
         fields:&mut Fields,seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<usize> {
         let (lattice,cols) = (&d.lattice,&self.cols);
@@ -261,27 +255,33 @@ impl File {
                 }
                 Goal::Rank => if i<self.through.load(Acquire) { self.choose(d,push,fields,goal,i,None) },
                 Goal::Visible(_) => return self.plan(d,i,expose,push,fields),
-                Goal::Open(key) => {
+                Goal::Field(key) | Goal::Open(key) => {
                     let col = key.index() as usize;
                     let column = &cols[col];
                     let page = &column.2[i];
                     let selected = self.users(page).map(|j| self.strip(j).current(d,cols,seat,now).map(|r| r.intersect(&RowSet::from_range(page.rows.clone()))))
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
-                    let (plan,mut args,new_bytes,cells) = self.inputs[col][i].lock().take().unwrap();
+                    let mut input = self.inputs[col][i].lock().take().unwrap();
                     if rows.is_empty() {
                         page.land(Mutex::new(None), |user| self.resume(push,user,col));
                         continue
                     }
                     let n = rows.len();
                     let start = now();
-                    let read = |s|io::bytes(&args,s);
+                    let read = |s|io::bytes(&input.args,s);
                     let at = Arrived::new(&read,&lattice.ctx,&self.scope);
-                    let decoded = lattice.decode_page(column,&plan,rows,&at)?;
+                    if matches!(goal,Goal::Field(_)) {
+                        input.refine(d,col,&rows,&self.scope)?;
+                        *self.inputs[col][i].lock() = Some(input);
+                        fields.push((col,i,true));
+                        continue
+                    }
+                    let decoded = lattice.decode_page(input.base,&input.plan,rows,&at)?;
                     let missing = at.missing.take();
                     let Some(decoded) = decoded else {
-                        args.extend(self.scope.keyed(missing).0);
-                        *self.inputs[col][i].lock() = Some((plan,args,new_bytes,cells));
+                        input.args.extend(self.scope.keyed(missing).0);
+                        *self.inputs[col][i].lock() = Some(input);
                         fields.push((col,i,true));
                         continue
                     };

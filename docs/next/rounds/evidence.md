@@ -6,7 +6,7 @@ table and Condition::prove. Refinement changes the inputs of an open, without ch
 which rows are true. Keep the outer slot and its subscribers, and use the finer plan
 inside that open.
 
-The unchanged membership regression and a separate exact Bloom range check pass. Refinement and measurements pending.
+The unchanged membership regression and a separate exact Bloom range check pass. The damaged index regression and exact sparse and full ranges pass at 0.1×, 1× and 10× local trip latency. Measurements pending.
 
 <details><summary>Earlier D33 round</summary>
 

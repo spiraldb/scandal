@@ -450,7 +450,7 @@ fn row_pieces_keep_the_dictionary_and_select_only_codes() -> VortexResult<()> {
     let array = DictArray::try_new(codes,values.clone())?.into_array();
     let pages:Arc<[Page]> = Arc::from([Slot::new(0..6)]);
     let column:Column = (Node::root(b"piece").declare(),ColumnPlan::resident(array.clone()),pages,
-        OnceLock::new(),Default::default());
+        Default::default());
     column.2[0].land(parking_lot::Mutex::new(Some((RowSet::from_range(0..6),array,None))),|_|unreachable!());
     let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
     for rows in [RowSet::from_range(1..5),RowSet::from_range(1..5).difference(&RowSet::from_range(2..4))] {

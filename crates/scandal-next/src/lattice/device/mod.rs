@@ -3,7 +3,7 @@
 use super::*;
 use planning::overlaps;
 type Host = (SegQueue<Box<Drive>>, Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>);
-use crate::plan::{Need, Plan};
+use crate::plan::Plan;
 use crate::scan::{Batch, Config, Progress, Stats};
 #[cfg(test)]
 use crate::scan::Query;
@@ -25,7 +25,7 @@ use std::collections::VecDeque;
 
 type Op = (usize, Goal);
 type Scan = Cursor<Op, Seat, Engine>;
-type PlanInputs = Mutex<Option<(Arc<ColumnPlan>, Args, usize, Vec<Arc<pages::Shared>>)>>;
+type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId,RowSet,RowSet)>;
 
 pub(crate) type Drive = dyn FnMut(&dyn Fn()->u64) -> VortexResult<Progress> + Send;
@@ -260,7 +260,7 @@ impl Device {
             let Some(file) = self.active[g].load_full() else { return Ok(()) };
             let mut fields = vec![];
             let units = file.run(self,goal,range,push,&expose,&mut fields,seat,now)?;
-            io::offer(&self.wants,&file.scope.names,file.offer(fields,after));
+            io::offer(&self.wants,&file.scope.names,file.offer(self,fields,after));
             let elapsed = (now().saturating_sub(begin)/units.max(1) as u64).max(1);
             if matches!(goal,Goal::Reduce(_)) { self.costs[1].fetch_min(elapsed,Relaxed); }
             if matches!(goal,Goal::Visible(_)) { self.costs[2].fetch_min(elapsed,Relaxed); }

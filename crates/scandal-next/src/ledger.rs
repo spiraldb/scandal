@@ -204,6 +204,9 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
 }
 
 impl<K: Eq + Hash + Copy> Rates<K> {
+    pub(crate) fn width(&self, col:usize) -> Option<u64> { self.pages.get(&col).copied() }
+    pub(crate) fn record_width(&mut self, col:usize, width:u64) { self.pages.insert(col,width.max(1)); }
+
     pub(crate) fn rows(&self, goal: K) -> u64 {
         self.filters.get(&goal).map_or(0, |f| f.rows)
     }

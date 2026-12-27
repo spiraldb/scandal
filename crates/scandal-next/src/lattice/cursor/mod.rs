@@ -32,7 +32,7 @@ type Page = Slot<Decoded,User>;
 type Facts = (RowSet,Vec<ConditionId>,Vec<u64>);
 type Decision = Stretch<RowSet,Decoded,User>;
 use device::records::Counts;
-type Column = (Decl,Arc<ColumnPlan>,Arc<[Page]>,OnceLock<Arc<Dictionary>>,Counts);
+type Column = (Decl,Arc<ColumnPlan>,Arc<[Page]>,Counts);
 use device::Strip;
 type Seat = (Option<AccumulatorSet>,scandal::kernel::group_by::GroupScratch,Vec<(Goal,u64,u64,u64)>);
 

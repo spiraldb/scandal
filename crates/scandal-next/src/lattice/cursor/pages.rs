@@ -79,7 +79,7 @@ impl<'a> Arrived<'a> {
         Ok(value)
     }
 
-    fn plan(&self,cell:&crate::plan::Cell<Arc<ColumnPlan>>) -> VortexResult<Option<Arc<ColumnPlan>>> {
+    pub fn plan(&self,cell:&crate::plan::Cell<Arc<ColumnPlan>>) -> VortexResult<Option<Arc<ColumnPlan>>> {
         Ok(self.value(&cell.erase())?.map(|v|v.downcast_ref::<Arc<ColumnPlan>>().unwrap().clone()))
     }
 
@@ -259,6 +259,9 @@ impl Lattice {
             let field = &fields[i];
             let mut start = 0;
             // Every page of these opens the same leaf.
+            if let Shape::Dict { values,.. } = col.shape() {
+                at.held.borrow_mut().push(values.entries().erase());
+            }
             if own.is_none() { rows_of(&col,&mut at.held.borrow_mut())? }
             let ends = match own { Some(ends) => ends, None => ends(&col,&strips)? };
             let pages: Arc<[Page]> = ends.into_iter().map(|end|Slot::new(std::mem::replace(&mut start,end)..end)).collect();
@@ -288,7 +291,7 @@ impl Lattice {
                     }
                 }
             }
-            Ok((root.declare(),col,pages,OnceLock::new(),counts.column(i)))
+            Ok((root.declare(),col,pages,counts.column(i)))
         }).collect::<VortexResult<_>>()?;
         for (_,cells) in &mut found { cells.retain(|(i,..)|tested(*i) || self.query.uses_zone(*i)) }
         Ok(Some((cols,strips,found)))
@@ -324,26 +327,9 @@ impl Lattice {
         at.value(cell).ok()??.downcast().ok()
     }
 
-    pub(super) fn decode_page(&self,column:&Column,plan:&ColumnPlan,selected:RowSet,at:&Arrived<'_>) -> VortexResult<Option<Decoded>> {
-        let mut ctx = self.ctx.clone();
-        let mut array = at.chunk(plan,0,&selected,&mut ctx)?;
-        if let Shape::Dict { values,.. } = column.1.shape() {
-            if column.3.get().is_none() && let Some(value) = at.value(&values.entries().erase())? {
-                let _ = column.3.set(value.downcast().unwrap());
-            }
-            array = match array.zip(column.3.get()) {
-                Some((codes,dict)) => Some(dict.select(dict.checked(codes,&mut ctx)?)?),
-                None => None,
-            };
-        }
+    pub(super) fn decode_page(&self,base:u64,plan:&ColumnPlan,selected:RowSet,at:&Arrived<'_>) -> VortexResult<Option<Decoded>> {
+        let array = at.chunk(plan,base,&selected,&mut self.ctx.clone())?;
         Ok(array.map(|array|Mutex::new(Some((selected,array,None)))))
-    }
-}
-
-pub(super) fn codes(column:&Arc<ColumnPlan>) -> &Arc<ColumnPlan> {
-    match column.shape() {
-        Shape::Dict { codes,.. } => codes,
-        _ => column,
     }
 }
 
@@ -363,19 +349,27 @@ pub(super) fn needs(inputs:&[Need],scope:&Scope,spans:&mut Vec<Span>,cells:&mut 
 
 /// The nodes under a page, in the coordinates of the column. A lazy child is visited here only, and
 /// the later decode uses the same description.
-pub(super) fn page_inputs(plan:&Arc<ColumnPlan>,rows:Range<u64>,scope:&Scope,spans:&mut Vec<Span>,cells:&mut Vec<Arc<dyn AnyCell>>) -> VortexResult<Arc<ColumnPlan>> {
+pub(super) fn page_inputs(plan:&Arc<ColumnPlan>,rows:&RowSet,scope:&Scope,spans:&mut Vec<Span>,cells:&mut Vec<Arc<dyn AnyCell>>) -> VortexResult<Arc<ColumnPlan>> {
     vortex_ensure!(plan.objects().is_empty(),"unsupported cursor input: objects listed below a file");
     let own = |cell:Arc<dyn AnyCell>,spans:&mut Vec<Span>,cells:&mut Vec<_>| needs(&[Need::Value(cell)],scope,spans,cells);
     Ok(match plan.shape() {
         Shape::Concat { row_ends,.. } => {
-            let first = row_ends.partition_point(|&e|e<=rows.start);
+            let bounds = rows.bounds().unwrap();
+            let first = row_ends.partition_point(|&e|e<=bounds.start);
             let mut parts = vec![];
             for i in first..row_ends.len() {
                 let start = if i==0 { 0 } else { row_ends[i-1] };
-                if start>=rows.end { break }
-                parts.push(page_inputs(&plan.get(i)?,rows.start.max(start)-start..rows.end.min(row_ends[i])-start,scope,spans,cells)?);
+                if start>=bounds.end { break }
+                let local = rows.intersect(&RowSet::from_range(start..row_ends[i]));
+                if !local.is_empty() {
+                    let child = page_inputs(&plan.get(i)?,&local.shifted_back(start),scope,spans,cells)?;
+                    parts.push((i,child));
+                }
             }
-            Arc::new(ColumnPlan::lazy(plan.dtype().clone(),row_ends.clone(),move |i|Ok(parts[i-first].clone()))?)
+            Arc::new(ColumnPlan::lazy(plan.dtype().clone(),row_ends.clone(),move |i| {
+                let j = parts.binary_search_by_key(&i,|p|p.0).expect("selection only shrinks");
+                Ok(parts[j].1.clone())
+            })?)
         }
         Shape::Dict { codes,values } => {
             let codes = page_inputs(codes,rows,scope,spans,cells)?;
@@ -383,7 +377,7 @@ pub(super) fn page_inputs(plan:&Arc<ColumnPlan>,rows:Range<u64>,scope:&Scope,spa
             Arc::new(ColumnPlan::dict(codes,values.clone())?)
         }
         Shape::Validity { child,valid } => Arc::new(ColumnPlan::nullable(
-            page_inputs(child,rows.clone(),scope,spans,cells)?,page_inputs(valid,rows,scope,spans,cells)?)?),
+            page_inputs(child,rows,scope,spans,cells)?,page_inputs(valid,rows,scope,spans,cells)?)?),
         Shape::Leaf(leaf) => { needs(leaf.inputs(),scope,spans,cells); plan.clone() }
         Shape::Packed(cell) | Shape::Unopened(cell) => { own(cell.erase(),spans,cells); plan.clone() }
         _ => vortex_bail!("unsupported cursor input: {plan:?} in a page"),
