@@ -1,6 +1,7 @@
 //! Intersect two sorted streams. Key ordinals run in row order, including
 //! for descending input. On equality consume rows, so ties are never lost.
 use std::cmp::Ordering;
+use vortex_buffer::BitBufferMut;
 use vortex_mask::Mask;
 
 use super::ZoneGallop;
@@ -20,15 +21,17 @@ pub fn sequence_mask<T: Copy + Into<i128>>(base: i128, step: i128, len: usize, k
     if step == 0 {
         return Mask::new_true(len);
     }
-    let hits = keys[lo..hi].iter().filter_map(|&key| {
-        let distance = key.into() - base;
-        (distance % step == 0).then(|| (distance / step) as usize)
-    });
-    if step < 0 {
-        Mask::from_indices(len, hits.rev())
-    } else {
-        Mask::from_indices(len, hits)
+    // All differences within one integer column fit in u64, even
+    // from i64::MIN to i64::MAX. Emit directly in either direction.
+    let stride = step.unsigned_abs() as u64;
+    let mut bits = BitBufferMut::new_unset(len);
+    for &key in &keys[lo..hi] {
+        let distance = base.abs_diff(key.into()) as u64;
+        if distance.is_multiple_of(stride) {
+            bits.set((distance / stride) as usize);
+        }
     }
+    Mask::from_buffer(bits.freeze())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
