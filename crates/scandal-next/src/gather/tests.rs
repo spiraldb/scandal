@@ -502,10 +502,14 @@ fn codec_panic_is_terminal_even_for_other_workers() {
 fn a_nullable_refinement_keeps_the_split_layout_and_absolute_flags() {
     let ty = DType::Primitive(PType::I64, NonNullable);
     let coarse = ColumnPlan::array(6,ty.clone(),Span {object:0,offset:0,len:6}, |_| panic!("coarse"));
+    let layout_ref = Arc::new(Mutex::new(Weak::new()));
+    let observed = layout_ref.clone();
     let layout = Cell::read(Cell::ready(()),move |_| {
         let parts = (0..2).map(|i| Arc::new(ColumnPlan::array(3,ty.clone(),
             Span {object:0,offset:i*1_000_000,len:3}, |b| Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array())))).collect();
-        Ok(Step::Ready(Arc::new(ColumnPlan::concat(ty.clone(),parts)?),1 << 16))
+        let plan = Arc::new(ColumnPlan::concat(ty.clone(),parts)?);
+        *observed.lock() = Arc::downgrade(&plan);
+        Ok(Step::Ready(plan, 0))
     });
     let valid = ColumnPlan::resident(vortex_array::arrays::BoolArray::from_iter([false,false,false,true,false,true]).into_array());
     let col = ColumnPlan::nullable(Arc::new(coarse.with_refine(layout).unwrap()),valid).unwrap();
@@ -513,7 +517,7 @@ fn a_nullable_refinement_keeps_the_split_layout_and_absolute_flags() {
     g.announce(0, Arc::from([4,5,4])).unwrap();
     g.end();
     while g.turn().unwrap() {}
-    assert!(g.io.memory.drawn() >= 1 << 16);
+    assert!(layout_ref.lock().upgrade().is_some());
     let r = g.next_read(0).unwrap();
     assert_eq!(r.span().offset,1_000_000);
     land(r);
@@ -524,7 +528,7 @@ fn a_nullable_refinement_keeps_the_split_layout_and_absolute_flags() {
     let a = row.unmasked_field(0);
     assert!(a.is_invalid(0,ctx).unwrap() && a.is_valid(1,ctx).unwrap() && a.is_invalid(2,ctx).unwrap());
     assert_eq!(a.clone().execute::<PrimitiveArray>(ctx).unwrap().as_slice::<i64>()[1],5);
-    assert!(g.io.memory.drawn() < 1 << 16);
+    assert!(layout_ref.lock().upgrade().is_none());
 }
 
 #[test]
