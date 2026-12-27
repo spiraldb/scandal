@@ -28,6 +28,7 @@ Every design and review is checked against this page first. A design may say wha
 | Surprising results mean a wrong model | "probably indicative of underlying problems" |
 | Common formats and queries first | "Can we focus on happy paths for now?" |
 | No global lock; it must scale to very high core counts | "Instead of global lock, should each of our adaptive queues orient around work stealing model? Or at least lock-free queues? [...] A global lock surely won't scale to ultra high core counts" |
+| Worker counts beyond the core count don't matter | "Don't care about [num] workers beyond the core count" |
 | Regions are sized dynamically: start big, split the tails, at points the plan hints at | "Should this be dynamic? Start big and split the tails? Plans should hint at natural split points right? Like pages within parquet column chunk?"; "We could ask for splitting after the cheap decode even." |
 | How work is divided is open again (Dec 26): splitting regions late has not worked, and the fixed units of the first engine had faults of their own. It is settled by a small experiment and by designs that attack each other | "Clearly this late splitting region thing isn't great. But iirc there were problems with scandal-next also."; "Figure out a good tight experiment you can run rather than full benches, then generate and prototype ideas with adversarial review" |
 | No format changes; the default file comes first | "we cannot influence format changes with this work. So we can support both, but the default file is more important." |
