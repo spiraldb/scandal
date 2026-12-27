@@ -1,6 +1,5 @@
-//! Expected remaining work. A fallible test depends on the entire
-//! preceding prefix. Contract the tail of that prefix while the work
-//! it unlocks ranks ahead of the last guard.
+//! Only the next test is committed. Compare each legal move to the
+//! front against the same continuation, preserving the remaining order.
 use smallvec::SmallVec;
 
 #[derive(Clone, Copy, Default)]
@@ -14,12 +13,6 @@ pub(super) struct Term {
 }
 
 impl Term {
-    fn before(self, b: Self) -> bool {
-        // Compare both continuations. Every rejected row saves its
-        // evaluation, but only a cleared page saves a transfer or setup.
-        self.reject * b.cost + self.cut * b.cpu > b.reject * self.cost + b.cut * self.cpu
-    }
-
     fn then(self, next: Self) -> Self {
         Self {
             cost: self.cost + (1. - self.reject) * next.cost,
@@ -29,101 +22,78 @@ impl Term {
             ..self
         }
     }
+
+    fn total(self) -> f64 { self.cost + self.cpu }
 }
 
-type Order = SmallVec<[usize; 8]>;
 pub(super) type Bill = SmallVec<[(usize, f64); 2]>;
 
-/// Price the first use of a physical input in execution order. Keep
-/// standalone prices for sorting, even for repeated tests of one column.
 pub(super) struct Finish<'a> {
     pub terms: &'a [Term],
-    order: Order,
     shared: &'a [Bill],
     wait: f64,
-    guarded: bool,
+    best: (usize, f64),
 }
 
 impl<'a> Finish<'a> {
     pub fn new(terms: &'a [Term], shared: &'a [Bill], wait: f64) -> Self {
-        let guarded = terms.iter().any(|t| t.guarded);
-        let mut plan = Self { terms, order: Order::new(), shared, wait, guarded };
-        plan.order = plan.rank(None);
+        let mut plan = Self { terms, shared, wait, best: (0, 0.) };
+        plan.best = plan.rank(None);
         plan
     }
 
-    fn rank(&self, change: Option<(usize, Term)>) -> Order {
-        // A miss moves a single test. Only a precedence constraint
-        // can change the order of the others.
-        if let Some((i, t)) = change && !self.guarded {
-            let mut order = self.order.clone();
-            order.retain(|&mut j| j != i);
-            if !t.omitted {
-                let pos = order.iter().rposition(|&j| !t.before(self.terms[j])).map_or(0, |j| j + 1);
-                order.insert(pos, i);
-            }
-            return order;
-        }
-        let mut order = Order::new();
-        let mut blocks = SmallVec::<[(usize, Term); 8]>::new();
-        for (i, &original) in self.terms.iter().enumerate() {
-            let mut t = change.filter(|c| c.0 == i).map_or(original, |c| c.1);
+    fn rank(&self, change: Option<(usize, Term)>) -> (usize, f64) {
+        let term = |i| change.filter(|c| c.0 == i).map_or(self.terms[i], |c| c.1);
+        let mut best = (usize::MAX, 0.);
+        let mut prefix = Term::default();
+        for i in 0..self.terms.len() {
+            let t = term(i);
             if t.omitted { continue }
-            if t.guarded {
-                let mut start = order.len();
-                while let Some(&(pos, guard)) = blocks.last() && t.before(guard) {
-                    blocks.pop();
-                    start = pos;
-                    t = guard.then(t);
+            if self.shared.is_empty() {
+                // Swapping past the prefix leaves both survival products
+                // unchanged. The suffix cancels from the difference in F.
+                let original = prefix.then(t);
+                let delta = t.then(prefix).total() - original.total();
+                if best.0 == usize::MAX || !t.guarded && delta < best.1 {
+                    best = (i, delta);
                 }
-                blocks.push((start, t));
-                order.push(i);
-            } else if self.guarded {
-                let b = blocks.iter().rposition(|&(_, a)| !t.before(a)).map_or(0, |j| j + 1);
-                let pos = blocks.get(b).map_or(order.len(), |v| v.0);
-                for (index, _) in &mut blocks[b..] { *index += 1 }
-                blocks.insert(b, (pos, t));
-                order.insert(pos, i);
-            } else {
-                let pos = order.iter().rposition(|&j| !t.before(self.terms[j])).map_or(0, |j| j + 1);
-                order.insert(pos, i);
+                prefix = original;
+            } else if best.0 == usize::MAX || !t.guarded {
+                // A move may change the first buyer of an input.
+                let mut paid = SmallVec::<[usize; 16]>::new();
+                let mut sum = Term::default();
+                for j in std::iter::once(i).chain((0..self.terms.len()).filter(|&j| j != i)) {
+                    let mut item = term(j);
+                    if item.omitted { continue }
+                    let mut all = !self.shared[j].is_empty();
+                    for &(key, ns) in &self.shared[j] {
+                        if paid.contains(&key) {
+                            item.cost -= ns;
+                        } else {
+                            paid.push(key);
+                            all = false;
+                        }
+                    }
+                    if all { item.cost -= self.wait }
+                    item.cost = item.cost.max(0.);
+                    sum = sum.then(item);
+                }
+                if best.0 == usize::MAX || sum.total() < best.1 {
+                    best = (i, sum.total());
+                }
             }
         }
-        order
+        (best.0, best.1 + prefix.total())
     }
 
-    fn cost(&self, order: &[usize], change: Option<(usize, Term)>) -> f64 {
-        let mut paid = rustc_hash::FxHashSet::default();
-        let mut sum = Term::default();
-        for &i in order {
-            let mut t = change.filter(|c| c.0 == i).map_or(self.terms[i], |c| c.1);
-            if let Some(inputs) = self.shared.get(i) {
-                let mut all = !inputs.is_empty();
-                for &(slot, ns) in inputs {
-                    if paid.insert(slot) { all = false } else { t.cost -= ns }
-                }
-                if all { t.cost -= self.wait }
-                t.cost = t.cost.max(0.);
-            }
-            sum = sum.then(t);
-        }
-        sum.cost + sum.cpu
-    }
+    pub fn base(&self) -> (usize, f64) { self.best }
 
-    pub fn base(&self) -> (usize, f64) {
-        (self.order[0], self.cost(&self.order, None))
-    }
-
-    /// The read has a buyer. The only extra wait is what we could
-    /// have spent running a ready test before joining it.
     pub fn exposed(&self, ready: bool) -> f64 {
-        let t = self.terms[self.order[0]];
-        if ready { (t.cost + t.cpu).min(self.wait) } else { 0. }
+        if ready { self.terms[self.best.0].total().min(self.wait) } else { 0. }
     }
 
     fn changed(&self, i: usize, t: Term) -> f64 {
-        let change = Some((i, t));
-        self.cost(&self.rank(change), change)
+        self.rank(Some((i, t))).1
     }
 }
 
@@ -240,5 +210,56 @@ mod tests {
         assert_eq!(Finish::new(&terms, &[], 0.).base(), (0, 2.));
         let terms = [term(0.001, 0.5), term(10., 0.6), term(100., 0.5)];
         assert_eq!(Finish::new(&terms, &[], 0.).base().0, 0);
+    }
+
+    #[test]
+    fn every_head_move_matches_enumeration_through_five_terms() {
+        // Independent enumeration. With two survival channels a single
+        // pass promises the best head with a stable tail, not a global sort.
+        fn visit(order: &mut [usize], at: usize, terms: &[Term], shared: bool, best: &mut [f64; 2]) {
+            if at < order.len() {
+                for j in at..order.len() {
+                    order.swap(j, at);
+                    visit(order, at + 1, terms, shared, best);
+                    order.swap(j, at);
+                }
+                return;
+            }
+            let (mut pages, mut rows, mut total, mut paid) = (1., 1., 0., false);
+            for &i in order.iter() {
+                let t = terms[i];
+                if t.guarded && (0..i).any(|j| !order.iter().take_while(|&&k| k != i).any(|&k| k == j)) { return }
+                total += pages * (t.cost - f64::from(shared && paid)) + rows * t.cpu;
+                paid = true;
+                pages *= 1. - t.reject;
+                rows *= 1. - t.cut;
+            }
+            best[0] = best[0].min(total);
+            if order[1..].is_sorted() { best[1] = best[1].min(total) }
+        }
+        let mut seed = 73u32;
+        let mut draw = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            f64::from(seed >> 28)
+        };
+        for n in 1..=5 {
+            let bills = vec![Bill::from_slice(&[(0, 1.)]); n];
+            for _ in 0..128 {
+                let terms = (0..n).map(|_| {
+                    let cut = draw() / 16.;
+                    Term { cpu: draw(), cut, guarded: draw() == 0., ..term(draw() + 1., cut * draw() / 16.) }
+                }).collect::<Vec<_>>();
+                for shared in [false, true] {
+                    let mut best = [f64::INFINITY; 2];
+                    visit(&mut (0..n).collect::<Vec<_>>(), 0, &terms, shared, &mut best);
+                    let plan = Finish::new(&terms, if shared { &bills } else { &[] }, 0.);
+                    let (head, f) = plan.base();
+                    assert!(head == 0 || !terms[head].guarded);
+                    assert_eq!(f, best[1]);
+                    assert!(f >= best[0]);
+                    if n <= 2 { assert_eq!(f, best[0]); }
+                }
+            }
+        }
     }
 }
