@@ -377,3 +377,64 @@ fn a_child_dictionary_cannot_describe_its_parent() {
     };
     assert_eq!(ask.positions().unwrap(), [0, 1]);
 }
+
+#[test]
+fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
+    use crate::plan::{Cell, Evidence};
+    use crate::scan::LinkEstimate;
+
+    for factor in [1, 10, 100] {
+        let ends: Vec<_> = (1..=12).collect();
+        let column = Arc::try_unwrap(ints(0..12, &ends, 0)).ok().unwrap();
+        let zones: Vec<_> = (0..12i64)
+            .map(|v| Zone {
+                min: Some(v.into()),
+                upper: Some(InclusiveUpper(v.into())),
+                ..Default::default()
+            })
+            .collect();
+        let session = scandal::session::new_scan_session();
+        let map = ZoneTable::from_zones(
+            column.dtype().clone(),
+            ends.into(),
+            &zones,
+            &mut ExecutionCtx::new(session.clone()),
+        )
+        .unwrap();
+        let span = Span { object: 0, offset: 100, len: 1 };
+        let cell = Cell::read(span, move |_| Ok(Step::Ready(map.clone(), 0)));
+        let plan = table(vec![Arc::new(column.with_evidence(Evidence::zones(cell)))]);
+        let query = Query {
+            rows: None,
+            filter: Some(vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(1i64))
+                .bind(plan.dtype()).unwrap()),
+            ordered: false,
+            wanted: Wanted::All,
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        };
+        let config = Config {
+            engine: scan::Engine::Cursor,
+            workers: 4,
+            reads: 4,
+            memory: 1 << 20,
+            link: LinkEstimate {
+                latency_ns: LinkEstimate::OBJECT_STORE.latency_ns * factor / 10,
+                ..LinkEstimate::OBJECT_STORE
+            },
+            ..Config::new(session)
+        };
+        let scan = scan::Scan::open(plan, query, config).unwrap();
+        let mut worker = scan.worker();
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+        let first = reads(&scan);
+        let mut offsets: Vec<_> = first.iter().map(|r| r.span().offset).collect();
+        offsets.sort_unstable();
+        assert_eq!(offsets, [0, 100]);
+        for read in first {
+            read.complete(30_000_001, Ok(vec![0].into()));
+        }
+        let Progress::Output(batch) = advance(&mut worker).unwrap() else { panic!() };
+        assert_eq!(batch.positions(), [0]);
+        assert!(matches!(advance(&mut worker), Ok(Progress::Done)));
+    }
+}

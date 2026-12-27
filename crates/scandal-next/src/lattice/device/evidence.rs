@@ -355,15 +355,26 @@ impl File {
         Ok(true)
     }
 
+    fn undecided(&self, range: &Range<u64>, tests: &Tests, id: ConditionId) -> RowSet {
+        let mut before = RowSet::from_range(range.clone());
+        if let Some(rows) = &self.selected {
+            before = before.intersect(rows)
+        }
+        for (_, _, reject) in tests {
+            before = before.difference(reject)
+        }
+        before.difference(&tests[id.0 as usize].1)
+    }
+
     /// Compare proofs independently of the order of exact tests. A map
     /// can spare every input of its test, including other columns.
-    pub(super) fn proof(&self, d: &Device, state: &Facts) -> Option<usize> {
+    pub(super) fn proof(&self, d: &Device, state: &Facts, fields: &mut Fields) -> Option<usize> {
         let lattice = &d.lattice;
         let book = lattice.rates.load();
         let wait = d.wait_bytes() as f64;
         let facts = self.proofs.load();
         let tests = &facts.as_ref().unwrap().1;
-        let (id, index, _, trial) = state
+        let (id, index, _, trial, overlap) = state
             .1
             .iter()
             .filter_map(|&id| {
@@ -410,13 +421,14 @@ impl File {
                         // One trial per kind. Stretches under the same map
                         // share its answer even before the request goes out.
                         if table.buyer.get().is_some() {
-                            return Some((id, index, f64::INFINITY, false));
+                            return Some((id, index, f64::INFINITY, false, None));
                         }
                         let path = &lattice.query.columns[*col].path;
                         let rate = book.return_on(goal, generation, path, *kind);
                         let cost = Inputs::unread(args);
                         let mut shared = false;
                         let mut coarse = 0.;
+                        let mut first = None;
                         for &c in &columns {
                             for j in covering(&self.cols[c], range) {
                                 if !needed.overlaps_range(self.cols[c].2[j].rows.clone()) {
@@ -427,22 +439,45 @@ impl File {
                                 shared |= args
                                     .iter()
                                     .all(|(a, _)| input.args.iter().any(|(b, _)| a == b));
-                                coarse += Inputs::unread(&input.args);
+                                let bytes = Inputs::unread(&input.args);
+                                if c == *col && input.finer.is_none() && bytes > 0. {
+                                    first.get_or_insert((j, bytes));
+                                }
+                                coarse += bytes;
                             }
                         }
                         // A vocabulary that the page itself needs is already a required
                         // read. Let it rule out the codes before asking for them.
                         if shared && coarse > cost {
-                            return Some((id, index, f64::INFINITY, false));
+                            return Some((id, index, f64::INFINITY, false, None));
                         }
                         // For an untried source use the upper bound on avoidable work once.
                         let saved = rate.map_or(coarse, |p| p * (coarse + wait));
+                        // A trial too small to pay for a trip alone can ride
+                        // with its first page. Price only later pages under
+                        // the same map, at the first page's unread size. Do
+                        // not open future inputs to get a better estimate.
+                        if rate.is_none() && cost > 0. && saved <= cost + wait
+                            && d.reads > 1 && !d.prefix
+                            && let Some((j, bytes)) = first
+                        {
+                            let live = self.undecided(range, tests, id);
+                            let pages = &self.cols[*col];
+                            let later = covering(pages, range)
+                                .filter(|&k| k > j && live.overlaps_range(pages.2[k].rows.clone()))
+                                .count();
+                            let tail = later as f64 * bytes;
+                            if tail > cost {
+                                return Some((id, index, tail / cost, true, Some((*col, j))));
+                            }
+                        }
                         let cost = if cost == 0. { 0. } else { cost + wait };
                         (coarse > 0. && saved > cost).then_some((
                             id,
                             index,
                             saved / cost,
                             rate.is_none(),
+                            None,
                         ))
                     })
                     .max_by(|a, b| a.2.total_cmp(&b.2))
@@ -462,6 +497,9 @@ impl File {
             if !won {
                 return None;
             }
+        }
+        if let Some((col, page)) = overlap {
+            fields.push(Want::Page(col, page, false));
         }
         self.cold[index].buyer.get_or_init(|| id);
         Some(index)
@@ -501,14 +539,7 @@ impl File {
                 // stretch alone may see none of the pages it rules out.
                 let previous = self.proofs.load();
                 let tests = &previous.as_ref().unwrap().1;
-                let mut before = RowSet::from_range(range.clone());
-                if let Some(rows) = &self.selected {
-                    before = before.intersect(rows)
-                }
-                for (_, _, reject) in tests {
-                    before = before.difference(reject)
-                }
-                before = before.difference(&tests[id.0 as usize].1);
+                let before = self.undecided(range, tests, id);
                 let read = |s: &Address| io::bytes(args, s);
                 let at = Arrived::new(&read, &lattice.ctx, &self.scope);
                 let mut decided = 0;

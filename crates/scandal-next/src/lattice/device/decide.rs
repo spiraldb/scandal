@@ -110,7 +110,7 @@ impl File {
             // of a moving bound. A resident test gets the first chance.
             if !self.cold.is_empty()
                 && bytes(&state.1[best]) > 0.
-                && let Some(index) = self.proof(d, &state)
+                && let Some(index) = self.proof(d, &state, fields)
             {
                 *self.strip(i).trial.lock() = Some(index);
                 fields.push(Want::Proof(i, index));
