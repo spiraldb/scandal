@@ -334,3 +334,62 @@ fn loom_landing() {
         assert_eq!(link.drain(), 1_000_000_000_000_000 / 1_100_000);
     });
 }
+/// One term of the expected cost of finishing a plan. A dependent
+/// wave is needed only for bytes still outstanding in this step.
+/// Later independent work is priced at the link's drain rate.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Remaining {
+    pub bytes: f64,
+    pub cpu_ns: f64,
+    pub later: f64,
+}
+
+impl Remaining {
+    pub fn cost(self, link: Estimate, queued: u64) -> f64 {
+        link.cost_ns(self.bytes + self.later, f64::from(self.bytes > 0.), queued, self.cpu_ns)
+    }
+
+    /// In F = cost + survival * F(suffix), a substitute resolving the
+    /// same obligation leaves the suffix unchanged, even on a miss.
+    /// Count only bytes that still need buying after this step.
+    pub fn saving(self, link: Estimate, queued: u64, step: Self, bought: f64, resolved: f64) -> f64 {
+        let after = Self { bytes: (self.bytes - bought).max(0.), ..self };
+        self.cost(link, queued) - step.cost(link, queued)
+            - (1. - resolved) * after.cost(link, queued)
+    }
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+
+    #[test]
+    fn a_miss_keeps_the_exact_suffix_and_only_missing_bytes_wait() {
+        let link = Estimate { latency_ns: 30_000_000, bytes_per_s: 1_000_000_000 };
+        let work = |bytes| Remaining { bytes, ..Default::default() };
+        let exact = work(10_000_000.);
+        let map = work(16_000.);
+        assert_eq!(exact.saving(link, 0, map, 0., 1.), 9_984_000.);
+        assert_eq!(exact.saving(link, 0, map, 0., 0.), -30_016_000.);
+        assert_eq!(exact.saving(link, 0, map, 16_000., 0.5), -10_008_000.);
+        let disk = Estimate { latency_ns: 100_000, ..link };
+        let gain = exact.saving(disk, 0, work(1000.), 0., 0.8);
+        // Exact A leaves B on 1% of rows, whether or not the map hits.
+        let suffix = 0.01 * 500_000_000.;
+        let finish = exact.cost(disk, 0) + suffix;
+        let after = 101_000. + 0.2 * exact.cost(disk, 0) + suffix;
+        assert!((gain - (finish - after)).abs() < 1e-6);
+        assert!(work(100.).saving(link, 0, exact, 0., 1.) < 0.);
+    }
+
+    #[test]
+    fn a_footer_samples_the_link_before_a_serial_choice() {
+        let link = Link::new(Estimate { latency_ns: 30_000_000, bytes_per_s: 1_000_000_000 });
+        link.land(16_384, 1, 30_016_001);
+        let measured = link.estimate();
+        let data = Remaining { bytes: 10_000_000., ..Default::default() };
+        let index = Remaining { bytes: 16_384., ..Default::default() };
+        assert!(data.saving(measured, 0, index, 0., 1.) > 0.);
+        assert_eq!(data.saving(measured, 0, Remaining::default(), 0., 1.), data.cost(measured, 0));
+    }
+}
