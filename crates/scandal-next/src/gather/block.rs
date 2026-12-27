@@ -223,8 +223,12 @@ impl Work {
             if let Some(batch) = self.users[hits[0].batch as usize].upgrade() {
                 batch.put(self.column, &value, hits);
                 if batch.left.fetch_sub(hits.len(), AcqRel) == hits.len() {
-                    g.ready.push(Ready::Batch(Arc::downgrade(&batch)));
-                    (g.notify)();
+                    if self.users.len() == 1 {
+                        batch.publish(g)?;
+                    } else {
+                        g.ready.push(Ready::Batch(Arc::downgrade(&batch)));
+                        (g.notify)();
+                    }
                 }
             }
         }

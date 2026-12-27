@@ -168,7 +168,12 @@ impl Gather {
         // again. Allow that many bytes of extra lead, bounded by credit.
         // With no history only fill the host's read seats past the head.
         let waste = (self.decoded() as usize).saturating_sub(packed);
-        let mut lead = head.positions.len().saturating_add(self.depth.max(done + waste / estimate));
+        // Limit extra lead to the share of the announced backlog whose
+        // output could replace that waste in the bank.
+        let backlog = head.positions.len().saturating_mul(q.len());
+        let room = self.io.memory.capacity().max(1);
+        let extra = (waste / estimate).min(backlog.saturating_mul(waste) / room);
+        let mut lead = head.positions.len().saturating_add(self.depth.max(done + extra));
         // Prefer sharing a decode among known subscribers to holding
         // reproducible bytes for an unannounced one.
         let mut rows = 0;
@@ -298,9 +303,12 @@ impl Gather {
     pub fn next_read(self: &Arc<Self>, now: u64) -> Option<Read> {
         // Pending gaps compete with ranges kept for later admissions.
         // Reserve one link window, never more gaps than pending keys.
-        let price = self.io.link.scatter_gap(self.depth) as usize;
-        let gaps = self.io.count.load(Relaxed).min(self.depth).saturating_mul(price);
-        self.make_room((self.io.bytes.load(Relaxed) as usize).saturating_add(gaps));
+        let pending = self.io.count.load(Relaxed);
+        if pending != 0 {
+            let price = self.io.link.scatter_gap(self.depth) as usize;
+            let gaps = pending.min(self.depth).saturating_mul(price);
+            self.make_room((self.io.bytes.load(Relaxed) as usize).saturating_add(gaps));
+        }
         Driver::next_read(self, now).map(|f| Read(Some(f)))
     }
     pub fn more_reads(&self) -> usize { self.io.ask.arm(|| self.more()) }
