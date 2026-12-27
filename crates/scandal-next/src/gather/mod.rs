@@ -29,6 +29,13 @@ type User = Weak<Block>;
 // underlying paid allocation owns the credit, even across evictions.
 type Recent = BTreeMap<(u32, u64), (Retained, Charge)>;
 
+// Scatter can finish many batches on one landing. Let the same
+// workers compact them independently before the consumer polls.
+enum Ready {
+    Block(User),
+    Batch(Weak<Batch>),
+}
+
 pub struct Gather {
     recent: Arc<Mutex<Recent>>,
     plan: Arc<Plan>,
@@ -39,7 +46,7 @@ pub struct Gather {
     depth: usize,
     notify: Arc<dyn Fn() + Send + Sync>,
     order: Mutex<VecDeque<Arc<Batch>>>,
-    ready: SegQueue<User>,
+    ready: SegQueue<Ready>,
     ended: AtomicBool,
     failure: Mutex<Option<VortexError>>,
     delivered: AtomicU64,
@@ -231,7 +238,10 @@ impl Gather {
         let result = loop {
             match self.ready.pop() {
                 None => break self.admit(),
-                Some(w) => if let Some(block) = w.upgrade() {
+                Some(Ready::Batch(w)) => if let Some(batch) = w.upgrade() {
+                    break batch.publish(self).map(|()| true)
+                },
+                Some(Ready::Block(w)) => if let Some(block) = w.upgrade() {
                     break block.run(self).map(|()| true)
                 },
             }
@@ -286,7 +296,11 @@ impl Gather {
 
     pub fn decoded(&self) -> u64 { self.decoded.load(Relaxed) }
     pub fn next_read(self: &Arc<Self>, now: u64) -> Option<Read> {
-        self.make_room(self.io.bytes.load(Relaxed) as usize);
+        // Pending gaps compete with ranges kept for later admissions.
+        // Reserve one link window, never more gaps than pending keys.
+        let price = self.io.link.scatter_gap(self.depth) as usize;
+        let gaps = self.io.count.load(Relaxed).min(self.depth).saturating_mul(price);
+        self.make_room((self.io.bytes.load(Relaxed) as usize).saturating_add(gaps));
         Driver::next_read(self, now).map(|f| Read(Some(f)))
     }
     pub fn more_reads(&self) -> usize { self.io.ask.arm(|| self.more()) }
@@ -335,7 +349,9 @@ impl Driver for Gather {
         self.depth.saturating_sub(flying)
     }
     fn gap_limit(&self) -> impl Fn(u32) -> u64 {
-        let limit = self.io.scatter_gap(self.depth);
+        // Blocks release their inputs independently. Price gaps against
+        // concurrent pulls. The pull also limits the entire allocation.
+        let limit = self.io.link.scatter_gap(self.depth);
         move |_| limit
     }
     fn priority(&self) -> impl Fn(&User) -> bool {

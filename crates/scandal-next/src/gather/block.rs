@@ -63,7 +63,7 @@ impl Block {
             users: Arc::clone(users), scope: scope.clone(), column, plan, hits,
             args: vec![], cells: vec![], storage,
         });
-        g.ready.push(Arc::downgrade(&block));
+        g.ready.push(Ready::Block(Arc::downgrade(&block)));
     }
 
     pub(super) fn landed(user: User) {
@@ -71,7 +71,7 @@ impl Block {
             && block.left.fetch_sub(1, AcqRel) == 1
             && let Some(g) = block.owner.upgrade()
         {
-            g.ready.push(user);
+            g.ready.push(Ready::Block(user));
             (g.notify)();
         }
     }
@@ -223,7 +223,8 @@ impl Work {
             if let Some(batch) = self.users[hits[0].batch as usize].upgrade() {
                 batch.put(self.column, &value, hits);
                 if batch.left.fetch_sub(hits.len(), AcqRel) == hits.len() {
-                    batch.publish(g)?;
+                    g.ready.push(Ready::Batch(Arc::downgrade(&batch)));
+                    (g.notify)();
                 }
             }
         }
