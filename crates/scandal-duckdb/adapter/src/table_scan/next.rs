@@ -434,6 +434,25 @@ pub(super) struct Reduction {
     columns: Vec<ColumnAggregate>,
 }
 
+/// Only an executing call can be between taking a partial and merging it.
+/// A parked or abandoned worker owns no contribution.
+struct Active<'a>(&'a Mutex<Reduction>);
+
+impl<'a> Active<'a> {
+    fn enter(shared: &'a Mutex<Reduction>) -> Option<Self> {
+        let mut state = shared.lock();
+        state.merger.as_ref()?;
+        state.active += 1;
+        Some(Self(shared))
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.lock().active -= 1;
+    }
+}
+
 pub(super) enum Output {
     Scalar(Mutex<Reduction>),
     Rows(Option<usize>),
@@ -450,7 +469,6 @@ pub(super) struct Local {
     // Withdraw a parked task before dropping the worker can notify its peers.
     wait: WorkerWaitState,
     worker: Worker,
-    reducing: bool,
     #[cfg(feature = "_test-harness")]
     thread: ThreadId,
 }
@@ -523,15 +541,12 @@ impl Host {
     pub fn local(&self) -> Local {
         Local {
             worker: self.reading.scan.worker(),
-            reducing: false,
             wait: WorkerWaitState::default(),
             #[cfg(feature = "_test-harness")]
             thread: thread::current().id(),
         }
     }
 
-    /// A worker between step and merge still owns a contribution, even
-    /// after another worker has seen Done. Count it across blocked returns.
     pub fn reduce(
         &self,
         shared: &Mutex<Reduction>,
@@ -540,14 +555,9 @@ impl Host {
         chunk: &mut DataChunkRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ReaderScan> {
-        if !local.reducing {
-            let mut state = shared.lock();
-            if state.merger.is_none() {
-                return Ok(ReaderScan::Finished);
-            }
-            state.active += 1;
-            local.reducing = true;
-        }
+        let Some(active) = Active::enter(shared) else {
+            return Ok(ReaderScan::Finished);
+        };
         loop {
             match self.next(local, waiting, ctx.session()) {
                 Polled::Ready(Some(batch)) => {
@@ -561,13 +571,15 @@ impl Host {
                 }
                 Polled::Blocked(wait) => return Ok(ReaderScan::Blocked(wait)),
                 Polled::Ready(None) => {
-                    local.reducing = false;
+                    drop(active);
                     let mut state = shared.lock();
-                    state.active -= 1;
                     if state.active != 0 {
                         return Ok(ReaderScan::Finished);
                     }
-                    let values = state.merger.take().vortex_expect("last worker").finish()?;
+                    let Some(merger) = state.merger.take() else {
+                        return Ok(ReaderScan::Finished);
+                    };
+                    let values = merger.finish()?;
                     write_aggregates(&state.columns, values, chunk)?;
                     return Ok(ReaderScan::HaveMoreOutput);
                 }
@@ -660,4 +672,28 @@ impl Host {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_abandoned_call_cannot_hold_the_last_partial() -> VortexResult<()> {
+    let shared = Mutex::new(Reduction {
+        active: 0,
+        merger: Some(PartialMerger::new(&[scandal::plan::AggRequest::row_count()], |_| true)?),
+        columns: vec![],
+    });
+    let last = Active::enter(&shared).vortex_expect("first call");
+    let fail = || -> VortexResult<()> {
+        let _call = Active::enter(&shared).vortex_expect("second call");
+        vortex_bail!("worker left before Done")
+    };
+    assert!(fail().is_err());
+    assert_eq!(shared.lock().active, 1);
+    drop(last);
+    let mut state = shared.lock();
+    assert_eq!(state.active, 0);
+    assert_eq!(state.merger.take().vortex_expect("last").finish()?.len(), 1);
+    drop(state);
+    assert!(Active::enter(&shared).is_none());
+    Ok(())
 }
