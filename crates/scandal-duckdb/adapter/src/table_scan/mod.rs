@@ -298,7 +298,7 @@ pub(crate) fn table_scan_init_global(
         BoundSource::Next(file) => {
             let engine = file.start(init_input, output, output_limit)?;
             return Ok(TableGlobalState {
-                max_threads: if output_limit.is_some() || matches!(engine, Engine::Metadata(_)) {
+                max_threads: if matches!(engine, Engine::Metadata(_)) {
                     1
                 } else {
                     init_input.max_threads() as u64
@@ -528,7 +528,11 @@ pub(crate) fn table_scan_init_local(global: &TableGlobalState) -> TableLocalStat
     TableLocalState {
         worker: Some(match &global.engine {
             Engine::Legacy { scan, .. } => LocalWorker::Legacy(scan.worker()),
-            Engine::Next(host) => LocalWorker::Next(host.local()),
+            Engine::Next(host) => {
+                #[cfg(feature = "_test-harness")]
+                crate::native_io::NATIVE_IO_STATS.next_workers.fetch_add(1, Ordering::Relaxed);
+                LocalWorker::Next(host.local())
+            }
             Engine::Metadata(_) => LocalWorker::Metadata,
         }),
         output: Output {

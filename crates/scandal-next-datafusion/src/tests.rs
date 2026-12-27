@@ -30,10 +30,7 @@ use crate::exec::NextExec;
 
 mod reads;
 
-/// The rows were scanned, and one partition could not convert its share.
-#[tokio::test]
-async fn every_partition_hears_of_a_failed_export() {
-    let dir = TempDir::new().unwrap();
+pub(crate) async fn export_table(dir: &TempDir) -> NextTable {
     let path = dir.path().join("t.parquet");
     let batch = RecordBatch::try_from_iter([(
         "b",
@@ -44,7 +41,14 @@ async fn every_partition_hears_of_a_failed_export() {
         ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
-    let mut table = NextTable::open([path]).await.unwrap();
+    NextTable::open([path]).await.unwrap()
+}
+
+/// The rows were scanned, and one partition could not convert its share.
+#[tokio::test]
+async fn every_partition_hears_of_a_failed_export() {
+    let dir = TempDir::new().unwrap();
+    let mut table = export_table(&dir).await;
     // No integer is a list.
     let list = DataType::new_list(DataType::Utf8, false);
     let schema = Arc::new(Schema::new(vec![Field::new("b", list, false)]));

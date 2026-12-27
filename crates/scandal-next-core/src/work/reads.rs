@@ -39,23 +39,20 @@ impl<T> Drop for Resume<T> {
 // A cancelled maker already in flight keeps its place until completion or return.
 // A new, earlier subscriber can still use that flight.
 impl<B, T> Slot<B, Resume<T>> {
-    pub fn prune(&self, end: u64, flying: bool) -> bool {
+    /// Drop the detached actions only after releasing the queue and any
+    /// other locks the caller needs to change the demand.
+    pub fn prune(&self, end: u64, flying: bool, cancelled: &mut Vec<Resume>) -> bool {
         let mut users = self.users.lock().unwrap();
         let mut live = false;
-        let mut cancelled = Vec::new();
         for user in users.iter_mut() {
             if user.from < end {
                 live = true
             } else if let Some(cancel) = user.action.take() {
-                cancelled.push(cancel)
+                cancelled.push(Resume { action: Some(cancel), waiting: None, from: 0 })
             }
         }
         if !live && !flying {
             users.clear()
-        }
-        drop(users);
-        for cancel in cancelled {
-            cancel(false)
         }
         live
     }
@@ -150,7 +147,7 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
         S: Default,
     {
         assert_eq!(self.end.load(Acquire), DONE);
-        std::mem::take(&mut self.seats[seat].lock().unwrap())
+        self.seats[seat].lock().unwrap().take().unwrap_or_default()
     }
 }
 
@@ -192,7 +189,11 @@ fn cancellation_can_inspect_subscribers() {
             assert!(inspect.users.try_lock().is_ok());
         })),
     });
-    assert!(!slot.prune(1, true));
+    let mut cancelled = vec![];
+    assert!(!slot.prune(1, true, &mut cancelled));
+    assert!(!slot.prune(1, true, &mut cancelled));
+    assert_eq!(cancelled.len(), 1);
+    drop(cancelled);
     // A flight must still prevent a second maker.
     let mut makers = vec![];
     slot.require(

@@ -8,7 +8,6 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{ColumnStatistics, Result};
-use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -64,10 +63,7 @@ impl NextTable {
         locations: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Self> {
         let pool = &state.runtime_env().memory_pool;
-        let limit = match pool.memory_limit() {
-            MemoryLimit::Finite(n) => n,
-            _ => usize::MAX,
-        };
+        let limit = crate::host::memory_limit(pool.memory_limit());
         Self::open_all(
             locations
                 .into_iter()
@@ -80,10 +76,15 @@ impl NextTable {
 
     async fn open_all(places: Vec<Location>, bank: Arc<Memory>) -> Result<Self> {
         let session = default_scandal_session();
-        let (files, roots) = Files::open(places, &session).await.map_err(to_df)?;
-        let files = Arc::new(files);
-        let first = files.load(&roots[0], &session, bank).await.map_err(to_df)?;
-        let plan = Directory::from_first(Arc::clone(&first), roots).map_err(to_df)?;
+        let files = Files::open(places).await.map_err(to_df)?;
+        let root = files.footer(0, &session).expect("schema file is open");
+        let first = files.load(&root, &session, bank).await.map_err(to_df)?;
+        let directory = Arc::clone(&files);
+        let recipes = session.clone();
+        let plan = Directory::discover(Arc::clone(&first), files.len(), move |i| {
+            directory.footer(i, &recipes)
+        })
+        .map_err(to_df)?;
         let schema = Arc::new(
             session
                 .arrow()
@@ -188,7 +189,7 @@ impl TableProvider for NextTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.0.files.validate().map_err(to_df)?;
+        self.0.files.validate().await.map_err(to_df)?;
         let translated: Vec<_> = filters
             .iter()
             .map(|filter| self.translate(filter))

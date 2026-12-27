@@ -293,3 +293,13 @@ async fn a_cursor_partition_leaves_its_arrow_slices_to_others() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_late_partition_can_take_over_before_any_output() {
+    let dir = TempDir::new().unwrap();
+    let path = write(dir.path(), (0..70_000).collect(), 50_000);
+    let (ctx, plan) = plan(&path, "SELECT b FROM t", 2).await;
+    drop(plan.execute(0, ctx.task_ctx()).unwrap());
+    let mut late = plan.execute(1, ctx.task_ctx()).unwrap();
+    assert_eq!(drain(&mut late).await.unwrap(), 70_000);
+}

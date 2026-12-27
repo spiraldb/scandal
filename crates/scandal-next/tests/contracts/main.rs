@@ -2,9 +2,10 @@
 use std::sync::{Arc, LazyLock};
 
 use scandal::FieldOrdinal;
+use scandal::compile::MembershipClause;
 use scandal::kernel::RowSet;
 use scandal::plan::Emit;
-use scandal_next::condition::{Advice, Zone, ZoneTable};
+use scandal_next::condition::{Advice, Membership, Zone, ZoneTable};
 use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Evidence, Plan};
 use scandal_next::scan::{Query, Wanted};
@@ -147,4 +148,37 @@ fn catalog_facts_do_not_describe_the_delete_flag() {
     let emit = Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap();
     let (rows, _) = run(Arc::new(plan), emit, Some(col("a")), Wanted::All);
     assert_eq!(rows, vec![vec![10i64.into()], vec![10i64.into()]]);
+}
+
+#[derive(Debug)]
+struct SevenAbsent;
+
+impl Membership for SevenAbsent {
+    fn excludes(&self, clause: &MembershipClause) -> bool {
+        clause.literals == [Scalar::from(7i64)]
+    }
+}
+
+#[test]
+fn file_bloom_can_exclude_all_groups_before_describing_them() {
+    let field = ints([0]).dtype().clone();
+    let schema = group(vec![ints([0]), ints([0])]).dtype().clone();
+    let table = ZoneTable::from_zones(
+        field,
+        [30].into(),
+        &[Zone::default()],
+        &mut ExecutionCtx::new(SESSION.clone()),
+    )
+    .unwrap()
+    .with_membership(SevenAbsent);
+    let bloom = Cell::ready(table);
+    let plan = Plan::groups(schema, [10, 30].into(), |_| panic!("visited an excluded group"))
+        .unwrap()
+        .with_evidence(Evidence::Membership(Arc::new(move |path| {
+            (path == [FieldOrdinal(1)]).then(|| bloom.clone())
+        })));
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
+    let filter = compare_with_mode(CompareOperator::Eq, CompareMode::TOTAL_ORDER, col("b"), lit(7i64));
+    let (rows, reads) = run(Arc::new(plan), emit, Some(filter), Wanted::All);
+    assert!(rows.is_empty() && reads.is_empty());
 }

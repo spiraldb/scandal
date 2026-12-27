@@ -190,9 +190,20 @@ impl Scheduler {
             return Some(credit);
         }
         let path = self.history.lock();
-        self.memory
-            .take(bytes, self.urgent(&path, op, i), &self.wake, || {
-                self.retry.push(park())
-            })
+        let head = self.urgent(&path, op, i);
+        let result = self.memory.take(bytes, head, &self.wake);
+        drop(path);
+        match result {
+            Ok(credit) => Some(credit),
+            Err(waiter) => {
+                self.retry.push(park());
+                waiter.park();
+                // A promotion can race publication independently of a refund.
+                if !head && self.urgent(&self.history.lock(), op, i) {
+                    self.retry();
+                }
+                None
+            }
+        }
     }
 }

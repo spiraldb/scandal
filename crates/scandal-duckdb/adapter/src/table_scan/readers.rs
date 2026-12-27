@@ -8,6 +8,7 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
 
+use parking_lot::RwLock;
 use scandal::sync::WaitQueue;
 use scandal_next::scan::{QueuedReader, ReaderQueue, Scan};
 use vortex::error::{VortexResult, vortex_err};
@@ -20,7 +21,7 @@ use crate::native_io::{NATIVE_IO_STATS, panic_message};
 /// DuckDB's executor for the async tasks of one scan.
 pub(super) struct AsyncPool {
     executor: NonNull<cpp::duckdb_vx_readers_>,
-    queue: ReaderQueue,
+    queue: RwLock<ReaderQueue>,
 }
 
 // SAFETY: DuckDB schedules tasks from any thread.
@@ -40,7 +41,7 @@ impl AsyncPool {
         Some((
             Self {
                 executor: NonNull::new(pool)?,
-                queue: ReaderQueue::default(),
+                queue: RwLock::default(),
             },
             usize::try_from(threads).unwrap_or(usize::MAX),
         ))
@@ -124,7 +125,8 @@ impl Reading {
     /// After a pipeline step or async completion. Only queued calls count against demand.
     pub fn keep_reading(self: &Arc<Self>) {
         let Some(pool) = &self.pool else { return };
-        for queued in pool.queue.fill(&self.scan) {
+        let queue = pool.queue.read();
+        for queued in queue.fill(&self.scan) {
             let task = Box::into_raw(Box::new(Reader(Arc::downgrade(self), queued)));
             let mut error = ptr::null_mut();
             // SAFETY: the pool is live, and DuckDB frees the task.
@@ -139,9 +141,13 @@ impl Reading {
     }
 
     /// No task runs or will run after it.
-    pub fn end(&self) {
-        // SAFETY: the pool is live. This is not one of its threads.
+    fn end(&self) {
         if let Some(pool) = &self.pool {
+            // Close demand, then wait for submissions that already took a
+            // batch. A landing inside CancelAndDrain must see an empty queue.
+            self.scan.cancel(vortex_err!("DuckDB stopped reading"));
+            drop(pool.queue.write());
+            // SAFETY: the pool is live. This is not one of its threads.
             unsafe { cpp::duckdb_vx_readers_end(pool.executor.as_ptr()) }
         }
     }
