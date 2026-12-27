@@ -1,5 +1,5 @@
 //! A planning cursor installs facts only for a claimed stretch or the
-//! neighbour sharing a test page. Delivery may slice the resulting array.
+//! neighbour sharing a test page.
 use super::*;
 use vortex_array::{
     IntoArray,
@@ -65,14 +65,14 @@ pub(super) fn selected(
     span: &Range<u64>,
     rows: &RowSet,
 ) -> VortexResult<ArrayRef> {
-    select(column, span, rows, |_| {})
+    select(column, span, rows, |_, _| {})
 }
 
-pub(super) fn select(
-    column: &Column,
+pub(super) fn select<'a>(
+    column: &'a Column,
     span: &Range<u64>,
     rows: &RowSet,
-    mut keep: impl FnMut(&[scheduler::Backing]),
+    mut keep: impl FnMut(&[scheduler::Backing], Option<&'a Decoded>),
 ) -> VortexResult<ArrayRef> {
     let mut parts = vec![];
     for i in covering(column, span) {
@@ -82,9 +82,10 @@ pub(super) fn select(
             continue;
         }
         let (under, array) = {
-            let value = page.get().unwrap().lock();
+            let slot = page.get().unwrap();
+            let value = slot.lock();
             let (rows, array, _, held, _) = value.as_ref().unwrap();
-            keep(held);
+            keep(held, (rows != &wanted).then_some(slot));
             (rows.clone(), array.clone())
         };
         if wanted == under {

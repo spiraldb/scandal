@@ -6,7 +6,7 @@ use vortex_array::{
     dtype::NativePType,
     match_each_native_ptype,
 };
-use vortex_array::{ArrayEq, EqMode};
+use vortex_array::{ArrayEq, EqMode, ExecutionCtx};
 use vortex_mask::Mask;
 
 impl File {
@@ -14,7 +14,7 @@ impl File {
     // fits, even if the preceding pages lost all their rows.
     fn spans(&self, live: &RowSet, batch: u64) -> Vec<Range<u64>> {
         let ranks = live.ranks();
-        let mut spans = Vec::new();
+        let mut spans = Vec::with_capacity(live.len().div_ceil(batch) as usize);
         let mut at = 0;
         while at < live.len() {
             let start = ranks.select(at).unwrap();
@@ -40,37 +40,28 @@ impl File {
 
     pub(super) fn pieces(&self, d: &Scheduler, index: usize, live: &RowSet) -> usize {
         let n = live.len();
-        let Some((_, out)) = &d.program.query.projection else {
-            return 1;
-        };
-        if n == 0 || d.program.fetch.is_some() || matches!(out, Output::Unnest(_)) {
-            return 1;
-        }
         let waiting = d.scan.stock();
-        let demand = d.workers.div_ceil(waiting + 1);
-        let available = if matches!(out, Output::Project(_)) {
-            let batch = if !d.ordered && !d.prefix && d.program.batch == usize::MAX as u64 {
-                n.div_ceil(demand as u64)
-            } else {
-                d.program.batch
-            };
-            if n <= batch {
-                return 1;
+        let mut slots = d.workers.div_ceil(waiting + 1);
+        match &d.program.query.projection.as_ref().unwrap().1 {
+            Output::Project(_) if d.program.fetch.is_none() => {
+                if d.ordered || d.prefix {
+                    slots = 1;
+                }
+                let batch = match d.program.batch {
+                    u64::MAX => n.div_ceil(slots as u64),
+                    batch => batch,
+                };
+                if n <= batch {
+                    return 1;
+                }
+                let spans = self.strip(index).spans.get_or_init(|| self.spans(live, batch));
+                slots = slots.min(spans.len());
             }
-            let spans = self
-                .strip(index)
-                .spans
-                .get_or_init(|| self.spans(live, batch));
-            if d.ordered || d.prefix {
-                return 1;
-            }
-            spans.len()
-        } else {
-            n as usize
-        };
+            Output::Aggregate { .. } => slots = slots.min(n as usize),
+            _ => return 1,
+        }
         // Without samples share the seats among waiting units. Afterwards
         // each handoff must also shorten the uncovered critical path.
-        let slots = demand.min(available);
         let (rate, saved, _) = d.program.rates.load().filter(Goal::Groups, 0);
         let Some(ns) = rate else { return slots };
         let work = n as f64 * ns;
@@ -91,149 +82,153 @@ impl File {
     ) -> VortexResult<bool> {
         let (program, cols, begin) = (&d.program, &self.cols, now());
         let live = self.strip(index).state.lock().0.clone();
-        if !live.is_empty() {
-            let (input, out) = program.query.projection.as_ref().unwrap();
-            let rows = if let Some(first) = program.fetch {
-                // A heap can be empty or loose. Grow what it gets by what it
-                // had, a share for each seat. The rest waits for its answer.
-                let had = program.rates.load().rows(Goal::Emit(0));
-                self.best(
-                    program,
-                    &live,
-                    first.max(had.div_ceil(d.workers as u64)).min(program.batch),
-                )?
-            } else if let Some(spans) = self.strip(index).spans.get() {
-                live.intersect(&RowSet::from_range(spans[i].clone()))
-            } else if count == 1 {
-                live
-            } else {
-                let cut = |k: usize| (k as u128 * live.len() as u128 / count as u128) as u64;
-                live.delivery_prefix(cut(i + 1), false)
-                    .difference(&live.delivery_prefix(cut(i), false))
-            };
-            let span = rows.bounds().unwrap();
-            let mut inputs = Vec::new();
-            let batch = input.build(rows.len() as usize, |col| {
-                planning::select(&cols[col], &span, &rows, |held| {
-                    if !matches!(out, Output::Aggregate { .. }) {
-                        inputs.extend_from_slice(held);
-                    }
-                })
-            })?;
-            // Fund the result once. No prefix may be visible if we have
-            // to discard this attempt and repeat the piece.
-            let op = (self.g, Goal::Reduce(index, count));
-
-            let mut ctx = program.ctx.clone();
-            let mut saved = 0;
-            match out {
-                Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
-                    // Reserve the batch when it first has rows. At the end a zero
-                    // sequence then proves that even undrained seats are empty.
-                    let (_, acc) = match &mut seat.0 {
-                        Some(state) => state,
-                        slot => slot.insert((
-                            d.sequence.fetch_add(1, Relaxed),
-                            AccumulatorSet::try_new(requests)?,
-                        )),
-                    };
-                    acc.accumulate_batch(&batch, &mut ctx)?;
-                    saved = rows.len();
-                    program.publish_extrema(acc);
+        let (input, out) = program.query.projection.as_ref().unwrap();
+        let rows = if let Some(first) = program.fetch {
+            // A heap can be empty or loose. Grow what it gets by what it
+            // had, a share for each seat. The rest waits for its answer.
+            let had = program.rates.load().rows(Goal::Emit(0));
+            self.best(
+                program,
+                &live,
+                first.max(had.div_ceil(d.workers as u64)).min(program.batch),
+            )?
+        } else if let Some(spans) = self.strip(index).spans.get() {
+            live.intersect(&RowSet::from_range(spans[i].clone()))
+        } else if count == 1 {
+            live
+        } else {
+            let cut = |k: usize| (k as u128 * live.len() as u128 / count as u128) as u64;
+            live.delivery_prefix(cut(i + 1), false)
+                .difference(&live.delivery_prefix(cut(i), false))
+        };
+        let span = rows.bounds().unwrap();
+        let mut inputs = Vec::new();
+        let mut shared = smallvec::SmallVec::<[&Decoded; 2]>::new();
+        let batch = input.build(rows.len() as usize, |col| {
+            planning::select(&cols[col], &span, &rows, |held, page| {
+                if !matches!(out, Output::Aggregate { .. }) {
+                    inputs.extend_from_slice(held);
+                    shared.extend(page);
                 }
-                Output::Aggregate { keys, requests, .. } => {
-                    let started = now();
-                    let array =
-                        eval_grouped_partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
-                    let elapsed = now().saturating_sub(started);
-                    let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
-                        return Ok(false);
-                    };
-                    d.records.group(array.len(), elapsed);
-                    saved = rows.len().saturating_sub(array.len() as u64);
-                    d.enqueue(self.base + span.start, RowSet::empty(), array, credit);
-                }
-                Output::Project(expr) => {
-                    let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
-                    let mut resume = Some(park);
-                    let array = crate::recipes::apply_with(&batch, expr, &mut ctx, &mut |child, ctx| {
-                        for col in &input.columns {
-                            let column = &cols[*col];
-                            for j in covering(column, &span) {
-                                let Some(page) = column.2[j].get() else {continue};
-                                let mut page = page.lock();
-                                let Some((_, source, _, held, values)) = page.as_mut() else {continue};
-                                if !child.depth_first_traversal().any(|a| source.depth_first_traversal().any(|b| a.array_eq(&b,EqMode::Ptr))) { continue; }
-                                if let Some(v) = values.iter().find(|v| v.matches(child)) {
-                                    inputs.extend_from_slice(held);
-                                    return Ok(v.clone());
-                                }
-                                let v = Evaluated::new(child, ctx)?;
-                                if resume.is_some() && let Some(paid) = d.output_credit(op, v.result(), held, || resume.take().unwrap()()) {
-                                    inputs.extend_from_slice(&paid);
-                                    held.extend(paid);
-                                    values.push(v.clone());
-                                }
-                                return Ok(v);
-                            }
+            })
+        })?;
+        // Fund the result once. No prefix may be visible if we have
+        // to discard this attempt and repeat the piece.
+        let op = (self.g, Goal::Reduce(index, count));
+        let mut ctx = program.ctx.clone();
+        let mut saved = 0;
+        match out {
+            Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
+                // Reserve the batch when it first has rows. At the end a zero
+                // sequence then proves that even undrained seats are empty.
+                let (_, acc) = match &mut seat.0 {
+                    Some(state) => state,
+                    slot => slot.insert((
+                        d.sequence.fetch_add(1, Relaxed),
+                        AccumulatorSet::try_new(requests)?,
+                    )),
+                };
+                acc.accumulate_batch(&batch, &mut ctx)?;
+                saved = rows.len();
+                program.publish_extrema(acc);
+            }
+            Output::Aggregate { keys, requests, .. } => {
+                let started = now();
+                let array =
+                    eval_grouped_partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
+                let elapsed = now().saturating_sub(started);
+                let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
+                    return Ok(false);
+                };
+                d.records.group(array.len(), elapsed);
+                saved = rows.len().saturating_sub(array.len() as u64);
+                d.enqueue(self.base + span.start, RowSet::empty(), array, credit);
+            }
+            Output::Project(expr) => {
+                let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
+                let mut resume = Some(park);
+                let mut values = |child: &ArrayRef, ctx: &mut ExecutionCtx| {
+                    // The page owns both the evaluated values and their credit.
+                    // A slice can remove a chunk wrapper around the same buffer.
+                    for page in &shared {
+                        let mut slot = page.lock();
+                        let (_, source, _, held, cache) = slot.as_mut().unwrap();
+                        if !child.depth_first_traversal().any(|a| {
+                            source.depth_first_traversal().any(|b| a.array_eq(&b, EqMode::Ptr))
+                        }) {
+                            continue;
                         }
-                        Evaluated::new(child, ctx)
-                    })?;
-                    let Some(park) = resume else { return Ok(false); };
-                    let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
-                        return Ok(false);
-                    };
-                    d.enqueue(
-                        self.base + span.start,
-                        rows.shifted_forward(self.base)?,
-                        array,
-                        credit,
-                    );
-                }
-                // The last row before a limit may put out more than is left of it.
-                Output::Unnest(expansion) => {
-                    if let Some(mut array) = expansion.unnest_decoded(
-                        batch,
-                        &RowSet::from_range(0..rows.len()),
-                        &mut ctx,
-                    )? {
-                        if d.prefix
-                            && self.base + self.strip(index).decision.rows.end
-                                == d.until.load(Acquire)
+                        if let Some(v) = cache.iter().find(|v| v.matches(child)) {
+                            inputs.extend_from_slice(held);
+                            return Ok(v.clone());
+                        }
+                        let v = Evaluated::new(child, ctx)?;
+                        if resume.is_some()
+                            && let Some(paid) = d.output_credit(op, v.result(), held, || resume.take().unwrap()())
                         {
-                            array =
-                                array.slice(0..array.len().min(d.tail.load(Acquire) as usize))?;
+                            inputs.extend_from_slice(&paid);
+                            held.extend(paid);
+                            cache.push(v.clone());
                         }
-                        let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
-                            return Ok(false);
-                        };
-                        for start in (0..array.len()).step_by(program.batch as usize) {
-                            d.enqueue(
-                                self.base + span.start,
-                                RowSet::empty(),
-                                array.slice(
-                                    start
-                                        ..array
-                                            .len()
-                                            .min(start.saturating_add(program.batch as usize)),
-                                )?,
-                                credit.clone(),
-                            );
-                        }
-                        if array.len() as u64 > program.batch {
-                            (d.notify)()
-                        }
+                        return Ok(v);
+                    }
+                    Evaluated::new(child, ctx)
+                };
+                let array = crate::recipes::apply_with(&batch, expr, &mut ctx, &mut values)?;
+                let Some(park) = resume else { return Ok(false) };
+                let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
+                    return Ok(false);
+                };
+                d.enqueue(
+                    self.base + span.start,
+                    rows.shifted_forward(self.base)?,
+                    array,
+                    credit,
+                );
+            }
+            // The last row before a limit may put out more than is left of it.
+            Output::Unnest(expansion) => {
+                if let Some(mut array) = expansion.unnest_decoded(
+                    batch,
+                    &RowSet::from_range(0..rows.len()),
+                    &mut ctx,
+                )? {
+                    if d.prefix
+                        && self.base + self.strip(index).decision.rows.end
+                            == d.until.load(Acquire)
+                    {
+                        array =
+                            array.slice(0..array.len().min(d.tail.load(Acquire) as usize))?;
+                    }
+                    let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
+                        return Ok(false);
+                    };
+                    for start in (0..array.len()).step_by(program.batch as usize) {
+                        d.enqueue(
+                            self.base + span.start,
+                            RowSet::empty(),
+                            array.slice(
+                                start
+                                    ..array
+                                        .len()
+                                        .min(start.saturating_add(program.batch as usize)),
+                            )?,
+                            credit.clone(),
+                        );
+                    }
+                    if array.len() as u64 > program.batch {
+                        (d.notify)()
                     }
                 }
             }
-            seat.2
-                .push((Goal::Groups, rows.len(), saved, now().saturating_sub(begin)));
-            if program.fetch.is_some() {
-                let mut state = self.strip(index).state.lock();
-                state.0 = state.0.difference(&rows);
-                *self.strip(index).ahead.lock() = None;
-                seat.2.push((Goal::Emit(0), rows.len(), 0, 0));
-            }
+        }
+        seat.2
+            .push((Goal::Groups, rows.len(), saved, now().saturating_sub(begin)));
+        if program.fetch.is_some() {
+            let mut state = self.strip(index).state.lock();
+            state.0 = state.0.difference(&rows);
+            *self.strip(index).ahead.lock() = None;
+            seat.2.push((Goal::Emit(0), rows.len(), 0, 0));
         }
         program.publish_samples(&mut seat.2);
         d.records.handoff(now().saturating_sub(begin));

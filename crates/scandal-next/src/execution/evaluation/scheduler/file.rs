@@ -6,6 +6,7 @@ pub(super) mod memory;
 use crate::ledger::Kind;
 use crate::plan::AnyCell;
 use pages::Arrived;
+use vortex_array::{IntoArray, arrays::RunEnd};
 #[path = "advice.rs"]
 mod advice;
 #[path = "decide.rs"]
@@ -625,6 +626,14 @@ impl File {
                     let made = {
                         let mut value = decoded.lock();
                         let (_, array, _, held, _) = value.as_mut().unwrap();
+                        // Slicing runs can evaluate the same boundary value twice.
+                        // Share the values and cut only the piecewise run indices.
+                        if let Some(runs) = array.as_opt::<RunEnd>()
+                            && col < self.known.len()
+                            && (n > program.batch || self.retained[col][i].load(Relaxed) > 1)
+                        {
+                            *array = runs.into_owned().to_dict(&mut program.ctx.clone())?.into_array();
+                        }
                         let Some((made, buffers)) =
                             memory::retain(credit, array, &[], &args, |n| {
                                 d.decode(op, i, n, || {

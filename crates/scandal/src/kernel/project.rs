@@ -2,19 +2,15 @@
 
 use vortex_array::arrays::scalar_fn::{AnyScalarFn, ScalarFnArrayExt};
 use vortex_array::arrays::{Dict, ListView, RunEnd, ScalarFn, ScalarFnArray, List, Struct, FixedSizeList};
-use vortex_array::{ArrayEq, EqMode};
 use vortex_array::matcher::Matcher;
 use vortex_array::expr::BoundExpression;
 use vortex_expr::ArrayExprExt;
-use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
+use vortex_array::{ArrayEq, ArrayRef, ArraySlots, Canonical, EqMode, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
 use vortex_functions::list_transform::ListTransform;
 
 pub(crate) fn contains_scalar_fn(arr: &ArrayRef) -> bool {
-    if arr.is::<AnyScalarFn>() {
-        return true;
-    }
-    arr.children_iter().any(contains_scalar_fn)
+    arr.is::<AnyScalarFn>() || arr.children_iter().any(contains_scalar_fn)
 }
 
 struct NonScalarFn;
@@ -22,12 +18,6 @@ struct NonScalarFn;
 impl Matcher for NonScalarFn {
     type Match<'a> = &'a ArrayRef;
 
-    #[inline]
-    fn matches(array: &ArrayRef) -> bool {
-        !array.is::<AnyScalarFn>()
-    }
-
-    #[inline]
     fn try_match(array: &ArrayRef) -> Option<Self::Match<'_>> {
         (!array.is::<AnyScalarFn>()).then_some(array)
     }
@@ -63,11 +53,7 @@ pub fn execute_with(
     values: &mut dyn FnMut(&ArrayRef, &mut ExecutionCtx) -> VortexResult<Evaluated>,
 ) -> VortexResult<ArrayRef> {
     let arr = if arr.is::<AnyScalarFn>() {
-        // When `ListTransform` wraps a child `ScalarFn` (e.g. `GetItem("lineitem_data", batch)`),
-        // evaluate that child to a non-`ScalarFn` array first so `ListTransform::execute` sees
-        // `ListArray` directly (`try_downcast::<List>()` == `Ok`) instead of falling back to
-        // `execute::<ListViewArray>()`, and stop execution at `NonScalarFn` rather than `Columnar`
-        // (`AnyCanonical`) so `ListArray` is not eagerly converted into `ListViewArray`.
+        // Give ListTransform the actual list before it chooses its layout.
         let stepped = if let Some(sf) = arr.as_opt::<ScalarFn>()
             && sf.scalar_fn().is::<ListTransform>()
             && sf.child_count() == 1
@@ -90,9 +76,9 @@ pub fn execute_with(
     if !encoded && !arr.is::<Struct>() && !arr.is::<List>() && !arr.is::<FixedSizeList>() {
         return Ok(arr.execute::<Canonical>(ctx)?.into_array());
     }
-    let mut slots = arr.slots().to_vec();
+    let mut slots: ArraySlots = arr.slots().iter().cloned().collect();
     for child in slots.iter_mut().flatten().filter(|c| contains_scalar_fn(c)) {
-        *child = if encoded {
+        *child = if encoded && child.is::<AnyScalarFn>() {
             let result = values(child, ctx)?;
             vortex_error::vortex_ensure!(result.matches(child), "wrong encoded child");
             result.1
@@ -102,7 +88,7 @@ pub fn execute_with(
     }
     // SAFETY: resolving delayed scalar functions preserves each slot's
     // logical values, length, type and presence, hence the parent statistics.
-    unsafe { arr.with_slots(slots.into()) }
+    unsafe { arr.with_slots(slots) }
 }
 
 pub(crate) fn expr_contains_row_idx(expr: &BoundExpression) -> bool {

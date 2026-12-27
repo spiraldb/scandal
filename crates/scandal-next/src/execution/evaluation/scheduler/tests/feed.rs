@@ -1,8 +1,12 @@
-use vortex_array::arrays::{Dict, Struct, dict::DictArraySlotsExt, struct_::StructArrayExt};
 use super::*;
 use crate::condition::ZONE_TRIALS;
 use crate::plan::{Cell, Evidence};
 use crate::scan::LinkEstimate;
+use vortex_array::arrays::{Dict, DictArray, ListView, ListViewArray, RunEnd, Struct,
+    dict::DictArraySlotsExt, listview::ListViewArraySlotsExt, struct_::StructArrayExt};
+use vortex_array::validity::Validity;
+use vortex_expr::{Lambda, var};
+use vortex_functions::expr::list_transform;
 
 #[test]
 fn only_taken_reads_and_retained_values_cost_memory() {
@@ -562,32 +566,43 @@ fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
     }
 }
 
+
 #[test]
-fn projection_shares_cast_dictionary_values() {
-    let codes = ints((0..4096).map(|i| i%256), &[4096], 0);
-    let entries = ints(0..256, &[256], 9000);
-    let plan = table(vec![Arc::new(ColumnPlan::dict(codes,entries).unwrap())]);
-    let cast = vortex_expr::cast(vortex_expr::col("a"), DType::Primitive(PType::F64, NonNullable));
-    let expr = vortex_expr::pack([("v",cast)], NonNullable);
-    let query = Query { rows:None, ordered:false, filter:None, wanted:Wanted::All, emit:Emit::Project(expr.bind(plan.dtype()).unwrap()) };
-    let config = Config { workers:8, batch_rows:512, objects: vec![Object { name: vec![1], revision: vec![] }], ..Config::new(scandal::session::new_scan_session()) };
-    let scan = scan::Scan::open(plan,query,config).unwrap();
-    let mut worker=scan.worker();
-    let mut values=vec![];
-    loop {
-        match advance(&mut worker).unwrap() {
-            Progress::Output(batch) => {
-                let field = batch.array.as_opt::<Struct>().unwrap().unmasked_field(0).clone();
-                values.push(field.as_opt::<Dict>().unwrap().values().clone());
-            }
-            Progress::Idle => for read in reads(&scan) {
-                let len = read.span().len;
-                read.complete(2, Ok(vec![0;len as usize].into()));
-            },
-            Progress::Done => break,
-            _ => unreachable!()
+fn projection_shares_encoded_values() {
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let entries = PrimitiveArray::from_iter(0..256i64).into_array();
+    let codes = PrimitiveArray::from_iter((0..4096u32).map(|i| i % 256)).into_array();
+    let ends = PrimitiveArray::from_iter((1..=256u32).map(|i| i * 16)).into_array();
+    let dtype = DType::Primitive(PType::F64, NonNullable);
+    let cast = vortex_expr::cast(vortex_expr::col("a"), dtype.clone());
+    let list = list_transform(vortex_expr::col("a"),
+        Lambda::new(["x"], vortex_expr::cast(var("x"), dtype)).unwrap());
+    let sizes = PrimitiveArray::from_iter([1u32; 4096]).into_array();
+    for (array, expr) in [
+        (DictArray::try_new(codes.clone(), entries.clone()).unwrap().into_array(), cast.clone()),
+        (RunEnd::try_new(ends, entries.clone(), &mut ctx).unwrap().into_array(), cast),
+        (ListViewArray::try_new(entries, codes, sizes, Validity::NonNullable, &mut ctx).unwrap().into_array(), list),
+    ] {
+        let plan = table(vec![ColumnPlan::resident(array)]);
+        let expr = vortex_expr::pack([("v", expr)], NonNullable);
+        let query = Query {
+            rows: None, ordered: false, filter: None, wanted: Wanted::All,
+            emit: Emit::Project(expr.bind(plan.dtype()).unwrap()),
+        };
+        let config = Config {
+            workers: 8, batch_rows: 512,
+            ..Config::new(scandal::session::new_scan_session())
+        };
+        let scan = scan::Scan::open(plan, query, config).unwrap();
+        let mut worker = scan.worker();
+        let mut values = vec![];
+        while let Progress::Output(batch) = advance(&mut worker).unwrap() {
+            let field = batch.array.as_opt::<Struct>().unwrap().unmasked_field(0).clone();
+            let child = field.as_opt::<ListView>().map_or(field.clone(), |v| v.elements().clone());
+            values.push(child.as_opt::<Dict>().map_or(child.clone(), |d| d.values().clone()));
         }
+        assert_eq!(values.len(), 8);
+        assert_eq!(values[0].len(), 256);
+        assert!(values.iter().all(|v| ArrayRef::ptr_eq(v, &values[0])));
     }
-    assert_eq!(values.len(),8);
-    assert!(values.iter().all(|v| ArrayRef::ptr_eq(v,&values[0])));
 }
