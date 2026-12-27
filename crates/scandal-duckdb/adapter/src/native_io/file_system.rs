@@ -209,14 +209,14 @@ impl DuckDbFileSystem {
         validate: Option<&str>,
     ) -> VortexResult<Option<(ObjectRevision, u64)>> {
         let file = match validate {
-            Some(path) => FsFile::open(self.client_context.0, path)?,
+            Some(path) => FsFile::open_path(self.client_context.0, path)?,
             None => match self.take_idle_exclusive(id) {
                 Some(opened) => opened,
                 None => return Ok(None),
             },
         };
         let version = file
-            .version()?
+            .revision()?
             .map(|revision| file.size().map(|len| (revision, len)))
             .transpose()?;
         self.give_back_exclusive(id, file);
@@ -248,7 +248,7 @@ impl DuckDbFileSystem {
             )));
         }
         if let Some(file) = self.take_idle_exclusive(id) {
-            if let Some(revision) = file.version()? {
+            if let Some(revision) = file.revision()? {
                 let size = file.size()?;
                 self.give_back_exclusive(id, file);
                 return Ok(Some(SnapshotReader::Version(
@@ -301,7 +301,7 @@ impl DuckDbFileSystem {
         let Some(path) = validate else {
             return Ok(None);
         };
-        let opened = FsFile::open(self.client_context.0, path)?;
+        let opened = FsFile::open_path(self.client_context.0, path)?;
         match SharedLocalFsFile::try_from_fs_file(opened) {
             Ok(shared) => {
                 let handle = self.insert_local_shared(id, shared);
@@ -334,7 +334,7 @@ impl DuckDbFileSystem {
         read: ByteRead,
     ) -> VortexResult<PhysicalReadResult> {
         // Keep initialized storage for third-party filesystems, which return no byte count.
-        let result = file.read(&self.session, read);
+        let result = file.read_bytes(&self.session, read);
         if result.is_ok() {
             self.give_back_exclusive(object_id, file);
         }
@@ -375,17 +375,17 @@ impl DuckDbFileSystem {
             return self.read_exclusive(object_id, file, read);
         }
 
-        let opened = FsFile::open(self.client_context.0, &identity.location)?;
+        let opened = FsFile::open_path(self.client_context.0, &identity.location)?;
         if let Some((expected_identity, revision, size)) = expected
             && identity == expected_identity
-            && (opened.version()?.as_ref() != Some(revision) || opened.size()? != size)
+            && (opened.revision()?.as_ref() != Some(revision) || opened.size()? != size)
         {
             vortex_bail!("object changed since DuckDB bound its statistics: {}", identity.location);
         }
         if let Some(footers) = self.footers.get() {
             let version = if is_remote_path(&identity.location) {
                 opened
-                    .version()?
+                    .revision()?
                     .map(|rev| opened.size().map(|len| FooterVersion::Remote(rev, len)))
                     .transpose()?
             } else {
@@ -446,7 +446,7 @@ pub(crate) struct Snapshot(FooterVersion, Option<(i64, i64)>);
 
 impl Snapshot {
     pub(crate) fn open(context: &ClientContextPtr, path: &str) -> VortexResult<(FsFile, Self)> {
-        let file = FsFile::open(context.0, path)?;
+        let file = FsFile::open_path(context.0, path)?;
         let snapshot = Self::observe(&file, path)?;
         #[cfg(unix)]
         if let FooterVersion::Local(meta) = &snapshot.0 {
@@ -460,7 +460,7 @@ impl Snapshot {
 
     pub(crate) fn observe(file: &FsFile, path: &str) -> VortexResult<Self> {
         if !file.is_local_parallel_safe() {
-            let version = file.version()?.ok_or_else(|| vortex_err!("no stable version for {path}"))?;
+            let version = file.revision()?.ok_or_else(|| vortex_err!("no stable version for {path}"))?;
             return Ok(Self(FooterVersion::Remote(version, file.size()?), None));
         }
         #[cfg(unix)]
@@ -559,7 +559,7 @@ impl FsFile {
         if self.is_local_parallel_safe() {
             self.local_read(allocator, read)
         } else {
-            self.read(session, read)
+            self.read_bytes(session, read)
         }
     }
 
@@ -615,7 +615,7 @@ pub(crate) struct FsFile(cpp::duckdb_vx_fs_file);
 unsafe impl Send for FsFile {}
 
 impl FsFile {
-    fn read(&self, session: &VortexSession, read: ByteRead) -> VortexResult<PhysicalReadResult> {
+    fn read_bytes(&self, session: &VortexSession, read: ByteRead) -> VortexResult<PhysicalReadResult> {
         read_with(
             session,
             read,
@@ -625,7 +625,7 @@ impl FsFile {
         )
     }
 
-    fn open(client_context: cpp::duckdb_client_context, location: &str) -> VortexResult<Self> {
+    fn open_path(client_context: cpp::duckdb_client_context, location: &str) -> VortexResult<Self> {
         let mut error: cpp::duckdb_vx_error = ptr::null_mut();
         let file = unsafe {
             cpp::duckdb_vx_fs_open(
@@ -677,7 +677,7 @@ impl FsFile {
         }))
     }
 
-    fn version(&self) -> VortexResult<Option<ObjectRevision>> {
+    fn revision(&self) -> VortexResult<Option<ObjectRevision>> {
         let mut error = ptr::null_mut();
         let mut tag = ptr::null();
         let mut len = 0;

@@ -103,7 +103,7 @@ impl Bound {
             allocator: DuckDbAllocator::for_read(session.allocator()),
         };
         file.fetch(Span { object: 0, offset: 0, len: 0 }, &mut reader)?;
-        let snapshot = files.list.version(0).unwrap();
+        let snapshot = files.snapshot(0)?;
         let mut miss = None;
         let mut hit = None;
         if let (Some(cache), Some(query)) = (cache, current)
@@ -290,6 +290,10 @@ struct Files {
 }
 
 impl Files {
+    fn snapshot(&self, index: usize) -> VortexResult<&Snapshot> {
+        self.list.version(index).ok_or_else(|| vortex_err!("no version after opening object {index}"))
+    }
+
     fn footer(&self, context: &ClientContextPtr, index: u32, len: u64) -> VortexResult<Cell<Arc<Plan>>> {
         let path = &self.list.locations[index as usize];
         let input = BindInput {
@@ -336,14 +340,15 @@ impl File {
         let result = self.fetch(span, reader)?;
         if span.len == 0 {
             let i = span.object as usize;
-            let cell = self.files.footer(&self.context, span.object, self.files.list.version(i).unwrap().len())?;
+            let cell = self.files.footer(&self.context, span.object, self.files.snapshot(i)?.len())?;
             self.files.footers[i].get_or_init(|| cell);
         }
         Ok(result)
     }
 
     fn fetch(&self, span: Span, reader: &mut Reader<FsFile>) -> VortexResult<ByteBuffer> {
-        Ok(reader.read(&self.files.list, self, span, true)?.expect("blocking read"))
+        reader.read(&self.files.list, self, span, true)?
+            .ok_or_else(|| vortex_err!("DuckDB declined a blocking read"))
     }
 }
 
