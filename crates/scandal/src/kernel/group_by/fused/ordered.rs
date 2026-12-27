@@ -64,7 +64,7 @@ pub(in crate::kernel::group_by) fn ordered_sum(
                     for &code in &codes[start..end] {
                         sum += column
                             .values
-                            .get(usize::try_from(code)?)
+                            .get(usize::try_from(i128::from(code))?)
                             .ok_or_else(|| vortex_err!("dictionary code outside values"))?;
                     }
                     sums.push(sum);

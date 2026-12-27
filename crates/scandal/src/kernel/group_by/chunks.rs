@@ -141,8 +141,8 @@ pub(super) fn representatives(
         match_each_integer_ptype!(prim.ptype(), |T| {
             let input = prim.as_slice::<T>();
             for &row in &rows[..count] {
-                let code = input[row as usize - base] as u64;
-                if code >= u64::from(width) {
+                let code = i128::from(input[row as usize - base]);
+                if !(0..i128::from(width)).contains(&code) {
                     return Ok(None);
                 }
                 codes.push(offset + code as u32);

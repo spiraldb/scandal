@@ -261,7 +261,7 @@ pub(super) fn string_slots(
                     let digit = if !mask.all_true() && !mask.value(i) {
                         width
                     } else {
-                        let Some(d) = usize::try_from(v).ok() else {
+                        let Some(d) = usize::try_from(i128::from(v)).ok() else {
                             return Ok(None);
                         };
                         if d >= width {
