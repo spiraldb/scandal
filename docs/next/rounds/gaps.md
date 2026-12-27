@@ -28,3 +28,5 @@ In lattice::cursor::tests::generated_cases, turning the first null list flag tru
 DuckDB seed 94 exposed catalog evidence applied to the synthetic delete flag. The two schemas both number their first field zero. Simulator seeds 327, 1206, 1515 exposed struct validity dictionaries treated as struct values. Seeds 505 and 1990 needed notification when settlement admitted work without completing a turn.
 
 Both simulator drivers passed 2,000 cursor seeds. The threaded host reserves active seats before making unused handles. scan/host.rs:344,434 gives an unused handle a seat, unlike Present. **Needed** either document that all live handles count or reserve seats lazily where the host needs only stepping. The separate control accounting test still exercises Present-only counters, memory, loans and metadata retention.
+
+DuckDB seed 1693 requested five shared 16 KiB metadata blocks twice. A continuation now names the registered cell when available. The replay read 238,600,192 bytes, none twice.

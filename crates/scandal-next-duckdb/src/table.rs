@@ -80,7 +80,7 @@ impl Table {
             let store = table.store.overlay(&[]);
             Ok(match read(&store, &mut inputs, || parse(&table, &store)) {
                 Ok((value, weight)) => Step::Ready(value, weight),
-                Err(MetaReadError::NeedBlock(id)) => Step::More(vec![Buffer::Read(table.blocks.span(id)?)]),
+                Err(MetaReadError::NeedBlock(id)) => Step::More(vec![table.blocks.continuation(id)?]),
                 Err(MetaReadError::Corrupt(error)) => return Err(error),
             })
         }))

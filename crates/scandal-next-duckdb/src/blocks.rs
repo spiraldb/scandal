@@ -1,4 +1,4 @@
-//! A shared block is declared once. A continuation discovered while parsing can only name bytes.
+//! A shared block keeps its identity even when a metadata continuation discovers it.
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -31,6 +31,13 @@ impl Blocks {
     }
 
     pub fn weight(&self) -> usize { self.shared.len() * 256 }
+
+    pub fn continuation(&self, id: i64) -> VortexResult<Buffer<Cell<ByteBuffer>>> {
+        match self.shared.get(&id) {
+            Some(block) => Ok(Buffer::Shared(block.clone())),
+            None => Ok(Buffer::Read(self.span(id)?)),
+        }
+    }
 
     pub fn span(&self, id: i64) -> VortexResult<Span> {
         span(self.object, &self.store, id)
