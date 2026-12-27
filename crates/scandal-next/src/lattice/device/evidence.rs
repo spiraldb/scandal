@@ -148,7 +148,7 @@ impl File {
 impl File {
     /// Compare proofs independently of the order of exact tests. A map
     /// can spare every input of its test, including other columns.
-    pub(super) fn proof(&self,d:&Device,state:&Facts) -> Option<(ConditionId,usize)> {
+    pub(super) fn proof(&self,d:&Device,state:&Facts) -> Option<usize> {
         let lattice = &d.lattice;
         let book = lattice.rates.load();
         let wait = d.wait_bytes() as f64;
@@ -165,6 +165,11 @@ impl File {
                 if installed.load(Acquire) { return None }
                 if !test.input.columns.contains(col) || *kind==Kind::Membership && test.membership().is_none()
                     || !needed.overlaps_range(range.clone()) { return None }
+                // One trial per kind. Stretches under the same map
+                // share its answer even before the request goes out.
+                if table.buyer.get().is_some() {
+                    return Some((id,index,f64::INFINITY,false))
+                }
                 let path = &lattice.query.columns[*col].path;
                 let rate = book.return_on(goal,generation,path,*kind);
                 let cost = Inputs::unread(args);
@@ -199,13 +204,15 @@ impl File {
             });
             if !won { return None }
         }
-        Some((id,index))
+        self.cold[index].buyer.get_or_init(||id);
+        Some(index)
     }
 
     pub(super) fn apply_proof(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize) -> VortexResult<()> {
         let strip = self.strip(i);
-        let (id,index) = strip.trial.lock().take().unwrap();
-        let Table { range,col,kind,cell,args,installed } = &self.cold[index];
+        let index = strip.trial.lock().take().unwrap();
+        let Table { range,col,kind,cell,args,buyer,installed } = &self.cold[index];
+        let id = *buyer.get().unwrap();
         let lattice = &d.lattice;
         let path = &lattice.query.columns[*col].path;
         let generation = lattice.query.conditions.get(id).generation();
@@ -214,29 +221,41 @@ impl File {
         if !installed.load(Acquire) {
             let mut tables = self.tables.lock();
             if !installed.load(Relaxed) {
+                // Learn once over the scope the map answers. Its buyer's
+                // stretch alone may see none of the pages it rules out.
+                let previous = self.proofs.load();
+                let tests = &previous.as_ref().unwrap().1;
+                let mut before = RowSet::from_range(range.clone());
+                if let Some(rows) = &self.selected { before = before.intersect(rows) }
+                for (_,_,reject) in tests { before = before.difference(reject) }
+                before = before.difference(&tests[id.0 as usize].1);
                 let read = |s|io::bytes(args,s);
                 let at = Arrived::new(&read,&lattice.ctx,&self.scope);
+                let mut decided = 0;
                 if let Some(table) = lattice.table(cell,&at) {
                     tables.push((range.clone(),vec![(*col,table)]));
-                    self.proofs.store(Some(Arc::new((d.proof_version(),lattice.judge(&tables)?))));
+                    let version = d.proof_version();
+                    let next = lattice.judge(&tables)?;
+                    let (_,accept,reject) = &next[id.0 as usize];
+                    decided = before.len()-before.difference(reject).difference(accept).len();
+                    self.proofs.store(Some(Arc::new((version,next))));
                 }
                 installed.store(true,Release);
+                drop(tables);
+                lattice.rates.rcu(|old| {
+                    let mut book = Book::clone(old);
+                    book.observed((Goal::Test(id),generation),path,*kind,before.len(),decided);
+                    Arc::new(book)
+                });
             }
         }
         let mut state = strip.state.lock();
-        let before = state.0.intersect(&RowSet::from_range(range.clone()));
         let facts = self.proofs.load();
         let tests = &facts.as_ref().unwrap().1;
-        let (_,accept,reject) = &tests[id.0 as usize];
-        let decided = before.len()-before.difference(reject).difference(accept).len();
         for (_,_,reject) in tests { state.0 = state.0.difference(reject) }
-        if state.0.difference(accept).is_empty() { state.1.retain(|&other|other!=id) }
+        let (live,pending,..) = &mut *state;
+        pending.retain(|id| !live.difference(&tests[id.0 as usize].1).is_empty());
         drop(state);
-        lattice.rates.rcu(|old| {
-            let mut book = Book::clone(old);
-            book.observed((Goal::Test(id),generation),path,*kind,before.len(),decided);
-            Arc::new(book)
-        });
         self.choose(d,push,fields,Goal::Entries,i,None)?;
         Ok(())
     }

@@ -40,8 +40,8 @@ impl File {
             // need the next read. Price it before offering even the keys
             // of a moving bound. A resident test gets the first chance.
             if !self.cold.is_empty() && bytes(&state.1[best])>0.
-                && let Some((id,index)) = self.proof(d,&state) {
-                *self.strip(i).trial.lock() = Some((id,index));
+                && let Some(index) = self.proof(d,&state) {
+                *self.strip(i).trial.lock() = Some(index);
                 fields.push(Want::Proof(i,index));
                 return Ok(())
             }

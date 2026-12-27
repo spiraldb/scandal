@@ -88,6 +88,45 @@ fn a_map_for_the_second_test_saves_both_inputs() {
     assert_eq!(answer.bytes, 2 + 4 + 4);
 }
 
+// Four data pages followed by the minimum of the last three.
+fn mapped_tail(base: u64) -> Arc<Plan> {
+    let dtype = ints([0]).dtype().clone();
+    let pages = [0, 4, 8, 12].map(|offset| Arc::new(Plan::array(4, dtype.clone(),
+        Span { object: 0, offset: base + offset, len: 4 }, |bytes| {
+            Ok(PrimitiveArray::from_iter(bytes.iter().copied().map(i64::from)).into_array())
+        })));
+    let map = Cell::read(Span { object: 0, offset: base + 16, len: 1 }, move |bytes| {
+        let zones = [Zone::default(), Zone { min: Some(i64::from(bytes[0]).into()), ..Default::default() }];
+        let table = ZoneTable::from_zones(dtype.clone(), [4, 16].into(), &zones, &mut ExecutionCtx::new(SESSION.clone()))?;
+        Ok(Step::Ready(table, 0))
+    });
+    let column = ColumnPlan::concat(pages[0].dtype().clone(), pages.into()).unwrap();
+    group(vec![Arc::new(column.with_evidence(Evidence::zones(map)))])
+}
+
+#[test]
+fn the_first_page_survives_but_the_map_pays_for_the_next_file_too() {
+    let first = mapped_tail(0);
+    let plan = Arc::new(Plan::concat(first.dtype().clone(), vec![first, mapped_tail(17)]).unwrap());
+    let query = Query {
+        rows: None, ordered: true, filter: Some(lt("a", 4).bind(plan.dtype()).unwrap()),
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let setup = image::Setup {
+        sources: image::one(b"files"),
+        link: Some(LinkEstimate { latency_ns: 0, ..LinkEstimate::LOCAL_DISK }),
+        ..Default::default()
+    };
+    let files: Vec<u8> = (0..16).chain([4]).cycle().take(34).collect();
+    let answer = image::scan(plan, query, &SESSION, setup, |_, r| {
+        Ok(ByteBuffer::copy_from(&files[r.start as usize..r.end as usize]))
+    }).unwrap();
+    let rows = answer.batches.iter().flat_map(|b| b.positions()).collect::<Vec<_>>();
+    assert_eq!(rows, [0, 1, 2, 3, 16, 17, 18, 19]);
+    assert_eq!(answer.bytes, 2 * (4 + 1));
+}
+
 /// The bound did not exist when the file was described. Its first
 /// handoff makes the second page provably useless.
 #[test]
@@ -97,17 +136,7 @@ fn a_late_bound_can_still_buy_the_map() {
     let published = bound.clone();
     let expr = dynamic(CompareOperator::Lt, move || published.load(Relaxed).then(|| 4i64.into()),
         dtype.clone(), true, col("a"));
-    let pages = [0, 4, 8, 12].map(|offset| Arc::new(Plan::array(4, dtype.clone(),
-        Span { object: 0, offset, len: 4 }, |bytes| {
-            Ok(PrimitiveArray::from_iter(bytes.iter().copied().map(i64::from)).into_array())
-        })));
-    let map = Cell::read(Span { object: 0, offset: 16, len: 1 }, move |bytes| {
-        let zones = [Zone::default(), Zone { min: Some(i64::from(bytes[0]).into()), ..Default::default() }];
-        let table = ZoneTable::from_zones(dtype.clone(), [4, 16].into(), &zones, &mut ExecutionCtx::new(SESSION.clone()))?;
-        Ok(Step::Ready(table, 0))
-    });
-    let column = ColumnPlan::concat(pages[0].dtype().clone(), pages.into()).unwrap();
-    let plan = group(vec![Arc::new(column.with_evidence(Evidence::zones(map)))]);
+    let plan = mapped_tail(0);
     let query = Query {
         rows: None, ordered: false, filter: None,
         wanted: Wanted::Candidates(vec![Advice::new(expr.bind(plan.dtype()).unwrap()).unwrap()]),

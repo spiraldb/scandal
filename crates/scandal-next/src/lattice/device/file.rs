@@ -13,7 +13,7 @@ pub(super) use evidence::Inputs;
 
 struct Table {
     range:Range<u64>, col:usize, kind:Kind, cell:Arc<dyn AnyCell>, args:Args,
-    installed:AtomicBool,
+    buyer:OnceLock<ConditionId>, installed:AtomicBool,
 }
 
 pub(super) struct File {
@@ -26,7 +26,7 @@ pub(super) struct File {
 }
 pub(crate) struct Strip {
     decision:Decision, state:Mutex<Facts>,
-    trial:Mutex<Option<(ConditionId,usize)>>,
+    trial:Mutex<Option<usize>>,
     missing:AtomicUsize, left:AtomicUsize,
     deferred:Mutex<Vec<(usize,Range<usize>)>>, grant:Mutex<Option<(Grant,Option<bool>)>>,
     mark:Arc<AtomicU64>, gate:AtomicUsize,
@@ -128,7 +128,7 @@ impl Device {
             let mut spans = vec![];
             pages::needs(cell.inputs(),&scope,&mut spans,&mut vec![]);
             let inputs = scope.keyed(spans).0;
-            Table { range,col:i,kind,cell,args:inputs,installed:AtomicBool::new(false) }
+            Table { range,col:i,kind,cell,args:inputs,buyer:OnceLock::new(),installed:AtomicBool::new(false) }
         }).collect();
         let proofs = ArcSwapOption::from(Some(Arc::new((self.proof_version(),lattice.judge(&tables)?))));
         let strips:planning::Layout = strips.into_iter().map(|r|(r,OnceLock::new())).collect();
