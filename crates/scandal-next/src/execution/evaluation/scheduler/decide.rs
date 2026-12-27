@@ -84,12 +84,14 @@ impl File {
                 }
             }
             state.1.remove(best);
-            let needed = state
-                .0
-                .difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
-            drop(state);
-            let columns = &program.query.conditions.get(id).input.columns;
-            return self.require(d, push, fields, i, Goal::Test(id), columns, &needed);
+            let test = program.query.conditions.get(id);
+            // Ranking is itself the last exact key test. Buying the keys
+            // twice also conceals the last round of reads from overlap.
+            if d.top.is_none() || !test.is_advice() || !state.1.is_empty() {
+                let needed = state.0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
+                drop(state);
+                return self.require(d, push, fields, i, Goal::Test(id), &test.input.columns, &needed);
+            }
         }
         if let Some(top) = &d.top {
             top.requesting.fetch_sub(1, AcqRel);

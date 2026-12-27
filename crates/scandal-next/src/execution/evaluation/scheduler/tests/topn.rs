@@ -346,3 +346,59 @@ fn payload_bytes_follow_the_final_rows_even_on_improving_keys() {
         }
     }
 }
+
+#[test]
+fn idle_link_overlaps_the_last_key_and_eviction_cancels_an_unpulled_page() {
+    for pull in [false, true] {
+        let plan = table(vec![
+            ints([4, 3, 2, 1], &[1, 2, 3, 4], 0),
+            ints(0..4, &[1, 2, 3, 4], 100),
+        ]);
+        let query = Query {
+            rows: None, ordered: false, filter: None,
+            wanted: top(plan.dtype(), "a", false, 1),
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
+        };
+        let scan = scan::Scan::open(plan, query, Config {
+            workers: 2, reads: 2, objects: vec![Object { name: vec![1], revision: vec![] }],
+            ..Config::new(scandal::session::new_scan_session())
+        }).unwrap();
+        let mut worker = scan.worker();
+        let mut last = None;
+        let mut overlap = false;
+        let mut output = vec![];
+        let mut payload = vec![];
+        for _ in 0..1000 {
+            match worker.step(|| 0).unwrap() {
+                Progress::Idle => {
+                    if let Some(job) = last.take() {
+                        assert_eq!(scan.more_reads(), 1);
+                        overlap = true;
+                        if pull {
+                            let read = scan.next_read(0).unwrap();
+                            payload.push(read.span().offset);
+                            read.complete(0, Ok(vec![0].into()));
+                        }
+                        scan::Read::complete(job, 0, Ok(vec![0].into()));
+                        continue;
+                    }
+                }
+                Progress::Output(batch) => output.extend(batch.positions()),
+                Progress::Done => break,
+                _ => {}
+            }
+            if overlap && !pull && scan.stats().needs_withdrawn == 0 { continue }
+            for read in reads(&scan) {
+                match read.span().offset {
+                    6 => { last = Some(read); continue }
+                    p @ 100.. => payload.push(p),
+                    _ => {}
+                }
+                read.complete(0, Ok(vec![0].into()));
+            }
+        }
+        assert!(overlap);
+        assert_eq!(output, [3]);
+        assert_eq!(payload, if pull { vec![104, 106] } else { vec![106] });
+    }
+}
