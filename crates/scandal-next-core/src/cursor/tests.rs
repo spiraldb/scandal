@@ -75,6 +75,39 @@ mod models {
     }
 
     #[test]
+    fn loom_a_refund_racing_the_other_heads_request() {
+        check(|| {
+            let bank = Memory::new(1);
+            let first:Arc<dyn Fn()+Send+Sync> = Arc::new(||{});
+            let charge = bank.take(2,true,&first,||unreachable!()).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = calls.clone();
+            let second:Arc<dyn Fn()+Send+Sync> = Arc::new(move || { called.fetch_add(1,Relaxed); });
+            let t = thread::spawn(move ||drop(charge));
+            let got = bank.take(2,true,&second,||{});
+            t.join().unwrap();
+            assert_eq!(usize::from(got.is_some())+calls.load(Relaxed),1);
+            assert_eq!(bank.peak(),2);
+        })
+    }
+
+    #[test]
+    fn loom_an_ordinary_refund_cannot_miss_a_new_waiter() {
+        check(|| {
+            let bank = Memory::new(1);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = calls.clone();
+            let owner:Arc<dyn Fn()+Send+Sync> = Arc::new(move || { called.fetch_add(1,Relaxed); });
+            let charge = bank.take(1,false,&owner,||unreachable!()).unwrap();
+            let t = thread::spawn(move ||drop(charge));
+            let got = bank.take(1,false,&owner,||{});
+            t.join().unwrap();
+            assert_eq!(usize::from(got.is_some())+calls.load(Relaxed),1);
+            assert_eq!(bank.peak(),1);
+        })
+    }
+
+    #[test]
     fn loom_last_cover() {
         check(|| {
             let pages:Arc<[_]> = Arc::from([Arc::from([Slot::<()>::new(5..12)])]);
@@ -96,7 +129,7 @@ mod models {
         check(|| {
             let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![()], |_| {}, 0,0..1,1,1));
             let mut worker = scan.seat().unwrap();
-            let input: Input<Arc<[u8]>> = Arc::new(Slot::new(0..1));
+            let input: Input<Arc<[u8]>,i32> = Arc::new(Slot::new(0..1));
             let target = input.clone();
             let n = Arc::new(AtomicUsize::new(0));
             let seen = n.clone();
@@ -326,7 +359,7 @@ fn missing_rows_and_failed_take_are_terminal() {
 fn abandoned_delivery_refunds_the_memory() {
     let bank = Memory::new(100);
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _refund = bank.fund(100,false).unwrap();
+        let _refund = bank.take(100,false,&(Arc::new(||{}) as Arc<dyn Fn()+Send+Sync>),||unreachable!()).unwrap();
         assert_eq!(bank.drawn(),100);
         panic!("failed handoff")
     }));

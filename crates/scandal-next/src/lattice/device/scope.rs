@@ -56,7 +56,7 @@ impl Sources {
     }
 }
 
-type Keys = FxHashMap<Address, Weak<Slot<Bytes,scandal_next_core::cursor::Resume>>>;
+type Keys = FxHashMap<Address, Weak<Slot<Bytes,scandal_next_core::cursor::Resume<Op>>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
 #[derive(Default)]

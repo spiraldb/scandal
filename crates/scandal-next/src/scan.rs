@@ -35,6 +35,7 @@ use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 
 mod host;
 mod readers;
+pub use scandal_next_core::cursor::Memory;
 pub use readers::{QueuedReader, ReaderQueue};
 
 pub use host::{Batch, Config, Engine, LinkEstimate, Lookahead, Progress, Query, Read, Scan, Stats, TopK, Wanted, Worker};

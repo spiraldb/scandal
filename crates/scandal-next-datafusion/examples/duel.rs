@@ -165,8 +165,11 @@ async fn run(case: &Case, leaf: &NextExec, tips: &[Tip], engine: Engine, mode: M
         println!("{} cursor groups={} pages={} max/field={} decoded={:?} late={} rechecks={:?}",case.name,
             stats.nodes_explored,stats.leaves_opened,stats.cursor_max_pages,stats.cursor_decoded,stats.cursor_late,stats.cursor_rechecks);
     }
+    let charged = (mode == Mode::Heap && engine == Engine::Cursor)
+        .then(||leaf.stats().unwrap().peak_bytes);
     drop(leaf);
     let heap = if mode == Mode::Heap { heap::end() } else { 0 };
+    if let Some(n) = charged { println!("{} peak charged={n} allocated={heap}",case.name) }
     let idle = idle::Idle::of(trace::finish(), from, to, partitions);
     if mode == Mode::Check && engine == Engine::Cursor {
         match case.name {

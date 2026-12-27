@@ -689,7 +689,7 @@ fn row_pieces_keep_the_dictionary_and_select_only_codes() -> VortexResult<()> {
     let pages:Arc<[Page]> = Arc::from([Slot::new(0..6)]);
     let column:Column = (0,ColumnPlan::resident(array.clone()),pages,
         Default::default());
-    column.2[0].land(parking_lot::Mutex::new(Some((RowSet::from_range(0..6),array,None))),|_|unreachable!());
+    column.2[0].land(parking_lot::Mutex::new(Some((RowSet::from_range(0..6),array,None,vec![]))),|_|unreachable!());
     let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
     for rows in [RowSet::from_range(1..5),RowSet::from_range(1..5).difference(&RowSet::from_range(2..4))] {
         let result = selected(&column,&(1..5),&rows)?;

@@ -61,8 +61,11 @@ impl Host {
         let local = files.are_local();
         if !local { config.link = LinkEstimate::OBJECT_STORE }
         let engine = config.engine;
-        if engine == Engine::Cursor && matches!(task.memory_pool().memory_limit(), MemoryLimit::Infinite) {
-            config.memory = usize::MAX;
+        if engine == Engine::Cursor {
+            let pool = task.memory_pool();
+            if matches!(pool.memory_limit(),MemoryLimit::Infinite) { config.memory = usize::MAX }
+            let id = Arc::as_ptr(pool).cast::<()>() as usize;
+            config.bank = Some(scandal_next::scan::Memory::shared(id,config.memory));
         }
         let scan = open(config)?;
         // Every partition, including late starters, observes the same error.

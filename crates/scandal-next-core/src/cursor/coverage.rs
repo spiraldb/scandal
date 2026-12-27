@@ -126,6 +126,10 @@ impl<T,W> Slot<T,W> {
 
     pub fn get(&self) -> Option<&T> { self.value.get() }
 
+    pub fn any_waiter(&self, needed:impl FnMut(&W)->bool) -> bool {
+        self.users.lock().unwrap().iter().any(needed)
+    }
+
     /// Queue the maker before exposing the first waiter to another subscriber.
     /// Neither a no-op start callback nor publication around the waiters is possible.
     /// ```compile_fail

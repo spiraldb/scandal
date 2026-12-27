@@ -1,6 +1,7 @@
 //! A file is installed once, when its footer finishes. Only the planning
 //! turn installs page inputs. The last handoff releases the file.
 use super::*;
+#[path="memory.rs"] pub(super) mod memory;
 use pages::Arrived;
 use crate::ledger::Kind;
 use crate::plan::AnyCell;
@@ -24,14 +25,14 @@ pub(super) struct File {
     cols:Vec<Column>, known:Arc<[Arc<[Page]>]>, strips:planning::Layout,
     tables:Mutex<plan::Tables>, cold:Vec<Table>, proofs:ArcSwapOption<(u64,Tests)>,
     partition:OnceLock<Partition>, through:AtomicUsize, remaining:AtomicUsize,
-    inputs:Vec<Vec<PlanInputs>>, retained:Vec<Vec<(AtomicUsize,Mutex<Option<Grant>>)> >,
+    inputs:Vec<Vec<PlanInputs>>, retained:Vec<Vec<AtomicUsize>>,
     selected:Option<RowSet>, conditions:usize, pub(super) scope:Scope,
 }
 pub(crate) struct Strip {
     decision:Decision, state:Mutex<Facts>,
     trial:Mutex<Option<usize>>,
     missing:AtomicUsize, left:AtomicUsize,
-    deferred:Mutex<Vec<(usize,Range<usize>)>>, grant:Mutex<Option<(Grant,Option<bool>)>>,
+    deferred:Mutex<Vec<(usize,Range<usize>)>>, ahead:Mutex<Option<bool>>,
     mark:Arc<AtomicU64>, gate:AtomicUsize,
 }
 
@@ -43,7 +44,7 @@ impl Device {
             && let Some(Output::Aggregate { keys, requests }) = lattice.query.aggregate()
             && keys.is_empty() && let Some(answer) = lattice.plan.scalar_partial(requests,&mut lattice.ctx.clone()) {
             self.scan.partition().finish();
-            self.enqueue(0,RowSet::empty(),answer,None);
+            self.enqueue(0,RowSet::empty(),answer,&[]);
             return Ok(())
         }
         let (file,Range { start:base,end },at,parent) = self.groups[g].clone();
@@ -91,7 +92,7 @@ impl Device {
             let (missing,held) = (seen.missing.take(),seen.held.take());
             if missing.is_empty() && let Some((c,s,found)) = layout && !s.is_empty() && let Some((t,more)) = lattice.zone_inputs(root.rows(),found,&seen,false)? {
                 match if !self.prefix && selected_rows.is_none() { lattice.answer(root.rows(),&t,&c,&seen)? } else { None } {
-                    Some(answer) => self.enqueue(base,RowSet::empty(),answer,None),
+                    Some(answer) => self.enqueue(base,RowSet::empty(),answer,&[]),
                     None => (rows,cols,strips,tables,cold) = (root.rows(),c,s,t,more),
                 }
             }
@@ -137,7 +138,7 @@ impl Device {
         let through = AtomicUsize::new(strips.len());
         let known:Arc<[_]> = cols.iter().take(lattice.query.projected).map(|c| c.2.clone()).collect();
         let users:Vec<Vec<_>> = cols.iter().map(|c| c.2.iter()
-            .map(|p| (AtomicUsize::new(overlaps(&strips,&p.rows).count()),Mutex::new(None))).collect()).collect();
+            .map(|p| AtomicUsize::new(overlaps(&strips,&p.rows).count())).collect()).collect();
         let inputs = cols.iter().map(|c| c.2.iter().map(|_|PlanInputs::default()).collect()).collect();
         let file = Arc::new(File { visits:OnceLock::new(),partition:OnceLock::new(),g,base,end,at,rows,cols,known,through,retained:users,inputs,tables:Mutex::new(tables),cold,
             remaining:AtomicUsize::new(strips.len()),strips,proofs,
@@ -146,20 +147,7 @@ impl Device {
         self.begin_file(g,expose);
         Ok(())
     }
-    fn fund(&self,strip:&Strip,start:u64,charge:usize) -> Option<Grant> {
-        let required = Self::exposure(&mut self.history.lock(),start,0)?.0;
-        let grant = self.memory.fund(charge,required).or_else(|| {
-            self.wait_memory.store(true,Release);
-            self.memory.on_release(&self.wake);
-            self.memory.fund(charge,required)
-        })?;
-        self.wait_memory.store(false,Release);
-        *strip.grant.lock() = Some((grant.clone(),(self.speculative && !required).then_some(false)));
-        let mut path = self.history.lock();
-        if self.speculative { self.outstanding.fetch_add(1,Relaxed); }
-        path.push_back((start,strip.mark.clone()));
-        Some(grant)
-    }
+
 }
 
 impl File {
@@ -174,7 +162,7 @@ impl File {
             if let Some(rows) = &self.selected { live = live.intersect(rows) }
             Strip { decision:Decision { rows:range,claim:OnceLock::new() },state:Mutex::new((live,vec![],vec![0;self.conditions],None)),
                 left:AtomicUsize::new(n),
-                grant:Default::default(),deferred:Default::default(),mark:Default::default(),
+                ahead:Default::default(),deferred:Default::default(),mark:Default::default(),
                 gate:Default::default(),trial:Default::default(),missing:Default::default() }
         })
     }
@@ -221,28 +209,25 @@ impl File {
         Ok(charge.max(1))
     }
     fn plan(&self,d:&Device,start:usize,expose:&Expose<'_>,push:&SendWork<'_>,fields:&mut Fields) -> VortexResult<()> {
-        let (lattice,cols,goal) = (&d.lattice,&self.cols,Goal::Visible(0));
+        let (lattice,goal) = (&d.lattice,Goal::Visible(0));
         let tests = &lattice.query.conditions;
         let more = if d.speculative { 1 } else { d.need().max(1) };
 
+        let mut room = d.memory.available();
         for i in start..self.strips.len() {
             let span = &self.strips[i].0;
             if i>=self.through.load(Acquire) { return Ok(()) }
 
-            let Some(grant) = d.fund(self.strip(i),self.position(i),self.install(d,i)?) else {
-                expose(self.g,goal,i,self.position(i));
-                return Ok(())
-            };
-            if !d.prefix && self.visits.get().is_none() { self.claim(d,i); }
-            // The starting stretch bought this page. A later
-            // user can outlive its buyer.
-            for (col,c) in cols.iter().enumerate() {
-                let j = page_at(c,span.end-1);
-                let rows = &c.2[j].rows;
-                if span.start<=rows.start && rows.end>span.end {
-                    *self.retained[col][j].1.lock() = Some(grant.clone());
-                }
+            // A prediction can shorten this refill. Only host pulls and makers spend.
+            room = room.saturating_sub(self.install(d,i)?);
+            let pos = self.position(i);
+            let strip = self.strip(i);
+            {
+                let mut path = d.history.lock();
+                if d.speculative && path.first_key_value().is_some_and(|(_,head)|pos>=head.load(Acquire)) { *strip.ahead.lock() = Some(false); }
+                assert!(path.insert(pos,strip.mark.clone()).is_none());
             }
+            if !d.prefix && self.visits.get().is_none() { self.claim(d,i); }
             // Publish the refill together.
             if let Some(visits) = self.visits.get() {
                 if let Some((g,j)) = visits[i].next {
@@ -267,7 +252,7 @@ impl File {
             drop(state);
             self.choose(d,push,fields,goal,i,None)?;
             if self.visits.get().is_some() { break }
-            if i+1<self.strips.len() && (i+1-start>=more || !matches!(d.admit(self.at+span.end,None),Admission::Ready)) {
+            if i+1<self.strips.len() && (room==0 || i+1-start>=more || !d.admit(self.at+span.end,None)) {
                 expose(self.g,goal,i+1,self.at+span.end);
                 break
             }
@@ -278,7 +263,8 @@ impl File {
     fn release_payload(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,seat:&mut Seat,
         now:&dyn Fn()->u64,i:usize) -> VortexResult<()> {
         let cols = &self.cols;
-        for (col,run) in std::mem::take(&mut *self.strip(i).deferred.lock()) {
+        let ready = std::mem::take(&mut *self.strip(i).deferred.lock());
+        for (col,run) in ready {
             for j in run {
                 let page = &cols[col].2[j];
                 let mut used = false;
@@ -291,7 +277,7 @@ impl File {
         Ok(())
     }
 
-    pub(super) fn run(&self,d:&Device,goal:Goal,range:Range<usize>,push:&SendWork<'_>,expose:&Expose<'_>,
+    pub(super) fn run(&self,d:&Device,goal:Goal,range:Range<usize>,after:&Await<'_,Op,Seat,Engine>,push:&SendWork<'_>,expose:&Expose<'_>,
         fields:&mut Fields,seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<()> {
         let (lattice,cols) = (&d.lattice,&self.cols);
         let tests = &lattice.query.conditions;
@@ -308,18 +294,38 @@ impl File {
                     let selected = self.users(page).map(|j| self.strip(j).current(d,cols,seat,now).map(|r| r.intersect(&RowSet::from_range(page.rows.clone()))))
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
-                    let mut input = self.inputs[col][i].lock().take().unwrap();
+                    let mut slot = self.inputs[col][i].lock();
                     if rows.is_empty() {
+                        slot.take();
+                        drop(slot);
                         page.land(Mutex::new(None), |user| self.resume(push,user,col));
                         continue
                     }
                     if matches!(goal,Goal::Field(_)) {
+                        let mut input = slot.take().unwrap();
+                        drop(slot);
                         input.refine(d,col,&rows,&self.scope)?;
                         *self.inputs[col][i].lock() = Some(input);
                         fields.push(Want::Page(col,i,true));
                         continue
                     }
                     let n = rows.len();
+                    let [read,made] = d.grown[col].each_ref().map(|n|n.load(Relaxed));
+                    let input = slot.as_ref().unwrap();
+                    let bytes = input.args.iter().map(|(a,_)|u64::from(a.span.len)).sum::<u64>();
+                    let estimate = if read>0 { bytes.saturating_mul(made)/read } else {
+                        match input.plan.dtype() {
+                            vortex_array::dtype::DType::Primitive(p,_) => {
+                                let full = n.saturating_mul(p.byte_width() as u64);
+                                if bytes==full { 0 } else { full }
+                            }
+                            _ => bytes.max(n),
+                        }
+                    };
+                    let op = (self.g,goal);
+                    let Some(credit) = d.decode(op,i,estimate as usize,||after.delay(op,i)) else { continue };
+                    let mut input = slot.take().unwrap();
+                    drop(slot);
                     let start = now();
                     let read = |s:&Address|io::bytes(&input.args,s);
                     let at = Arrived::new(&read,&lattice.ctx,&self.scope);
@@ -335,8 +341,14 @@ impl File {
                         continue
                     };
                     let elapsed = now().saturating_sub(start);
-                    let made = decoded.lock().as_ref().unwrap().1.nbytes() as u64;
-                    for (sum,n) in d.grown[col].iter().zip([input.new_bytes as u64,made]) { sum.fetch_add(n,Relaxed); }
+                    let made = {
+                        let mut value = decoded.lock();
+                        let (_,array,_,held) = value.as_mut().unwrap();
+                        let (made,buffers) = memory::retain(credit,array,&[],&input.args);
+                        *held = buffers;
+                        made as u64
+                    };
+                    for (sum,n) in d.grown[col].iter().zip([bytes,made]) { sum.fetch_add(n,Relaxed); }
                     d.records.page(lattice,col,n,&decoded,elapsed);
                     if !tests.is_empty() { seat.2.push((goal,n,0,elapsed)) }
                     page.land(decoded,|user| self.resume(push,user,col));
@@ -383,7 +395,7 @@ impl File {
                     };
                     let before = std::mem::replace(&mut state.lock().2[id.0 as usize],version);
                     if c.is_advice() && version>before && hits.is_empty() && under.len()==live.len()
-                        && let Some((_,Some(lost))) = self.strip(i).grant.lock().as_mut() { *lost = true; }
+                        && let Some(lost) = self.strip(i).ahead.lock().as_mut() { *lost = true; }
                     self.choose(d,push,fields,goal,i,Some(hits.union(accepted)))?
                 }
                 Goal::Advice(_) => {

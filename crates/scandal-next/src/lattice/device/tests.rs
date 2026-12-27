@@ -404,10 +404,9 @@ fn retained_after_landing_and_oversized_handoff_runs_alone() {
     for read in reads(&scan) { read.complete(3,Ok(vec![0].into())); }
     assert_eq!(scan.drawn(),2);
     assert!(reads(&scan).is_empty());
-    let before = bells.load(Relaxed);
     assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
     assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
-    assert!(bells.load(Relaxed)>before);
+    assert!(scan.stats().peak_bytes>=32);
     assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
     reads(&scan).pop().unwrap().complete(5,Ok(vec![0].into()));
     assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
@@ -459,18 +458,20 @@ fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
     let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
     let expr = dynamic(CompareOperator::Lt,||None,dtype.clone(),true,vortex_expr::col("x"));
     let advice = Advice::new(expr.bind(&root).unwrap()).unwrap();
-    let pieces = |ends:&[i64]| {
+    let pieces = |base:u64,ends:&[i64]| {
         let mut start = 0;
         let chunks = ends.iter().map(|&end| {
-            let array = PrimitiveArray::from_iter(start..end).into_array();
-            start=end;
-            ColumnPlan::resident(array)
+            let from = std::mem::replace(&mut start,end);
+            let span = Span { object:0,offset:base+from as u64,len:(end-from) as u32 };
+            Arc::new(ColumnPlan::array((end-from) as u64,dtype.clone(),span,move |_| {
+                Ok(PrimitiveArray::from_iter(from..end).into_array())
+            }))
         }).collect();
         Arc::new(ColumnPlan::concat(dtype.clone(),chunks).unwrap())
     };
     // The step is four. The payload at 0..5 needs the second
     // decision. That decision's advice column at 4..9 needs the third.
-    let fields = Children::resident(vec![pieces(&[4,9,12]),pieces(&[5,12])]);
+    let fields = Children::resident(vec![pieces(0,&[4,9,12]),pieces(12,&[5,12])]);
     let plan = Plan::group(12,root.clone(),fields).unwrap();
     let query = Query { rows:None,filter:None,ordered:true,wanted:Wanted::Candidates(vec![advice]),
         emit:Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap() };
@@ -484,7 +485,13 @@ fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
         match advance(&mut worker).unwrap() {
             Progress::Output(batch) => positions.extend(batch.positions()),
             Progress::Done => break,
-            _ => panic!("head held back"),
+            Progress::Idle => {
+                let read = scan.next_read(2).expect("head held back");
+                let n = read.span().len;
+                assert!(n<=7);
+                read.complete(3,Ok(vec![0;n as usize].into()));
+            }
+            _ => unreachable!(),
         }
     }
     assert_eq!(positions,(0..12).collect::<Vec<_>>());
@@ -849,14 +856,13 @@ mod feed;
 #[test]
 fn delayed_delivery_only_exempts_its_page_dependencies() {
     let mut path:super::Path = (0..10_000).map(|i|(i,Arc::new(AtomicU64::new(0)))).collect();
-    assert_eq!(Device::exposure(&mut path,10_000,10_000),Some((false,10_000)));
-    // The first two pages overlap, the second ends just after a retired strip.
-    path[0].1.store(2,Release);
-    path[1].1.store(3,Release);
-    path[2].1.store(u64::MAX,Release);
-    assert_eq!(Device::exposure(&mut path,2,9999),Some((true,9997)));
-    assert_eq!(Device::exposure(&mut path,3,9999),Some((false,9997)));
-    for (_,mark) in &path { mark.store(u64::MAX,Release); }
-    assert_eq!(Device::exposure(&mut path,10_000,0),None);
-    assert_eq!(path.len(),9999);
+    assert_eq!(Device::exposure(&path,10_000),(false,10_000));
+    // The second projection cannot extend the first delivery's path.
+    path[&0].store(2,Release);
+    path[&1].store(3,Release);
+    path.remove(&2);
+    assert_eq!(Device::exposure(&path,1),(true,9997));
+    assert_eq!(Device::exposure(&path,2),(false,9997));
+    path.remove(&0);
+    assert_eq!(Device::exposure(&path,2),(true,9997));
 }

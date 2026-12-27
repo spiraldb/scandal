@@ -447,7 +447,7 @@ impl Lattice {
                     for page in covered {
                         let rows = RowSet::from_range(page.rows.clone());
                         let array = ConstantArray::new(value.clone(),rows.len() as usize).into_array();
-                        page.land(Mutex::new(Some((rows,array,None))), |_| unreachable!());
+                        page.land(Mutex::new(Some((rows,array,None,vec![]))), |_| unreachable!());
                     }
                 }
             }
@@ -499,7 +499,7 @@ impl Lattice {
 
     pub(super) fn decode_page(&self,index:usize,base:u64,plan:&Arc<ColumnPlan>,selected:RowSet,at:&Arrived<'_>) -> VortexResult<Option<Decoded>> {
         let array = at.chunk(plan,base,&selected,&self.query.wanted(index),&mut self.ctx.clone())?;
-        Ok(array.map(|array|Mutex::new(Some((selected,array,None)))))
+        Ok(array.map(|array|Mutex::new(Some((selected,array,None,vec![])))))
     }
 }
 

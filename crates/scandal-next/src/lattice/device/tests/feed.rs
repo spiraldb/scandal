@@ -1,17 +1,21 @@
 use super::*;
 
-/// Nothing is known of the first pages but their bytes. The next is charged what the first one grew to.
 #[test]
-fn a_page_is_charged_what_its_column_grew_by() {
+fn only_taken_reads_and_retained_values_cost_memory() {
     let scan = small(1024,2,Arc::default(),&[4,4,4]);
     let mut worker = scan.worker();
-    for (charge,files) in [(2,2),(1+4*8,1)] {
+    for files in [2,1] {
         assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
-        assert_eq!(scan.drawn(),charge);
-        for read in reads(&scan) { read.complete(3,Ok(vec![0].into())); }
+        assert_eq!(scan.drawn(),0);
+        let active = reads(&scan);
+        assert_eq!(scan.drawn(),files);
+        for read in active { read.complete(3,Ok(vec![0].into())); }
+        assert_eq!(scan.drawn(),files);
         for _ in 0..files { assert!(matches!(advance(&mut worker),Ok(Progress::Output(_)))); }
+        assert_eq!(scan.drawn(),0);
     }
     assert!(matches!(advance(&mut worker),Ok(Progress::Done)));
+    assert!(scan.stats().peak_bytes>=1+4*8);
 }
 
 #[test]
@@ -125,8 +129,25 @@ fn a_dictionary_in_a_chunk_can_rule_out_its_codes() {
     assert_eq!(reads,[10,20,30]);
 }
 
+#[test]
+fn a_dictionary_trial_does_not_split_a_read() {
+    let chunk = |base| {
+        let codes = ints([0,1,0,1],&[4],base);
+        let values = ints([9,1],&[2],base+1);
+        Arc::new(ColumnPlan::dict(codes,values).unwrap())
+    };
+    let pages = vec![chunk(0),chunk(10)];
+    let col = ColumnPlan::concat(pages[0].dtype().clone(),pages).unwrap();
+    let ask = Ask { engine:scan::Engine::Cursor,workers:1,plan:table(vec![Arc::new(col)]),
+        filter:Some(vortex_expr::lt(vortex_expr::col("a"),vortex_expr::lit(2i64))),
+        wanted:Wanted::All,rows:None,emit:None };
+    let (rows,reads) = ask.reads(None).unwrap();
+    assert_eq!(rows,vec![vec![Some(1)];4]);
+    assert_eq!(reads,[0,10]);
+}
+
 /// All descriptions except the first have landed. There is only enough
-/// memory for the head. Reordering must keep its grant and root addresses.
+/// room for three footers. Reordering must keep the root addresses.
 #[test]
 fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
     let dtype = DType::Primitive(PType::I64,NonNullable);
@@ -152,7 +173,7 @@ fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
         let query = Query { rows:None,filter:None,ordered:false,
             wanted:Wanted::Candidates(vec![Advice::new(expr.bind(&root).unwrap()).unwrap()]),
             emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
-        let config = Config { engine:scan::Engine::Cursor,workers:4,reads:4,memory:1,
+        let config = Config { engine:scan::Engine::Cursor,workers:4,reads:4,memory:3,
             top_k:Some(scan::TopK { field:FieldOrdinal(0),descending:false,fetch:1 }),
             objects:vec![Object { name:vec![1],revision:vec![] }],..Config::new(session.clone()) };
         let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();

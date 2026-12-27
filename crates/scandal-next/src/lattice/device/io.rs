@@ -2,11 +2,11 @@
 //! neighbours joined, across all the columns of the last stretch, and one read is formed.
 use super::*;
 use scandal_next_core::seam::Buffer;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,btree_map::Entry};
 use std::sync::Weak;
 use scandal_next_core::cursor::Resume;
 
-pub(super) type Args = Vec<(Address, Input<Bytes>)>;
+pub(super) type Args = Vec<(Address, Input<Bytes,Op>)>;
 
 #[derive(Default)]
 pub(super) struct Wants { queue:Mutex<Queue>, pub bytes:AtomicU64, pub count:AtomicUsize }
@@ -17,11 +17,13 @@ struct Queue {
 }
 /// Neither the queue nor a reader keeps an input alive.
 type Instance = (Address,Piece);
-type Piece = Weak<Slot<Bytes,Resume>>;
+type Piece = Weak<Slot<Bytes,Resume<Op>>>;
 
 pub(super) fn fetch(d:&Device,from:u64,after:&scandal_next_core::cursor::Await<'_,Op,Seat,Engine>, wants:&mut Args, op:Option<Op>, i:usize, args:&Args) {
     if from>=d.until.load(Acquire) { return }
     after.after(op,i,from,args,wants);
+    // A new subscriber can promote an existing maker without adding a want.
+    if op.is_some() && d.blocked.load(Acquire) { d.promoted(); }
     // Rank may have passed while we joined an existing maker.
     let end = d.until.load(Acquire);
     if from>=end { for (_,slot) in args { slot.prune(end,true); } }
@@ -32,7 +34,14 @@ pub(super) fn bytes(args:&Args, span:&Address) -> Option<ByteBuffer> {
 }
 
 /// One read under way. The host has it, and only it can settle it.
-pub(crate) struct Flight { device:Weak<Device>, pieces:Vec<Instance>, span:Span, start:u64 }
+pub(crate) struct Flight { device:Weak<Device>, pieces:Vec<Instance>, credit:Charge, span:Span, start:u64 }
+
+// The physical backing owns the entire bill, including gaps. A slice
+// retained by a parser or a host can outlive the scan that read it.
+struct Paid { data:ByteBuffer, _credit:Charge }
+impl AsRef<[u8]> for Paid {
+    fn as_ref(&self) -> &[u8] { self.data.as_slice() }
+}
 
 impl Flight {
     pub fn span(&self) -> Span { self.span }
@@ -46,10 +55,14 @@ impl Flight {
     pub fn land(self,now:u64,result:VortexResult<ByteBuffer>) {
         // Of a scan that has ended nothing is left but the bytes.
         let Some(d) = self.device.upgrade() else { return };
-        let Self { pieces,span,start,.. } = self;
+        let Self { pieces,span,start,credit,.. } = self;
         let n = u64::from(span.len);
         let result = result.and_then(|b| if b.len() as u64==n { Ok(b) } else { Err(vortex_err!("read of {span:?} returned {} bytes",b.len())) });
-        let bytes = match result { Ok(b) => Bytes(b), Err(e) => {
+        let bytes = match result { Ok(b) => {
+            let alignment = b.alignment();
+            let paid = Paid { _credit:credit,data:b };
+            Bytes(ByteBuffer::from_bytes_aligned(bytes::Bytes::from_owner(paid),alignment))
+        }, Err(e) => {
             let end = d.until.load(Acquire);
             if pieces.iter().any(|(_,p)|p.upgrade().is_some_and(|slot|slot.required(end))) {
                 d.scan.fail(Failure::Format(e));
@@ -70,6 +83,7 @@ impl Flight {
     /// The host let go of it. What it was to bring is wanted again.
     pub fn back(self) {
         let Some(d) = self.device.upgrade() else { return };
+        drop(self.credit);
         d.add(false,self.pieces.into_iter());
         d.settle()
     }
@@ -90,6 +104,7 @@ impl Device {
             added += u64::from(key.span.len);
             queue.pending.entry(key).or_default().push(piece);
         }
+        self.blocked.store(false,Release);
         self.wants.bytes.fetch_add(added,AcqRel);
         self.wants.count.store(queue.pending.len(),Release);
     }
@@ -125,10 +140,10 @@ impl Device {
         self.changed()
     }
 
-    // Each queued span already has its stretch's grant. Do not join or remove any here.
+    // An invitation only. Only the pull can price a physical read.
     pub(super) fn more(&self) -> usize {
         let count = self.wants.count.load(Acquire);
-        if count==0 || self.scan.ended() { return 0 }
+        if count==0 || self.blocked.load(Acquire) || self.scan.ended() { return 0 }
         count.min(self.need())
     }
 
@@ -144,33 +159,74 @@ impl Device {
         }
     }
 
+    pub(super) fn gap(&self) -> u64 {
+        self.link.gap().max((self.movement.load(Relaxed) as f64 * self.link.drain() as f64 / 1e9) as u64)
+    }
+
     // 6. Only a pull takes spans, in object and offset order, discarding those past the limit.
     fn form(self:&Arc<Self>,now:u64) -> Option<Flight> {
         if self.more()==0 { return None }
         // 8. Never pay more gap bytes than the fragment, or than a setup or one turn buys.
-        let gap = self.link.gap().max((self.movement.load(Relaxed) as f64 * self.link.drain() as f64 / 1e9) as u64);
+        let gap = self.gap();
         let mut queue = self.wants.queue.lock();
         // Others may have taken what was left, or the last flight.
         if self.more()==0 { return None }
-        // 7. Reach through the funded run up to the span length limit.
-        let (mut taken,mut bytes,mut pieces) = (None::<Range<u64>>,0,vec![]);
-        let mut object = 0;
-        let mut source = None;
-        let mut bridged = 0;
-        while let Some(next) = queue.pending.first_entry() {
+        // With room for the queue, preserve physical order. Under
+        // pressure look through it for a dependency of the first delivery.
+        while queue.pending.first_key_value().is_some_and(|(_,v)|v.iter().all(|p|p.strong_count()==0)) {
+            let (addr,slots) = queue.pending.pop_first().unwrap();
+            self.wants.bytes.fetch_sub(slots.len() as u64*u64::from(addr.span.len),AcqRel);
+        }
+        self.wants.count.store(queue.pending.len(),Release);
+        let first = queue.pending.first_key_value()?.0;
+        let mut seed = first;
+        let path = self.history.lock();
+        let room = self.memory.available();
+        let mut required = false;
+        if self.heap() || self.wants.bytes.load(Acquire)>=room as u64 {
+            if let Some((key,_)) = queue.pending.iter().find(|(_,slots)|
+                slots.iter().any(|p|p.upgrade().is_some_and(|s|s.any_waiter(|u|
+                    u.waiting().is_some_and(|&(op,i)|self.urgent(&path,op,i)))))) {
+                seed = key;
+                required = true;
+            } else if let Some((key,_)) = queue.pending.iter().find(|(k,v)|
+                k.span.len as usize<=room && v.iter().any(|p|p.strong_count()!=0)) {
+                seed = key;
+            }
+        }
+        let size = seed.span.len as usize;
+        let Some(mut credit) = self.memory.take(size,required,&self.wake,
+            ||self.blocked.store(true,Release)) else {
+            // Another scan spent what we saw between selection and issue.
+            // Re-select under pressure before sleeping on an ordinary miss.
+            if !required && size<=room { self.blocked.store(false,Release) }
+            return None
+        };
+        drop(path);
+        let physical = seed==first;
+        let seed = seed.clone();
+        let mut run = seed.span.offset..seed.span.offset+u64::from(seed.span.len);
+        let mut pieces = vec![];
+        let (mut bytes,mut bridged) = (0,0);
+        loop {
+            let next = if physical {
+                let Some(next) = queue.pending.first_entry() else { break };
+                next
+            } else {
+                let Some((key,_)) = queue.pending.range(&seed..).next() else { break };
+                let key = key.clone();
+                let Entry::Occupied(next) = queue.pending.entry(key) else { unreachable!() };
+                next
+            };
             let span = next.key().span;
             let (from,to) = (span.offset,span.offset+u64::from(span.len));
             let useful = next.get().iter().any(|p|p.strong_count()!=0);
-            if useful && let Some(run) = &taken && (source.as_ref()!=Some(&next.key().source) || to-run.start>u32::MAX as u64
-                || from.saturating_sub(run.end)>gap.min(span.len.into())) { break }
+            if useful && (next.key().source!=seed.source || to-run.start>u32::MAX as u64
+                || from.saturating_sub(run.end)>gap.min(span.len.into())
+                || !credit.extend(to.saturating_sub(run.end) as usize)) { break }
             let (address,slots) = next.remove_entry();
             bytes += slots.len() as u64*u64::from(span.len);
             if !useful { continue }
-            if taken.is_none() {
-                object = span.object;
-                source = Some(address.source.clone());
-            }
-            let run = taken.get_or_insert(from..to);
             bridged += from.saturating_sub(run.end);
             run.end = run.end.max(to);
             let mut slots = slots.into_iter();
@@ -179,15 +235,14 @@ impl Device {
             pieces.push((address,first));
         }
 
-        let flight = taken.map(|run| {
-            // Under way before it is no longer wanted, so that nobody sees it nowhere.
-            let len = run.end-run.start;
-            self.link.issue();
-            self.records.issue(len,bridged);
-            Flight { device:Arc::downgrade(self),pieces,span:Span { object,offset:run.start,len:len as u32 },start:now }
-        });
+        // Under way before it is no longer wanted.
+        let len = run.end-run.start;
         self.wants.count.store(queue.pending.len(),Release);
         self.wants.bytes.fetch_sub(bytes,AcqRel);
-        flight
+        if pieces.is_empty() { return None }
+        self.link.issue();
+        self.records.issue(len,bridged);
+        let span = Span { object:seed.span.object,offset:run.start,len:len as u32 };
+        Some(Flight { device:Arc::downgrade(self),pieces,credit,span,start:now })
     }
 }

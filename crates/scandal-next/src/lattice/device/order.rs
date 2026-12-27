@@ -1,4 +1,4 @@
-//! One visit order for the funded walk. Keep physical indices for slots,
+//! One visit order for the planning walk. Keep physical indices for slots,
 //! proofs, addresses and delivery. Only window distances follow the walk.
 use super::*;
 use crate::lattice::rank;

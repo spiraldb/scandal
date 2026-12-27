@@ -26,10 +26,6 @@ impl File {
     }
     pub(super) fn reduce(&self,d:&Device,seat:&mut Seat,now:&dyn Fn()->u64,index:usize,i:usize,count:usize) -> VortexResult<()> {
         let (lattice,cols,begin) = (&d.lattice,&self.cols,now());
-        let emit = |start,rows,array| {
-            let credit = self.strip(index).grant.lock().as_ref().map(|g|g.0.clone());
-            d.enqueue(start,rows,array,credit)
-        };
         let live = self.strip(index).state.lock().0.clone();
         if !live.is_empty() {
             let (input,out) = lattice.query.projection.as_ref().unwrap();
@@ -39,7 +35,7 @@ impl File {
                 let had = lattice.rates.load().rows(Goal::Emit(0));
                 let rows = self.best(lattice,&live,first.max(had.div_ceil(d.workers as u64)))?;
                 self.strip(index).state.lock().0 = live.difference(&rows);
-                if let Some((_,ahead)) = self.strip(index).grant.lock().as_mut() { *ahead = None; }
+                *self.strip(index).ahead.lock() = None;
                 seat.2.push((Goal::Emit(0),rows.len(),0,0));
                 rows
             } else if count==1 { live } else {
@@ -47,7 +43,11 @@ impl File {
                 live.delivery_prefix(cut(i+1),false).difference(&live.delivery_prefix(cut(i),false))
             };
             let span = rows.bounds().unwrap();
-            let batch = input.build(rows.len() as usize,|col|selected(&cols[col],&span,&rows))?;
+            let mut inputs = Vec::new();
+            let batch = input.build(rows.len() as usize,|col|planning::select(&cols[col],&span,&rows,|held| {
+                if !matches!(out,Output::Aggregate { .. }) { inputs.extend_from_slice(held); }
+            }))?;
+            let emit = |start,rows,array| d.enqueue(start,rows,array,&inputs);
             let mut ctx = lattice.ctx.clone();
             match out {
                 Output::Aggregate { keys,requests,.. } if keys.is_empty() => {
@@ -135,17 +135,15 @@ impl File {
         let cols = &self.cols;
         for (col,column) in cols.iter().enumerate() {
             for j in covering(column,&strip.rows) {
-                if self.retained[col][j].0.fetch_sub(1,AcqRel)==1 {
-                    self.retained[col][j].1.lock().take();
+                if self.retained[col][j].fetch_sub(1,AcqRel)==1 {
                     if let Some(value) = column.2[j].get() { value.lock().take(); }
                     self.inputs[col][j].lock().take();
                 }
             }
         }
-        let (_,ahead) = self.strip(i).grant.lock().take().unwrap();
+        let ahead = self.strip(i).ahead.lock().take();
         strip.claim.get().unwrap().deliver();
-        self.strip(i).mark.store(u64::MAX,Release);
-        if d.speculative { d.outstanding.fetch_sub(1,Release); }
+        d.retired(self.position(i));
         // A stretch pruned without making a bet says nothing about a wider window.
         if ahead==Some(true) || !strip.decided().unwrap().is_empty() {
             d.resize_window(ahead.is_some() && state.lock().0.is_empty());
