@@ -513,9 +513,19 @@ impl File {
                 let at = Arrived::new(&read, &lattice.ctx, &self.scope);
                 let mut decided = 0;
                 if let Some(table) = lattice.table(cell, &at) {
+                    let first = tables.len();
                     tables.push((range.clone(), vec![(*col, table)]));
                     let version = d.proof_version();
-                    let next = lattice.judge(&tables)?;
+                    // Each map proves its own accept and reject sets. A
+                    // stable filter need only see the newly arrived map.
+                    let stable = previous.as_ref().unwrap().0 == version;
+                    let mut next = lattice.judge(if stable { &tables[first..] } else { &tables })?;
+                    if stable {
+                        for ((_, yes, no), (_, accepted, rejected)) in next.iter_mut().zip(tests) {
+                            *yes = yes.union(accepted);
+                            *no = no.union(rejected);
+                        }
+                    }
                     let (_, accept, reject) = &next[id.0 as usize];
                     decided = before.len() - before.difference(reject).difference(accept).len();
                     self.proofs.store(Some(Arc::new((version, next))));

@@ -424,7 +424,8 @@ impl File {
             // The same resident evidence can exclude a different set of pages after a delivery.
             let mut proofs = self.proofs.load_full().unwrap();
             if proofs.0 != version {
-                proofs = Arc::new((version, lattice.judge(&self.tables.lock())?));
+                let tables = self.tables.lock();
+                proofs = Arc::new((version, lattice.judge(&tables)?));
                 self.proofs.store(Some(proofs.clone()));
             }
             let mut state = self.strip(i).state.lock();
