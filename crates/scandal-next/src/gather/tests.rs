@@ -666,3 +666,36 @@ fn later_short_read_does_not_hide_a_wider_cached_range() {
     let bytes = g.scope.resident.as_ref().unwrap()(Span{object:0,offset:2,len:3}).unwrap();
     assert_eq!(bytes.as_slice(), &[2,3,4]);
 }
+
+#[test]
+fn a_scan_returns_the_shared_bank_to_a_waiting_gather() {
+    let (g, calls) = fixture(1);
+    let query = crate::scan::Query {
+        rows: None,
+        filter: None,
+        ordered: true,
+        emit: crate::fields::Path::project(g.plan.dtype(), vec![scandal::FieldOrdinal(0).into()])
+            .unwrap(),
+        wanted: crate::scan::Wanted::All,
+    };
+    let mut config = Config::new(scandal::session::new_scan_session());
+    config.bank = Some(g.io.memory.clone());
+    let scan = crate::scan::Scan::open(g.plan.clone(), query, config).unwrap();
+    let mut worker = scan.worker();
+    while matches!(worker.step(|| 0).unwrap(), crate::scan::Progress::Continue) {}
+    let read = scan.next_read(1).unwrap();
+    assert!(g.stats().debt_bytes > 0);
+    g.announce(1, Arc::from([2, 0, 2])).unwrap();
+    g.end();
+    assert!(!g.turn().unwrap());
+    let before = calls.load(Relaxed);
+    drop((worker, scan, read));
+    assert!(calls.load(Relaxed) > before);
+    while g.turn().unwrap() {}
+    land(g.next_read(2).unwrap());
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!("missing delivery") };
+    assert_eq!(values(&batch, &g), [2, 0, 2]);
+    drop(batch);
+    assert_eq!(g.io.memory.drawn(), 0);
+}
