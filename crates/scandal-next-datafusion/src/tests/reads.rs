@@ -116,11 +116,18 @@ async fn gated(
     partitions: usize,
     concurrency: usize,
 ) -> (Arc<Gate>, SessionContext, Arc<dyn ExecutionPlan>) {
-    let batch = RecordBatch::try_from_iter([(
-        "b",
-        Arc::new(Int64Array::from_iter_values(0..ROWS as i64)) as ArrayRef,
-    )])
-    .unwrap();
+    gated_projection(partitions, concurrency, &["b"], "b").await
+}
+
+async fn gated_projection(
+    partitions: usize,
+    concurrency: usize,
+    columns: &[&str],
+    projection: &str,
+) -> (Arc<Gate>, SessionContext, Arc<dyn ExecutionPlan>) {
+    let values = Arc::new(Int64Array::from_iter_values(0..ROWS as i64)) as ArrayRef;
+    let batch = RecordBatch::try_from_iter(columns.iter().map(|name| (*name, values.clone())))
+        .unwrap();
     let props = parquet::file::properties::WriterProperties::builder()
         .set_dictionary_enabled(false)
         .set_offset_index_disabled(true)
@@ -150,7 +157,7 @@ async fn gated(
         .unwrap();
     ctx.register_table("t", Arc::new(table)).unwrap();
     let plan = ctx
-        .sql("SELECT b FROM t")
+        .sql(&format!("SELECT {projection} FROM t"))
         .await
         .unwrap()
         .create_physical_plan()
@@ -191,18 +198,30 @@ async fn begin(stream: &mut Stream, gate: &Gate) -> usize {
 }
 
 #[test]
-fn reads_run_on_the_runtime_of_the_query_and_no_more_than_the_session_allows() {
-    for limit in [1, 3, 32] {
-        runtime().block_on(async {
-            let (gate, ctx, plan) = gated(1, limit).await;
-            let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
-            let live = begin(&mut stream, &gate).await;
-            assert!(live >= 1 && live <= limit, "{live} of {limit}");
-            gate.free();
-            assert_eq!(drain(&mut stream).await.unwrap(), ROWS);
-            assert!(gate.most.load(SeqCst) <= limit && gate.live.load(SeqCst) == 0);
-        });
-    }
+fn metadata_fetch_concurrency_does_not_throttle_scan_reads() {
+    runtime().block_on(async {
+        // Two skipped columns between reads prevent coalescing.
+        let columns = ["a", "b", "c", "d", "e", "f", "g"];
+        let (gate, ctx, plan) = gated_projection(1, 1, &columns, "a, d, g").await;
+        let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
+        assert_eq!(begin(&mut stream, &gate).await, 1);
+        // The first slow read measures a wait much longer than a CPU turn.
+        gate.open.add_permits(1);
+        let mut rows = 0;
+        for _ in 0..200 {
+            if let Some(Some(batch)) = stream.next().now_or_never() {
+                rows += batch.unwrap().num_rows();
+            }
+            if gate.live.load(SeqCst) > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(gate.live.load(SeqCst) > 1);
+        gate.free();
+        assert_eq!(rows + drain(&mut stream).await.unwrap(), ROWS);
+        assert_eq!(gate.live.load(SeqCst), 0);
+    });
 }
 
 #[test]

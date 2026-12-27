@@ -73,14 +73,9 @@ impl Host {
         if let MemoryLimit::Finite(bytes) = task.memory_pool().memory_limit() {
             config.memory = bytes
         }
-        // What the session lets DataFusion's own readers have under way, and one for each partition.
-        config.reads = task
-            .session_config()
-            .options()
-            .execution
-            .meta_fetch_concurrency
-            .get()
-            .max(workers);
+        // Metadata prefetch is a planning option. Neither transport
+        // advertises a hard read limit. The scan measures demand.
+        config.reads = usize::MAX;
         let local = files.are_local();
         if !local {
             config.link = LinkEstimate::OBJECT_STORE
