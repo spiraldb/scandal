@@ -341,3 +341,28 @@ fn replaying_the_first_half_cannot_credit_the_second() {
     },|_,_| {});
     assert!(matches!(turn,Poll::Ready(Err(Failure::Lost(rows))) if rows==(0..4)));
 }
+
+#[cfg(not(all(loom,feature="loom")))]
+#[test]
+fn one_landing_followed_by_one_successor() {
+    for seats in [1,8,32,64,128] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bells = calls.clone();
+        let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![();seats], move |_| {
+            bells.fetch_add(1,Relaxed);
+        }, 0,0..1,1,0));
+        let mut workers:Vec<_> = (0..seats).map(|_|scan.seat().unwrap()).collect();
+        let input = Arc::new(Slot::new(0..1));
+        assert!(workers[0].run_io(|_,_,_,_,after| {
+            after.after(Some(1),0,0,&[((),input.clone())],&mut vec![]);
+            Ok(())
+        },|_,_| {}).is_ready());
+        for worker in &mut workers {
+            assert!(worker.run_io(|_,_,_,_,_| unreachable!(),|_,_| {}).is_pending());
+        }
+        input.land(Arc::from([0]),Resume::landed);
+        assert_eq!(calls.swap(0,Relaxed),1);
+        assert!(workers[0].run_io(|_,_,_,_,_| Ok(()),|_,push|push(2,0..1,1)).is_ready());
+        eprintln!("seats {seats} calls {}",calls.load(Relaxed));
+    }
+}
