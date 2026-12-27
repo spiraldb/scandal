@@ -216,17 +216,18 @@ impl Charge {
         true
     }
 
-    /// Transfer the estimate into the allocations the operation made.
-    /// Only a shortfall adds to the bank. Drop returns the unused part.
-    pub fn split(&mut self, bytes: usize) -> Self {
-        if bytes > self.bytes {
-            self.bank.add(bytes - self.bytes)
-        }
-        self.bytes = self.bytes.saturating_sub(bytes);
-        Self {
+    /// Reconcile an estimate with the allocations the operation made.
+    pub fn cover(&mut self, total: usize) -> bool {
+        self.extend(total.saturating_sub(self.bytes))
+    }
+
+    /// Transfer only credit already admitted by the bank.
+    pub fn split(&mut self, bytes: usize) -> Option<Self> {
+        self.bytes = self.bytes.checked_sub(bytes)?;
+        Some(Self {
             bank: Arc::clone(&self.bank),
             bytes,
-        }
+        })
     }
 }
 

@@ -76,6 +76,7 @@ impl Scheduler {
         after: &Await<'_, Op, Seat, ScanTypes>,
     ) -> VortexResult<()> {
         let program = &self.program;
+        let op = (g, Goal::Describe);
         // A dense catalog may settle the whole reduction before we visit a group.
         if g == 0
             && !self.prefix
@@ -87,8 +88,10 @@ impl Scheduler {
                 .plan
                 .scalar_partial(requests, &mut program.ctx.clone())
         {
-            self.scan.partition().finish();
-            self.enqueue(0, RowSet::empty(), answer, &[]);
+            if let Some(credit) = self.output_credit(op, &answer, &[], || after.delay(op, 0)) {
+                self.scan.partition().finish();
+                self.enqueue(0, RowSet::empty(), answer, credit);
+            }
             return Ok(());
         }
         let (file, Range { start: base, end }, at, parent) = self.groups[g].clone();
@@ -186,6 +189,7 @@ impl Scheduler {
             } else {
                 None
             };
+            let mut partial = None;
             let (missing, held) = (seen.missing.take(), seen.held.take());
             if missing.is_empty()
                 && let Some((c, s, found)) = layout
@@ -197,7 +201,7 @@ impl Scheduler {
                 } else {
                     None
                 } {
-                    Some(answer) => self.enqueue(base, RowSet::empty(), answer, &[]),
+                    Some(answer) => partial = Some(answer),
                     None => (rows, cols, strips, tables, cold) = (root.rows(), c, s, t, more),
                 }
             }
@@ -242,6 +246,15 @@ impl Scheduler {
                 return Ok(());
             }
             scope.hold(held);
+            if let Some(answer) = partial {
+                let Some(credit) = self.output_credit(op, &answer, &[], || {
+                    *self.opening[g].lock() = Some((root, args, std::mem::take(&mut scope)));
+                    after.delay(op, 0)
+                }) else {
+                    return Ok(());
+                };
+                self.enqueue(base, RowSet::empty(), answer, credit);
+            }
         }
         if program.query.conditions.is_empty() {
             cold.clear()
@@ -585,8 +598,8 @@ impl File {
                             }
                         };
                     let op = (self.g, goal);
-                    let Some(credit) = d.decode(op, i, estimate as usize, || after.delay(op, i))
-                    else {
+                    let estimate = (estimate as usize).max(input.retry_bytes);
+                    let Some(credit) = d.decode(op, i, estimate, || after.delay(op, i)) else {
                         continue;
                     };
                     let mut input = slot.take().unwrap();
@@ -606,10 +619,21 @@ impl File {
                         continue;
                     };
                     let elapsed = now().saturating_sub(start);
+                    let args = std::mem::take(&mut input.args);
                     let made = {
                         let mut value = decoded.lock();
                         let (_, array, _, held) = value.as_mut().unwrap();
-                        let (made, buffers) = memory::retain(credit, array, &[], &input.args);
+                        let Some((made, buffers)) = memory::retain(credit, array, &[], &args, |n| {
+                            d.decode(op, i, n, || {
+                                // Retry with the measured size and the same landed reads.
+                                input.retry_bytes = n;
+                                input.args = args.clone();
+                                *self.inputs[col][i].lock() = Some(input);
+                                after.delay(op, i)
+                            })
+                        }) else {
+                            continue;
+                        };
                         *held = buffers;
                         made as u64
                     };
@@ -642,7 +666,7 @@ impl File {
                             if let Some(other) = slot.as_mut() {
                                 other.held.extend(edge_cells.iter().cloned());
                                 other.args.extend(
-                                    input.args.iter().filter(|a| edges.contains(&a.0)).cloned(),
+                                    args.iter().filter(|a| edges.contains(&a.0)).cloned(),
                                 );
                             }
                         }
@@ -708,9 +732,21 @@ impl File {
                 Goal::Groups => {
                     let live = self.strip(i).current(d, cols, seat, now)?;
                     let pieces = self.pieces(d, i, &live) as usize;
+                    // A parked piece can outlive its original work range.
+                    if pieces > 1 {
+                        self.strip(i).left.store(pieces, Release);
+                    }
                     self.send(push, Goal::Reduce(i, pieces), 0..pieces);
                 }
-                Goal::Reduce(index, count) => self.reduce(d, seat, now, index, i, count)?,
+                Goal::Reduce(index, count) => {
+                    let park = || after.delay((self.g, goal), i);
+                    if self.reduce(d, seat, now, index, (i, count), park)?
+                        && (count == 1 || self.strip(index).left.fetch_sub(1, AcqRel) == 1)
+                        && self.retire(d, push, index)
+                    {
+                        d.active[self.g].store(None);
+                    }
+                }
                 _ => unreachable!(),
             }
         }
