@@ -258,12 +258,11 @@ impl Files {
     }
 
     pub(crate) fn footer(&self, i: usize, session: &VortexSession) -> Option<Cell<Arc<Plan>>> {
-        Some(
-            self.0.locations[i]
-                .format()
-                .ok()?
-                .open(i as u32, self.0.version(i)?.len(), session),
-        )
+        Some(self.0.locations[i].format().ok()?.open(
+            u32::try_from(i).ok()?,
+            self.0.version(i)?.len(),
+            session,
+        ))
     }
 
     pub(crate) fn are_local(&self) -> bool {
@@ -278,7 +277,8 @@ impl Files {
         span: Span,
         reader: &mut LocalReader,
     ) -> VortexResult<ByteBuffer> {
-        Ok(self.try_local(span, reader, true)?.expect("blocking read"))
+        self.try_local(span, reader, true)?
+            .ok_or_else(|| vortex_err!("local file declined a blocking read"))
     }
 
     pub(crate) fn try_local(
@@ -349,7 +349,7 @@ impl Files {
         bank: Arc<Memory>,
     ) -> VortexResult<Arc<T>> {
         let progress = Arc::new(Notify::new());
-        let wake = progress.clone();
+        let wake = Arc::clone(&progress);
         let load = Load::with_bank(root, session, &self.0.objects, bank, move || {
             wake.notify_one()
         });
