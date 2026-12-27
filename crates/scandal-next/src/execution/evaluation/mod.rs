@@ -1,9 +1,9 @@
-//! A device cursor usually offers one operation, and workers take prefixes when a grouped handoff offers several row pieces.
-use super::{Book, Bytes, ConditionId, Engine, Goal, Lattice, Output, Shape, ZoneTable};
+//! A cursor usually offers one operation, and workers take prefixes when a grouped handoff offers several row pieces.
+use super::{Book, Bytes, ConditionId, Goal, Output, Program, ScanTypes, Shape, ZoneTable};
 use crate::condition::Dictionary;
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
-use scandal_next_core::cursor::{Cursor, Partition, Slot, Stretch, intersections};
+use scandal_next_core::work::{Cursor, Partition, Slot, Stretch, intersections};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use vortex_array::ArrayRef;
@@ -16,7 +16,6 @@ pub(crate) mod unnest;
 use crate::plan::{ColumnPlan, Span};
 
 use arc_swap::ArcSwapOption;
-pub(crate) use device::{Address, Scope};
 pub(crate) use pages::Arrived;
 pub(super) use pages::extrema;
 use pages::page_at;
@@ -25,6 +24,7 @@ use planning::{covering, selected};
 use scandal::kernel::RowSet;
 use scandal_next_core::Worker;
 use scandal_next_core::seam::Failure;
+pub(crate) use scheduler::{Address, Scope};
 use std::ops::Range;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
@@ -36,13 +36,13 @@ mod listed;
 #[cfg(test)]
 mod tests;
 
-type Read<'a> = dyn Fn(&device::Address) -> Option<VortexResult<ByteBuffer>> + 'a;
+type Read<'a> = dyn Fn(&scheduler::Address) -> Option<VortexResult<ByteBuffer>> + 'a;
 type Decoded = Mutex<
     Option<(
         RowSet,
         ArrayRef,
         Option<(ConditionId, RowSet)>,
-        Vec<device::Backing>,
+        Vec<scheduler::Backing>,
     )>,
 >;
 type User = (Option<ConditionId>, usize);
@@ -63,14 +63,13 @@ impl Decision {
         self.claim.get()?.decided()
     }
 }
-use device::records::Counts;
+use scheduler::records::Counts;
 type Column = (usize, Arc<ColumnPlan>, Arc<[Page]>, Counts);
-use device::Strip;
+use scheduler::Strip;
 type Seat = (
     Option<(u64, AccumulatorSet)>,
     scandal::kernel::group_by::GroupScratch,
     Vec<(Goal, u64, u64, u64)>,
 );
 
-#[path = "../device/mod.rs"]
-pub(crate) mod device;
+pub(crate) mod scheduler;

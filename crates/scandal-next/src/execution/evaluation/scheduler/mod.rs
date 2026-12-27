@@ -1,4 +1,4 @@
-//! Drive cursor work through the host device. A group owns its column
+//! Drive cursor work through the host scheduler. A group owns its column
 //! slots. Its last row handoff drops the directory for the whole group.
 use super::*;
 use planning::overlaps;
@@ -11,29 +11,29 @@ enum Role {
 
 type OpeningSlot = Mutex<Option<(Arc<Plan>, Args, Scope)>>;
 
-pub(crate) struct Driver {
+pub(crate) struct WorkerState {
     last: Option<Role>,
-    worker: Worker<Op, Seat, Engine>,
+    worker: Worker<Op, Seat, ScanTypes>,
     left: Option<u64>,
 }
 
-impl Driver {
+impl WorkerState {
     pub fn seat(&self) -> usize {
         self.worker.id()
     }
 }
 
 /// The scan may still be cancelled after the last take, while the host drains output.
-/// Only the first terminal result survives the device.
-pub(crate) struct Outside {
-    scan: Arc<Scan>,
-    root: ArcSwapOption<VortexResult<Arc<Device>>>,
+/// Only the first terminal result survives the scheduler.
+pub(crate) struct ScanState {
+    scan: Arc<WorkCursor>,
+    root: ArcSwapOption<VortexResult<Arc<Scheduler>>>,
     records: Arc<Records>,
     bank: Arc<Memory>,
     link: Arc<Link>,
 }
 
-impl Outside {
+impl ScanState {
     pub fn next_read(&self, now: u64) -> Option<Flight> {
         self.root.load().as_deref()?.as_ref().ok()?.next_read(now)
     }
@@ -98,7 +98,7 @@ mod scope;
 use crossbeam_queue::SegQueue;
 use rustc_hash::FxHashMap;
 use scandal::kernel::group_by::eval_grouped_partials;
-use scandal_next_core::cursor::{Await, Input, Push};
+use scandal_next_core::work::{Await, Input, Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use vortex_error::{VortexError, VortexResult, vortex_err};
 
@@ -107,12 +107,12 @@ pub(crate) use io::Flight;
 use io::{Args, Wants};
 use scandal_next_core::{
     Estimate, Link,
-    cursor::{Ask, Memory},
+    work::{Ask, Memory},
 };
 use std::collections::BTreeMap;
 
 type Op = (usize, Goal);
-type Scan = Cursor<Op, Seat, Engine>;
+type WorkCursor = Cursor<Op, Seat, ScanTypes>;
 type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 
@@ -126,7 +126,7 @@ pub(crate) use scope::{Address, Scope};
 
 use file::memory;
 pub(super) use memory::Backing;
-use scandal_next_core::cursor::{Charge, Resume};
+use scandal_next_core::work::{Charge, Resume};
 type Path = BTreeMap<u64, Arc<AtomicU64>>;
 
 type Expose<'a> = dyn Fn(usize, Goal, usize, u64) + 'a;
@@ -143,9 +143,9 @@ fn halfway(mean: u64, ns: u64) -> u64 {
     if mean == 0 { ns } else { mean.midpoint(ns) }
 }
 
-struct Device {
-    lattice: Lattice,
-    scan: Arc<Scan>,
+struct Scheduler {
+    program: Program,
+    scan: Arc<WorkCursor>,
     workers: usize,
     ordered: bool,
     prefix: bool,
@@ -157,7 +157,7 @@ struct Device {
     boundaries: Vec<AtomicUsize>,
     opening: Vec<OpeningSlot>,
     planning: AtomicUsize,
-    front: SegQueue<(u64, Option<usize>, scandal_next_core::cursor::Resume)>,
+    front: SegQueue<(u64, Option<usize>, scandal_next_core::work::Resume)>,
     history: Mutex<Path>,
     width: AtomicUsize,
     needed: AtomicU64,
@@ -183,11 +183,11 @@ struct Device {
     sequence: AtomicU64,
     drain: AtomicUsize,
 }
-impl Lattice {
-    pub(crate) fn drive(self, config: Config, ordered: bool) -> VortexResult<Arc<Outside>> {
-        let mut lattice = self;
+impl Program {
+    pub(crate) fn drive(self, config: Config, ordered: bool) -> VortexResult<Arc<ScanState>> {
+        let mut program = self;
         if let Some(heap) = config.top_k {
-            lattice.top_k(heap)
+            program.top_k(heap)
         }
         // The host's objects, under those that the table lists. A host that starts reads itself
         // knows an object by its number, as the format does.
@@ -195,22 +195,22 @@ impl Lattice {
         scope.resident = config.resident;
         scope.names.add((0..).zip(config.objects));
         let mut catalog = crate::condition::Facts::default();
-        let groups = lattice.enter(ordered, scope, &mut catalog)?;
-        if !lattice.plan.is_dense() {
-            lattice.query.drop_deleted()?
+        let groups = program.enter(ordered, scope, &mut catalog)?;
+        if !program.plan.is_dense() {
+            program.query.drop_deleted()?
         }
-        lattice
+        program
             .query
-            .unnest(&lattice.plan.dtype().clone(), &mut lattice.ctx.clone())?;
+            .unnest(&program.plan.dtype().clone(), &mut program.ctx.clone())?;
 
-        let grown = lattice
+        let grown = program
             .query
             .columns
             .iter()
             .map(|_| Default::default())
             .collect();
-        let tests = &lattice.query.conditions;
-        let advice: Vec<_> = (0..lattice.query.projected)
+        let tests = &program.query.conditions;
+        let advice: Vec<_> = (0..program.query.projected)
             .map(|col| {
                 tests
                     .iter()
@@ -218,7 +218,7 @@ impl Lattice {
                     .map(|c| c.id())
             })
             .collect();
-        let prefix = lattice.limit != u64::MAX;
+        let prefix = program.limit != u64::MAX;
         let speculative = prefix || tests.iter().any(|c| c.is_advice());
         let width = AtomicUsize::new(if speculative {
             config.workers
@@ -236,23 +236,23 @@ impl Lattice {
             (0, Goal::Describe),
             0..1,
             1,
-            lattice.plan.rows(),
+            program.plan.rows(),
         );
         let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
-        let records = Arc::new(Records::new(lattice.query.columns.len()));
+        let records = Arc::new(Records::new(program.query.columns.len()));
         let link = Arc::new(Link::new(Estimate {
             latency_ns: config.link.latency_ns,
             bytes_per_s: config.link.bytes_per_s,
         }));
         let bank = config.bank.unwrap_or_else(|| Memory::new(config.memory));
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
-        let device = Arc::new_cyclic(|weak: &std::sync::Weak<Device>| Device {
-            needed: AtomicU64::new(lattice.limit),
+        let scheduler = Arc::new_cyclic(|weak: &std::sync::Weak<Scheduler>| Scheduler {
+            needed: AtomicU64::new(program.limit),
             until: AtomicU64::new(u64::MAX),
             active: groups.iter().map(|_| ArcSwapOption::empty()).collect(),
             opening: groups.iter().map(|_| Mutex::default()).collect(),
             boundaries: (0..=groups.len()).map(|_| AtomicUsize::new(0)).collect(),
-            lattice,
+            program,
             ordered,
             scan,
             workers,
@@ -292,9 +292,9 @@ impl Lattice {
             movement: Default::default(),
             host: Default::default(),
         });
-        Ok(Arc::new(Outside {
-            scan: device.scan.clone(),
-            root: ArcSwapOption::new(Some(Arc::new(Ok(device)))),
+        Ok(Arc::new(ScanState {
+            scan: scheduler.scan.clone(),
+            root: ArcSwapOption::new(Some(Arc::new(Ok(scheduler)))),
             bank,
             link,
             records,
@@ -302,24 +302,24 @@ impl Lattice {
     }
 }
 
-impl Outside {
-    pub fn driver(&self) -> Option<Driver> {
-        Some(Driver {
+impl ScanState {
+    pub fn driver(&self) -> Option<WorkerState> {
+        Some(WorkerState {
             last: None,
             worker: self.scan.seat()?,
             left: None,
         })
     }
 
-    pub fn step(&self, driver: &mut Driver, now: &dyn Fn() -> u64) -> VortexResult<Progress> {
+    pub fn step(&self, driver: &mut WorkerState, now: &dyn Fn() -> u64) -> VortexResult<Progress> {
         loop {
             let active = self.root.load();
-            let device = match active.as_deref() {
+            let scheduler = match active.as_deref() {
                 None => return Ok(Progress::Done),
                 Some(Err(e)) => return Err(e.clone()),
-                Some(Ok(device)) => device,
+                Some(Ok(scheduler)) => scheduler,
             };
-            match device.poll(driver, now) {
+            match scheduler.poll(driver, now) {
                 Ok(Progress::Done) => self.close(None),
                 Err(e) => self.cancel(e),
                 step => return step,
@@ -329,16 +329,16 @@ impl Outside {
 }
 
 /// Every worker has left, or the scan has ended. Nothing that is still wanted is read.
-impl Drop for Device {
+impl Drop for Scheduler {
     fn drop(&mut self) {
         self.scan.cancel();
         self.memory.handoff(&self.wake)
     }
 }
 
-impl Device {
+impl Scheduler {
     fn proof_version(&self) -> u64 {
-        self.lattice
+        self.program
             .query
             .conditions
             .iter()
@@ -356,7 +356,7 @@ impl Device {
         (start < end, path.len() - path.range(..end).count())
     }
     fn heap(&self) -> bool {
-        self.lattice.order.is_some() && !self.ordered && !self.prefix
+        self.program.order.is_some() && !self.ordered && !self.prefix
     }
     fn admit(&self, start: u64, file: Option<usize>) -> bool {
         let path = self.history.lock();
@@ -380,14 +380,14 @@ impl Device {
         }
         if self.prefix {
             let from = first.unwrap_or(self.groups[row_file].2);
-            let book = self.lattice.rates.load();
+            let book = self.program.rates.load();
             let survive = self
-                .lattice
+                .program
                 .query
                 .conditions
                 .iter()
                 .map(|c| book.filter(Goal::Test(c.id()), 0))
-                .filter(|(_, _, seen)| !self.lattice.query.deletes || seen.is_some())
+                .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
                 .map(|(_, cut, _)| 1. - cut)
                 .product::<f64>();
             if start.saturating_sub(from) as f64 * survive >= self.needed.load(Acquire) as f64 {
@@ -562,8 +562,8 @@ impl Device {
             expose(g, Goal::Visible(0), i, self.groups[k].2);
         }
     }
-    fn poll(&self, driver: &mut Driver, now: &dyn Fn() -> u64) -> VortexResult<Progress> {
-        let Driver { worker, left, last } = driver;
+    fn poll(&self, driver: &mut WorkerState, now: &dyn Fn() -> u64) -> VortexResult<Progress> {
+        let WorkerState { worker, left, last } = driver;
         // The caller tells a failure from the end.
         if self.scan.failure().is_some() {
             return Ok(Progress::Done);
@@ -601,7 +601,7 @@ impl Device {
                 let Some(&(_, _, base, _)) = self.groups.get(g) else {
                     return Ok(());
                 };
-                if self.lattice.plan.rows() == 0 || base >= self.until.load(Acquire) {
+                if self.program.plan.rows() == 0 || base >= self.until.load(Acquire) {
                     return Ok(());
                 }
                 let expose = |g, op, i, start| {
@@ -668,7 +668,7 @@ impl Device {
         if let Some((out, _)) = self.output.pop() {
             return Ok(Progress::Output(out));
         }
-        let Some(Output::Aggregate { keys, requests }) = self.lattice.query.aggregate() else {
+        let Some(Output::Aggregate { keys, requests }) = self.program.query.aggregate() else {
             return Ok(Progress::Done);
         };
         if !keys.is_empty() {
@@ -678,7 +678,7 @@ impl Device {
             let i = self.drain.fetch_add(1, Relaxed);
             if i >= self.workers {
                 if i == self.workers && self.sequence.load(Relaxed) == 0 {
-                    let array = self.lattice.query.empty_group()?.unwrap();
+                    let array = self.program.query.empty_group()?.unwrap();
                     return Ok(Progress::Output(Batch {
                         start: 0,
                         rows: RowSet::empty(),

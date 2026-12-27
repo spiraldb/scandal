@@ -1,5 +1,5 @@
 //! What a list in a page reads.
-use super::device::tests::{Ask, ints, table};
+use super::scheduler::tests::{Ask, ints, table};
 use super::*;
 use crate::plan::{Children, Plan};
 use crate::scan::Wanted;

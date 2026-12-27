@@ -2,10 +2,10 @@
 use super::*;
 use crate::plan::Cell;
 
-pub(in crate::lattice::cursor::device) struct Inputs {
+pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) plan: Arc<ColumnPlan>,
     pub(super) base: u64,
-    pub(in crate::lattice::cursor::device) args: Args,
+    pub(in crate::execution::evaluation::scheduler) args: Args,
     pub(super) new_bytes: usize,
     pub(super) held: Vec<Arc<pages::Shared>>,
     finer: Option<Cell<Arc<ColumnPlan>>>,
@@ -51,7 +51,7 @@ impl Inputs {
 
     pub(super) fn refine(
         &mut self,
-        d: &Device,
+        d: &Scheduler,
         col: usize,
         rows: &RowSet,
         scope: &Scope,
@@ -59,7 +59,7 @@ impl Inputs {
         let cell = self.finer.take().unwrap();
         let args = std::mem::take(&mut self.args);
         let read = |s: &Address| io::bytes(&args, s);
-        let at = Arrived::new(&read, &d.lattice.ctx, scope);
+        let at = Arrived::new(&read, &d.program.ctx, scope);
         let Some(fine) = at.plan(&cell).ok().flatten() else {
             // If the description is unusable the coarse plan still suffices.
             let local = rows.shifted_back(self.base);
@@ -76,7 +76,7 @@ impl Inputs {
             Shape::Concat { row_ends, .. } => row_ends.len(),
             _ => 1,
         };
-        d.lattice.rates.rcu(|old| {
+        d.program.rates.rcu(|old| {
             let mut book = Book::clone(old);
             book.record_width(col, fine.rows().div_ceil(pages.max(1) as u64));
             Arc::new(book)
@@ -92,7 +92,7 @@ impl Inputs {
     }
 }
 
-impl Device {
+impl Scheduler {
     // The next wave waits only for the part of a trip that queued work cannot cover.
     fn wait_bytes(&self) -> u64 {
         self.link
@@ -135,11 +135,11 @@ impl File {
         covered
     }
 
-    pub(in crate::lattice::cursor::device) fn offer(
+    pub(in crate::execution::evaluation::scheduler) fn offer(
         &self,
-        d: &Device,
+        d: &Scheduler,
         fields: Fields,
-        after: &Await<'_, Op, Seat, Engine>,
+        after: &Await<'_, Op, Seat, ScanTypes>,
     ) -> Args {
         let mut pending = vec![];
         for want in fields {
@@ -212,7 +212,7 @@ impl File {
                 pages::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut vec![]);
                 let index = self.scope.keyed(spans).0;
                 let bytes = Inputs::unread(&index);
-                let width = d.lattice.rates.load().width(col).unwrap_or(1);
+                let width = d.program.rates.load().width(col).unwrap_or(1);
                 let covered = Self::coverage(&page.rows, &live, width);
                 let saved = Inputs::unread(&input.args) * ((n - covered) as f64 / n as f64);
                 let wait = if bytes > 0. { d.wait_bytes() } else { 0 };
@@ -244,13 +244,13 @@ impl File {
     /// domain the chance to exclude the page before subscribing to codes.
     pub(super) fn dictionary(
         &self,
-        d: &Device,
+        d: &Scheduler,
         i: usize,
         id: ConditionId,
         live: &mut RowSet,
         fields: &mut Fields,
     ) -> VortexResult<bool> {
-        let test = d.lattice.query.conditions.get(id);
+        let test = d.program.query.conditions.get(id);
         let [col] = test.input.columns[..] else {
             return Ok(false);
         };
@@ -259,14 +259,14 @@ impl File {
         };
         // A single physical input can be a validity stream or the only
         // child of a struct. Neither dictionary describes the parent.
-        let field = &d.lattice.query.columns[col];
+        let field = &d.program.query.columns[col];
         if field.dtype.is_struct() || path != &field.path {
             return Ok(false);
         }
         let goal = Goal::Test(id);
         let generation = test.generation();
         let rate = d
-            .lattice
+            .program
             .rates
             .load()
             .return_on(goal, generation, path, Kind::Dictionary);
@@ -294,11 +294,11 @@ impl File {
                 continue;
             }
             let read = |s: &Address| io::bytes(&input.args, s);
-            let at = Arrived::new(&read, &d.lattice.ctx, &self.scope);
+            let at = Arrived::new(&read, &d.program.ctx, &self.scope);
             if let Some(entries) = at.value(&values.entries().erase())? {
                 let dict = entries.downcast::<Dictionary>().unwrap();
                 let proof =
-                    test.prove_values(page.clone(), &dict.array, &mut d.lattice.ctx.clone())?;
+                    test.prove_values(page.clone(), &dict.array, &mut d.program.ctx.clone())?;
                 tried += page.end - page.start;
                 saved += proof.reject.len();
                 *live = live.difference(&proof.reject);
@@ -342,7 +342,7 @@ impl File {
             }
         }
         if tried > 0 {
-            d.lattice.rates.rcu(|old| {
+            d.program.rates.rcu(|old| {
                 let mut book = Book::clone(old);
                 book.observed((goal, generation), path, Kind::Dictionary, tried, saved);
                 Arc::new(book)
@@ -357,9 +357,9 @@ impl File {
 
     /// Compare proofs independently of the order of exact tests. A map
     /// can spare every input of its test, including other columns.
-    pub(super) fn proof(&self, d: &Device, state: &Facts) -> Option<usize> {
-        let lattice = &d.lattice;
-        let book = lattice.rates.load();
+    pub(super) fn proof(&self, d: &Scheduler, state: &Facts) -> Option<usize> {
+        let program = &d.program;
+        let book = program.rates.load();
         let wait = d.wait_bytes() as f64;
         let facts = self.proofs.load();
         let tests = &facts.as_ref().unwrap().1;
@@ -367,7 +367,7 @@ impl File {
             .1
             .iter()
             .filter_map(|&id| {
-                let test = lattice.query.conditions.get(id);
+                let test = program.query.conditions.get(id);
                 if test.can_fail() {
                     return None;
                 }
@@ -377,7 +377,7 @@ impl File {
                 let mut columns = test.input.columns.clone();
                 if test.is_advice() {
                     for &other in &state.1 {
-                        for &col in &lattice.query.conditions.get(other).input.columns {
+                        for &col in &program.query.conditions.get(other).input.columns {
                             if !columns.contains(&col) {
                                 columns.push(col)
                             }
@@ -412,7 +412,7 @@ impl File {
                         if table.buyer.get().is_some() {
                             return Some((id, index, f64::INFINITY, false));
                         }
-                        let path = &lattice.query.columns[*col].path;
+                        let path = &program.query.columns[*col].path;
                         let rate = book.return_on(goal, generation, path, *kind);
                         let cost = Inputs::unread(args);
                         let mut shared = false;
@@ -450,11 +450,11 @@ impl File {
             .max_by(|a, b| a.2.total_cmp(&b.2))?;
         if trial {
             let Table { col, kind, .. } = &self.cold[index];
-            let path = &lattice.query.columns[*col].path;
+            let path = &program.query.columns[*col].path;
             let goal = Goal::Test(id);
-            let generation = lattice.query.conditions.get(id).generation();
+            let generation = program.query.conditions.get(id).generation();
             let mut won = false;
-            lattice.rates.rcu(|old| {
+            program.rates.rcu(|old| {
                 let mut book = Book::clone(old);
                 won = book.trial(goal, generation, path, *kind);
                 Arc::new(book)
@@ -469,7 +469,7 @@ impl File {
 
     pub(super) fn apply_proof(
         &self,
-        d: &Device,
+        d: &Scheduler,
         push: &SendWork<'_>,
         fields: &mut Fields,
         i: usize,
@@ -489,9 +489,9 @@ impl File {
             installed,
         } = &self.cold[index];
         let id = *buyer.get().unwrap();
-        let lattice = &d.lattice;
-        let path = &lattice.query.columns[*col].path;
-        let generation = lattice.query.conditions.get(id).generation();
+        let program = &d.program;
+        let path = &program.query.columns[*col].path;
+        let generation = program.query.conditions.get(id).generation();
         // Install the table once, under the same lock as a moving bound's
         // refresh. All later stretches see it through the ordinary proofs.
         if !installed.load(Acquire) {
@@ -510,19 +510,19 @@ impl File {
                 }
                 before = before.difference(&tests[id.0 as usize].1);
                 let read = |s: &Address| io::bytes(args, s);
-                let at = Arrived::new(&read, &lattice.ctx, &self.scope);
+                let at = Arrived::new(&read, &program.ctx, &self.scope);
                 let mut decided = 0;
-                if let Some(table) = lattice.table(cell, &at) {
+                if let Some(table) = program.table(cell, &at) {
                     tables.push((range.clone(), vec![(*col, table)]));
                     let version = d.proof_version();
-                    let next = lattice.judge(&tables)?;
+                    let next = program.judge(&tables)?;
                     let (_, accept, reject) = &next[id.0 as usize];
                     decided = before.len() - before.difference(reject).difference(accept).len();
                     self.proofs.store(Some(Arc::new((version, next))));
                 }
                 installed.store(true, Release);
                 drop(tables);
-                lattice.rates.rcu(|old| {
+                program.rates.rcu(|old| {
                     let mut book = Book::clone(old);
                     book.observed(
                         (Goal::Test(id), generation),

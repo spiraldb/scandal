@@ -512,7 +512,7 @@ impl Condition {
         rows: &ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<usize>> {
-        crate::lattice::cursor::unnest::places(self.expands.as_ref().unwrap(), rows, ctx)
+        crate::execution::evaluation::unnest::places(self.expands.as_ref().unwrap(), rows, ctx)
     }
 
     fn proofs(&self) -> Arc<Proofs> {

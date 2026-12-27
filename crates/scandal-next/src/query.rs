@@ -37,8 +37,8 @@ pub(crate) struct BoundQuery {
     pub(crate) projected: usize,
     /// The last column flags the rows that are gone, and the first condition drops them.
     pub(crate) deletes: bool,
-    /// What the cursor makes of an UNNEST.
-    pub(crate) unnest: Option<crate::lattice::cursor::unnest::Unnest>,
+    /// How the scan evaluates UNNEST.
+    pub(crate) unnest: Option<crate::execution::evaluation::unnest::Unnest>,
     /// Projected columns plus required filter dependencies. Advice can use only what is available.
     pub(crate) demanded: usize,
 }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::condition::{Advice, InclusiveUpper, Zone};
-use crate::lattice::Engine;
+use crate::execution::ScanTypes;
 use crate::plan::{Cell, Children, Codec, Cuts, Evidence, Opening, Plan, Run, Span, Step};
 use crate::scan::{Config, Progress, Scan};
 use crate::scan::{Query, Wanted};
@@ -48,7 +48,7 @@ pub(crate) fn partial(
     clippy::disallowed_types,
     reason = "Preserve poison detection in the threaded test harness."
 )]
-fn cursor_staggered() {
+fn staggered_pages() {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = DType::Primitive(PType::I64, NonNullable);
@@ -101,7 +101,7 @@ fn cursor_staggered() {
     );
     let sum =
         AggRequest::top_field(&root, FieldOrdinal(1), IntegerSum.bind(SumWidth::Wide)).unwrap();
-    let lattice = || {
+    let program = || {
         let filter = Some(lt(col("a"), lit(19i64)).bind(&root).unwrap());
         let query = Query {
             rows: None,
@@ -112,7 +112,7 @@ fn cursor_staggered() {
         };
         let mut l = Fixture::new(plan.clone(), query, session.clone());
         l.config.objects = (0..2)
-            .map(|i| crate::lattice::Object {
+            .map(|i| crate::execution::Object {
                 name: vec![i],
                 revision: vec![0],
             })
@@ -129,7 +129,7 @@ fn cursor_staggered() {
     for n in [1, 2, 8, 32] {
         let reads = Arc::new(Mutex::new(vec![]));
         let spans = reads.clone();
-        let (mut poll, finish) = lattice().cursors(
+        let (mut poll, finish) = program().cursors(
             n,
             |_| {},
             move |s| {
@@ -1056,7 +1056,7 @@ fn generated_cases() {
             wanted: Wanted::All,
         };
         let mut l = Fixture::new(case.plan, query, session.clone());
-        l.config.objects = vec![crate::lattice::Object {
+        l.config.objects = vec![crate::execution::Object {
             name: vec![0],
             revision: vec![],
         }];
@@ -1121,7 +1121,7 @@ fn idle_seat_waits_for_the_chosen_test() {
     };
     let mut l = Fixture::new(plan, query, session.clone());
     l.config.objects = (0..2)
-        .map(|i| crate::lattice::Object {
+        .map(|i| crate::execution::Object {
             name: vec![i],
             revision: vec![0],
         })
@@ -1221,7 +1221,7 @@ fn dense_prefix_refills_only_after_the_last_slice() {
     };
     let mut l = Fixture::new(plan, query, session);
     l.config.objects = (0..3)
-        .map(|i| crate::lattice::Object {
+        .map(|i| crate::execution::Object {
             name: vec![i],
             revision: vec![0],
         })
@@ -1232,7 +1232,7 @@ fn dense_prefix_refills_only_after_the_last_slice() {
     let delivered = events.clone();
     // Two groups, each with a one-byte input and two four-i64 views.
     let mut poll = l
-        .drive_cursors(
+        .drive_workers(
             1,
             |_| {},
             move |span| {
@@ -1285,8 +1285,8 @@ impl Fixture {
             config: Config::new(session),
         }
     }
-    /// Image host. Reads complete in the issuing call, on the same device path.
-    fn drive_cursors(
+    /// Image host. Reads complete in the issuing call, on the same scheduler path.
+    fn drive_workers(
         self,
         workers: usize,
         ring: impl Fn(usize) + Send + Sync + 'static,
@@ -1329,13 +1329,13 @@ impl Fixture {
         ring: impl Fn(usize) + Send + Sync + 'static,
         read: impl Fn(Span) -> ByteBuffer + Sync + Send + 'static,
     ) -> (
-        Vec<impl FnMut(&dyn Fn() -> u64) -> Poll<Result<bool, Failure<Engine>>> + Send>,
+        Vec<impl FnMut(&dyn Fn() -> u64) -> Poll<Result<bool, Failure<ScanTypes>>> + Send>,
         impl FnOnce() -> Vec<ArrayRef>,
     ) {
         let out = Arc::new(SegQueue::new());
         let finish = out.clone();
         let drivers = self
-            .drive_cursors(workers, ring, read, None)
+            .drive_workers(workers, ring, read, None)
             .unwrap()
             .into_iter()
             .map(|mut drive| {
@@ -1405,12 +1405,12 @@ fn only_a_whole_proven_page_skips_its_input() {
         ordered: false,
         wanted: Wanted::All,
     };
-    let mut lattice = Fixture::new(Arc::new(plan), query, session);
-    lattice.config.objects.push(crate::lattice::Object {
+    let mut program = Fixture::new(Arc::new(plan), query, session);
+    program.config.objects.push(crate::execution::Object {
         name: vec![0],
         revision: vec![0],
     });
-    let (mut poll, finish) = lattice.cursors(
+    let (mut poll, finish) = program.cursors(
         1,
         |_| {},
         |s| {
@@ -1470,12 +1470,12 @@ fn footer_rejection_needs_neither_the_finer_map_nor_the_page() {
         ordered: false,
         wanted: Wanted::Candidates(vec![advice]),
     };
-    let mut lattice = Fixture::new(Arc::new(plan), query, session);
-    lattice.config.objects.push(crate::lattice::Object {
+    let mut program = Fixture::new(Arc::new(plan), query, session);
+    program.config.objects.push(crate::execution::Object {
         name: vec![0],
         revision: vec![0],
     });
-    let (mut poll, finish) = lattice.cursors(1, |_| {}, |_| panic!("unnecessary read"));
+    let (mut poll, finish) = program.cursors(1, |_| {}, |_| panic!("unnecessary read"));
     loop {
         match poll[0](&|| 0) {
             Poll::Ready(Ok(true)) => (),

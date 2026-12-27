@@ -525,12 +525,12 @@ fn visit(plan: &Arc<Plan>, start: u64, nodes: &mut Vec<(u64, Arc<Plan>)>) -> Vor
                 visit(&child, start + end - child.rows(), nodes)?;
             }
         }
-        _ => vortex_bail!("unsupported cursor input: {plan:?} below a file"),
+        _ => vortex_bail!("unsupported scan input: {plan:?} below a file"),
     }
     Ok(())
 }
 
-pub(in crate::lattice) fn extrema(
+pub(in crate::execution) fn extrema(
     query: &crate::query::BoundQuery,
     limit: u64,
 ) -> Vec<ArcSwapOption<Scalar>> {
@@ -552,7 +552,7 @@ pub(in crate::lattice) fn extrema(
     requests.iter().map(|_| ArcSwapOption::empty()).collect()
 }
 
-impl Lattice {
+impl Program {
     /// Only share a partial that came from rows already in the final reduction.
     /// The choice of seat and the order of publication can only affect pruning.
     pub(super) fn publish_extrema(&self, acc: &AccumulatorSet) {
@@ -624,7 +624,7 @@ impl Lattice {
             .get(index)
             .and_then(|slot| slot.load_full())
             .and_then(|value| {
-                let rank = crate::lattice::rank::encode(&value)?;
+                let rank = crate::execution::rank::encode(&value)?;
                 Some(((if max { rank } else { !rank }, true), (*value).clone()))
             });
         for i in 0..table.row_ends().len() {
@@ -637,7 +637,7 @@ impl Lattice {
             } else {
                 (zone.min?, zone.min_exact)
             };
-            let rank = crate::lattice::rank::encode(&value)?;
+            let rank = crate::execution::rank::encode(&value)?;
             let key = (if max { rank } else { !rank }, exact);
             if best.as_ref().is_none_or(|(prev, _)| key > *prev) {
                 best = Some((key, value))
@@ -691,7 +691,7 @@ impl Lattice {
         &self,
         plan: &Arc<Plan>,
         at: &Arrived<'_>,
-        counts: &device::records::Records,
+        counts: &scheduler::records::Records,
     ) -> VortexResult<Option<Columns>> {
         let fields = &self.query.columns;
         let data = fields.len() - self.query.deletes as usize;
@@ -708,7 +708,7 @@ impl Lattice {
         }
         vortex_ensure!(
             nodes[1..].iter().all(|(_, n)| n.objects().is_empty()),
-            "unsupported cursor input: objects listed below a file"
+            "unsupported scan input: objects listed below a file"
         );
         let mut parts = vec![vec![]; fields.len()];
         let mut found: Found = vec![];
@@ -1082,7 +1082,7 @@ pub(super) fn page_inputs(
 ) -> VortexResult<Arc<ColumnPlan>> {
     vortex_ensure!(
         plan.objects().is_empty(),
-        "unsupported cursor input: objects listed below a file"
+        "unsupported scan input: objects listed below a file"
     );
     let own = |cell: Arc<dyn AnyCell>, spans: &mut Vec<Address>, cells: &mut Vec<_>| {
         needs(&[Need::Value(cell)], scope, spans, cells)
@@ -1163,6 +1163,6 @@ pub(super) fn page_inputs(
                 sizes,
             )?)
         }
-        _ => vortex_bail!("unsupported cursor input: {plan:?} in a page"),
+        _ => vortex_bail!("unsupported scan input: {plan:?} in a page"),
     })
 }

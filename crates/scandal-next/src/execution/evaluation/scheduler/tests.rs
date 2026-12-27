@@ -1,8 +1,8 @@
 use super::*;
 use crate::condition::{Advice, InclusiveUpper, Zone};
+use crate::execution::Object;
+use crate::execution::evaluation::tests::{case, values};
 use crate::fields::Path;
-use crate::lattice::Object;
-use crate::lattice::cursor::tests::{case, values};
 use crate::plan::{Children, Step};
 use crate::scan::{self, Wanted};
 use scandal::plan::IntegerSum;
@@ -227,7 +227,7 @@ fn limit_closes_crossing_pages_without_visiting_the_suffix() {
         }
     }
     assert_eq!(out, [0, 1]);
-    assert_eq!(scan.stats().cursor_max_pages, 1);
+    assert_eq!(scan.stats().max_pages_per_column, 1);
 }
 
 #[test]
@@ -304,15 +304,15 @@ fn check_late_bounds(offsets: &[i64]) {
         }
     }
     assert_eq!(out, [0, 1, 2]);
-    assert_eq!(scan.stats().cursor_late, 9);
+    assert_eq!(scan.stats().late_rejections, 9);
     if offsets.len() == 1 {
-        assert_eq!(scan.stats().cursor_rechecks, [12, 0]);
+        assert_eq!(scan.stats().late_tests, [12, 0]);
     }
-    assert_eq!(scan.stats().cursor_decoded, [12, 3]);
+    assert_eq!(scan.stats().rows_decoded, [12, 3]);
 }
 
 #[test]
-fn generated_cases_on_device() {
+fn generated_cases_on_workers() {
     check_cases(false)
 }
 
@@ -447,7 +447,7 @@ fn one_worker_reads_no_future_file_ends_and_folds_all_files() {
         assert_eq!(
             planned.load(Relaxed),
             file,
-            "planned ahead of a full device"
+            "planned ahead of a full scheduler"
         );
         let start = file as i64 * 3;
         let column = Plan::array(
@@ -501,8 +501,8 @@ fn one_worker_reads_no_future_file_ends_and_folds_all_files() {
                 job.complete(2, Ok(vec![0].into()));
             }
             Progress::Output(batch) => {
-                let state =
-                    crate::lattice::cursor::tests::partial(&batch.array, 0, &mut ctx).unwrap();
+                let state = crate::execution::evaluation::tests::partial(&batch.array, 0, &mut ctx)
+                    .unwrap();
                 partials.push(IntegerSum::wide_value(&state).unwrap().unwrap());
             }
             Progress::Done => break,
@@ -741,7 +741,7 @@ fn bound_after_settlement_suppresses_payload_read() {
             bound.store(0, Relaxed)
         }
     }
-    assert_eq!(scan.stats().cursor_late, 4);
+    assert_eq!(scan.stats().late_rejections, 4);
     assert_eq!(scan.stats().reads, 0);
 }
 
@@ -1089,7 +1089,7 @@ fn shared_irregular_page_ends_need_no_reassembly() {
         rows.extend(batch.positions());
     }
     assert_eq!(rows, (0..12).collect::<Vec<_>>());
-    for counts in scan.stats().cursor_columns {
+    for counts in scan.stats().column_work {
         assert_eq!((counts[0], counts[3], counts[5]), (3, 0, 0));
     }
 }
@@ -1487,13 +1487,13 @@ fn delayed_delivery_only_exempts_its_page_dependencies() {
     let mut path: super::Path = (0..10_000)
         .map(|i| (i, Arc::new(AtomicU64::new(0))))
         .collect();
-    assert_eq!(Device::exposure(&path, 10_000), (false, 10_000));
+    assert_eq!(Scheduler::exposure(&path, 10_000), (false, 10_000));
     // The second projection cannot extend the first delivery's path.
     path[&0].store(2, Release);
     path[&1].store(3, Release);
     path.remove(&2);
-    assert_eq!(Device::exposure(&path, 1), (true, 9997));
-    assert_eq!(Device::exposure(&path, 2), (false, 9997));
+    assert_eq!(Scheduler::exposure(&path, 1), (true, 9997));
+    assert_eq!(Scheduler::exposure(&path, 2), (false, 9997));
     path.remove(&0);
-    assert_eq!(Device::exposure(&path, 2), (true, 9997));
+    assert_eq!(Scheduler::exposure(&path, 2), (true, 9997));
 }

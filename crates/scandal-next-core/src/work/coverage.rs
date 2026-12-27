@@ -202,7 +202,7 @@ impl<T, W> Slot<T, W> {
     /// Queue the maker before exposing the first waiter to another subscriber.
     /// Neither a no-op start callback nor publication around the waiters is possible.
     /// ```compile_fail
-    /// let slot = scandal_next_core::cursor::Slot::<u8,()>::new(0..1);
+    /// let slot = scandal_next_core::work::Slot::<u8,()>::new(0..1);
     /// slot.value.set(1).unwrap();
     /// ```
     pub fn require<M: Clone>(

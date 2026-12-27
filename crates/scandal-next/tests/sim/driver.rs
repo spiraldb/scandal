@@ -21,7 +21,7 @@ use crate::table::Rng;
 use crate::toy::{Probe, Toy};
 
 /// What the hosts here can drive, which is the scan or [`crate::naive::Naive`].
-pub trait Engine: Sync {
+pub trait ScanSource: Sync {
     fn pull(&self, now: u64) -> Option<Issued>;
     fn worker(&self) -> Box<dyn Stepper>;
     fn cancel(&self);
@@ -47,7 +47,7 @@ pub struct Issued {
 }
 pub type Settle = Box<dyn FnOnce(u64, VortexResult<ByteBuffer>) + Send>;
 
-impl Engine for Scan {
+impl ScanSource for Scan {
     fn pull(&self, now: u64) -> Option<Issued> {
         self.next_read(now).map(Issued::from)
     }
@@ -342,7 +342,7 @@ impl Queue {
     }
 }
 
-pub fn run(engine: &dyn Engine, mut setup: Setup) -> Outcome {
+pub fn run(engine: &dyn ScanSource, mut setup: Setup) -> Outcome {
     let mut out = Outcome::default();
     let mut rng = Rng::new(setup.seed ^ 0xD15C);
     let mut queue = Queue {

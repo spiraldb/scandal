@@ -64,7 +64,7 @@ pub(crate) struct Strip {
     gate: AtomicUsize,
 }
 
-impl Device {
+impl Scheduler {
     #[expect(
         clippy::single_range_in_vec_init,
         reason = "One interval, including its boundaries, is the input."
@@ -73,19 +73,19 @@ impl Device {
         &self,
         g: usize,
         expose: &Expose<'_>,
-        after: &Await<'_, Op, Seat, Engine>,
+        after: &Await<'_, Op, Seat, ScanTypes>,
     ) -> VortexResult<()> {
-        let lattice = &self.lattice;
+        let program = &self.program;
         // A dense catalog may settle the whole reduction before we visit a group.
         if g == 0
             && !self.prefix
-            && lattice.query.rows.is_none()
-            && lattice.query.conditions.is_empty()
-            && let Some(Output::Aggregate { keys, requests }) = lattice.query.aggregate()
+            && program.query.rows.is_none()
+            && program.query.conditions.is_empty()
+            && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
             && keys.is_empty()
-            && let Some(answer) = lattice
+            && let Some(answer) = program
                 .plan
-                .scalar_partial(requests, &mut lattice.ctx.clone())
+                .scalar_partial(requests, &mut program.ctx.clone())
         {
             self.scan.partition().finish();
             self.enqueue(0, RowSet::empty(), answer, &[]);
@@ -105,19 +105,19 @@ impl Device {
             );
             self.offer(pending);
         };
-        let selected_rows = lattice.query.rows.as_ref().map(|set| {
+        let selected_rows = program.query.rows.as_ref().map(|set| {
             set.intersect(&RowSet::from_range(base..end))
                 .shifted_back(base)
         });
         let skip = selected_rows.as_ref().is_some_and(RowSet::is_empty) || {
-            let mut ctx = lattice.ctx.clone();
+            let mut ctx = program.ctx.clone();
             // Catalog paths describe data columns only. The synthetic delete flag
             // has its own schema, whose ordinal zero aliases the first data field.
-            lattice
+            program
                 .query
                 .conditions
                 .iter()
-                .skip(usize::from(lattice.query.deletes))
+                .skip(usize::from(program.query.deletes))
                 .map(|c| {
                     Ok(c.judge(&self.catalog, base..end, false, &mut ctx)?
                         .reject
@@ -131,11 +131,11 @@ impl Device {
             Some(turn) => turn,
             None => {
                 self.records.file();
-                let child = match lattice.plan.shape() {
+                let child = match program.plan.shape() {
                     // Never ask a format for what is excluded.
-                    _ if skip => lattice.plan.clone(),
-                    Shape::Concat { .. } => lattice.plan.get(file)?,
-                    _ => lattice.plan.clone(),
+                    _ if skip => program.plan.clone(),
+                    Shape::Concat { .. } => program.plan.get(file)?,
+                    _ => program.plan.clone(),
                 };
                 if g + 1 < self.groups.len() {
                     expose(g + 1, Goal::Describe, 0, at + end - base)
@@ -149,7 +149,7 @@ impl Device {
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
             let read = |s: &Address| io::bytes(&args, s);
             scope.list(root.objects());
-            let mut seen = Arrived::new(&read, &lattice.ctx, &scope);
+            let mut seen = Arrived::new(&read, &program.ctx, &scope);
             while let Shape::Unopened(cell) = root.shape()
                 && let Some(value) = seen.value(&cell.erase())?
             {
@@ -157,20 +157,20 @@ impl Device {
                 if !root.objects().is_empty() {
                     drop(seen);
                     scope.list(root.objects());
-                    seen = Arrived::new(&read, &lattice.ctx, &scope);
+                    seen = Arrived::new(&read, &program.ctx, &scope);
                 }
             }
             // A dense unfiltered prefix needs only the groups through
             // its last possible row. Leave the remaining producers untouched.
             if self.prefix
-                && !lattice.query.expands()
+                && !program.query.expands()
                 && selected_rows.is_none()
-                && lattice.query.conditions.len() == usize::from(lattice.query.deletes)
+                && program.query.conditions.len() == usize::from(program.query.deletes)
                 && root.is_dense()
-                && root.rows() > lattice.limit
+                && root.rows() > program.limit
                 && let Shape::Concat { row_ends, .. } = root.shape()
             {
-                let n = row_ends.partition_point(|&e| e < lattice.limit) + 1;
+                let n = row_ends.partition_point(|&e| e < program.limit) + 1;
                 if n < row_ends.len() {
                     let prefix = (0..n)
                         .map(|i| root.get(i))
@@ -178,11 +178,11 @@ impl Device {
                     drop(seen);
                     scope.hold(root.held().to_vec());
                     root = Arc::new(Plan::concat(root.dtype().clone(), prefix)?);
-                    seen = Arrived::new(&read, &lattice.ctx, &scope);
+                    seen = Arrived::new(&read, &program.ctx, &scope);
                 }
             }
             let layout = if seen.missing.borrow().is_empty() && root.rows() > 0 {
-                lattice.columns_of(&root, &seen, &self.records)?
+                program.columns_of(&root, &seen, &self.records)?
             } else {
                 None
             };
@@ -190,10 +190,10 @@ impl Device {
             if missing.is_empty()
                 && let Some((c, s, found)) = layout
                 && !s.is_empty()
-                && let Some((t, more)) = lattice.zone_inputs(root.rows(), found, &seen, false)?
+                && let Some((t, more)) = program.zone_inputs(root.rows(), found, &seen, false)?
             {
                 match if !self.prefix && selected_rows.is_none() {
-                    lattice.answer(root.rows(), &t, &c, &seen)?
+                    program.answer(root.rows(), &t, &c, &seen)?
                 } else {
                     None
                 } {
@@ -209,10 +209,10 @@ impl Device {
             if wave.is_empty()
                 && !self.prefix
                 && selected_rows.is_none()
-                && lattice.query.conditions.is_empty()
+                && program.query.conditions.is_empty()
                 && let [column] = cols.as_slice()
                 && let Shape::Leaf(leaf) = column.1.shape()
-                && let Some(Output::Aggregate { keys, requests }) = lattice.query.aggregate()
+                && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
                 && keys.is_empty()
                 && requests
                     .iter()
@@ -243,7 +243,7 @@ impl Device {
             }
             scope.hold(held);
         }
-        if lattice.query.conditions.is_empty() {
+        if program.query.conditions.is_empty() {
             cold.clear()
         }
         let cold = cold
@@ -265,13 +265,13 @@ impl Device {
             .collect();
         let proofs = ArcSwapOption::from(Some(Arc::new((
             self.proof_version(),
-            lattice.judge(&tables)?,
+            program.judge(&tables)?,
         ))));
         let strips: planning::Layout = strips.into_iter().map(|r| (r, OnceLock::new())).collect();
         let through = AtomicUsize::new(strips.len());
         let known: Arc<[_]> = cols
             .iter()
-            .take(lattice.query.projected)
+            .take(program.query.projected)
             .map(|c| c.2.clone())
             .collect();
         let users: Vec<Vec<_>> = cols
@@ -305,7 +305,7 @@ impl Device {
             strips,
             proofs,
             selected: selected_rows,
-            conditions: lattice.query.conditions.iter().count(),
+            conditions: program.query.conditions.iter().count(),
             scope,
         });
         self.active[g].store(Some(file));
@@ -352,7 +352,7 @@ impl File {
         overlaps(&self.strips, &page.rows).take_while(move |&i| i < end)
     }
 
-    fn claim(&self, d: &Device, i: usize) -> &Partition {
+    fn claim(&self, d: &Scheduler, i: usize) -> &Partition {
         let part = self.partition.get_or_init(|| {
             d.scan
                 .partition()
@@ -379,7 +379,7 @@ impl File {
         let rows = RowSet::from_range(page.rows.start - base..page.rows.end - base);
         Inputs::new(node, base, &rows, &self.scope)
     }
-    fn install(&self, d: &Device, i: usize) -> VortexResult<usize> {
+    fn install(&self, d: &Scheduler, i: usize) -> VortexResult<usize> {
         let span = &self.strips[i].0;
         let cols = &self.cols;
         let mut charge = 0;
@@ -403,14 +403,14 @@ impl File {
     }
     fn plan(
         &self,
-        d: &Device,
+        d: &Scheduler,
         start: usize,
         expose: &Expose<'_>,
         push: &SendWork<'_>,
         fields: &mut Fields,
     ) -> VortexResult<()> {
-        let (lattice, goal) = (&d.lattice, Goal::Visible(0));
-        let tests = &lattice.query.conditions;
+        let (program, goal) = (&d.program, Goal::Visible(0));
+        let tests = &program.query.conditions;
         let more = if d.speculative { 1 } else { d.need().max(1) };
 
         let mut room = d.memory.available();
@@ -454,7 +454,7 @@ impl File {
             // The same resident evidence can exclude a different set of pages after a delivery.
             let mut proofs = self.proofs.load_full().unwrap();
             if proofs.0 != version {
-                proofs = Arc::new((version, lattice.judge(&self.tables.lock())?));
+                proofs = Arc::new((version, program.judge(&self.tables.lock())?));
                 self.proofs.store(Some(proofs.clone()));
             }
             let mut state = self.strip(i).state.lock();
@@ -482,7 +482,7 @@ impl File {
 
     fn release_payload(
         &self,
-        d: &Device,
+        d: &Scheduler,
         push: &SendWork<'_>,
         fields: &mut Fields,
         seat: &mut Seat,
@@ -513,18 +513,18 @@ impl File {
     )]
     pub(super) fn run(
         &self,
-        d: &Device,
+        d: &Scheduler,
         goal: Goal,
         range: Range<usize>,
-        after: &Await<'_, Op, Seat, Engine>,
+        after: &Await<'_, Op, Seat, ScanTypes>,
         push: &SendWork<'_>,
         expose: &Expose<'_>,
         fields: &mut Fields,
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
     ) -> VortexResult<()> {
-        let (lattice, cols) = (&d.lattice, &self.cols);
-        let tests = &lattice.query.conditions;
+        let (program, cols) = (&d.program, &self.cols);
+        let tests = &program.query.conditions;
 
         for i in range {
             match goal {
@@ -592,8 +592,8 @@ impl File {
                     drop(slot);
                     let start = now();
                     let read = |s: &Address| io::bytes(&input.args, s);
-                    let at = Arrived::new(&read, &lattice.ctx, &self.scope);
-                    let decoded = lattice.decode_page(col, input.base, &input.plan, rows, &at)?;
+                    let at = Arrived::new(&read, &program.ctx, &self.scope);
+                    let decoded = program.decode_page(col, input.base, &input.plan, rows, &at)?;
                     let (missing, edges) = (at.missing.take(), at.edges.take());
                     let edge_cells = at.edge_cells.take();
                     let Some(decoded) = decoded else {
@@ -615,7 +615,7 @@ impl File {
                     for (sum, n) in d.grown[col].iter().zip([bytes, made]) {
                         sum.fetch_add(n, Relaxed);
                     }
-                    d.records.page(lattice, col, n, &decoded, elapsed);
+                    d.records.page(program, col, n, &decoded, elapsed);
                     if !tests.is_empty() {
                         seat.2.push((goal, n, 0, elapsed))
                     }
@@ -666,11 +666,11 @@ impl File {
                     }
                     let c = tests.get(id);
                     let version = c.generation();
-                    let hits = match lattice.test_rows(id, cols, &strip.rows, &under, seat, now) {
+                    let hits = match program.test_rows(id, cols, &strip.rows, &under, seat, now) {
                         // The rows before the failure may be all that a limit needs.
                         Err(cause) if d.prefix => {
                             let (hits, end) =
-                                lattice.before_failure(id, cols, &strip.rows, &under)?;
+                                program.before_failure(id, cols, &strip.rows, &under)?;
                             let mut state = state.lock();
                             state.0 = state.0.intersect(&RowSet::from_range(0..end));
                             state.3 = Some(cause);

@@ -2,7 +2,7 @@
 //! only columns that have already arrived. Nothing waits for a hint.
 use super::*;
 
-impl Lattice {
+impl Program {
     /// What passes before the first row that fails, and that row.
     pub(super) fn before_failure(
         &self,
@@ -88,7 +88,7 @@ impl Lattice {
 impl Strip {
     pub(super) fn current(
         &self,
-        d: &Device,
+        d: &Scheduler,
         cols: &[Column],
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
@@ -100,7 +100,7 @@ impl Strip {
             return Ok(facts.0.clone());
         }
         let rows = &self.decision.rows;
-        for c in d.lattice.query.conditions.iter().filter(|c| c.is_advice()) {
+        for c in d.program.query.conditions.iter().filter(|c| c.is_advice()) {
             let seen = &mut facts.2[c.id().0 as usize];
             let version = c.generation();
             if version <= *seen || !c.is_usable() {
@@ -120,15 +120,15 @@ impl Strip {
         }
         while !facts.1.is_empty() && !facts.0.is_empty() {
             let best = d
-                .lattice
+                .program
                 .choose_test(&self.decision, &facts, cols, |_| false, |_, _| 0.);
             let id = facts.1.remove(best);
-            facts.0 = d.lattice.test_rows(id, cols, rows, &facts.0, seat, now)?;
+            facts.0 = d.program.test_rows(id, cols, rows, &facts.0, seat, now)?;
             d.records.late(seat);
         }
         // Other stretches can use the observed selectivity while this
         // one waits for its payload.
-        d.lattice.publish_samples(&mut seat.2);
+        d.program.publish_samples(&mut seat.2);
         Ok(facts.0.clone())
     }
 }

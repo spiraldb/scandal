@@ -69,7 +69,7 @@ impl Sources {
 }
 
 type Keys =
-    FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, scandal_next_core::cursor::Resume<Op>>>>;
+    FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, scandal_next_core::work::Resume<Op>>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
 #[derive(Default)]
@@ -102,7 +102,7 @@ impl Scope {
         self.names.add(objects.iter().cloned());
     }
 
-    pub(in crate::lattice::cursor) fn bind(&self, span: Span) -> Address {
+    pub(in crate::execution::evaluation) fn bind(&self, span: Span) -> Address {
         Address {
             span,
             source: self.names.source(span.object),
@@ -135,7 +135,7 @@ impl Scope {
         }
     }
 
-    pub(in crate::lattice::cursor) fn find(
+    pub(in crate::execution::evaluation) fn find(
         &self,
         cell: &Arc<dyn AnyCell>,
     ) -> Option<(&Self, Arc<pages::Shared>)> {
@@ -145,7 +145,10 @@ impl Scope {
         })
     }
 
-    pub(in crate::lattice::cursor) fn intern(&self, cell: Arc<dyn AnyCell>) -> Arc<pages::Shared> {
+    pub(in crate::execution::evaluation) fn intern(
+        &self,
+        cell: Arc<dyn AnyCell>,
+    ) -> Arc<pages::Shared> {
         if let Some((_, shared)) = self.above.as_ref().and_then(|a| a.find(&cell)) {
             return shared;
         }
@@ -164,7 +167,7 @@ impl Scope {
         cells.into_iter().map(|c| self.intern(c)).collect()
     }
 
-    pub(in crate::lattice::cursor) fn lend(&self, addr: &Address) -> Option<Bytes> {
+    pub(in crate::execution::evaluation) fn lend(&self, addr: &Address) -> Option<Bytes> {
         if self.names.source(addr.span.object) == addr.source
             && let Some(bytes) = self.lent.iter().find_map(|r| r.lend(addr.span))
         {
@@ -204,7 +207,7 @@ impl Scope {
             .map_or_else(|| addr.clone(), |a| a.short(addr))
     }
 
-    pub(in crate::lattice::cursor) fn extend(
+    pub(in crate::execution::evaluation) fn extend(
         &self,
         addr: &Address,
         read: &Read<'_>,

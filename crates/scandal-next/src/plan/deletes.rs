@@ -140,7 +140,7 @@ impl ColumnPlan {
     }
 
     // Scan only. Remove with evidence::Visit, whose delete consumer
-    // takes a whole set. Lattice places the flag plan directly.
+    // takes a whole set. Program places the flag plan directly.
     pub(crate) fn delete_set(&self) -> VortexResult<Arc<dyn AnyCell>> {
         // The set backing Flags is already the answer. A fresh cell
         // would turn resident deletes into a wait and lose pruning.

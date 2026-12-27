@@ -137,7 +137,7 @@ fn rows(
     Ok(())
 }
 
-/// The snapshot on the cursor, which is given no object: every file is read
+/// The snapshot through the scan, which is given no object: every file is read
 /// by the name that the plan lists it under. The rows, their number, and the reads of each file.
 fn by_name(
     table: &Table,

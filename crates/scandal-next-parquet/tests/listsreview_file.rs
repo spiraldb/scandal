@@ -108,7 +108,7 @@ fn parent_filter() {
 }
 
 #[test]
-#[ignore = "lattice does not offer external indexes for output-only columns"]
+#[ignore = "the scan does not offer external indexes for output-only columns"]
 fn parent_filter_external_indexes() {
     filtered(Some(vec![KeyValue::new(
         "padding".to_owned(),

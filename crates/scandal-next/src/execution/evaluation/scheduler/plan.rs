@@ -19,7 +19,7 @@ pub(super) type Cold = Vec<(Range<u64>, usize, Kind, Arc<dyn AnyCell>)>;
 
 pub(super) type Tables = Vec<(Range<u64>, Vec<(usize, Arc<ZoneTable>)>)>;
 
-impl Lattice {
+impl Program {
     /// The files, or the groups of the only one, with their addresses and where they stand in the
     /// order of visits. A heap takes those with the best known keys first.
     pub(super) fn enter(
@@ -149,7 +149,7 @@ impl Lattice {
 
     /// Tables at hand and optional evidence for tests still undecided. None if no row can
     /// pass, which is asked before layouts are read and before any of those tables is.
-    pub(in crate::lattice::cursor) fn zone_inputs(
+    pub(in crate::execution::evaluation) fn zone_inputs(
         &self,
         rows: u64,
         found: Found,

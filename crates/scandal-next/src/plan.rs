@@ -422,7 +422,7 @@ impl Cuts {
     }
 }
 
-/// Engine interface for interpreters that supply the declared inputs in order.
+/// Plan interface for interpreters that supply the declared inputs in order.
 /// Use [`Codec`] to implement a reader.
 #[doc(hidden)]
 pub trait ErasedCodec: Any + Send + Sync {

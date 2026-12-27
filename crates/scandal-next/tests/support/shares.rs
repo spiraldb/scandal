@@ -186,7 +186,7 @@ pub fn check(
                 })
                 .collect();
             let addresses = RowSet::from_indices(expected.iter().map(|r| r.0).collect()).unwrap();
-            let cursor = run(
+            let actual = run(
                 plan(),
                 files,
                 session,
@@ -195,19 +195,19 @@ pub fn check(
                 rows.clone(),
             );
             assert_eq!(
-                cursor.0.len(),
+                actual.0.len(),
                 expected.len(),
                 "{key} < {bound:?}, selection {i}"
             );
-            for (got, (at, _, want)) in cursor.0.iter().zip(expected) {
+            for (got, (at, _, want)) in actual.0.iter().zip(expected) {
                 assert_eq!(
                     got, want,
                     "source row {at}, {key} < {bound:?}, selection {i}"
                 );
             }
-            assert_eq!(cursor.1, addresses, "{key} < {bound:?}, selection {i}");
+            assert_eq!(actual.1, addresses, "{key} < {bound:?}, selection {i}");
             if i == 0 {
-                kept.push(cursor.0.len())
+                kept.push(actual.0.len())
             }
         }
     }
@@ -258,7 +258,7 @@ pub fn lists(
             }
         }
     }
-    let cursor = {
+    let actual = {
         let dtype = plan.dtype();
         let path = FieldPath::from_name(name);
         let nulls = UnnestNullHandling::PreserveNullsAndEmpty;
@@ -289,7 +289,7 @@ pub fn lists(
             execute(plan.clone(), &files, session, query, 1)
         })
     };
-    for (i, (rows, places)) in cursor.into_iter().enumerate() {
+    for (i, (rows, places)) in actual.into_iter().enumerate() {
         assert_eq!(rows, expected[i], "list query {i}");
         // Only row-preserving projections carry source addresses.
         let addresses = if i == 0 {

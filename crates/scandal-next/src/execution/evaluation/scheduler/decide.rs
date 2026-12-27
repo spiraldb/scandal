@@ -6,7 +6,7 @@ impl File {
     pub(super) fn send(&self, push: &SendWork<'_>, op: Goal, r: Range<usize>) {
         push((self.g, op), r, 1)
     }
-    pub(super) fn signal(&self, d: &Device, push: &SendWork<'_>, i: usize, op: Goal) {
+    pub(super) fn signal(&self, d: &Scheduler, push: &SendWork<'_>, i: usize, op: Goal) {
         let (bit, chain) = if op == Goal::Rank {
             (1, d.prefix)
         } else {
@@ -36,14 +36,14 @@ impl File {
     }
     pub(super) fn choose(
         &self,
-        d: &Device,
+        d: &Scheduler,
         push: &SendWork<'_>,
         fields: &mut Fields,
         goal: Goal,
         i: usize,
         hits: Option<RowSet>,
     ) -> VortexResult<()> {
-        let (lattice, cols) = (&d.lattice, &self.cols);
+        let (program, cols) = (&d.program, &self.cols);
         let Strip {
             decision: strip,
             state,
@@ -60,7 +60,7 @@ impl File {
             // An infallible test may spare the delete read. Price the actual blob,
             // since its decoded flags can be much smaller than its position list.
             let bytes = |id: &ConditionId| {
-                lattice
+                program
                     .query
                     .conditions
                     .get(*id)
@@ -83,7 +83,7 @@ impl File {
                     })
                     .sum::<f64>()
             };
-            let deletes = if lattice.query.deletes
+            let deletes = if program.query.deletes
                 && state.1.len() > 1
                 && state.1.contains(&ConditionId(0))
             {
@@ -96,7 +96,7 @@ impl File {
                 cost == 0. || cost < deletes
             };
             let (setup, each) = d.link.price().unwrap_or_default();
-            let best = lattice.choose_test(strip, &state, cols, near, |col, j| {
+            let best = program.choose_test(strip, &state, cols, near, |col, j| {
                 self.inputs[col][j].lock().as_ref().map_or(0., |input| {
                     input
                         .args
@@ -121,7 +121,7 @@ impl File {
             if self.dictionary(d, i, id, &mut state.0, fields)? {
                 return Ok(());
             }
-            let book = lattice.rates.load();
+            let book = program.rates.load();
             if matches!(goal, Goal::Visible(_))
                 && self.cold.is_empty()
                 && !d.speculative
@@ -146,7 +146,7 @@ impl File {
                 .difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
             drop(state);
             let mut need = vec![];
-            for &col in &lattice.query.conditions.get(id).input.columns {
+            for &col in &program.query.conditions.get(id).input.columns {
                 for j in covering(&cols[col], &strip.rows) {
                     if needed.overlaps_range(cols[col].2[j].rows.clone()) {
                         need.push((col, j))
@@ -174,7 +174,7 @@ impl File {
 
     fn settle(
         &self,
-        d: &Device,
+        d: &Scheduler,
         push: &SendWork<'_>,
         fields: &mut Fields,
         i: usize,
@@ -190,7 +190,7 @@ impl File {
             .filter(|_| self.rows > 0);
         let mut ready = vec![];
         let places = if d.prefix && !state.0.is_empty() {
-            d.lattice.occurrences(cols, &strip.rows, &state.0)?
+            d.program.occurrences(cols, &strip.rows, &state.0)?
         } else {
             None
         };
@@ -254,7 +254,7 @@ impl File {
                             )
                             .into_array(),
                         )?
-                        .execute::<Canonical>(&mut d.lattice.ctx.clone())?
+                        .execute::<Canonical>(&mut d.program.ctx.clone())?
                         .into_array();
                     let (_, credit) = memory::retain(d.memory.empty(), &dense, held, &[]);
                     *held = credit;

@@ -21,7 +21,7 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use crate::driver::{Act, Engine, Issued, Stepper};
+use crate::driver::{Act, Issued, ScanSource, Stepper};
 use crate::table::*;
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -569,7 +569,7 @@ impl State {
     }
 }
 
-impl Engine for Naive {
+impl ScanSource for Naive {
     fn pull(&self, _: u64) -> Option<Issued> {
         let mut state = self.0.state.lock();
         if state.end.is_some() {

@@ -1,4 +1,4 @@
-//! The host counts feature and the device tests opt into work records.
+//! The host counts feature and the scheduler tests opt into work records.
 use super::*;
 #[cfg(any(test, feature = "counters"))]
 pub(crate) type Counts = Arc<[AtomicU64; 7]>;
@@ -69,7 +69,7 @@ impl Records {
     }
     pub(super) fn page(
         &self,
-        _l: &Lattice,
+        _l: &Program,
         _col: usize,
         _rows: u64,
         _value: &Decoded,
@@ -116,19 +116,19 @@ impl Records {
                 reads,
                 bytes_read,
                 bytes_bridged,
-                cursor_decoded: [n(2), n(3)],
-                cursor_late: n(4),
+                rows_decoded: [n(2), n(3)],
+                late_rejections: n(4),
 
-                cursor_rechecks: [n(10), n(11)],
-                cursor_folds: std::array::from_fn(|i| n(6 + i)),
+                late_tests: [n(10), n(11)],
+                aggregate_work: std::array::from_fn(|i| n(6 + i)),
 
-                cursor_max_pages: self
+                max_pages_per_column: self
                     .pages
                     .iter()
                     .map(|c| c[0].load(Relaxed))
                     .max()
                     .unwrap_or(0),
-                cursor_columns: self
+                column_work: self
                     .pages
                     .iter()
                     .map(|c| std::array::from_fn(|i| c[i].load(Relaxed)))

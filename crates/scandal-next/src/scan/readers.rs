@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicUsize;
 #[derive(Default)]
 pub struct ReaderQueue(Arc<AtomicUsize>);
 
-/// A queued call, with no read or place on the device reserved.
+/// A queued call, with no read or place on the scheduler reserved.
 pub struct QueuedReader(Arc<AtomicUsize>);
 
 impl ReaderQueue {

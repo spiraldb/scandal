@@ -10,7 +10,7 @@
         reason = "Test fixtures use bounded inputs and fail on unexpected results."
     )
 )]
-//! The cursor against the source batch, on Vortex files.
+//! The scan against the source batch, on Vortex files.
 
 #[allow(dead_code)]
 #[path = "../../scandal-next-parquet/tests/common/mod.rs"]

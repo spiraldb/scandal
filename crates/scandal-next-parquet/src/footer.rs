@@ -49,7 +49,7 @@ pub fn open_format(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<P
 }
 
 /// Lists of scalars and structs of scalars as offsets and independent element
-/// columns for the lattice. The older scan still requires whole lists via [`open`].
+/// columns. For whole lists use [`open`].
 pub fn open_apart(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     open_file(object, len, session, None, true, File::plan)
 }

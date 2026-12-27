@@ -207,7 +207,7 @@ impl BoundQuery {
     }
 }
 
-impl Lattice {
+impl Program {
     /// The row of each occurrence that these rows put out. None if every row is one.
     pub(super) fn occurrences(
         &self,

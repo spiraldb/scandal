@@ -10,11 +10,11 @@ use parking_lot::Mutex;
 use scandal_next::plan::Span;
 use vortex_error::vortex_err;
 
-use crate::driver::{Act, Engine, Issued, Outcome, Setup, Stepper};
+use crate::driver::{Act, Issued, Outcome, ScanSource, Setup, Stepper};
 use crate::table::Rng;
 
 struct Host<'a> {
-    engine: &'a dyn Engine,
+    engine: &'a dyn ScanSource,
     setup: Mutex<Setup<'a>>,
     out: Mutex<Outcome>,
     cancelled: AtomicBool,
@@ -163,7 +163,7 @@ impl Host<'_> {
 }
 
 /// Reads are done by the workers or by threads that do nothing else, as the seed has it.
-pub fn run(engine: &dyn Engine, setup: Setup) -> Outcome {
+pub fn run(engine: &dyn ScanSource, setup: Setup) -> Outcome {
     let mut rng = Rng::new(setup.seed ^ 0x7EAD);
     let (workers, readers) = (
         setup.workers,

@@ -8,7 +8,7 @@ use vortex_array::{
 
 pub(super) type Layout = Vec<(Range<u64>, OnceLock<Strip>)>;
 
-impl Lattice {
+impl Program {
     /// The pages of whichever column has the fewest, a tested one if any is.
     pub(super) fn stretches(&self, ends: &[Option<Vec<u64>>], rows: u64) -> Vec<Range<u64>> {
         let fewest = |cols: &mut dyn Iterator<Item = usize>| {
@@ -143,7 +143,7 @@ pub(super) fn select(
     column: &Column,
     span: &Range<u64>,
     rows: &RowSet,
-    mut keep: impl FnMut(&[device::Backing]),
+    mut keep: impl FnMut(&[scheduler::Backing]),
 ) -> VortexResult<ArrayRef> {
     let mut parts = vec![];
     for i in covering(column, span) {
@@ -164,7 +164,7 @@ pub(super) fn select(
         }
         let bounds = span.start.max(page.rows.start)..span.end.min(page.rows.end);
         let ranks = under.ranks();
-        device::records::add(&column.3, 3, 1);
+        scheduler::records::add(&column.3, 3, 1);
         // Keep the dictionary visible to consumers of a row piece.
         // A slice around it would make them gather every entry first.
         let dict = array.as_opt::<Dict>();
@@ -175,7 +175,7 @@ pub(super) fn select(
         let part = if wanted == local {
             part
         } else {
-            device::records::add(&column.3, 4, 1);
+            scheduler::records::add(&column.3, 4, 1);
             part.filter(local.subset_positional_mask(&wanted))?
         };
         parts.push(match dict {
@@ -186,7 +186,7 @@ pub(super) fn select(
     if parts.len() == 1 {
         return Ok(parts.pop().unwrap());
     }
-    device::records::add(&column.3, 5, 1);
+    scheduler::records::add(&column.3, 5, 1);
     let dtype = parts
         .first()
         .map_or(column.1.dtype(), |a| a.dtype())

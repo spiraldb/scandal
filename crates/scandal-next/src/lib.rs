@@ -5,8 +5,8 @@ pub mod aggregate;
 #[path = "../tests/support/audit/mod.rs"]
 pub mod audit;
 pub mod condition;
+mod execution;
 pub mod fields;
-mod lattice;
 mod ledger;
 pub use scandal_next_core::link;
 #[cfg(feature = "counters")]

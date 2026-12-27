@@ -16,7 +16,7 @@ use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
 use super::Object;
-use crate::lattice::cursor::{Arrived, Scope};
+use crate::execution::evaluation::{Arrived, Scope};
 use crate::plan::{AnyCell, Cell, Need, Span};
 
 #[cfg(test)]
@@ -188,7 +188,8 @@ impl<T: Send + Sync + 'static> Load<T> {
             self.landed.0.push((span, bytes));
         }
         let (landed, mut root, mut missing) = (&self.landed, None, vec![]);
-        let read = |address: &crate::lattice::cursor::Address| landed.get(address.span).map(Ok);
+        let read =
+            |address: &crate::execution::evaluation::Address| landed.get(address.span).map(Ok);
         let seen = Arrived::new(&read, &self.ctx, &self.scope);
         for cell in &self.cells {
             root = catch_unwind(AssertUnwindSafe(|| seen.value(cell)))

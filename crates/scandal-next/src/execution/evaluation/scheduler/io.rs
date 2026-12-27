@@ -1,8 +1,8 @@
 //! What is wanted stays as it was asked for until the host can start a read. Only then are
 //! neighbours joined, across all the columns of the last stretch, and one read is formed.
 use super::*;
-use scandal_next_core::cursor::Resume;
 use scandal_next_core::seam::Buffer;
+use scandal_next_core::work::Resume;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::Weak;
 
@@ -24,9 +24,9 @@ type Instance = (Address, Piece);
 type Piece = Weak<Slot<VortexResult<Bytes>, Resume<Op>>>;
 
 pub(super) fn fetch(
-    d: &Device,
+    d: &Scheduler,
     from: u64,
-    after: &scandal_next_core::cursor::Await<'_, Op, Seat, Engine>,
+    after: &scandal_next_core::work::Await<'_, Op, Seat, ScanTypes>,
     wants: &mut Args,
     op: Option<Op>,
     i: usize,
@@ -55,7 +55,7 @@ pub(super) fn bytes(args: &Args, span: &Address) -> Option<VortexResult<ByteBuff
 
 /// One read under way. The host has it, and only it can settle it.
 pub(crate) struct Flight {
-    device: Weak<Device>,
+    scheduler: Weak<Scheduler>,
     records: Arc<Records>,
     pieces: Vec<Instance>,
     credit: Charge,
@@ -91,7 +91,7 @@ impl Flight {
             .flying
             .fetch_sub(self.span.len as usize, Relaxed);
         // Of a scan that has ended nothing is left but the bytes.
-        let Some(d) = self.device.upgrade() else {
+        let Some(d) = self.scheduler.upgrade() else {
             self.records
                 .abandoned
                 .fetch_add(self.span.len.into(), Relaxed);
@@ -153,7 +153,7 @@ impl Flight {
         self.records
             .flying
             .fetch_sub(self.span.len as usize, Relaxed);
-        let Some(d) = self.device.upgrade() else {
+        let Some(d) = self.scheduler.upgrade() else {
             return;
         };
         drop(self.credit);
@@ -162,7 +162,7 @@ impl Flight {
     }
 }
 
-impl Device {
+impl Scheduler {
     fn add(&self, first: bool, args: impl Iterator<Item = Instance>) {
         let mut queue = self.wants.queue.lock();
         let end = self.until.load(Acquire);
@@ -406,7 +406,7 @@ impl Device {
             len: len as u32,
         };
         Some(Flight {
-            device: Arc::downgrade(self),
+            scheduler: Arc::downgrade(self),
             records: self.records.clone(),
             pieces,
             credit,

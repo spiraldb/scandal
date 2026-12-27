@@ -10,7 +10,7 @@
         reason = "Test fixtures use bounded inputs and fail on unexpected results."
     )
 )]
-//! The cursor against the source batch, on Parquet files.
+//! The scan against the source batch, on Parquet files.
 
 #[allow(dead_code)]
 mod common;

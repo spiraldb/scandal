@@ -1,5 +1,5 @@
 //! What a scan promises of a test that can fail.
-use super::device::tests::{Ask, ints, table};
+use super::scheduler::tests::{Ask, ints, table};
 use super::*;
 use crate::plan::{Cell, Plan};
 use crate::scan::Wanted;

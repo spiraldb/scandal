@@ -12,9 +12,9 @@ use vortex_error::{VortexError, VortexResult};
 use vortex_session::VortexSession;
 
 use crate::condition::Advice;
-use crate::lattice::{
-    Lattice,
-    cursor::device::{self, Driver, Outside},
+use crate::execution::{
+    Program,
+    evaluation::scheduler::{self, ScanState, WorkerState},
 };
 use crate::plan::{Plan, Span};
 use crate::seam::Object;
@@ -35,7 +35,7 @@ pub struct Query {
 /// Which of the rows that pass the filter the host needs.
 pub enum Wanted {
     All,
-    /// Any so many, or the first ones of ordered output. Lattice applies
+    /// Any so many, or the first ones of ordered output. Program applies
     /// this to surviving inputs before aggregation and to passing elements
     /// after UNNEST.
     First(u64),
@@ -60,7 +60,7 @@ pub struct Config {
     pub session: VortexSession,
     /// Maximum number of live worker handles.
     pub workers: usize,
-    /// Maximum rows in a cursor projection handed to the host.
+    /// Maximum rows in a projection handed to the host.
     pub batch_rows: usize,
     /// The most reads that the host can have under way at a time. How many there are is up to the
     /// scan ([`Scan::more_reads`]).
@@ -69,7 +69,7 @@ pub struct Config {
     pub objects: Vec<Object>,
     /// Private byte limit when the host supplies no shared bank.
     pub memory: usize,
-    /// Cursor scans sharing a host pool use its bank in place of the private limit.
+    /// Scans sharing a host pool use its bank in place of the private limit.
     /// One head at a time can borrow. The bank includes queued output until pop.
     /// Physical read buffers retained by the host keep their charge until dropped.
     pub bank: Option<Arc<super::Memory>>,
@@ -177,7 +177,7 @@ pub struct Read {
 
 /// The engine's side of a read that is under way.
 enum Completion {
-    Scan(device::Flight, Weak<Outside>),
+    Scan(scheduler::Flight, Weak<ScanState>),
     Bind(crate::seam::Bind),
 }
 
@@ -188,14 +188,14 @@ impl Read {
             completion: Some(Completion::Bind(bind)),
         }
     }
-    fn flight(flight: device::Flight, scan: Weak<Outside>) -> Self {
+    fn flight(flight: scheduler::Flight, scan: Weak<ScanState>) -> Self {
         Self {
             span: flight.span(),
             completion: Some(Completion::Scan(flight, scan)),
         }
     }
 
-    /// The object a cursor plan or its host named for this span.
+    /// The object a plan or its host named for this span.
     pub fn object(&self) -> Option<&Object> {
         match self.completion.as_ref()? {
             Completion::Scan(read, _) => read.object(),
@@ -268,17 +268,17 @@ pub struct Stats {
     pub needs_withdrawn: u64,
     pub pages_decoded: u64,
     /// Rows submitted to column decoders before and after advice becomes usable.
-    pub cursor_decoded: [u64; 2],
+    pub rows_decoded: [u64; 2],
     /// Rows rejected by advice after initial settlement.
-    pub cursor_late: u64,
+    pub late_rejections: u64,
     /// Row evaluations and elapsed worker ns in tests after settlement.
-    pub cursor_rechecks: [u64; 2],
+    pub late_tests: [u64; 2],
     /// Most outer pages opened for any one field.
-    pub cursor_max_pages: u64,
+    pub max_pages_per_column: u64,
     /// Pages, selected rows, array bytes, slices, filters, concatenations, decode ns.
-    pub cursor_columns: Vec<[u64; 7]>,
+    pub column_work: Vec<[u64; 7]>,
     /// Group evaluations, partial rows, group ns and total handoff ns.
-    pub cursor_folds: [u64; 4],
+    pub aggregate_work: [u64; 4],
     pub files_visited: u64,
     /// High water and outstanding debt of the whole bank.
     pub peak_bytes: usize,
@@ -292,10 +292,10 @@ pub struct Stats {
     pub ready: usize,
 }
 
-pub struct Scan(Arc<Outside>);
-pub struct Worker(Option<Driver>, Arc<Outside>);
+pub struct Scan(Arc<ScanState>);
+pub struct Worker(Option<WorkerState>, Arc<ScanState>);
 
-impl Outside {
+impl ScanState {
     fn guard<T>(&self, f: impl FnOnce() -> T) -> T {
         match catch_unwind(AssertUnwindSafe(f)) {
             Ok(value) => value,
@@ -311,10 +311,10 @@ impl Outside {
 impl Scan {
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
         let ordered = query.ordered;
-        let mut lattice = Lattice::new(plan, query, config.session.clone())?;
-        lattice.batch = config.batch_rows.max(1) as u64;
-        let outside = lattice.drive(config, ordered)?;
-        Ok(Self(outside))
+        let mut program = Program::new(plan, query, config.session.clone())?;
+        program.batch = config.batch_rows.max(1) as u64;
+        let state = program.drive(config, ordered)?;
+        Ok(Self(state))
     }
     /// One for each thread, or each partition, that is to work on it.
     pub fn worker(&self) -> Worker {

@@ -5,7 +5,7 @@ use super::*;
 /// A view and its share of the page maker's credit. A view of a read
 /// already carries its charge inside the ByteBuffer, through host export.
 #[derive(Clone)]
-pub(in crate::lattice::cursor) struct Backing {
+pub(in crate::execution::evaluation) struct Backing {
     view: Range<usize>,
     credit: Option<Arc<Charge>>,
 }
@@ -55,7 +55,7 @@ pub(in super::super) fn retain(
     (made, held)
 }
 
-impl Device {
+impl Scheduler {
     pub(in super::super) fn retry(&self) {
         let reads = self.blocked.swap(false, AcqRel);
         let parked = !self.retry.is_empty();

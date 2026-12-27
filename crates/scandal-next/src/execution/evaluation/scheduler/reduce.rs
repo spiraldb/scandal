@@ -8,13 +8,13 @@ use vortex_array::{
 use vortex_mask::Mask;
 
 impl File {
-    pub(super) fn pieces(&self, d: &Device, n: u64) -> u64 {
-        match d.lattice.query.aggregate() {
+    pub(super) fn pieces(&self, d: &Scheduler, n: u64) -> u64 {
+        match d.program.query.aggregate() {
             Some(Output::Aggregate { keys, .. }) if !keys.is_empty() => {
                 // 10. Each extra partial buys a shorter critical path, but also one more
                 // handoff. The first wave measures both with one piece per seat.
                 let seats = (d.workers as u64).min(n).max(1);
-                let rate = d.lattice.rates.load().filter(Goal::Groups, 0).0;
+                let rate = d.program.rates.load().filter(Goal::Groups, 0).0;
                 let ready = d.scan.stock() as f64 * d.cover().0 as f64 / d.workers as f64;
                 let Some(ns) = rate else {
                     return if d.scan.stock() >= d.workers {
@@ -37,22 +37,22 @@ impl File {
     }
     pub(super) fn reduce(
         &self,
-        d: &Device,
+        d: &Scheduler,
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
         index: usize,
         i: usize,
         count: usize,
     ) -> VortexResult<()> {
-        let (lattice, cols, begin) = (&d.lattice, &self.cols, now());
+        let (program, cols, begin) = (&d.program, &self.cols, now());
         let live = self.strip(index).state.lock().0.clone();
         if !live.is_empty() {
-            let (input, out) = lattice.query.projection.as_ref().unwrap();
-            let rows = if let Some(first) = lattice.fetch {
+            let (input, out) = program.query.projection.as_ref().unwrap();
+            let rows = if let Some(first) = program.fetch {
                 // A heap can be empty or loose. Grow what it gets by what it
                 // had, a share for each seat. The rest waits for its answer.
-                let had = lattice.rates.load().rows(Goal::Emit(0));
-                let rows = self.best(lattice, &live, first.max(had.div_ceil(d.workers as u64)))?;
+                let had = program.rates.load().rows(Goal::Emit(0));
+                let rows = self.best(program, &live, first.max(had.div_ceil(d.workers as u64)))?;
                 self.strip(index).state.lock().0 = live.difference(&rows);
                 *self.strip(index).ahead.lock() = None;
                 seat.2.push((Goal::Emit(0), rows.len(), 0, 0));
@@ -74,7 +74,7 @@ impl File {
                 })
             })?;
             let emit = |start, rows, array| d.enqueue(start, rows, array, &inputs);
-            let mut ctx = lattice.ctx.clone();
+            let mut ctx = program.ctx.clone();
             match out {
                 Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
                     // Reserve the batch when it first has rows. At the end a zero
@@ -87,7 +87,7 @@ impl File {
                         )),
                     };
                     acc.accumulate_batch(&batch, &mut ctx)?;
-                    lattice.publish_extrema(acc);
+                    program.publish_extrema(acc);
                 }
                 Output::Aggregate { keys, requests, .. } => {
                     let started = now();
@@ -99,12 +99,12 @@ impl File {
                     emit(self.base + span.start, RowSet::empty(), array);
                 }
                 Output::Project(expr) => {
-                    let expr = lattice.membership.as_ref().map_or(expr, |m| &m.residual);
+                    let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
                     let array = crate::recipes::apply(&batch, expr, &mut ctx)?;
                     let rows = rows.shifted_forward(self.base)?;
-                    for start in (0..array.len()).step_by(lattice.batch as usize) {
+                    for start in (0..array.len()).step_by(program.batch as usize) {
                         let end = start
-                            .saturating_add(lattice.batch as usize)
+                            .saturating_add(program.batch as usize)
                             .min(array.len());
                         let slice = if end - start == array.len() {
                             array.clone()
@@ -117,13 +117,13 @@ impl File {
                         let at = positions.bounds().unwrap().start;
                         emit(at, positions, slice);
                     }
-                    if array.len() as u64 > lattice.batch {
+                    if array.len() as u64 > program.batch {
                         (d.notify)()
                     }
                 }
                 // The last row before a limit may put out more than is left of it.
-                Output::Unnest(program) => {
-                    if let Some(mut array) = program.unnest_decoded(
+                Output::Unnest(expansion) => {
+                    if let Some(mut array) = expansion.unnest_decoded(
                         batch,
                         &RowSet::from_range(0..rows.len()),
                         &mut ctx,
@@ -135,7 +135,7 @@ impl File {
                             array =
                                 array.slice(0..array.len().min(d.tail.load(Acquire) as usize))?;
                         }
-                        for start in (0..array.len()).step_by(lattice.batch as usize) {
+                        for start in (0..array.len()).step_by(program.batch as usize) {
                             emit(
                                 self.base + span.start,
                                 RowSet::empty(),
@@ -143,32 +143,32 @@ impl File {
                                     start
                                         ..array
                                             .len()
-                                            .min(start.saturating_add(lattice.batch as usize)),
+                                            .min(start.saturating_add(program.batch as usize)),
                                 )?,
                             );
                         }
-                        if array.len() as u64 > lattice.batch {
+                        if array.len() as u64 > program.batch {
                             (d.notify)()
                         }
                     }
                 }
             }
         }
-        lattice.publish_samples(&mut seat.2);
+        program.publish_samples(&mut seat.2);
         d.records.handoff(now().saturating_sub(begin));
         Ok(())
     }
     /// The rows with the best keys give a heap the tightest bound. The host owns the order, so
     /// this one only chooses who goes first: rows it misjudges stay behind with the others.
-    fn best(&self, lattice: &Lattice, live: &RowSet, count: u64) -> VortexResult<RowSet> {
-        let (path, descending) = lattice.order.as_ref().unwrap();
-        let col = lattice.query.columns[..self.known.len()]
+    fn best(&self, program: &Program, live: &RowSet, count: u64) -> VortexResult<RowSet> {
+        let (path, descending) = program.order.as_ref().unwrap();
+        let col = program.query.columns[..self.known.len()]
             .iter()
             .position(|c| c.path == *path);
         if let Some(col) = col
             && live.len() > count
         {
-            let mut ctx = lattice.ctx.clone();
+            let mut ctx = program.ctx.clone();
             let mut keys = selected(&self.cols[col], &live.bounds().unwrap(), live)?;
             if keys.dtype().is_extension() {
                 keys = keys
@@ -201,13 +201,13 @@ impl File {
         Ok(live.delivery_prefix(count, false))
     }
     // Only the last prefix of this reduction can release its inputs.
-    pub(in super::super) fn retire(&self, d: &Device, push: &SendWork<'_>, i: usize) -> bool {
+    pub(in super::super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) -> bool {
         let Strip {
             decision: strip,
             state,
             ..
         } = self.strip(i);
-        if d.lattice.fetch.is_some() && !state.lock().0.is_empty() {
+        if d.program.fetch.is_some() && !state.lock().0.is_empty() {
             self.send(push, Goal::Groups, i..i + 1);
             return false;
         }

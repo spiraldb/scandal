@@ -64,7 +64,7 @@ struct Case {
 enum Host {
     /// The simulator, and [`Naive`] in place of the scan.
     Naive,
-    Cursor,
+    Deterministic,
     Threads,
 }
 
@@ -417,7 +417,7 @@ fn run_case(seed: u64, host: Host) -> Report {
         (object as u32, at)
     });
 
-    let engine: Box<dyn Engine> = if host != Host::Naive {
+    let engine: Box<dyn ScanSource> = if host != Host::Naive {
         let entries = case.projection.iter().map(|&field| {
             let mut expr = field_expr(field);
             if case.increment != 0 && matches!(field, A | B | X | Z | QZ) {
@@ -541,8 +541,8 @@ fn check(
     let eligible = case.eligible(table, toy);
     let all: Vec<_> = (0..table.rows).filter(|&r| eligible[r]).collect();
     assert_eq!(out.reads_after_cancel, 0, "reads issued after cancel");
-    if matches!(host, Host::Cursor | Host::Threads) {
-        // Cursor counters record issues, including late and failed reads.
+    if matches!(host, Host::Deterministic | Host::Threads) {
+        // Scan counters record issues, including late and failed reads.
         assert_eq!(
             (out.engine.reads, out.engine.bytes_read),
             (out.reads, out.bytes)
@@ -787,7 +787,7 @@ fn run_cases(host: Host, default: u64) {
     println!(
         "{ok} of {count} cases passed: {errors} with an error, {failed} with a failed read, {cancelled} cancelled, {empty} with no eligible row; {reads} reads, {steps} steps, {idle} of them empty, {woken} wakes"
     );
-    if host == Host::Cursor {
+    if host == Host::Deterministic {
         println!(
             "{bytes} bytes, {elapsed} ns elapsed, {cpu} ns CPU, {after_wake} idle steps after {wakes} resumes"
         );
@@ -831,20 +831,20 @@ fn naive_reader_matches() {
 
 #[test]
 fn oracle() {
-    run_cases(Host::Cursor, 300);
+    run_cases(Host::Deterministic, 300);
 }
 /// Two groups with large lent projections can be explored before either
 /// filter runs. Keep the usual peak bound even when two columns share a node.
 #[test]
 fn lent_projections_respect_the_memory_limit() {
-    run_case(5985, Host::Cursor);
+    run_case(5985, Host::Deterministic);
 }
 
 /// The device is up to 60 times slower than the host said.
 #[test]
 fn reading_ahead_does_not_evict_metadata() {
     for seed in [10_293, 1_053_202, 1_054_099] {
-        one_case(seed, Host::Cursor).map(drop).unwrap();
+        one_case(seed, Host::Deterministic).map(drop).unwrap();
     }
 }
 
@@ -882,5 +882,5 @@ fn credit_pressure_does_not_strand_the_frontier() {
         run_case(seed, Host::Threads);
     }
     // A partial refund still leaves the head in debt.
-    run_case(1992, Host::Cursor);
+    run_case(1992, Host::Deterministic);
 }

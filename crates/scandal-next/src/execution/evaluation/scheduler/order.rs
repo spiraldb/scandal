@@ -1,7 +1,7 @@
 //! One visit order for the planning walk. Keep physical indices for slots,
 //! proofs, addresses and delivery. Only window distances follow the walk.
 use super::*;
-use crate::lattice::rank;
+use crate::execution::rank;
 
 pub(super) struct Visit {
     pub at: u64,
@@ -12,13 +12,13 @@ pub(super) struct Visit {
 type Bounds = (u64, u64);
 
 pub(in super::super) fn bounds(
-    lattice: &Lattice,
+    program: &Program,
     table: &ZoneTable,
     rows: Range<u64>,
     descending: bool,
 ) -> Option<Bounds> {
     let ends = table.row_ends();
-    let mut ctx = lattice.ctx.clone();
+    let mut ctx = program.ctx.clone();
     let first = ends.partition_point(|&e| e <= rows.start);
     let last = ends.partition_point(|&e| e < rows.end);
     let (mut low, mut high) = (u64::MAX, 0);
@@ -50,14 +50,14 @@ pub(in super::super) fn sort<T>(runs: &mut [(Option<Bounds>, T)]) {
     }
 }
 
-impl Device {
+impl Scheduler {
     pub(in super::super) fn first(&self, k: usize) -> (usize, usize) {
         if !self.heap() {
             return (k, 0);
         }
-        let (path, desc) = self.lattice.order.as_ref().unwrap();
+        let (path, desc) = self.program.order.as_ref().unwrap();
         let Some(col) = self
-            .lattice
+            .program
             .query
             .columns
             .iter()
@@ -96,7 +96,7 @@ impl Device {
                     .flat_map(|(r, t)| t.iter().map(move |p| (r.start, p)))
                     .filter(|(_, p)| p.0 == col)
                     .filter_map(|(base, (_, t))| {
-                        bounds(&self.lattice, t, rows.start - base..rows.end - base, *desc)
+                        bounds(&self.program, t, rows.start - base..rows.end - base, *desc)
                     })
                     .reduce(|a, b| (a.0.max(b.0), a.1.min(b.1)));
                 runs.push((key, (file.g, start..i + 1)));

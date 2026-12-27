@@ -169,7 +169,7 @@ fn scan(
     }
 }
 
-/// The table on the cursor, which is given no object: every file is read by
+/// The table through the scan, which is given no object: every file is read by
 /// the name that its fragment lists it under. The columns and the number of rows.
 fn by_name(
     root: &Path,

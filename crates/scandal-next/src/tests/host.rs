@@ -1,4 +1,4 @@
-//! The cursor through nothing but what a host has: `Scan::open`, workers
+//! The scan through nothing but what a host has: `Scan::open`, workers
 //! that step, reads by number and one callback.
 
 use std::sync::{Condvar, Mutex};
@@ -203,7 +203,7 @@ fn many_pages() -> Plan {
 }
 
 #[test]
-fn cursor_filters_and_projects_for_any_number_of_workers() {
+fn scan_filters_and_projects_for_any_number_of_workers() {
     let filter = and(gte(col("a"), 100), and(lt(col("b"), 3), lt(col("a"), 903)));
     let keep = |row: u64| (100..903).contains(&row) && row % 10 < 3;
     for (seats, workers) in [(1, 1), (3, 3), (1, 3), (4, 2)] {
@@ -237,7 +237,7 @@ fn cursor_filters_and_projects_for_any_number_of_workers() {
 }
 
 #[test]
-fn cursor_stops_at_a_limit_and_reads_the_given_rows() {
+fn scan_stops_at_a_limit_and_reads_the_given_rows() {
     let case = Case {
         limit: Some(250),
         filter: Some(lt(col("b"), 5)),
@@ -266,7 +266,7 @@ fn cursor_stops_at_a_limit_and_reads_the_given_rows() {
 }
 
 #[test]
-fn cursor_ends_a_scan_that_has_nothing_to_emit() {
+fn scan_ends_a_scan_that_has_nothing_to_emit() {
     let nothing = |case: Case| case.check(vec![], vec![]);
     nothing(Case {
         filter: Some(lt(col("a"), 0)),
@@ -312,7 +312,7 @@ fn until_error(scan: &Scan, fail: impl Fn(Read) -> Option<Read>) -> VortexError 
 }
 
 #[test]
-fn cursor_fails_for_every_worker_when_the_host_fails() {
+fn scan_fails_for_every_worker_when_the_host_fails() {
     let (case, bell) = (
         Case {
             seats: 2,
@@ -337,7 +337,7 @@ fn cursor_fails_for_every_worker_when_the_host_fails() {
 
 /// A host that could not do its own part with the last batch.
 #[test]
-fn the_cursor_fails_when_cancelled_after_its_last_batch() {
+fn the_scan_fails_when_cancelled_after_its_last_batch() {
     let scan = Case {
         limit: Some(1),
         projection: vec![0],
@@ -360,7 +360,7 @@ fn the_cursor_fails_when_cancelled_after_its_last_batch() {
 }
 
 #[test]
-fn a_worker_of_the_cursor_fails_without_its_scan() {
+fn a_worker_fails_without_its_scan() {
     let scan = Case::new(two_groups).open(&Arc::default());
     let mut worker = scan.worker();
     drop(scan);
@@ -368,7 +368,7 @@ fn a_worker_of_the_cursor_fails_without_its_scan() {
 }
 
 #[test]
-fn a_read_of_an_object_that_the_host_did_not_name_fails_on_the_cursor() {
+fn a_read_of_an_object_that_the_host_did_not_name_fails_on_the_scan() {
     let plan = two_groups();
     let query = Query {
         rows: None,
