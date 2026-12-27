@@ -20,7 +20,7 @@ type Book = crate::ledger::Rates<Goal>;
 /// One kind of work of a cursor, and the key of its price. A number is a column, a strip or a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Goal {
-    Visible(usize), Test(ConditionId), Advice(ConditionId), Rank, Groups, Reduce(usize), Emit(usize), Describe, Field(usize), Open(usize), Entries,
+    Visible(usize), Test(ConditionId), Advice(ConditionId), Rank, Groups, Reduce(usize,usize), Emit(usize), Describe, Field(usize), Open(usize), Entries,
 }
 
 pub struct Lattice {

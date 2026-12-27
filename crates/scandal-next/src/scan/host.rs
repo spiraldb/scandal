@@ -61,7 +61,7 @@ pub enum Engine {
 
 impl Engine {
     /// Process default for hosts that do not select an engine explicitly.
-    fn chosen() -> Self {
+    pub fn chosen() -> Self {
         static CHOSEN: OnceLock<Engine> = OnceLock::new();
         *CHOSEN.get_or_init(|| match std::env::var("SCANDAL_NEXT_ENGINE").as_deref() {
             Ok("cursor") => Self::Cursor,

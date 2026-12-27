@@ -6,42 +6,43 @@ use vortex_array::{IntoArray,arrays::{ChunkedArray,Dict,DictArray,dict::DictArra
 pub(super) type Layout = Vec<(Range<u64>,OnceLock<Strip>)>;
 
 impl Lattice {
-    /// From the ends of each column, or none of a column that takes any.
+    /// The pages of whichever column has the fewest, a tested one if any is.
     pub(super) fn stretches(&self,ends:&[Option<Vec<u64>>],rows:u64) -> Vec<Range<u64>> {
-        let mut stated = ends.iter().flatten();
-        // When every column has the same cuts, a fixed stride would
-        // split pages as soon as one of them differs in length.
-        if let Some(first) = stated.next() && stated.all(|e|e==first) {
-            let mut start = 0;
-            return first.iter().map(|&end|std::mem::replace(&mut start,end)..end).filter(|r|!r.is_empty()).collect()
-        }
-        let step = self.query.conditions.iter().flat_map(|c| &c.input.columns)
-            .filter_map(|&i| ends.get(i)?.as_ref()?.first().copied()).max()
-            .or_else(|| ends.iter().flatten().flat_map(|e| std::iter::once(e[0]).chain(e.windows(2).map(|w|w[1]-w[0]))).max())
-            .unwrap_or(rows).max(1);
-        (0..rows).step_by(step as usize).map(|start| start..start.saturating_add(step).min(rows)).collect()
+        let fewest = |cols:&mut dyn Iterator<Item=usize>| cols.filter_map(|i|ends.get(i)?.as_ref()).min_by_key(|e|e.len());
+        let own = fewest(&mut self.query.conditions.iter().flat_map(|c|c.input.columns.iter().copied()))
+            .or_else(||fewest(&mut (0..ends.len())));
+        let mut start = 0;
+        own.map_or(&[rows][..],|e|e).iter().map(|&end|std::mem::replace(&mut start,end)..end).filter(|r|!r.is_empty()).collect()
     }
 
-    pub(super) fn choose_test(&self, strip:&Decision, state:&Facts,
-                              cols:&[Column], near:impl Fn(&ConditionId)->bool) -> usize {
+    /// The most rows rejected for the time it takes, reading and opening what is missing included.
+    /// What has not been measured yet counts nothing, so that it soon is.
+    pub(super) fn choose_test(&self, strip:&Decision, state:&Facts, cols:&[Column],
+                              near:impl Fn(&ConditionId)->bool,read:impl Fn(usize,usize)->f64) -> usize {
+        if state.1.len()==1 { return 0 }
         let rates = self.rates.load();
         let rows = state.0.len() as f64;
         let price = |id| {
-            let (mut fixed,mut unit) = rates.recipe(Goal::Test(id),0.).unwrap_or((0.,3.));
+            let (mut fixed,mut unit) = rates.recipe(Goal::Test(id)).unwrap_or_default();
             for &col in &self.query.conditions.get(id).input.columns {
                 let column = &cols[col];
-                let missing = column.2[covering(column,&strip.rows)].iter().filter(|p| p.value.get().is_none()).count();
-                if missing==0 { continue }
-                let (setup,open) = rates.recipe(Goal::Open(column.0),0.)
-                    .unwrap_or((column.1.dtype().element_size().unwrap_or(16) as f64*rows/missing as f64,0.));
-                fixed += setup*missing as f64;
-                unit += open;
+                let missing = covering(column,&strip.rows).filter(|&j|column.2[j].value.get().is_none());
+                let (setup,open) = rates.recipe(Goal::Open(column.0)).unwrap_or_default();
+                let mut opens = false;
+                for j in missing { fixed += setup+read(col,j); opens = true; }
+                if opens { unit += open; }
             }
-            (fixed,unit*rows)
+            fixed+unit*rows
         };
+        // The first cut gives up dense input. Unless it empties the
+        // stretch, the remaining pages still have to be opened and tested.
+        let dense = state.0.len()==strip.rows.end-strip.rows.start;
+        let total = if dense { state.1.iter().copied().map(price).sum::<f64>() } else { 0. };
         let benefit = |id| {
-            let (fixed,variable) = price(id);
-            rates.filter(Goal::Test(id),0).1/(fixed+variable).max(f64::EPSILON)
+            let (_,cut,empty) = rates.filter(Goal::Test(id),0);
+            let own = price(id);
+            let rest = (total-own).max(0.) * (1.-empty.unwrap_or_default());
+            cut/(own+rest).max(f64::EPSILON)
         };
         // A test that can fail sees only what every test before it has kept.
         let legal = |id:ConditionId| {

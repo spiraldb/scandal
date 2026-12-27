@@ -35,7 +35,10 @@ impl File {
                 bytes(&ConditionId(0))
             } else { 0. };
             let near = |id:&ConditionId| { let cost = bytes(id); cost==0. || cost<deletes };
-            let best = lattice.choose_test(strip,&state,cols,near);
+            let (setup,each) = d.link.price().unwrap_or_default();
+            let best = lattice.choose_test(strip,&state,cols,near,|col,j|self.inputs[col][j].lock().as_ref()
+                .map_or(0.,|input| input.args.iter().filter(|(_,cell)|cell.value.get().is_none())
+                    .map(|(s,_)|setup+each*f64::from(s.len)).sum()));
             // A proof for any pending test can remove the rows that would
             // need the next read. Price it before offering even the keys
             // of a moving bound. A resident test gets the first chance.

@@ -48,7 +48,7 @@ impl<T: Clone + Send + Sync + 'static,S: Send + 'static,K:Kinds> crate::Worker<A
         let (id,scan) = (self.id,&self.scan);
         let bits = usize::BITS as usize;
         scan.armed[id/bits].fetch_and(!(1usize<<(id%bits)),AcqRel);
-        if scan.available() { scan.wake(false) }
+        if scan.available() { scan.wake(false); }
     }
 
     /// Only a live take may subscribe. Neither the publication right nor

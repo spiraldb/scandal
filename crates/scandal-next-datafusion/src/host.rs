@@ -24,6 +24,7 @@ const STEPS: usize = 8;
 /// One scan and its reads. Only partitions that are polled make it advance.
 pub(crate) struct Host {
     pub scan: Scan,
+    engine: Engine,
     /// A partition may never be polled after receiving an Arrow slice.
     /// Leave the rest with the host so any remaining caller can drain it.
     pub slices: SegQueue<(RecordBatch,usize)>,
@@ -62,11 +63,15 @@ impl Host {
         // What the session lets DataFusion's own readers have under way, and one for each partition.
         config.reads = task.session_config().options().execution.meta_fetch_concurrency.get().max(workers);
         if !files.are_local() { config.link = LinkEstimate::OBJECT_STORE }
+        let engine = config.engine;
+        if engine == Engine::Cursor && matches!(task.memory_pool().memory_limit(), MemoryLimit::Infinite) {
+            config.memory = usize::MAX;
+        }
         let scan = open(config)?;
         // Every partition, including late starters, observes the same error.
         if let Err(error) = files.validate() { scan.cancel(error); }
         Ok(Arc::new(Self {
-            scan,
+            scan, engine,
             slices: SegQueue::new(),
             files,
             progress,
@@ -199,6 +204,11 @@ impl Partition {
                     progress.await;
                     note(Did::Sleep, from, why);
                 }
+            }
+            // A decode can wake another partition on this runtime. Let it run
+            // before starting another turn. Keep the existing poll ceiling.
+            if host.engine == Engine::Cursor && host.partitions.load(SeqCst)>1 {
+                left = 0;
             }
         }
         if !host.is_done.load(SeqCst) {

@@ -1,6 +1,6 @@
 //! Two engines on one scan at a time, through the leaf that DataFusion executes. See docs/next/duel/real.md.
 //!
-//! `duel [--workers 8] [--only V-T6,P-T12] [--rounds 3] [--plan] [--capture] [--record]`
+//! `duel [--workers 8] [--only V-T6,P-T12] [--rounds 3] [--delay-ms 1] [--plan] [--capture] [--record]`
 //!
 //! A worker is a partition on its own Tokio thread. It sleeps unless the host's own wake reaches it.
 //! Each arm runs its rounds in turn with the other, then once with the heap counted and once with the output checked.
@@ -41,21 +41,24 @@ use advice::{Replay, Tip};
 use cases::{Case, cases};
 use same::Answer;
 
-struct Args { workers: usize, only: Option<Vec<String>>, rounds: usize, plan: bool, capture: bool, record: bool }
+struct Args { workers: usize, delay_ns: Option<u64>, only: Option<Vec<String>>, rounds: usize, plan: bool, capture: bool, record: bool, cursor: bool }
 
 fn args() -> Args {
-    let mut args = Args { workers: 8, only: None, rounds: 3, plan: false, capture: false, record: false };
+    let mut args = Args { workers: 8, delay_ns: None, only: None, rounds: 3, plan: false, capture: false, record: false, cursor: false };
     let mut raw = std::env::args().skip(1);
     while let Some(arg) = raw.next() {
         let mut value = || raw.next().expect("a value");
         match arg.as_str() {
             "--workers" => args.workers = value().parse().expect("a number"),
+            "--delay-ms" => args.delay_ns = Some(value().parse::<u64>().expect("milliseconds").checked_mul(1_000_000).expect("delay too long")),
             "--rounds" => args.rounds = value().parse().expect("a number"),
             "--only" => args.only = Some(value().split(',').map(String::from).collect()),
             "--plan" => args.plan = true,
             "--capture" => args.capture = true,
             "--make" => { make::make().expect("two files"); std::process::exit(0) }
             "--record" => args.record = true,
+            // Time the cursor alone, and check its answer against the first engine's.
+            "--cursor" => args.cursor = true,
             other => panic!("what is {other}"),
         }
     }
@@ -196,7 +199,8 @@ fn median(samples: &[Sample], of: impl Fn(&Sample) -> u64) -> u64 {
 
 async fn duel(case: &Case, args: &Args) -> Result<()> {
     // A case with a delay reads from an object store that has it.
-    let slow = (case.delay_ns > 0 && !args.record).then(|| Arc::new(Slow::new(ChunkedStore::new(Arc::new(LocalFileSystem::new()), 16 << 20), ThrottleConfig::default())));
+    let delay = args.delay_ns.unwrap_or(case.delay_ns);
+    let slow = (delay > 0 && !args.record).then(|| Arc::new(Slow::new(ChunkedStore::new(Arc::new(LocalFileSystem::new()), 16 << 20), ThrottleConfig::default())));
     let (ctx, leaf, whole) = plan(case, args.workers, slow.as_ref()).await?;
     let next = leaf.downcast_ref::<NextExec>().unwrap();
     if args.plan { println!("{}\n{}\n{}", case.name, DisplayableExecutionPlan::new(whole.as_ref()).indent(false), DisplayableExecutionPlan::new(leaf.as_ref()).indent(true)) }
@@ -209,7 +213,7 @@ async fn duel(case: &Case, args: &Args) -> Result<()> {
     }
     if args.capture { for tip in &tips { println!("{} after {} filter {}: {:.300}", case.name, tip.after, tip.filter, tip.expr.to_string()) } }
     if args.record { return record::record(case, next, &tips) }
-    if let Some(slow) = &slow { slow.config_mut(|config| config.wait_get_per_call = Duration::from_nanos(case.delay_ns)) }
+    if let Some(slow) = &slow { slow.config_mut(|config| config.wait_get_per_call = Duration::from_nanos(delay)) }
     let arms = [Engine::Present, Engine::Cursor];
     let mut samples = [vec![], vec![]];
     if args.rounds == 0 {
@@ -230,13 +234,15 @@ async fn duel(case: &Case, args: &Args) -> Result<()> {
         return Ok(())
     }
     // One round to bring the files into memory.
-    for engine in arms { run(case, next, &tips, engine, Mode::Timed, &ctx).await?; }
+    let timed = if args.cursor { 1..2 } else { 0..2 };
+    for engine in &arms[timed.clone()] { run(case, next, &tips, *engine, Mode::Timed, &ctx).await?; }
     for round in 0..args.rounds {
-        for arm in (0..arms.len()).map(|i| (round+i)%arms.len()) { samples[arm].push(run(case, next, &tips, arms[arm], Mode::Timed, &ctx).await?) }
+        for arm in timed.clone().map(|i| timed.start+(round+i)%timed.len()) { samples[arm].push(run(case, next, &tips, arms[arm], Mode::Timed, &ctx).await?) }
     }
     let ideal = idle::Ideal::read(case.name, args.workers);
     let mut answers = vec![];
-    for (arm, engine) in arms.into_iter().enumerate() {
+    if args.cursor { answers.push(run(case, next, &tips, Engine::Present, Mode::Check, &ctx).await?.answer) }
+    for (arm, engine) in arms.into_iter().enumerate().skip(timed.start) {
         let heap = run(case, next, &tips, engine, Mode::Heap, &ctx).await?.heap;
         answers.push(run(case, next, &tips, engine, Mode::Check, &ctx).await?.answer);
         idle::print(case.name, ["first", "cursor"][arm], args.workers, &samples[arm], heap, ideal.as_ref());

@@ -47,7 +47,7 @@ impl Device {
         }
         let (file,Range { start:base,end },at) = self.groups[g].clone();
         let request = |goal,args:&Args,scope:&plan::Scope| {
-            let mut pending = (vec![],0);
+            let mut pending = vec![];
             io::fetch(after,&mut pending,Some((g,goal)),0,args);
             scope.offer(self,g,pending);
         };
@@ -176,47 +176,48 @@ impl File {
         users.end = users.end.min(self.through.load(Acquire));
         users
     }
-    fn install(&self,i:usize) -> VortexResult<usize> {
+    fn page_input(&self,col:usize,j:usize) -> VortexResult<Inputs> {
+        let column = &self.cols[col];
+        let page = &column.2[j];
+        // One outer slot can stand for a whole chunk in a file of many groups.
+        let (base,node) = match column.1.shape() {
+            Shape::Concat { .. } => (page.rows.start,column.1.get(j)?),
+            _ => (0,column.1.clone()),
+        };
+        let rows = RowSet::from_range(page.rows.start-base..page.rows.end-base);
+        Inputs::new(node,base,&rows,&self.scope)
+    }
+    fn install(&self,d:&Device,i:usize) -> VortexResult<usize> {
         let span = &self.strips[i].0;
         let cols = &self.cols;
         let mut charge = 0;
         for (col,column) in cols.iter().enumerate() {
+            let [read,made] = d.grown[col].each_ref().map(|n|n.load(Relaxed) as usize);
             for j in covering(column,span) {
                 let page = &column.2[j];
                 if page.rows.start<span.start || page.value.get().is_some() { continue }
                 let mut input = self.inputs[col][j].lock();
                 if input.is_none() {
-                    // One outer slot can stand for a whole chunk in a file of many groups.
-                    let (base,node) = match column.1.shape() {
-                        Shape::Concat { .. } => (page.rows.start,column.1.get(j)?),
-                        _ => (0,column.1.clone()),
-                    };
-                    let rows = RowSet::from_range(page.rows.start-base..page.rows.end-base);
-                    *input = Some(Inputs::new(node,base,&rows,&self.scope)?);
+                    *input = Some(self.page_input(col,j)?);
                 }
-                let input = input.as_ref().unwrap();
-                charge += 2*(page.rows.end-page.rows.start) as usize*input.plan.dtype().element_size().unwrap_or(16)+input.new_bytes;
+                let new_bytes = input.as_ref().unwrap().new_bytes;
+                charge += new_bytes+(new_bytes as u128*made as u128/read.max(1) as u128) as usize;
             }
         }
         Ok(charge.max(1))
     }
-    fn plan(&self,d:&Device,start:usize,expose:&Expose<'_>,push:&SendWork<'_>,fields:&mut Fields) -> VortexResult<usize> {
+    fn plan(&self,d:&Device,start:usize,expose:&Expose<'_>,push:&SendWork<'_>,fields:&mut Fields) -> VortexResult<()> {
         let (lattice,cols,goal) = (&d.lattice,&self.cols,Goal::Visible(0));
         let tests = &lattice.query.conditions;
-        let stop = if d.speculative {start+1} else {self.strips.len()};
-        let mut units = 0;
-        for i in start..stop {
-            if i>=self.through.load(Acquire) { break }
+        let more = if d.speculative { 1 } else { d.need().max(1) };
+
+        for i in start..self.strips.len() {
             let span = &self.strips[i].0;
-            if i>start && (i-start+d.flying.load(Acquire)+d.wants.offers.load(Acquire)>=d.reads ||
-                !d.admit(self.at+span.start,None)) {
+            if i>=self.through.load(Acquire) { return Ok(()) }
+
+            let Some(grant) = d.fund(self.strip(i),self.at+span.start,self.install(d,i)?) else {
                 expose(self.g,goal,i,self.at+span.start);
-                break
-            }
-            units = i-start+1;
-            let Some(grant) = d.fund(self.strip(i),self.at+span.start,self.install(i)?) else {
-                expose(self.g,goal,i,self.at+span.start);
-                break
+                return Ok(())
             };
             // The starting stretch bought this page. A later
             // user can outlive its buyer.
@@ -227,24 +228,30 @@ impl File {
                     *self.retained[col][j].1.lock() = Some(grant.clone());
                 }
             }
+            // Publish the refill together.
+            if i+1==self.strips.len() { d.advance(self.g+1,expose) }
+
             let version = d.proof_version();
-            let mut state = self.strip(i).state.lock();
-            // The same resident evidence can exclude a different
-            // set of pages after a delivery. Only the planner writes.
-            if self.proofs.load().as_ref().unwrap().0!=version {
-                self.proofs.store(Some(Arc::new((version,lattice.judge(&self.tables.lock())?))));
+            // The same resident evidence can exclude a different set of pages after a delivery.
+            let mut proofs = self.proofs.load_full().unwrap();
+            if proofs.0!=version {
+                proofs = Arc::new((version,lattice.judge(&self.tables.lock())?));
+                self.proofs.store(Some(proofs.clone()));
             }
-            for (id,accept,reject) in &self.proofs.load().as_ref().unwrap().1 {
+            let mut state = self.strip(i).state.lock();
+            for (id,accept,reject) in &proofs.1 {
                 state.2[id.0 as usize] = tests.get(*id).generation();
                 state.0 = state.0.difference(reject);
                 if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() { state.1.push(*id) }
             }
             drop(state);
             self.choose(d,push,fields,goal,i,None)?;
-            if i+1==stop && stop<self.strips.len() { expose(self.g,goal,stop,self.at+span.end) }
-            if i+1==self.strips.len() { d.advance(self.g+1,expose) }
+            if i+1<self.strips.len() && (i+1-start>=more || !d.admit(self.at+span.end,None)) {
+                expose(self.g,goal,i+1,self.at+span.end);
+                break
+            }
         }
-        Ok(units)
+        Ok(())
     }
 
     fn release_payload(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,seat:&mut Seat,
@@ -264,10 +271,10 @@ impl File {
     }
 
     pub(super) fn run(&self,d:&Device,goal:Goal,range:Range<usize>,push:&SendWork<'_>,expose:&Expose<'_>,
-        fields:&mut Fields,seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<usize> {
+        fields:&mut Fields,seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<()> {
         let (lattice,cols) = (&d.lattice,&self.cols);
         let tests = &lattice.query.conditions;
-        let units = range.len();
+
         for i in range {
             match goal {
                 Goal::Entries => self.apply_proof(d,push,fields,i)?,
@@ -309,13 +316,22 @@ impl File {
                         continue
                     };
                     let elapsed = now().saturating_sub(start);
+                    let made = decoded.lock().as_ref().unwrap().1.nbytes() as u64;
+                    for (sum,n) in d.grown[col].iter().zip([input.new_bytes as u64,made]) { sum.fetch_add(n,Relaxed); }
                     d.records.page(lattice,col,n,&decoded,elapsed);
                     if !tests.is_empty() { seat.2.push((goal,n,0,elapsed)) }
                     page.land(decoded,|user| self.resume(push,user,col));
                     // Elements at the edge of a page belong to its neighbour too.
                     if !edges.is_empty() {
                         for near in [i.wrapping_sub(1),i+1] {
-                            if let Some(other) = self.inputs[col].get(near) && let Some(other) = other.lock().as_mut() {
+                            let Some(slot) = self.inputs[col].get(near) else { continue };
+                            let mut slot = slot.lock();
+                            // The next list page may belong to a later refill. Give
+                            // its shared edge a home before dropping the last reference.
+                            if near>i && slot.is_none() && self.strips[self.users(&cols[col].2[near]).start].1.get().is_none() {
+                                *slot = Some(self.page_input(col,near)?);
+                            }
+                            if let Some(other) = slot.as_mut() {
                                 other.args.extend(input.args.iter().filter(|a|edges.contains(&a.0)).cloned());
                             }
                         }
@@ -366,12 +382,12 @@ impl File {
                 Goal::Groups => {
                     let live = self.strip(i).current(d,cols,seat,now)?;
                     let pieces = self.pieces(d,live.len()) as usize;
-                    self.send(push,Goal::Reduce(i),0..pieces);
+                    self.send(push,Goal::Reduce(i,pieces),0..pieces);
                 }
-                Goal::Reduce(index) => self.reduce(d,seat,now,index,i)?,
+                Goal::Reduce(index,count) => self.reduce(d,seat,now,index,i,count)?,
                 _ => unreachable!(),
             }
         }
-        Ok(units)
+        Ok(())
     }
 }

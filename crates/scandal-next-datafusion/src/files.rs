@@ -45,7 +45,7 @@ impl Format {
     fn alignment(self) -> Alignment {
         match self {
             Self::Parquet => Alignment::none(),
-            Self::Vortex => Alignment::new(64),
+            Self::Vortex => scandal_next_vortex::ALIGNMENT,
         }
     }
 }
