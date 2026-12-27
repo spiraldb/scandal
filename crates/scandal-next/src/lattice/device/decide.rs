@@ -60,7 +60,9 @@ impl File {
                 return Ok(());
             };
             let id = state.1[best];
-            self.dictionary(d, i, id, &mut state.0)?;
+            if !state.2[id.0 as usize].entries {
+                self.dictionary(d, i, id, &mut state.0)?;
+            }
             let book = lattice.rates.load();
             if matches!(goal, Goal::Visible(_))
                 && self.cold.is_empty()

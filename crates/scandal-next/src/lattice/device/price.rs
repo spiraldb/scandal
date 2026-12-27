@@ -43,7 +43,7 @@ impl File {
         let mut terms = SmallVec::<[Term; 8]>::new();
         let mut offers = vec![];
         let mut bills = SmallVec::<[Bill; 8]>::new();
-        let mut seen = rustc_hash::FxHashSet::default();
+        let mut slots = rustc_hash::FxHashSet::default();
         let mut shared = false;
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
@@ -72,13 +72,11 @@ impl File {
             let (cut, empty) = book.rejection(goal);
             let hint = test.is_advice() && required && work.bytes > 0.;
             let exact = work.cost(link, queued);
-            let mut term = Term {
-                cost: exact, guarded, reject: if work.bytes > 0. { empty } else { cut },
-            };
-            if hint {
-                term = Term::default();
-            } else {
-                for &(key, _) in &owned { shared |= !seen.insert(key) }
+            let seen = state.2[id.0 as usize];
+            let reject = seen.residual.unwrap_or(if work.bytes > 0. { empty } else { cut });
+            let term = Term { cost: exact, guarded, reject, omitted: hint };
+            if !hint {
+                for &(key, _) in &owned { shared |= !slots.insert(key) }
             }
             bills.push(owned);
             terms.push(term);
@@ -119,14 +117,15 @@ impl File {
                     }
                     let cost = -now.saving(link, queued, step, bought, 0.) / count;
                     let gain = now.saving(link, queued, step, bought, 1.) / count + cost;
-                    let buy = Purchase {
-                        id, version, weight: state.0.len() as f64 / width, cost, gain, retry: false,
-                    };
                     // Amortize only this inspection's change to the term.
                     let residual = gain;
                     let proof = Proof {
                         step: (exact + cost - residual).max(0.),
                         p, reject: history.reject(), residual,
+                    };
+                    let buy = Purchase {
+                        id, version, weight: state.0.len() as f64 / width, cost, gain,
+                        retry: false, miss: proof.miss(reject),
                     };
                     if !hint {
                         terms[k].cost = terms[k].cost.min(proof.effective());
@@ -163,7 +162,7 @@ impl File {
         let mut price = base;
         let mut retry = None;
         for (index, o) in offers.iter().enumerate() {
-            let hint = tests.get(o.buy.id).is_advice() && required;
+            let hint = terms[o.k].omitted;
             let q = if hint {
                 o.buy.cost + (1. - o.proof.reject) * base
             } else {
@@ -187,7 +186,7 @@ impl File {
         let trial = match next {
             Next::Values(args) => {
                 fields.push(Want::Values(i, args));
-                Err(buy)
+                Trial::Entries(buy)
             }
             Next::Map(index, overlap) => {
                 let table = &self.cold[index];
@@ -196,7 +195,7 @@ impl File {
                 if let Some(j) = overlap {
                     fields.push(Want::Page(table.col, j, false));
                 }
-                Ok(index)
+                Trial::Map(index)
             }
         };
         *self.strip(i).trial.lock() = Some(trial);

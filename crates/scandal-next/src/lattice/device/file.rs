@@ -23,6 +23,11 @@ pub(super) use evidence::Inputs;
 #[path = "order.rs"]
 pub(super) mod order;
 
+enum Trial {
+    Map(usize),
+    Entries(Purchase),
+}
+
 struct Table {
     range: Range<u64>,
     col: usize,
@@ -60,7 +65,7 @@ pub(super) struct File {
 pub(crate) struct Strip {
     decision: Decision,
     state: Mutex<Facts>,
-    trial: Mutex<Option<Result<usize, Purchase>>>,
+    trial: Mutex<Option<Trial>>,
     missing: AtomicUsize,
     left: AtomicUsize,
     deferred: Mutex<Vec<(usize, Range<usize>)>>,
@@ -313,7 +318,7 @@ impl File {
                     rows: range,
                     claim: OnceLock::new(),
                 },
-                state: Mutex::new((live, vec![], vec![0; self.conditions], None)),
+                state: Mutex::new((live, vec![], vec![Seen::default(); self.conditions], None)),
                 left: AtomicUsize::new(n),
                 ahead: Default::default(),
                 deferred: Default::default(),
@@ -441,7 +446,7 @@ impl File {
             }
             let mut state = self.strip(i).state.lock();
             for (id, accept, reject) in &proofs.1 {
-                state.2[id.0 as usize] = tests.get(*id).generation();
+                state.2[id.0 as usize].generation = tests.get(*id).generation();
                 state.0 = state.0.difference(reject);
                 if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() {
                     state.1.push(*id)
@@ -657,7 +662,7 @@ impl File {
                         }
                         hits => hits?,
                     };
-                    let before = std::mem::replace(&mut state.lock().2[id.0 as usize], version);
+                    let before = std::mem::replace(&mut state.lock().2[id.0 as usize].generation, version);
                     if c.is_advice()
                         && version > before
                         && hits.is_empty()

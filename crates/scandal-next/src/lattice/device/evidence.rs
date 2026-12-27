@@ -331,11 +331,16 @@ impl File {
         let strip = self.strip(i);
         let trial = strip.trial.lock().take().unwrap();
         let index = match trial {
-            Ok(index) => index,
-            Err(buy) => {
+            Trial::Map(index) => index,
+            Trial::Entries(buy) => {
                 let start = now();
                 let col = d.lattice.query.conditions.get(buy.id).input.columns[0];
-                let hit = self.dictionary(d, i, buy.id, &mut strip.state.lock().0)?;
+                let mut state = strip.state.lock();
+                let hit = self.dictionary(d, i, buy.id, &mut state.0)?;
+                let seen = &mut state.2[buy.id.0 as usize];
+                seen.entries = true;
+                seen.residual = Some(buy.miss);
+                drop(state);
                 d.learning[&(buy.id, col, Kind::Dictionary)]
                     .observe(buy, hit, hit, now().saturating_sub(start));
                 return self.choose(d, push, fields, Goal::Entries, i, None);
@@ -397,6 +402,8 @@ impl File {
             }
         }
         let mut state = strip.state.lock();
+        let seen = &mut state.2[id.0 as usize];
+        if seen.generation == buy.version { seen.residual = Some(buy.miss) }
         let facts = self.proofs.load();
         let tests = &facts.as_ref().unwrap().1;
         for (_, _, reject) in tests {

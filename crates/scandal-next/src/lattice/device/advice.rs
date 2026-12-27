@@ -106,7 +106,7 @@ impl File {
         for c in d.lattice.query.conditions.iter().filter(|c| c.is_advice()) {
             let seen = &mut facts.2[c.id().0 as usize];
             let version = c.generation();
-            if version <= *seen || !c.is_usable() {
+            if version <= seen.generation || !c.is_usable() {
                 continue;
             }
             if c.input
@@ -114,7 +114,7 @@ impl File {
                 .iter()
                 .all(|&i| covering(&cols[i], rows).all(|j| cols[i].2[j].get().is_some()))
             {
-                *seen = version;
+                *seen = Seen { generation: version, ..Default::default() };
                 facts.1.push(c.id());
             }
         }

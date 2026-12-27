@@ -8,6 +8,7 @@ pub(super) struct Term {
     pub cost: f64,
     pub reject: f64,
     pub guarded: bool,
+    pub omitted: bool,
 }
 
 impl Term {
@@ -19,7 +20,7 @@ impl Term {
         Self {
             cost: self.cost + (1. - self.reject) * next.cost,
             reject: self.reject + (1. - self.reject) * next.reject,
-            guarded: self.guarded,
+            ..self
         }
     }
 }
@@ -51,7 +52,7 @@ impl<'a> Finish<'a> {
         if let Some((i, t)) = change && !self.guarded {
             let mut order = self.order.clone();
             order.retain(|&mut j| j != i);
-            if t.cost > 0. || t.reject > 0. {
+            if !t.omitted {
                 let pos = order.partition_point(|&j| !t.before(self.terms[j]));
                 order.insert(pos, i);
             }
@@ -61,7 +62,7 @@ impl<'a> Finish<'a> {
         let mut blocks = SmallVec::<[(usize, Term); 8]>::new();
         for (i, &original) in self.terms.iter().enumerate() {
             let mut t = change.filter(|c| c.0 == i).map_or(original, |c| c.1);
-            if t.cost == 0. && t.reject == 0. { continue }
+            if t.omitted { continue }
             if t.guarded {
                 let mut start = order.len();
                 while let Some(&(pos, guard)) = blocks.last() && t.before(guard) {
@@ -126,17 +127,21 @@ impl Proof {
         self.step + (1. - self.p) * self.residual
     }
 
+    pub fn miss(self, e: f64) -> f64 {
+        ((e - self.reject) / (1. - self.p)).clamp(0., 1.)
+    }
+
     pub fn after(self, plan: &Finish, i: usize) -> f64 {
         let e = plan.terms[i].reject;
         let reject = self.reject.min(e);
         let miss = Term {
             cost: self.residual,
-            reject: ((e - reject) / (1. - self.p)).clamp(0., 1.),
-            guarded: false,
+            reject: self.miss(e),
+            ..Default::default()
         };
         let mut q = self.step + (1. - self.p) * plan.changed(i, miss);
         if self.p > reject {
-            q += (self.p - reject) * plan.changed(i, Term::default());
+            q += (self.p - reject) * plan.changed(i, Term { omitted: true, ..Default::default() });
         }
         q
     }
@@ -147,7 +152,7 @@ mod tests {
     use super::*;
 
     fn term(cost: f64, reject: f64) -> Term {
-        Term { cost, reject, guarded: false }
+        Term { cost, reject, ..Default::default() }
     }
 
     #[test]
@@ -166,7 +171,7 @@ mod tests {
             Bill::from_slice(&[(0, 10.)]), Bill::from_slice(&[(1, 1.)])];
         let plan = Finish::new(&terms, &bills, 0.);
         assert_eq!(plan.base(), (3, 6.));
-        assert_eq!(plan.changed(0, Term::default()), 6.);
+        assert_eq!(plan.changed(0, Term { omitted: true, ..Default::default() }), 6.);
     }
 
     #[test]

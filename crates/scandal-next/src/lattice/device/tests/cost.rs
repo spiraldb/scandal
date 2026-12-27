@@ -41,7 +41,7 @@ fn twenty_conditions() {
     let d = root.as_deref().unwrap().as_ref().unwrap();
     let file = d.active[0].load_full().unwrap();
     assert_eq!(file.cold.len(), 5);
-    let mut state: Facts = (RowSet::from_range(0..1), vec![], vec![], None);
+    let mut state: Facts = (RowSet::from_range(0..1), vec![], vec![Seen::default(); 20], None);
     for _ in 0..1000 {
         state.1.extend((0..20).map(ConditionId));
         while !state.1.is_empty() {
