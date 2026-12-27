@@ -19,17 +19,16 @@ struct Queue {
 type Instance = ((Span,Option<Arc<Object>>),Piece);
 type Piece = Weak<Slot<Bytes,Resume>>;
 
-pub(super) fn fetch(d:&Device,from:u64,after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:&mut Args, op:Option<Op>, i:usize, args:&Args) {
+pub(super) fn fetch(d:&Device,from:u64,after:&scandal_next_core::cursor::Await<'_,Op,Seat,Engine>, wants:&mut Args, op:Option<Op>, i:usize, args:&Args) {
     if from>=d.until.load(Acquire) { return }
-    let inputs:Vec<_> = args.iter().map(|(_,cell)| cell.clone()).collect();
-    after(op,i,from,&inputs,&mut |j| wants.push(args[j].clone()));
+    after.after(op,i,from,args,wants);
     // Rank may have passed while we joined an existing maker.
     let end = d.until.load(Acquire);
-    if from>=end { for slot in inputs { slot.prune(end,true); } }
+    if from>=end { for (_,slot) in args { slot.prune(end,true); } }
 }
 
 pub(super) fn bytes(args:&Args, span:&Address) -> Option<ByteBuffer> {
-    args.iter().find(|(s,..)| s==span)?.1.value.get().map(|b|b.0.clone())
+    args.iter().find(|(s,..)| s==span)?.1.get().map(|b|b.0.clone())
 }
 
 /// One read under way. The host has it, and only it can settle it.
@@ -75,7 +74,7 @@ impl Device {
         let end = self.until.load(Acquire);
         let track = first && self.prefix && end==u64::MAX;
         if track && queue.subscriptions.len()==queue.subscriptions.capacity() {
-            queue.subscriptions.retain(|p|p.upgrade().is_some_and(|s|s.value.get().is_none()));
+            queue.subscriptions.retain(|p|p.upgrade().is_some_and(|s|s.get().is_none()));
         }
         let mut added = 0;
         for (key,piece) in args {

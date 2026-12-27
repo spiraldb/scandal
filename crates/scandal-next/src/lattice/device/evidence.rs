@@ -15,7 +15,7 @@ impl Inputs {
     // A keyed span can still be waiting for its first subscriber.
     // Admission charges its maker once. Pricing counts any unlanded bytes.
     pub(super) fn unread(args:&Args) -> f64 {
-        args.iter().filter(|(_,s)|s.value.get().is_none())
+        args.iter().filter(|(_,s)|s.get().is_none())
             .map(|(s,_)|u64::from(s.span.len)).sum::<u64>() as f64
     }
 
@@ -95,7 +95,7 @@ impl File {
         covered
     }
 
-    pub(in crate::lattice::cursor::device) fn offer(&self,d:&Device,fields:Fields,after:&Await<'_,Op,Bytes>) -> Args {
+    pub(in crate::lattice::cursor::device) fn offer(&self,d:&Device,fields:Fields,after:&Await<'_,Op,Seat,Engine>) -> Args {
         let mut pending = vec![];
         for want in fields {
             let (col,i,open) = match want {

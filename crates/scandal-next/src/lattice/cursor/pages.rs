@@ -429,7 +429,7 @@ impl Lattice {
                     let begin = std::mem::replace(&mut start,end);
                     let first = pages.partition_point(|p| p.rows.start<begin);
                     let mut covered = pages[first..].iter().take_while(|p| p.rows.end<=end)
-                        .filter(|p| p.value.get().is_none()).peekable();
+                        .filter(|p| p.get().is_none()).peekable();
                     if covered.peek().is_none() { continue }
                     let Ok(zone) = table.claim(i,&mut ctx) else { continue };
                     let Some(value) = zone.key(&field.dtype,end-begin) else { continue };
@@ -500,7 +500,7 @@ pub(super) fn needs(inputs:&[Need],scope:&Scope,spans:&mut Vec<Address>,cells:&m
                 cells.push(cell.clone());
                 // A value at hand asks for nothing more.
                 match scope.find(cell) {
-                    Some((_,s)) if s.1.value.get().is_some() => (),
+                    Some((_,s)) if s.1.get().is_some() => (),
                     Some((owner,_)) => needs(cell.inputs(),owner,spans,cells),
                     None => needs(cell.inputs(),scope,spans,cells),
                 }

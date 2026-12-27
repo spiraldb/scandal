@@ -30,7 +30,7 @@ impl Lattice {
             for j in covering(column,span) {
                 let page = &column.2[j];
                 if !under.overlaps_range(page.rows.clone()) { continue }
-                let mut value = page.value.get().unwrap().lock();
+                let mut value = page.get().unwrap().lock();
                 let (rows,array,cache) = value.as_mut().unwrap();
                 if cache.as_ref().is_none_or(|(key,_)| *key!=id) {
                     let batch = c.input.build(rows.len() as usize,|_|Ok(array.clone()))?;
@@ -59,7 +59,7 @@ impl Strip {
             let seen = &mut facts.2[c.id().0 as usize];
             let version = c.generation();
             if version<=*seen || !c.is_usable() { continue }
-            if c.input.columns.iter().all(|&i|covering(&cols[i],rows).all(|j|cols[i].2[j].value.get().is_some())) {
+            if c.input.columns.iter().all(|&i|covering(&cols[i],rows).all(|j|cols[i].2[j].get().is_some())) {
                 *seen = version;
                 facts.1.push(c.id());
             }

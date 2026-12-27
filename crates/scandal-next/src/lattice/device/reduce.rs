@@ -137,7 +137,7 @@ impl File {
             for j in covering(column,&strip.rows) {
                 if self.retained[col][j].0.fetch_sub(1,AcqRel)==1 {
                     self.retained[col][j].1.lock().take();
-                    if let Some(value) = column.2[j].value.get() { value.lock().take(); }
+                    if let Some(value) = column.2[j].get() { value.lock().take(); }
                     self.inputs[col][j].lock().take();
                 }
             }

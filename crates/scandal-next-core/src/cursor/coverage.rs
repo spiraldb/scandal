@@ -111,10 +111,10 @@ impl<T> Slot<T> {
 }
 
 /// A page's key and coverage travel with its single assignment.
-pub struct Slot<T,W=()> {
+pub struct Slot<T,W=std::convert::Infallible> {
     pub(super) users: Mutex<Vec<W>>,
     pub rows: Range<u64>,
-    pub value: OnceLock<T>,
+    value: OnceLock<T>,
     left: AtomicUsize,
 }
 
@@ -124,17 +124,22 @@ impl<T,W> Slot<T,W> {
                rows, value: OnceLock::new() }
     }
 
-    /// Subscribe or consume. The first subscriber starts the maker.
-    pub fn require(&self, user: W, start: impl FnOnce(), ready: impl FnOnce(W)) {
+    pub fn get(&self) -> Option<&T> { self.value.get() }
+
+    /// Queue the maker before exposing the first waiter to another subscriber.
+    /// Neither a no-op start callback nor publication around the waiters is possible.
+    /// ```compile_fail
+    /// let slot = scandal_next_core::cursor::Slot::<u8,()>::new(0..1);
+    /// slot.value.set(1).unwrap();
+    /// ```
+    pub fn require<M:Clone>(&self, user:W, makers:&mut Vec<M>, maker:&M, ready:impl FnOnce(W)) {
         let mut users = self.users.lock().unwrap();
         if self.value.get().is_some() {
             drop(users);
             return ready(user)
         }
+        if users.is_empty() { makers.push(maker.clone()) }
         users.push(user);
-        let first = users.len() == 1;
-        drop(users);
-        if first { start() }
     }
 
     pub fn land(&self, value: T, ready: impl Fn(W)) {

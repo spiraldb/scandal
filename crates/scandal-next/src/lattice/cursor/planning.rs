@@ -26,7 +26,7 @@ impl Lattice {
             let (mut fixed,mut unit) = rates.recipe(Goal::Test(id)).unwrap_or_default();
             for &col in &self.query.conditions.get(id).input.columns {
                 let column = &cols[col];
-                let missing = covering(column,&strip.rows).filter(|&j|column.2[j].value.get().is_none());
+                let missing = covering(column,&strip.rows).filter(|&j|column.2[j].get().is_none());
                 let (setup,open) = rates.recipe(Goal::Open(column.0)).unwrap_or_default();
                 let mut opens = false;
                 for j in missing { fixed += setup+read(col,j); opens = true; }
@@ -83,7 +83,7 @@ pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> Vortex
         let wanted = rows.intersect(&RowSet::from_range(page.rows.clone()));
         if wanted.is_empty() { continue }
         let (under,array) = {
-            let value = page.value.get().unwrap().lock();
+            let value = page.get().unwrap().lock();
             let (rows,array,_) = value.as_ref().unwrap();
             (rows.clone(),array.clone())
         };

@@ -28,7 +28,7 @@ impl File {
             let bytes = |id:&ConditionId| lattice.query.conditions.get(*id).input.columns.iter().map(|&col|
                 covering(&cols[col],&strip.rows).map(|j| {
                     let page = &cols[col].2[j];
-                    if page.value.get().is_some() { return 0. }
+                    if page.get().is_some() { return 0. }
                     self.inputs[col][j].lock().as_ref().map_or(0.,|input|Inputs::unread(&input.args) / self.users(page).count().max(1) as f64)
                 }).sum::<f64>()).sum::<f64>();
             let deletes = if lattice.query.deletes && state.1.len()>1 && state.1.contains(&ConditionId(0)) {
@@ -37,7 +37,7 @@ impl File {
             let near = |id:&ConditionId| { let cost = bytes(id); cost==0. || cost<deletes };
             let (setup,each) = d.link.price().unwrap_or_default();
             let best = lattice.choose_test(strip,&state,cols,near,|col,j|self.inputs[col][j].lock().as_ref()
-                .map_or(0.,|input| input.args.iter().filter(|(_,cell)|cell.value.get().is_none())
+                .map_or(0.,|input| input.args.iter().filter(|(_,cell)|cell.get().is_none())
                     .map(|(s,_)|setup+each*f64::from(s.span.len)).sum()));
             // A proof for any pending test can remove the rows that would
             // need the next read. Price it before offering even the keys
@@ -71,7 +71,7 @@ impl File {
             self.strip(i).missing.store(need.len(),Release);
             if need.is_empty() { self.send(push,Goal::Test(id),i..i+1) }
             for (col,j) in need {
-                cols[col].2[j].require((Some(id),i),|| fields.push(Want::Page(col,j,true)),|u| self.resume(push,u,col));
+                cols[col].2[j].require((Some(id),i),fields,&Want::Page(col,j,true),|u| self.resume(push,u,col));
             }
             return Ok(())
         }
@@ -142,7 +142,7 @@ impl File {
         Ok(())
     }
     pub(super) fn payload(&self,push:&SendWork<'_>,fields:&mut Fields,col:usize,j:usize,used:bool) {
-        if used { self.cols[col].2[j].require((None,j),||fields.push(Want::Page(col,j,true)),|u|self.resume(push,u,col)) }
+        if used { self.cols[col].2[j].require((None,j),fields,&Want::Page(col,j,true),|u|self.resume(push,u,col)) }
         else { self.send(push,Goal::Emit(col),j..j+1) }
     }
 }

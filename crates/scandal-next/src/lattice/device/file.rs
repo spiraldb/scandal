@@ -33,7 +33,7 @@ pub(crate) struct Strip {
 }
 
 impl Device {
-    pub(super) fn describe(&self,g:usize,expose:&Expose<'_>,after:&Await<'_,Op,Bytes>) -> VortexResult<()> {
+    pub(super) fn describe(&self,g:usize,expose:&Expose<'_>,after:&Await<'_,Op,Seat,Engine>) -> VortexResult<()> {
         let lattice = &self.lattice;
         // A dense catalog may settle the whole reduction before we visit a group.
         if g==0 && !self.prefix && lattice.query.rows.is_none() && lattice.query.conditions.is_empty()
@@ -201,7 +201,7 @@ impl File {
             let [read,made] = d.grown[col].each_ref().map(|n|n.load(Relaxed) as usize);
             for j in covering(column,span) {
                 let page = &column.2[j];
-                if page.rows.start<span.start || page.value.get().is_some() { continue }
+                if page.rows.start<span.start || page.get().is_some() { continue }
                 let mut input = self.inputs[col][j].lock();
                 if input.is_none() {
                     *input = Some(self.page_input(col,j)?);

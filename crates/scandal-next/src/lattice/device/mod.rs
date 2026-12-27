@@ -83,6 +83,7 @@ type Grant = Arc<dyn Send+Sync>;
 type Path = VecDeque<(u64,Arc<AtomicU64>)>;
 type Expose<'a> = dyn Fn(usize,Goal,usize,u64)+'a;
 type SendWork<'a> = Push<'a,Op>;
+#[derive(Clone)]
 enum Want {
     Page(usize,usize,bool),
     Proof(usize,usize),
@@ -96,7 +97,7 @@ struct Device {
     advice:Vec<Option<ConditionId>>, records:Arc<Records>,
     groups:Vec<plan::Group>, active:Vec<ArcSwapOption<File>>, boundaries:Vec<AtomicUsize>,
     opening:Vec<Mutex<Option<(Arc<Plan>,Args,Scope)>>>, planning:AtomicUsize,
-    front:SegQueue<(u64,Option<usize>,Input<()>)>, history:Mutex<Path>, width:AtomicUsize,
+    front:SegQueue<(u64,Option<usize>,scandal_next_core::cursor::Resume)>, history:Mutex<Path>, width:AtomicUsize,
     needed:AtomicU64, until:AtomicU64, memory:Arc<Memory>, tail:AtomicU64,  catalog:crate::condition::Facts,
     wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
     notify:Arc<dyn Fn()+Send+Sync>,
@@ -253,7 +254,7 @@ impl Device {
         }
         for _ in 0..self.front.len() {
             let Some((start,file,gate)) = self.front.pop() else { break };
-            if self.admit(start,file) { gate.land((),scandal_next_core::cursor::Resume::landed); return true }
+            if self.admit(start,file) { gate.landed(); return true }
             self.front.push((start,file,gate));
         }
         false
@@ -303,14 +304,13 @@ impl Device {
         }
         if self.schedule(!self.scan.available()) { return Ok(Progress::Continue) }
         let polled = now();
-        let result = worker.run_io(|&(g,goal),range,seat,push,after,delay| {
+        let result = worker.run_io(|&(g,goal),range,seat,push,after| {
             let begin = now();
             self.movement.store(halfway(self.movement.load(Relaxed),begin.saturating_sub(polled)),Relaxed);
             let Some(&(_,_,base,_)) = self.groups.get(g) else { return Ok(()) };
             if self.lattice.plan.rows()==0 || base>=self.until.load(Acquire) { return Ok(()) }
             let expose = |g,op,i,start| {
-                let gate = Arc::new(Slot::new(start..start));
-                delay((g,op),i,gate.clone());
+                let gate = after.delay((g,op),i);
                 self.front.push((start,(op==Goal::Describe).then_some(g),gate));
                 self.scan.nudge();
             };
