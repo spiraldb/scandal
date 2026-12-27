@@ -30,11 +30,11 @@ Ranking joins decisions in address order for a prefix. Once the rank is met the 
 4. `more_reads()` estimates the number of calls worth scheduling. `ReaderQueue::fill` accounts for queued calls. Each scheduled reader asks for a read when it starts. A dropped call returns its place. Only a pull returning None arms the reader wait. Recheck after a step or landing.
 5. An idle worker waits for a latched wake. A host can supply a common notification or ring one seat. Callbacks must not reenter the scan. Cancellation, failure and completion are shared. An unwinding host entry closes a live scan and resumes unwinding. Dropping the scan cancels unfinished work. A late reader can finish safely.
 
-For a footer, `seam::Load` exposes the same read token. Step the load, pull its requests and return their results until binding finishes.
+For a footer, `seam::Load` exposes the same read token and charges physical bytes from pull through the last slice. Use `Load::with_bank` to share the host pool. The root is one delivery. Only required inputs can borrow and only when no other read of that load is in flight. Step the load, pull its requests and return their results until binding finishes.
 
 ## Memory and measurements
 
-A private bank can be replaced by a bank shared by scans of one host pool. Decode admission estimates new bytes. Actual buffers take the credit they retain. Views share backing credit. Queued output counts until handoff. One head can borrow to make progress and refunds wake blocked work.
+Scans can share the bank of a host pool. Decode admission estimates new bytes. Actual buffers take the credit they retain. Views share backing credit. Queued output counts until handoff. Splitting credit cannot increase the charge. Only dependencies of the earliest unfinished delivery can overdraw, with one borrower per bank. A shortfall goes through the same admission check. On refusal the worker discards the result and retries from its inputs after a refund or promotion. Optional compaction can simply keep the original page.
 
 Read counts and bytes include issued reads that later failed or were dropped. Joined gaps, overlapping bytes, withdrawn needs, bytes in flight and pending bytes have separate counters. Abandoned bytes count completions after teardown. Snapshot pressure includes the shared bank's peak and debt. The link starts with the host estimate and learns from completions. Page decodes and files visited count physical work. The counters feature adds per-column, advice and reduction detail.
 

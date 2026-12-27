@@ -219,6 +219,7 @@ impl<D: Driver> Flight<D> {
                         slot.land(Err(e.clone()), D::landed);
                     }
                 }
+                drop(credit);
                 return d.settle();
             }
         };
@@ -237,6 +238,7 @@ impl<D: Driver> Flight<D> {
             let at = (s.offset - span.offset) as usize;
             slot.land(Ok(bytes.slice(at..at + s.len as usize)), D::landed);
         }
+        drop(bytes);
         d.settle()
     }
 
@@ -386,9 +388,8 @@ pub(crate) trait Driver: Sized {
             let spare = room.saturating_sub(self.reads().traffic.flying.load(Relaxed));
             cap = cap.min((spare / 2).max(size) as u64);
         }
-        let Some(mut credit) = self.reads().memory.take(size, required, &self.reads().wake, || {
-            self.reads().blocked.store(true, Release)
-        }) else {
+        self.reads().blocked.store(true, Release);
+        let Some(mut credit) = self.reads().memory.take_armed(size, required, &self.reads().wake) else {
             // Another scan spent what we saw between selection and issue.
             // Re-select under pressure before sleeping on an ordinary miss.
             if !required && size <= room {
@@ -396,6 +397,7 @@ pub(crate) trait Driver: Sized {
             }
             return None;
         };
+        self.reads().blocked.store(false, Release);
         drop(urgent);
         let physical = seed == first;
         let seed = seed.clone();
@@ -452,6 +454,7 @@ pub(crate) trait Driver: Sized {
         self.reads().count.store(queue.pending.len(), Release);
         self.reads().bytes.fetch_sub(bytes, AcqRel);
         if pieces.is_empty() {
+            drop(queue);
             return None;
         }
         self.reads().link.issue();

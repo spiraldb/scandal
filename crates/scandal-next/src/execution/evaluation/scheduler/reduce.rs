@@ -69,9 +69,9 @@ impl File {
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
         index: usize,
-        i: usize,
-        count: usize,
-    ) -> VortexResult<()> {
+        (i, count): (usize, usize),
+        park: impl FnOnce() -> Resume,
+    ) -> VortexResult<bool> {
         let (program, cols, begin) = (&d.program, &self.cols, now());
         let live = self.strip(index).state.lock().0.clone();
         if !live.is_empty() {
@@ -80,11 +80,7 @@ impl File {
                 // A heap can be empty or loose. Grow what it gets by what it
                 // had, a share for each seat. The rest waits for its answer.
                 let had = program.rates.load().rows(Goal::Emit(0));
-                let rows = self.best(program, &live, first.max(had.div_ceil(d.workers as u64)))?;
-                self.strip(index).state.lock().0 = live.difference(&rows);
-                *self.strip(index).ahead.lock() = None;
-                seat.2.push((Goal::Emit(0), rows.len(), 0, 0));
-                rows
+                self.best(program, &live, first.max(had.div_ceil(d.workers as u64)))?
             } else if count == 1 {
                 live
             } else if matches!(out, Output::Project(_)) {
@@ -93,7 +89,7 @@ impl File {
                 let span = pages[cut(i)].rows.start..pages[cut(i + 1) - 1].rows.end;
                 let part = live.intersect(&RowSet::from_range(span));
                 if part.is_empty() {
-                    return Ok(());
+                    return Ok(true);
                 }
                 part
             } else {
@@ -110,7 +106,10 @@ impl File {
                     }
                 })
             })?;
-            let emit = |start, rows, array| d.enqueue(start, rows, array, &inputs);
+            // Fund the result once. No prefix may be visible if we have
+            // to discard this attempt and repeat the piece.
+            let op = (self.g, Goal::Reduce(index, count));
+            let fund = |array: &ArrayRef| d.output_credit(op, array, &inputs, park);
             let mut ctx = program.ctx.clone();
             match out {
                 Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
@@ -131,14 +130,20 @@ impl File {
                     let array =
                         eval_grouped_partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
                     let elapsed = now().saturating_sub(started);
+                    let Some(credit) = fund(&array) else {
+                        return Ok(false);
+                    };
                     d.records.group(array.len(), elapsed);
                     let saved = rows.len().saturating_sub(array.len() as u64);
                     seat.2.push((Goal::Groups, rows.len(), saved, elapsed));
-                    emit(self.base + span.start, RowSet::empty(), array);
+                    d.enqueue(self.base + span.start, RowSet::empty(), array, credit);
                 }
                 Output::Project(expr) => {
                     let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
                     let array = crate::recipes::apply(&batch, expr, &mut ctx)?;
+                    let Some(mut credit) = fund(&array) else {
+                        return Ok(false);
+                    };
                     let rows = rows.shifted_forward(self.base)?;
                     for start in (0..array.len()).step_by(program.batch as usize) {
                         let end = start
@@ -153,7 +158,12 @@ impl File {
                             .delivery_prefix(end as u64, false)
                             .difference(&rows.delivery_prefix(start as u64, false));
                         let at = positions.bounds().unwrap().start;
-                        emit(at, positions, slice);
+                        let backing = if end == array.len() {
+                            std::mem::take(&mut credit)
+                        } else {
+                            credit.clone()
+                        };
+                        d.enqueue(at, positions, slice, backing);
                     }
                     if array.len() as u64 > program.batch {
                         (d.notify)()
@@ -173,8 +183,11 @@ impl File {
                             array =
                                 array.slice(0..array.len().min(d.tail.load(Acquire) as usize))?;
                         }
+                        let Some(credit) = fund(&array) else {
+                            return Ok(false);
+                        };
                         for start in (0..array.len()).step_by(program.batch as usize) {
-                            emit(
+                            d.enqueue(
                                 self.base + span.start,
                                 RowSet::empty(),
                                 array.slice(
@@ -183,6 +196,7 @@ impl File {
                                             .len()
                                             .min(start.saturating_add(program.batch as usize)),
                                 )?,
+                                credit.clone(),
                             );
                         }
                         if array.len() as u64 > program.batch {
@@ -191,10 +205,16 @@ impl File {
                     }
                 }
             }
+            if program.fetch.is_some() {
+                let mut state = self.strip(index).state.lock();
+                state.0 = state.0.difference(&rows);
+                *self.strip(index).ahead.lock() = None;
+                seat.2.push((Goal::Emit(0), rows.len(), 0, 0));
+            }
         }
         program.publish_samples(&mut seat.2);
         d.records.handoff(now().saturating_sub(begin));
-        Ok(())
+        Ok(true)
     }
     /// The rows with the best keys give a heap the tightest bound. The host owns the order, so
     /// this one only chooses who goes first: rows it misjudges stay behind with the others.
@@ -239,7 +259,7 @@ impl File {
         Ok(live.delivery_prefix(count, false))
     }
     // Only the last prefix of this reduction can release its inputs.
-    pub(in super::super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) -> bool {
+    pub(super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) -> bool {
         let Strip {
             decision: strip,
             state,

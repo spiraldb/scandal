@@ -1,5 +1,5 @@
 use super::*;
-use scandal_next_core::work::Charge;
+use smallvec::SmallVec;
 
 /// A view and its share of the page maker's credit. A view of a read
 /// already carries its charge inside the ByteBuffer, through host export.
@@ -22,7 +22,9 @@ pub(crate) fn retain<W>(
     array: &ArrayRef,
     inputs: &[Backing],
     reads: &[(Address, Arc<Slot<VortexResult<Bytes>, W>>)],
-) -> (usize, Vec<Backing>) {
+    short: impl FnOnce(usize) -> Option<Charge>,
+) -> Option<(usize, Vec<Backing>)> {
+    let mut fresh = SmallVec::<[(_, _); 2]>::new();
     let mut made = 0;
     let mut held: Vec<Backing> = vec![];
     for part in array.depth_first_traversal() {
@@ -46,10 +48,20 @@ pub(crate) fn retain<W>(
                 None
             } else {
                 made += capacity;
-                Some(Arc::new(estimate.split(capacity)))
+                fresh.push((held.len(), capacity));
+                None
             };
             held.push(Backing { view, credit });
         }
     }
-    (made, held)
+    // Admit the whole result before sharing any part. Return the guess
+    // before parking so its own refund cannot wake this operation.
+    if !estimate.cover(made) {
+        drop(estimate);
+        estimate = short(made)?;
+    }
+    for (i, bytes) in fresh {
+        held[i].credit = Some(Arc::new(estimate.split(bytes).unwrap()));
+    }
+    Some((made, held))
 }

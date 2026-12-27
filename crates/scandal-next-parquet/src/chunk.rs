@@ -287,7 +287,7 @@ impl Chunk {
             );
         }
         let (plain, keys) = (Arc::clone(plain), Arc::clone(keys));
-        let contents = Cell::read_likely(bytes, vec![dict.page.clone()], move |raw| {
+        let contents = Cell::read(bytes, move |raw| {
             let head = FastPageDecompressor::page_head(raw)
                 .ok_or_else(|| vortex_err!("malformed Parquet page"))?;
             let input = Buffer::Shared(Cell::ready(raw.clone()));

@@ -1,8 +1,22 @@
 //! The admission window can expose many strips. Only the first live
 //! delivery and the operations on its path can borrow.
 use super::*;
+use crate::decode::backing::retain;
 
 impl Scheduler {
+    pub(super) fn output_credit(
+        &self,
+        op: Op,
+        array: &ArrayRef,
+        inputs: &[Backing],
+        park: impl FnOnce() -> Resume,
+    ) -> Option<Vec<Backing>> {
+        retain::<Resume<Op>>(self.io.memory.empty(), array, inputs, &[], |bytes| {
+            self.decode(op, 0, bytes, park)
+        })
+        .map(|(_, credit)| credit)
+    }
+
     pub(in super::super) fn retry(&self) {
         let reads = self.io.blocked.swap(false, AcqRel);
         let parked = !self.retry.is_empty();
@@ -52,6 +66,10 @@ impl Scheduler {
         let Some(file) = self.active[g].load_full() else {
             return false;
         };
+        if let Goal::Reduce(strip, _) = goal {
+            // The work index is a piece within this strip.
+            return file.position(strip) == at;
+        }
         // A projected page serves the head directly or supplies the
         // advice holding one of its payloads. The end in the planning
         // window is only an upper bound on which decisions those need.

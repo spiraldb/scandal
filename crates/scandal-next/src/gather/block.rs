@@ -48,7 +48,7 @@ impl Block {
         plan: Arc<ColumnPlan>,
         hits: Vec<Hit>,
     ) {
-        let storage = vec![g.storage(size_of::<Self>() + hits.capacity() * size_of::<Hit>())];
+        let storage = vec![];
         let block = Arc::new(Self {
             owner: Arc::downgrade(g),
             left: 0.into(),
@@ -80,42 +80,21 @@ impl Block {
         let mut work = self.work.lock().take().expect("a single last arrival");
         work.hits.retain(|h| work.users[h.batch as usize].strong_count() != 0);
         if work.hits.is_empty() { return Ok(()) }
-        // A fixed record can be a legal leaf. Resolve a sparse run by
-        // address, without a linear search in its inputs for each record.
-        let _lookup = g.storage(work.args.len() * size_of::<(&Address, &Arc<Input>)>());
-        let read = crate::reads::indexed(&work.args);
-        let bill = |n| {
-            g.expansion.fetch_max(n as u64, Relaxed);
-            g.storage(n)
-        };
-        let mut at = Arrived::new(&read, &g.ctx, &work.scope);
-        at.storage = Some(&bill);
-        let result = work.decode(g, &at);
-        let missing = at.missing.take();
-        work.cells.extend(at.cells.take());
-        drop(at);
-        drop(read);
-        match result {
-            Ok(Some((array, selected))) => return work.scatter(g, array, &selected),
-            Err(e) => {
-                // The last interested batch can depart during a turn.
-                if work.hits.iter().any(|h| work.users[h.batch as usize].strong_count() > 0) {
-                    return Err(e);
-                }
-                return Ok(());
-            }
-            Ok(None) if missing.is_empty() => return Ok(()), // split among children
-            Ok(None) => {}
+        let epoch = g.epoch.load(Acquire);
+        let job = Ready::Block(Arc::downgrade(&self));
+        let short = std::cell::Cell::new(false);
+        let bill = |n| g.storage(n, &job).ok_or_else(|| {
+            short.set(true);
+            VortexError::external("waiting for head credit")
+        });
+        g.make_room(g.headroom());
+        let result = work.attempt(g, &bill);
+        if short.get() {
+            *self.work.lock() = Some(work);
+            g.park(job, epoch);
+            return Ok(());
         }
-        vortex_ensure!(
-            missing.iter().all(|a| !matches!(a.source, crate::decode::scope::Source::Missing(_))),
-            "unbound object in gather"
-        );
-        let _registration = g.storage(missing.len() * size_of::<[(Address, Arc<Input>); 2]>());
-        g.inputs.fetch_add(missing.len() as u64, Relaxed);
-        work.storage.push(g.storage(missing.len() * PER_INPUT));
-        let inputs = work.scope.keyed(missing).0;
-        work.args.extend(inputs.iter().cloned());
+        let Some(inputs) = result? else { return Ok(()) };
         *self.work.lock() = Some(work);
         self.left.store(inputs.len(), Release);
         let mut makers = vec![];
@@ -127,11 +106,57 @@ impl Block {
     }
 }
 
+type Bill<'a> = dyn Fn(usize) -> VortexResult<Charge> + 'a;
+
 impl Work {
+    fn attempt(&mut self, g: &Arc<Gather>, bill: &Bill<'_>) -> VortexResult<Option<Args<User>>> {
+        if self.storage.is_empty() {
+            self.storage.push(bill(size_of::<Block>() + self.hits.capacity() * size_of::<Hit>())?);
+        }
+        // A fixed record can be a legal leaf. Resolve a sparse run by
+        // address, without a linear search in its inputs for each record.
+        let _lookup = bill(self.args.len() * size_of::<(&Address, &Arc<Input>)>())?;
+        let read = crate::reads::indexed(&self.args);
+        let opened = |n| {
+            g.expansion.fetch_max(n as u64, Relaxed);
+            bill(n)
+        };
+        let mut at = Arrived::new(&read, &g.ctx, &self.scope);
+        at.storage = Some(&opened);
+        let result = self.decode(g, &at, bill);
+        let missing = at.missing.take();
+        self.cells.extend(at.cells.take());
+        drop(at);
+        drop(read);
+        match result {
+            Ok(Some((array, selected))) => return self.scatter(g, array, &selected, bill).map(|()| None),
+            Err(e) => {
+                // The last interested batch can depart during a turn.
+                if self.hits.iter().any(|h| self.users[h.batch as usize].strong_count() > 0) {
+                    return Err(e);
+                }
+                return Ok(None);
+            }
+            Ok(None) if missing.is_empty() => return Ok(None), // split among children
+            Ok(None) => {}
+        }
+        vortex_ensure!(
+            missing.iter().all(|a| !matches!(a.source, crate::decode::scope::Source::Missing(_))),
+            "unbound object in gather"
+        );
+        let _registration = bill(missing.len() * size_of::<[(Address, Arc<Input>); 2]>())?;
+        g.inputs.fetch_add(missing.len() as u64, Relaxed);
+        self.storage.push(bill(missing.len() * PER_INPUT)?);
+        let inputs = self.scope.keyed(missing).0;
+        self.args.extend(inputs.iter().cloned());
+        Ok(Some(inputs))
+    }
+
     fn decode(
         &self,
         g: &Arc<Gather>,
         at: &Arrived<'_, User>,
+        bill: &Bill<'_>,
     ) -> VortexResult<Option<(ArrayRef, RowSet)>> {
         let mut plan = self.plan.clone();
         let selection = || RowSet::from_indices(self.hits.iter().map(|h| h.lane).collect());
@@ -167,7 +192,7 @@ impl Work {
         if let Shape::Concat { row_ends, .. } = plan.shape()
             && row_ends.len() as u64 != plan.rows()
         {
-            let _split = g.storage(self.hits.len() * size_of::<Hit>());
+            let _split = bill(self.hits.len() * size_of::<Hit>())?;
             let mut parts = FxHashMap::<usize, Vec<Hit>>::default();
             for &hit in &self.hits {
                 let (i, lane) = locate(row_ends, hit.lane);
@@ -191,18 +216,18 @@ impl Work {
 
         let selected = selected.map_or_else(selection, Ok)?;
         let pieces = if matches!(plan.shape(), Shape::Concat { .. }) { selected.len() as usize } else { 1 };
-        let _pieces = g.storage(pieces * size_of::<(u64, Arc<ColumnPlan>, Piece, Address)>());
+        let _pieces = bill(pieces * size_of::<(u64, Arc<ColumnPlan>, Piece, Address)>())?;
         let array = at.chunk(&plan, 0, &selected, &vec![FieldMask::All].into(), &mut g.ctx.clone())?;
         Ok(array.map(|a| (a, selected)))
     }
 
-    fn scatter(mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {
+    fn scatter(&mut self, g: &Gather, array: ArrayRef, selected: &RowSet, bill: &Bill<'_>) -> VortexResult<()> {
         g.decoded.fetch_add(array.nbytes() as u64, Relaxed);
         // A sparse take can still reference the entire page.
         g.expansion.fetch_max(array.nbytes() as u64, Relaxed);
         g.make_room(g.headroom());
         let memory = &g.io.memory;
-        let (_, backing) = backing::retain(memory.empty(), &array, &[], &self.args);
+        let Some((_, source)) = backing::retain(memory.empty(), &array, &[], &self.args, |n| bill(n).ok()) else { return Ok(()) };
         // Resolve dictionary references before keeping even one lane.
         // Normal string compaction can still slice a contiguous value
         // and keep its entire page alive through the last batch.
@@ -213,7 +238,8 @@ impl Work {
             DType::Primitive(..) => array.execute::<PrimitiveArray>(&mut ctx)?.into_array(),
             _ => array,
         };
-        let (_, backing) = backing::retain(memory.empty(), &array, &backing, &self.args);
+        let Some((_, backing)) = backing::retain(memory.empty(), &array, &source, &self.args, |n| bill(n).ok()) else { return Ok(()) };
+        drop(source);
         g.packed.fetch_add(array.nbytes() as u64, Relaxed);
         let value = (array, Arc::new(backing));
         vortex_ensure!(value.0.len() as u64 == selected.len(), "wrong gather result length");

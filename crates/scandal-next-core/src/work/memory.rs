@@ -21,6 +21,7 @@ use std::sync::{
 type Wake = dyn Fn() + Send + Sync;
 #[derive(Default)]
 struct Book {
+    refunds: u64,
     borrower: Option<Weak<Wake>>,
     waiting: Vec<Weak<Wake>>,
 }
@@ -113,6 +114,16 @@ impl Memory {
         owner: &Arc<Wake>,
         park: impl FnOnce(),
     ) -> Option<Charge> {
+        self.request(bytes, head, owner, Some(park))
+    }
+
+    /// The caller has already published its retry state. On refusal,
+    /// register atomically without running a callback on this stack.
+    pub fn take_armed(self: &Arc<Self>, bytes: usize, head: bool, owner: &Arc<Wake>) -> Option<Charge> {
+        self.request(bytes, head, owner, None::<fn()>)
+    }
+
+    fn request(self: &Arc<Self>, bytes: usize, head: bool, owner: &Arc<Wake>, park: Option<impl FnOnce()>) -> Option<Charge> {
         let mut credit = self.empty();
         if credit.extend(bytes) {
             return Some(credit);
@@ -132,7 +143,19 @@ impl Memory {
                 .as_ref()
                 .is_some_and(|w| w.strong_count() != 0 && !w.ptr_eq(&id))
         {
-            park();
+            // Publish the continuation outside the lock. A refund or
+            // handoff during publication owes this caller a retry too.
+            if let Some(park) = park {
+                let before = b.refunds;
+                drop(b);
+                park();
+                b = self.book.lock().unwrap();
+                if b.refunds != before {
+                    drop(b);
+                    owner();
+                    return None;
+                }
+            }
             if !b.waiting.iter().any(|w| w.ptr_eq(&id)) {
                 b.waiting.push(id)
             }
@@ -159,6 +182,7 @@ impl Memory {
             .is_some_and(|w| w.ptr_eq(&Arc::downgrade(owner)))
         {
             b.borrower = None;
+            b.refunds = b.refunds.wrapping_add(1);
             let waiters = std::mem::take(&mut b.waiting);
             self.update(&b);
             drop(b);
@@ -180,6 +204,7 @@ impl Memory {
             // until repayment or handoff.
             return;
         }
+        b.refunds = b.refunds.wrapping_add(1);
         let waiters = std::mem::take(&mut b.waiting);
         self.update(&b);
         drop(b);
@@ -212,17 +237,18 @@ impl Charge {
         true
     }
 
-    /// Transfer the estimate into the allocations the operation made.
-    /// Only a shortfall adds to the bank. Drop returns the unused part.
-    pub fn split(&mut self, bytes: usize) -> Self {
-        if bytes > self.bytes {
-            self.bank.add(bytes - self.bytes)
-        }
-        self.bytes = self.bytes.saturating_sub(bytes);
-        Self {
+    /// Reconcile an estimate with the allocations the operation made.
+    pub fn cover(&mut self, total: usize) -> bool {
+        self.extend(total.saturating_sub(self.bytes))
+    }
+
+    /// Transfer only credit already admitted by the bank.
+    pub fn split(&mut self, bytes: usize) -> Option<Self> {
+        self.bytes = self.bytes.checked_sub(bytes)?;
+        Some(Self {
             bank: Arc::clone(&self.bank),
             bytes,
-        }
+        })
     }
 }
 
@@ -232,4 +258,24 @@ impl Drop for Charge {
             self.bank.refund(self.bytes)
         }
     }
+}
+
+#[cfg(all(test, not(loom)))]
+#[test]
+fn parking_can_return_the_last_credit() {
+    let bank = Memory::new(1);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let called = calls.clone();
+    let owner: Arc<Wake> = Arc::new(move || {
+        called.fetch_add(1, Relaxed);
+    });
+    let charge = bank.take(1, false, &owner, || unreachable!()).unwrap();
+    assert!(
+        bank.take(1, false, &owner, || {
+            assert!(bank.book.try_lock().is_ok());
+            drop(charge);
+        })
+        .is_none()
+    );
+    assert_eq!(calls.load(Relaxed), 1);
 }

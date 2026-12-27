@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use scandal::plan::{AggRequest, Emit, FieldOrdinal};
 use scandal_next::fields::Path;
+use scandal_next::scan::Config;
 use scandal_next::scan::{LinkEstimate, Progress, Query, Scan, Wanted};
-use scandal_next_format::File;
 use scandal_next_tablet::{MAGIC, plan, schema};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::StructArray;
@@ -219,10 +219,6 @@ fn scan(
     fields: Option<&[usize]>,
     link: LinkEstimate,
 ) -> VortexResult<Outcome> {
-    let file = File {
-        object: 0,
-        len: data.len() as u64,
-    };
     let schema = schema();
     let query = Query {
         rows: None,
@@ -241,9 +237,9 @@ fn scan(
         },
     };
     let session = scandal::session::new_scan_session();
-    let mut config = File::config(session.clone(), &[(file, b"tablet", b"v1")])?;
+    let mut config = Config::new(session.clone());
     config.link = link;
-    let scan = Scan::open(Arc::new(plan(file)?), query, config)?;
+    let scan = Scan::open(Arc::new(plan(0, data.len() as u64)?), query, config)?;
     let mut ctx = ExecutionCtx::new(session);
     if std::env::var_os("TABLET_TRACE").is_some() {
         println!("-- query");

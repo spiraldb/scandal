@@ -32,7 +32,7 @@ pub(crate) struct Arrived<'a, W> {
     ctx: &'a ExecutionCtx,
     // Gather can keep a resolved cell across turns. The shared slot
     // owns that charge. Unshared opens last through the codec call.
-    pub storage: Option<&'a dyn Fn(usize) -> Charge>,
+    pub storage: Option<&'a dyn Fn(usize) -> VortexResult<Charge>>,
     opened: RefCell<Vec<Charge>>,
     pub scope: &'a Scope<W>,
     pub(crate) cells: RefCell<Vec<Arc<Shared>>>,
@@ -120,7 +120,7 @@ impl<'a, W> Arrived<'a, W> {
                                 if src.as_ptr() == b.as_ptr() && b.len() <= src.len()))
                         });
                         if !borrowed {
-                            self.opened.borrow_mut().push(bill(weight));
+                            self.opened.borrow_mut().push(bill(weight)?);
                         }
                     }
                     return Ok(Some(value));
@@ -164,7 +164,7 @@ impl<'a, W> Arrived<'a, W> {
             while self.inputs(owner, &needs, &mut args)? {
                 let value = shared.1.try_make(|| {
                     match cell.parse_in(&Inputs(&args), Some(self.ctx.session()))? {
-                        Step::Ready(value, weight) => Ok(Some((value, self.storage.map(|bill| bill(weight))))),
+                        Step::Ready(value, weight) => Ok(Some((value, self.storage.map(|bill| bill(weight)).transpose()?))),
                         Step::More(next) => {
                             vortex_ensure!(
                                 !next.is_empty(),
@@ -538,10 +538,6 @@ pub(crate) fn page_inputs<W>(
     spans: &mut Vec<Address>,
     cells: &mut Vec<Arc<dyn AnyCell>>,
 ) -> VortexResult<Arc<ColumnPlan>> {
-    vortex_ensure!(
-        plan.objects().is_empty(),
-        "unsupported scan input: objects listed below a file"
-    );
     let own = |cell: Arc<dyn AnyCell>, spans: &mut Vec<Address>, cells: &mut Vec<_>| {
         needs(&[Need::Value(cell)], scope, spans, cells)
     };

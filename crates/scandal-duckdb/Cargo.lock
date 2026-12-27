@@ -4108,18 +4108,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scandal-next-format"
-version = "0.1.0"
-dependencies = [
- "scandal",
- "scandal-next",
- "vortex-array",
- "vortex-buffer",
- "vortex-error",
- "vortex-session",
-]
-
-[[package]]
 name = "scandal-next-list"
 version = "0.1.0"
 dependencies = [
@@ -4140,7 +4128,6 @@ dependencies = [
  "parquet",
  "scandal",
  "scandal-next",
- "scandal-next-format",
  "scandal-parquet",
  "smallvec",
  "vortex-array",
@@ -4154,7 +4141,6 @@ dependencies = [
 name = "scandal-next-vortex"
 version = "0.1.0"
 dependencies = [
- "prost",
  "scandal",
  "scandal-next",
  "scandal-vortex",

@@ -108,7 +108,6 @@ fn scan(shape: Shape, pages: u64) -> [usize; 7] {
                             10 * (field as u64 * pages + i as u64) + 1,
                             4
                         ))],
-                        likely: smallvec![],
                         codec: codec.clone(),
                     },
                 );

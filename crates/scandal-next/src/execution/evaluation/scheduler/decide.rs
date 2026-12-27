@@ -256,7 +256,11 @@ impl File {
                         )?
                         .execute::<Canonical>(&mut d.program.ctx.clone())?
                         .into_array();
-                    let (_, credit) = crate::decode::backing::retain::<Resume<Op>>(d.io.memory.empty(), &dense, held, &[]);
+                    let Some((_, credit)) =
+                        crate::decode::backing::retain::<Resume<Op>>(d.io.memory.empty(), &dense, held, &[], |_| None)
+                    else {
+                        continue;
+                    };
                     *held = credit;
                     *array = dense;
                     *under = wanted;

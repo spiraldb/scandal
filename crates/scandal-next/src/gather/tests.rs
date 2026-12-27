@@ -310,3 +310,89 @@ fn a_single_string_must_not_pin_a_page() {
     let text = a.unmasked_field(0).clone().execute::<VarBinViewArray>(&mut ctx).unwrap();
     assert!(text.into_array().buffers().into_iter().all(|b| b.backing_capacity() < 16384 * 64));
 }
+
+#[test]
+fn only_the_delivery_head_can_borrow_even_when_it_is_last_on_disk() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(1, Arc::from([9])).unwrap();
+    g.announce(2, Arc::from([0])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let mut held = g.io.memory.empty();
+    assert!(held.extend(g.io.memory.available()));
+    let first = g.next_read(0).unwrap();
+    assert_eq!(first.span().offset, 3_000_000);
+    land(first);
+    while g.turn().unwrap() {}
+    // Completing the head refunded its slots. Consume those bytes too.
+    assert!(held.extend(g.io.memory.available()));
+    assert!(g.next_read(1).is_none());
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(Some(out)) if out.id == 1));
+    land(g.next_read(2).unwrap());
+    while g.turn().unwrap() {}
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(Some(out)) if out.id == 2));
+}
+
+#[test]
+fn abandoned_landing_reopens_reader_while_a_peer_is_still_flying() {
+    for ok in [true, false] {
+        let (g, bell) = fixture(1 << 20);
+        for i in 0..3 { g.announce(i, Arc::from([i*3])).unwrap(); }
+        g.end();
+        while g.turn().unwrap() {}
+        let old = g.next_read(0).unwrap();
+        let peer = g.next_read(0).unwrap();
+        g.cancel(0);
+        let mut held = g.io.memory.empty();
+        assert!(held.extend(g.io.memory.available() - 1));
+        assert_eq!(g.more_reads(), 0);
+        let before = bell.load(Relaxed);
+        if ok { land(old) } else { old.complete(1,Err(VortexError::external("abandoned"))) }
+        assert!(bell.load(Relaxed) > before);
+        assert_eq!(g.more_reads(), 1);
+        assert!(g.next_read(2).is_some());
+        drop(peer);
+    }
+}
+
+#[test]
+fn releasing_cache_credit_calls_the_host_outside_the_locks() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0])).unwrap();
+    while g.turn().unwrap() {}
+    land(g.next_read(0).unwrap());
+    while g.turn().unwrap() {}
+    drop(g.pop().unwrap());
+    let weak = Arc::downgrade(&g);
+    let called = Arc::new(AtomicBool::new(false));
+    let signal = called.clone();
+    let waiter: Arc<dyn Fn()+Send+Sync> = Arc::new(move || {
+        let g = weak.upgrade().unwrap();
+        assert!(g.order.try_lock().is_some());
+        assert!(g.recent.try_lock().is_some());
+        signal.store(true, Release);
+    });
+    let bank = &g.io.memory;
+    assert!(bank.take(bank.capacity(),false,&waiter,||{}).is_none());
+    g.make_room(bank.capacity());
+    assert!(called.load(Acquire));
+}
+
+#[test]
+fn evictable_credit_does_not_close_the_next_read_seat() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0,3,6])).unwrap();
+    while g.turn().unwrap() {}
+    let first = g.next_read(0).unwrap();
+    let second = g.next_read(0).unwrap();
+    land(first);
+    while g.turn().unwrap() {}
+    let mut other = g.io.memory.empty();
+    let threshold = g.headroom() + second.span().len as usize;
+    assert!(other.extend(g.io.memory.available() - threshold));
+    assert_eq!(g.more_reads(), 1);
+    let last = g.next_read(1).unwrap();
+    assert!(g.recent.lock().is_empty());
+    land(last);
+    land(second);
+}

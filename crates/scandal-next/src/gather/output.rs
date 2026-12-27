@@ -8,7 +8,7 @@ use vortex_array::{ArrayRef, Canonical, IntoArray, arrays::{ChunkedArray, Primit
 
 type Value = (ArrayRef, Arc<Vec<Backing>>);
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Column {
     parts: Vec<Value>,
     len: u64,
@@ -17,6 +17,7 @@ struct Column {
 
 pub(super) struct Batch {
     _receipt: Charge,
+    pub unfunded: usize,
     pub id: u64,
     pub positions: Arc<[u64]>,
     pub output: Mutex<Option<Delivery>>,
@@ -37,8 +38,11 @@ pub struct Delivery {
 impl Batch {
     pub fn new(id: u64, positions: Arc<[u64]>, g: &Gather) -> Self {
         let columns = g.columns.len();
+        let size = size_of::<Self>() + columns * size_of::<Mutex<Column>>();
+        let mut receipt = g.io.memory.empty();
+        let unfunded = if receipt.extend(size) { 0 } else { size };
         Self {
-            _receipt: g.storage(size_of::<Self>() + columns * size_of::<Mutex<Column>>()),
+            _receipt: receipt, unfunded,
             id, left: (positions.len() * columns).into(), positions,
             output: Default::default(), admitted: false.into(),
             blocks: Default::default(), credit: Default::default(),
@@ -60,8 +64,10 @@ impl Batch {
 
     // The last block builds the output. A stalled consumer need only
     // retain the delivered arrays, never the scatter maps or blocks.
-    pub fn publish(&self, g: &Gather) -> VortexResult<()> {
-        self.blocks.lock().clear();
+    pub fn publish(self: &Arc<Self>, g: &Gather) -> VortexResult<()> {
+        let old = std::mem::take(&mut *self.blocks.lock());
+        drop(old);
+        let epoch = g.epoch.load(Acquire);
         let mut inputs = vec![];
         let mut ctx = g.ctx.clone();
         let schema = g.plan.dtype().as_struct_fields();
@@ -70,7 +76,7 @@ impl Batch {
         for (&i, col) in g.columns.iter().zip(&self.columns) {
             let dtype = schema.field_by_index(i).unwrap();
             names.push(schema.names()[i].clone());
-            let Column { parts, indices, .. } = std::mem::take(&mut *col.lock());
+            let Column { parts, indices, .. } = col.lock().clone();
             let array = if parts.is_empty() {
                 lists::empty(&dtype)
             } else {
@@ -87,8 +93,16 @@ impl Batch {
         let array = StructArray::try_new(
             names.into(), arrays, self.positions.len(), Validity::NonNullable,
         )?.into_array();
-        let credit = self.credit.lock().take().unwrap();
-        let (_, backing) = backing::retain::<User>(credit, &array, &inputs, &[]);
+        let credit = self.credit.lock().take().unwrap_or_else(|| g.io.memory.empty());
+        let job = Ready::Batch(Arc::downgrade(self));
+        let Some((_, backing)) = backing::retain::<User>(credit, &array, &inputs, &[], |n| g.storage(n, &job)) else {
+            g.park(job, epoch);
+            return Ok(());
+        };
+        for col in &self.columns {
+            let retired = std::mem::take(&mut *col.lock());
+            drop(retired);
+        }
         *self.output.lock() = Some(Delivery { id: self.id, array, _backing: backing });
         (g.notify)();
         Ok(())
