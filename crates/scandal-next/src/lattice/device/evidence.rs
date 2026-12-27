@@ -163,7 +163,7 @@ impl File {
                         self.position(i),
                         after,
                         &mut pending,
-                        Some((self.g, Goal::Entries)),
+                        Some((self.g, Goal::Map)),
                         i,
                         &self.cold[index].args,
                     );

@@ -32,6 +32,7 @@ pub(crate) struct Arrived<'a> {
     ctx: &'a ExecutionCtx,
     pub scope: &'a Scope,
     pub(crate) cells: RefCell<Vec<Arc<Shared>>>,
+    resolving: RefCell<Vec<usize>>,
     pub missing: RefCell<Vec<Address>>,
     /// Of nodes that reach past the rows taken, so that a neighbour may need them.
     pub edges: RefCell<Vec<Address>>,
@@ -47,6 +48,7 @@ impl<'a> Arrived<'a> {
             ctx,
             scope,
             cells: Default::default(),
+            resolving: Default::default(),
             missing: Default::default(),
             edges: Default::default(),
             edge_cells: Default::default(),
@@ -124,14 +126,30 @@ impl<'a> Arrived<'a> {
             self.cells.borrow_mut().push(slot.clone());
             (scope, slot)
         });
-        shared
-            .1
-            .try_make(|| {
-                self.make(owner, cell.inputs(), |args| {
-                    cell.parse_in(args, Some(self.ctx.session()))
-                })
-            })
-            .map(|value| value.cloned())
+        if let Some(value)=shared.1.get(){return Ok(Some(value.clone()))}
+        let key=Arc::as_ptr(cell).cast::<()>() as usize;
+        vortex_ensure!(!self.resolving.borrow().contains(&key),"cyclic cell dependency");
+        self.resolving.borrow_mut().push(key);
+        // Resolve prerequisites outside the maker lock. Even two concurrent
+        // walks entering a cycle from opposite ends must be able to report it.
+        let answer=(||{
+            let mut args=vec![];
+            let mut needs=cell.inputs().to_vec();
+            while self.inputs(owner,&needs,&mut args)? {
+                let value=shared.1.try_make(||match cell.parse_in(&Inputs(&args),Some(self.ctx.session()))? {
+                    Step::Ready(value,_)=>Ok(Some(value)),
+                    Step::More(next)=>{
+                        vortex_ensure!(!next.is_empty(),"a parser asked for more and named nothing");
+                        needs=next;
+                        Ok(None)
+                    }
+                })?;
+                if value.is_some(){return Ok(value.cloned())}
+            }
+            Ok(None)
+        })();
+        self.resolving.borrow_mut().pop();
+        answer
     }
 
     fn edge(

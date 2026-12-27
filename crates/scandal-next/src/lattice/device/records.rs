@@ -12,6 +12,12 @@ pub(crate) fn add(_c: &Counts, _i: usize, _n: u64) {
 pub(crate) struct Records {
     /// Reads and bytes of the scan, for the host's metrics.
     issued: [AtomicU64; 3],
+    pub(super) flying: AtomicUsize,
+    pub(super) overlap: AtomicU64,
+    pub(super) withdrawn: AtomicU64,
+    pub(super) abandoned: AtomicU64,
+    files: AtomicU64,
+    pages_decoded: AtomicU64,
     #[cfg(any(test, feature = "counters"))]
     pages: Vec<Counts>,
     #[cfg(any(test, feature = "counters"))]
@@ -32,7 +38,7 @@ impl Records {
         }
     }
     pub(super) fn file(&self) {
-        self.sample(5, 1)
+        self.files.fetch_add(1,Relaxed);
     }
     pub(super) fn late(&self, _seat: &Seat) {
         #[cfg(any(test, feature = "counters"))]
@@ -69,6 +75,7 @@ impl Records {
         _value: &Decoded,
         _elapsed: u64,
     ) {
+        self.pages_decoded.fetch_add(1,Relaxed);
         #[cfg(any(test, feature = "counters"))]
         {
             self.sample(
@@ -90,13 +97,19 @@ impl Records {
     }
     pub(super) fn snapshot(&self) -> Stats {
         let [reads, bytes_read, bytes_bridged] = self.issued.each_ref().map(|n| n.load(Relaxed));
-        #[cfg(not(any(test, feature = "counters")))]
-        return Stats {
+        let stats=Stats {
+            leaves_opened:self.pages_decoded.load(Relaxed),
+            nodes_explored:self.files.load(Relaxed),
+            unread_bytes:self.flying.load(Relaxed),
+            bytes_overlapping:self.overlap.load(Relaxed),
+            needs_withdrawn:self.withdrawn.load(Relaxed),
+            bytes_wasted:self.abandoned.load(Relaxed),
             reads,
             bytes_read,
             bytes_bridged,
             ..Stats::default()
         };
+        #[cfg(not(any(test,feature="counters")))] return stats;
         #[cfg(any(test, feature = "counters"))]
         {
             let n = |i: usize| self.work[i].load(Relaxed);
@@ -106,10 +119,10 @@ impl Records {
                 bytes_bridged,
                 cursor_decoded: [n(2), n(3)],
                 cursor_late: n(4),
-                nodes_explored: n(5),
+
                 cursor_rechecks: [n(10), n(11)],
                 cursor_folds: std::array::from_fn(|i| n(6 + i)),
-                leaves_opened: self.pages.iter().map(|c| c[0].load(Relaxed)).sum(),
+
                 cursor_max_pages: self
                     .pages
                     .iter()
@@ -121,7 +134,7 @@ impl Records {
                     .iter()
                     .map(|c| std::array::from_fn(|i| c[i].load(Relaxed)))
                     .collect(),
-                ..Stats::default()
+                ..stats
             }
         }
     }

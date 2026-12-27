@@ -31,6 +31,7 @@ pub(crate) struct Outside {
     root: ArcSwapOption<VortexResult<Arc<Device>>>,
     records: Arc<Records>,
     bank: Arc<Memory>,
+    link: Arc<Link>,
 }
 
 impl Outside {
@@ -75,7 +76,12 @@ impl Outside {
         });
     }
     pub fn stats(&self) -> Stats {
+        let link=self.link.estimate();
+        let active=self.root.load();
+        let queued_bytes=active.as_deref().and_then(|r|r.as_ref().ok()).map_or(0,|d|d.wants.bytes.load(Acquire) as usize);
         Stats {
+            link_bytes_per_s:link.bytes_per_s,link_latency_ns:link.latency_ns,
+            queued_bytes,ready:self.scan.stock(),
             peak_bytes: self.bank.peak(),
             debt_bytes: self.bank.debt(),
             ..self.records.snapshot()
@@ -175,7 +181,7 @@ struct Device {
     /// What is wanted, how many reads the host says it can have under way, and those that are.
     wants: Wants,
     reads: usize,
-    link: Link,
+    link: Arc<Link>,
     ask: Ask,
     spent: [AtomicU64; 2],
     grown: Vec<[AtomicU64; 2]>,
@@ -195,6 +201,7 @@ impl Lattice {
         // The host's objects, under those that the table lists. A host that starts reads itself
         // knows an object by its number, as the format does.
         let mut scope = Scope::default();
+        scope.resident=config.resident;
         scope.names.add((0..).zip(config.objects));
         let mut catalog = crate::condition::Facts::default();
         let groups = lattice.enter(ordered, scope, &mut catalog)?;
@@ -242,10 +249,10 @@ impl Lattice {
         );
         let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
         let records = Arc::new(Records::new(lattice.query.columns.len()));
-        let link = Link::new(Estimate {
+        let link = Arc::new(Link::new(Estimate {
             latency_ns: config.link.latency_ns,
             bytes_per_s: config.link.bytes_per_s,
-        });
+        }));
         let bank = config.bank.unwrap_or_else(|| Memory::new(config.memory));
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
         let device = Arc::new_cyclic(|weak: &std::sync::Weak<Device>| Device {
@@ -283,7 +290,7 @@ impl Lattice {
             notify,
             reads: config.reads.max(1),
             grown,
-            link,
+            link:link.clone(),
             ask: Ask::new(move || reader()),
             spent: Default::default(),
             landed: Default::default(),
@@ -298,6 +305,7 @@ impl Lattice {
             scan: device.scan.clone(),
             root: ArcSwapOption::new(Some(Arc::new(Ok(device)))),
             bank,
+            link,
             records,
         }))
     }
@@ -615,7 +623,7 @@ impl Device {
                         .push((start, (op == Goal::Describe).then_some(g), gate));
                     self.scan.nudge();
                 };
-                if goal == Goal::Describe {
+                if matches!(goal,Goal::Describe|Goal::Statistics) {
                     return self.describe(g, &expose, after);
                 }
                 let Some(file) = self.active[g].load_full() else {

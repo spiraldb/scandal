@@ -73,6 +73,7 @@ type Keys = FxHashMap<Address, Weak<Slot<Bytes, scandal_next_core::cursor::Resum
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
 #[derive(Default)]
 pub(crate) struct Scope {
+    pub(super) resident:Option<crate::reads::Lend>,
     pub(super) names: Sources,
     keys: Mutex<Keys>,
     made: Mutex<FxHashMap<usize, Weak<pages::Shared>>>,
@@ -167,6 +168,9 @@ impl Scope {
             && let Some(bytes) = self.lent.iter().find_map(|r| r.lend(addr.span))
         {
             return Some(Bytes(bytes));
+        }
+        if let Some(lend)=&self.resident && self.names.source(addr.span.object)==addr.source {
+            return lend(addr.span).filter(|b| b.len()==addr.span.len as usize).map(Bytes)
         }
         self.above.as_ref()?.lend(addr)
     }

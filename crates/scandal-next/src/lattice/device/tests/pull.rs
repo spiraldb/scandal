@@ -787,3 +787,61 @@ fn the_queue_keeps_a_sliced_allocation_until_the_last_handoff() {
     }
     assert!(matches!(advance(&mut w), Ok(Progress::Done)));
 }
+
+#[test]
+fn a_taken_read_moves_bytes_from_queue_to_flight() {
+    let scan=paged(1,1,Wanted::All,config());
+    let mut worker=scan.worker();
+    assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+    assert_eq!(scan.stats().queued_bytes,1);
+    let read=scan.next_read(1).unwrap();
+    let s=scan.stats();
+    assert_eq!((s.queued_bytes,s.unread_bytes,s.reads),(0,1,1));
+    drop(read);
+    assert_eq!(scan.stats().queued_bytes,1);
+    assert_eq!(finish(&scan,&mut worker).unwrap(),[0]);
+    let s=scan.stats();
+    assert_eq!((s.unread_bytes,s.reads,s.bytes_read),(0,2,2));
+    assert!(s.link_bytes_per_s>0);
+}
+
+#[test]
+fn an_unopened_file_constructs_only_the_dense_prefix() {
+    let root=table(vec![ints([1],&[1],0)]).dtype().clone();
+    let groups=Plan::groups(root.clone(),[2,4].into(),|i|{
+        assert_eq!(i,0,"unneeded group");
+        Ok((Children::resident(vec![ints([1,2],&[2],0)]),vec![]))
+    }).unwrap();
+    let file=Plan::unopened(4,root,crate::plan::Cell::ready(Arc::new(groups)));
+    let ask=Ask{engine:scan::Engine::Cursor,workers:1,plan:Arc::new(file),filter:None,wanted:Wanted::First(1),rows:None,emit:None};
+    assert_eq!(ask.positions().unwrap(),[0]);
+}
+
+#[test]
+fn a_continuation_cannot_require_its_own_cell() {
+    let root=table(vec![ints([1],&[1],0)]).dtype().clone();
+    let owner=Arc::new(OnceLock::<crate::plan::Cell<Arc<Plan>>>::new());
+    let weak=Arc::downgrade(&owner);
+    let cell=crate::plan::Cell::read(None::<crate::plan::Cell<Arc<Plan>>>,move |_|{
+        Ok(Step::More(weak.upgrade().unwrap().get().unwrap().clone()))
+    });
+    owner.set(cell.clone()).ok().unwrap();
+    let ask=Ask{engine:scan::Engine::Cursor,workers:1,plan:Arc::new(Plan::unopened(1,root,cell)),filter:None,wanted:Wanted::All,rows:None,emit:None};
+    assert!(ask.positions().unwrap_err().contains("cyclic"));
+}
+
+#[test]
+fn sparse_test_values_shrink_while_payload_waits() {
+    let plan=table(vec![ints(0..1024,&[1024],0),ints(0..1024,&[1024],500)]);
+    let query=Query{rows:None,filter:Some(vortex_expr::lt(vortex_expr::col("a"),vortex_expr::lit(2i64)).bind(plan.dtype()).unwrap()),
+        wanted:Wanted::All,ordered:true,emit:Path::project(plan.dtype(),vec![FieldOrdinal(0).into(),FieldOrdinal(1).into()]).unwrap()};
+    let scan=scan::Scan::open(plan,query,Config{engine:scan::Engine::Cursor,objects:vec![Object{name:vec![1],revision:vec![]}],..config()}).unwrap();
+    let mut worker=scan.worker();
+    assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+    let test=scan.next_read(0).unwrap();
+    assert_eq!(test.span().offset,0);
+    test.complete(1,Ok(vec![0].into()));
+    assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+    assert!(scan.drawn()<1024*8,"kept the dense test page");
+    assert_eq!(finish(&scan,&mut worker).unwrap(),[0,1]);
+}

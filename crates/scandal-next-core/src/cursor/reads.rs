@@ -55,19 +55,19 @@ impl<B, T> Slot<B, Resume<T>> {
         live
     }
 
-    /// A speculative miss with no remaining continuation is retried on demand.
-    pub fn required(&self, end: u64) -> bool {
-        let mut users = self.users.lock().unwrap();
-        if users.iter().any(|u| u.from < end && u.action.is_some()) {
-            return true;
+    /// Detach failed optional subscribers without publishing a value. A later
+    /// required use can then become the maker, even for the very same span.
+    pub fn failed(&self, end:u64, optional:impl Fn(&T)->bool) -> bool {
+        let mut users=self.users.lock().unwrap();
+        if users.iter().any(|u| u.from<end && u.waiting().is_some_and(|(op,_)| !optional(op))) {
+            return true
         }
-        for mut u in users.drain(..) {
-            if let Some(cancel) = u.action.take() {
-                cancel(false)
-            }
-        }
+        let detached=std::mem::take(&mut *users);
+        drop(users);
+        for u in detached { if u.from<end {u.landed()} }
         false
     }
+
 }
 pub type Input<B, T> = Arc<Slot<B, Resume<T>>>;
 

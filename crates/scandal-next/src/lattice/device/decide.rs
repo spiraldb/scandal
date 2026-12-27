@@ -1,6 +1,7 @@
 //! A prefix joins decisions in order. Each settled page then waits
 //! only for its inputs. Ordered output has its own independent join.
 use super::*;
+use vortex_array::{Canonical,IntoArray};
 impl File {
     pub(super) fn send(&self, push: &SendWork<'_>, op: Goal, r: Range<usize>) {
         push((self.g, op), r, 1)
@@ -223,6 +224,26 @@ impl File {
         } else if i + 1 == self.strips.len() && self.base + self.rows < self.end {
             // Unused addresses in this directory slot contain no rows.
             self.partition.get().unwrap().finish();
+        }
+        // Compact an exclusively owned projected test page before waiting
+        // for other columns. Keep the original addresses for later selections.
+        if !state.0.is_empty() && state.0.len()<strip.rows.end-strip.rows.start {
+            for column in &cols[..projected] {
+                for j in covering(column,&strip.rows) {
+                    let page=&column.2[j];
+                    if page.rows.start < strip.rows.start || page.rows.end>strip.rows.end { continue }
+                    let Some(slot)=page.get() else {continue};
+                    let mut value=slot.lock();
+                    let Some((under,array,_,held))=value.as_mut() else {continue};
+                    let wanted=under.intersect(&state.0);
+                    if wanted.len()==under.len() || !array.dtype().is_int() {continue}
+                    let dense=array.take(vortex_array::arrays::PrimitiveArray::from_iter(under.subset_positional_mask(&wanted).iter().enumerate().filter_map(|(i,b)|b.then_some(i as u64))).into_array())?.execute::<Canonical>(&mut d.lattice.ctx.clone())?.into_array();
+                    let (_,credit)=memory::retain(d.memory.empty(),&dense,held,&[]);
+                    *held=credit;
+                    *array=dense;
+                    *under=wanted;
+                }
+            }
         }
         if first.is_some() {
             let n: usize = d

@@ -56,6 +56,7 @@ pub(super) fn bytes(args: &Args, span: &Address) -> Option<ByteBuffer> {
 /// One read under way. The host has it, and only it can settle it.
 pub(crate) struct Flight {
     device: Weak<Device>,
+    records:Arc<Records>,
     pieces: Vec<Instance>,
     credit: Charge,
     span: Span,
@@ -86,8 +87,10 @@ impl Flight {
     }
 
     pub fn land(self, now: u64, result: VortexResult<ByteBuffer>) {
+        self.records.flying.fetch_sub(self.span.len as usize,Relaxed);
         // Of a scan that has ended nothing is left but the bytes.
         let Some(d) = self.device.upgrade() else {
+            self.records.abandoned.fetch_add(self.span.len.into(),Relaxed);
             return;
         };
         let Self {
@@ -121,7 +124,7 @@ impl Flight {
                 let end = d.until.load(Acquire);
                 if pieces
                     .iter()
-                    .any(|(_, p)| p.upgrade().is_some_and(|slot| slot.required(end)))
+                    .any(|(_, p)| p.upgrade().is_some_and(|slot| slot.failed(end, |(_,goal)|matches!(goal,Goal::Map|Goal::Statistics|Goal::Field(_)))))
                 {
                     d.scan.fail(Failure::Format(e));
                 }
@@ -143,6 +146,7 @@ impl Flight {
 
     /// The host let go of it. What it was to bring is wanted again.
     pub fn back(self) {
+        self.records.flying.fetch_sub(self.span.len as usize,Relaxed);
         let Some(d) = self.device.upgrade() else {
             return;
         };
@@ -192,6 +196,7 @@ impl Device {
             bytes += pieces.len() as u64 * u64::from(key.span.len);
             !pieces.is_empty()
         });
+        self.records.withdrawn.fetch_add((self.wants.count.load(Acquire)-queue.pending.len()) as u64,Relaxed);
         self.wants.bytes.store(bytes, Release);
         self.wants.count.store(queue.pending.len(), Release);
     }
@@ -363,6 +368,7 @@ impl Device {
             if !useful {
                 continue;
             }
+            if !pieces.is_empty() && from<run.end {self.records.overlap.fetch_add(to.min(run.end)-from, Relaxed);}
             bridged += from.saturating_sub(run.end);
             run.end = run.end.max(to);
             let mut slots = slots.into_iter();
@@ -380,6 +386,7 @@ impl Device {
         }
         self.link.issue();
         self.records.issue(len, bridged);
+        self.records.flying.fetch_add(len as usize, Relaxed);
         let span = Span {
             object: seed.span.object,
             offset: run.start,
@@ -387,6 +394,7 @@ impl Device {
         };
         Some(Flight {
             device: Arc::downgrade(self),
+            records:self.records.clone(),
             pieces,
             credit,
             span,

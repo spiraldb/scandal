@@ -95,9 +95,9 @@ impl Device {
 
     pub(in super::super) fn urgent(&self, path: &Path, (g, goal): Op, i: usize) -> bool {
         let Some((&at, mark)) = path.first_key_value() else {
-            return goal == Goal::Describe && self.planning.load(Acquire) == g;
+            return matches!(goal,Goal::Describe|Goal::Statistics) && self.planning.load(Acquire) == g;
         };
-        if goal == Goal::Describe {
+        if matches!(goal,Goal::Describe|Goal::Statistics) {
             return false;
         }
         let end = mark.load(Acquire).max(at.saturating_add(1));

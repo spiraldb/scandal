@@ -31,6 +31,8 @@ pub(crate) enum Goal {
     Field(usize),
     Open(usize),
     Entries,
+    Map,
+    Statistics,
 }
 
 pub struct Lattice {
