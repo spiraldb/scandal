@@ -1,8 +1,9 @@
 # Evidence and Top-N
 
-**Cursor.** A cold proof gets one trial at full possible return. Later
-credit is the fraction of rows decided (accept or reject) times unread
-bytes plus a trip. Cost is map bytes plus a trip less queued bytes.
+**Cursor.** Wait is one trip less queued bytes. A cold proof gets one
+trial at the full unread bytes of the current stretch. Later credit is
+the fraction decided (accept or reject) × (unread bytes + wait).
+Cost is map bytes + wait.
 Opening and testing CPU inform test order, with no separate decode credit
 here. At 30 ms the initial trip is 30 MB against one stretch's inputs.
 Declining the map admits the keys. The queue does not bypass a bought map.
@@ -28,7 +29,11 @@ Both forms return 73 rows and decode 46 → 8 key blocks (local 9 / 14 → 8).
 The trace starts the 6,260-byte map alongside the first key block. Neither
 non-pruning control shows a material slowdown. On 10M hits C19 varies
 (13.76–17.26 → 15.57 MB, paired median 17.24 before). C20 reads 171.65 →
-172.08 MB. Parquet already opens eight key blocks for both forms.
+172.08 MB. C23 on Vortex reads 347 → 341 MB. Parquet already opens
+eight key blocks for both forms. At 30 ms Parquet C19/C20/T6/T14 hold
+at 8.87/126.36/48.16/70.04 MB. DuckDB files with either link read the
+same 44 spans for C19 and 107 for a broad range (simulated pulls).
+Local DuckDB C19/C20/C23 request 13/286/340 MB against 13/285/342.
 
 **DataFusion.** The sort chooses its schema before consuming any rows. After
 the sort an early scan would have to reread the input. The rule samples the
@@ -39,3 +44,10 @@ Projected filter columns stay with the keys. The second scan uses exact
 winning positions. Both share the bound table and first parsed footer.
 Cursor retires later files. Keeping their scopes through the sort needs
 bounded retention and accounting. DuckDB owns its rule.
+
+Parquet C23 (10M hits), one pass → rule, equal answers. At ten, keeping
+URL leaves 102 deferred columns. Local 449 → 212 MB and 3.75 → 1.94 CPU s,
+30 ms 462 → 215 MB and 418 → 214 requests. At 1,024 all 646 hits return
+in one pass, 864 → 865 MB local and 873 → 873 remote (old rule 985 local).
+RegionID alone stays early at 150/152 MB. The catalog wrapper around
+a single file counts no extra blocks.
