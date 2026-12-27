@@ -92,6 +92,12 @@ impl File {
         }
         program.publish_samples(&mut seat.2);
         self.release_pages(span, self.known.len()..self.cols.len());
+        // Charge the read window when the key bet settles. Waiting for
+        // output would withhold feedback until all reads had finished.
+        let ahead = strip.ahead.lock().take();
+        if ahead == Some(true) || !keep.is_empty() {
+            d.resize_window(ahead == Some(true));
+        }
         d.retired(self.position(i));
         if keep.is_empty() {
             finish((self.g, i), keep);

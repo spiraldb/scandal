@@ -235,17 +235,17 @@ impl File {
         } = self.strip(i);
         let end = if self.ranked { self.known.len() } else { self.cols.len() };
         self.release_pages(&strip.rows, 0..end);
-        let ahead = self.strip(i).ahead.lock().take();
         strip.claim.get().unwrap().deliver();
         if self.ranked {
             d.io.memory.handoff(&d.io.wake);
             d.retry();
         } else {
+            let ahead = self.strip(i).ahead.lock().take();
             d.retired(self.position(i));
-        }
-        // A stretch pruned without making a bet says nothing about a wider window.
-        if ahead == Some(true) || !strip.decided().unwrap().is_empty() {
-            d.resize_window(ahead.is_some() && state.lock().0.is_empty());
+            // A stretch pruned without making a bet says nothing about a wider window.
+            if ahead == Some(true) || !strip.decided().unwrap().is_empty() {
+                d.resize_window(ahead.is_some() && state.lock().0.is_empty());
+            }
         }
         if d.ordered
             && (i + 1 < self.through.load(Acquire)

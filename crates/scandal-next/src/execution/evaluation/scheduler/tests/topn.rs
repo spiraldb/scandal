@@ -423,3 +423,42 @@ fn a_leading_cut_can_leave_the_trailing_key_unread() {
     // A leading tie needs the second key. A worse leading value cannot win.
     assert_eq!(&reads[6..], &[100, 110]);
 }
+
+#[test]
+fn successful_key_reads_expand_the_window_before_any_output() {
+    let plan = table(vec![ints(0..32, &(1..=32).collect::<Vec<_>>(), 0)]);
+    let query = Query {
+        rows: None, ordered: false, filter: None,
+        wanted: top(plan.dtype(), "a", false, 32),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let scan = scan::Scan::open(plan, query, Config {
+        workers: 1, reads: 32, link: scan::LinkEstimate::OBJECT_STORE,
+        objects: vec![Object { name: vec![1], revision: vec![] }],
+        ..Config::new(scandal::session::new_scan_session())
+    }).unwrap();
+    let mut worker = scan.worker();
+    let now = std::cell::Cell::new(0);
+    let mut peak = 0;
+    let mut n = 0;
+    loop {
+        match worker.step(|| { now.set(now.get() + 1); now.get() }).unwrap() {
+            Progress::Idle => {
+                let wave: Vec<_> = std::iter::from_fn(|| scan.next_read(now.get())).collect();
+                assert!(!wave.is_empty());
+                // One-byte pages at stride two may arrive in one joined read.
+                peak = peak.max(wave.iter().map(|job| job.span().len.div_ceil(2)).sum::<u32>());
+                now.set(now.get() + 30_000_000);
+                for job in wave {
+                    let len = job.span().len;
+                    job.complete(now.get(), Ok(vec![0; len as usize].into()));
+                }
+            }
+            Progress::Output(batch) => n += batch.rows.len(),
+            Progress::Done => break,
+            _ => {}
+        }
+    }
+    assert_eq!(n, 32);
+    assert!(peak > 2, "one head plus its initial bet, peak {peak}");
+}
