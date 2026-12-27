@@ -391,7 +391,7 @@ impl Files {
     ) -> VortexResult<Arc<T>> {
         let progress = Arc::new(Notify::new());
         let wake = Arc::clone(&progress);
-        let load = Load::with_bank(root, session, &self.0.objects, bank, move || {
+        let load = Load::with_bank(root, session, &[], bank, move || {
             wake.notify_one()
         });
         let link = if self.are_local() {

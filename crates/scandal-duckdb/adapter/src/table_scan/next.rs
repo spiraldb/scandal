@@ -105,7 +105,7 @@ impl Bound {
         let link = if files.remote { LinkEstimate::OBJECT_STORE } else { LinkEstimate::LOCAL_DISK };
         let latch = Arc::new(Latch::default());
         let wake = Arc::clone(&latch);
-        let load = Load::with_bank(&root, &session, &files.list.objects[..1], bank, move || {
+        let load = Load::with_bank(&root, &session, &[], bank, move || {
             wake.wake_by_ref()
         });
         let source = &file;
