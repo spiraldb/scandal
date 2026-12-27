@@ -659,7 +659,7 @@ impl ExecutionPlan for NextExec {
             self.table.statistics(
                 &self.projection,
                 &self.schema,
-                !self.filters.is_empty(),
+                &self.filters,
                 !self.dynamic.is_empty(),
                 self.limit,
             )

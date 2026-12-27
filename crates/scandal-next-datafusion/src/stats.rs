@@ -3,7 +3,9 @@
 use arrow_schema::{Field, Schema};
 use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
+use scandal::operator::scan::Cardinality;
 use scandal::plan::FieldOrdinal;
+use scandal_datafusion::PushedPredicate;
 use scandal_next::condition::ZoneTable;
 use scandal_next::plan::{Cell, Plan, Shape};
 use vortex_array::{ArrayRef, ExecutionCtx, VortexSessionExecute};
@@ -16,7 +18,7 @@ impl NextTable {
         &self,
         projection: &[usize],
         schema: &Schema,
-        filtered: bool,
+        filters: &[PushedPredicate],
         dynamic: bool,
         limit: Option<usize>,
     ) -> Statistics {
@@ -28,21 +30,15 @@ impl NextTable {
         let Ok(rows) = usize::try_from(self.0.plan.rows()) else {
             return stats;
         };
-        let count = limit.map_or(rows, |n| n.min(rows));
-        // Preserve DataFusion's estimate for a filter it cannot analyze.
-        stats.num_rows = if filtered {
-            Precision::Inexact(count.div_ceil(5))
-        } else if dynamic || self.0.columns.is_none() {
-            Precision::Inexact(count)
-        } else {
-            Precision::Exact(count)
-        };
-        stats.calculate_total_byte_size(schema);
         let Some(columns) = &self.0.columns else {
+            stats.num_rows = Precision::Inexact(rows.min(limit.unwrap_or(rows)));
+            stats.calculate_total_byte_size(schema);
             return stats;
         };
-        for (&index, out) in projection.iter().zip(&mut stats.column_statistics) {
-            let column = columns[index].get_or_init(|| {
+        // The first lookup visits the footer under the catalog and
+        // publishes its zones for both planning and execution.
+        let column = |index: usize| {
+            columns[index].get_or_init(|| {
                 let field = self.0.schema.field(index);
                 let mut ctx = self.0.session.create_execution_ctx();
                 let mut stats = self.column(&self.0.plan, index, field, &mut ctx);
@@ -50,7 +46,40 @@ impl NextTable {
                     stats.null_count = Precision::Exact(0);
                 }
                 stats
-            });
+            })
+        };
+        let dtype = self.0.plan.dtype();
+        let filtered = !filters.is_empty();
+        // Selection precedes LIMIT. Price only predicates the host no
+        // longer costs, including on fields absent from the projection.
+        let estimate = Cardinality::Exact(rows as u64).filtered(
+            dtype,
+            filters
+                .iter()
+                .filter(|p| !p.has_residual())
+                .map(PushedPredicate::expr),
+            |field| {
+                let Some(dtype) = dtype.as_struct_fields().field_by_index(field.0) else {
+                    return Default::default();
+                };
+                column(field.0);
+                let Some(table) = self.0.zones.get(field.0)
+                    .and_then(|zone| zone.get()?.resident())
+                else {
+                    return Default::default();
+                };
+                table.column_facts(&dtype, &mut self.0.session.create_execution_ctx())
+            },
+        );
+        let count = (estimate.rows() as usize).min(limit.unwrap_or(rows));
+        stats.num_rows = if filtered || dynamic {
+            Precision::Inexact(count)
+        } else {
+            Precision::Exact(count)
+        };
+        stats.calculate_total_byte_size(schema);
+        for (&index, out) in projection.iter().zip(&mut stats.column_statistics) {
+            let column = column(index);
             *out = if filtered || dynamic || count < rows {
                 column.clone().to_inexact()
             } else {
@@ -151,6 +180,7 @@ mod tests {
     use arrow_array::{Int64Array, RecordBatch};
     use parquet::arrow::ArrowWriter;
     use tempfile::tempdir;
+    use vortex_expr::{col, gt, lit};
 
     use super::*;
 
@@ -173,7 +203,12 @@ mod tests {
 
         let table = NextTable::open([path]).await.unwrap();
         let io = table.files().io();
-        let stats = table.statistics(&[0], &table.0.schema, false, false, None);
+        // A filter on a field omitted from the output must also see
+        // the footer and publish it. All four rows lie above zero.
+        let test = PushedPredicate::new(gt(col("k"), lit(0i64)), vec![FieldOrdinal(0)]);
+        let estimate = table.statistics(&[], &Schema::empty(), &[test], false, None);
+        assert_eq!(estimate.num_rows, Precision::Inexact(4));
+        let stats = table.statistics(&[0], &table.0.schema, &[], false, None);
         assert_eq!(
             stats.column_statistics[0].min_value,
             Precision::Exact(ScalarValue::Int64(Some(1)))
