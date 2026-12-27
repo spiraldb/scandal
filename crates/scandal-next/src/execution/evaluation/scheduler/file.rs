@@ -6,7 +6,7 @@ pub(super) mod memory;
 use crate::ledger::Kind;
 use crate::plan::AnyCell;
 use pages::Arrived;
-use vortex_array::{IntoArray, arrays::VarBinView};
+use vortex_array::{IntoArray, arrays::VarBinViewArray, dtype::DType};
 #[path = "advice.rs"]
 mod advice;
 #[path = "decide.rs"]
@@ -626,9 +626,13 @@ impl File {
                         // A position scan may keep a few views into every decoded
                         // string page. Drop unused backing before publishing them.
                         if program.query.rows.is_some()
-                            && array.is::<VarBinView>()
+                            && matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_))
                         {
-                            *array = array.clone().downcast::<VarBinView>().compact_buffers(&mut program.ctx.clone())?.into_array();
+                            // Dictionary and chunked results can hide the
+                            // same pin below their outer representation.
+                            let mut ctx = program.ctx.clone();
+                            *array = array.clone().execute::<VarBinViewArray>(&mut ctx)?
+                                .compact_buffers(&mut ctx)?.into_array();
                         }
                         let (made, buffers) = memory::retain(credit, array, &[], &input.args);
                         *held = buffers;
