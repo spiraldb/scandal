@@ -441,9 +441,8 @@ fn random_snapshots() {
             by_name(&table, None, true).unwrap_or_else(|e| panic!("case {case} unfiltered: {e}"));
         bytes += out.bytes;
         for (file, delete, excluded, all_deleted_dv) in expected_reads {
-            assert_eq!(
+            assert!(
                 all[file] > 0,
-                true,
                 "case {case} unfiltered, file {file}, {all:?}"
             );
             if let Some(id) = delete {
