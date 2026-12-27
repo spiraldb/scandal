@@ -81,6 +81,31 @@ impl Host {
         Partition { worker: self.scan.worker(), host: Arc::clone(self), events: vec![] }
     }
 
+    /// Spend one of the partition's turns on a local read. The other reads
+    /// still go to readers that ask when they start.
+    #[cfg(target_os = "linux")]
+    fn try_local(self: &Arc<Self>) -> bool {
+        if !self.readers.wanted.load(SeqCst) || !self.files.are_local() { return false }
+        let from = now();
+        let Some(read) = self.scan.next_read(from) else { return false };
+        let span = read.span();
+        let (bytes, done) = self.files.cached(span);
+        if done == bytes.len() {
+            trace::landed(from, done);
+            read.complete(now(), Ok(bytes.freeze()));
+        } else {
+            let reader = Reader { host: Arc::clone(self), has_asked: true, is_over: false };
+            self.readers.tasks.lock().spawn_blocking(move || {
+                let bytes = reader.host.files.finish(span, bytes, done);
+                trace::landed(from, span.len as usize);
+                read.complete(now(), bytes);
+                let _ = reader.host.keep_reading();
+                reader.finished();
+            });
+        }
+        true
+    }
+
     /// Keeps as many readers coming as the scan has reads for. After every step, and by every reader.
     fn keep_reading(self: &Arc<Self>) -> VortexResult<()> {
         if !self.readers.wanted.swap(false, SeqCst) { return Ok(()) }
@@ -96,7 +121,7 @@ impl Host {
                         let bytes = reader.host.files.read_blocking(read.span());
                         read.complete(now(), bytes);
                     }
-                    reader.is_over = true;
+                    reader.finished();
                 }, &runtime);
             } else {
                 tasks.spawn_on(async move {
@@ -104,7 +129,7 @@ impl Host {
                         let bytes = reader.host.files.read(read.span()).await;
                         read.complete(now(), bytes);
                     }
-                    reader.is_over = true;
+                    reader.finished();
                 }, &runtime);
             }
         }
@@ -116,6 +141,8 @@ impl Host {
 struct Reader { host: Arc<Host>, has_asked: bool, is_over: bool }
 
 impl Reader {
+    fn finished(mut self) { self.is_over = true }
+
     fn next(&mut self) -> Option<scandal_next::scan::Read> {
         let read = self.host.scan.next_read(now());
         if !std::mem::replace(&mut self.has_asked, true) { self.host.readers.coming.fetch_sub(1, SeqCst); }
@@ -146,12 +173,22 @@ impl Partition {
         let Self { worker, host, events } = self;
         let on = trace::is_on();
         let mut note = |did, from, why| if on { events.push(Event { did, from, to: now(), why }) };
-        for steps in 1.. {
+        let mut left = STEPS;
+        loop {
+            if left == 0 {
+                tokio::task::yield_now().await;
+                left = STEPS;
+            }
+            left -= 1;
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
             let from = if on { now() } else { 0 };
             let done = worker.step(now, 0)?;
             note(match &done { Progress::Output(_) => Did::Output, Progress::Idle | Progress::Done => Did::Look, _ => Did::Work }, from, "");
+            #[cfg(target_os = "linux")]
+            if left > 0 && matches!(done, Progress::Continue | Progress::Idle) && host.try_local() {
+                left -= 1;
+            }
             host.keep_reading()?;
             match done {
                 Progress::Output(batch) => return Ok(Some(batch)),
@@ -162,9 +199,6 @@ impl Partition {
                     progress.await;
                     note(Did::Sleep, from, why);
                 }
-            }
-            if steps % STEPS == 0 {
-                tokio::task::yield_now().await;
             }
         }
         if !host.is_done.load(SeqCst) {

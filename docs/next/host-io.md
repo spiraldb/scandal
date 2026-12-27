@@ -6,7 +6,7 @@ what means, and states an upper limit (`Config.reads`).
 
 ## The contract (`scandal_next::scan::Scan`)
 
-- `next_read(now) -> Option<Read>` forms one read. The present and the cursor engine only then
+- `next_read(now) -> Option<Read>` forms one read. The first engine and the cursor only then
   look at everything that is wanted, drop what the end of the scan or a met limit made useless,
   take the first place, join its neighbours and mark them as being read. Until then a want is only a want.
 - `more_reads()` is how many more it would hand out now. It is a count. Nothing is joined or bound for it.
@@ -21,10 +21,12 @@ A dropped read keeps that reservation, because its stretch still waits for it.
 
 ## DataFusion (`scandal-next-datafusion/src/host.rs`, `files.rs`)
 
-- Partitions step the scan on the runtime threads that poll them. None of them blocks or reads.
+- Partitions step the scan on the runtime threads that poll them. They never wait for file I/O on those threads.
 - After each step, and in each reader, the execution starts as many readers as `more_reads` asks for.
   Each calls `next_read` when it runs and goes on until it gets `None`.
-- Local files: Rust files on Tokio's blocking pool of the runtime that polls (`spawn_blocking`).
+- For local files on Linux a partition may spend one of its steps on a single
+  `preadv2` with `RWF_NOWAIT`. Tokio's blocking pool finishes any unread suffix.
+  Other local readers use the blocking pool for the whole span.
   Everything else: a future on that runtime which reads through the object store that the session's
   `RuntimeEnv` has for the URL (`NextTable::open_in`), and checks the version with each read.
 - Limit: the larger of `datafusion.execution.meta_fetch_concurrency` and the number of partitions.

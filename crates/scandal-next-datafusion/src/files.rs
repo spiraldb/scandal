@@ -1,6 +1,8 @@
 //! The files of a table, and how DataFusion's side reads them.
 
 use std::fs::File;
+#[cfg(target_os = "linux")]
+use {rustix::io::{preadv2, ReadWriteFlags}, std::io::IoSliceMut, std::os::unix::fs::FileExt, vortex_buffer::ByteBufferMut};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -143,6 +145,28 @@ impl Files {
     /// Whether every byte is read with calls that block.
     pub(crate) fn are_local(&self) -> bool { self.files.iter().all(|file| matches!(file.place, Place::Local(_))) }
 
+    /// One attempt on the polling thread. A short read, including zero on a
+    /// cache miss, leaves just the suffix for a blocking thread. Kernels and
+    /// filesystems without NOWAIT retry the whole span there.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn cached(&self, span: Span) -> (ByteBufferMut, usize) {
+        let file = &self.files[span.object as usize];
+        let Place::Local(local) = &file.place else { unreachable!("local scan") };
+        let len = span.len as usize;
+        let mut bytes = ByteBufferMut::zeroed_aligned(len, file.format.alignment());
+        file.reads.fetch_add(1, Relaxed);
+        file.bytes_read.fetch_add(len as u64, Relaxed);
+        let read = preadv2(local, &mut [IoSliceMut::new(bytes.as_mut_slice())], span.offset, ReadWriteFlags::NOWAIT);
+        (bytes, read.unwrap_or(0))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn finish(&self, span: Span, mut bytes: ByteBufferMut, done: usize) -> VortexResult<ByteBuffer> {
+        let Place::Local(local) = &self.files[span.object as usize].place else { unreachable!("local scan") };
+        local.read_exact_at(&mut bytes.as_mut_slice()[done..], span.offset + done as u64)?;
+        Ok(bytes.freeze())
+    }
+
     /// For the threads that may block.
     #[doc(hidden)]
     pub fn read_blocking(&self, span: Span) -> VortexResult<ByteBuffer> {
@@ -204,4 +228,19 @@ impl Files {
     pub fn io(&self) -> (u64, u64) {
         self.files.iter().fold((0, 0), |(reads, bytes), file| (reads + file.reads.load(Relaxed), bytes + file.bytes_read.load(Relaxed)))
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_partial_cache_hit_keeps_its_prefix_and_counts_one_read() {
+    let file = tempfile::tempfile().unwrap();
+    file.write_all_at(b"012345", 0).unwrap();
+    let files = Files { files: vec![Opened::new(Place::Local(file), Format::Vortex)], objects: vec![], bytes_total: 6 };
+    let span = Span { object: 0, offset: 1, len: 4 };
+    let (mut bytes, _) = files.cached(span);
+    // A deterministic two-byte prefix, independent of the filesystem's NOWAIT support.
+    bytes.as_mut_slice()[..2].copy_from_slice(b"ab");
+    let result = files.finish(span, bytes, 2).unwrap();
+    assert_eq!(result.as_slice(), b"ab34");
+    assert_eq!(files.io(), (1, 4));
 }

@@ -1,4 +1,4 @@
-//! Three engines on one scan at a time, through the leaf that DataFusion executes. See docs/next/duel/real.md.
+//! Two engines on one scan at a time, through the leaf that DataFusion executes. See docs/next/duel/real.md.
 //!
 //! `duel [--workers 8] [--only V-T6,P-T12] [--rounds 3] [--plan] [--capture] [--record]`
 //!
