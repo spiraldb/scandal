@@ -204,18 +204,21 @@ fn metadata_fetch_concurrency_does_not_throttle_scan_reads() {
         let columns = ["a", "b", "c", "d", "e", "f", "g"];
         let (gate, ctx, plan) = gated_projection(1, 1, &columns, "a, d, g").await;
         let mut stream = plan.execute(0, ctx.task_ctx()).unwrap();
-        assert_eq!(begin(&mut stream, &gate).await, 1);
-        // The first slow read measures a wait much longer than a CPU turn.
-        gate.open.add_permits(1);
+        // The scan can request several columns immediately or measure
+        // one slow read first. The host must allow both schedules.
+        let initial = begin(&mut stream, &gate).await;
+        assert!(initial > 0);
         let mut rows = 0;
-        for _ in 0..200 {
-            if let Some(Some(batch)) = stream.next().now_or_never() {
-                rows += batch.unwrap().num_rows();
-            }
-            if gate.live.load(SeqCst) > 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        if initial == 1 {
+            gate.open.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while gate.live.load(SeqCst) < 2 {
+                    if let Some(Some(batch)) = stream.next().now_or_never() {
+                        rows += batch.unwrap().num_rows();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("scan reads stayed serialized");
         }
         assert!(gate.live.load(SeqCst) > 1);
         gate.free();
