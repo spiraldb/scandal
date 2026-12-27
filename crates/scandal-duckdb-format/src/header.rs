@@ -297,18 +297,24 @@ fn parse_cstr_field(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
 
-#[test]
-fn database_header_vector_size() {
-    for size in [0_u64, 2048, 1024] {
-        let mut page = [0; FILE_HEADER_SIZE];
-        page[48..56].copy_from_slice(&size.to_le_bytes());
-        let checksum = DuckDbChecksum::compute(&page[8..]);
-        page[..8].copy_from_slice(&checksum.to_le_bytes());
-        let header = DatabaseHeader::parse(&page, 4096);
-        if size == 1024 {
-            assert!(header.is_err(), "{header:?}");
-        } else {
-            assert_eq!(header.unwrap().vector_size, 2048);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn database_header_vector_size() -> VortexResult<()> {
+        for size in [0_u64, 2048, 1024] {
+            let mut page = [0; FILE_HEADER_SIZE];
+            page[48..56].copy_from_slice(&size.to_le_bytes());
+            let checksum = DuckDbChecksum::compute(&page[8..]);
+            page[..8].copy_from_slice(&checksum.to_le_bytes());
+            let header = DatabaseHeader::parse(&page, 4096);
+            if size == 1024 {
+                assert!(header.is_err(), "{header:?}");
+            } else {
+                assert_eq!(header?.vector_size, 2048);
+            }
         }
+        Ok(())
     }
 }
