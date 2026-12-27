@@ -313,6 +313,9 @@ fn new_array_exporter_with_flatten(
         Err(array) => array,
     };
 
+    if let Some(exporter) = primitive::try_widen(&array, ctx)? {
+        return Ok(exporter);
+    }
     canonical::new_exporter(array, cache, ctx)
 }
 
