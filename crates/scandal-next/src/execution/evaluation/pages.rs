@@ -633,6 +633,16 @@ impl Program {
         let mut wanted = self.query.wanted(index, self.limit);
         let membership = self.membership.as_ref().filter(|_| index == 0);
         wanted.membership = membership.filter(|_| matches!(plan.shape(), Shape::List { .. }));
+        // Select after the other tests have narrowed the page. The recipe
+        // used to describe the page still states every possible input.
+        // With every address wanted, the original recipe can request all
+        // contributing pages together and share the result across stretches.
+        let all = self.query.conditions.len() == 1 && self.query.rows.is_none()
+            && self.limit == u64::MAX && self.fetch.is_none();
+        let flags = (self.query.deletes && !all && index + 1 == self.query.columns.len())
+            .then(|| plan.for_selection(&selected.shifted_back(base)))
+            .flatten().map(Arc::new);
+        let plan = flags.as_ref().unwrap_or(plan);
         let mut array = at.chunk(plan, base, &selected, &wanted, &mut ctx)?;
         if let Some(test) = membership
             && wanted.membership.is_none()

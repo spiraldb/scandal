@@ -85,7 +85,7 @@ impl Cell<ZoneTable> {
 
 enum CellInner<T> {
     Ready(Arc<T>),
-    Read { inputs: Vec<Need>, parse: Parse<T> },
+    Read { inputs: Vec<Need>, parse: Parse<T>, share: bool },
 }
 
 impl<T> Clone for Cell<T> {
@@ -155,8 +155,23 @@ impl<T: Send + Sync + 'static> Cell<T> {
         Self(Arc::new(CellInner::Read {
             inputs,
             parse: Box::new(parse),
+            share: false,
         }))
     }
+    /// Request cells discovered in a shared index. Keep each requested result
+    /// in the index's scope, so other users of the same index can reuse it.
+    pub fn indexed<I: Send + Sync + 'static, P: Send + Sync + 'static>(
+        index: Cell<I>,
+        file: Cell<Arc<Plan>>,
+        parse: impl Fn(Arc<I>, Handles<'_, Cell<P>>) -> VortexResult<Step<T, Vec<Cell<P>>>> + Send + Sync + 'static,
+    ) -> Self {
+        let mut cell = Self::read((index, (file, Vec::<Cell<P>>::new())), move |(index, (_, pages))| parse(index,pages));
+        if let Some(CellInner::Read {share,..}) = Arc::get_mut(&mut cell.0) {
+            *share = true;
+        }
+        cell
+    }
+
     /// Already known, for example from a footer.
     pub fn ready(value: T) -> Self {
         Self(Arc::new(CellInner::Ready(Arc::new(value))))
@@ -183,6 +198,7 @@ mod sealed {
 
 /// The engine's view of a cell. There are no others than [`Cell`].
 pub trait AnyCell: sealed::Sealed + Send + Sync {
+    fn indexed(&self) -> bool;
     fn inputs(&self) -> &[Need];
     fn ready(&self) -> Option<Value>;
     fn parse(&self, inputs: &Inputs) -> VortexResult<Step<Value>> {
@@ -196,6 +212,7 @@ pub trait AnyCell: sealed::Sealed + Send + Sync {
 }
 
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
+    fn indexed(&self) -> bool { matches!(self, Self::Read {share:true,..}) }
     fn inputs(&self) -> &[Need] {
         match self {
             Self::Ready(_) => &[],

@@ -13,6 +13,9 @@
 mod common;
 
 use std::sync::Arc;
+use std::task::Poll;
+use scandal_next::gather::Gather;
+use scandal_next::plan::Directory;
 
 use apache_avro::{Schema as AvroSchema, Writer, types::Value as AvroValue};
 use arrow_array::{
@@ -45,10 +48,14 @@ struct ResultSet {
     rows: Vec<Row>,
     count: usize,
     reads: Vec<Vec<usize>>,
+    peak: usize,
     bytes: u64,
 }
 
 fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResult<ResultSet> {
+    drive(table, filter, project, false)
+}
+fn drive(table: &Table,filter:Option<Expression>,project:bool,work:bool)->VortexResult<ResultSet>{
     let session = new_scan_session();
     let plan = table.plan(&session)?;
     let schema = session.arrow().to_arrow_schema(plan.dtype())?;
@@ -59,7 +66,7 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
         filter,
         emit: scandal_next::fields::Path::project(
             plan.dtype(),
-            (0..if project { 4 } else { 0 })
+            (0..if project { 4 } else if work { 1 } else { 0 })
                 .map(|i| FieldOrdinal(i).into())
                 .collect(),
         )?,
@@ -67,7 +74,7 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
         wanted: Wanted::All,
     };
     let config = Config {
-        memory: 1 << 20,
+        memory: if work {64 << 20} else {1 << 20},
         link: LinkEstimate::OBJECT_STORE,
 
         ..Config::new(session.clone())
@@ -101,6 +108,7 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
             Progress::Continue => {}
             Progress::Done => {
                 assert_eq!(out.bytes, scan.stats().bytes_read);
+                out.peak = scan.stats().peak_bytes;
                 return Ok(out);
             }
 
@@ -321,7 +329,8 @@ fn random_snapshots() {
     };
     let (mut files, mut opened, mut deletes, mut read, mut bytes, mut together) =
         (0, 0, 0, 0, 0, 0);
-    for case in 0..300 {
+    let cases = std::env::var("SCANDAL_CASE_COUNT").ok().and_then(|v|v.parse().ok()).unwrap_or(300);
+    for case in 0..cases {
         let mut table = Table::default();
         let mut naive = vec![];
         let mut expected_reads = vec![];
@@ -423,7 +432,7 @@ fn random_snapshots() {
         }
     }
     eprintln!(
-        "300 snapshots: opened {opened}/{files}, deletes {read}/{deletes}, together {together}, {bytes} bytes"
+        "{cases} snapshots: opened {opened}/{files}, deletes {read}/{deletes}, together {together}, {bytes} bytes"
     );
 }
 
@@ -868,5 +877,122 @@ fn widened_columns_keep_exact_group_zones_and_drop_inexact_bounds() -> VortexRes
         assert!(!overlaps(&spans, group_span(g, 3)));
     }
     assert!(overlaps(&spans, group_span(3, 3)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "1 GB position-delete work comparison"]
+fn position_work() -> VortexResult<()> {
+    let mut table=Table::default();
+    table.data(&[(0,None,0,1)],1,false,false,false);
+    let mut field=Field::new("old",DataType::Int64,false);
+    field.metadata_mut().insert("PARQUET:field_id","1".to_owned());
+    let schema=Arc::new(arrow_schema::Schema::new(vec![field]));
+    let props=WriterProperties::builder().set_dictionary_enabled(false).set_max_row_group_row_count(Some(125000)).build();
+    let mut writer=ArrowWriter::try_new(vec![],schema.clone(),Some(props)).unwrap();
+    for g in 0..1000 {
+        let values=Int64Array::from_iter_values(g*125000..(g+1)*125000);
+        writer.write(&RecordBatch::try_new(schema.clone(),vec![Arc::new(values)]).unwrap()).unwrap();
+    }
+    table.objects[0]=writer.into_inner().unwrap();
+    table.data[0]["data_file"]["record_count"]=json!(125000000);
+    table.data[0]["data_file"]["file_size_in_bytes"]=json!(table.objects[0].len());
+    table.position_groups(1,Some(0),&(0..1250000).map(|i|(0,i*100)).collect::<Vec<_>>(),1250000);
+    eprintln!("data={} delete={}",table.objects[0].len(),table.objects[1].len());
+    let cpu=||std::fs::read_to_string("/proc/thread-self/schedstat").unwrap().split_whitespace().next().unwrap().parse::<u64>().unwrap();
+    for _ in 0..3 {
+        for n in [125000i64,125000000] {
+            let start=cpu();
+            let out=drive(&table,(n==125000).then(||lt(col("x"),lit(n))),false,true)?;
+            let elapsed=cpu()-start;
+            assert_eq!(out.count,n as usize*99/100);
+            eprintln!("n={n} cpu={elapsed} reads={:?} bytes={} peak={}",out.reads.iter().map(Vec::len).collect::<Vec<_>>(),out.bytes,out.peak);
+        }
+    }
+    Ok(())
+}
+
+fn gather(table: &Table, positions: Vec<u64>) -> VortexResult<(Vec<u32>, Vec<usize>)> {
+    let session = new_scan_session();
+    let mut config = Config::new(session.clone());
+    config.memory = 64 << 10;
+    let g = Gather::open(table.plan(&session)?, vec![0], config)?;
+    g.announce(0, positions.into())?;
+    g.end();
+    let mut reads = vec![0; table.objects.len()];
+    loop {
+        let mut progress = g.turn()?;
+        while let Some(read) = g.next_read(0) {
+            let span = read.span();
+            let id = span.object as usize;
+            let start = span.offset as usize;
+            reads[id] += 1;
+            let data = &table.objects[id][start..start + span.len as usize];
+            read.complete(0, Ok(ByteBuffer::copy_from(data)));
+            progress = true;
+        }
+        if let Poll::Ready(Some(batch)) = g.pop()? {
+            return Ok((batch.missing().to_vec(), reads));
+        }
+        assert!(progress, "stalled gather");
+    }
+}
+
+#[test]
+fn position_file_shared_by_a_thousand_files() -> VortexResult<()> {
+    let mut table = Table::default();
+    for i in 0..1000 {
+        table.data(&[(i, None, 13, 1), (i+1, None, 13, 1)], 2, false, false, false);
+    }
+    let mut deletes = (0..1000).map(|i| (i, 1)).collect::<Vec<_>>();
+    deletes.sort_by_key(|(i,_)|i.to_string());
+    let shared = table.position_groups(1, None, &deletes, 1000);
+    let out = scan(&table, None, false)?;
+    assert_eq!(out.count, 1000);
+    assert_eq!(out.reads[shared].len(), 1);
+    let positions = (0..1000).flat_map(|i| {
+        let start = i * Directory::STRIDE;
+        [start+1, start, start+1]
+    }).collect();
+    let (missing, reads) = gather(&table, positions)?;
+    assert_eq!(missing, (0..3000).filter(|i|i%3!=1).collect::<Vec<_>>());
+    assert_eq!(reads[shared], 1);
+    Ok(())
+}
+
+#[test]
+fn position_many_sources_for_one_file() -> VortexResult<()> {
+    let mut table = Table::default();
+    table.data(&(0..64).map(|i|(i,None,13,1)).collect::<Vec<_>>(), 4, false, false, false);
+    for i in 0..32 {
+        table.positions(1, Some(0), &[(0,0), (0,2*i), (0,2*i)]);
+    }
+    let out = scan(&table, None, true)?;
+    assert_eq!(out.rows.iter().map(|r|r.0).collect::<Vec<_>>(),(1..64).step_by(2).collect::<Vec<_>>());
+    let (missing, reads) = gather(&table,(0..64).rev().collect())?;
+    assert_eq!(missing,(1..64).step_by(2).collect::<Vec<_>>());
+    assert!(reads.iter().all(|&n|n==1));
+    Ok(())
+}
+
+#[test]
+fn position_page_required_only_for_live_addresses() -> VortexResult<()> {
+    let mut table = Table::default();
+    let rows = (0..120_000).map(|i|(i,None,13,1)).collect::<Vec<_>>();
+    table.data(&rows, 10_000, false, false, false);
+    let deletes = (0..60_000).map(|i|(0,2*i)).collect::<Vec<_>>();
+    let id = table.position_groups(1, Some(0), &deletes, 60_000);
+    let bytes = &mut table.objects[id];
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&ByteBuffer::copy_from(&*bytes).into_bytes()).unwrap();
+    let at = meta.row_group(0).column(1).data_page_offset() as usize;
+    bytes[at..at+16].fill(0);
+    let none = scan(&table, Some(lt(col("x"),lit(-1_i64))), false)?;
+    assert!(none.reads[id].is_empty());
+    let last = scan(&table, Some(gt(col("x"),lit(109_999_i64))), false)?;
+    assert_eq!(last.count,5000);
+    assert_eq!(gather(&table,vec![119_999,119_998])?.0,[1]);
+    assert!(scan(&table, None, false).is_err());
+    assert!(gather(&table,vec![0]).is_err());
     Ok(())
 }

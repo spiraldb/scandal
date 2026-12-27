@@ -10,7 +10,7 @@ use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
 use scandal::plan::FieldOrdinal;
 pub use scandal_iceberg::metadata;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
-use scandal_next::plan::{Cell, Directory, Evidence, Object, Plan, Span};
+use scandal_next::plan::{Cell, Directory, Evidence, Object, Plan};
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
@@ -53,18 +53,11 @@ pub fn plan(
         if delete.targets.is_empty() {
             continue;
         }
-        let span = Span {
-            object: object(&delete.path)?,
-            offset: 0,
-            len: u32::try_from(delete.file_size)?,
-        };
-        let cell = deletes::positions(span, delete.row_count);
+        let cell = deletes::positions(object(&delete.path)?, delete.file_size, delete.row_count, session);
         for &index in &delete.targets {
             inputs[index].push(cell.clone());
         }
-        if delete.targets.len() > 1 {
-            shared.push(cell);
-        }
+        shared.push(cell.index);
     }
     for (data, positions) in snapshot.files.iter().zip(inputs) {
         vortex_ensure!(
