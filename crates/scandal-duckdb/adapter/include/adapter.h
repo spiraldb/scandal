@@ -94,7 +94,7 @@ extern void duckdb_io_task_execute(void *task, duckdb_vx_error *error);
 
 extern void duckdb_io_task_free(void *task);
 
-extern bool duckdb_reader_step(void *reader);
+extern void duckdb_reader_execute(void *reader);
 
 extern void duckdb_reader_free(void *reader);
 

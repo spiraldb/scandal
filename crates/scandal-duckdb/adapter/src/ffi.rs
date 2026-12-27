@@ -313,8 +313,9 @@ pub unsafe extern "C-unwind" fn duckdb_io_task_free(task: *mut c_void) {
 
 /// One read at most of a task on DuckDB's async pool.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn duckdb_reader_step(reader: *mut c_void) -> bool {
-    unsafe { reader.cast::<Reader>().as_ref() }.vortex_expect("null pointer").step()
+pub unsafe extern "C-unwind" fn duckdb_reader_execute(reader: *mut c_void) {
+    // SAFETY: ReaderTask transfers its unique pointer here instead of freeing it.
+    unsafe { Box::from_raw(reader.cast::<Reader>()) }.execute()
 }
 
 #[unsafe(no_mangle)]

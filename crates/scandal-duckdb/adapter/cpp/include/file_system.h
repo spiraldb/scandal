@@ -91,17 +91,15 @@ typedef struct duckdb_vx_readers_ *duckdb_vx_readers;
 // many there are.
 duckdb_vx_readers duckdb_vx_readers_new(duckdb_client_context context, idx_t *threads);
 
-// Schedules `duckdb_reader_step(reader)`. DuckDB frees `reader` with `duckdb_reader_free`, whether
-// it ran or not.
+// Takes ownership. Either executes the reader once or frees it without running it.
 duckdb_state duckdb_vx_readers_schedule(duckdb_vx_readers readers, void *reader, duckdb_vx_error *error_out);
 
 // Drops those that have not begun a step and waits for the steps that run. No step begins later.
 void duckdb_vx_readers_end(duckdb_vx_readers readers);
 void duckdb_vx_readers_free(duckdb_vx_readers readers);
 
-// Implemented in Rust: one read at most. Returns whether to run it again, after the other tasks
-// that wait for the thread.
-bool duckdb_reader_step(void *reader);
+// Both consume the reader.
+void duckdb_reader_execute(void *reader);
 void duckdb_reader_free(void *reader);
 
 // The interrupt state of a DuckDB task, through which a parked task is rescheduled.

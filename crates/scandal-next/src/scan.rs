@@ -34,6 +34,8 @@ use crate::resolve::{Slot, Wave};
 use crate::sync::{Guard, Mutex, Operation, lock, try_lock};
 
 mod host;
+mod readers;
+pub use readers::{QueuedReader, ReaderQueue};
 
 pub use host::{Batch, Config, Engine, LinkEstimate, Lookahead, Progress, Query, Read, Scan, Stats, TopK, Wanted, Worker};
 

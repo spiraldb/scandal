@@ -28,7 +28,7 @@ use vortex::session::VortexSession;
 use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::error::{VortexExpect, VortexResult, vortex_bail, vortex_err};
 
-use super::readers::{AsyncPool, Demand, Readers, Reading};
+use super::readers::{AsyncPool, Bells, Readers, Reading};
 use super::statistics::Summary;
 use crate::duckdb::{DataChunkRef, TableInitInput};
 use crate::native_io::{
@@ -322,13 +322,16 @@ impl Host {
             }
         }
         config.objects = file.named();
-        let demand = Arc::new(Demand::new(config.workers.max(1), pool.is_some()));
-        let (all, one, more) = (demand.clone(), demand.clone(), demand.clone());
-        config.notify = Arc::new(move || for bell in &all.bells { bell.notify_all(); });
+        let bells = Arc::new(Bells::new(config.workers.max(1)));
+        let (all, one) = (bells.clone(), bells.clone());
+        config.notify = Arc::new(move || for bell in &all.0 { bell.notify_all(); });
         // DuckDB runs a task again after each interrupt, until the pipeline ends for all.
-        config.ring = Some(Arc::new(move |seat| { one.bells[seat].notify_all(); }));
-        config.reader = Arc::new(move || more.rose());
-        Ok(Self { local: !remote, reading: Readers::new(Reading::new(open(config)?, file, demand, pool)), output, snapshots, validated: OnceLock::new() })
+        config.ring = Some(Arc::new(move |seat| { one.0[seat].notify_all(); }));
+        if pool.is_none() {
+            let more = bells.clone();
+            config.reader = Arc::new(move || more.ring_one());
+        }
+        Ok(Self { local: !remote, reading: Readers::new(Reading::new(open(config)?, file, bells, pool)), output, snapshots, validated: OnceLock::new() })
     }
 
     pub fn local(&self) -> Local {
@@ -377,8 +380,8 @@ impl Host {
             NATIVE_IO_STATS.next_migrations.fetch_add(1, Relaxed);
         }
         drop(local.wait.withdraw());
-        let Reading { scan, file, demand, .. } = &**self.reading;
-        let bell = &demand.bells[local.worker.seat()];
+        let Reading { scan, file, bells, .. } = &**self.reading;
+        let bell = &bells.0[local.worker.seat()];
         loop {
             if file.interrupted() {
                 scan.cancel(vortex_err!("DuckDB query interrupted"));
