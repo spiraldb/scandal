@@ -3,3 +3,5 @@
 | Finding | Verdict and evidence | Change |
 |---|---|---|
 | Link | True. 2,000 bytes in 1 µs and 1,000 in 2 µs together gave u64::MAX B/s. | Use measured busy throughput when the slope is zero. The test now gets 1.5 GB/s and 2,250 bytes per wait. |
+| Callbacks | True. try_lock failed during prune and refund from park hung. | Detach cancellations. Register after parking and replay a racing refund or handoff. |
+| Object names | True. page_inputs rejected even a column with an empty payload. | Only row plans can list objects (compile-fail test). Arbitrary nested row groups still require a runtime check because they and files have the same type. |

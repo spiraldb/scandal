@@ -1113,10 +1113,6 @@ pub(super) fn page_inputs(
     spans: &mut Vec<Address>,
     cells: &mut Vec<Arc<dyn AnyCell>>,
 ) -> VortexResult<Arc<ColumnPlan>> {
-    vortex_ensure!(
-        plan.objects().is_empty(),
-        "unsupported scan input: objects listed below a file"
-    );
     let own = |cell: Arc<dyn AnyCell>, spans: &mut Vec<Address>, cells: &mut Vec<_>| {
         needs(&[Need::Value(cell)], scope, spans, cells)
     };
