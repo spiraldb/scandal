@@ -260,3 +260,28 @@ fn generated_host_actions_preserve_surviving_ordinals() {
         assert!(bank.peak() <= bank.capacity(), "seed {seed}");
     }
 }
+
+#[test]
+fn replacing_a_consumed_announcement_needs_no_new_credit() {
+    let (g, bank, _) = fixture(8192);
+    g.announce(0, Arc::from([0, 1])).unwrap();
+    for _ in 0..1000 {
+        g.turn(0).unwrap();
+        while let Some(r) = g.next_read(now()) {
+            serve(r, now());
+        }
+        if let Delivery::Batch(_, batch, credit) = g.pop().unwrap() {
+            drop((batch, credit));
+            let mut pressure = bank.empty();
+            assert!(pressure.extend(bank.available()));
+            g.announce(1, Arc::from([2])).unwrap();
+            g.cancel(1);
+            drop(pressure);
+            g.end();
+            assert!(matches!(g.pop().unwrap(), Delivery::Done));
+            assert_eq!(bank.drawn(), 0);
+            return;
+        }
+    }
+    panic!("no first delivery");
+}

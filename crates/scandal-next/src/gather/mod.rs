@@ -33,12 +33,12 @@ struct Request {
     id: u64,
     rows: Arc<[u64]>,
     cancelled: bool,
-    _credit: Charge,
 }
 
 #[derive(Default)]
 struct Queue {
     requests: VecDeque<Request>,
+    storage: Option<Charge>,
     ended: bool,
     highest_id: u64,
     // Length of the prefix being prepared, scanned or drained.
@@ -120,10 +120,17 @@ impl Gather {
             vortex_ensure!(!q.requests.iter().any(|r| r.id == id), "duplicate batch id");
         }
         vortex_ensure!(!rows.is_empty() && rows.iter().all(|&i| i < self.plan.rows()), "empty or invalid positions");
-        let mut credit = self.bank.empty();
-        vortex_ensure!(credit.extend(size_of::<Request>()), "announcement budget exhausted");
+        // The queue allocation survives a pop. Its credit must too: a
+        // concurrent scan can spend the last free byte before the caller
+        // replaces the delivered batch at the same lookahead.
+        if q.requests.len() == q.requests.capacity() {
+            let grow = q.requests.len().max(1);
+            let credit = q.storage.get_or_insert_with(|| self.bank.empty());
+            vortex_ensure!(credit.extend(grow * size_of::<Request>()), "announcement budget exhausted");
+            q.requests.reserve_exact(grow);
+        }
         q.highest_id = q.highest_id.max(id);
-        q.requests.push_back(Request { id, rows, cancelled: false, _credit: credit });
+        q.requests.push_back(Request { id, rows, cancelled: false });
         drop(q);
         (self.config.notify)();
         Ok(())
@@ -191,7 +198,7 @@ impl Gather {
             + size_of::<u64>();
         let head = q.requests[0].rows.len();
         let first = head.saturating_mul(per_row);
-        let metadata = q.requests.len() * size_of::<Request>();
+        let metadata = q.requests.capacity() * size_of::<Request>();
         vortex_ensure!(first.saturating_add(metadata) <= self.bank.capacity(), "batch exceeds gather budget");
         let demand = q.requests.iter().map(|r| r.rows.len()).sum::<usize>();
         // A known reuse within one scan also saves decode and planning.
@@ -265,8 +272,7 @@ impl Gather {
         }
         q.failure = Some(error.clone());
         q.ready = None;
-        q.requests.clear();
-        q.sealed = 0;
+        q.release();
         let old = self.current.swap(None);
         drop(q);
         if let Some(w) = old {
@@ -348,7 +354,7 @@ impl Gather {
                 let bytes = n.saturating_mul(ready.width.max(self.width));
                 if bytes > self.bank.available() {
                     self.resident.lock().clear();
-                    let held = ready.reserved + q.requests.len() * size_of::<Request>();
+                    let held = ready.reserved + q.requests.capacity() * size_of::<Request>();
                     vortex_ensure!(bytes <= self.bank.capacity().saturating_sub(held),
                         "gather output and permutation exceed budget");
                 }
@@ -368,6 +374,7 @@ impl Gather {
             }
         }
         if q.ended && q.requests.is_empty() {
+            q.release();
             self.resident.lock().clear();
             return Ok(Delivery::Done);
         }
@@ -376,6 +383,12 @@ impl Gather {
 }
 
 impl Queue {
+    fn release(&mut self) {
+        self.requests = VecDeque::new();
+        self.storage = None;
+        self.sealed = 0;
+    }
+
     fn discard(&mut self) {
         self.requests.drain(..self.sealed);
         self.sealed = 0;
