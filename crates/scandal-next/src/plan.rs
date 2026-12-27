@@ -945,7 +945,7 @@ impl ColumnPlan {
 
     /// Direct bytes declared for this block before optional refinement.
     /// Excludes shared inputs such as dictionary values.
-    pub fn coarse_bytes(&self) -> Option<usize> {
+    pub(crate) fn coarse_bytes(&self) -> Option<usize> {
         let bytes = |inputs: &[Need]| {
             inputs
                 .iter()
