@@ -268,9 +268,9 @@ pub(crate) struct Latch {
 }
 
 impl Latch {
-    /// DuckDB bind has an interrupt flag but no task to reschedule.
+    /// Synchronous DuckDB calls have an interrupt flag but no task to reschedule.
     /// Check the flag outside the lock, at least every millisecond.
-    pub(crate) fn wait_for_bind(&self, mut interrupted: impl FnMut() -> bool) -> VortexResult<()> {
+    pub(crate) fn wait_interruptible(&self, mut interrupted: impl FnMut() -> bool) -> VortexResult<()> {
         loop {
             if interrupted() {
                 vortex_bail!("DuckDB query interrupted")
@@ -322,7 +322,7 @@ impl WorkerWaitState {
 
     /// The next engine broadcasts progress on a single queue. A wake during
     /// the step or registration means retry immediately.
-    pub(crate) fn wait(&mut self, waiter: Waiter, waiting: Waiting<'_>) -> bool {
+    pub(crate) fn wait(&mut self, waiter: Waiter, waiting: Waiting<'_>, interrupted: impl FnMut() -> bool) -> VortexResult<bool> {
         match waiting {
             Waiting::Park(task) => {
                 let (target, waker) = self.park_waker();
@@ -331,17 +331,17 @@ impl WorkerWaitState {
                 {
                     self.parked = Some((registration, None));
                     NATIVE_IO_STATS.parked.fetch_add(1, Ordering::Relaxed);
-                    return true;
+                    return Ok(true);
                 }
             }
             Waiting::Block => {
                 let (latch, waker) = self.latch();
                 if let Some(_registration) = waiter.register_scoped(waker.clone()) {
-                    latch.wait();
+                    latch.wait_interruptible(interrupted)?;
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     fn park_waker(&mut self) -> (&Arc<ParkWaker>, Waker) {
@@ -823,8 +823,8 @@ fn bind_keeps_an_early_wake_and_observes_interruption() {
         polls += 1;
         polls >= 3
     };
-    assert!(latch.wait_for_bind(&mut interrupted).is_ok());
-    assert!(latch.wait_for_bind(interrupted).is_err());
+    assert!(latch.wait_interruptible(&mut interrupted).is_ok());
+    assert!(latch.wait_interruptible(interrupted).is_err());
     assert_eq!(polls, 3);
 }
 
@@ -870,18 +870,31 @@ mod tests {
     }
 
     #[test]
+    fn synchronous_interrupt_needs_no_progress_notification() {
+        let progress = WaitQueue::new();
+        let mut state = WorkerWaitState::default();
+        let mut polls = 0;
+        let error = state.wait(progress.waiter(), Waiting::Block, || {
+            polls += 1;
+            polls == 2
+        }).unwrap_err();
+        assert!(error.to_string().contains("interrupted"));
+        assert_eq!(progress.waiter_count(), 0);
+    }
+
+    #[test]
     fn next_broadcast_before_park_after_park_and_after_drop() {
         let progress = WaitQueue::new();
         let task = CountingTask(Arc::default());
         let mut state = WorkerWaitState::default();
         let before_step = progress.epoch();
         progress.notify_all();
-        assert!(!state.wait(progress.waiter_at(before_step), Waiting::Park(&task)));
+        assert!(!state.wait(progress.waiter_at(before_step), Waiting::Park(&task), || false).unwrap());
 
         let mut peer = WorkerWaitState::default();
         let mut retired = WorkerWaitState::default();
         for worker in [&mut state, &mut peer, &mut retired] {
-            assert!(worker.wait(progress.waiter(), Waiting::Park(&task)));
+            assert!(worker.wait(progress.waiter(), Waiting::Park(&task), || false).unwrap());
         }
         drop(retired);
         thread::scope(|threads| {

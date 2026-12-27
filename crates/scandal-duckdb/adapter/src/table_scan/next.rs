@@ -138,7 +138,7 @@ impl Bound {
             }
             source.fetch(span, &mut reader)
         };
-        let wait = || latch.wait_for_bind(|| file.interrupted());
+        let wait = || latch.wait_interruptible(|| file.interrupted());
         let first = if let (Some(cache), Some((key, version))) = (cache, miss) {
             load.run_cached(read, wait, |plan, weight| {
                 files.check(0, &file.context)?;
@@ -565,8 +565,13 @@ impl Host {
                     if !leaves && self.reading.read_one(&mut local.reader) {
                         continue;
                     }
-                    if local.wait.wait(bell.waiter_at(epoch), waiting) {
-                        return Polled::Blocked(IoWait::Parked);
+                    match local.wait.wait(bell.waiter_at(epoch), waiting, || file.interrupted()) {
+                        Ok(true) => return Polled::Blocked(IoWait::Parked),
+                        Ok(false) => {}
+                        Err(error) => {
+                            scan.cancel(error.clone());
+                            return Polled::Ready(Some(Err(error)));
+                        }
                     }
                 }
                 Ok(Progress::Continue) => {
