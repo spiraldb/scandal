@@ -101,7 +101,8 @@ impl Column {
             let segment = &column.segments.data[part];
             let rows = segment.tuple_count;
             let dtype = column.dtype().clone();
-            let plan = if !segment.overflow_blocks.is_empty() {
+            // ZSTD also lists extra blocks, but has no uncompressed string offsets.
+            let plan = if segment.compression == DuckDbCompression::Uncompressed && !segment.overflow_blocks.is_empty() {
                 Plan::unopened(rows, dtype, overflow::refine(&column, part, inputs))
             } else if matches!(segment.compression, DuckDbCompression::Dictionary | DuckDbCompression::DictFsst)
                 && matches!(dtype, DType::Utf8(_) | DType::Binary(_))

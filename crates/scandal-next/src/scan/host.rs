@@ -332,7 +332,7 @@ impl Scan {
     pub fn worker(&self) -> Worker {
         Worker(match &self.0 {
             Side::Present(scan) => Hand::Present(scan.worker()),
-            Side::Cursor(seats,outside) => Hand::Cursor(Some(seats.pop().expect("more partitions than seats")),seats.clone(),outside.clone()),
+            Side::Cursor(seats,outside) => Hand::Cursor(seats.pop(),seats.clone(),outside.clone()),
         })
     }
 
@@ -399,7 +399,7 @@ impl Drop for Scan {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if let Hand::Cursor(step,seats,_) = &mut self.0 { seats.push(step.take().unwrap()) }
+        if let Hand::Cursor(step,seats,_) = &mut self.0 && let Some(step) = step.take() { seats.push(step) }
     }
 }
 
@@ -421,10 +421,12 @@ impl Worker {
     pub fn step(&mut self, now_ns: impl Fn() -> u64, max_reads: usize) -> VortexResult<Progress> {
         match &mut self.0 {
             Hand::Present(worker) => worker.step(now_ns, max_reads),
-            Hand::Cursor(step,_,outside) => {
+            Hand::Cursor(step,seats,outside) => {
                 let read = || if max_reads == 0 { None } else { outside.next_read(now_ns()).map(|read| Progress::Reads(vec![Read::cursor(read)])) };
                 if let Some(read) = read() { return Ok(read) }
-                match step.as_mut().unwrap().1(&now_ns)? {
+                if step.is_none() { *step = seats.pop() }
+                let step = step.as_mut().ok_or_else(|| vortex_error::vortex_err!("more workers step a cursor than it has seats"))?;
+                match step.1(&now_ns)? {
                     Progress::Idle => Ok(read().unwrap_or(Progress::Idle)),
                     progress => Ok(progress),
                 }

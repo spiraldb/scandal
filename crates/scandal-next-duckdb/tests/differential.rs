@@ -236,6 +236,19 @@ fn oracle(file: Bytes, session: &VortexSession) -> Option<vortex_array::ArrayRef
 }
 
 #[test]
+fn zstd_blocks_are_not_uncompressed_string_overflows() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = scandal::session::new_scan_session();
+    let mut rng = Rng(779);
+    let (file, _, _) = write(&mut rng, dir.path());
+    let cell = scandal_next_duckdb::open(0, "t", &session);
+    let error = scandal_next::audit::file(cell, &file, &session).unwrap_err();
+    assert!(error.to_string().contains("compression Zstd"), "{error}");
+    let error = scan(&mut rng, &file, None, &[0], &session).err().unwrap();
+    assert!(error.to_string().contains("compression Zstd"), "{error}");
+}
+
+#[test]
 fn matches_duckdb() {
     let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
     let session = scandal::session::new_scan_session();
