@@ -282,7 +282,10 @@ impl Device {
     }
     fn enqueue(&self,start:u64,rows:RowSet,array:ArrayRef,credit:Option<Grant>) {
         let sequence = self.sequence.fetch_add(1,Relaxed);
-        self.output.push((Batch {start,rows,array,sequence},credit))
+        self.output.push((Batch {start,rows,array,sequence},credit));
+        // The producer can leave after this turn. A parked peer must be
+        // able to take the batch and return its memory grant.
+        self.scan.nudge()
     }
     fn resize_window(&self,lost:bool) {
         if !self.speculative { return }

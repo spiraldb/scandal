@@ -191,13 +191,16 @@ async fn random_tables() -> Result<()> {
     };
     let mut totals = [0_u64; 5];
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(12, |s| s.parse().unwrap());
-    for case in 0..cases {
+    let first = std::env::var("SCANDAL_SEED").map_or(0, |s| s.parse().unwrap());
+    for case in 0..first + cases {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("events.lance");
         let size = 12000 + random() % 2000;
         let parts = 1 + random() % 3;
         let modulus = if case % 2 == 0 { 101 } else { 2 };
         let keys: Vec<_> = (0..size * parts).map(|_| (random() % 50000) as i64).collect();
+        let bound = (random() % 50000) as i64;
+        if case < first { continue }
         let mut manifest = write(&root, &keys, size, modulus).await?;
         assert_eq!(manifest.fragments.len(), parts);
         let kind = if modulus == 2 { DeletionFileType::Bitmap } else { DeletionFileType::Array };
@@ -206,7 +209,6 @@ async fn random_tables() -> Result<()> {
             assert_eq!(f.deletion_file.as_ref().unwrap().file_type, kind);
         }
         let [key, other, derived] = std::array::from_fn(|i| manifest.schema.fields[i].id);
-        let bound = (random() % 50000) as i64;
         for (project, filter) in [
             (vec![], None),
             (vec![other, key], Some((key, bound))),
@@ -222,17 +224,26 @@ async fn random_tables() -> Result<()> {
                 let expected = live.iter().map(|&x| Some(if id == key { x } else if id == other { x + 7 } else { x * 3 }));
                 assert!(column.iter().copied().eq(expected), "case {case} field {id}");
             }
-            for f in manifest.fragments.iter() {
+            for (f, fragment) in manifest.fragments.iter().zip(keys.chunks(size)) {
+                // A filter can exclude an entire fragment before its deletes
+                // or projected siblings are needed. Check that against source rows.
+                let candidate = |x: i64| filter.is_none() || x > bound;
+                let any = fragment.iter().any(|&x| candidate(x));
+                let visible = fragment.iter().any(|&x| candidate(x) && x % modulus != 0);
                 let path = relative_deletion_file_path(f.id, f.deletion_file.as_ref().unwrap());
-                assert_eq!(result.reads.get(&path), Some(&1));
+                let reads = result.reads.get(&path).copied().unwrap_or(0);
+                assert!((usize::from(any)..=1).contains(&reads), "case {case} {path} read {reads} times");
                 for file in &f.files {
                     let wanted = file.fields.iter().any(|&id| project.contains(&id) || filter.is_some_and(|(k, _)| k == id));
                     let path = format!("data/{}", file.path);
-                    assert_eq!(result.reads.contains_key(&path), wanted);
+                    let opened = result.reads.contains_key(&path);
+                    let tested = file.fields.iter().any(|&id| filter.is_some_and(|(k, _)| k == id));
+                    assert!(!opened || wanted, "case {case} read unrelated {path}");
+                    assert!(opened || !(tested || visible && wanted), "case {case} skipped {path}");
                     totals[0] += 1;
-                    totals[1] += u64::from(wanted);
+                    totals[1] += u64::from(opened);
                 }
-                totals[2] += 1;
+                totals[2] += reads as u64;
             }
             totals[3] += result.reads.values().sum::<usize>() as u64;
             totals[4] += result.bytes;

@@ -154,6 +154,8 @@ impl File {
         if d.ordered && (i+1<self.through.load(Acquire) || i+1==self.strips.len() && self.g+1<d.groups.len()) {
             self.signal(d,push,i+1,Goal::Groups)
         }
+        // Even an empty reduction can let the next stretch enter the window.
+        if !d.front.is_empty() { d.scan.nudge() }
         self.remaining.fetch_sub(1,AcqRel)==1
     }
 }

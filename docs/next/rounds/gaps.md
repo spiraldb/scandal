@@ -30,3 +30,7 @@ DuckDB seed 94 exposed catalog evidence applied to the synthetic delete flag. Th
 Both simulator drivers passed 2,000 cursor seeds. The threaded host reserves active seats before making unused handles. scan/host.rs:344,434 gives an unused handle a seat, unlike Present. **Needed** either document that all live handles count or reserve seats lazily where the host needs only stepping. The separate control accounting test still exercises Present-only counters, memory, loans and metadata retention.
 
 DuckDB seed 1693 requested five shared 16 KiB metadata blocks twice. A continuation now names the registered cell when available. The replay read 238,600,192 bytes, none twice.
+
+A producer can leave after publishing a batch or retiring an empty stretch. Wake a parked worker in either case. Four consecutive threaded runs at 2,000 passed after the fix. The changes in device/{file,io,mod,reduce}.rs are local to catalog scope, settlement, output, retirement and publishing extrema.
+
+Lance table case 1354 has no candidate in the last fragment (maximum 49,986, bound 49,988). Require the delete file once if candidates exist and at most once otherwise. All 2,000 tables passed, including the three saved delete reads.
