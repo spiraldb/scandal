@@ -673,7 +673,10 @@ impl Scheduler {
                 *last = Some(Role::Frontier);
                 Ok(Progress::Continue)
             }
-            Poll::Pending => Ok(Progress::Idle),
+            Poll::Pending => {
+                if let Some(top) = &self.top { top.overlap(self)? }
+                Ok(Progress::Idle)
+            }
             Poll::Ready(Err(_)) => Ok(Progress::Done),
             Poll::Ready(Ok(true)) => Ok(Progress::Continue),
             Poll::Ready(Ok(false)) => self.finish(),

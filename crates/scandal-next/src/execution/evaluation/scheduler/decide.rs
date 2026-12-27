@@ -91,7 +91,8 @@ impl File {
             let columns = &program.query.conditions.get(id).input.columns;
             return self.require(d, push, fields, i, Goal::Test(id), columns, &needed);
         }
-        if program.query.top.is_some() {
+        if let Some(top) = &d.top {
+            top.requesting.fetch_sub(1, AcqRel);
             if state.0.is_empty() {
                 drop(state);
                 self.send(push, Goal::Rank, i..i + 1);
@@ -284,7 +285,7 @@ impl File {
         self.strip(i)
             .mark
             .store(self.position(i) + (required - strip.rows.start), Release);
-        if !state.0.is_empty() {
+        if !self.ranked && !state.0.is_empty() {
             for (col, c) in cols[..projected].iter().enumerate() {
                 if first.is_some() && d.advice[col].is_none() {
                     continue;
@@ -315,11 +316,7 @@ impl File {
             for j in run {
                 let page = &cols[col].2[j];
                 let used = self.users(page).any(|k| {
-                    self.strip(k)
-                        .decision
-                        .decided()
-                        .unwrap()
-                        .overlaps_range(page.rows.clone())
+                    self.strip(k).state.lock().0.overlaps_range(page.rows.clone())
                 });
                 self.payload(push, fields, col, j, used);
             }

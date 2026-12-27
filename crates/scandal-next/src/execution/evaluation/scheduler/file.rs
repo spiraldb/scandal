@@ -341,6 +341,7 @@ impl Scheduler {
         });
         if let Some(top) = &self.top {
             // The file already owns one place, even if empty.
+            top.requesting.fetch_add(file.strips.len() - 1, Relaxed);
             top.left.fetch_add(file.strips.len() - 1, Relaxed);
         }
         self.active[g].store(Some(file));
@@ -573,12 +574,10 @@ impl File {
         'units: for i in range {
             match goal {
                 Goal::Map | Goal::Entries => self.apply_proof(d, push, fields, i, now)?,
-                Goal::Rank if d.top.is_some() => self.compete(d, push, fields, i, seat)?,
+                Goal::Rank if d.top.is_some() => self.compete(d, push, i, seat)?,
                 Goal::Winners => {
                     let strip = self.strip(i);
-                    if strip.decision.decided().is_none() {
-                        self.settle(d, push, fields, i, strip.state.lock())?;
-                    }
+                    self.settle(d, push, fields, i, strip.state.lock())?;
                     if strip.left.fetch_sub(1, AcqRel) == 1 {
                         self.signal(d, push, i, Goal::Groups);
                     }

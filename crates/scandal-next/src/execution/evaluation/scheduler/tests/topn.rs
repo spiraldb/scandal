@@ -321,3 +321,28 @@ fn a_buffered_topn_does_not_reserve_the_shared_bank() {
     assert_eq!(first.1.positions(), [2]);
     assert_eq!(second.1.positions(), [2]);
 }
+
+#[test]
+fn payload_bytes_follow_the_final_rows_even_on_improving_keys() {
+    // One byte per page. Two key pages share a payload page. Hold the
+    // last key in flight to give spare read capacity to the current best.
+    for keys in [(0..32).collect::<Vec<i64>>(), (0..32).rev().collect(),
+        (0..32).map(|i| (3 - i / 8) * 8 + i % 8).collect()] {
+        let best = keys.iter().position(|&x| x == 0).unwrap() as u64;
+        for late in [None, Some(62)] {
+            let plan = table(vec![
+                ints(keys.iter().copied(), &(1..=32).collect::<Vec<_>>(), 0),
+                ints(0..32, &(2..=32).step_by(2).collect::<Vec<_>>(), 100),
+            ]);
+            let emit = Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap();
+            let wanted = Wanted::TopN(TopN {
+                keys: vec![OrderKey { expr: col("a").bind(plan.dtype()).unwrap(), descending: false, nulls_first: false }],
+                limit: 1, offset: 0, complete: true, float_order: FloatOrder::TotalOrder,
+            });
+            let ask = Ask { workers: 2, plan, wanted, rows: None, filter: None, emit: Some(emit) };
+            let (rows, reads) = ask.reads(late).unwrap();
+            assert_eq!(rows, [vec![Some(best as i64)]]);
+            assert_eq!(&reads[32..], &[100 + 4 * (best / 2)]);
+        }
+    }
+}
