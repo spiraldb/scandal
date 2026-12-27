@@ -355,7 +355,8 @@ fn generated_unnest() {
 fn check_cases(expand: bool) {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
-    'seeds: for seed in 0..cases {
+    let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
+    'seeds: for seed in first..first + cases {
         let mut state = seed as u64 + 1;
         let mut pick = |n| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -1142,7 +1143,8 @@ fn generated_heaps() {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = DType::Primitive(PType::I64, NonNullable);
-    for seed in 0..cases {
+    let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
+    for seed in first..first + cases {
         let mut state = seed as u64 + 1;
         let mut pick = |n| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);

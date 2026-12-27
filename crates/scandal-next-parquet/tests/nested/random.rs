@@ -101,7 +101,8 @@ fn compacted_map_keeps_list_view_entries() {
 #[test]
 fn random_nested() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(500, |s| s.parse().unwrap());
-    assert!(check_nested(0..cases) > 0);
+    let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
+    assert!(check_nested(first..first + cases) > 0);
 }
 
 fn check_nested(seeds: std::ops::Range<u64>) -> usize {

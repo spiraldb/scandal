@@ -442,7 +442,8 @@ fn random_nested() {
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(32);
-    for seed in 0..count {
+    let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
+    for seed in first..first + count {
         let mut rng = Rng(seed);
         let n = if seed < 2 { 8192 } else { 1 + rng.below(80) };
         let batch = nested::data(&mut rng, n);

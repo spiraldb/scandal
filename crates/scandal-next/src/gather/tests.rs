@@ -162,7 +162,8 @@ fn cancelled_flight_does_not_feed_a_later_batch() {
 #[test]
 fn generated_cases() {
     let count = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |v| v.parse().unwrap());
-    for seed in 0..count {
+    let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
+    for seed in first..first + count {
         for with_deletes in [false, true] {
             exercise(seed, with_deletes);
         }

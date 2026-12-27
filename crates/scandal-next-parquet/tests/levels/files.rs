@@ -267,7 +267,8 @@ fn check(
 fn generated_files() {
     let cases = std::env::var("LEVEL_CASES").map_or(50, |s| s.parse().unwrap());
     let mut pages = 0;
-    for seed in 0..cases {
+    let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
+    for seed in first..first + cases {
         let mut rng = Rng(seed);
         let depth = 1 + rng.below(4);
         let n = if seed % 100 == 0 { 1000 } else { 17 };

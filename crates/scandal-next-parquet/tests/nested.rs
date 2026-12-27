@@ -212,7 +212,8 @@ fn split_points_against_arrow() {
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(32);
-    for seed in 0..count {
+    let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
+    for seed in first..first + count {
         let mut rng = Rng(seed);
         let n = 1 + rng.below(100);
         let batch = random::table(&mut rng, n);

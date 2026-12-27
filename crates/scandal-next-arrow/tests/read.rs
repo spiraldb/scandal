@@ -245,7 +245,9 @@ fn path(index: usize) -> Path {
 
 #[test]
 fn differential() {
-    for seed in 0..2000 {
+    let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
+    let count = std::env::var("SCANDAL_CASE_COUNT").map_or(2000, |s| s.parse().unwrap());
+    for seed in first..first + count {
         if seed % 250 == 0 {
             eprintln!("seed {seed}");
         }

@@ -1091,7 +1091,8 @@ pub(super) fn values(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Vec<Vec<Option
 fn generated_cases() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
-    'seeds: for seed in 0..cases {
+    let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
+    'seeds: for seed in first..first + cases {
         let mut state = seed as u64 + 1;
         let mut pick = |n| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);

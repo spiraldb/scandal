@@ -48,11 +48,13 @@ fn generated_topn() {
     let count = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
+    // Count only eligible cases, keeping worker assignment stable across shards.
+    let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
     let mut done = 0;
     // 2469 at one worker fills a tiny bank with early payload reads
     // before the next rank turn can run.
     for seed in std::iter::once(2469usize).chain((0..).filter(|i| *i != 2469)) {
-        if done == count {
+        if done == first + count {
             break;
         }
         let mut state = seed as u64 + 1;
@@ -62,6 +64,10 @@ fn generated_topn() {
         };
         let mut case = case(seed, false, &mut pick);
         if !matches!(case.emit, Emit::Project(_)) || case.fails.is_some() {
+            continue;
+        }
+        if done < first {
+            done += 1;
             continue;
         }
         let desc = pick(2) == 0;
