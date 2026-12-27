@@ -222,6 +222,15 @@ impl Read {
         }
     }
 
+    pub(crate) fn more_for_object(&self) -> bool {
+        match &self.completion {
+            #[cfg(feature = "gather")]
+            Some(Completion::Gather(read, _)) => read.more_for_object(),
+            Some(Completion::Scan(read, _)) => read.more_for_object(),
+            _ => false,
+        }
+    }
+
     pub fn span(&self) -> Span {
         self.span
     }

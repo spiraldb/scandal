@@ -79,7 +79,7 @@ impl Host {
         let mut config = Config {
             notify,
             workers,
-            objects: files.objects.clone(),
+            objects: files.0.objects.clone(),
             ..Config::new(session.clone())
         };
         // Metadata prefetch is a planning option. Neither transport
@@ -139,11 +139,11 @@ impl Host {
         if !self.local || self.scan.more_reads() == 0 {
             return Ok(false);
         }
-        let Some(mut file) = self.readers.checked.lock().as_ref().and_then(LocalReader::lend) else {
+        let Some(mut file) = self.readers.checked.lock().as_ref().and_then(|r| r.lend(crate::files::Local::lend)) else {
             return Ok(false);
         };
         let Some(read) = self.scan.next_read(now()) else { return Ok(false) };
-        let result = read.span_in(&self.files.objects)
+        let result = read.span_in(&self.files.0.objects)
             .and_then(|span| self.files.try_local(span, &mut file, false));
         match result {
             Ok(None) => {
@@ -192,7 +192,7 @@ impl Host {
                 tasks.spawn_on(
                     async move {
                         if let Some(reader) = reader.start() {
-                            let bytes = match reader.work.span_in(&reader.files().objects) {
+                            let bytes = match reader.work.span_in(&reader.files().0.objects) {
                                 Ok(span) => reader.files().read(span).await,
                                 Err(e) => Err(e),
                             };
@@ -244,9 +244,9 @@ impl Reader<Read> {
         let Reader { work: mut read, mut guard } = self;
         let host = &guard.host;
         loop {
-            let bytes = read.span_in(&host.files.objects)
+            let bytes = read.span_in(&host.files.0.objects)
                 .and_then(|span| host.files.read_local(span, &mut file));
-            if bytes.is_ok() && let Some(checked) = file.lend() {
+            if bytes.is_ok() && let Some(checked) = file.lend(crate::files::Local::lend) {
                 let mut slot = host.readers.checked.lock();
                 if let Some(file) = slot.as_mut() {
                     *file = checked;
