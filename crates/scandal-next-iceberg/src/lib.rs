@@ -10,7 +10,7 @@ use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
 use scandal::plan::FieldOrdinal;
 pub use scandal_iceberg::metadata;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
-use scandal_next::plan::{Cell, Directory, Evidence, Object, Plan};
+use scandal_next::plan::{Cell, Directory, Evidence, Object, Plan, Span};
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
