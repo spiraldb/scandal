@@ -236,9 +236,13 @@ impl NextExec {
             task,
             self.partitions(),
             |mut config| {
-                // A projected RecordBatch can borrow the entire page. Keep
-                // short handoffs for limits and changing candidate sets.
-                if !matches!(query.wanted, Wanted::All) || !matches!(query.emit, Emit::Project(_)) {
+                // A private Arrow slice cannot be recovered by another
+                // partition when the stream is dropped. Keep the tail in
+                // the scan wherever a peer could take it.
+                if self.partitions() > 1
+                    || !matches!(query.wanted, Wanted::All)
+                    || !matches!(query.emit, Emit::Project(_))
+                {
                     config.batch_rows = task.session_config().batch_size();
                 }
                 Scan::open(Arc::clone(&table.plan), query, config)
