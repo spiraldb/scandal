@@ -68,3 +68,24 @@ ratio 1.000 (0.962–1.007). To rebuild from this checkout run
 `python3 count.py` and `python3 pt8.py` recorded the predicate counts.
 Targeted tests passed including both contracts, both host modules and
 five generators at 2,000. No full suites or clippy.
+
+## DataFusion CPU against 7a6273030
+
+With ab.py, one worker / eight workers (one round at eight), P-T6
+0.978/0.962, V-T6 0.951/0.851, V-C21 0.858/1.002, V-C23 1.013/0.996.
+C21 needed two files to show the extra tests, C23 one. T6 and T12
+used one SF1 file per table. T6 did not consistently add rows at one worker.
+From /mnt/nvme/sn/bench/j15plan/j21ab, build.py from the checkout
+rebuilds the pair, then `python3 check.py run PT6 VT6 VT12 PC23 VC23 VC21`.
+
+V-T12 1.008/1.055. At eight the refill committed all 12 lineitem
+stretches with zero marginal CPU and identical half rejection priors.
+Cheap ship mode went first on all 12, previously four. Receipt date
+rejects 85% against 71% for mode. Both order-key tests also tied cold.
+The first rejected only 107 of 1.5M rows and ran first on 12 stretches
+against eight. The cold estimate outlives its usefulness across a refill.
+
+P-C23 1.031/0.999. Both traces tested URL first on all 1M rows.
+A new bound split one 54 → 10 check into 54 → 24 → 10. Those 24 extra
+checks do not establish the cause of the CPU difference. No competing
+filter price explained it. Left pricing unchanged.
