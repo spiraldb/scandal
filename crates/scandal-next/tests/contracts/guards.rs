@@ -157,3 +157,26 @@ fn a_late_bound_can_still_buy_the_map() {
     }).unwrap();
     assert!(answer.bytes <= 4 + 4 + 1, "read {} bytes", answer.bytes);
 }
+
+/// The single-column hint is cheaper to evaluate than the comparison.
+/// Reading the projected key first would nevertheless waste the page.
+#[test]
+fn a_cold_key_waits_for_the_required_comparison() {
+    let file = [0u8, 1, 2, 3, 4, 5, 6, 7, 1, 0, 2, 3];
+    let columns = [0, 4, 8].map(|offset| Arc::new(Plan::array(4, ints([0]).dtype().clone(),
+        Span { object: 0, offset, len: 4 }, |bytes| {
+            Ok(PrimitiveArray::from_iter(bytes.iter().copied().map(i64::from)).into_array())
+        })));
+    let plan = group(columns.into());
+    let query = Query {
+        rows: None, ordered: false, filter: Some(gt(col("a"), col("b")).bind(plan.dtype()).unwrap()),
+        wanted: Wanted::Candidates(vec![Advice::new(lt("c", 2).bind(plan.dtype()).unwrap()).unwrap()]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(2).into()]).unwrap(),
+    };
+    let setup = image::Setup { sources: image::one(b"keys"), ..Default::default() };
+    let answer = image::scan(plan, query, &SESSION, setup, |_, r| {
+        Ok(ByteBuffer::copy_from(&file[r.start as usize..r.end as usize]))
+    }).unwrap();
+    assert!(answer.batches.is_empty());
+    assert_eq!(answer.bytes, 8);
+}

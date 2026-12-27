@@ -48,8 +48,12 @@ impl Lattice {
             let earlier = self.query.conditions.get(id).must_follow();
             !state.1.iter().any(|other|earlier.contains(&other.0))
         };
+        // Use what is here first. A cold exact hint would fetch the
+        // projected keys before a required filter could spare them.
+        // Its maps still compete with every other proof.
+        let priority = |id:&ConditionId| (near(id),!self.query.conditions.get(*id).is_advice());
         state.1.iter().enumerate().rev().filter(|(_,id)|legal(**id)).max_by(|(_,a),(_,b)|
-            near(a).cmp(&near(b)).then(benefit(**a).total_cmp(&benefit(**b)))).expect("pending test").0
+            priority(a).cmp(&priority(b)).then(benefit(**a).total_cmp(&benefit(**b)))).expect("pending test").0
     }
 
     pub(super) fn publish_samples(&self, samples:&mut Vec<(Goal,u64,u64,u64)>) {
