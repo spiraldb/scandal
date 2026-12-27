@@ -95,7 +95,7 @@ impl Work {
     // Scale the host line to the measured mean duration, preserving its
     // wait/transfer ratio. The pair ages one wave at a time. Without
     // covariation the measurements tell us only the level.
-    fn link(&self, prior: Estimate, weight: f64) -> (f64, f64, f64) {
+    fn link(&self, prior: Estimate, weight: f64) -> (f64, f64) {
         let speed = (self.size + prior.round_trip_bytes() as f64) / self.ns;
         let xx = self.size * self.size * weight;
         let xy = xx / speed;
@@ -104,7 +104,7 @@ impl Work {
         // price. Scale both equations before squaring their coefficients.
         let norm = self.products.hypot(xy);
         let rate = ((self.products / norm) * self.squares + (xy / norm) * xx) / norm;
-        ((self.ns - each * self.size).max(0.), each, rate)
+        ((self.ns - each * self.size).max(0.), rate)
     }
 }
 
@@ -131,8 +131,8 @@ pub struct Link {
         reason = "Use the same lock and poison recovery as the Loom model."
     )]
     totals: Mutex<Totals>,
-    // Setup, cost per byte, mean size, busy throughput, mean duration and fitted speed.
-    told: [AtomicU64; 6],
+    // Setup, mean size, busy throughput, mean duration and fitted speed.
+    told: [AtomicU64; 5],
     out: AtomicU64,
 }
 
@@ -188,11 +188,10 @@ impl Link {
             }
         }
         t.to = t.to.max(landed);
-        let (begun, each, rate) = t.reads.link(self.prior, t.weight);
+        let (begun, rate) = t.reads.link(self.prior, t.weight);
         let drain = t.reads.size * t.reads.n / t.busy;
         for (told, now) in self.told.iter().zip([
             begun,
-            each,
             t.reads.size,
             drain,
             t.reads.ns,
@@ -206,14 +205,9 @@ impl Link {
         f64::from_bits(self.told[i].load(Relaxed))
     }
 
-    /// ns of a reader for a read, and for each byte of it. None before the first landing.
-    pub fn price(&self) -> Option<(f64, f64)> {
-        (self.told(3) > 0.).then(|| (self.told(0), self.told(1)))
-    }
-
     /// Bytes that are worth reading to save a read, never more than reads have had so far.
     pub fn gap(&self) -> u64 {
-        (self.told(0) * self.told(5)).min(self.told(2)) as u64
+        (self.told(0) * self.told(4)).min(self.told(1)) as u64
     }
 
     /// At full depth, removing one request saves a share of a round trip.
@@ -224,8 +218,8 @@ impl Link {
 
     /// Average time from issue to landing.
     pub fn mean_ns(&self) -> u64 {
-        if self.told(3) > 0. {
-            self.told(4) as u64
+        if self.told(2) > 0. {
+            self.told(3) as u64
         } else {
             self.prior.latency_ns
         }
@@ -233,13 +227,13 @@ impl Link {
 
     /// Bytes in a second while reads are under way, at the depth they have now.
     pub fn drain(&self) -> u64 {
-        (self.told(3) * 1e9) as u64
+        (self.told(2) * 1e9) as u64
     }
 
     /// What a read costs before its first byte, and what the device can bring: at least what
     /// all reads bring together, and what one reader sees once its bytes come.
     pub fn estimate(&self) -> Estimate {
-        let rate = self.told(5);
+        let rate = self.told(4);
         if rate == 0. {
             return self.prior;
         }
