@@ -1,20 +1,15 @@
-//! One independent history per condition, physical input and evidence kind.
-//! A retry is the only purchase that reserves a turn across files.
+//! One history per test, column and kind, across files. Only a purchase
+//! or its completion publishes a snapshot.
 use super::*;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct History {
-    version: u64,
+    pub version: u64,
     hits: f64,
     rejects: f64,
-    trials: f64,
-    misses: f64,
-    partial: f64,
-    partial_rejects: f64,
-    loss: f64,
-    failed: u64,
-    credit: f64,
-    pending: bool,
+    trials: u64,
+    buyers: u64,
+    last: u64,
     pub cpu: f64,
 }
 
@@ -22,76 +17,28 @@ pub(super) struct History {
 pub(super) struct Purchase {
     pub id: ConditionId,
     pub version: u64,
-    pub weight: f64,
-    pub cost: f64,
-    pub gain: f64,
-    pub retry: bool,
-    pub miss: f64,
 }
 
 impl History {
-    pub fn p(self) -> f64 {
-        (self.hits + 0.5) / (self.trials + 1.)
+    // Until a buyer answers it contributes one miss.
+    pub fn rates(self) -> (f64, f64) {
+        let n = (self.trials + self.buyers).max(1) as f64;
+        (self.hits / n, self.rejects / n)
     }
 
-    pub fn reject(self) -> f64 {
-        (self.rejects + 0.5) / (self.trials + 1.)
-    }
-
-    fn sample(&mut self, buy: Purchase, hit: f64, rejected: f64, cpu: u64) {
-        let w = buy.weight;
-        let net = hit * buy.gain - buy.cost;
-        if buy.retry {
-            self.pending = false;
-            if net > 0. {
-                // Keep consecutive profitable samples. At a break-even
-                // above 3/4 one hit alone cannot justify regular use.
-                if self.misses > 0. || self.failed > 0 {
-                    *self = Self {
-                        version: self.version,
-                        ..Default::default()
-                    };
-                }
-            } else {
-                self.failed += 1;
-            }
-        }
-        self.hits += w * hit;
-        self.rejects += w * rejected;
-        self.trials += w;
-        if self.trials > 0. {
-            self.cpu += w * (cpu as f64 - self.cpu) / self.trials;
-        }
-        if net > 0. {
-            self.misses = 0.;
-            self.partial = 0.;
-            self.partial_rejects = 0.;
-            self.loss = 0.;
-        } else {
-            self.misses += w;
-            self.partial += w * hit;
-            self.partial_rejects += w * rejected;
-            self.loss -= net;
-            if self.loss > self.p() * buy.gain {
-                self.hits = self.partial;
-                self.rejects = self.partial_rejects;
-                self.trials = self.misses;
-            }
-        }
-    }
-
-    fn decline(&mut self, cost: f64, gain: f64) -> Option<bool> {
-        if self.pending || gain <= cost || cost <= 0. {
-            return None;
-        }
-        self.credit += ((gain - cost) / cost).min(1.);
-        // k consecutive failed retries have consumed k² credits.
-        if self.credit < 2. * self.failed as f64 + 1. {
-            return Some(false);
-        }
-        self.credit = 0.;
-        self.pending = true;
-        Some(true)
+    // Exact evaluations since the last purchase are opportunities forgone.
+    // Express each as the share of a perfect hit left after paying the step.
+    // Space probes quadratically in trials, discounted by observed hits.
+    // The initial unit of credit buys probe zero. No write on a decline.
+    pub fn probe(self, batches: u64, saving: f64, risk: f64) -> Option<f64> {
+        if risk <= 0. { return Some(0.5) }
+        if self.buyers != 0 || saving <= 0. { return None }
+        let age = batches.saturating_sub(self.last) as f64;
+        let credit = 1. + age * saving / (saving + risk);
+        let debt = (self.trials as f64 + 1.).powi(2) / (self.hits + 1.);
+        // A marginally funded probe ranks midway between hit and miss.
+        // More opportunities can eventually fund even a costly miss.
+        (credit >= debt).then_some(credit / (credit + debt))
     }
 }
 
@@ -100,51 +47,48 @@ pub(super) struct Learn(ArcSwapOption<History>);
 
 impl Learn {
     fn at(old: &Option<Arc<History>>, version: u64) -> History {
-        old.as_deref()
-            .filter(|h| h.version == version)
-            .copied()
-            .unwrap_or(History {
-                version,
-                ..Default::default()
-            })
+        old.as_deref().filter(|h| h.version == version).copied()
+            .unwrap_or(History { version, ..Default::default() })
     }
+
     pub fn get(&self, version: u64) -> History {
         Self::at(&self.0.load(), version)
     }
-    // None means no change. In particular a worker seeing a pending
-    // retry neither allocates a history nor writes the shared pointer.
-    fn update(&self, version: u64, mut change: impl FnMut(&mut History) -> Option<bool>) -> bool {
+
+    fn update(&self, version: u64, change: impl Fn(&mut History) -> bool) -> bool {
         loop {
             let old = self.0.load();
-            if old.as_ref().is_some_and(|h| h.version > version) {
-                return false;
-            }
+            if old.as_ref().is_some_and(|h| h.version > version) { return false }
             let mut h = Self::at(&old, version);
-            let Some(result) = change(&mut h) else {
-                return false;
-            };
+            if !change(&mut h) { return false }
             let previous = self.0.compare_and_swap(&old, Some(Arc::new(h)));
             if previous.as_ref().map(Arc::as_ptr) == old.as_ref().map(Arc::as_ptr) {
-                return result;
+                return true;
             }
         }
     }
-    pub fn decline(&self, buy: Purchase) -> bool {
-        self.update(buy.version, |h| h.decline(buy.cost, buy.gain))
+
+    pub fn reserve(&self, priced: History) -> bool {
+        self.update(priced.version, |h| {
+            if *h != priced { return false }
+            h.buyers += 1;
+            true
+        })
     }
-    /// Another stretch won this table between estimation and purchase.
-    /// It will report against its own condition, so release our turn.
+
     pub fn withdraw(&self, buy: Purchase) {
-        self.update(buy.version, |h| {
-            h.pending = false;
-            h.credit = 2. * h.failed as f64 + 1.;
-            Some(true)
-        });
+        self.update(buy.version, |h| { h.buyers -= 1; true });
     }
-    pub fn observe(&self, buy: Purchase, hit: f64, rejected: f64, cpu: u64) {
+
+    pub fn observe(&self, buy: Purchase, hit: f64, rejected: f64, cpu: u64, batches: u64) {
         self.update(buy.version, |h| {
-            h.sample(buy, hit, rejected, cpu);
-            Some(true)
+            h.buyers -= 1;
+            h.trials += 1;
+            h.hits += hit;
+            h.rejects += rejected;
+            h.cpu += (cpu as f64 - h.cpu) / h.trials as f64;
+            h.last = h.last.max(batches);
+            true
         });
     }
 }
@@ -153,105 +97,29 @@ impl Learn {
 mod tests {
     use super::*;
 
-    fn purchase() -> Purchase {
-        Purchase {
-            id: ConditionId(0),
-            version: 0,
-            weight: 1.,
-            cost: 1.,
-            gain: 3.,
-            retry: false,
-            miss: 0.,
-        }
-    }
-
     #[test]
-    fn retry_costs_odd_credits_and_a_hit_restarts() {
+    fn a_probe_spends_once_and_new_opportunities_fund_recovery() {
         let s = Learn::default();
-        let mut b = purchase();
-        assert_eq!(s.get(0).p(), 0.5);
-        s.observe(b, 0., 0., 2300);
-        assert_eq!(s.get(0).p(), 0.25);
-        assert_eq!(s.get(0).cpu, 2300.);
-        b.retry = true;
-        for k in 0..10 {
-            for _ in 0..2 * k {
-                assert!(!s.decline(b));
-            }
-            assert!(s.decline(b));
-            let pending = s.0.load_full().unwrap();
-            for _ in 0..127 {
-                assert!(!s.decline(b));
-            }
-            assert!(Arc::ptr_eq(&pending, &s.0.load_full().unwrap()));
-            let hit = f64::from(k == 9);
-            s.observe(b, hit, hit, 1000);
-        }
-        assert_eq!(s.get(0).p(), 0.75);
-        assert_eq!(s.get(1).p(), 0.5);
-    }
-
-    #[test]
-    fn a_lost_purchase_cannot_absorb_future_trials() {
-        let s = Learn::default();
-        let mut b = purchase();
-        b.gain = 1.25;
-        for _ in 0..3 {
-            assert!(!s.decline(b))
-        }
-        assert!(s.decline(b));
-        assert!(!s.decline(b));
+        let b = Purchase { id: ConditionId(0), version: 0 };
+        let initial = s.get(0);
+        assert!(initial.probe(0, 1., 10.).is_some());
+        assert!(s.reserve(initial));
+        assert!(!s.reserve(initial));
+        assert!(s.get(0).probe(500, 1., 1.).is_none());
         s.withdraw(b);
-        assert!(s.decline(b));
-        b.version = 1;
-        s.observe(b, 1., 1., 50_000);
-        b.version = 0;
-        s.observe(b, 0., 0., 100);
-        assert_eq!(s.get(1).cpu, 50_000.);
-    }
-
-    #[test]
-    fn partial_hits_below_break_even_back_off_and_reverse() {
-        let mut b = Purchase {
-            cost: 3.,
-            gain: 10.,
-            ..purchase()
-        };
-        let mut h = History::default();
-        h.sample(b, 0.01, 0.01, 0);
-        assert_eq!(h.p(), 0.255);
-        b.retry = true;
-        for _ in 1..1000 {
-            if h.decline(b.cost, b.gain) == Some(true) {
-                h.sample(b, 0.01, 0.01, 0);
-            }
-        }
-        assert_eq!(h.failed, 31);
-        b.retry = false;
-        let mut h = History::default();
-        for _ in 0..500 {
-            h.sample(b, 1., 1., 0);
-        }
-        for _ in 0..4 {
-            h.sample(b, 0.01, 0.01, 0);
-        }
-        assert!(h.p() < 0.30);
-    }
-
-    #[test]
-    fn residual_and_reversal() {
-        let mut b = purchase();
-        let mut h = History::default();
-        b.weight = 1. / 65536.;
-        h.sample(b, 1., 1., 0);
-        assert!((0.5..0.501).contains(&h.p()));
-        b.weight = 1.;
-        for _ in 0..500 {
-            h.sample(b, 1., 1., 0);
-        }
-        for _ in 0..3 {
-            h.sample(b, 0., 0., 0);
-        }
-        assert_eq!(h.p(), 0.125);
+        assert!(s.reserve(initial));
+        s.observe(b, 0., 0., 100, 1);
+        let miss = s.get(0);
+        assert_eq!(miss.rates(), (0., 0.));
+        assert!(miss.probe(2, 1e9, 1.).is_none());
+        assert!(miss.probe(7, 1., 1.).is_some());
+        assert!(s.reserve(miss));
+        s.observe(b, 1., 0.5, 200, 7);
+        assert_eq!(s.get(0).rates(), (0.5, 0.25));
+        assert!(s.reserve(s.get(0)));
+        assert_eq!(s.get(0).rates(), (1./3., 0.5/3.));
+        assert!(s.reserve(s.get(1)));
+        s.observe(b, 1., 1., 0, 8);
+        assert_eq!(s.get(1).rates(), (0., 0.));
     }
 }

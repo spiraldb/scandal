@@ -234,7 +234,7 @@ impl<'a, W> Arrived<'a, W> {
             needs(
                 inputs,
                 self.scope,
-                &mut self.edges.borrow_mut(),
+                &mut *self.edges.borrow_mut(),
                 &mut vec![],
             );
             // A list can discover this leaf only after its offsets land.
@@ -546,16 +546,16 @@ fn alike(a: &Arc<ColumnPlan>, b: &Arc<ColumnPlan>) -> bool {
 pub(crate) fn needs<W>(
     inputs: &[Need],
     scope: &Scope<W>,
-    spans: &mut Vec<Address>,
-    cells: &mut Vec<Arc<dyn AnyCell>>,
+    spans: &mut impl Extend<Address>,
+    cells: &mut (impl Extend<Arc<dyn AnyCell>> + AsRef<[Arc<dyn AnyCell>]>),
 ) {
     for input in inputs {
         match input {
-            Need::Bytes(span) => spans.push(scope.bind(*span)),
+            Need::Bytes(span) => spans.extend([scope.bind(*span)]),
             Need::Value(cell)
-                if cell.ready().is_none() && !cells.iter().any(|c| Arc::ptr_eq(c, cell)) =>
+                if cell.ready().is_none() && !cells.as_ref().iter().any(|c| Arc::ptr_eq(c, cell)) =>
             {
-                cells.push(cell.clone());
+                cells.extend([cell.clone()]);
                 // A value at hand asks for nothing more.
                 match scope.find(cell) {
                     Some((_, s)) if s.1.get().is_some() => (),

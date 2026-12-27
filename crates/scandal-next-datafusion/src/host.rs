@@ -190,6 +190,7 @@ impl Host {
         let Some(read) = self.scan.next_read(now()) else {
             return Ok(false);
         };
+        let sent = now();
         let result = read
             .span_in(&self.files.0.objects)
             .and_then(|span| self.files.try_local(span, &mut file, false));
@@ -204,8 +205,8 @@ impl Host {
                     tasks.spawn_blocking_on(move || reader.run_local(file), &runtime);
                 }
             }
-            Ok(Some(bytes)) => read.complete(now(), Ok(bytes)),
-            Err(error) => read.complete(now(), Err(error)),
+            Ok(Some(bytes)) => read.complete_timed(sent, now, Ok(bytes)),
+            Err(error) => read.complete_timed(sent, now, Err(error)),
         }
         Ok(true)
     }
@@ -244,11 +245,12 @@ impl Host {
                 tasks.spawn_on(
                     async move {
                         if let Some(reader) = reader.start() {
+                            let sent = now();
                             let bytes = match reader.work.span_in(&reader.files().0.objects) {
                                 Ok(span) => reader.files().read(span).await,
                                 Err(e) => Err(e),
                             };
-                            reader.complete(bytes);
+                            reader.complete(sent, bytes);
                         }
                     },
                     &runtime,
@@ -299,6 +301,7 @@ impl Reader<Read> {
         } = self;
         let host = &guard.host;
         loop {
+            let sent = now();
             let bytes = read
                 .span_in(&host.files.0.objects)
                 .and_then(|span| host.files.read_local(span, &mut file));
@@ -307,7 +310,7 @@ impl Reader<Read> {
             {
                 host.readers.checked.offer(checked);
             }
-            read.complete(now(), bytes);
+            read.complete_timed(sent, now, bytes);
             if host.partitions.load(SeqCst) == 0 || host.failure.get().is_some() {
                 break;
             }
@@ -328,8 +331,8 @@ impl Reader<Read> {
         &self.guard.host.files
     }
 
-    fn complete(mut self, bytes: VortexResult<ByteBuffer>) {
-        self.work.complete(now(), bytes);
+    fn complete(mut self, sent: u64, bytes: VortexResult<ByteBuffer>) {
+        self.work.complete_timed(sent, now, bytes);
         let host = &self.guard.host;
         if let Err(error) = host.keep_reading() {
             host.abort(crate::to_df(error));

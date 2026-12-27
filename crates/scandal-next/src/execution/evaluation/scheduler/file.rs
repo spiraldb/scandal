@@ -236,8 +236,7 @@ impl Scheduler {
                 }
             }
             // A single-input reduction can trade its data read for one map read.
-            // Both pay a trip. Compare only the bytes neither the footer nor
-            // another request supplied. Never follow a second, unpriced wave.
+            // Price both waves against the same outstanding work.
             let mut wave = scope.keyed(missing).0;
 
             if wave.is_empty()
@@ -252,17 +251,20 @@ impl Scheduler {
                     .iter()
                     .all(|r| r.is_row_count() || r.top_field_ordinal().is_some())
             {
+                let quote = price::Price::new(self);
                 let price = |needs: &[_]| {
                     let mut spans = vec![];
                     crate::decode::needs(needs, &scope, &mut spans, &mut vec![]);
-                    scope.keyed(spans)
+                    let args = scope.keyed(spans).0;
+                    let cost = quote.wave(&args);
+                    (args, cost)
                 };
                 let (_, data) = price(leaf.inputs());
                 if let Some((map, _)) = cold
                     .iter()
                     .map(|(_, _, _, c)| price(c.inputs()))
-                    .filter(|(_, cost)| *cost > 0 && *cost < data)
-                    .min_by_key(|(_, cost)| *cost)
+                    .filter(|(_, cost)| *cost > 0. && *cost < data)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
                 {
                     wave = map;
                 }
@@ -476,7 +478,7 @@ impl File {
     ) -> VortexResult<()> {
         let (program, goal) = (&d.program, Goal::Visible(0));
         let tests = &program.query.conditions;
-        let more = if d.speculative { 1 } else { d.need().max(1) };
+        let more = if d.speculative { 1 } else { d.refill(false).max(1) };
 
         let mut room = d.io.memory.available();
         for i in start..self.strips.len() {
@@ -638,7 +640,9 @@ impl File {
                     if matches!(goal, Goal::Field(_)) {
                         let mut input = slot.take().unwrap();
                         drop(slot);
+                        let start = now();
                         input.refine(d, col, &rows, &self.scope)?;
+                        seat.2.push((goal, rows.len(), 0, rows.len(), 1, now().saturating_sub(start)));
                         *self.inputs[col][i].lock() = Some(input);
                         fields.push(Want::Page(col, i, true));
                         continue;
@@ -726,7 +730,7 @@ impl File {
                     }
                     d.records.page(program, col, n, &decoded, elapsed);
                     if !tests.is_empty() {
-                        seat.2.push((goal, n, 0, n, elapsed))
+                        seat.2.push((goal, n, 0, n, 1, elapsed))
                     }
                     page.land(decoded, |user| self.resume(push, user, col));
                     // Elements at the edge of a page belong to its neighbour too.

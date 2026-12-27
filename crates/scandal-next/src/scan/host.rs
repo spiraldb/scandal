@@ -247,6 +247,24 @@ impl Read {
         })
     }
 
+    /// As for [`Self::complete`], with the time immediately before the
+    /// host started I/O and the same clock it uses for worker steps.
+    pub fn complete_timed(
+        mut self, sent: u64, now: impl Fn() -> u64, result: VortexResult<ByteBuffer>,
+    ) {
+        let landed = now();
+        let handling = match self.completion.as_mut() {
+            Some(Completion::Scan(read, _)) => Some(read.sent(sent)),
+            #[cfg(feature = "gather")]
+            Some(Completion::Gather(read, _)) => Some(read.sent(sent)),
+            _ => None,
+        };
+        self.complete(landed, result);
+        if let Some((traffic, setup, pieces)) = handling {
+            traffic.handled(setup.saturating_add(now().saturating_sub(landed)), pieces);
+        }
+    }
+
     /// From any thread. The time is on the clock that is given to [`Worker::step`].
     pub fn complete(mut self, now_ns: u64, result: VortexResult<ByteBuffer>) {
         match self.completion.take() {

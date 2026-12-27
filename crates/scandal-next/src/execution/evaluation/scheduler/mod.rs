@@ -404,7 +404,7 @@ impl Scheduler {
                 .query
                 .conditions
                 .iter()
-                .map(|c| book.filter(Goal::Test(c.id()), 0))
+                .map(|c| book.filter(Goal::Test(c.id())))
                 .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
                 .map(|(_, cut, _)| 1. - cut)
                 .product::<f64>();
@@ -427,6 +427,13 @@ impl Scheduler {
     }
 
     fn need(&self) -> usize {
+        self.refill(true)
+    }
+
+    // Bound physical pulls by both transfer and CPU. A stretch is
+    // not a read. When publishing neighbours together, form the CPU
+    // refill before applying the link limit to the resulting extents.
+    fn refill(&self, physical: bool) -> usize {
         // 2. Mean issue-to-landing time of completed reads.
         let wait = self.io.link.mean_ns();
         let (unit, read) = self.cover();
@@ -439,6 +446,8 @@ impl Scheduler {
             .saturating_sub(reserve.saturating_mul(unit));
         let extra = if read == 0 {
             0
+        } else if !physical {
+            uncovered.div_ceil(read) as usize
         } else {
             // During the uncovered wait a read needs both reader
             // bandwidth and a share of the workers. The slower limits

@@ -1,6 +1,7 @@
 //! Until a slot is required, the coarse spans are a price, not a subscription.
 use super::*;
 use crate::plan::Cell;
+use smallvec::SmallVec;
 
 pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) plan: Arc<ColumnPlan>,
@@ -15,15 +16,6 @@ pub(in crate::execution::evaluation::scheduler) struct Inputs {
 }
 
 impl Inputs {
-    // A keyed span can still be waiting for its first subscriber.
-    // Pricing counts any unlanded bytes.
-    pub(super) fn unread(args: &[(Address, Input<VortexResult<Bytes>, Op>)]) -> f64 {
-        args.iter()
-            .filter(|(_, s)| s.get().is_none())
-            .map(|(s, _)| u64::from(s.span.len))
-            .sum::<u64>() as f64
-    }
-
     pub(super) fn new(
         node: Arc<ColumnPlan>,
         base: u64,
@@ -124,38 +116,6 @@ impl Inputs {
 }
 
 impl File {
-    // Until a refinement states its ends, the selected count is the lower
-    // bound on coverage. Then visit whichever is fewer, pages or live rows.
-    fn coverage(span: &Range<u64>, live: &RowSet, width: u64) -> u64 {
-        if width == 1 {
-            return live.len();
-        }
-        let n = span.end - span.start;
-        if n.div_ceil(width) <= live.len() {
-            return (0..n.div_ceil(width))
-                .map(|i| {
-                    let start = span.start + i * width;
-                    let end = start.saturating_add(width).min(span.end);
-                    if live.overlaps_range(start..end) {
-                        end - start
-                    } else {
-                        0
-                    }
-                })
-                .sum();
-        }
-        let (mut covered, mut through) = (0, 0);
-        live.visit_runs(|run| {
-            let first = ((run.start - span.start) / width * width).max(through);
-            through = (run.end - span.start)
-                .div_ceil(width)
-                .saturating_mul(width)
-                .min(n);
-            covered += through.saturating_sub(first);
-        });
-        covered
-    }
-
     pub(in crate::execution::evaluation::scheduler) fn offer(
         &self,
         d: &Scheduler,
@@ -229,19 +189,13 @@ impl File {
             let n = page.rows.end - page.rows.start;
             let mut goal = Goal::Open(key);
             if !live.is_empty() && live.len() < n {
-                let mut spans = vec![];
-                crate::decode::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut vec![]);
-                let index = self.scope.keyed(spans).0;
-                let bytes = Inputs::unread(&index);
-                let width = d.program.rates.load().width(col).unwrap_or(1);
-                let covered = Self::coverage(&page.rows, &live, width);
-                let saved =
-                    Inputs::unread(&input.args[..input.direct]) * ((n - covered) as f64 / n as f64);
-                let link = d.io.link.estimate();
-                let price = link.cost_ns(bytes, f64::from(bytes > 0.), d.after_wave(link), 0.);
-                if link.cost_ns(saved, 0., 0, 0.) > price {
+                let mut spans = SmallVec::<[Address; 4]>::new();
+                let mut cells = SmallVec::<[Arc<dyn AnyCell>; 4]>::new();
+                crate::decode::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut cells);
+                let index = spans.iter().filter_map(|a| self.scope.unpaid(a));
+                if input.refinement_pays(d, key, &page.rows, &live, index) {
                     input.direct = 0;
-                    input.args = index;
+                    input.args = self.scope.keyed(spans.into_vec()).0;
                     goal = Goal::Field(key);
                 }
             }
@@ -365,14 +319,9 @@ impl File {
                 let hit = self.dictionary(d, i, buy.id, &mut state.0)?;
                 let seen = &mut state.2[buy.id.0 as usize];
                 seen.entries = true;
-                seen.residual = Some(buy.miss);
                 drop(state);
-                d.learning[&(buy.id, col, Kind::Dictionary)].observe(
-                    buy,
-                    hit,
-                    hit,
-                    now().saturating_sub(start),
-                );
+                d.learning[&(buy.id, col, Kind::Dictionary)]
+                    .observe(buy, hit, hit, now().saturating_sub(start), d.program.rates.load().batches(Goal::Test(buy.id)));
                 return self.choose(d, push, fields, Goal::Entries, i, None);
             }
         };
@@ -417,17 +366,13 @@ impl File {
                 let history = &d.learning[&(id, *col, *kind)];
                 if !before.is_empty() {
                     let rows = before.len() as f64;
-                    history.observe(buy, decided as f64 / rows, rejected as f64 / rows, elapsed);
-                } else if buy.retry {
+                    history.observe(buy, decided as f64 / rows, rejected as f64 / rows, elapsed, program.rates.load().batches(Goal::Test(id)));
+                } else {
                     history.withdraw(buy);
                 }
             }
         }
         let mut state = strip.state.lock();
-        let seen = &mut state.2[id.0 as usize];
-        if seen.generation == buy.version {
-            seen.residual = Some(buy.miss)
-        }
         let facts = self.proofs.load();
         let tests = &facts.as_ref().unwrap().1;
         for (_, _, reject) in tests {
@@ -445,9 +390,8 @@ impl Inputs {
     /// Entries packed together with the codes are not a separate choice.
     pub(super) fn entries(&self, d: &Scheduler) -> Option<&[io::Arg]> {
         let entries = &self.args[self.direct..];
-        if self.finer.is_some()
-            || !matches!(self.plan.shape(), Shape::Dict { .. })
-            || Self::unread(entries) == 0.
+        if self.finer.is_some() || !matches!(self.plan.shape(), Shape::Dict { .. })
+            || entries.iter().all(|(_, s)| s.get().is_some())
         {
             return None;
         }

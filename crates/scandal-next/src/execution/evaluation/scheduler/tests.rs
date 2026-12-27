@@ -1386,6 +1386,9 @@ impl Ask {
     }
     /// A late read arrives when nothing else is left to do.
     fn run(self, late: Option<u64>) -> Result<(Vec<Batch>, Vec<u64>), String> {
+        self.run_on(late, scan::LinkEstimate::LOCAL_DISK)
+    }
+    fn run_on(self, late: Option<u64>, link: scan::LinkEstimate) -> Result<(Vec<Batch>, Vec<u64>), String> {
         let Self {
             workers,
             plan,
@@ -1406,6 +1409,7 @@ impl Ask {
         let mut read = vec![];
         let mut held = vec![];
         let config = Config {
+            link,
             workers,
             memory: 1 << 20,
             reads: 4,
