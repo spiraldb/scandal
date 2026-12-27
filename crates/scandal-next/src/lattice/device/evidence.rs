@@ -23,7 +23,9 @@ impl Inputs {
         let (mut spans,mut cells) = (vec![],vec![]);
         let plan = pages::page_inputs(&node,rows,scope,&mut spans,&mut cells)?;
         let (args,new_bytes) = scope.keyed(spans);
-        let finer = node.refinement().filter(|_|!matches!(node.shape(),Shape::Unopened(_))).cloned();
+        // A validity mask has the same coordinates as the stream it guards.
+        let stream = match node.shape() { Shape::Validity { child,.. } => child, _ => &node };
+        let finer = stream.refinement().filter(|_|!matches!(stream.shape(),Shape::Unopened(_))).cloned();
         Ok(Self { plan,base,args,new_bytes,held:scope.share(cells),finer })
     }
 
@@ -39,7 +41,11 @@ impl Inputs {
             self.finer = None;
             return Ok(())
         };
-        let fine = self.plan.refined(fine)?;
+        let (stream,mask) = match self.plan.shape() {
+            Shape::Validity { child,valid } => (child,Some(valid)),
+            _ => (&self.plan,None),
+        };
+        let fine = stream.refined(fine)?;
         let pages = match fine.shape() {
             Shape::Concat { row_ends,.. } => row_ends.len(),
             _ => 1,
@@ -49,6 +55,10 @@ impl Inputs {
             book.record_width(col,fine.rows().div_ceil(pages.max(1) as u64));
             Arc::new(book)
         });
+        let fine = match mask {
+            Some(valid) => Arc::new(ColumnPlan::nullable(fine,valid.clone())?),
+            None => fine,
+        };
         let mut next = Self::new(fine,self.base,&rows.shifted_back(self.base),at.scope)?;
         next.held.append(&mut self.held);
         *self = next;
@@ -154,9 +164,18 @@ impl File {
             let path = &lattice.query.columns[*col].path;
             let rate = book.return_on(goal,generation,path,*kind);
             let cost = Inputs::unread(args);
+            let mut shared = false;
             let coarse:f64 = covering(&self.cols[*col],range)
                 .filter(|&j|needed.overlaps_range(self.cols[*col].2[j].rows.clone()))
-                .filter_map(|j|Some(Inputs::unread(&self.inputs[*col][j].lock().as_ref()?.args))).sum();
+                .filter_map(|j| {
+                    let page = self.inputs[*col][j].lock();
+                    let inputs = &page.as_ref()?.args;
+                    shared |= args.iter().all(|(_,a)|inputs.iter().any(|(_,b)|Arc::ptr_eq(a,b)));
+                    Some(Inputs::unread(inputs))
+                }).sum();
+            // A vocabulary that the page itself needs is already a required
+            // read. Let it rule out the codes before asking for them.
+            if shared && coarse>cost { return Some((index,f64::INFINITY,false)) }
             // For an untried source use the upper bound on avoidable work once.
             let saved = rate.map_or(coarse,|p|p*(coarse+wait));
             let cost = if cost==0. { 0. } else { cost+wait };

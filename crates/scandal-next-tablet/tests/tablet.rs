@@ -126,8 +126,10 @@ fn link_prices() {
         let one = run_on(&data, Some(eq(col("id"), lit(5003i64))), &ALL, link).unwrap();
         report("one", &one, data.len());
         assert_eq!(one.rows, [groups[1][1002].cells(&ALL)]);
-        // Offsets and elements are independent whole-leaf inputs, in that order.
-        assert!(one.spans.ends_with(&[157160..167164, 167164..182164]));
+        // The list reads offsets before elements. Other columns may join a read or land between them.
+        let list: Vec<_> = one.spans.into_iter().map(|s| s.start.max(157160)..s.end.min(182164))
+            .filter(|s| !s.is_empty()).collect();
+        assert_eq!(list, [157160..167164, 167164..182164]);
     }
 }
 

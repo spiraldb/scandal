@@ -17,6 +17,7 @@ use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::{get_item, pack, root};
 use vortex_functions::is_null::IsNull;
 use vortex_functions::list_length::ListLength;
+use vortex_functions::list_transform::{ListTransform,ListTransformOptions};
 use scandal::compile::ScanMasks;
 
 use crate::plan::{ColumnPlan, FieldPath, Span};
@@ -95,6 +96,18 @@ impl Field {
                 shared.then(|| if parts.len() <= names.len() { FieldMask::All } else { FieldMask::Exact(parts[names.len()..].to_vec().into()) })
             }
         }).collect()
+    }
+
+    /// Every use of this list only asks which elements are null.
+    pub(crate) fn element_nulls_only(&self, expr:&BoundExpression) -> bool {
+        if let Some(ListTransformOptions::Bound(lambda)) = expr.as_opt::<ListTransform>()
+            && self.matches(expr.child(0)) {
+            let body = lambda.body();
+            return (body.is::<IsNull>() || body.is::<IsNotNull>())
+                && body.child(0).is::<GetItem>() && body.child(0).child(0).is_root()
+        }
+        if expr.is_root() || self.matches(expr) { return false }
+        expr.children().iter().all(|e|self.element_nulls_only(e))
     }
 
     /// Whether more is read of the field than its length and its nulls.

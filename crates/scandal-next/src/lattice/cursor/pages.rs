@@ -103,7 +103,15 @@ impl<'a> Arrived<'a> {
         -> VortexResult<Option<Arc<ColumnPlan>>> {
         self.hold(plan);
         if let Some(zones) = &mut zones {
-            for (kind,cell) in plan.zone_cells(path,true) { if !zones.iter().any(|(_,c)|Arc::ptr_eq(c,&cell)) { zones.push((kind,cell)) } }
+            // A miss on a whole dictionary does not price a map that can
+            // also split the stream into independently skippable pages.
+            let stream = match plan.shape() { Shape::Validity { child,.. } => child, _ => plan };
+            for (kind,cell) in plan.zone_cells(path,true) {
+                if zones.iter().any(|(_,c)|Arc::ptr_eq(c,&cell)) { continue }
+                let kind = if kind==Kind::ColumnZones && stream.refinement().is_some()
+                    && !matches!(stream.shape(),Shape::Unopened(_)) { Kind::Refinement } else { kind };
+                zones.push((kind,cell));
+            }
         }
         let inner = plan.dtype().is_struct();
         match plan.shape() {
@@ -314,6 +322,17 @@ impl Lattice {
                         ConstantArray::new(Scalar::default_value(dtype),node.rows() as usize).into_array());
                     let part = if rest.is_empty() && let Some(answer) = self.extremum(i,plan) {
                         at.reach(&answer,rest,field.column_dtype(),Some(&mut zones))?
+                    } else if rest.is_empty() && !tested(i)
+                        && let Shape::List { offsets,elements,sizes } = plan.shape()
+                        && let Shape::Dict { codes,values } = elements.shape()
+                        && !values.dtype().is_nullable() && values.rows()!=u64::MAX
+                        && let Some((_,Output::Project(expr))) = &self.query.projection
+                        && field.element_nulls_only(expr) {
+                        // Null codes are the only source of nulls. Keep the domain
+                        // length for checking codes, without opening its values.
+                        let entries = ColumnPlan::resident(ConstantArray::new(Scalar::default_value(values.dtype()),values.rows() as usize).into_array());
+                        let elements = Arc::new(ColumnPlan::dict(codes.clone(),entries)?);
+                        Some(Arc::new(ColumnPlan::list(plan.dtype().clone(),offsets.clone(),elements,sizes.clone())?))
                     } else if !rest.is_empty() && !tested(i) && self.only_validity(i) {
                         Some(placeholder(field.column_dtype()))
                     } else if rest.is_empty() && !field.dtype.is_struct() && self.only_validity(i)

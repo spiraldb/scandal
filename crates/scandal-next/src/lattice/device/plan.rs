@@ -197,7 +197,7 @@ impl Lattice {
                 if !whole && kind!=Kind::Membership && cell.ready().is_none() && spans.is_empty() { continue }
                 match self.table(&cell,at) {
                     Some(table) => warm.push((i,table)),
-                    None if (whole || kind==Kind::Membership) && !at.missing.take().is_empty() => cold.push((range.clone(),i,kind,cell)),
+                    None if !at.missing.take().is_empty() => cold.push((range.clone(),i,kind,cell)),
                     None => { at.missing.take(); }
                 }
             }
