@@ -32,7 +32,11 @@ impl Device {
     pub(super) fn reach(&self) -> u64 {
         let rate = self.link.drain() as f64 / 1e9;
         let ready = self.scan.stock() as f64 * self.cover().0 as f64 / self.workers as f64;
-        if rate==0. { u64::MAX } else { (ready.max(self.link.mean_ns() as f64)*rate) as u64 }
+        // Small early reads understate the drain of a long transfer.
+        // Contiguous wanted bytes worth less than another setup can
+        // travel together. This never buys an unrequested gap.
+        let Some((setup,each)) = self.link.price() else { return u64::MAX };
+        ((ready.max(self.link.mean_ns() as f64)*rate).max(setup/each)) as u64
     }
 
     pub(super) fn issue(&self,now:u64,wait:u64,movement:u64) -> bool {
