@@ -1,0 +1,422 @@
+//! Subscription, pulling and landing. Only a pull chooses a physical extent.
+use crate::decode::scope::{self, Address, Args};
+use crate::plan::{Object, Span};
+use crate::seam::Bytes;
+use parking_lot::Mutex;
+use scandal_next_core::Link;
+use scandal_next_core::seam::Buffer;
+use scandal_next_core::work::{Ask, Charge, Memory, Slot};
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Weak};
+use vortex_buffer::ByteBuffer;
+use vortex_error::{VortexResult, vortex_err};
+
+#[derive(Default)]
+pub(crate) struct Traffic {
+    /// Reads and bytes of the scan, for the host's metrics.
+    pub issued: [AtomicU64; 3],
+    pub flying: AtomicUsize,
+    pub overlap: AtomicU64,
+    pub withdrawn: AtomicU64,
+    pub abandoned: AtomicU64,
+}
+impl Traffic {
+    pub(super) fn issue(&self, bytes: u64, bridged: u64) {
+        if bridged > 0 {
+            self.issued[2].fetch_add(bridged, Relaxed);
+        }
+        self.issued[1].fetch_add(bytes, Relaxed);
+        self.issued[0].fetch_add(1, Relaxed);
+    }
+}
+
+pub(crate) struct Reads<W> {
+    pub memory: Arc<Memory>,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+    pub link: Arc<Link>,
+    pub ask: Ask,
+    pub traffic: Arc<Traffic>,
+    pub count: AtomicUsize,
+    pub bytes: AtomicU64,
+    pub blocked: AtomicBool,
+    pub landed: AtomicU64,
+    queue: Mutex<Queue<W>>,
+}
+
+struct Queue<W> {
+    pending: BTreeMap<Address, Vec<Piece<W>>>,
+    subscriptions: Vec<Piece<W>>,
+}
+type Piece<W> = Weak<Slot<VortexResult<Bytes>, W>>;
+type Instance<W> = (Address, Piece<W>);
+
+impl<W> Reads<W> {
+    pub fn new(
+        memory: Arc<Memory>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        link: Arc<Link>,
+        reader: Arc<dyn Fn() + Send + Sync>,
+        traffic: Arc<Traffic>,
+    ) -> Self {
+        Self {
+            memory, wake, link, traffic,
+            ask: Ask::new(move || reader()),
+            count: Default::default(),
+            bytes: Default::default(),
+            blocked: Default::default(),
+            landed: Default::default(),
+            queue: Mutex::new(Queue { pending: BTreeMap::new(), subscriptions: vec![] }),
+        }
+    }
+
+    pub fn retain(&self, mark: impl FnOnce(), keep: impl Fn(&Slot<VortexResult<Bytes>, W>, bool) -> bool) {
+        let mut queue = self.queue.lock();
+        mark();
+        for piece in queue.subscriptions.drain(..) {
+            if let Some(slot) = piece.upgrade() {
+                keep(&slot, true);
+            }
+        }
+        let mut bytes = 0;
+        queue.pending.retain(|key, pieces| {
+            pieces.retain(|piece| piece.upgrade().is_some_and(|s| keep(&s, false)));
+            bytes += pieces.len() as u64 * u64::from(key.span.len);
+            !pieces.is_empty()
+        });
+        self.traffic.withdrawn.fetch_add(
+            (self.count.load(Acquire) - queue.pending.len()) as u64,
+            Relaxed,
+        );
+        self.bytes.store(bytes, Release);
+        self.count.store(queue.pending.len(), Release);
+    }
+
+}
+
+pub(crate) fn bytes<W>(args: &Args<W>, span: &Address) -> Option<VortexResult<ByteBuffer>> {
+    args.iter()
+        .find(|(s, ..)| s == span)?
+        .1
+        .get()
+        .map(|b| b.clone().map(|b| b.0))
+}
+
+/// One read under way. The host has it, and only it can settle it.
+pub(crate) struct Flight<D: Driver> {
+    scheduler: Weak<D>,
+    records: Arc<Traffic>,
+    pieces: Vec<Instance<D::User>>,
+    credit: Charge,
+    span: Span,
+    start: u64,
+}
+
+// The physical backing owns the entire bill, including gaps. A slice
+// retained by a parser or a host can outlive the scan that read it.
+struct Paid {
+    data: ByteBuffer,
+    _credit: Charge,
+}
+impl AsRef<[u8]> for Paid {
+    fn as_ref(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+}
+
+impl<D: Driver> Flight<D> {
+    pub fn span(&self) -> Span {
+        self.span
+    }
+    pub fn object(&self) -> Option<&Object> {
+        match &self.pieces.first()?.0.source {
+            scope::Source::Named(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    pub fn land(self, now: u64, result: VortexResult<ByteBuffer>) {
+        self.records
+            .flying
+            .fetch_sub(self.span.len as usize, Relaxed);
+        // Of a scan that has ended nothing is left but the bytes.
+        let Some(d) = self.scheduler.upgrade() else {
+            self.records
+                .abandoned
+                .fetch_add(self.span.len.into(), Relaxed);
+            return;
+        };
+        let Self {
+            pieces,
+            span,
+            start,
+            credit,
+            ..
+        } = self;
+        let n = u64::from(span.len);
+        let result = result.and_then(|b| {
+            if b.len() as u64 == n {
+                Ok(b)
+            } else {
+                Err(vortex_err!("read of {span:?} returned {} bytes", b.len()))
+            }
+        });
+        let bytes = match result {
+            Ok(b) => {
+                let alignment = b.alignment();
+                let paid = Paid {
+                    _credit: credit,
+                    data: b,
+                };
+                Bytes(ByteBuffer::from_bytes_aligned(
+                    bytes::Bytes::from_owner(paid),
+                    alignment,
+                ))
+            }
+            Err(e) => {
+                // A transport failure follows the same path as a parse failure.
+                // Each consumer knows whether it can proceed without this input.
+                for (_, piece) in pieces {
+                    if let Some(slot) = piece.upgrade() {
+                        slot.land(Err(e.clone()), D::landed);
+                    }
+                }
+                return d.settle();
+            }
+        };
+        d.reads().link.land(n, start, now);
+        d.reads().landed.fetch_add(1, Relaxed);
+        for (addr, piece) in pieces {
+            let s = addr.span;
+            let Some(slot) = piece.upgrade() else {
+                continue;
+            };
+            let at = (s.offset - span.offset) as usize;
+            slot.land(Ok(bytes.slice(at..at + s.len as usize)), D::landed);
+        }
+        d.settle()
+    }
+
+    /// The host let go of it. What it was to bring is wanted again.
+    pub fn back(self) {
+        self.records
+            .flying
+            .fetch_sub(self.span.len as usize, Relaxed);
+        let Some(d) = self.scheduler.upgrade() else {
+            return;
+        };
+        drop(self.credit);
+        d.add(false, self.pieces.into_iter());
+        d.settle()
+    }
+}
+
+
+/// Delivery order and admission belong to the driver. A subscriber never has
+/// to know the physical read or how many other inputs it covers.
+pub(crate) trait Driver: Sized {
+    type User;
+    fn reads(&self) -> &Reads<Self::User>;
+    fn landed(user: Self::User);
+    fn demand(&self) -> usize;
+    fn gap_limit(&self) -> impl Fn(u32) -> u64;
+    fn priority(&self) -> impl Fn(&Self::User) -> bool;
+    fn constrained(&self) -> bool { false }
+    fn settled(&self) {}
+    fn track(&self) -> bool { false }
+    fn wanted(&self, _piece: &Piece<Self::User>) -> bool { true }
+
+    fn add(&self, first: bool, args: impl Iterator<Item = Instance<Self::User>>) {
+        let io = self.reads();
+        let mut queue = io.queue.lock();
+        let track = first && self.track();
+        if track && queue.subscriptions.len() == queue.subscriptions.capacity() {
+            queue
+                .subscriptions
+                .retain(|p| p.upgrade().is_some_and(|s| s.get().is_none()));
+        }
+        let mut added = 0;
+        for (key, piece) in args {
+            if !self.wanted(&piece) {
+                continue;
+            }
+            if track {
+                queue.subscriptions.push(piece.clone())
+            }
+            added += u64::from(key.span.len);
+            queue.pending.entry(key).or_default().push(piece);
+        }
+        io.blocked.store(false, Release);
+        io.bytes.fetch_add(added, AcqRel);
+        io.count.store(queue.pending.len(), Release);
+    }
+
+    fn subscribe(&self, args: Args<Self::User>) {
+        self.add(true, args.into_iter().map(|(addr, slot)| (addr, Arc::downgrade(&slot))));
+        self.changed()
+    }
+
+    fn settle(&self) {
+        self.reads().link.settle();
+        self.settled();
+        self.changed()
+    }
+
+    // An invitation only. Only the pull can price a physical read.
+    fn more(&self) -> usize {
+        let count = self.reads().count.load(Acquire);
+        if count == 0 || self.reads().blocked.load(Acquire) {
+            return 0;
+        }
+        count.min(self.demand())
+    }
+
+    /// After anything that `more` looks at.
+    fn changed(&self) {
+        self.reads().ask.changed(|| self.more())
+    }
+
+    /// The host can start a read now, and has one more to come if it was told of several.
+    fn next_read(self: &Arc<Self>, now: u64) -> Option<Flight<Self>> {
+        loop {
+            let flight = self.form(now);
+            if flight.is_some() {
+                return flight;
+            }
+            if self.reads().ask.arm(|| self.more()) == 0 {
+                return None;
+            }
+        }
+    }
+
+    // 6. Only a pull takes spans, in object and offset order, discarding those past the limit.
+    fn form(self: &Arc<Self>, now: u64) -> Option<Flight<Self>> {
+        if self.more() == 0 {
+            return None;
+        }
+        let gap = self.gap_limit();
+        let mut queue = self.reads().queue.lock();
+        // Others may have taken what was left, or the last flight.
+        if self.more() == 0 {
+            return None;
+        }
+        // With room for the queue, preserve physical order. Under
+        // pressure look through it for a dependency of the first delivery.
+        while queue
+            .pending
+            .first_key_value()
+            .is_some_and(|(_, v)| v.iter().all(|p| p.strong_count() == 0))
+        {
+            let (addr, slots) = queue.pending.pop_first().unwrap();
+            self.reads().bytes
+                .fetch_sub(slots.len() as u64 * u64::from(addr.span.len), AcqRel);
+        }
+        self.reads().count.store(queue.pending.len(), Release);
+        let first = queue.pending.first_key_value()?.0;
+        let mut seed = first;
+        let urgent = self.priority();
+        let room = self.reads().memory.available();
+        let mut required = false;
+        if self.constrained() || self.reads().bytes.load(Acquire) >= room as u64 {
+            if let Some((key, _)) = queue.pending.iter().find(|(_, slots)| {
+                slots.iter().any(|p| {
+                    p.upgrade().is_some_and(|s| {
+                        s.any_waiter(&urgent)
+                    })
+                })
+            }) {
+                seed = key;
+                required = true;
+            } else if let Some((key, _)) = queue.pending.iter().find(|(k, v)| {
+                k.span.len as usize <= room && v.iter().any(|p| p.strong_count() != 0)
+            }) {
+                seed = key;
+            }
+        }
+        let size = seed.span.len as usize;
+        let Some(mut credit) = self.reads().memory.take(size, required, &self.reads().wake, || {
+            self.reads().blocked.store(true, Release)
+        }) else {
+            // Another scan spent what we saw between selection and issue.
+            // Re-select under pressure before sleeping on an ordinary miss.
+            if !required && size <= room {
+                self.reads().blocked.store(false, Release)
+            }
+            return None;
+        };
+        drop(urgent);
+        let physical = seed == first;
+        let seed = seed.clone();
+        let mut run = seed.span.offset..seed.span.offset + u64::from(seed.span.len);
+        let mut pieces = vec![];
+        let (mut bytes, mut bridged) = (0, 0);
+        loop {
+            let next = if physical {
+                let Some(next) = queue.pending.first_entry() else {
+                    break;
+                };
+                next
+            } else {
+                let Some((key, _)) = queue.pending.range(&seed..).next() else {
+                    break;
+                };
+                let key = key.clone();
+                let Entry::Occupied(next) = queue.pending.entry(key) else {
+                    unreachable!()
+                };
+                next
+            };
+            let span = next.key().span;
+            let (from, to) = (span.offset, span.offset + u64::from(span.len));
+            let useful = next.get().iter().any(|p| p.strong_count() != 0);
+            if useful
+                && (next.key().source != seed.source
+                    || to - run.start > u32::MAX as u64
+                    || from.saturating_sub(run.end) > gap(span.len)
+                    || !credit.extend(to.saturating_sub(run.end) as usize))
+            {
+                break;
+            }
+            let (address, slots) = next.remove_entry();
+            bytes += slots.len() as u64 * u64::from(span.len);
+            if !useful {
+                continue;
+            }
+            if !pieces.is_empty() && from < run.end {
+                self.reads().traffic
+                    .overlap
+                    .fetch_add(to.min(run.end) - from, Relaxed);
+            }
+            bridged += from.saturating_sub(run.end);
+            run.end = run.end.max(to);
+            let mut slots = slots.into_iter();
+            let first = slots.next().unwrap();
+            pieces.extend(slots.map(|piece| (address.clone(), piece)));
+            pieces.push((address, first));
+        }
+
+        // Under way before it is no longer wanted.
+        let len = run.end - run.start;
+        self.reads().count.store(queue.pending.len(), Release);
+        self.reads().bytes.fetch_sub(bytes, AcqRel);
+        if pieces.is_empty() {
+            return None;
+        }
+        self.reads().link.issue();
+        self.reads().traffic.issue(len, bridged);
+        self.reads().traffic.flying.fetch_add(len as usize, Relaxed);
+        let span = Span {
+            object: seed.span.object,
+            offset: run.start,
+            len: len as u32,
+        };
+        Some(Flight {
+            scheduler: Arc::downgrade(self),
+            records: self.reads().traffic.clone(),
+            pieces,
+            credit,
+            span,
+            start: now,
+        })
+    }
+}

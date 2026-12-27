@@ -1,4 +1,5 @@
 //! Synchronous resolution and decoding within one pinned description.
+pub(crate) mod backing;
 pub(crate) mod scope;
 pub(crate) mod lists;
 use crate::condition::Dictionary;

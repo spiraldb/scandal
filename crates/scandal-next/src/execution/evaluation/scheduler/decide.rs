@@ -95,7 +95,7 @@ impl File {
                 let cost = bytes(id);
                 cost == 0. || cost < deletes
             };
-            let (setup, each) = d.link.price().unwrap_or_default();
+            let (setup, each) = d.io.link.price().unwrap_or_default();
             let best = program.choose_test(strip, &state, cols, near, |col, j| {
                 self.inputs[col][j].lock().as_ref().map_or(0., |input| {
                     input
@@ -256,7 +256,7 @@ impl File {
                         )?
                         .execute::<Canonical>(&mut d.program.ctx.clone())?
                         .into_array();
-                    let (_, credit) = memory::retain(d.memory.empty(), &dense, held, &[]);
+                    let (_, credit) = crate::decode::backing::retain::<Resume<Op>>(d.io.memory.empty(), &dense, held, &[]);
                     *held = credit;
                     *array = dense;
                     *under = wanted;

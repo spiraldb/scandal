@@ -13,7 +13,9 @@ mod pages;
 pub(crate) use elements::Membership;
 mod planning;
 pub(crate) mod unnest;
-use crate::plan::{ColumnPlan, Span};
+use crate::plan::ColumnPlan;
+#[cfg(test)]
+use crate::plan::Span;
 
 use arc_swap::ArcSwapOption;
 pub(crate) type Arrived<'a> = crate::decode::Arrived<'a, scandal_next_core::work::Resume<scheduler::Op>>;

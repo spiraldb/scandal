@@ -95,10 +95,10 @@ impl Inputs {
 impl Scheduler {
     // The next wave waits only for the part of a trip that queued work cannot cover.
     fn wait_bytes(&self) -> u64 {
-        self.link
+        self.io.link
             .estimate()
             .round_trip_bytes()
-            .saturating_sub(self.wants.bytes.load(Relaxed))
+            .saturating_sub(self.io.bytes.load(Relaxed))
     }
 }
 

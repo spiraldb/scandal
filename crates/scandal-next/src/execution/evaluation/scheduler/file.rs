@@ -412,7 +412,7 @@ impl File {
         let tests = &program.query.conditions;
         let more = if d.speculative { 1 } else { d.need().max(1) };
 
-        let mut room = d.memory.available();
+        let mut room = d.io.memory.available();
         for i in start..self.strips.len() {
             let span = &self.strips[i].0;
             if i >= self.through.load(Acquire) {
@@ -607,7 +607,7 @@ impl File {
                     let made = {
                         let mut value = decoded.lock();
                         let (_, array, _, held) = value.as_mut().unwrap();
-                        let (made, buffers) = memory::retain(credit, array, &[], &input.args);
+                        let (made, buffers) = crate::decode::backing::retain(credit, array, &[], &input.args);
                         *held = buffers;
                         made as u64
                     };

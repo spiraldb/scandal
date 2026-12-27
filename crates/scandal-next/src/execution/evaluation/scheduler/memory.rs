@@ -2,62 +2,9 @@
 //! delivery and the operations on its path can borrow.
 use super::*;
 
-/// A view and its share of the page maker's credit. A view of a read
-/// already carries its charge inside the ByteBuffer, through host export.
-#[derive(Clone)]
-pub(in crate::execution::evaluation) struct Backing {
-    view: Range<usize>,
-    credit: Option<Arc<Charge>>,
-}
-
-fn extent(b: &ByteBuffer) -> Range<usize> {
-    let start = b.as_ptr() as usize;
-    start..start + b.len()
-}
-
-/// A codec or projection can return a view of one of its arguments.
-/// Vortex exposes the visible slice, not the allocation's owner. Check
-/// only direct inputs, while the maker still owns them. No bank index.
-pub(in super::super) fn retain(
-    mut estimate: Charge,
-    array: &ArrayRef,
-    inputs: &[Backing],
-    reads: &[(Address, Input<VortexResult<Bytes>, Op>)],
-) -> (usize, Vec<Backing>) {
-    let mut made = 0;
-    let mut held: Vec<Backing> = vec![];
-    for part in array.depth_first_traversal() {
-        for b in part.buffers() {
-            let capacity = b.backing_capacity();
-            if capacity == 0 {
-                continue;
-            }
-            let view = extent(&b);
-            let covers = |r: &Range<usize>| r.start <= view.start && view.end <= r.end;
-            if held.iter().any(|h| covers(&h.view)) {
-                continue;
-            }
-            let credit = if let Some(parent) = inputs.iter().find(|h| covers(&h.view)) {
-                parent.credit.clone()
-            } else if reads.iter().any(|(_, s)| {
-                s.get()
-                    .and_then(|b| b.as_ref().ok())
-                    .is_some_and(|bytes| covers(&extent(&bytes.0)))
-            }) {
-                None
-            } else {
-                made += capacity;
-                Some(Arc::new(estimate.split(capacity)))
-            };
-            held.push(Backing { view, credit });
-        }
-    }
-    (made, held)
-}
-
 impl Scheduler {
     pub(in super::super) fn retry(&self) {
-        let reads = self.blocked.swap(false, AcqRel);
+        let reads = self.io.blocked.swap(false, AcqRel);
         let parked = !self.retry.is_empty();
         for _ in 0..self.retry.len() {
             if let Some(gate) = self.retry.pop() {
@@ -90,7 +37,7 @@ impl Scheduler {
             return;
         }
         drop(path);
-        self.memory.handoff(&self.wake);
+        self.io.memory.handoff(&self.io.wake);
         self.retry();
     }
 
@@ -155,13 +102,13 @@ impl Scheduler {
         bytes: usize,
         park: impl FnOnce() -> Resume,
     ) -> Option<Charge> {
-        let mut credit = self.memory.empty();
+        let mut credit = self.io.memory.empty();
         if credit.extend(bytes) {
             return Some(credit);
         }
         let path = self.history.lock();
-        self.memory
-            .take(bytes, self.urgent(&path, op, i), &self.wake, || {
+        self.io.memory
+            .take(bytes, self.urgent(&path, op, i), &self.io.wake, || {
                 self.retry.push(park())
             })
     }

@@ -15,6 +15,7 @@ pub mod counters;
 pub mod plan;
 mod policy;
 mod query;
+mod reads;
 mod recipes;
 pub mod scan;
 pub mod seam;
