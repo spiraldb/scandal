@@ -19,11 +19,16 @@ what means, and states an upper limit (`Config.reads`).
 Memory is reserved when a stretch is planned, before its bytes are wanted, and not in `next_read`.
 A dropped read keeps that reservation, because its stretch still waits for it.
 
+Both async hosts use `ReaderQueue::fill` after stepping and after completing a read. It reserves
+one finite batch of calls against the current `more_reads()` count. Only calls that have yet to
+start count against it. Each `QueuedReader` leaves the count before looking for a read, even
+when it finds none. A task that never starts gives its place back on drop. Only the scan counts
+actual reads in flight. Neither host needs a separate notification to start async tasks.
+
 ## DataFusion (`scandal-next-datafusion/src/host.rs`, `files.rs`)
 
 - Partitions step the scan on the runtime threads that poll them. They never wait for file I/O on those threads.
-- After each step, and in each reader, the execution starts as many readers as `more_reads` asks for.
-  Each calls `next_read` when it runs and goes on until it gets `None`.
+- Each reader calls `next_read` once when it runs. A miss ends the task.
 - For local files on Linux a partition may spend one of its steps on a single
   `preadv2` with `RWF_NOWAIT`. Tokio's blocking pool finishes any unread suffix.
   Other local readers use the blocking pool for the whole span.
@@ -45,8 +50,8 @@ A dropped read keeps that reservation, because its stretch still waits for it.
   one. If there are more it wakes one that sleeps. Limit: the pipeline tasks of the scan. DuckDB runs no
   more of them, so this is a limit of the host and not of Scandal.
 - Remote files (`FileSystem::IsRemoteFile`): tasks of a `TaskExecutor` on DuckDB's async pool, as many as
-  `more_reads` asks for. A turn of a task is one `next_read`, one blocking read and its completion. It then
-  returns `TASK_NOT_FINISHED`, so that other queries get the thread. Limit: `async_threads`.
+  `more_reads` asks for. A task calls `next_read` once and performs at most one blocking read.
+  Further reads get fresh tasks. DuckDB limits them to `async_threads`.
 - No scan waits for those tasks. A pipeline task with nothing to do returns `BLOCKED` without tasks and is
   rescheduled through a copy of its `InterruptState` when what it needs has landed.
 - With `async_threads = 0` pipeline tasks read remote files as they do local ones. In a synchronous scan the

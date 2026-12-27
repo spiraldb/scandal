@@ -8,10 +8,11 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryLimit;
 use parking_lot::Mutex;
-use scandal_next::scan::{Batch, Config, Engine, LinkEstimate, Progress, Scan, Worker};
+use scandal_next::scan::{Batch, Config, Engine, LinkEstimate, Progress, QueuedReader, Read, ReaderQueue, Scan, Worker};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
+use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -41,10 +42,7 @@ pub(crate) struct Host {
 #[derive(Default)]
 struct Readers {
     tasks: Mutex<JoinSet<()>>,
-    /// Those that have not asked the scan for a read yet. They find out what to read when they run.
-    coming: AtomicUsize,
-    /// The scan has more reads to give than it said when it was last asked.
-    wanted: Arc<AtomicBool>,
+    queue: ReaderQueue,
 }
 
 impl Host {
@@ -54,10 +52,7 @@ impl Host {
         let waiting = Arc::clone(&progress);
         let notify = Arc::new(move || { trace::notified(); waiting.notify_waiters() });
         let readers = Readers::default();
-        let wanted = Arc::clone(&readers.wanted);
-        // Whoever makes the scan want more looks at this right after.
-        let reader = Arc::new(move || wanted.store(true, SeqCst));
-        let mut config = Config { notify, reader, workers, objects: files.objects.clone(), ..Config::new(session.clone()) };
+        let mut config = Config { notify, workers, objects: files.objects.clone(), ..Config::new(session.clone()) };
         if let Some(engine) = engine { config.engine = engine }
         if let MemoryLimit::Finite(bytes) = task.memory_pool().memory_limit() { config.memory = bytes }
         // What the session lets DataFusion's own readers have under way, and one for each partition.
@@ -90,7 +85,7 @@ impl Host {
     /// still go to readers that ask when they start.
     #[cfg(target_os = "linux")]
     fn try_local(self: &Arc<Self>) -> bool {
-        if !self.readers.wanted.load(SeqCst) || !self.files.are_local() { return false }
+        if !self.files.are_local() || self.scan.more_reads() == 0 { return false }
         let from = now();
         let Some(read) = self.scan.next_read(from) else { return false };
         let span = read.span();
@@ -99,42 +94,38 @@ impl Host {
             trace::landed(from, done);
             read.complete(now(), Ok(bytes.freeze()));
         } else {
-            let reader = Reader { host: Arc::clone(self), has_asked: true, is_over: false };
+            let reader = Reader::new(self, read);
             self.readers.tasks.lock().spawn_blocking(move || {
-                let bytes = reader.host.files.finish(span, bytes, done);
+                let bytes = reader.files().finish(span, bytes, done);
                 trace::landed(from, span.len as usize);
-                read.complete(now(), bytes);
-                let _ = reader.host.keep_reading();
-                reader.finished();
+                reader.complete(bytes);
             });
         }
         true
     }
 
-    /// Keeps as many readers coming as the scan has reads for. After every step, and by every reader.
+    /// One batch after each step and completion, including the last step before waiting.
     fn keep_reading(self: &Arc<Self>) -> VortexResult<()> {
-        if !self.readers.wanted.swap(false, SeqCst) { return Ok(()) }
+        let batch = self.readers.queue.fill(&self.scan);
+        if batch.len() == 0 { return Ok(()) }
         let runtime = Handle::try_current().map_err(|_| vortex_err!("a scan needs a Tokio runtime"))?;
         let mut tasks = self.readers.tasks.lock();
         while tasks.try_join_next().is_some() {}
-        for _ in self.readers.coming.load(SeqCst)..self.scan.more_reads() {
-            self.readers.coming.fetch_add(1, SeqCst);
-            let mut reader = Reader { host: Arc::clone(self), has_asked: false, is_over: false };
+        for queued in batch {
+            let reader = Reader::new(self, queued);
             if self.files.are_local() {
                 tasks.spawn_blocking_on(move || {
-                    while let Some(read) = reader.next() {
-                        let bytes = reader.host.files.read_blocking(read.span());
-                        read.complete(now(), bytes);
+                    if let Some(reader) = reader.start() {
+                        let bytes = reader.files().read_blocking(reader.work.span());
+                        reader.complete(bytes);
                     }
-                    reader.finished();
                 }, &runtime);
             } else {
                 tasks.spawn_on(async move {
-                    while let Some(read) = reader.next() {
-                        let bytes = reader.host.files.read(read.span()).await;
-                        read.complete(now(), bytes);
+                    if let Some(reader) = reader.start() {
+                        let bytes = reader.files().read(reader.work.span()).await;
+                        reader.complete(bytes);
                     }
-                    reader.finished();
                 }, &runtime);
             }
         }
@@ -142,29 +133,44 @@ impl Host {
     }
 }
 
-/// One task that reads until the scan has nothing more for it.
-struct Reader { host: Arc<Host>, has_asked: bool, is_over: bool }
+/// Drop order matters on cancellation. Return the queued call or the read (including a
+/// partial local read) before waking a partition that can schedule its replacement.
+struct Reader<T> { work: T, guard: OnCancel }
 
-impl Reader {
-    fn finished(mut self) { self.is_over = true }
-
-    fn next(&mut self) -> Option<scandal_next::scan::Read> {
-        let read = self.host.scan.next_read(now());
-        if !std::mem::replace(&mut self.has_asked, true) { self.host.readers.coming.fetch_sub(1, SeqCst); }
-        // It runs on a runtime, and if that is on its way out the partitions hear of it.
-        let _ = self.host.keep_reading();
-        read
+impl<T> Reader<T> {
+    fn new(host: &Arc<Host>, work: T) -> Self {
+        Self { work, guard: OnCancel { host: Arc::clone(host), done: false } }
     }
 }
 
-/// A runtime that shuts down drops its tasks, and then what they had to read is wanted again.
-/// A partition that is polled elsewhere finds other readers.
-impl Drop for Reader {
+impl Reader<QueuedReader> {
+    fn start(mut self) -> Option<Reader<Read>> {
+        let Some(work) = self.work.next_read(&self.guard.host.scan, now()) else {
+            self.guard.done = true;
+            return None;
+        };
+        Some(Reader { work, guard: self.guard })
+    }
+}
+
+impl Reader<Read> {
+    fn files(&self) -> &Arc<Files> { &self.guard.host.files }
+
+    fn complete(mut self, bytes: VortexResult<ByteBuffer>) {
+        self.work.complete(now(), bytes);
+        let host = &self.guard.host;
+        if let Err(error) = host.keep_reading() { host.scan.cancel(error) }
+        self.guard.done = true;
+    }
+}
+
+/// A runtime can drop a task even before it has run. Another runtime may poll next.
+struct OnCancel { host: Arc<Host>, done: bool }
+
+impl Drop for OnCancel {
     fn drop(&mut self) {
-        if self.is_over { return }
+        if self.done { return }
         if std::thread::panicking() { self.host.scan.cancel(vortex_err!("a read panicked")) }
-        if !self.has_asked { self.host.readers.coming.fetch_sub(1, SeqCst); }
-        self.host.readers.wanted.store(true, SeqCst);
         self.host.progress.notify_waiters();
     }
 }

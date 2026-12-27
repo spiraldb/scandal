@@ -17,6 +17,7 @@
 #include "duckdb/storage/buffer_manager.hpp"
 
 #include <exception>
+#include <utility>
 
 using namespace duckdb;
 
@@ -81,12 +82,13 @@ public:
     ReaderTask(const ReaderTask &) = delete;
     ReaderTask &operator=(const ReaderTask &) = delete;
     ~ReaderTask() override {
-        duckdb_reader_free(reader);
+        if (reader) {
+            duckdb_reader_free(reader);
+        }
     }
 
-    TaskExecutionResult ExecuteTaskStep() override {
-        return duckdb_reader_step(reader) ? TaskExecutionResult::TASK_NOT_FINISHED
-                                          : TaskExecutionResult::TASK_FINISHED;
+    void ExecuteTask() override {
+        duckdb_reader_execute(std::exchange(reader, nullptr));
     }
 
     string TaskType() const override {
