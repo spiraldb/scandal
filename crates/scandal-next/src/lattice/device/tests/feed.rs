@@ -183,3 +183,17 @@ fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
         assert_eq!(rows,[0,1,stride,stride+1,2*stride,2*stride+1]);
     }
 }
+
+/// Vortex nested seed 1480. The parent and child use one physical stream.
+#[test]
+fn a_child_dictionary_cannot_describe_its_parent() {
+    let dict = ColumnPlan::dict(ints([0,1],&[2],0),ints([7,8],&[2],10)).unwrap();
+    let dtype = DType::Struct(StructFields::new(["x"].into(),vec![dict.dtype().clone()]),NonNullable);
+    let parent = ColumnPlan::structure(2,dtype,Children::resident(vec![Arc::new(dict)]),None).unwrap();
+    let a = vortex_expr::col("a");
+    let child = vortex_expr::get_item("x",a.clone());
+    let filter = vortex_expr::or(vortex_expr::is_not_null(a),vortex_expr::lt(child,vortex_expr::lit(0i64)));
+    let ask = Ask { engine:scan::Engine::Cursor,workers:1,plan:table(vec![Arc::new(parent)]),
+        filter:Some(filter),wanted:Wanted::All,rows:None,emit:None };
+    assert_eq!(ask.positions().unwrap(),[0,1]);
+}
