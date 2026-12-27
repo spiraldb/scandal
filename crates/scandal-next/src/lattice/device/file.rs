@@ -88,22 +88,42 @@ impl Device {
             }
             let layout = if seen.missing.borrow().is_empty() && root.rows()>0 { lattice.columns_of(&root,&seen,&self.records)? } else { None };
             let (missing,held) = (seen.missing.take(),seen.held.take());
-            if !missing.is_empty() {
-                let wave = scope.keyed(missing).0;
+            if missing.is_empty() && let Some((c,s,found)) = layout && !s.is_empty() && let Some((t,more)) = lattice.zone_inputs(root.rows(),found,&seen,false)? {
+                match if !self.prefix && selected_rows.is_none() { lattice.answer(root.rows(),&t,&c,&seen)? } else { None } {
+                    Some(answer) => self.enqueue(base,RowSet::empty(),answer,None),
+                    None => (rows,cols,strips,tables,cold) = (root.rows(),c,s,t,more),
+                }
+            }
+            // A single-input reduction can trade its data read for one map read.
+            // Both pay a trip. Compare only the bytes neither the footer nor
+            // another request supplied. Never follow a second, unpriced wave.
+            let mut wave = scope.keyed(missing).0;
+            if wave.is_empty() && !self.prefix && selected_rows.is_none() && lattice.query.conditions.is_empty()
+                && let [column] = cols.as_slice()
+                && let Shape::Leaf(leaf) = column.1.shape()
+                && let Some(Output::Aggregate {keys,requests}) = lattice.query.aggregate()
+                && keys.is_empty() && requests.iter().all(|r|r.is_row_count() || r.top_field_ordinal().is_some()) {
+                let price = |needs:&[_]| {
+                    let mut spans = vec![];
+                    pages::needs(needs,&scope,&mut spans,&mut vec![]);
+                    scope.keyed(spans)
+                };
+                let (_,data) = price(leaf.inputs());
+                if let Some((map,_)) = cold.iter().map(|(_,_,_,c)|price(c.inputs()))
+                    .filter(|(_,cost)|*cost>0 && *cost<data).min_by_key(|(_,cost)|*cost) {
+                    wave = map;
+                }
+            }
+            if !wave.is_empty() {
                 args.extend(wave.iter().cloned());
                 let mut opening = self.opening[g].lock();
                 *opening = Some((root,args,scope));
                 request(Goal::Describe,&wave,&opening.as_ref().unwrap().2);
                 return Ok(())
             }
-            if let Some((c,s,found)) = layout && !s.is_empty() && let Some((t,more)) = lattice.zone_inputs(root.rows(),found,&seen,false)? {
-                match if !self.prefix && selected_rows.is_none() { lattice.answer(root.rows(),&t,&c,&seen)? } else { None } {
-                    Some(answer) => self.enqueue(base,RowSet::empty(),answer,None),
-                    None => (rows,cols,strips,tables,cold) = (root.rows(),c,s,t,more),
-                }
-            }
             scope.hold(held);
         }
+        if lattice.query.conditions.is_empty() { cold.clear() }
         let cold = cold.into_iter().map(|(range,i,kind,cell)| {
             let mut spans = vec![];
             pages::needs(cell.inputs(),&scope,&mut spans,&mut vec![]);

@@ -35,7 +35,6 @@ fn measures(p:&Plan) -> Emit {
 }
 
 #[test]
-#[ignore = "gap of the cursor: pricing a map for a reduction"]
 fn buy_only_a_profitable_table_and_emit_exact_states() {
     for cost in [32,65536] {
         let stats = table(Zone { min_exact:true,max_exact:true,sum:Some(10i64.into()),..claim(1) });

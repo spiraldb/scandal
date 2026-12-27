@@ -210,7 +210,7 @@ impl Lattice {
             let live = proofs.iter().fold(RowSet::from_range(0..rows),
                 |rows,(_,_,reject)| rows.difference(reject));
             if live.is_empty() { return Ok(None) }
-            cold.retain(|(range,i,kind,_)| proofs.iter().any(|(id,accept,_)| {
+            cold.retain(|(range,i,kind,_)| self.query.uses_zone(*i) && *kind!=Kind::Membership || proofs.iter().any(|(id,accept,_)| {
                 let test = self.query.conditions.get(*id);
                 test.is_usable() && test.input.columns.contains(i) && (*kind!=Kind::Membership || test.membership().is_some())
                     && live.difference(accept).overlaps_range(range.clone())
