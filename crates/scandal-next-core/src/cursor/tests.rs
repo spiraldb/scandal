@@ -325,3 +325,19 @@ fn sampling_a_joinable_batch_cannot_consume_a_miss_wake() {
     ask.changed(||65);
     assert_eq!(rings.load(Relaxed),1);
 }
+
+#[cfg(not(all(loom,feature="loom")))]
+#[test]
+fn replaying_the_first_half_cannot_credit_the_second() {
+    let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![()], |_| {}, 0,0..1,1,8));
+    let mut worker = scan.seat().unwrap();
+    let pages:Arc<[_]> = Arc::from([Arc::from([Slot::<()>::new(0..8)])]);
+    let turn = worker.run_io(|_,_,_,_,_| {
+        let first = scan.partition().stretch(0..4,pages.clone());
+        first.settle((),|_,_|panic!("page still has four uncovered rows"));
+        first.deliver();
+        assert!(catch_unwind(AssertUnwindSafe(||scan.partition().stretch::<(),_,_>(0..4,pages))).is_err());
+        Ok(())
+    },|_,_| {});
+    assert!(matches!(turn,Poll::Ready(Err(Failure::Lost(rows))) if rows==(0..4)));
+}
