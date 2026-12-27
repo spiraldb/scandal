@@ -12,16 +12,12 @@ use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{ExecutionPlan, PlanProperties};
+use datafusion::physical_plan::{ExecutionPlan, PlanProperties, collect_partitioned};
 use scandal::kernel::RowSet;
 use scandal_datafusion::exec::ScanEmit;
 use scandal_datafusion::expr::{extract_dynamic_field_ordinals, rebind_columns};
 use scandal_datafusion::rules::topk_probe::{HydrateMetrics, ROW_ADDR_ROW_IDX_COL, TopKSource};
-use scandal_tokio::arrow_export::ArrowBatchExport;
-use vortex_array::VortexSessionExecute;
-use vortex_arrow::{ArrowExportOptions, CompactBuffers};
-
-use super::{FieldOrdinal, NextExec, TopK};
+use super::{FieldOrdinal, NextExec, Running, TopK};
 use crate::to_df;
 
 impl NextExec {
@@ -35,6 +31,14 @@ impl NextExec {
         Some(Arc::new(next))
     }
 
+
+    fn add_positions(&mut self) {
+        let mut fields = self.schema.fields().to_vec();
+        fields.push(Arc::new(Field::new(ROW_ADDR_ROW_IDX_COL, DataType::UInt64, false)));
+        let schema = Arc::new(Schema::new(fields));
+        self.properties = Arc::new(PlanProperties::clone(&self.properties)
+            .with_eq_properties(EquivalenceProperties::new(schema)));
+    }
 
     /// The physical projection excludes the virtual row address.
     pub(super) fn positioned(&self) -> bool {
@@ -64,13 +68,10 @@ impl TopKSource for NextExec {
 
     fn narrow(&self, columns: Vec<usize>, _: Option<(usize, SortOptions)>) -> Result<Self> {
         let mut scan = Self::try_new(self.table.clone(), columns, self.filters.clone(), None, self.partitions())?;
-        let mut fields = scan.schema.fields().to_vec();
-        fields.push(Arc::new(Field::new(ROW_ADDR_ROW_IDX_COL, DataType::UInt64, false)));
-        let schema = Arc::new(Schema::new(fields));
+        scan.add_positions();
+        let schema = scan.schema();
         let remap = |slot| scan.projection.iter().position(|field| Some(field) == self.projection.get(slot));
         scan.dynamic = self.dynamic.iter().map(|expr| rebind_columns(expr, &schema, remap)).collect::<Result<_>>()?;
-        scan.properties = Arc::new(PlanProperties::clone(&scan.properties)
-            .with_eq_properties(EquivalenceProperties::new(schema)));
         Ok(scan)
     }
 
@@ -78,29 +79,32 @@ impl TopKSource for NextExec {
     fn reset_source(&self) -> Arc<Self> { self.fetch_source() }
     fn file_count(&self) -> usize { self.table.files().len() }
 
-    async fn fetch_rows(&self, task: &TaskContext, columns: &[usize], rows: Vec<u64>,
+    async fn fetch_rows(&self, task: Arc<TaskContext>, columns: &[usize], rows: Vec<u64>,
         counters: &HydrateMetrics) -> Result<RecordBatch> {
-        let scan = Self::try_new(self.table.clone(), columns.to_vec(), vec![], None, 1)?;
+        // The sort is finished. Let DataFusion use the source partitions
+        // again for the independent payload pages, even for a single winner.
+        let mut scan = Self::try_new(self.table.clone(), columns.to_vec(), vec![], None, self.partitions())?;
+        scan.add_positions();
         let selected = RowSet::from_indices(rows.clone()).map_err(to_df)?;
-        let host = scan.start(Some(selected),task)?;
-        let mut part = host.partition();
-        let session = &self.table.0.session;
-        let export = ArrowBatchExport::identity(scan.schema(), session);
-        let mut ctx = session.create_execution_ctx();
-        let options = ArrowExportOptions::default().with(CompactBuffers(false));
+        let host = scan.start(Some(selected),&task)?;
+        *scan.running.lock() = Running { host:Some(host.clone()), started:vec![false; scan.partitions()] };
+        let schema = scan.schema.clone();
+        let parts = collect_partitioned(Arc::new(scan),task).await?;
         let mut batches = Vec::new();
         let mut slots = HashMap::with_capacity(rows.len());
-        while let Some(batch) = part.next().await.map_err(to_df)? {
-            batch.rows.visit_runs(|run| for id in run {
-                slots.insert(id, slots.len() as u64);
-            });
-            batches.push(export.export(batch.array, &options, &mut ctx).map_err(to_df)?);
+        for mut batch in parts.into_iter().flatten() {
+            let positions = batch.remove_column(columns.len());
+            let ids = positions.as_any().downcast_ref::<UInt64Array>().expect("root positions");
+            for id in ids.values() {
+                slots.insert(*id, slots.len() as u64);
+            }
+            batches.push(batch);
         }
         let stats = host.scan.stats();
         counters.record(rows.len(), stats.reads, stats.reads, stats.bytes_read);
         let indices = rows.iter().map(|id| slots.get(id).copied().ok_or_else(||
             DataFusionError::Internal(format!("missing Top-K row {id}")))).collect::<Result<Vec<_>>>()?;
-        let payload = concat_batches(&scan.schema(), &batches)?;
+        let payload = concat_batches(&schema, &batches)?;
         Ok(take_record_batch(&payload, &UInt64Array::from(indices))?)
     }
 }

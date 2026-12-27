@@ -74,7 +74,7 @@ pub trait TopKSource: ExecutionPlan + Sized + 'static {
     fn reset_source(&self) -> Arc<Self>;
     fn file_count(&self) -> usize;
     /// Return the deferred columns in winner order.
-    async fn fetch_rows(&self, context: &TaskContext, columns: &[usize], rows: Vec<u64>,
+    async fn fetch_rows(&self, context: Arc<TaskContext>, columns: &[usize], rows: Vec<u64>,
         counters: &HydrateMetrics) -> DFResult<RecordBatch>;
 }
 
@@ -106,9 +106,9 @@ impl TopKSource for ScandalExec {
     fn reset_source(&self) -> Arc<Self> { self.reset_scan() }
     fn file_count(&self) -> usize { self.storage().num_files() }
 
-    async fn fetch_rows(&self, context: &TaskContext, columns: &[usize], rows: Vec<u64>,
+    async fn fetch_rows(&self, context: Arc<TaskContext>, columns: &[usize], rows: Vec<u64>,
         counters: &HydrateMetrics) -> DFResult<RecordBatch> {
-        hydrate_deferred_columns_via_random_probe(context, self, columns, rows, counters).await
+        hydrate_deferred_columns_via_random_probe(&context, self, columns, rows, counters).await
     }
 }
 
@@ -462,7 +462,7 @@ impl<S: TopKSource> ExecutionPlan for ScandalProbeHydrateExec<S> {
 
             let rows: Vec<u64> = row_idxs.values().to_vec();
 
-            let hydrated = probe_source.fetch_rows(&context, &deferred_table_cols, rows, &counters).await?;
+            let hydrated = probe_source.fetch_rows(context, &deferred_table_cols, rows, &counters).await?;
 
             if hydrated.num_rows() != num_rows {
                 return Err(DataFusionError::Internal(format!(
