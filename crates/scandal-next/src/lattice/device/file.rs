@@ -382,9 +382,9 @@ impl File {
                 Goal::Groups => {
                     let live = self.strip(i).current(d,cols,seat,now)?;
                     let pieces = self.pieces(d,live.len()) as usize;
-                    self.send(push,Goal::Reduce(i),0..pieces);
+                    self.send(push,Goal::Reduce(i,pieces),0..pieces);
                 }
-                Goal::Reduce(index) => self.reduce(d,seat,now,index,i)?,
+                Goal::Reduce(index,count) => self.reduce(d,seat,now,index,i,count)?,
                 _ => unreachable!(),
             }
         }

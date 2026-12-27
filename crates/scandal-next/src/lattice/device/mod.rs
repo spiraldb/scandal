@@ -95,7 +95,7 @@ struct Device {
     /// What is wanted, how many reads the host says it can have under way, and those that are.
     wants:Wants, reads:usize, link:Link, ask:Ask,
     spent:[AtomicU64;2], grown:Vec<[AtomicU64;2]>, landed:AtomicU64,
-    movement:AtomicU64,
+    movement:AtomicU64, host:AtomicU64,
     output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize,
 }
 impl Lattice {
@@ -142,7 +142,7 @@ impl Lattice {
             memory:Memory::new(config.memory),wait_memory,wake,notify,reads:config.reads.max(1),grown,link,
             ask:Ask::new(move || reader()),spent:Default::default(),landed:Default::default(),wants:Default::default(),
             output:Default::default(),sequence:Default::default(),drain:Default::default(),
-            movement:Default::default(),
+            movement:Default::default(),host:Default::default(),
         });
         let seats = SegQueue::<(usize,Box<Drive>)>::new();
         let scan = device.scan.clone();
@@ -151,6 +151,7 @@ impl Lattice {
         for seat in 0..workers {
             let outside = outside.clone();
             let mut worker = scan.seat().unwrap();
+            let mut left = None;
             seats.push((seat,Box::new(move |now| loop {
                 let active = outside.root.load();
                 let device = match active.as_deref() {
@@ -158,7 +159,7 @@ impl Lattice {
                     Some(Err(e)) => return Err(e.clone()),
                     Some(Ok(device)) => device,
                 };
-                match device.poll(&mut worker,now) {
+                match device.poll(&mut worker,&mut left,now) {
                     Ok(Progress::Done) => outside.close(None),
                     Err(e) => outside.cancel(e),
                     step => return step,
@@ -281,10 +282,15 @@ impl Device {
             expose(k,Goal::Visible(0),0,self.groups[k].2);
         }
     }
-    fn poll(&self,worker:&mut Worker<Arc<Scan>>,now:&dyn Fn()->u64) -> VortexResult<Progress> {
+    fn poll(&self,worker:&mut Worker<Arc<Scan>>,left:&mut Option<u64>,now:&dyn Fn()->u64) -> VortexResult<Progress> {
         // The caller tells a failure from the end.
         if self.scan.failure().is_some() { return Ok(Progress::Done) }
+        let polled = now();
+        if let Some(t) = left.take() {
+            self.host.store(halfway(self.host.load(Relaxed),polled.saturating_sub(t)),Relaxed);
+        }
         if let Some(out) = self.output.pop() {
+            *left = Some(polled);
             worker.leave();
             return Ok(Progress::Output(out.0))
         }
@@ -313,7 +319,7 @@ impl Device {
             }
             Ok(())
         },|&(g,op),push| {
-            if let Goal::Reduce(i) = op && let Some(file) = self.active[g].load_full()
+            if let Goal::Reduce(i,_) = op && let Some(file) = self.active[g].load_full()
                 && file.retire(self,push,i) { self.active[g].store(None) }
         });
         if self.scan.failure().is_some() { return Ok(Progress::Done) }
