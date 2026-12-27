@@ -94,10 +94,20 @@ pub(super) fn table(rng: &mut Rng, rows: usize) -> RecordBatch {
 }
 
 #[test]
+fn compacted_map_keeps_list_view_entries() {
+    check_nested(2..3);
+}
+
+#[test]
 fn random_nested() {
+    let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(500, |s| s.parse().unwrap());
+    assert!(check_nested(0..cases) > 0);
+}
+
+fn check_nested(seeds: std::ops::Range<u64>) -> usize {
     let session = scandal::session::new_scan_session();
     let mut indexed = 0;
-    for seed in 0..500 {
+    for seed in seeds {
         let mut rng = Rng(seed);
         let rows = rng.pick(&[1, 47, 193]);
         let batch = table(&mut rng, rows);
@@ -191,8 +201,7 @@ fn random_nested() {
             );
         }
     }
-    eprintln!("{indexed} of 500 nested cases also checked with indexed packs");
-    assert!(indexed > 0);
+    indexed
 }
 
 fn refined(plan: &Plan, file: &Bytes, rng: &mut Rng, session: &VortexSession) -> Option<Arc<Plan>> {
