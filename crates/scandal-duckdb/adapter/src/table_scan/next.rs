@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 #[cfg(feature = "_test-harness")]
 use std::thread::{self, ThreadId};
+use std::task::Wake;
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -35,7 +36,7 @@ use super::statistics::Summary;
 use super::{Engine, FooterVersion, ReaderScan, is_remote_path};
 use crate::duckdb::{DataChunkRef, TableInitInput};
 use crate::native_io::{
-    ClientContextPtr, DuckDbFileSystem, IoWait, NATIVE_IO_STATS, Polled, SnapshotReader, Waiting,
+    ClientContextPtr, DuckDbFileSystem, IoWait, Latch, NATIVE_IO_STATS, Polled, SnapshotReader, Waiting,
     WorkerWaitState,
 };
 use crate::registration::NextOpen;
@@ -151,14 +152,21 @@ impl Bound {
             context: ClientContextPtr(context),
         };
         let mut read = 0;
-        let first = Load::with_bank(&root, &session, &[entry.name(0)], memory(context).1, || {})
-            .run(|span| {
+        let latch = Arc::new(Latch::default());
+        let wake = Arc::clone(&latch);
+        let first = Load::with_bank(&root, &session, &[entry.name(0)], memory(context).1, move || {
+            wake.wake_by_ref()
+        })
+        .run(
+            |span| {
                 if file.interrupted() {
                     vortex_bail!("DuckDB query interrupted")
                 }
                 read += span.len as usize;
                 file.fetch(span)
-            })?;
+            },
+            || latch.wait_for_bind(|| file.interrupted()),
+        )?;
         let weight = read.max(1);
         if let (Some(cache), Some((key, version))) = (cache, miss) {
             if file.fs.plan_revision(ObjectId(0), &key.2)?.as_ref() != Some(&version) {

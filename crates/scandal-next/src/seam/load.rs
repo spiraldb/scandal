@@ -29,7 +29,7 @@ pub fn load<T: Send + Sync + 'static>(
     session: &VortexSession,
     read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
 ) -> VortexResult<Arc<T>> {
-    Load::new(root, session, &[]).run(read)
+    Load::new(root, session, &[]).run(read, || unreachable!("private unlimited bank"))
 }
 
 /// A value on its way, with every cell that it needs.
@@ -281,9 +281,12 @@ impl<T: Send + Sync + 'static> Load<T> {
     }
 
     /// To the end on this thread, for a host that reads where it stands.
+    /// The host must latch the wake passed to with_bank, even when it
+    /// precedes wait. Returning an error from wait interrupts the bind.
     pub fn run(
         mut self,
         mut read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
+        mut wait: impl FnMut() -> VortexResult<()>,
     ) -> VortexResult<Arc<T>> {
         loop {
             if let Some(value) = self.step()? {
@@ -300,7 +303,7 @@ impl<T: Send + Sync + 'static> Load<T> {
                 }
             }
             if !progress {
-                vortex_bail!("binding needs memory held by another scan")
+                wait()?;
             }
         }
     }
