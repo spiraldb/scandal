@@ -48,7 +48,8 @@ pub enum Wanted {
     First(u64),
     /// Those that pass this as well, but the output may hold others too. The host cuts its own output,
     /// since a scan that counted rows which the host then throws away would end too early.
-    /// Aggregation ignores advice. Supply an exact bound in Query::filter.
+    /// An aggregate may skip groups by their keys. Advice cannot
+    /// remove individual contributions to a group or a scalar result.
     Candidates(Vec<Advice>),
 }
 

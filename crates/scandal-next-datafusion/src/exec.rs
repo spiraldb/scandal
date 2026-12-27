@@ -385,6 +385,19 @@ impl AggregateSource for NextExec {
     }
     fn reduced(&self, output: ScanEmit, properties: PlanProperties) -> Self {
         let mut next = self.fresh();
+        // Live expressions are bound to the old projection. Preserve
+        // their subscriptions when partial states replace that schema.
+        if matches!(output, ScanEmit::GroupBy(_))
+            && self.aggregate_rows.is_none()
+            && !self.dynamic.is_empty()
+        {
+            next.dynamic = self.dynamic.iter().filter_map(|expr| {
+                remap_physical_expr_to_table(expr, &self.projection, &self.table.0.schema)
+            }).collect();
+            next.projection = (0..self.table.0.schema.fields().len()).collect();
+        } else {
+            next.dynamic.clear();
+        }
         next.emit = output;
         next.schema = Arc::clone(properties.eq_properties.schema());
         next.properties = Arc::new(properties);
