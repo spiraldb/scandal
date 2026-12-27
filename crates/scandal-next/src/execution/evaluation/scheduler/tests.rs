@@ -96,8 +96,16 @@ fn one_poller_sleeps_for_joined_read_and_shares_its_failure() {
         read.complete(2, result);
         assert!(bells.load(Relaxed) > before);
         if fault.is_empty() {
-            assert!(matches!(step(),Ok(Progress::Output(b)) if b.rows.len()==4));
-            assert!(matches!(step(), Ok(Progress::Done)));
+            let mut rows = vec![];
+            loop {
+                match step().unwrap() {
+                    Progress::Output(b) => rows.extend(b.positions()),
+                    Progress::Done => break,
+                    _ => panic!("joined read already landed"),
+                }
+            }
+            rows.sort_unstable();
+            assert_eq!(rows, [0, 1, 2, 3]);
         } else {
             assert!(matches!(step(),Err(e) if e.to_string().contains(fault)));
             scan.cancel(vortex_err!("host abandoning after first failure"));
@@ -936,6 +944,9 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         vortex_expr::col("x"),
     );
     let advice = Advice::new(expr.bind(&root).unwrap()).unwrap();
+    // Leave more than a landed byte between pages so link fitting
+    // cannot join two bets into one read.
+    const STRIDE: u64 = 3;
     let pages = (0..8)
         .map(|i| {
             Arc::new(Plan::array(
@@ -943,7 +954,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
                 dtype.clone(),
                 Span {
                     object: 0,
-                    offset: 2 * i,
+                    offset: STRIDE * i,
                     len: 1,
                 },
                 move |_| Ok(PrimitiveArray::from_iter([i as i64]).into_array()),
@@ -983,7 +994,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         if let Some(page) = turn {
             let i = pending
                 .iter()
-                .position(|r: &scan::Read| r.span().offset == 2 * page)
+                .position(|r: &scan::Read| r.span().offset == STRIDE * page)
                 .unwrap();
             pending.remove(i).complete(
                 clock.fetch_add(1_000_000, Relaxed) + 1_000_000,
@@ -1001,7 +1012,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         pending.extend(reads(&scan));
         let mut actual = pending
             .iter()
-            .map(|r| r.span().offset / 2)
+            .map(|r| r.span().offset / STRIDE)
             .collect::<Vec<_>>();
         actual.sort_unstable();
         assert_eq!(actual, expected);
