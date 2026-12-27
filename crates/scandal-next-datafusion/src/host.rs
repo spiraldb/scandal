@@ -7,6 +7,8 @@ use crossbeam_queue::SegQueue;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryLimit;
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
 use scandal_next::scan::{
     Batch, Config, LinkEstimate, Progress, QueuedReader, Read, ReaderQueue, Scan, Worker,
@@ -42,7 +44,8 @@ pub(crate) struct Host {
     /// Partitions that exist now.
     partitions: AtomicUsize,
     delivered: AtomicBool,
-    is_done: AtomicBool,
+    before: Shared<BoxFuture<'static, VortexResult<()>>>,
+    after: Shared<BoxFuture<'static, VortexResult<()>>>,
 }
 
 /// The tasks that read for one execution, on the runtime of whoever asked for them.
@@ -88,11 +91,15 @@ impl Host {
         let id = Arc::as_ptr(pool).cast::<()>() as usize;
         config.bank = Some(scandal_next::scan::Memory::shared(id, config.memory));
         let scan = open(config)?;
-        // Every partition, including late starters, observes the same error.
-        if let Err(error) = files.validate() {
-            scan.cancel(error);
-        }
+        // Any partition must be able to finish a check, even if the
+        // partition that first polled it never gets another turn.
+        let validation = || {
+            let files = Arc::clone(&files);
+            async move { files.validate().await }.boxed().shared()
+        };
         Ok(Arc::new(Self {
+            before: validation(),
+            after: validation(),
             scan,
             slices: SegQueue::new(),
             files,
@@ -101,7 +108,6 @@ impl Host {
             readers,
             partitions: AtomicUsize::new(0),
             delivered: AtomicBool::new(false),
-            is_done: AtomicBool::new(false),
         }))
     }
 
@@ -262,6 +268,10 @@ impl Partition {
     /// The next batch, stepped on the thread that polls. It waits without blocking that thread.
     pub async fn next(&mut self) -> VortexResult<Option<Batch>> {
         let Self { worker, host } = self;
+        host.before
+            .clone()
+            .await
+            .inspect_err(|e| host.scan.cancel(e.clone()))?;
         let mut left = STEPS;
         loop {
             if left == 0 {
@@ -303,12 +313,9 @@ impl Partition {
                 left = 0;
             }
         }
-        if !host.is_done.load(SeqCst) {
-            host.files
-                .validate()
-                .inspect_err(|e| host.scan.cancel(e.clone()))?;
-            host.is_done.store(true, SeqCst);
-        }
+        // A completed scan can no longer record a failure. Keep the
+        // final validation result for partitions that arrive after it.
+        host.after.clone().await?;
         Ok(None)
     }
 
@@ -324,7 +331,7 @@ impl Drop for Partition {
         let is_last = host.partitions.fetch_sub(1, SeqCst) == 1;
         if std::thread::panicking() {
             host.scan.cancel(vortex_err!("another partition panicked"));
-        } else if is_last && host.delivered.load(SeqCst) && !host.is_done.load(SeqCst) {
+        } else if is_last && host.delivered.load(SeqCst) && host.after.peek().is_none() {
             host.scan.cancel(vortex_err!("every partition of this execution stopped before its end, and reset_state is needed for another"));
             while host.slices.pop().is_some() {}
         }

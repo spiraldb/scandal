@@ -372,7 +372,22 @@ impl Files {
     }
 
     /// Local files may change while they are open. A store says so itself with each read.
-    pub(crate) fn validate(&self) -> VortexResult<()> {
+    pub(crate) async fn validate(self: &Arc<Self>) -> VortexResult<()> {
+        if !self.files.iter().any(|entry| matches!(entry.location, Location::Path(_))) {
+            return Ok(());
+        }
+        loop {
+            let files = Arc::clone(self);
+            match tokio::task::spawn_blocking(move || files.check_local()).await {
+                Ok(result) => return result,
+                // A partition can move to another runtime after this one shuts down.
+                Err(e) if e.is_cancelled() => tokio::task::yield_now().await,
+                Err(e) => return Err(vortex_err!("{e}")),
+            }
+        }
+    }
+
+    fn check_local(&self) -> VortexResult<()> {
         for (opened, object, _) in self.files.iter().filter_map(|entry| entry.pinned.get()) {
             if let Place::Local(file) = &opened.place
                 && revision(&file.metadata()?)? != object.revision
@@ -424,4 +439,33 @@ fn a_partial_cache_hit_keeps_its_prefix_and_counts_one_read() {
     let result = files.finish(span, bytes, 2).unwrap();
     assert_eq!(result.as_slice(), b"ab34");
     assert_eq!(files.io(), (1, 4));
+}
+
+#[cfg(test)]
+#[test]
+fn local_validation_waits_for_the_blocking_pool() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("open.parquet");
+        std::fs::write(&path, [1]).unwrap();
+        let files = Files::open(vec![Location::Path(path.clone())]).await.unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let busy = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap()
+        });
+        ready.await.unwrap();
+        let check = files.validate();
+        tokio::pin!(check);
+        assert!(futures::poll!(&mut check).is_pending());
+        std::fs::write(path, [1, 2]).unwrap();
+        release.send(()).unwrap();
+        busy.await.unwrap();
+        assert!(check.await.unwrap_err().to_string().contains("open.parquet"));
+    });
 }

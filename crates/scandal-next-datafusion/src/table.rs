@@ -193,7 +193,7 @@ impl TableProvider for NextTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.0.files.validate().map_err(to_df)?;
+        self.0.files.validate().await.map_err(to_df)?;
         let translated: Vec<_> = filters
             .iter()
             .map(|filter| self.translate(filter))
