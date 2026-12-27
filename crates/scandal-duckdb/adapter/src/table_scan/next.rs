@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One DuckDB pipeline task owns a worker across callbacks, including blocked returns.
 
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 #[cfg(feature = "_test-harness")]
@@ -33,10 +31,10 @@ use vortex::session::VortexSession;
 
 use super::readers::{AsyncPool, Bells, Readers, Reading};
 use super::statistics::Summary;
-use super::{Engine, FooterVersion, ReaderScan, is_remote_path};
+use super::{Engine, ReaderScan};
 use crate::duckdb::{DataChunkRef, TableInitInput};
 use crate::native_io::{
-    ClientContextPtr, DuckDbFileSystem, IoWait, Latch, NATIVE_IO_STATS, Polled, SnapshotReader, Waiting,
+    ClientContextPtr, DuckDbFileSystem, IoWait, Latch, NATIVE_IO_STATS, Polled, Snapshot, Waiting,
     WorkerWaitState,
 };
 use crate::registration::NextOpen;
@@ -47,30 +45,7 @@ use crate::{BindInput, cpp};
 // Object numbers are embedded in every span. Do not transplant a plan
 // into a different position in the object list.
 type PlanKey = (u64, u32, String, Vec<String>);
-type Revision = (FooterVersion, Option<(i64, i64)>);
-pub(crate) struct PlanCache(S3FifoCache<PlanKey, (Revision, Arc<Plan>)>);
-
-impl DuckDbFileSystem {
-    // Local requires a handle already opened and authorized by DuckDB on
-    // LocalFileSystem. Its Stats omits change time. Only use the path's
-    // change time when it still names that same device and inode.
-    fn plan_revision(&self, id: ObjectId, path: &str) -> VortexResult<Option<Revision>> {
-        let Some(version) = self.current_version(id, is_remote_path(path))? else {
-            return Ok(None);
-        };
-        #[cfg(unix)]
-        if let FooterVersion::Local(file) = &version {
-            let Ok(meta) = std::fs::metadata(path) else {
-                return Ok(None);
-            };
-            if (meta.dev(), meta.ino()) != (file.dev, file.ino) {
-                return Ok(None);
-            }
-            return Ok(Some((version, Some((meta.ctime(), meta.ctime_nsec())))));
-        }
-        Ok(Some((version, None)))
-    }
-}
+pub(crate) struct PlanCache(S3FifoCache<PlanKey, (Snapshot, Arc<Plan>)>);
 
 impl Default for PlanCache {
     fn default() -> Self {
@@ -112,21 +87,6 @@ impl Bound {
         let fs = unsafe { DuckDbFileSystem::new(context, session.clone()) };
         let current = super::files::Query::current(context);
         let path = &input.paths[0];
-        let len = fs.open_file(ObjectId(0), path)?;
-        let mut miss = None;
-        let mut hit = None;
-        if let (Some(cache), Some(query)) = (cache, current)
-            && let Some(version) = fs.plan_revision(ObjectId(0), path)?
-        {
-            let key = (query.connection, 0, path.clone(), input.args.to_vec());
-            if let Some((prior, plan)) = cache.0.get(&key)
-                && prior == version
-            {
-                hit = Some(Cell::ready(plan));
-            } else {
-                miss = Some((key, version));
-            }
-        }
         let files = Arc::new(Files {
             entries: input.paths.iter().map(|path| Entry {
                 identity: super::files::file_spec(path).identity,
@@ -137,13 +97,30 @@ impl Bound {
             args: input.args.to_vec(),
             remote: input.remote,
         });
+        let entry = &files.entries[0];
+        let snapshot = fs.open_snapshot(ObjectId(0), &entry.identity)?;
+        let mut miss = None;
+        let mut hit = None;
+        if let (Some(cache), Some(query)) = (cache, current)
+            && snapshot.cacheable()
+        {
+            let key = (query.connection, 0, path.clone(), input.args.to_vec());
+            if let Some((prior, plan)) = cache.0.get(&key)
+                && prior == snapshot
+            {
+                hit = Some(Cell::ready(plan));
+                #[cfg(feature = "_test-harness")]
+                if let Some(edit) = crate::native_io::AFTER_PLAN_HIT.take() {
+                    edit(path);
+                }
+            } else {
+                miss = Some((key, snapshot.clone()));
+            }
+        }
         let root = match hit {
             Some(ready) => ready,
-            None => files.footer(&fs, 0, len)?,
+            None => files.footer(&fs, 0, snapshot.len())?,
         };
-        let entry = &files.entries[0];
-        let snapshot = fs.snapshot(ObjectId(0), &entry.identity)?
-            .ok_or_else(|| vortex_err!("need a local file handle or a versioned object: {path}"))?;
         assert!(entry.pinned.set(Ok((snapshot, root.clone()))).is_ok());
         let file = File {
             files: Arc::clone(&files),
@@ -165,13 +142,13 @@ impl Bound {
         let wait = || latch.wait_for_bind(|| file.interrupted());
         let first = if let (Some(cache), Some((key, version))) = (cache, miss) {
             load.run_cached(read, wait, |plan, weight| {
-                if file.fs.plan_revision(ObjectId(0), &key.2)?.as_ref() != Some(&version) {
-                    vortex_bail!("file changed while reading its footer: {}", key.2)
-                }
+                version.validate(&file.context, path)?;
                 Ok(cache.0.insert(key, (version, Arc::clone(plan)), weight, CacheTier::Data))
             })?
         } else {
-            load.run(read, wait)?
+            let first = load.run(read, wait)?;
+            entry.validate(&file.context)?;
+            first
         };
         let estimated_rows = first.rows().saturating_mul(input.paths.len() as u64);
         let directory = Arc::clone(&files);
@@ -201,6 +178,10 @@ impl Bound {
         limit: Option<u64>,
     ) -> VortexResult<Engine> {
         let bind = input.bind_data();
+        #[cfg(feature = "_test-harness")]
+        if let Some(edit) = crate::native_io::BEFORE_SCAN.take() {
+            edit(&self.files.entries[0].identity.location);
+        }
         let (filter, advisory, emit, row_number) = bind_output(input, true, output, &[])?;
         let rows = if let Some(range) = bind.aggregate_rows() {
             if !self.plan.is_dense() || filter.filter.is_some() {
@@ -231,6 +212,7 @@ impl Bound {
         if let Some(query) = self.query {
             query.validate(context)?;
         }
+        self.files.validate(&ClientContextPtr(context))?;
         let query = Query {
             rows,
             emit,
@@ -255,6 +237,8 @@ impl Bound {
                 }
                 merger.merge(&partial, &mut ctx)?;
                 return Ok(Engine::Metadata(Metadata {
+                    files: Arc::clone(&self.files),
+                    context: ClientContextPtr(context),
                     columns: bind.aggregates().to_vec(),
                     values: Mutex::new(Some(merger.finish()?)),
                 }));
@@ -317,10 +301,18 @@ struct Files {
 
 struct Entry {
     identity: ObjectIdentity,
-    pinned: OnceLock<VortexResult<(SnapshotReader, Cell<Arc<Plan>>)>>,
+    pinned: OnceLock<VortexResult<(Snapshot, Cell<Arc<Plan>>)>>,
 }
 
 impl Entry {
+    fn validate(&self, context: &ClientContextPtr) -> VortexResult<()> {
+        if let Some(result) = self.pinned.get() {
+            let (snapshot, _) = result.as_ref().map_err(Clone::clone)?;
+            snapshot.validate(context, &self.identity.location)?;
+        }
+        Ok(())
+    }
+
     fn name(&self, index: usize) -> Object {
         Object {
             name: self.identity.location.as_bytes().to_vec(),
@@ -341,11 +333,9 @@ impl Files {
         (self.open)(input, index, len, &|sidecar| fs.sidecar_size(sidecar))
     }
 
-    fn validate(&self) -> VortexResult<()> {
+    fn validate(&self, context: &ClientContextPtr) -> VortexResult<()> {
         for entry in &self.entries {
-            if let Some(Ok((snapshot, _))) = entry.pinned.get() {
-                snapshot.validate()?;
-            }
+            entry.validate(context)?;
         }
         Ok(())
     }
@@ -406,8 +396,9 @@ impl File {
         };
         let id = ObjectId(span.object);
         let (snapshot, _) = entry.pinned.get_or_init(|| {
-            let (len, snapshot) = self.fs.open_snapshot(id, &entry.identity)?;
-            Ok((snapshot, self.files.footer(&self.fs, span.object, len)?))
+            let snapshot = self.fs.open_snapshot(id, &entry.identity)?;
+            let footer = self.files.footer(&self.fs, span.object, snapshot.len())?;
+            Ok((snapshot, footer))
         }).as_ref().map_err(Clone::clone)?;
         if span.len == 0 {
             return Ok(ByteBuffer::empty());
@@ -419,6 +410,8 @@ impl File {
 }
 
 pub(super) struct Metadata {
+    files: Arc<Files>,
+    context: ClientContextPtr,
     columns: Vec<ColumnAggregate>,
     values: Mutex<Option<Vec<vortex::scalar::Scalar>>>,
 }
@@ -428,6 +421,7 @@ impl Metadata {
         let Some(values) = self.values.lock().take() else {
             return Ok(ReaderScan::Finished);
         };
+        self.files.validate(&self.context)?;
         write_aggregates(&self.columns, values, chunk)?;
         Ok(ReaderScan::HaveMoreOutput)
     }
@@ -619,12 +613,22 @@ impl Host {
                 Err(error) => return Polled::Ready(Some(Err(error))),
                 Ok(Progress::Done) => {
                     let result = self.validated.get_or_init(|| {
-                        file.files.validate()
+                        file.files.validate(&file.context)
                             .inspect_err(|e| scan.cancel(e.clone()))
                     });
                     return Polled::Ready(result.as_ref().err().cloned().map(Err));
                 }
                 Ok(Progress::Output(batch)) => {
+                    // A LIMIT can stop the pipeline without asking for Done.
+                    let index = if file.files.entries.len() == 1 {
+                        0
+                    } else {
+                        (batch.start / Directory::STRIDE) as usize
+                    };
+                    if let Err(e) = file.files.entries[index].validate(&file.context) {
+                        scan.cancel(e.clone());
+                        return Polled::Ready(Some(Err(e)));
+                    }
                     if cfg!(any(test, feature = "_test-harness")) {
                         NATIVE_IO_STATS
                             .next_bytes

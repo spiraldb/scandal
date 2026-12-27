@@ -33,9 +33,6 @@ vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
 vortex-session = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = "1"
-
 [dev-dependencies]
 datafusion-physical-expr-common = { workspace = true }
 libc = "0.2"

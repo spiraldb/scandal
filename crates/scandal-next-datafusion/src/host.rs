@@ -128,28 +128,6 @@ impl Host {
         }
     }
 
-    /// Spend this turn on a local read. Only a cache miss goes to a blocking task.
-    #[cfg(target_os = "linux")]
-    fn local_read(self: &Arc<Self>, read: Read) {
-        let span = match read.span_in(&self.files.objects) {
-            Ok(span) => span,
-            Err(e) => {
-                read.complete(now(), Err(e));
-                return;
-            }
-        };
-        let (bytes, done) = self.files.cached(span);
-        if done == bytes.len() {
-            read.complete(now(), Ok(bytes.freeze()));
-        } else {
-            let reader = Reader::new(self, read);
-            self.readers.tasks.lock().spawn_blocking(move || {
-                let bytes = reader.files().finish(span, bytes, done);
-                reader.complete(bytes);
-            });
-        }
-    }
-
     /// One batch after each step and completion, including the last step before waiting.
     fn keep_reading(self: &Arc<Self>) -> VortexResult<()> {
         let batch = self.readers.queue.fill(&self.scan);
@@ -204,7 +182,7 @@ impl Host {
 }
 
 /// Drop order matters on cancellation. Return the queued call or the read (including a
-/// partial local read) before waking a partition that can schedule its replacement.
+/// local read) before waking a partition that can schedule its replacement.
 struct Reader<T> {
     work: T,
     guard: OnCancel,
@@ -289,19 +267,6 @@ impl Partition {
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
             let done = worker.step(now)?;
-            #[cfg(target_os = "linux")]
-            // Only a single local file is guaranteed open. A directory
-            // reader must be ready to open a file when it takes a read.
-            if left > 0
-                && host.local
-                && host.files.len() == 1
-                && matches!(done, Progress::Continue | Progress::Idle)
-                && host.scan.more_reads() > 0
-                && let Some(read) = host.scan.next_read(now())
-            {
-                left -= 1;
-                host.local_read(read);
-            }
             host.keep_reading()?;
             match done {
                 Progress::Output(batch) => {
