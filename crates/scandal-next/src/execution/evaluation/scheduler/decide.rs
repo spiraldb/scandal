@@ -184,12 +184,16 @@ impl File {
                     if wanted.len() == under.len() || !array.dtype().is_primitive() {
                         continue;
                     }
-                    let mask = under.subset_positional_mask(&wanted).to_bit_buffer();
-                    let indices = PrimitiveArray::from_iter(mask.set_indices().map(|i| i as u64));
-                    let dense = array
-                        .take(indices.into_array())?
-                        .execute::<Canonical>(&mut d.program.ctx.clone())?
-                        .into_array();
+                    let mask = under.subset_positional_mask(&wanted);
+                    // A contiguous filter can be a view pinning the entire page.
+                    // Gather that run explicitly. Otherwise pass the bitmap through.
+                    let compact = match (mask.first(), mask.last()) {
+                        (Some(a), Some(b)) if b - a + 1 == mask.true_count() => {
+                            array.take(PrimitiveArray::from_iter(a as u64..=b as u64).into_array())?
+                        }
+                        _ => array.filter(mask)?,
+                    };
+                    let dense = compact.execute::<Canonical>(&mut d.program.ctx.clone())?.into_array();
                     let Some((_, credit)) =
                         memory::retain(d.memory.empty(), &dense, held, &[], |_| None)
                     else {

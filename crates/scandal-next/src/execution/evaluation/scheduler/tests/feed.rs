@@ -417,17 +417,19 @@ fn a_group_can_only_recheck_advice_on_its_keys() {
 
 #[test]
 fn a_wide_test_page_can_feed_independent_output_pages() {
-    for (workers, strip, page, batch, n, ordered, wanted, pieces, lengths) in [
-        (4, 128, 8, 8, 32, false, Wanted::All, 4, vec![8; 4]),
-        (2, 128, 8, 8, 64, false, Wanted::All, 2, vec![8; 8]),
-        (1, 128, 8, 8, 64, true, Wanted::First(19), 1, vec![8, 8, 3]),
-        (128, 128, 1, 8, 9, false, Wanted::All, 2, vec![8, 1]),
-        (8, 16, 2, 8, 128, false, Wanted::All, 8, vec![8; 16]),
-        (8, 72, 9, 9, 72, false, Wanted::All, 8, vec![9; 8]),
-        (128, 128, 1, 8, 16384, false, Wanted::All, 128, vec![8; 2048]),
+    for (workers, strip, page, batch, live, ordered, wanted, pieces, lengths) in [
+        (4, 32, 8, 8, 2..32, false, Wanted::All, 4, vec![6, 8, 8, 8]),
+        (8, 64, 8, usize::MAX, 0..64, false, Wanted::All, 8, vec![8; 8]),
+        (4, 128, 8, 8, 0..32, false, Wanted::All, 4, vec![8; 4]),
+        (2, 128, 8, 8, 0..64, false, Wanted::All, 2, vec![8; 8]),
+        (1, 128, 8, 8, 0..64, true, Wanted::First(19), 1, vec![8, 8, 3]),
+        (128, 128, 1, 8, 0..9, false, Wanted::All, 2, vec![8, 1]),
+        (8, 16, 2, 8, 0..128, false, Wanted::All, 8, vec![8; 16]),
+        (8, 72, 9, 9, 0..72, false, Wanted::All, 8, vec![9; 8]),
+        (128, 128, 1, 8, 0..16384, false, Wanted::All, 128, vec![8; 2048]),
     ] {
         PIECES.set(0);
-        let total = u64::max(n, strip);
+        let total = u64::max(live.end, strip);
         let col = |step, offset| {
             let ends = (step..=total).step_by(step as usize).collect::<Vec<_>>();
             ints(0..total as i64, &ends, offset)
@@ -444,7 +446,11 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
         }
         let fields = (1..columns.len()).map(|i| FieldOrdinal(i).into()).collect();
         let plan = table(columns);
-        let filter = vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(n as i64));
+        let filter = if live.start > 0 {
+            vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit(live.start as i64 - 1))
+        } else {
+            vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(live.end as i64))
+        };
         let query = Query {
             rows: None,
             ordered,
@@ -467,10 +473,7 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
         loop {
             match worker.step(|| 1).unwrap() {
                 Progress::Continue => (),
-                Progress::Output(batch) => {
-                    let positions = batch.positions();
-                    out.push(positions);
-                }
+                Progress::Output(batch) => out.push(batch.positions()),
                 Progress::Done => break,
                 Progress::Idle => {
                     let read = scan.next_read(1).unwrap();
@@ -486,9 +489,12 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
         assert_eq!(out.iter().map(Vec::len).collect::<Vec<_>>(), lengths);
         assert_eq!(
             out.into_iter().flatten().collect::<Vec<_>>(),
-            (0..lengths.iter().sum::<usize>() as u64).collect::<Vec<_>>()
+            live.clone().take(lengths.iter().sum()).collect::<Vec<_>>()
         );
-        if page == batch as u64 {
+        if live.start > 0 {
+            assert_eq!(scan.stats().pages_decoded, 5);
+        }
+        if page == batch as u64 || batch == usize::MAX {
             assert_eq!(scan.stats().column_work[0][5], 0);
         }
     }
