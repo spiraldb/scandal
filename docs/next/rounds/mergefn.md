@@ -58,3 +58,66 @@ Parquet C32 sampled with a process CPU timer on the trial binary had
 equivalent. Page decompression accounted for 3.8%. The two widened
 columns occupy 1.60 GB across 99,997,497 rows. The trial's measured
 scan gap was 0.14 s, much smaller than the earlier study's 0.91 s.
+
+## Final comparisons
+
+A separate three-way rotation with the full rewrite. Same units and
+answer checks as above. The extra chunk exporter avoids two full-width
+temporary columns. In isolation it took Parquet scan CPU from 2.80 to
+2.63 s (three alternating pairs, wall 3.46 to 3.40 s). Checked updates
+remain for arbitrary calls. On bounded input the optimizer can remove
+the overflow checks from constant-count scatter.
+
+| Case | Wall | CPU | RSS | Scan | Projections | Hash | Top N |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| parquet-c32 base | 4.687 | 36.861 | 9.211 | 3.284 | 1.253 | 30.885 | 1.046 |
+| parquet-c32 final | 3.584 | 27.061 | 6.827 | 2.718 | 0.029 | 22.909 | 1.119 |
+| parquet-c32 native | 3.41 | 26.23 | 7.121 | 3.012 | 0.016 | 22.232 | 1.044 |
+| parquet-region base | 0.59 | 4.599 | 0.23 | 3.881 | 0.118 | 0.589 | 0 |
+| parquet-region final | 0.474 | 3.694 | 0.213 | 3.138 | 0.005 | 0.542 | 0 |
+| parquet-region native | 0.399 | 3.026 | 0.28 | 1.451 | 0.008 | 1.551 | 0 |
+| vortex-c32 base | 4.69 | 36.394 | 9.549 | 3.475 | 1.211 | 30.249 | 1.049 |
+| vortex-c32 final | 3.351 | 25.796 | 7.058 | 2.884 | 0.029 | 21.709 | 1.027 |
+| vortex-c32 native | 3.361 | 25.605 | 6.802 | 2.145 | 0.016 | 22.731 | 1.015 |
+| vortex-region base | 0.38 | 2.905 | 0.389 | 2.656 | 0.026 | 0.227 | 0 |
+| vortex-region final | 0.362 | 2.771 | 0.361 | 2.561 | 0.002 | 0.211 | 0 |
+| vortex-region native | 0.287 | 2.01 | 0.168 | 1.099 | 0.008 | 1.05 | 0 |
+
+The final 512 MB run used 233,832,448 bytes of temporary space and
+returned 6,000,000 groups, 1,200,000 all-NULL, zero mismatches.
+The RegionID input had 9,040 distinct groups. The scan returned millions
+of partials across batches, so a 1,000-fold reduction at the scan
+boundary was not demonstrated.
+
+Five fresh alternating Parquet C32 pairs after the 5.1% wall miss
+gave 3.350 s final against 3.422 native, 26.220 vs 26.222 CPU seconds
+and 6.835 vs 7.069 GiB peak RSS. Scan CPU was 2.714 vs 2.855 s.
+The difference did not persist.
+
+Adding ResolutionWidth or OS to RegionID bracketed a 1,000-fold
+input-to-result reduction (188,182 or 63,467 groups). All rows matched
+across three rotations. The rewrite beat base but native still won,
+particularly on scan CPU. Same units and column order as above.
+
+| Case | Wall | CPU | RSS | Scan | Projections | Hash | Top N |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| parquet-width base | 0.848 | 6.564 | 0.436 | 4.931 | 0.159 | 1.475 | 0 |
+| parquet-width final | 0.697 | 5.375 | 0.42 | 4.143 | 0.007 | 1.231 | 0 |
+| parquet-width native | 0.56 | 4.201 | 0.492 | 1.895 | 0.01 | 2.268 | 0 |
+| parquet-os base | 1.057 | 6.895 | 0.292 | 6.501 | 0.22 | 1.497 | 0 |
+| parquet-os final | 0.855 | 5.847 | 0.288 | 5.353 | 0.009 | 1.304 | 0 |
+| parquet-os native | 0.673 | 5.009 | 0.359 | 2.329 | 0.014 | 2.671 | 0 |
+| vortex-width base | 0.762 | 5.789 | 0.635 | 4.395 | 0.145 | 1.219 | 0 |
+| vortex-width final | 0.738 | 5.649 | 0.624 | 4.482 | 0.006 | 1.128 | 0 |
+| vortex-width native | 0.52 | 3.821 | 0.347 | 1.469 | 0.012 | 2.434 | 0 |
+| vortex-os base | 1.01 | 6.712 | 0.537 | 6.167 | 0.193 | 1.293 | 0 |
+| vortex-os final | 0.968 | 6.503 | 0.527 | 6.171 | 0.008 | 1.233 | 0 |
+| vortex-os native | 0.608 | 4.182 | 0.241 | 1.885 | 0.018 | 2.762 | 0 |
+
+All 56 query-format hashes per host matched the stored results.
+Eight DuckDB and six DataFusion cases triggered extra pairs. Three
+DuckDB wall deltas above 5% after three pairs cleared on five fresh
+pairs. Base to final medians in ms were 111 to 103 for Parquet C40,
+115 to 114 for Parquet T18 (profiled), and 1,633 to 1,581 for Vortex
+C13. C13 CPU still rose 4.3%. These checks do not establish parity on
+every input or exercise every aggregate overload under spill.
