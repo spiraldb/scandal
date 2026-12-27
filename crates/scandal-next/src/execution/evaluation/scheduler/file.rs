@@ -6,7 +6,7 @@ pub(super) mod memory;
 use crate::ledger::Kind;
 use crate::plan::AnyCell;
 use pages::Arrived;
-use vortex_array::{IntoArray, arrays::{PrimitiveArray, RunEnd}};
+use vortex_array::{IntoArray, arrays::{DictArray, PrimitiveArray, RunEnd, dict::DictArraySlotsExt}};
 #[path = "advice.rs"]
 mod advice;
 #[path = "decide.rs"]
@@ -631,10 +631,17 @@ impl File {
                             && col < self.known.len()
                             && (n > program.batch || self.retained[col][i].load(Relaxed) > 1)
                         {
-                            *array = if array.dtype().is_int() {
+                            *array = if array.dtype().is_int()
+                                && matches!(program.query.aggregate(), Some(Output::Aggregate { keys, .. }) if !keys.is_empty())
+                            {
                                 array.clone().execute::<PrimitiveArray>(&mut program.ctx.clone())?.into_array()
                             } else {
-                                runs.into_owned().to_dict(&mut program.ctx.clone())?.into_array()
+                                // Projection expressions can share their evaluation over
+                                // the values child. Expand only its index, once.
+                                let mut ctx = program.ctx.clone();
+                                let dict = runs.into_owned().to_dict(&mut ctx)?;
+                                let codes = dict.codes().clone().execute::<PrimitiveArray>(&mut ctx)?;
+                                DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array()
                             };
                         }
                         let Some((made, buffers)) =
