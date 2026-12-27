@@ -165,3 +165,25 @@ alone runs to u32 length (D/io.rs:103–132, K:123–135, J69–70). One stretch
 straggler test (T10–12,72–74). Measure refill delay directly. **S · R9–10.** Allow speculative bytes
 only against imminent starvation when exposed wait saved beats expected waste. Decode output on
 coverage. Split only for net critical path savings including export and merge (J48,70, T13–18,65–68).
+
+### All twelve assumptions (T20–29). Need means the decision survives, patch means its cause should go.
+
+|Row|Verdict and replacement|
+|---|---|
+|4|S · Need feedback, including at one seat (N10,67). Retain doubling/halving as a probe, grow for useful work, shrink on demonstrated waste. The configured-seat floor and growth even on head success patch missing idle demand (D/mod.rs:119–121,271–274, D/reduce.rs:145–151). Keep the idle exception, no reset on every bound (J39–42, duel-log.md beside J:62–70).|
+|10|S · Patch. One empty sample vetoes a whole offer indefinitely (D/decide.rs:25–34, ledger.rs:226–231,250–258). Default to waiting, then price waste per input. Fix seed 50's shared block lifetime separately (T13–15, R95–98).|
+|18|S · Need a first split. Seats when short of work is a guess sensitive to the first wave (R90–101, N59–66). Replace fastest-ever group rate and time until repoll, which includes host pauses, with recent work and merge cost (ledger.rs:259–262, D/reduce.rs:7–24, D/mod.rs:288–295). P-T1 still hands over 620 vs 196 partial rows (T65–66).|
+|19|S · Need an export bound. 64 Ki rows floors the slice cap after evaluation (policy.rs:24, H:119, F/exec.rs:211–216, D/reduce.rs:70–80). Use host batch and measured conversion cost within credit. Whole stretches raised peak (N25).|
+|24|S · Need a first suffix with retry. Learn from footer lengths. Why does 64 KiB also limit legal trailer width (plan/inputs.rs:25–29, plan.rs:49–56, `crates/scandal-next-format/src/routes.rs`:143–168)? Separate the format minimum.|
+|27|L · Host optimizer prior only. Rounded-up fifth for filtered single files, unknown for directories. No join evidence (F/stats.rs:15–26, R102–103).|
+|28|S · Patch. Marginal product times address distance prices even 2^40 directory holes (D/mod.rs:204–211, plan.rs:698–714). Use conditional joint observations over real rows, unknown files cost speculative slots. Raw passed-so-far also lost (N34). Only rank ends a prefix (D/mod.rs:254–265, D/tests/feed.rs:48–82).|
+|29|S · Need exploration. Half in one pseudo-row fades (ledger.rs:226–231, R102–103). Fix sample identity first. Exact tests always publish generation zero, maps use a live generation even when it changed during the read (P/planning.rs:56–61, D/evidence.rs:158–165,198–205,228–230). Carry the evaluated version.|
+|34|S · Patch. One partition for every winner set also starts cold demand at one even across files (F/exec/topk.rs:81–93, D/mod.rs:221–235). Let distinct winning pages feed the normal host limit.|
+|35|S · Patch. Generate addresses for selected rows inside reduction using the same runs as H:186–192. Fixed 64 Ki leaves can touch 655,360 rows for ten positions (F/exec/reduce.rs:76–109, R107–108).|
+|45|L · Inline two affects allocation only (plan.rs:282, N51).|
+|46|S · Patch. Keep a dependency per relevant column. Drop first hint ID, ignored at release, all usable hints apply (D/mod.rs:116–118, D/decide.rs:81,102–126, D/file.rs:369–375, D/advice.rs:57–70).|
+
+**S · Also T30–31.** Require host capacities explicitly. Defaults 33/42/48 are 1 GiB/8/1 (H:121–136).
+DataFusion gives an unlimited cursor usize::MAX despite host-io.md:32–33 (F/host.rs:62–69). DuckDB's
+quarter per scan is an estimate (U/next.rs:296–315). L · Keep 36 with host fairness, eight steps for
+one, yielding each loop with several cursor partitions (F/host.rs:22,181–196,208–212).
