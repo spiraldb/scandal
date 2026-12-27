@@ -146,6 +146,9 @@ struct MergePartial {
         });
     }
 
+    // After binding, the optimizer can prove that the total count or
+    // absolute sum fits for every prefix. Direct SQL calls stay checked.
+    template <bool Bounded>
     static void Update(Vector inputs[], AggregateInputData &, idx_t, Vector &states, idx_t count) {
         auto &counts = inputs[Mean];
         if (counts.GetVectorType() == VectorType::CONSTANT_VECTOR &&
@@ -154,12 +157,20 @@ struct MergePartial {
             if (!n) return;
             auto ptr = FlatVector::GetData<State *>(states);
             if constexpr (!Mean) {
-                for (idx_t i = 0; i < count; ++i) Add(*ptr[i], n, 0);
+                for (idx_t i = 0; i < count; ++i) {
+                    if constexpr (Bounded) *ptr[i] += n;
+                    else Add(*ptr[i], n, 0);
+                }
                 return;
             } else if (inputs[0].GetVectorType() == VectorType::FLAT_VECTOR &&
                        !FlatVector::Validity(inputs[0]).CanHaveNull()) {
                 auto sums = FlatVector::GetData<T>(inputs[0]);
-                for (idx_t i = 0; i < count; ++i) Add(*ptr[i], n, sums[i]);
+                for (idx_t i = 0; i < count; ++i) {
+                    if constexpr (Bounded) {
+                        ptr[i]->count += n;
+                        ptr[i]->sum += sums[i];
+                    } else Add(*ptr[i], n, sums[i]);
+                }
                 return;
             }
         }
@@ -187,7 +198,7 @@ struct MergePartial {
         args.push_back(LogicalType::UBIGINT);
         A fn(Identifier(Mean ? "scandal_merge_avg" : "scandal_merge_count"), args,
              Mean ? LogicalType::DOUBLE : LogicalType::BIGINT,
-             A::StateSize<State>, A::StateInitialize<State, MergePartial>, Update,
+             A::StateSize<State>, A::StateInitialize<State, MergePartial>, Update<false>,
              A::StateCombine<State, MergePartial>, A::StateFinalize<State, Result, MergePartial>,
              FunctionNullHandling::SPECIAL_HANDLING, Cluster);
         if (type.id() == LogicalTypeId::DECIMAL) {
@@ -252,6 +263,7 @@ struct PlannedAgg {
     string merge;
     idx_t slot;
     bool distinct;
+    bool bounded = false;
 };
 
 idx_t FindOrAddKey(vector<unique_ptr<Expression>> &keys, unique_ptr<Expression> candidate) {
@@ -324,6 +336,8 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     const bool scalar = keys.empty() && !distinct;
     auto bound = !scalar && get->function.cardinality
                      ? get->function.cardinality(context, get->bind_data.get()) : nullptr;
+    const bool count_fits = bound && bound->has_max_cardinality &&
+                            bound->max_cardinality <= NumericLimits<int64_t>::Maximum();
     auto add = [&](const char *kind, unique_ptr<Expression> arg, LogicalType type) {
         measure_kinds.push_back(kind);
         measure_exprs.push_back(std::move(arg));
@@ -337,7 +351,7 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         const bool star = name == "count_star" && !a.IsDistinct() && a.GetChildren().empty();
         if (star && !a.GetFilter()) {
             add("count_star", nullptr, scalar ? result : LogicalType::UBIGINT);
-            planned.push_back({"scandal_merge_count", slot, false});
+            planned.push_back({"scandal_merge_count", slot, false, count_fits});
             continue;
         }
         if (!star && a.GetChildren().size() != 1) return false;
@@ -359,7 +373,7 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             planned.push_back({"count", FindOrAddKey(keys, std::move(child)), true});
         } else if (star || name == "count") {
             add("count", std::move(child), scalar ? result : LogicalType::UBIGINT);
-            planned.push_back({"scandal_merge_count", slot, false});
+            planned.push_back({"scandal_merge_count", slot, false, count_fits});
         } else if (name == "min" || name == "max") {
             auto kind = name == "min" ? "min" : "max";
             add(kind, std::move(child), input_type);
@@ -369,7 +383,7 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             if (!mean && name != "sum" && name != "sum_no_overflow") return false;
             auto type = PartialSumFieldType(input_type);
             const char *kind = "sum";
-            const char *merge = "sum";
+            bool sum_fits = false;
             if (input_type.id() == LogicalTypeId::DECIMAL) {
                 kind = "decimal_sum";
                 type = LogicalType::DECIMAL(38, DecimalType::GetScale(input_type));
@@ -382,12 +396,12 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
             } else if (type == LogicalType::BIGINT && bound && bound->has_max_cardinality) {
                 // Include the most negative signed input in every prefix bound.
                 const auto magnitude = uint64_t(1) << (GetTypeIdSize(input_type.InternalType()) * 8 - 1);
-                if (bound->max_cardinality <= uint64_t(NumericLimits<int64_t>::Maximum()) / magnitude)
-                    merge = "sum_no_overflow";
+                sum_fits = bound->max_cardinality <= uint64_t(NumericLimits<int64_t>::Maximum()) / magnitude;
             }
             add(scalar && mean ? "mean" : kind, std::move(child), scalar ? result : type);
             if (mean && !scalar) add("count", measure_exprs[slot]->Copy(), LogicalType::UBIGINT);
-            planned.push_back({mean ? "scandal_merge_avg" : merge, slot, false});
+            const auto merge = mean ? "scandal_merge_avg" : sum_fits ? "sum_no_overflow" : "sum";
+            planned.push_back({merge, slot, false, sum_fits});
         }
     }
     if (!grouped_aggregate_pushdown(*get, keys, measure_kinds, measure_exprs, input.start, input.end, input.predicates)) {
@@ -465,6 +479,10 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
                                      p.distinct ? AggregateType::DISTINCT : AggregateType::NON_DISTINCT);
         if (!merged || merged->GetReturnType() != agg.expressions[new_agg_exprs.size()]->GetReturnType())
             throw InternalException("Invalid grouped merge for %s", p.merge);
+        if (p.bounded && p.merge == "scandal_merge_count")
+            merged->FunctionMutable().SetStateUpdateCallback(MergePartial<false>::Update<true>);
+        if (p.bounded && p.merge == "scandal_merge_avg")
+            merged->FunctionMutable().SetStateUpdateCallback(MergePartial<true>::Update<true>);
         new_agg_exprs.push_back(std::move(merged));
     }
     agg.expressions = std::move(new_agg_exprs);
