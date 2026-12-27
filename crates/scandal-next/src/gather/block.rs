@@ -86,10 +86,13 @@ impl Block {
         let _lookup = g.storage(work.args.len() * size_of::<(&Address, &Arc<Input>)>());
         let args: FxHashMap<_, _> = work.args.iter().map(|(a, s)| (a, s)).collect();
         let read = |a: &_| args.get(a)?.get().cloned().map(|result| result.map(|b| b.0));
-        let at = Arrived::new(&read, &g.ctx, &work.scope);
+        let bill = |n| g.storage(n);
+        let mut at = Arrived::new(&read, &g.ctx, &work.scope);
+        at.storage = Some(&bill);
         let result = work.decode(g, &at);
         let missing = at.missing.take();
         work.cells.extend(at.cells.take());
+        drop(at);
         match result {
             Ok(Some((array, selected))) => return work.scatter(g, array, &selected),
             Err(e) => {

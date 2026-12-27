@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan::{Children, ColumnPlan};
+use crate::plan::{Cell, Children, ColumnPlan, Step};
 use std::sync::atomic::AtomicUsize;
 use vortex_array::arrays::{PrimitiveArray, StructArray, struct_::StructArrayExt};
 use vortex_array::dtype::{Nullability::NonNullable, PType, StructFields};
@@ -262,4 +262,32 @@ fn failure_of_a_cancelled_page_leaves_its_neighbour_live() {
     let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
     assert_eq!((out.id, values(&out, &g)), (2, vec![4]));
     assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
+}
+
+
+#[test]
+fn opened_layout_is_paid_across_the_payload_wait() {
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let schema = DType::Struct(StructFields::new(["n"].into(), vec![dtype.clone()]), NonNullable);
+    let bytes = 1 << 16;
+    let ty = dtype.clone();
+    let layout = Cell::read(Cell::ready(()), move |_| {
+        let leaf = ColumnPlan::array(3, ty.clone(), Span { object: 0, offset: 0, len: 3 },
+            |b| Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array()))
+            .holding_bytes(0, 3, vec![0; bytes].into());
+        Ok(Step::Ready(Arc::new(leaf), bytes))
+    });
+    let col = ColumnPlan::unopened(3, dtype, layout);
+    let plan = Plan::group(3, schema, Children::resident(vec![Arc::new(col)])).unwrap();
+    let config = Config::new(scandal::session::new_scan_session());
+    let g = Gather::open(Arc::new(plan), vec![0], config).unwrap();
+    g.announce(0, Arc::from([1])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    assert!(g.io.memory.drawn() >= bytes);
+    land(g.next_read(0).unwrap());
+    while g.turn().unwrap() {}
+    assert!(g.io.memory.drawn() < bytes);
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&batch, &g), [1]);
 }

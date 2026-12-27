@@ -6,7 +6,7 @@ use crate::condition::Dictionary;
 use crate::plan::{ColumnPlan, Shape, Span};
 use crate::seam::Bytes;
 use scandal::kernel::RowSet;
-use scandal_next_core::work::Slot;
+use scandal_next_core::work::{Charge, Slot};
 use scope::{Address, Scope};
 use std::ops::Range;
 use std::sync::Arc;
@@ -25,11 +25,15 @@ use vortex_array::dtype::DType;
 use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{vortex_bail, vortex_ensure, vortex_err};
 /// A cell that several pages use, and its value once one of them has made it.
-pub(crate) type Shared = (Arc<dyn AnyCell>, Slot<plan::Value>);
+pub(crate) type Shared = (Arc<dyn AnyCell>, Slot<(plan::Value, Option<Charge>)>);
 /// What a take can see. It collects the spans it lacks, and the take runs again when they are there.
 pub(crate) struct Arrived<'a, W> {
     read: &'a Read<'a>,
     ctx: &'a ExecutionCtx,
+    // Gather can keep a resolved cell across turns. The shared slot
+    // owns that charge. Unshared opens last through the codec call.
+    pub storage: Option<&'a dyn Fn(usize) -> Charge>,
+    opened: RefCell<Vec<Charge>>,
     pub scope: &'a Scope<W>,
     pub(crate) cells: RefCell<Vec<Arc<Shared>>>,
     resolving: RefCell<Vec<usize>>,
@@ -47,6 +51,8 @@ impl<'a, W> Arrived<'a, W> {
             read,
             ctx,
             scope,
+            storage: None,
+            opened: Default::default(),
             cells: Default::default(),
             resolving: Default::default(),
             missing: Default::default(),
@@ -106,7 +112,19 @@ impl<'a, W> Arrived<'a, W> {
         let (mut args, mut more) = (vec![], needs.to_vec());
         while self.inputs(scope, &more, &mut args)? {
             match parse(&Inputs(&args))? {
-                Step::Ready(value, _) => return Ok(Some(value)),
+                Step::Ready(value, weight) => {
+                    if let Some(bill) = self.storage && weight != 0 {
+                        // A codec can simply open a paid byte slice.
+                        let borrowed = value.downcast_ref::<bytes::Bytes>().is_some_and(|b| {
+                            args.iter().any(|a| matches!(a, Input::Bytes(src)
+                                if src.as_ptr() == b.as_ptr() && b.len() <= src.len()))
+                        });
+                        if !borrowed {
+                            self.opened.borrow_mut().push(bill(weight));
+                        }
+                    }
+                    return Ok(Some(value));
+                }
                 Step::More(next) if next.is_empty() => {
                     vortex_bail!("a parser asked for more and named nothing")
                 }
@@ -129,7 +147,7 @@ impl<'a, W> Arrived<'a, W> {
             self.cells.borrow_mut().push(slot.clone());
             (scope, slot)
         });
-        if let Some(value) = shared.1.get() {
+        if let Some((value, _)) = shared.1.get() {
             return Ok(Some(value.clone()));
         }
         let key = Arc::as_ptr(cell).cast::<()>() as usize;
@@ -146,7 +164,7 @@ impl<'a, W> Arrived<'a, W> {
             while self.inputs(owner, &needs, &mut args)? {
                 let value = shared.1.try_make(|| {
                     match cell.parse_in(&Inputs(&args), Some(self.ctx.session()))? {
-                        Step::Ready(value, _) => Ok(Some(value)),
+                        Step::Ready(value, weight) => Ok(Some((value, self.storage.map(|bill| bill(weight))))),
                         Step::More(next) => {
                             vortex_ensure!(
                                 !next.is_empty(),
@@ -157,8 +175,8 @@ impl<'a, W> Arrived<'a, W> {
                         }
                     }
                 })?;
-                if value.is_some() {
-                    return Ok(value.cloned());
+                if let Some((value, _)) = value {
+                    return Ok(Some(value.clone()));
                 }
             }
             Ok(None)
