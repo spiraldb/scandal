@@ -12,10 +12,10 @@ per stretch. Each slice made DuckDB prepare even the chunks outside it.
 On a 150k-row customer file filtered by market segment, seven slices
 prepared 1,678,012 string positions for 239,716 values.
 
-Keep the tests and reads together. When ready work falls below demand
-and the survivors exceed a host batch, split unordered projection
+The first split kept tests and reads together. When ready work fell below demand
+and the survivors exceeded a host batch, it split unordered projection
 before assembly at one output field's page ends, up to one piece per
-worker. The last taker retires the same slots. Splitting before tests
+worker. The last taker retired the same slots. Splitting before tests
 also helped T10 but took 124 reads against 71 in that comparison.
 
 DuckDB Vortex, Ohm release, five alternating runs. Median ms before
@@ -29,8 +29,8 @@ and after, then current Scandal. All answers agreed.
 | T3 | 52.4 → 51.4 / 48.2 | 53.6 → 55.0 / 46.2 |
 | Filtered customer | 43.8 → 17.9 / 15.3 | 46.3 → 17.8 / 15.6 |
 
-T10 at eight took 77 → 76 reads and 332 → 298 CPU ms. One worker
-never splits. A 10% T22 CPU increase did not repeat on a fixed core
+T10 at eight took 77 → 76 reads and 332 → 298 CPU ms. In that version one worker
+never split. A 10% T22 CPU increase did not repeat on a fixed core
 (82.3 → 80.8 ms). The final T10-only pairing gave 70.6 / 67.0 ms at
 eight and 67.9 / 65.9 at sixteen, with identical answers.
 
@@ -65,3 +65,40 @@ Targeted scan, ledger, host and format checks passed, including 17
 core Loom models and 2,000 cases per scan generator, mixed layout
 and simulator host. Parquet's external-fixture exact_reads stayed
 ignored. No full suites or macro run.
+
+## Projection after review
+
+4c1629414 against cfdf6253d. DuckDB states its vector size and DataFusion
+its batch size. Cut surviving ranks at the last page end that fits, before
+selection and assembly. A take walks every kth span and resumes at its
+first unpaid span. Ordered and limited output use one take. Projections
+and partials share the seats among waiting units. Once measured, another
+take must save more uncovered worker time than its handoff costs.
+
+The page keeps its rank index, evaluated children and credit. A run
+becomes piecewise indices over its values. In eight retained batches the
+dictionary, run and list-view tests each shared one cast of 256 values.
+Nine survivors on 128 pages gave two takes (8 + 1). Eight stretches
+with two rows per page gave 16 batches instead of 64. With 128 seats,
+128 stretches released together gave 128 takes for 16,384 pages and
+2,048 batches. One poller drove the count. A contiguous filter
+could keep the entire test allocation alive, so compaction copies that
+run and passes scattered masks straight to the decoder.
+
+DuckDB Vortex, alternating five times, median ms before → after.
+
+| Query | 1 | 2 | 8 | 16 |
+|---|---:|---:|---:|---:|
+| T10 | 177.3 → 166.1 | 129.8 → 110.5 | 67.1 → 61.8 | 64.2 → 60.0 |
+| T22 | 79.1 → 83.6 | 56.1 → 58.0 | 38.5 → 36.0 | 40.4 → 35.8 |
+| T3 | 133.4 → 117.8 | 85.1 → 76.8 | 50.8 → 47.7 | 53.0 → 48.6 |
+| T4 | 126.7 → 114.0 | 77.2 → 71.5 | 44.5 → 41.0 | 43.5 → 41.8 |
+| Customer | 43.9 → 34.9 | 28.4 → 22.7 | 18.4 → 14.4 | 18.9 → 14.2 |
+
+All 100 pairs matched. Counts in `/mnt/nvme/sn/bench/j15plan/pairs/splitcompact.times`.
+Focused scan, work and host tests passed, including the row, worker and
+heap generators at 2,000 cases each and 16 work Loom models.
+
+T22 still costs 4.5 ms more on one worker. An earlier trace of the new cutter saw 144 decimal
+and 144 phone vector preparations across the two customer scans.
+The earlier wide handoff amortized preparation across vectors.
