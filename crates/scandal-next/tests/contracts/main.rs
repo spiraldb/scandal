@@ -21,6 +21,8 @@ use vortex_functions::expr::dynamic;
 #[path = "../support/image.rs"]
 mod image;
 mod aggregate;
+mod guards;
+mod validity;
 mod deleted_lists;
 mod deletes;
 mod lists;

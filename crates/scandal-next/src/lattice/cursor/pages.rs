@@ -7,6 +7,10 @@ use crate::plan::{self, AnyCell, Cuts, Inputs, Input, Need, Piece, Plan, Step};
 use crate::fields::all_valid;
 use rustc_hash::FxHashMap;
 use scandal::plan::FieldOrdinal;
+use vortex_array::aggregate_fn::fns::{count::Count, null_count::NullCount};
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
+use vortex_functions::is_null::IsNull;
 use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_array::arrays::{ChunkedArray, ConstantArray};
 use vortex_array::dtype::{DType,Nullability};
@@ -212,6 +216,25 @@ fn visit(plan:&Arc<Plan>,start:u64,nodes:&mut Vec<(u64,Arc<Plan>)>) -> VortexRes
 }
 
 impl Lattice {
+    /// Keep a shared column intact if any consumer needs its values. In
+    /// particular, a floating count can distinguish NaNs from other values.
+    fn only_validity(&self, i: usize) -> bool {
+        let field = &self.query.columns[i];
+        if i < self.query.projected {
+            let Some(Output::Aggregate { keys, requests }) = self.query.aggregate() else { return false };
+            if !keys.is_empty() || !requests.iter().all(|req| {
+                if req.is_row_count() { return true }
+                let Some(top) = req.top_field_ordinal() else { return false };
+                field.path.first() != Some(&top) || req.func().is::<NullCount>()
+                    || req.func().is::<Count>() && !req.input_dtype().is_float()
+            }) { return false }
+        }
+        self.query.conditions.iter().filter(|c| c.input.columns.contains(&i)).all(|c| {
+            let expr = c.expr();
+            (expr.is::<IsNull>() || expr.is::<IsNotNull>()) && field.matches(expr.child(0))
+        })
+    }
+
     /// None if a layout is still missing. No stretch if what is at hand excludes every row.
     pub(super) fn columns_of(&self, plan: &Arc<Plan>, at:&Arrived<'_>, counts:&device::records::Records) -> VortexResult<Option<(Vec<Column>,Vec<Range<u64>>,Found)>> {
         let fields = &self.query.columns;
@@ -232,7 +255,20 @@ impl Lattice {
                 if matches!(node.shape(),Shape::Struct { .. }) {
                     let (top,rest) = field.path.split_first().expect("column of the root");
                     if !tops.contains_key(&top.0) { tops.insert(top.0,node.field(top.0)?); }
-                    parts[i].push(at.reach(&tops[&top.0],rest,field.column_dtype(),Some(&mut zones))?);
+                    let plan = &tops[&top.0];
+                    // Preserve the bound input type while supplying just the mask.
+                    // Struct validity already has its own column in the input.
+                    let placeholder = |dtype:&DType| ColumnPlan::resident(
+                        ConstantArray::new(Scalar::default_value(dtype),node.rows() as usize).into_array());
+                    let part = if !rest.is_empty() && !tested(i) && self.only_validity(i) {
+                        Some(placeholder(field.column_dtype()))
+                    } else if rest.is_empty() && !field.dtype.is_struct() && self.only_validity(i)
+                        && let Shape::Validity { child, valid } = plan.shape() {
+                        Some(Arc::new(ColumnPlan::nullable(placeholder(child.dtype()),valid.clone())?))
+                    } else {
+                        at.reach(plan,rest,field.column_dtype(),Some(&mut zones))?
+                    };
+                    parts[i].push(part);
                 }
                 cells.extend(zones.into_iter().map(|cell|(i,cell)));
             }
@@ -266,7 +302,11 @@ impl Lattice {
                 let mut spans = vec![];
                 needs(cell.inputs(),at.scope,&mut spans,&mut vec![]);
                 if !spans.is_empty() || field.dtype.is_struct() || *range!=(0..plan.rows()) && cell.ready().is_none() { continue }
-                let Some(table) = self.table(cell,at) else { continue };
+                let Some(table) = self.table(cell,at) else {
+                    // A speculative lookup must not add a second wave to the layout.
+                    at.missing.take();
+                    continue
+                };
                 if !table.dtype().eq_ignore_nullability(&field.dtype) { continue }
                 let mut ctx = self.ctx.clone();
                 let mut start = range.start;

@@ -247,7 +247,6 @@ fn whether_a_value_is_null_reads_its_validity_alone() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: a null test reads the values"]
 fn a_count_of_nulls_needs_no_value() {
     let dtype = of("b", int().as_nullable());
     let plan = || groups(&dtype, |index| ColumnPlan::nullable(values(index), flags(index)).unwrap());
@@ -339,4 +338,17 @@ fn a_relisted_number_does_not_inherit_another_files_tail() {
     let plan = Plan::concat(root(),vec![Arc::new(child)]).unwrap().holding_bytes(0,0,ints(0..4).into());
     assert_eq!(found(plan,&[(b"file",&[]),(b"other",&ints(4..8))],1,true).unwrap(),
         ((4..8).collect(),vec![0,1]));
+}
+
+#[test]
+fn a_trailer_supplies_the_suffix_of_a_page_or_the_whole_page() {
+    let data = ints(0..4);
+    for prefix in [0, 8] {
+        let plan = Plan::concat(root(), vec![group(0)]).unwrap()
+            .holding_bytes(0, prefix as u64, ByteBuffer::copy_from(&data[prefix..]));
+        // Only the prefix is available to the device.
+        let (rows, reads) = found(plan, &[(b"file", &data[..prefix])], 1, true).unwrap();
+        assert_eq!(rows, [0, 1, 2, 3]);
+        assert_eq!(reads, [usize::from(prefix != 0)]);
+    }
 }
