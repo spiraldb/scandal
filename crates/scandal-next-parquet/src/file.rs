@@ -12,6 +12,7 @@ use scandal_next::plan::{
     Cell, Children, Evidence, FieldPath, FloatOrder, NullsOrder, Plan, SortDirection, SortKey, Step,
 };
 use scandal_parquet::ParquetBloom;
+use scandal_parquet::ParquetStatsExtractor;
 use scandal_parquet::metadata::arrow_schema_to_vortex_dtype;
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
@@ -202,6 +203,13 @@ impl File {
                         return None;
                     }
                     let column = schema.column(leaf);
+                    if !ParquetStatsExtractor::has_sound_bounds(
+                        &self.footer.schema,
+                        self.metadata(),
+                        leaf,
+                    ) {
+                        return None;
+                    }
                     if column.path().parts().len() != 1 || column.max_rep_level() != 0 {
                         return None;
                     }
