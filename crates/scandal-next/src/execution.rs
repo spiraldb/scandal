@@ -1,6 +1,7 @@
 //! What a scan holds from the query and learns from its files.
 pub mod evaluation;
 mod rank;
+pub(crate) mod topn;
 
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ pub(crate) enum Goal {
     Test(ConditionId),
     Advice(ConditionId),
     Rank,
+    Winners,
     Groups,
     Reduce(usize, usize),
     Emit(usize),

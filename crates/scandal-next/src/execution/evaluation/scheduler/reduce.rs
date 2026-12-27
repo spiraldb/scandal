@@ -299,7 +299,7 @@ impl File {
         }
         let ahead = self.strip(i).ahead.lock().take();
         strip.claim.get().unwrap().deliver();
-        d.retired(self.position(i));
+        if d.top.is_none() { d.retired(self.position(i)); }
         // A stretch pruned without making a bet says nothing about a wider window.
         if ahead == Some(true) || !strip.decided().unwrap().is_empty() {
             d.resize_window(ahead.is_some() && state.lock().0.is_empty());

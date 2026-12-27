@@ -15,6 +15,8 @@ mod reduce;
 mod evidence;
 #[path = "price.rs"]
 mod price;
+#[path = "winners.rs"]
+pub(super) mod winners;
 #[path = "finish.rs"]
 mod finish;
 pub(super) use evidence::Inputs;
@@ -335,6 +337,10 @@ impl Scheduler {
             conditions: program.query.conditions.iter().count(),
             scope,
         });
+        if let Some(top) = &self.top {
+            // The file already owns one place, even if empty.
+            top.left.fetch_add(file.strips.len() - 1, Relaxed);
+        }
         self.active[g].store(Some(file));
         self.begin_file(g, expose);
         Ok(())
@@ -564,6 +570,8 @@ impl File {
         'units: for i in range {
             match goal {
                 Goal::Map | Goal::Entries => self.apply_proof(d, push, fields, i, now)?,
+                Goal::Rank if d.top.is_some() => self.compete(d, push, fields, i, seat)?,
+                Goal::Winners => self.settle(d, push, fields, i, self.strip(i).state.lock())?,
                 Goal::Rank => {
                     if i < self.through.load(Acquire) {
                         self.choose(d, push, fields, goal, i, None)?

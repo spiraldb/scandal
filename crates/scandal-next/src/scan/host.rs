@@ -34,6 +34,7 @@ pub struct Query {
 
 /// Which of the rows that pass the filter the host needs.
 pub enum Wanted {
+    TopN(TopN),
     All,
     /// Any so many, or the first ones of ordered output. Program applies
     /// this to surviving inputs before aggregation and to passing elements
@@ -418,4 +419,23 @@ impl Worker {
     pub fn step(&mut self, now_ns: impl Fn() -> u64) -> VortexResult<Progress> {
         self.with_driver(|scan, driver| scan.step(driver, &now_ns))
     }
+}
+
+/// A leading ORDER BY expression using the natural order of its values.
+#[derive(Clone, Debug)]
+pub struct OrderKey {
+    pub expr: BoundExpression,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// The host applies offset and limit after sorting the returned candidates.
+/// An incomplete order keeps every tie at the cutoff.
+#[derive(Clone, Debug)]
+pub struct TopN {
+    pub keys: Vec<OrderKey>,
+    pub float_order: crate::plan::FloatOrder,
+    pub limit: u64,
+    pub offset: u64,
+    pub complete: bool,
 }

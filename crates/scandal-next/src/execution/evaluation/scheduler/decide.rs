@@ -31,7 +31,7 @@ impl File {
     }
     pub(super) fn resume(&self, push: &SendWork<'_>, (id, i): User, col: usize) {
         if id.is_none() || self.strip(i).missing.fetch_sub(1, AcqRel) == 1 {
-            self.send(push, id.map_or(Goal::Emit(col), Goal::Test), i..i + 1)
+            self.send(push, id.unwrap_or(Goal::Emit(col)), i..i + 1)
         }
     }
     pub(super) fn choose(
@@ -88,25 +88,14 @@ impl File {
                 .0
                 .difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
             drop(state);
-            let mut need = vec![];
-            for &col in &program.query.conditions.get(id).input.columns {
-                for j in covering(&cols[col], &strip.rows) {
-                    if needed.overlaps_range(cols[col].2[j].rows.clone()) {
-                        need.push((col, j))
-                    }
-                }
-            }
-            self.strip(i).missing.store(need.len(), Release);
-            if need.is_empty() {
-                self.send(push, Goal::Test(id), i..i + 1)
-            }
-            for (col, j) in need {
-                cols[col].2[j].require((Some(id), i), fields, &Want::Page(col, j, true), |u| {
-                    self.resume(push, u, col)
-                });
-            }
-            d.promoted();
-            return Ok(());
+            let columns = &program.query.conditions.get(id).input.columns;
+            return self.require(d, push, fields, i, Goal::Test(id), columns, &needed);
+        }
+        if d.top.is_some() {
+            let keys = &program.query.conditions.iter().last().unwrap().input.columns;
+            let live = state.0.clone();
+            drop(state);
+            return self.require(d, push, fields, i, Goal::Rank, keys, &live);
         }
         if d.prefix && goal != Goal::Rank {
             drop(state);
@@ -114,6 +103,33 @@ impl File {
             return Ok(());
         }
         self.settle(d, push, fields, i, state)
+    }
+
+    fn require(
+        &self, d: &Scheduler, push: &SendWork<'_>, fields: &mut Fields, i: usize,
+        goal: Goal, columns: &[usize], needed: &RowSet,
+    ) -> VortexResult<()> {
+        let cols = &self.cols;
+        let strip = &self.strip(i).decision;
+        let mut need = vec![];
+        for &col in columns {
+            for j in covering(&cols[col], &strip.rows) {
+                if needed.overlaps_range(cols[col].2[j].rows.clone()) {
+                    need.push((col, j))
+                }
+            }
+        }
+        self.strip(i).missing.store(need.len(), Release);
+        if need.is_empty() {
+            self.send(push, goal, i..i + 1)
+        }
+        for (col, j) in need {
+            cols[col].2[j].require((Some(goal), i), fields, &Want::Page(col, j, true), |u| {
+                self.resume(push, u, col)
+            });
+        }
+        d.promoted();
+        Ok(())
     }
 
     // Only this stretch uses these pages. Return old charges to the
@@ -160,7 +176,7 @@ impl File {
         Ok(())
     }
 
-    fn settle(
+    pub(super) fn settle(
         &self,
         d: &Scheduler,
         push: &SendWork<'_>,

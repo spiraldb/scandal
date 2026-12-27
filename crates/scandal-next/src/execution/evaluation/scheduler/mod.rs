@@ -152,6 +152,7 @@ fn halfway(mean: u64, ns: u64) -> u64 {
 
 pub(crate) struct Scheduler {
     program: Program,
+    top: Option<file::winners::Ranking>,
     scan: Arc<WorkCursor>,
     workers: usize,
     ordered: bool,
@@ -189,7 +190,11 @@ impl Program {
     pub(crate) fn drive(self, config: Config, ordered: bool) -> VortexResult<Arc<ScanState>> {
         let (bank, link) = config.resources();
         let mut program = self;
-        if let Some(heap) = config.top_k {
+        if let Some(top) = &program.query.top {
+            program.order = program.query.columns.iter()
+                .find(|f| f.matches(&top.request.keys[0].expr))
+                .map(|f| (f.path.clone(), top.request.keys[0].descending));
+        } else if let Some(heap) = config.top_k {
             program.top_k(heap)
         }
         // The host's objects, under those that the table lists. A host that starts reads itself
@@ -217,7 +222,7 @@ impl Program {
             .map(|col| {
                 tests
                     .iter()
-                    .find(|c| c.is_advice() && c.input.columns.contains(&col))
+                    .find(|c| program.query.top.is_none() && c.is_advice() && c.input.columns.contains(&col))
                     .map(|c| c.id())
             })
             .collect();
@@ -234,7 +239,7 @@ impl Program {
         let shared = config.ring.is_none();
         let ring = config.ring.unwrap_or_else(|| Arc::new(move |_| notify()));
         let scan = Cursor::new(
-            (0..workers).map(|_| Seat::default()).collect(),
+            (0..workers).map(|i| (None, Default::default(), vec![], i)).collect(),
             move |seat| ring(seat),
             (0, Goal::Describe),
             0..1,
@@ -259,6 +264,7 @@ impl Program {
             active: groups.iter().map(|_| ArcSwapOption::empty()).collect(),
             opening: groups.iter().map(|_| Mutex::default()).collect(),
             boundaries: (0..=groups.len()).map(|_| AtomicUsize::new(0)).collect(),
+            top: program.query.top.as_ref().map(|_| file::winners::Ranking::new(groups.len(), workers)),
             learning,
             program,
             ordered,

@@ -28,6 +28,7 @@ pub(crate) enum Output {
 
 #[derive(Default)]
 pub(crate) struct BoundQuery {
+    pub top: Option<Arc<crate::execution::topn::Order>>,
     pub(crate) rows: Option<RowSet>,
     pub(crate) conditions: Conditions,
     pub(crate) projection: Option<(Input, Output)>,
@@ -80,7 +81,14 @@ impl BoundQuery {
             root.is_struct() && !root.is_nullable(),
             "a scan needs a non-nullable struct root"
         );
+        let mut top = None;
         let (limit, mut advice) = match query.wanted {
+            Wanted::TopN(request) => {
+                vortex_ensure!(matches!(query.emit, Emit::Project(_)), "Top-N needs a projection");
+                let (order, cut) = crate::execution::topn::Order::bind(request, root)?;
+                top = Some(order);
+                (u64::MAX, vec![cut])
+            }
             Wanted::All => (u64::MAX, vec![]),
             Wanted::First(rows) => (rows, vec![]),
             Wanted::Candidates(advice) => (u64::MAX, advice),
@@ -172,6 +180,7 @@ impl BoundQuery {
         let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice)?;
         Ok((
             Self {
+                top,
                 rows: query.rows,
                 conditions,
                 projection,
