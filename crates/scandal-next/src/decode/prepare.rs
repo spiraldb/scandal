@@ -1,7 +1,6 @@
 //! Prepare decoded values before splitting them among consumers.
 use super::*;
 use vortex_array::arrays::{Chunked, Constant, Dict, PrimitiveArray, RunEnd};
-#[cfg(feature = "gather")]
 use vortex_array::arrays::{ListViewArray, VarBinViewArray, listview::list_from_list_view};
 
 /// Share boundary values and cut only the piecewise run indices.
@@ -56,9 +55,32 @@ pub(crate) fn selected(
     Ok(Some(compact.execute::<Canonical>(ctx)?.into_array()))
 }
 
+/// A filtered output may outlive the scan. Compare each field with its
+/// detached representation, so a compact dictionary in one column never
+/// prevents another column from releasing a large page.
+pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn held(a: &ArrayRef) -> usize {
+        a.depth_first_traversal().map(|part| {
+            part.buffers().into_iter().map(|b| b.backing_capacity()).sum::<usize>()
+        }).sum()
+    }
+    let mut slots = array.slots().to_vec();
+    for field in slots.iter_mut().flatten() {
+        let bytes = held(field);
+        if bytes == 0 || field.statistics().compute_uncompressed_size_in_bytes(ctx).is_some_and(|n| n >= bytes) {
+            continue;
+        }
+        let packed = compact(field.clone(), ctx)?;
+        if held(&packed) < bytes {
+            *field = packed;
+        }
+    }
+    // SAFETY: each replacement has identical values, length and dtype.
+    unsafe { array.with_slots(slots.into()) }
+}
+
 /// Canonicalize children too. A list may still name every element of
 /// the page, and a dictionary or a sliced bitmap may keep its input.
-#[cfg(feature = "gather")]
 pub(crate) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     let mut array = match array.dtype() {
         DType::Utf8(_) | DType::Binary(_) => array.execute::<VarBinViewArray>(ctx)?

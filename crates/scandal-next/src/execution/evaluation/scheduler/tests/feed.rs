@@ -705,3 +705,37 @@ fn measured_demand_can_cover_later_footers_with_one_worker() {
     // for the waiting worker. CPU alone would admit all eight.
     assert_eq!(next, [100, 200, 300, 400, 1000]);
 }
+
+#[test]
+fn a_contiguous_projection_releases_unused_page_buffers() {
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let entries = PrimitiveArray::from_iter(0..8192i64).into_array();
+    let codes = PrimitiveArray::from_iter(0..8192u32).into_array();
+    let sizes = PrimitiveArray::from_iter([1u32; 8192]).into_array();
+    for array in [
+        entries.clone(),
+        VarBinArray::from_strs(vec!["an out of line string"; 8192]).into_array(),
+        DictArray::try_new(codes.clone(), entries.clone()).unwrap().into_array(),
+        ListViewArray::try_new(entries, codes, sizes, Validity::NonNullable, &mut ctx).unwrap().into_array(),
+    ] {
+        let plan = table(vec![ColumnPlan::resident(array.clone())]);
+        let query = Query {
+            rows: Some(RowSet::from_range(4000..4002)), ordered: true, filter: None,
+            wanted: Wanted::All,
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        };
+        let scan = scan::Scan::open(plan, query, Config::new(scandal::session::new_scan_session())).unwrap();
+        let mut worker = scan.worker();
+        let Progress::Output(batch) = advance(&mut worker).unwrap() else { panic!() };
+        let field = batch.array.as_opt::<Struct>().unwrap().unmasked_field(0).clone();
+        assert_eq!(field.len(), 2);
+        for i in 0..2 {
+            assert_eq!(field.execute_scalar(i, &mut ctx).unwrap(), array.execute_scalar(4000+i, &mut ctx).unwrap());
+        }
+        for a in field.depth_first_traversal() {
+            for b in a.buffers() {
+                assert!(b.backing_capacity() < 8192, "{} held {}", field.dtype(), b.backing_capacity());
+            }
+        }
+    }
+}

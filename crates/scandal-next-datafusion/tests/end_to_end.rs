@@ -510,10 +510,10 @@ async fn mixed_projection_and_filtered_unnest() {
         (
             "s",
             Arc::new(StringArray::from(vec![
-                Some("é"),
+                Some("a repeated out of line value"),
                 None,
                 Some("x"),
-                Some("abc"),
+                Some("a repeated out of line value"),
             ])),
         ),
         ("xs", Arc::new(lists)),
@@ -530,6 +530,8 @@ async fn mixed_projection_and_filtered_unnest() {
         .unwrap();
     let oracle = SessionContext::new();
     oracle.register_batch("t", batch).unwrap();
+    let slice = "SELECT id, s, xs FROM t WHERE id BETWEEN 3 AND 4 ORDER BY id";
+    assert_eq!(text(&ctx, slice).await, text(&oracle, slice).await);
     for (sql, marker) in [
         (
             "SELECT id > 1 AS s, md5(s) AS h FROM t ORDER BY 1, 2",

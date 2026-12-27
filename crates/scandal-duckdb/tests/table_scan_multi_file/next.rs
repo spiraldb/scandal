@@ -311,9 +311,13 @@ fn next_computed_and_unnested_slots_match_native() -> VortexResult<()> {
     let path = dir.path().join("lists.parquet");
     let path = path.display();
     conn.query(&format!(
-        "COPY (SELECT *, id > 2 AS flag FROM (VALUES (1, 'é', [1,2,NULL]), (2, NULL, []),
-        (3,'x',NULL), (4,'abc',[2,5,6])) t(id,s,xs)) TO '{path}' (FORMAT parquet)"
+        "COPY (SELECT *, id > 2 AS flag FROM (VALUES (1, 'a repeated out of line value', [1,2,NULL]), (2, NULL, []),
+        (3,'x',NULL), (4,'a repeated out of line value',[2,5,6])) t(id,s,xs)) TO '{path}' (FORMAT parquet)"
     ))?;
+    let slice = |source: &str| rows(&conn, &format!(
+        "SELECT id, s, xs::VARCHAR FROM (SELECT id,s,xs FROM {source}('{path}') WHERE id BETWEEN 3 AND 4 OFFSET 0) ORDER BY id"
+    ));
+    check_rows(&slice("read_parquet")?, &slice("next_parquet")?, "slice");
     for (query, marker) in [
         (
             "SELECT count(*), min(id), max(id), sum(id) FROM @",

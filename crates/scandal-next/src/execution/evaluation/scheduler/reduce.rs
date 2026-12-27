@@ -82,6 +82,8 @@ impl File {
     ) -> VortexResult<bool> {
         let (program, cols, begin) = (&d.program, &self.cols, now());
         let live = self.strip(index).state.lock().0.clone();
+        let extent = &self.strip(index).decision.rows;
+        let filtered = live.len() < extent.end - extent.start || program.query.rows.is_some() || program.fetch.is_some();
         let (input, out) = program.query.projection.as_ref().unwrap();
         let rows = if let Some(first) = program.fetch {
             // A heap can be empty or loose. Grow what it gets by what it
@@ -175,6 +177,11 @@ impl File {
                     Evaluated::new(child, ctx)
                 };
                 let array = crate::recipes::apply_with(&batch, expr, &mut ctx, &mut values)?;
+                let array = if filtered {
+                    crate::decode::prepare::survivors(array, &mut ctx)?
+                } else {
+                    array
+                };
                 let Some(park) = resume else { return Ok(false) };
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
