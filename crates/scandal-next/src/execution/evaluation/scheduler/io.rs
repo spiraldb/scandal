@@ -6,7 +6,7 @@ use scandal_next_core::work::Resume;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::Weak;
 
-pub(super) type Args = Vec<(Address, Input<VortexResult<Bytes>, Op>)>;
+pub(super) type Args = scope::Args<Resume<Op>>;
 
 #[derive(Default)]
 pub(super) struct Wants {

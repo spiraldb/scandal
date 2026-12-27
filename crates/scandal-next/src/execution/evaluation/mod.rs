@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use vortex_array::ArrayRef;
 mod elements;
-mod lists;
+use crate::decode::lists;
 mod pages;
 pub(crate) use elements::Membership;
 mod planning;
@@ -16,7 +16,7 @@ pub(crate) mod unnest;
 use crate::plan::{ColumnPlan, Span};
 
 use arc_swap::ArcSwapOption;
-pub(crate) use pages::Arrived;
+pub(crate) type Arrived<'a> = crate::decode::Arrived<'a, scandal_next_core::work::Resume<scheduler::Op>>;
 pub(super) use pages::extrema;
 use pages::page_at;
 use parking_lot::Mutex;
@@ -36,7 +36,6 @@ mod listed;
 #[cfg(test)]
 mod tests;
 
-type Read<'a> = dyn Fn(&scheduler::Address) -> Option<VortexResult<ByteBuffer>> + 'a;
 type Decoded = Mutex<
     Option<(
         RowSet,

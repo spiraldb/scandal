@@ -1,0 +1,590 @@
+//! Synchronous resolution and decoding within one pinned description.
+pub(crate) mod scope;
+pub(crate) mod lists;
+use crate::condition::Dictionary;
+use crate::plan::{ColumnPlan, Shape, Span};
+use crate::seam::Bytes;
+use scandal::kernel::RowSet;
+use scandal_next_core::work::Slot;
+use scope::{Address, Scope};
+use std::ops::Range;
+use std::sync::Arc;
+use vortex_array::ArrayRef;
+use vortex_buffer::ByteBuffer;
+use vortex_error::VortexResult;
+type Read<'a> = dyn Fn(&Address) -> Option<VortexResult<ByteBuffer>> + 'a;
+
+use crate::fields::all_valid;
+use crate::ledger::Kind;
+use crate::plan::{self, AnyCell, Cuts, Input, Inputs, Need, Piece, Plan, Step};
+use scandal::plan::FieldOrdinal;
+use std::cell::RefCell;
+use vortex_array::arrays::ChunkedArray;
+use vortex_array::dtype::DType;
+use vortex_array::{Canonical, ExecutionCtx, IntoArray};
+use vortex_error::{vortex_bail, vortex_ensure, vortex_err};
+/// A cell that several pages use, and its value once one of them has made it.
+pub(crate) type Shared = (Arc<dyn AnyCell>, Slot<plan::Value>);
+/// What a take can see. It collects the spans it lacks, and the take runs again when they are there.
+pub(crate) struct Arrived<'a, W> {
+    read: &'a Read<'a>,
+    ctx: &'a ExecutionCtx,
+    pub scope: &'a Scope<W>,
+    pub(crate) cells: RefCell<Vec<Arc<Shared>>>,
+    resolving: RefCell<Vec<usize>>,
+    pub missing: RefCell<Vec<Address>>,
+    /// Of nodes that reach past the rows taken, so that a neighbour may need them.
+    pub edges: RefCell<Vec<Address>>,
+    pub edge_cells: RefCell<Vec<Arc<Shared>>>,
+    /// What the nodes visited hold.
+    pub held: RefCell<Vec<Arc<dyn AnyCell>>>,
+}
+
+impl<'a, W> Arrived<'a, W> {
+    pub fn new(read: &'a Read<'a>, ctx: &'a ExecutionCtx, scope: &'a Scope<W>) -> Self {
+        Self {
+            read,
+            ctx,
+            scope,
+            cells: Default::default(),
+            resolving: Default::default(),
+            missing: Default::default(),
+            edges: Default::default(),
+            edge_cells: Default::default(),
+            held: Default::default(),
+        }
+    }
+
+    pub fn hold<const R: bool>(&self, plan: &Plan<R>) {
+        self.held.borrow_mut().extend(plan.held().iter().cloned())
+    }
+
+    fn inputs(&self, scope: &Scope<W>, needs: &[Need], args: &mut Vec<Input>) -> VortexResult<bool> {
+        let mut all = true;
+        for need in needs {
+            let input = match need {
+                Need::Bytes(span) => {
+                    let addr = scope.bind(*span);
+                    (self.read)(&addr)
+                        .transpose()?
+                        .map(Bytes)
+                        .or_else(|| scope.lend(&addr))
+                        .or_else(|| {
+                            self.held
+                                .borrow()
+                                .iter()
+                                .find_map(|c| {
+                                    c.ready()?.downcast_ref::<plan::Retained>()?.lend(*span)
+                                })
+                                .map(Bytes)
+                                .filter(|_| self.scope.bind(*span) == addr)
+                        })
+                        .map(Ok)
+                        .or_else(|| scope.extend(&addr, self.read))
+                        .transpose()?
+                        .map(|b| b.input())
+                        .or_else(|| {
+                            self.missing.borrow_mut().push(addr);
+                            None
+                        })
+                }
+                Need::Value(cell) => self.resolve(scope, cell)?.map(Input::Value),
+            };
+            all &= input.is_some();
+            args.extend(input);
+        }
+        Ok(all)
+    }
+
+    fn make(
+        &self,
+        scope: &Scope<W>,
+        needs: &[Need],
+        parse: impl Fn(&Inputs) -> VortexResult<Step<plan::Value>>,
+    ) -> VortexResult<Option<plan::Value>> {
+        let (mut args, mut more) = (vec![], needs.to_vec());
+        while self.inputs(scope, &more, &mut args)? {
+            match parse(&Inputs(&args))? {
+                Step::Ready(value, _) => return Ok(Some(value)),
+                Step::More(next) if next.is_empty() => {
+                    vortex_bail!("a parser asked for more and named nothing")
+                }
+                Step::More(next) => more = next,
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn value(&self, cell: &Arc<dyn AnyCell>) -> VortexResult<Option<plan::Value>> {
+        self.resolve(self.scope, cell)
+    }
+
+    fn resolve(&self, scope: &Scope<W>, cell: &Arc<dyn AnyCell>) -> VortexResult<Option<plan::Value>> {
+        if let Some(value) = cell.ready() {
+            return Ok(Some(value));
+        }
+        let (owner, shared) = scope.find(cell).unwrap_or_else(|| {
+            let slot = scope.intern(cell.clone());
+            self.cells.borrow_mut().push(slot.clone());
+            (scope, slot)
+        });
+        if let Some(value) = shared.1.get() {
+            return Ok(Some(value.clone()));
+        }
+        let key = Arc::as_ptr(cell).cast::<()>() as usize;
+        vortex_ensure!(
+            !self.resolving.borrow().contains(&key),
+            "cyclic cell dependency"
+        );
+        self.resolving.borrow_mut().push(key);
+        // Resolve prerequisites outside the maker lock. Even two concurrent
+        // walks entering a cycle from opposite ends must be able to report it.
+        let answer = (|| {
+            let mut args = vec![];
+            let mut needs = cell.inputs().to_vec();
+            while self.inputs(owner, &needs, &mut args)? {
+                let value = shared.1.try_make(|| {
+                    match cell.parse_in(&Inputs(&args), Some(self.ctx.session()))? {
+                        Step::Ready(value, _) => Ok(Some(value)),
+                        Step::More(next) => {
+                            vortex_ensure!(
+                                !next.is_empty(),
+                                "a parser asked for more and named nothing"
+                            );
+                            needs = next;
+                            Ok(None)
+                        }
+                    }
+                })?;
+                if value.is_some() {
+                    return Ok(value.cloned());
+                }
+            }
+            Ok(None)
+        })();
+        self.resolving.borrow_mut().pop();
+        answer
+    }
+
+    fn edge(
+        &self,
+        range: Range<u64>,
+        rows: &RowSet,
+        inputs: &[Need],
+        whole: Option<&plan::Cell<ArrayRef>>,
+    ) {
+        let taken = rows.bounds().unwrap();
+        if range.start < taken.start || range.end > taken.end {
+            needs(
+                inputs,
+                self.scope,
+                &mut self.edges.borrow_mut(),
+                &mut vec![],
+            );
+            // A list can discover this leaf only after its offsets land.
+            // Keep the result alive across the handoff to the adjacent page.
+            if let Some(cell) = whole {
+                self.edge_cells
+                    .borrow_mut()
+                    .push(self.scope.intern(cell.erase()));
+            }
+        }
+    }
+
+    pub fn plan(
+        &self,
+        cell: &crate::plan::Cell<Arc<ColumnPlan>>,
+    ) -> VortexResult<Option<Arc<ColumnPlan>>> {
+        Ok(self
+            .value(&cell.erase())?
+            .map(|v| v.downcast_ref::<Arc<ColumnPlan>>().unwrap().clone()))
+    }
+
+    /// The column at a path below this one, or the flags of a struct. Child zones
+    /// describe the child alone. Conditions add nulls from its parents separately.
+    pub(crate) fn reach(
+        &self,
+        plan: &Arc<ColumnPlan>,
+        path: &[FieldOrdinal],
+        dtype: &DType,
+        mut zones: Option<&mut Vec<(Kind, Arc<dyn AnyCell>)>>,
+    ) -> VortexResult<Option<Arc<ColumnPlan>>> {
+        self.hold(plan);
+        if let Some(zones) = &mut zones {
+            // A miss on a whole dictionary does not price a map that can
+            // also split the stream into independently skippable pages.
+            let stream = match plan.shape() {
+                Shape::Validity { child, .. } => child,
+                _ => plan,
+            };
+            for (kind, cell) in plan.zone_cells(path, true) {
+                if zones.iter().any(|(_, c)| Arc::ptr_eq(c, &cell)) {
+                    continue;
+                }
+                let kind = if kind == Kind::ColumnZones
+                    && stream.refinement().is_some()
+                    && !matches!(stream.shape(), Shape::Unopened(_))
+                {
+                    Kind::Refinement
+                } else {
+                    kind
+                };
+                zones.push((kind, cell));
+            }
+        }
+        let inner = plan.dtype().is_struct();
+        match plan.shape() {
+            Shape::Unopened(cell) => match self.plan(cell)? {
+                Some(finer) => self.reach(&plan.refined(finer)?, path, dtype, zones),
+                None => Ok(None),
+            },
+            Shape::Packed(cell) if inner => match self.plan(cell)? {
+                Some(finer) => self.reach(&finer, path, dtype, zones),
+                None => Ok(None),
+            },
+            // A single part speaks of all the rows too.
+            Shape::Concat { row_ends, .. } if row_ends.len() == 1 => {
+                self.reach(&plan.get(0)?, path, dtype, zones)
+            }
+            Shape::Concat { row_ends, .. } if inner => {
+                let parts = (0..row_ends.len())
+                    .map(|i| self.reach(&plan.get(i)?, path, dtype, None))
+                    .collect::<VortexResult<Vec<_>>>()?;
+                parts
+                    .into_iter()
+                    .collect::<Option<_>>()
+                    .map(|parts| ColumnPlan::concat(dtype.clone(), parts).map(Arc::new))
+                    .transpose()
+            }
+            Shape::Validity { valid, .. } if inner && path.is_empty() => {
+                self.reach(valid, path, dtype, None)
+            }
+            Shape::Validity { child, .. } if inner => self.reach(child, path, dtype, zones),
+            Shape::Struct { .. } => match path.split_first() {
+                Some((field, rest)) => self.reach(&plan.field(field.0)?, rest, dtype, zones),
+                None => Ok(Some(all_valid(plan.rows()))),
+            },
+            _ => Ok(Some(plan.clone())),
+        }
+    }
+
+    /// The selected rows of a column. None if an input is missing.
+    pub(crate) fn chunk(
+        &self,
+        plan: &Arc<ColumnPlan>,
+        base: u64,
+        rows: &RowSet,
+        wanted: &lists::Wanted<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if !rows.overlaps_range(base..base + plan.rows()) {
+            return Ok(Some(lists::empty(plan.dtype())));
+        }
+        let mut parts = vec![];
+        let all = self.parts(plan, base, rows, &mut parts)?;
+        // Every run asks for what it lacks, even after one that has to wait.
+        let arrays = parts
+            .chunk_by(|(_, a), (_, b)| alike(a, b))
+            .map(|run| self.run(run, rows, wanted, ctx))
+            .collect::<VortexResult<Vec<_>>>()?;
+        Ok(
+            match arrays
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .filter(|_| all)
+            {
+                Some(mut one) if one.len() == 1 => one.pop(),
+                Some(arrays) => {
+                    Some(ChunkedArray::try_new(arrays, plan.dtype().clone())?.into_array())
+                }
+                None => None,
+            },
+        )
+    }
+
+    /// The nodes that hold the selected rows, with their first rows. False if a layout is missing.
+    fn parts(
+        &self,
+        plan: &Arc<ColumnPlan>,
+        base: u64,
+        rows: &RowSet,
+        out: &mut Vec<(u64, Arc<ColumnPlan>)>,
+    ) -> VortexResult<bool> {
+        match plan.shape() {
+            Shape::Packed(cell) | Shape::Unopened(cell) => {
+                self.edge(
+                    base..base + plan.rows(),
+                    rows,
+                    &[Need::Value(cell.erase())],
+                    None,
+                );
+                match self.plan(cell)? {
+                    Some(plan) => {
+                        // A deferred description can bring a retained tail that
+                        // also covers the selected pages.
+                        self.hold(&plan);
+                        self.parts(&plan, base, rows, out)
+                    }
+                    None => Ok(false),
+                }
+            }
+            Shape::Concat { row_ends, .. } => {
+                let bounds = rows.bounds().unwrap();
+                let mut all = true;
+                for i in row_ends.partition_point(|&e| base + e <= bounds.start)..row_ends.len() {
+                    let start = base + if i == 0 { 0 } else { row_ends[i - 1] };
+                    if start >= bounds.end {
+                        break;
+                    }
+                    if rows.overlaps_range(start..base + row_ends[i]) {
+                        all &= self.parts(&plan.get(i)?, start, rows, out)?
+                    }
+                }
+                Ok(all)
+            }
+            _ => {
+                out.push((base, plan.clone()));
+                Ok(true)
+            }
+        }
+    }
+
+    /// One codec call for consecutive leaves, so what follows does not have to join their values.
+    fn run(
+        &self,
+        run: &[(u64, Arc<ColumnPlan>)],
+        rows: &RowSet,
+        wanted: &lists::Wanted<'_>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let (base, plan) = &run[0];
+        Ok(match plan.shape() {
+            Shape::Dict { codes, values } => {
+                let codes = if matches!(codes.shape(), Shape::Leaf(_)) {
+                    let codes: Vec<_> = run
+                        .iter()
+                        .map(|(base, plan)| {
+                            (
+                                *base,
+                                match plan.shape() {
+                                    Shape::Dict { codes, .. } => codes.clone(),
+                                    _ => unreachable!(),
+                                },
+                            )
+                        })
+                        .collect();
+                    self.run(&codes, rows, wanted, ctx)?
+                } else {
+                    self.chunk(codes, *base, rows, wanted, ctx)?
+                };
+                match codes.zip(
+                    self.value(&values.entries().erase())?
+                        .map(|v| v.downcast::<Dictionary>().unwrap()),
+                ) {
+                    Some((codes, dict)) => Some(dict.select(dict.checked(codes, ctx)?)?),
+                    None => None,
+                }
+            }
+            Shape::Validity { child, valid } if matches!(child.shape(), Shape::List { .. }) => {
+                self.lists(child, Some(valid), *base, rows, wanted, ctx)?
+            }
+            Shape::Validity { child, valid } => match self
+                .chunk(child, *base, rows, wanted, ctx)?
+                .zip(self.chunk(valid, *base, rows, wanted, ctx)?)
+            {
+                Some((values, flags)) => Some(ColumnPlan::mask(values, flags, ctx)?),
+                None => None,
+            },
+            Shape::Leaf(first) => {
+                let (mut pieces, mut anywhere, mut count) = (vec![], true, 0);
+                for (base, plan) in run {
+                    let Shape::Leaf(leaf) = plan.shape() else {
+                        unreachable!("alike")
+                    };
+                    let whole = leaf.codec().array_cell();
+                    self.edge(*base..*base + plan.rows(), rows, leaf.inputs(), whole);
+                    let opened = match whole {
+                        Some(cell) => self.value(&cell.erase())?,
+                        None => self.make(self.scope, leaf.inputs(), |args| leaf.open(args))?,
+                    };
+                    let Some(opened) = opened else { continue };
+                    let mut span = *base..*base + plan.rows();
+                    if leaf.cuts(Some(&opened)) == Cuts::Anywhere {
+                        let b = rows.bounds().unwrap();
+                        span = span.start.max(b.start)..span.end.min(b.end);
+                    } else {
+                        anywhere = false
+                    }
+                    let mask = rows.slice_to_mask(span.clone()).expect("page mask");
+                    count += mask.true_count();
+                    pieces.push(Piece {
+                        opened,
+                        rows: span.start - base..span.end - base,
+                        mask,
+                    });
+                }
+                if pieces.len() < run.len() {
+                    return Ok(None);
+                }
+                #[cfg(feature = "counters")]
+                crate::counters::codec();
+                let array = first.codec().decode_erased(&pieces, ctx)?;
+                vortex_ensure!(
+                    array.dtype() == plan.dtype() && array.len() == count,
+                    "invalid decoded page"
+                );
+                Some(if anywhere {
+                    array
+                } else {
+                    array.execute::<Canonical>(ctx)?.into_array()
+                })
+            }
+            Shape::List { .. } => self.lists(plan, None, *base, rows, wanted, ctx)?,
+            Shape::Struct { .. } => self.fields(plan, *base, rows, wanted, ctx)?,
+            _ => unreachable!("column parts"),
+        })
+    }
+}
+
+/// Whether one codec call can decode both, with the same entries.
+fn alike(a: &Arc<ColumnPlan>, b: &Arc<ColumnPlan>) -> bool {
+    match (a.shape(), b.shape()) {
+        (Shape::Leaf(a), Shape::Leaf(b)) => Arc::ptr_eq(a.codec(), b.codec()),
+        (
+            Shape::Dict {
+                codes: a,
+                values: x,
+            },
+            Shape::Dict {
+                codes: b,
+                values: y,
+            },
+        ) => {
+            matches!(a.shape(), Shape::Leaf(_))
+                && alike(a, b)
+                && Arc::ptr_eq(&x.entries().erase(), &y.entries().erase())
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn needs<W>(
+    inputs: &[Need],
+    scope: &Scope<W>,
+    spans: &mut Vec<Address>,
+    cells: &mut Vec<Arc<dyn AnyCell>>,
+) {
+    for input in inputs {
+        match input {
+            Need::Bytes(span) => spans.push(scope.bind(*span)),
+            Need::Value(cell)
+                if cell.ready().is_none() && !cells.iter().any(|c| Arc::ptr_eq(c, cell)) =>
+            {
+                cells.push(cell.clone());
+                // A value at hand asks for nothing more.
+                match scope.find(cell) {
+                    Some((_, s)) if s.1.get().is_some() => (),
+                    Some((owner, _)) => needs(cell.inputs(), owner, spans, cells),
+                    None => needs(cell.inputs(), scope, spans, cells),
+                }
+            }
+            Need::Value(_) => (),
+        }
+    }
+}
+
+/// The nodes under a page, in the coordinates of the column. A lazy child is visited here only, and
+/// the later decode uses the same description.
+pub(crate) fn page_inputs<W>(
+    plan: &Arc<ColumnPlan>,
+    rows: &RowSet,
+    scope: &Scope<W>,
+    spans: &mut Vec<Address>,
+    cells: &mut Vec<Arc<dyn AnyCell>>,
+) -> VortexResult<Arc<ColumnPlan>> {
+    vortex_ensure!(
+        plan.objects().is_empty(),
+        "unsupported scan input: objects listed below a file"
+    );
+    let own = |cell: Arc<dyn AnyCell>, spans: &mut Vec<Address>, cells: &mut Vec<_>| {
+        needs(&[Need::Value(cell)], scope, spans, cells)
+    };
+    Ok(match plan.shape() {
+        Shape::Concat { row_ends, .. } => {
+            let bounds = rows.bounds().unwrap();
+            let first = row_ends.partition_point(|&e| e <= bounds.start);
+            let mut parts = vec![];
+            for i in first..row_ends.len() {
+                let start = if i == 0 { 0 } else { row_ends[i - 1] };
+                if start >= bounds.end {
+                    break;
+                }
+                let local = rows.intersect(&RowSet::from_range(start..row_ends[i]));
+                if !local.is_empty() {
+                    let child = page_inputs(
+                        &plan.get(i)?,
+                        &local.shifted_back(start),
+                        scope,
+                        spans,
+                        cells,
+                    )?;
+                    parts.push((i, child));
+                }
+            }
+            Arc::new(ColumnPlan::lazy(
+                plan.dtype().clone(),
+                row_ends.clone(),
+                move |i| {
+                    let j = parts
+                        .binary_search_by_key(&i, |p| p.0)
+                        .expect("selection only shrinks");
+                    Ok(parts[j].1.clone())
+                },
+            )?)
+        }
+        Shape::Dict { codes, values } => {
+            let codes = page_inputs(codes, rows, scope, spans, cells)?;
+            own(values.entries().erase(), spans, cells);
+            Arc::new(ColumnPlan::dict(codes, values.clone())?)
+        }
+        Shape::Validity { child, valid } => Arc::new(ColumnPlan::nullable(
+            page_inputs(child, rows, scope, spans, cells)?,
+            page_inputs(valid, rows, scope, spans, cells)?,
+        )?),
+        Shape::Leaf(leaf) => {
+            match leaf.codec().array_cell() {
+                Some(cell) => own(cell.erase(), spans, cells),
+                None => needs(leaf.inputs(), scope, spans, cells),
+            }
+            plan.clone()
+        }
+        Shape::Packed(cell) | Shape::Unopened(cell) => {
+            own(cell.erase(), spans, cells);
+            plan.clone()
+        }
+        // The elements are known when the offsets are here.
+        Shape::List {
+            offsets,
+            elements,
+            sizes,
+        } => {
+            let at = if sizes.is_some() {
+                rows.clone()
+            } else {
+                scandal_next_list::boundaries(rows).map_err(|e| vortex_err!("offsets: {e:?}"))?
+            };
+            let offsets = page_inputs(offsets, &at, scope, spans, cells)?;
+            let sizes = sizes
+                .as_ref()
+                .map(|s| page_inputs(s, rows, scope, spans, cells))
+                .transpose()?;
+            Arc::new(ColumnPlan::list(
+                plan.dtype().clone(),
+                offsets,
+                elements.clone(),
+                sizes,
+            )?)
+        }
+        _ => vortex_bail!("unsupported scan input: {plan:?} in a page"),
+    })
+}

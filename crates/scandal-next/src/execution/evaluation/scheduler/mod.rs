@@ -94,9 +94,8 @@ use crate::plan::Plan;
 #[cfg(test)]
 use crate::scan::Query;
 use crate::scan::{Batch, Config, Progress, Stats};
-mod scope;
+use crate::decode::scope;
 use crossbeam_queue::SegQueue;
-use rustc_hash::FxHashMap;
 use scandal::kernel::group_by::eval_grouped_partials;
 use scandal_next_core::work::{Await, Input, Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -111,7 +110,7 @@ use scandal_next_core::{
 };
 use std::collections::BTreeMap;
 
-type Op = (usize, Goal);
+pub(crate) type Op = (usize, Goal);
 type WorkCursor = Cursor<Op, Seat, ScanTypes>;
 type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId, RowSet, RowSet)>;
@@ -122,7 +121,8 @@ pub(super) mod records;
 use file::File;
 pub(super) use file::Strip;
 use records::Records;
-pub(crate) use scope::{Address, Scope};
+pub(crate) use scope::Address;
+pub(crate) type Scope = scope::Scope<Resume<Op>>;
 
 use file::memory;
 pub(super) use memory::Backing;

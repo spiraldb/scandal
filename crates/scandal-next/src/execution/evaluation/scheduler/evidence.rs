@@ -7,7 +7,7 @@ pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) base: u64,
     pub(in crate::execution::evaluation::scheduler) args: Args,
     pub(super) new_bytes: usize,
-    pub(super) held: Vec<Arc<pages::Shared>>,
+    pub(super) held: Vec<Arc<crate::decode::Shared>>,
     finer: Option<Cell<Arc<ColumnPlan>>>,
 }
 
@@ -28,7 +28,7 @@ impl Inputs {
         scope: &Scope,
     ) -> VortexResult<Self> {
         let (mut spans, mut cells) = (vec![], vec![]);
-        let plan = pages::page_inputs(&node, rows, scope, &mut spans, &mut cells)?;
+        let plan = crate::decode::page_inputs(&node, rows, scope, &mut spans, &mut cells)?;
         let (args, new_bytes) = scope.keyed(spans);
         // A validity mask has the same coordinates as the stream it guards.
         let stream = match node.shape() {
@@ -209,7 +209,7 @@ impl File {
             let mut goal = Goal::Open(key);
             if !live.is_empty() && live.len() < n {
                 let mut spans = vec![];
-                pages::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut vec![]);
+                crate::decode::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut vec![]);
                 let index = self.scope.keyed(spans).0;
                 let bytes = Inputs::unread(&index);
                 let width = d.program.rates.load().width(col).unwrap_or(1);

@@ -5,7 +5,6 @@ use super::*;
 pub(super) mod memory;
 use crate::ledger::Kind;
 use crate::plan::AnyCell;
-use pages::Arrived;
 #[path = "advice.rs"]
 mod advice;
 #[path = "decide.rs"]
@@ -220,7 +219,7 @@ impl Scheduler {
             {
                 let price = |needs: &[_]| {
                     let mut spans = vec![];
-                    pages::needs(needs, &scope, &mut spans, &mut vec![]);
+                    crate::decode::needs(needs, &scope, &mut spans, &mut vec![]);
                     scope.keyed(spans)
                 };
                 let (_, data) = price(leaf.inputs());
@@ -250,7 +249,7 @@ impl Scheduler {
             .into_iter()
             .map(|(range, i, kind, cell)| {
                 let mut spans = vec![];
-                pages::needs(cell.inputs(), &scope, &mut spans, &mut vec![]);
+                crate::decode::needs(cell.inputs(), &scope, &mut spans, &mut vec![]);
                 let inputs = scope.keyed(spans).0;
                 Table {
                     range,

@@ -1,11 +1,14 @@
 //! Resolve local numbers before flattening a recipe. A parser sees its numbered arguments,
 //! while the byte registry and the queue see the revision named by the declaring scope.
 use super::*;
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
+use crate::plan::Object;
 use crate::plan::{AnyCell, Need, Retained};
 use std::sync::Weak;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(super) enum Source {
+pub(crate) enum Source {
     Named(Arc<Object>),
     Number(u32),
     Missing(u32),
@@ -14,7 +17,7 @@ pub(super) enum Source {
 #[derive(Clone, Debug)]
 pub(crate) struct Address {
     pub(crate) span: Span,
-    pub(super) source: Source,
+    pub(crate) source: Source,
 }
 
 impl Address {
@@ -46,10 +49,10 @@ impl std::hash::Hash for Address {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Sources(Option<Arc<FxHashMap<u32, Arc<Object>>>>);
+pub(crate) struct Sources(Option<Arc<FxHashMap<u32, Arc<Object>>>>);
 
 impl Sources {
-    pub(super) fn add(&mut self, objects: impl IntoIterator<Item = (u32, Object)>) {
+    pub(crate) fn add(&mut self, objects: impl IntoIterator<Item = (u32, Object)>) {
         let mut objects = objects.into_iter().peekable();
         if objects.peek().is_some() {
             Arc::make_mut(self.0.get_or_insert_with(Default::default))
@@ -68,23 +71,36 @@ impl Sources {
     }
 }
 
-type Keys =
-    FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, scandal_next_core::work::Resume<Op>>>>;
+pub(crate) type Args<W> = Vec<(Address, Arc<Slot<VortexResult<Bytes>, W>>)>;
+type Keys<W> =
+    FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, W>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
-#[derive(Default)]
-pub(crate) struct Scope {
-    pub(super) resident: Option<crate::scan::Lend>,
-    pub(super) names: Sources,
-    keys: Mutex<Keys>,
-    made: Mutex<FxHashMap<usize, Weak<pages::Shared>>>,
-    held: Vec<Arc<pages::Shared>>,
+pub(crate) struct Scope<W> {
+    pub(crate) resident: Option<crate::scan::Lend>,
+    pub(crate) names: Sources,
+    keys: Mutex<Keys<W>>,
+    made: Mutex<FxHashMap<usize, Weak<Shared>>>,
+    held: Vec<Arc<Shared>>,
     lent: Vec<Retained>,
-    above: Option<Arc<Scope>>,
+    above: Option<Arc<Scope<W>>>,
 }
 
-impl Scope {
-    pub(super) fn below(above: &Arc<Self>) -> Self {
+impl<W> Default for Scope<W> {
+    fn default() -> Self {
+        Self {
+            resident: None,
+            names: Sources::default(),
+            keys: Mutex::default(),
+            made: Mutex::default(),
+            held: vec![],
+            lent: vec![],
+            above: None,
+        }
+    }
+}
+impl<W> Scope<W> {
+    pub(crate) fn below(above: &Arc<Self>) -> Self {
         Self {
             names: above.names.clone(),
             above: Some(above.clone()),
@@ -92,7 +108,7 @@ impl Scope {
         }
     }
 
-    pub(super) fn list(&mut self, objects: &[(u32, Object)]) {
+    pub(crate) fn list(&mut self, objects: &[(u32, Object)]) {
         if objects.is_empty() {
             return;
         }
@@ -102,18 +118,18 @@ impl Scope {
         self.names.add(objects.iter().cloned());
     }
 
-    pub(in crate::execution::evaluation) fn bind(&self, span: Span) -> Address {
+    pub(crate) fn bind(&self, span: Span) -> Address {
         Address {
             span,
             source: self.names.source(span.object),
         }
     }
 
-    pub(crate) fn keep(&mut self, slots: Vec<Arc<pages::Shared>>) {
+    pub(crate) fn keep(&mut self, slots: Vec<Arc<Shared>>) {
         self.held.extend(slots);
     }
 
-    pub(super) fn hold(&mut self, cells: Vec<Arc<dyn AnyCell>>) {
+    pub(crate) fn hold(&mut self, cells: Vec<Arc<dyn AnyCell>>) {
         for cell in cells {
             if let Some(value) = cell.ready() {
                 self.lent.extend(value.downcast_ref::<Retained>().cloned());
@@ -135,20 +151,20 @@ impl Scope {
         }
     }
 
-    pub(in crate::execution::evaluation) fn find(
+    pub(crate) fn find(
         &self,
         cell: &Arc<dyn AnyCell>,
-    ) -> Option<(&Self, Arc<pages::Shared>)> {
+    ) -> Option<(&Self, Arc<Shared>)> {
         self.above.as_ref().and_then(|a| a.find(cell)).or_else(|| {
             let key = Arc::as_ptr(cell).cast::<()>() as usize;
             Some((self, self.made.lock().get(&key)?.upgrade()?))
         })
     }
 
-    pub(in crate::execution::evaluation) fn intern(
+    pub(crate) fn intern(
         &self,
         cell: Arc<dyn AnyCell>,
-    ) -> Arc<pages::Shared> {
+    ) -> Arc<Shared> {
         if let Some((_, shared)) = self.above.as_ref().and_then(|a| a.find(&cell)) {
             return shared;
         }
@@ -163,11 +179,11 @@ impl Scope {
         })
     }
 
-    pub(super) fn share(&self, cells: Vec<Arc<dyn AnyCell>>) -> Vec<Arc<pages::Shared>> {
+    pub(crate) fn share(&self, cells: Vec<Arc<dyn AnyCell>>) -> Vec<Arc<Shared>> {
         cells.into_iter().map(|c| self.intern(c)).collect()
     }
 
-    pub(in crate::execution::evaluation) fn lend(&self, addr: &Address) -> Option<Bytes> {
+    pub(crate) fn lend(&self, addr: &Address) -> Option<Bytes> {
         if self.names.source(addr.span.object) == addr.source
             && let Some(bytes) = self.lent.iter().find_map(|r| r.lend(addr.span))
         {
@@ -207,7 +223,7 @@ impl Scope {
             .map_or_else(|| addr.clone(), |a| a.short(addr))
     }
 
-    pub(in crate::execution::evaluation) fn extend(
+    pub(crate) fn extend(
         &self,
         addr: &Address,
         read: &Read<'_>,
@@ -223,7 +239,7 @@ impl Scope {
         Some(read(&head)?.map(|head| Bytes([head.as_slice(), tail.0.as_slice()].concat().into())))
     }
 
-    fn declared(&self, key: &Address) -> Option<parking_lot::MutexGuard<'_, Keys>> {
+    fn declared(&self, key: &Address) -> Option<parking_lot::MutexGuard<'_, Keys<W>>> {
         if let Some(above) = &self.above
             && let Some(keys) = above.declared(key)
         {
@@ -236,7 +252,7 @@ impl Scope {
         keys.contains_key(key).then_some(keys)
     }
 
-    pub(super) fn keyed(&self, spans: Vec<Address>) -> (Args, usize) {
+    pub(crate) fn keyed(&self, spans: Vec<Address>) -> (Args<W>, usize) {
         let mut new_bytes = 0;
         let args = spans
             .into_iter()

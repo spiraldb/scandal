@@ -5,6 +5,7 @@ pub mod aggregate;
 #[path = "../tests/support/audit/mod.rs"]
 pub mod audit;
 pub mod condition;
+mod decode;
 mod execution;
 pub mod fields;
 mod ledger;
