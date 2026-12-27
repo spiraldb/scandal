@@ -188,6 +188,10 @@ impl Device {
         let reserve = ready.saturating_sub(self.workers) as u64;
         let uncovered = wait.saturating_mul(self.workers as u64).saturating_sub(reserve.saturating_mul(unit));
         let extra = if read==0 { 0 } else { uncovered.div_ceil(read) as usize };
+        // Until a bound arrives, none of the observed work includes its
+        // pruning. Replace a missing turn but risk only one further read.
+        let unpriced = self.speculative && self.advice.iter().any(Option::is_some) && self.proof_version()==0;
+        let extra = if unpriced { extra.min(1) } else { extra };
         deficit.saturating_add(extra).min(self.capacity).saturating_sub(self.flying.load(Acquire))
     }
 
