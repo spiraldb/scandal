@@ -6588,6 +6588,9 @@ name = "scandal-next"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "arrow-array 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
  "bytes",
  "crossbeam-queue",
  "loom",
@@ -6598,6 +6601,7 @@ dependencies = [
  "scandal-next-list",
  "smallvec",
  "vortex-array",
+ "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",

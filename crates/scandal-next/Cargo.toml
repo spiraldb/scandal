@@ -7,11 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+gather = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-select", "dep:vortex-arrow"]
 audit = []
 counters = ["scandal-next-core/counts"]
 loom = ["dep:loom"]
 
 [dependencies]
+arrow-array = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
+arrow-select = { workspace = true, optional = true }
+vortex-arrow = { workspace = true, optional = true }
 bytes.workspace = true
 arc-swap.workspace = true
 crossbeam-queue = "0.3"

@@ -55,6 +55,7 @@ pub struct TopK {
     pub fetch: u64,
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub top_k: Option<TopK>,
     pub session: VortexSession,

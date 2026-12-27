@@ -1,0 +1,133 @@
+use super::*;
+use crate::gather::{Delivery, Gather};
+use arrow_array::Int64Array;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+fn fixture(bytes: usize) -> (Gather, Arc<Memory>, Arc<AtomicUsize>) {
+    let bank = Memory::new(bytes);
+    let bells = Arc::new(AtomicUsize::new(0));
+    let config = Config {
+        workers: 2,
+        bank: Some(bank.clone()),
+        memory: bytes,
+        notify: Arc::new({
+            let bells = bells.clone();
+            move || { bells.fetch_add(1, Relaxed); }
+        }),
+        ..Config::new(session())
+    };
+    let plan = concat(vec![
+        flat(0, 47, [5, 11, 13], false),
+        flat(47, 55, [11, 7, 5], false),
+    ]);
+    let g = Gather::open(Arc::new(plan), &[2, 0], config, Arc::new(now)).unwrap();
+    (g, bank, bells)
+}
+
+fn pending_read(g: &Gather) -> Read {
+    for i in 0..1000 {
+        g.turn(i % 2).unwrap();
+        if let Some(r) = g.next_read(now()) {
+            return r;
+        }
+    }
+    panic!("never offered a read")
+}
+
+#[test]
+fn shuffled_oracle_late_announcements_cancellation_and_refunds() {
+    for budget in [8192, 1 << 20] {
+        let (g, bank, bells) = fixture(budget);
+        let mut expected = std::collections::VecDeque::new();
+        // Cancel an entire running union, reuse its ID, then land its obsolete read.
+        g.announce(9, Arc::from([0, 3, 81])).unwrap();
+        let old = pending_read(&g);
+        g.cancel(9);
+        let mut seed = 27u64;
+        let mut submit = |id, expected: &mut std::collections::VecDeque<(u64, Vec<u64>)>| {
+            let rows = (0..25).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 32) % 102
+            }).chain([101, 0, 101, 47, 46]).collect::<Vec<_>>();
+            g.announce(id, Arc::from(rows.clone())).unwrap();
+            expected.push_back((id, rows));
+        };
+        submit(9, &mut expected);
+        serve(old, now());
+        // A dropped ticket returns the demand. Additional arrivals wait for the next union.
+        drop(pending_read(&g));
+        for id in 10..16 {
+            submit(id, &mut expected);
+        }
+        g.cancel(12);
+        expected.retain(|(id, _)| *id != 12);
+        let mut ended = false;
+        let mut turns = 0;
+        let mut reads = vec![];
+        loop {
+            turns += 1;
+            assert!(turns < 100_000, "stuck with {} bytes", bank.drawn());
+            let progress = g.turn(turns % 2).unwrap();
+            while let Some(read) = g.next_read(now()) {
+                reads.push(read);
+            }
+            if !progress || turns % 3 == 0 {
+                if let Some(read) = reads.pop() {
+                    serve(read, now());
+                }
+            }
+            if turns % 7 != 0 {
+                continue;
+            }
+            match g.pop().unwrap() {
+                Delivery::Pending => (),
+                Delivery::Done => break,
+                Delivery::Batch(id, batch, charge) => {
+                    let (want, rows) = expected.pop_front().unwrap();
+                    assert_eq!(want, id);
+                    for (column, field) in [2, 0].into_iter().enumerate() {
+                        let col = batch.column(column).as_any().downcast_ref::<Int64Array>().unwrap();
+                        assert_eq!(col.values().as_ref(), rows.iter().map(|&r| value(field, r)).collect::<Vec<_>>());
+                    }
+                    drop((batch, charge));
+                    if !ended {
+                        submit(1, &mut expected);
+                        g.end();
+                        ended = true;
+                    }
+                }
+            }
+        }
+        assert!(expected.is_empty());
+        assert!(bells.load(Relaxed) > 0);
+        assert!(g.announce(2, Arc::from([0])).is_err());
+        drop((g, reads));
+        assert_eq!(bank.drawn(), 0);
+    }
+}
+
+#[test]
+fn required_read_failure_is_terminal_and_wakes_the_consumer() {
+    let (g, bank, bells) = fixture(8192);
+    assert!(g.announce(0, Arc::from([102])).is_err());
+    g.announce(1, Arc::from([2, 3, 2])).unwrap();
+    g.end();
+    let r = pending_read(&g);
+    let before = bells.load(Relaxed);
+    r.complete(now(), Err(vortex_err!("broken payload")));
+    let mut failure = None;
+    for i in 0..1000 {
+        if let Err(e) = g.turn(i % 2) {
+            failure = Some(e);
+            break;
+        }
+        while let Some(r) = g.next_read(now()) {
+            serve(r, now());
+        }
+    }
+    assert!(failure.unwrap().to_string().contains("broken payload"));
+    assert!(g.pop().is_err());
+    assert!(bells.load(Relaxed) > before);
+    drop(g);
+    assert_eq!(bank.drawn(), 0);
+}

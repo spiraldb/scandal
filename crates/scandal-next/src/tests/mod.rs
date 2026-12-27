@@ -1,6 +1,8 @@
 //! The loop over tiny in-memory plans whose reads are answered at once.
 
 mod host;
+#[cfg(feature = "gather")]
+mod gather;
 
 use std::cell::RefCell;
 use std::sync::Arc;
