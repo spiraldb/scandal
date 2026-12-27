@@ -950,7 +950,7 @@ fn only_projection_expands_runs_for_host_batches() {
         };
         let query = Query {
             rows: None,
-            ordered: false,
+            ordered: true,
             filter: None,
             wanted: Wanted::All,
             emit,
@@ -966,10 +966,24 @@ fn only_projection_expands_runs_for_host_batches() {
         .unwrap();
         let mut worker = scan.worker();
         let mut batches = 0;
-        while let Progress::Output(_) = advance(&mut worker).unwrap() {
+        let mut codes = vec![];
+        while let Progress::Output(batch) = advance(&mut worker).unwrap() {
             batches += 1;
+            if !aggregate {
+                let field = batch.array.as_::<Struct>().unmasked_field(0).clone();
+                let index = field.as_::<Dict>().codes().clone();
+                codes.push(index.execute::<PrimitiveArray>(&mut ctx).unwrap());
+            }
         }
         assert_eq!(batches, if aggregate { 1 } else { 8 });
+        // Slicing a lazy piecewise index can expand the entire page for
+        // every host batch. Successive batches must share one expansion.
+        for pair in codes.windows(2) {
+            assert_eq!(
+                pair[0].as_slice::<u64>().as_ptr_range().end,
+                pair[1].as_slice::<u64>().as_ptr(),
+            );
+        }
         assert_eq!(PREPARED.get(), usize::from(!aggregate));
     }
 }
