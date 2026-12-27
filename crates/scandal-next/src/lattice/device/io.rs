@@ -383,6 +383,26 @@ impl Device {
             pieces.push((address, first));
         }
 
+        // The continuation owns its slot and credit. Grow its range
+        // backwards too, so an earlier hint can ride on the same read.
+        while let Some((key, slots)) = queue.pending.range(..&seed).next_back() {
+            let span = key.span;
+            let end = span.offset + u64::from(span.len);
+            if key.source != seed.source || end > run.end
+                || run.end - span.offset > u64::from(u32::MAX)
+                || run.start.saturating_sub(end) > gap.min(span.len.into())
+                || slots.iter().all(|p| p.strong_count() == 0)
+                || !credit.extend((run.start - span.offset) as usize)
+            {
+                break;
+            }
+            bridged += run.start.saturating_sub(end);
+            run.start = span.offset;
+            let key = key.clone();
+            let (address, slots) = queue.pending.remove_entry(&key).unwrap();
+            bytes += slots.len() as u64 * u64::from(span.len);
+            pieces.extend(slots.into_iter().map(|piece| (address.clone(), piece)));
+        }
         // Under way before it is no longer wanted.
         let len = run.end - run.start;
         self.wants.count.store(queue.pending.len(), Release);

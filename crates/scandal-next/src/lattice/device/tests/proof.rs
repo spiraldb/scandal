@@ -167,3 +167,14 @@ fn a_descending_visit_can_save_the_physically_earlier_pages() {
     let first = first_wave(scan::Scan::open(plan, query, config).unwrap());
     assert!(first.contains(&22) && first.contains(&100), "{first:?}");
 }
+
+#[test]
+fn a_required_map_includes_its_adjacent_speculative_prefix() {
+    let col = Arc::try_unwrap(ints(0..12, &(1..=12).collect::<Vec<_>>(), 0)).ok().unwrap();
+    let scan = remote(table(vec![zoned(col, 1, 1, 0..12)]), small_keys(), 2);
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let wave = reads(&scan);
+    assert_eq!(wave.len(), 1);
+    assert_eq!(wave[0].span(), Span { object: 0, offset: 0, len: 2 });
+}
