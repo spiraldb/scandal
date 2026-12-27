@@ -46,6 +46,12 @@ pub struct Gather {
     decoded: AtomicU64,
 }
 
+impl Drop for Gather {
+    fn drop(&mut self) {
+        self.io.memory.handoff(&self.io.wake)
+    }
+}
+
 impl Gather {
     pub fn open(plan: Arc<Plan>, columns: Vec<usize>, config: Config) -> VortexResult<Arc<Self>> {
         vortex_ensure!(!columns.is_empty() && plan.dtype().is_struct(), "expected projected fields");

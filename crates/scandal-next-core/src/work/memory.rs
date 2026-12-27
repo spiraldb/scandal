@@ -170,6 +170,11 @@ impl Memory {
         let mut b = self.book.lock().unwrap();
         if left <= self.total && self.drawn() <= self.total {
             b.borrower = None
+        } else if left > self.total && b.borrower.as_ref().is_some_and(|w| w.strong_count() != 0) {
+            // Still in debt to the same head. Neither ordinary work nor
+            // another head can use this refund. Preserve their registration
+            // until repayment or handoff.
+            return;
         }
         let waiters = std::mem::take(&mut b.waiting);
         self.update(&b);
