@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 use crossbeam_queue::SegQueue;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryLimit;
 use futures::FutureExt;
@@ -43,6 +44,7 @@ pub(crate) struct Host {
     readers: Readers,
     /// Partitions that exist now.
     partitions: AtomicUsize,
+    export_error: OnceLock<Arc<DataFusionError>>,
     delivered: AtomicBool,
     before: Shared<BoxFuture<'static, VortexResult<()>>>,
     after: Shared<BoxFuture<'static, VortexResult<()>>>,
@@ -107,6 +109,7 @@ impl Host {
             progress,
             readers,
             partitions: AtomicUsize::new(0),
+            export_error: OnceLock::new(),
             delivered: AtomicBool::new(false),
         }))
     }
@@ -266,7 +269,7 @@ pub(crate) struct Partition {
 
 impl Partition {
     /// The next batch, stepped on the thread that polls. It waits without blocking that thread.
-    pub async fn next(&mut self) -> VortexResult<Option<Batch>> {
+    async fn take(&mut self) -> VortexResult<Option<Batch>> {
         let Self { worker, host } = self;
         host.before
             .clone()
@@ -319,9 +322,28 @@ impl Partition {
         Ok(None)
     }
 
-    /// Passes on what became of a batch. The scan is not complete for anyone if one was lost.
-    pub fn exported<T>(&self, result: VortexResult<T>) -> VortexResult<T> {
-        result.inspect_err(|error| self.host.scan.cancel(error.clone()))
+    /// Conversion is part of taking a batch. A conversion failure, even
+    /// after the last scan step, invalidates the result for every partition.
+    pub async fn next<T>(&mut self, export: impl FnOnce(Batch) -> Result<T>) -> Result<Option<T>> {
+        self.check()?;
+        let batch = self.take().await.map_err(crate::to_df)?;
+        self.export(|| batch.map(export).transpose())
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if let Some(error) = self.host.export_error.get() {
+            return Err(DataFusionError::Shared(Arc::clone(error)));
+        }
+        Ok(())
+    }
+
+    pub fn export<T>(&self, convert: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.check()?;
+        convert().map_err(|error| {
+            let error = self.host.export_error.get_or_init(|| Arc::new(error));
+            self.host.scan.cancel(vortex_err!("{error}"));
+            DataFusionError::Shared(Arc::clone(error))
+        })
     }
 }
 

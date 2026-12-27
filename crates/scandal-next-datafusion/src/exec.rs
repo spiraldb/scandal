@@ -644,15 +644,18 @@ impl ExecutionPlan for NextExec {
             let mut ctx = session.create_execution_ctx();
             let mut share = share;
             let stream = futures::stream::once(async move {
-                while let Some(batch) = share.next().await.map_err(to_df)? {
-                    bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
-                    share
-                        .exported(merge.merge(&batch.array, &mut ctx))
-                        .map_err(to_df)?;
-                }
-                let states = merge.finish().map_err(to_df)?;
-                let row =
-                    output_agg_batch(&mut ctx, agg.aggs(), states.into_iter().map(Some), &schema)?;
+                while share
+                    .next(|batch| {
+                        bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
+                        merge.merge(&batch.array, &mut ctx).map_err(to_df)
+                    })
+                    .await?
+                    .is_some()
+                {}
+                let row = share.export(|| {
+                    let states = merge.finish().map_err(to_df)?;
+                    output_agg_batch(&mut ctx, agg.aggs(), states.into_iter().map(Some), &schema)
+                })?;
                 metrics.record_output(1);
                 Ok(row)
             });
@@ -676,51 +679,56 @@ impl ExecutionPlan for NextExec {
         let stream = try_unfold(
             (state, options),
             move |((bytes, mut share, mut ctx, export, metrics, output, schema), options)| async move {
-                let pending = if split { share.host.slices.pop() } else { None };
+                let pending = if split {
+                    share.check()?;
+                    share.host.slices.pop()
+                } else {
+                    None
+                };
                 let (batch, offset) = if let Some(rest) = pending {
                     rest
                 } else {
-                    let Some(batch) = share.next().await.map_err(to_df)? else {
-                        return Ok(None);
-                    };
-                    bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
-                    let batch = match &output {
-                        ScanEmit::GroupBy(group) => export.export_with(
-                            batch.array,
-                            &options,
-                            &mut ctx,
-                            to_df,
-                            Into::into,
-                            |raw, schema, _, _| {
-                                convert_raw_group_by_record_batch(
-                                    &raw,
-                                    group.key_exprs().len(),
-                                    group.aggs(),
-                                    schema,
-                                )
-                            },
-                        )?,
-                        ScanEmit::Aggregate(agg) => {
-                            let states =
-                                extract_row_scalars(batch.array, &mut ctx, agg.aggs().len())?;
-                            output_agg_batch(
+                    let Some(batch) = share.next(|batch| {
+                        bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
+                        let batch = match &output {
+                            ScanEmit::GroupBy(group) => export.export_with(
+                                batch.array,
+                                &options,
                                 &mut ctx,
-                                agg.aggs(),
-                                states.into_iter().map(Some),
-                                &schema,
-                            )?
-                        }
-                        _ => {
-                            let ids = positioned.then(|| batch.positions());
-                            let array = share
-                                .exported(export.export(batch.array, &options, &mut ctx))
-                                .map_err(to_df)?;
-                            if let Some(ids) = ids {
-                                topk::with_positions(array, &schema, ids)?
-                            } else {
-                                array
+                                to_df,
+                                Into::into,
+                                |raw, schema, _, _| {
+                                    convert_raw_group_by_record_batch(
+                                        &raw,
+                                        group.key_exprs().len(),
+                                        group.aggs(),
+                                        schema,
+                                    )
+                                },
+                            )?,
+                            ScanEmit::Aggregate(agg) => {
+                                let states =
+                                    extract_row_scalars(batch.array, &mut ctx, agg.aggs().len())?;
+                                output_agg_batch(
+                                    &mut ctx,
+                                    agg.aggs(),
+                                    states.into_iter().map(Some),
+                                    &schema,
+                                )?
                             }
-                        }
+                            _ => {
+                                let ids = positioned.then(|| batch.positions());
+                                let array = export.export(batch.array, &options, &mut ctx).map_err(to_df)?;
+                                if let Some(ids) = ids {
+                                    topk::with_positions(array, &schema, ids)?
+                                } else {
+                                    array
+                                }
+                            }
+                        };
+                        Ok(batch)
+                    }).await? else {
+                        return Ok(None);
                     };
                     (batch, 0)
                 };
@@ -749,4 +757,20 @@ impl ExecutionPlan for NextExec {
             stream,
         )))
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_final_conversion_error_reaches_a_late_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = crate::tests::export_table(&dir).await;
+    let exec = NextExec::try_new(table, vec![0], vec![], None, 2).unwrap();
+    let task = TaskContext::default();
+    let mut first = exec.join(0, &task).unwrap();
+    while first.next(|_| Ok(())).await.unwrap().is_some() {}
+    let error: Result<()> = first.export(|| internal_err!("bad final state"));
+    assert!(error.is_err());
+    let mut late = exec.join(1, &task).unwrap();
+    let error = late.next(|_| Ok(())).await.unwrap_err();
+    assert!(error.to_string().contains("bad final state"));
 }
