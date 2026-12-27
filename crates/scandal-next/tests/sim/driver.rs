@@ -344,6 +344,7 @@ impl Queue {
 
 pub fn run(engine: &dyn ScanSource, mut setup: Setup) -> Outcome {
     let mut out = Outcome::default();
+    let mut last_output = 0;
     let mut rng = Rng::new(setup.seed ^ 0xD15C);
     let mut queue = Queue {
         heap: BinaryHeap::new(),
@@ -417,7 +418,12 @@ pub fn run(engine: &dyn ScanSource, mut setup: Setup) -> Outcome {
                 // Everybody hears of a step or a read that has news, so at most all workers step for nothing.
                 let busy = out.steps - out.empty;
                 let spins = out.empty > setup.workers as u64 * (1 + busy + out.reads);
-                if busy == setup.max_steps || spins {
+                // Bound work without delivery and the number of deliveries separately.
+                // A wide scan can exceed the work limit while steadily returning rows.
+                if busy - last_output >= setup.max_steps
+                    || out.batches.len() as u64 >= setup.max_steps
+                    || spins
+                {
                     out.fault = Some(format!(
                         "no end after {} steps, {} of them empty",
                         out.steps, out.empty
@@ -487,6 +493,7 @@ pub fn run(engine: &dyn ScanSource, mut setup: Setup) -> Outcome {
                         queue.push(end, Event::Worker(worker));
                     }
                     Ok(Act::Output(batch)) => {
+                        last_output = busy;
                         out.elapsed = out.elapsed.max(end);
                         // Ordered output means the order in which steps returned batches.
                         out.batches.push(Batch {

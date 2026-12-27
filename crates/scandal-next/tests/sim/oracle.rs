@@ -881,6 +881,10 @@ fn credit_pressure_does_not_strand_the_frontier() {
     for seed in [408, 567, 866, 1123, 1931] {
         run_case(seed, Host::Threads);
     }
+}
+
+#[test]
+fn partial_refund_with_lent_outputs_makes_progress() {
     // A partial refund still leaves the head in debt.
     run_case(1992, Host::Deterministic);
 }
