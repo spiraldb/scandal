@@ -65,6 +65,7 @@ fn listing(
     }
     let table = Table::new(
         manifest,
+        root.to_str().unwrap(),
         move |path| {
             listing
                 .get(path)
@@ -405,6 +406,17 @@ async fn shared_footer_and_delete_across_batches() -> Result<()> {
     let warm = run()?;
     assert_eq!(result.columns, warm.columns);
     assert!(!warm.reads.contains_key(&deletion));
+    // Identical manifest and relative names under a different dataset root.
+    let copy = tmp.path().join("copy.lance");
+    for dir in ["data", "_deletions"] {
+        fs::create_dir_all(copy.join(dir))?;
+        for file in root.join(dir).read_dir()? {
+            let file = file?;
+            fs::hard_link(file.path(), copy.join(dir).join(file.file_name()))?;
+        }
+    }
+    let other_root = scan_with(&copy, &manifest, &[key, other], None, Some(store.clone()))?;
+    assert_eq!(other_root.reads, result.reads);
     assert_eq!(result.reads[&deletion], 1);
     assert_eq!(result.reads.len(), 2);
     assert!(
@@ -570,7 +582,7 @@ async fn shares_match_source() -> Result<()> {
             .map(|path| {
                 Ok((
                     scandal_next::plan::Object {
-                        name: path.clone().into_bytes(),
+                        name: root.join(path).into_os_string().into_encoded_bytes(),
                         revision: b"lance-table-immutable".to_vec(),
                     },
                     fs::read(root.join(path))?,
@@ -749,7 +761,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
             .map(|(path, bytes)| {
                 (
                     scandal_next::plan::Object {
-                        name: path.clone().into_bytes(),
+                        name: root.join(path).into_os_string().into_encoded_bytes(),
                         revision: b"lance-table-immutable".to_vec(),
                     },
                     bytes.as_slice(),

@@ -2,7 +2,7 @@
 
 A DataFusion host passes a store to `open_with_store` or `open_in_with_store`.
 DuckDB owns one per registration. Keep a store within one namespace and
-access policy. In particular Lance paths are relative to a dataset. A listed
+access policy. Lance qualifies names with the host’s dataset URI. A listed
 table without a host store uses one for the execution. No background work.
 
 Counting reuse roles, six became five. Store and Recipe stay. Pin, its
