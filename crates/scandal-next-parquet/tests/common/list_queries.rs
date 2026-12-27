@@ -10,7 +10,7 @@ use scandal::plan::{AggRequest,Emit,FieldPath,UnnestNullHandling,UnnestSpec};
 use scandal_next::counters;
 use scandal_next::lattice::{Bytes as Buffer,Engine,Lattice,Object,Serial};
 use scandal_next::plan::Plan;
-use scandal_next::scan::{Query,Wanted};
+use scandal_next::scan::{Bank,Config,Engine as Kind,Progress,Query,Scan,Wanted};
 use scandal_next::seam::core::{Name,Span};
 use vortex_array::{ArrayRef,ExecutionCtx};
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
@@ -36,6 +36,8 @@ pub fn data(rng:&mut Rng,n:usize) -> RecordBatch {
 
 pub fn scan(plan:&Arc<Plan>,file:&Bytes,session:&VortexSession,query:Query,batch:u64)
     -> (Vec<Scalar>,[u64;4]) {
+    let sums = matches!(query.emit,Emit::Aggregate { .. });
+    let again = Query { rows:query.rows.clone(),filter:query.filter.clone(),emit:query.emit.clone(),ordered:query.ordered,wanted:match &query.wanted { Wanted::All => Wanted::All,Wanted::First(n) => Wanted::First(*n),Wanted::Candidates(a) => Wanted::Candidates(a.clone()) } };
     let mut l = Lattice::new(b"lists",plan.clone(),query,session.clone()).unwrap();
     l.batch = batch;
     l.sources.push(Object {name:b"file".to_vec(),revision:vec![]});
@@ -52,6 +54,28 @@ pub fn scan(plan:&Arc<Plan>,file:&Bytes,session:&VortexSession,query:Query,batch
         let col = a.unmasked_field(0);
         for i in 0..a.len() { rows.push(col.execute_scalar(i,&mut ctx).unwrap()); }
     }
+    let bytes = file.clone();
+    let bank = Bank::new(1<<20,4,move |jobs| for job in jobs {
+        let span = job.span().bytes.clone();
+        job.take(0).complete(Ok(Buffer(ByteBuffer::from(bytes.slice(span.start as usize..span.end as usize)))),0);
+    });
+    let config = Config { engine:Kind::Cursor,workers:1,bank:Some(bank),objects:vec![Object {name:b"file".to_vec(),revision:vec![]}],batch_rows:batch as usize,..Config::new(session.clone()) };
+    let cursor = Scan::open(plan.clone(),again,config).unwrap();
+    let mut worker = cursor.worker();
+    let mut same = vec![];
+    loop {
+        match worker.step(||0,0).unwrap() {
+            Progress::Output(b) => {
+                let a = b.array.execute::<StructArray>(&mut ctx).unwrap();
+                for i in 0..a.len() { same.push(a.unmasked_field(0).execute_scalar(i,&mut ctx).unwrap()) }
+            }
+            Progress::Done => break,
+            _ => (),
+        }
+    }
+    // Either may give a sum in any number of parts.
+    let total = |rows:&[Scalar]|rows.iter().filter_map(|v|v.as_primitive().as_::<u64>()).sum::<u64>();
+    if sums { assert_eq!(total(&same),total(&rows)) } else { assert_eq!(same,rows) }
     (rows,[outcome.counts.reads,outcome.counts.bytes,work.decodes,work.evaluations])
 }
 
