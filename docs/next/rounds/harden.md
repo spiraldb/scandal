@@ -29,3 +29,22 @@
 | Host review 8 | The last departure cancelled a newly submitted task. Validation outside Tokio panicked. | Recheck under the submission lock, detach abandoned tasks and drop outside. One local read path now reaps finished tasks and reports missing runtimes. The old cache miss counted a read attempt, not necessarily a duplicate. |
 | Host review 9 | An extra handle panicked even after a seat was freed. No evidence DuckDB exceeds MaxThreads in normal use. The submission lock was held in the callback. | Seat lookup and step now share fallible acquisition. Count calls in flight and close admission before drain. Reentrant submission, blocked HTTP, interruption and 2,000 generated worker cases passed. |
 | Host review 10 | Partition 1 of 1 panicked after starting the scan. The stats lock was unavailable during open. | Check bounds first. Publish one execution or shared error through OnceLock, with one atomic claim per partition. Stats return None during open. The row fetcher uses the same initializer. |
+
+### Linux local reads, 9252eae4a → a849e37c4
+
+Ohm release, LTO off, 16 codegen units, compare cursor, warm SF1 lineitem. Four alternating pairs per cell under quiet.sh on node 1. One-minute load 22.84–23.49. Identical sorted answer hashes throughout.
+P selects order key, extended price and comment for part keys 100001–100020 (562 rows). DuckDB repacked Parquet with 2,048-row groups. About 4,350 reads, 54 MB. V aggregates 14 columns of Vortex (95 MB read).
+Medians in ms, process CPU includes planning. Last column is a separate session (load 21.23–22.45) on 9252eae4a disabling just the inline attempt. Median paired CPU change vs median absolute same-build variation over adjacent rounds.
+
+| Scan | Partitions | Wall old → new | CPU old → new | Probe off CPU Δ / noise |
+|---|---:|---:|---:|---:|
+| P | 1 | 543 → 578 | 556 → 709 | +18.6% / 4.5% |
+| P | 8 | 259 → 284 | 891 → 1176 | +16.2% / 1.6% |
+| P | 16 | 243 → 277 | 1059 → 1287 | +17.5% / 6.1% |
+| V | 1 | 207 → 197 | 226 → 282 | +24.5% / 3.9% |
+| V | 8 | 86 → 94 | 378 → 377 | +11.4% / 11.3% |
+| V | 16 | 82 → 105 | 386 → 443 | +7.7% / 4.0% |
+
+P at one partition under strace went from 4,105 preadv2 and 205 pread64 to 4,364 pread64, 4,386 openat and 8,743 statx. NOWAIT only covers the data call. Checked reopen and both metadata calls can block a poller. The old probe held a descriptor and skipped per-read validation.
+A Tokio probe succeeded in block_in_place outside LocalSet and panicked inside LocalSet on the same MultiThread runtime. Runtime flavor cannot safely select that shortcut.
+**Design question.** May a blocking worker pull the next wanted read directly after completion, reusing the checked handle only for consecutive reads of that file and releasing it as soon as demand ends? This keeps per-read checks off pollers and one task path. It cannot save the initial dispatch. The gain is unmeasured.
