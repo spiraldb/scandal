@@ -2,7 +2,12 @@
 //! slots. Its last row handoff drops the directory for the whole group.
 use super::*;
 use planning::overlaps;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role { Frontier, Read, Cpu }
+
 pub(crate) struct Driver {
+    last: Option<Role>,
     worker: Worker<Op,Seat,Engine>,
     left: Option<u64>,
 }
@@ -20,6 +25,15 @@ pub(crate) struct Outside {
 }
 
 impl Outside {
+    pub fn pull(&self, driver:&mut Driver, now:u64, idle:bool) -> Option<Flight> {
+        let root = self.root.load();
+        let d = root.as_deref()?.as_ref().ok()?;
+        if !idle && d.wants.count.load(Acquire)!=0 && d.stay(driver.last,Role::Read) { return None }
+        let flight = d.next_read(now)?;
+        driver.last = Some(Role::Read);
+        Some(flight)
+    }
+
     pub fn next_read(&self,now:u64) -> Option<Flight> {
         self.root.load().as_deref()?.as_ref().ok()?.next_read(now)
     }
@@ -168,7 +182,7 @@ impl Lattice {
 
 impl Outside {
     pub fn driver(&self) -> Option<Driver> {
-        Some(Driver { worker:self.scan.seat()?,left:None })
+        Some(Driver { last:None,worker:self.scan.seat()?,left:None })
     }
 
     pub fn step(&self,driver:&mut Driver,now:&dyn Fn()->u64) -> VortexResult<Progress> {
@@ -179,7 +193,7 @@ impl Outside {
                 Some(Err(e)) => return Err(e.clone()),
                 Some(Ok(device)) => device,
             };
-            match device.poll(&mut driver.worker,&mut driver.left,now) {
+            match device.poll(driver,now) {
                 Ok(Progress::Done) => self.close(None),
                 Err(e) => self.cancel(e),
                 step => return step,
@@ -269,11 +283,37 @@ impl Device {
         deficit.saturating_add(extra).min(self.reads).saturating_sub(self.link.flying())
     }
 
+    // A reader gets first refusal on its next pull. For other seats,
+    // defer a switch while downstream work covers moving and landing a
+    // read. Queued wants count towards coverage only for the frontier.
+    // An empty take always retries without the preference.
+    fn stay(&self, last:Option<Role>, next:Role) -> bool {
+        let Some(last) = last else { return false };
+        if last==next || last==Role::Read || self.workers==1 { return false }
+        let stock = self.scan.stock();
+        let moving = self.movement.load(Relaxed);
+        let (turn,read) = self.cover();
+        let queued = self.wants.count.load(Acquire);
+        let draining = |n:usize, cost:u64| cost.saturating_mul(n as u64) / self.workers as u64;
+        let output = draining(self.output.len(),self.host.load(Relaxed));
+        let ready = draining(stock,turn).saturating_add(output);
+        let flights = draining(self.link.flying(),read);
+        let delay = self.link.mean_ns().saturating_add(moving);
+        match last {
+            Role::Cpu if stock!=0 => {
+                let incoming = if next==Role::Read { flights } else { flights.saturating_add(draining(queued,read)) };
+                ready.saturating_add(incoming) >= delay
+            }
+            Role::Frontier => !self.front.is_empty() && queued<self.need() && ready.saturating_add(flights)>=delay,
+            _ => false,
+        }
+    }
+
     // 5. Refill together when demand exceeds queued spans. A bound can stop the next stretch.
-    fn schedule(&self,idle:bool) -> bool {
+    fn schedule(&self,idle:bool,last:Option<Role>) -> bool {
         let wants = self.wants.count.load(Acquire);
         if wants>0 { self.changed() }
-        if self.front.is_empty() { return false }
+        if self.front.is_empty() || (!idle && self.stay(last,Role::Frontier)) { return false }
         if !idle || self.link.flying()>0 || wants>0 {
             if self.need()<=wants { return false }
         }
@@ -320,7 +360,8 @@ impl Device {
             expose(g,Goal::Visible(0),i,self.groups[k].2);
         }
     }
-    fn poll(&self,worker:&mut Worker<Op,Seat,Engine>,left:&mut Option<u64>,now:&dyn Fn()->u64) -> VortexResult<Progress> {
+    fn poll(&self,driver:&mut Driver,now:&dyn Fn()->u64) -> VortexResult<Progress> {
+        let Driver { worker,left,last } = driver;
         // The caller tells a failure from the end.
         if self.scan.failure().is_some() { return Ok(Progress::Done) }
         let polled = now();
@@ -331,9 +372,13 @@ impl Device {
             *left = Some(polled);
             return Ok(Progress::Output(out.0))
         }
-        if self.schedule(!self.scan.available()) { return Ok(Progress::Continue) }
+        if self.schedule(!self.scan.available(),*last) {
+            *last = Some(Role::Frontier);
+            return Ok(Progress::Continue)
+        }
         let polled = now();
         let result = worker.run_io(|&(g,goal),range,seat,push,after| {
+            *last = Some(if matches!(goal,Goal::Visible(_)|Goal::Entries|Goal::Describe) { Role::Frontier } else { Role::Cpu });
             let begin = now();
             self.movement.store(halfway(self.movement.load(Relaxed),begin.saturating_sub(polled)),Relaxed);
             let Some(&(_,_,base,_)) = self.groups.get(g) else { return Ok(()) };
@@ -360,7 +405,10 @@ impl Device {
         });
         if self.scan.failure().is_some() { return Ok(Progress::Done) }
         match result {
-            Poll::Pending if self.schedule(true) => Ok(Progress::Continue),
+            Poll::Pending if self.schedule(true,None) => {
+                *last = Some(Role::Frontier);
+                Ok(Progress::Continue)
+            }
             Poll::Pending => Ok(Progress::Idle),
             Poll::Ready(Err(_)) => Ok(Progress::Done),
             Poll::Ready(Ok(true)) => Ok(Progress::Continue),

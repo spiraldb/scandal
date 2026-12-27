@@ -427,12 +427,19 @@ impl Worker {
         match &mut self.0 {
             Hand::Present(worker) => worker.step(now_ns, max_reads),
             Hand::Cursor(step,outside) => {
-                let read = || if max_reads == 0 { None } else { outside.next_read(now_ns()).map(|read| Progress::Reads(vec![Read::cursor(read)])) };
-                if let Some(read) = read() { return Ok(read) }
+                // A caller without a seat can still act as a dedicated reader.
+                if step.is_none() && max_reads!=0 && let Some(read) = outside.next_read(now_ns()) {
+                    return Ok(Progress::Reads(vec![Read::cursor(read)]))
+                }
                 if step.is_none() { *step = outside.driver() }
                 let step = step.as_mut().ok_or_else(|| vortex_error::vortex_err!("more workers step a cursor than it has seats"))?;
+                let read = |step:&mut Driver,idle| {
+                    if max_reads==0 { return None }
+                    outside.pull(step,now_ns(),idle).map(|r|Progress::Reads(vec![Read::cursor(r)]))
+                };
+                if let Some(read) = read(step,false) { return Ok(read) }
                 match outside.step(step,&now_ns)? {
-                    Progress::Idle => Ok(read().unwrap_or(Progress::Idle)),
+                    Progress::Idle => Ok(read(step,true).unwrap_or(Progress::Idle)),
                     progress => Ok(progress),
                 }
             }

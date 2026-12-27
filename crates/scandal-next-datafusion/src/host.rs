@@ -83,16 +83,13 @@ impl Host {
         Partition { worker: self.scan.worker(), host: Arc::clone(self), events: vec![] }
     }
 
-    /// Spend one of the partition's turns on a local read. The other reads
-    /// still go to readers that ask when they start.
+    /// Spend this turn on a local read. Only a cache miss goes to a blocking task.
     #[cfg(target_os = "linux")]
-    fn try_local(self: &Arc<Self>) -> bool {
-        if !self.local || self.scan.more_reads() == 0 { return false }
+    fn local_read(self: &Arc<Self>, read:Read) {
         let from = now();
-        let Some(read) = self.scan.next_read(from) else { return false };
         let span = match read.span_in(&self.files.objects) {
             Ok(span) => span,
-            Err(e) => { read.complete(now(),Err(e)); return true }
+            Err(e) => { read.complete(now(),Err(e)); return }
         };
         let (bytes, done) = self.files.cached(span);
         if done == bytes.len() {
@@ -106,7 +103,6 @@ impl Host {
                 reader.complete(bytes);
             });
         }
-        true
     }
 
     /// One batch after each step and completion, including the last step before waiting.
@@ -202,12 +198,25 @@ impl Partition {
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
             let from = if on { now() } else { 0 };
-            let done = worker.step(now, 0)?;
+            // A cursor seat can keep asking for local reads across turns.
+            let pull = cfg!(target_os = "linux") && host.local && host.engine==Engine::Cursor;
+            let done = worker.step(now, usize::from(pull))?;
             note(match &done { Progress::Output(_) => Did::Output, Progress::Idle | Progress::Done => Did::Look, _ => Did::Work }, from, "");
             #[cfg(target_os = "linux")]
-            if left > 0 && matches!(done, Progress::Continue | Progress::Idle) && host.try_local() {
+            if host.engine!=Engine::Cursor && left>0 && host.local
+                && matches!(done, Progress::Continue | Progress::Idle) && host.scan.more_reads()>0
+                && let Some(read) = host.scan.next_read(now()) {
                 left -= 1;
+                host.local_read(read);
             }
+            #[cfg(target_os = "linux")]
+            let done = match done {
+                Progress::Reads(reads) => {
+                    for read in reads { host.local_read(read) }
+                    Progress::Continue
+                }
+                step => step,
+            };
             host.keep_reading()?;
             match done {
                 Progress::Output(batch) => return Ok(Some(batch)),
