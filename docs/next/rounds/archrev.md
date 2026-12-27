@@ -28,3 +28,71 @@ This is an API trap for targeted hosts (U/next.rs:319–324), not a demonstrated
 (H:325–328, F/host.rs:56–60). On return to pool, disarm and pass on pending work, including a ring
 already consumed, as in C/reads.rs:45–52. Recheck all progress sources, including the front (D/mod.rs:239–251,304–308).
 Keep arm then recheck. Race drop against publish and seat reuse with just one remaining poller.
+
+**M · A want must belong to a live consumer.** One group, two four-row pages at offsets 0 and 1600,
+ordered `a >= 0 LIMIT 3`, project a, four seats, one poller. Step to Idle before each pull.
+I got two wants, supplied [0,1,2,3] at 0, received positions [0,1,2], then **had to pull 1600**.
+Its injected error failed the scan. The test that passes cancels a later file (D/tests/pull.rs:54–68).
+Rank closes the suffix, but the queue labels every piece with the group's start. It still passes
+`base < until` (D/decide.rs:84–94, D/mod.rs:254–265, D/io.rs:65–73,108–131,36–38).
+Even a speculative fetch with no continuation counts against completion (D/evidence.rs:108–117,
+C/reads.rs:15–32). Give each subscription a revocable interest tied to its actual strip or shared page.
+At pull, discard the last unwanted one, retire its wait, promote surviving shared demand, retry only live
+members on drop. Cancel explicitly instead of landing fake empty bytes (D/io.rs:47–52,92–99).
+Defer speculative errors to required use under a prefix (J90). Should host-io.md:15–16 distinguish those?
+
+## What to charge
+
+**M · Yes, charge the read in next_read.** O13 and J63–65 conflict with J17,49 and host-io.md:19–20.
+Can the early reservation become a planning estimate only, with a separate charge for actual planner storage?
+D/file.rs:147–157,190–221 buys every new page input plus predicted growth before even applying proofs
+(:234–248). Footer and map wants can precede funding (:97–131), later misses add bytes without funding
+(:306–320), and parser weights disappear (plan/inputs.rs:43–46, P/pages.rs:62–68). The first samples
+charge two bytes for two pages, then 33 for the next (D/tests/feed.rs:3–15). This is neither a peak nor
+a bound. H:97–99 promises one exception. D/records.rs:56–68 leaves H:279 peak at its default.
+
+**M · Exempt only the dependency chain of the earliest unfinished delivery.** I ran one poller with
+128 seats and read slots, memory 1, two projected columns of 64 rows, one byte per row, contiguous.
+Two-row pages gave two 2-byte reads. Changing just B's ends to 1,3,…,63,64 gave 65 advertised reads
+and **one 128-byte pull**. No filter. Delivering 0..2 needs A through 2 and B through 3.
+Every decision extends the exemption to the ends of *all* its projections, transitively across the file
+(D/decide.rs:107–110, D/mod.rs:181–204, D/file.rs:212–252, C/memory.rs:33–40).
+The fix cannot be “first stretch only”. A page can need a later decision which needs another page
+(J45–47, D/tests.rs:457–490). Promote required tests, layouts, coverage, reads and decode recursively,
+including a shared maker, never a neighbour's independent output. Optional proofs can fall back to exact.
+One such chain may overdraw, with debt visible until released. A hard host cap needs an explicit
+cannot-fit result. Waiting for a release from that same delivery deadlocks (J45–47, H:97–99).
+
+**M · One charge per backing allocation.** In the pull commit (D/io.rs:103–143) choose the urgent
+live seed before physical neighbours. Atomically take a flight and charge the union including gaps once.
+Trim neighbours to fit, never borrow to bridge. Skip blocked seeds, register and recheck on release
+and on head change (C/memory.rs:27–40, D/reduce.rs:145–155). A dropped flight refunds and reoffers.
+On success transfer the charge to the buffer through the last slice (seam/mod.rs:31–50). Before decode
+reserve predicted *additional* storage once at the page maker, reconcile actual retained allocations,
+and transfer credit through aliases or explicitly to the host. Zero-copy mustn't pay twice. Currently
+the grant follows the first strip, crossing users and queued output, then falls off at pop even if arrays
+survive (D/file.rs:222–229, D/reduce.rs:28–32,135–146, D/mod.rs:292–296, H:172–184).
+Charge resident-only work too. Use shared host credit for concurrent scans or call these per-scan limits
+(D/mod.rs:128–143, F/host.rs:62–69, U/next.rs:296–304). Which owner arbitrates overdraft across scans (J49)?
+
+## What else can still be written
+
+**M · One owner from demand to completion.** Ordinary scan reads already consume once and requeue on
+drop (H:195–246). Binding instead joins in step, returns a copyable Span and accepts any matching length
+(seam/load.rs:58–75,116–136, plan/inputs.rs:17–23). I discarded a pull. Next step had neither value
+nor read. Another Load accepted those bytes without issuing anything. Use the same non-copyable token
+bound to its origin. Internally `after(None,…, |_| {})` on a fresh slot with no other holder left my
+core Pending forever (C/reads.rs:15–32,56–63). Make registering the first waiter enqueue its maker
+in the same operation or cancel on unwind. Hide Slot.value and route every completion through land
+(C/coverage.rs:55–59,68–87). This misuse is possible below Scan, not observed in the adapters.
+
+**M · Count distinct obligations.** In the public core I settled and delivered two new stretches
+both 0..4 against one page 0..8. It published once and ended successfully, missing 4..8.
+OnceLock protects each instance. Page and scan both subtract lengths (C/coverage.rs:18–41, C/mod.rs:139–153).
+Make only a scan-owned partition yield a linear interval, consumed by settlement then delivery.
+Split or close the suffix through that partition, including address holes (D/decide.rs:84–101).
+Keep separate facts for coverage, pending outputs and last use. Derive all three from the same intersections
+instead of counting again at layout, strip construction, Emit and retirement (D/file.rs:134–141,162–177,372–380,
+D/reduce.rs:135–143). Give each test or advice join its own one-shot completion, replacing the reused
+`missing` and sentinel (D/decide.rs:14–17,68–72,102–126). The two gate arrivals should have different
+consuming methods. Two identical signals now also open the gate (D/decide.rs:6–12, D/mod.rs:280–284).
