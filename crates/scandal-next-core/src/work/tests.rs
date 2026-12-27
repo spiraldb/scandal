@@ -92,19 +92,30 @@ mod models {
         assert!(count.load(Relaxed) > 1);
     }
 
+    fn park(result: Result<Charge, Waiter>) -> Option<Charge> {
+        match result {
+            Ok(charge) => Some(charge),
+            Err(waiter) => {
+                thread::yield_now();
+                waiter.park();
+                None
+            }
+        }
+    }
+
     #[test]
     fn loom_a_refund_racing_the_other_heads_request() {
         check(|| {
             let bank = Memory::new(1);
             let first: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-            let charge = bank.take(2, true, &first, || unreachable!()).unwrap();
+            let charge = bank.take(2, true, &first).unwrap();
             let calls = Arc::new(AtomicUsize::new(0));
             let called = calls.clone();
             let second: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 called.fetch_add(1, Relaxed);
             });
             let t = thread::spawn(move || drop(charge));
-            let got = bank.take(2, true, &second, || {});
+            let got = park(bank.take(2, true, &second));
             t.join().unwrap();
             assert_eq!(usize::from(got.is_some()) + calls.load(Relaxed), 1);
             assert_eq!(bank.peak(), 2);
@@ -120,12 +131,41 @@ mod models {
             let owner: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 called.fetch_add(1, Relaxed);
             });
-            let charge = bank.take(1, false, &owner, || unreachable!()).unwrap();
+            let charge = bank.take(1, false, &owner).unwrap();
             let t = thread::spawn(move || drop(charge));
-            let got = bank.take(1, false, &owner, || {});
+            let got = park(bank.take(1, false, &owner));
             t.join().unwrap();
             assert_eq!(usize::from(got.is_some()) + calls.load(Relaxed), 1);
             assert_eq!(bank.peak(), 1);
+        })
+    }
+
+    #[test]
+    fn loom_a_second_taker_cannot_hide_a_parking_waiter() {
+        check(|| {
+            let bank = Memory::new(3);
+            let holder: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let mut large = bank.take(3, false, &holder).unwrap();
+            let small = large.split(1).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = calls.clone();
+            let owner: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                called.fetch_add(1, Relaxed);
+            });
+            let other = bank.clone();
+            let taker = thread::spawn(move || {
+                drop(park(other.take(1, false, &holder)));
+            });
+            drop(small);
+            let other = bank.clone();
+            let waiting = owner.clone();
+            let waiter = thread::spawn(move || {
+                park(other.take(3, false, &waiting))
+            });
+            taker.join().unwrap();
+            let got = waiter.join().unwrap();
+            drop(large);
+            assert_eq!(usize::from(got.is_some()) + calls.load(Relaxed), 1);
         })
     }
 
@@ -583,7 +623,6 @@ fn abandoned_delivery_refunds_the_memory() {
                 100,
                 false,
                 &(Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>),
-                || unreachable!(),
             )
             .unwrap();
         assert_eq!(bank.drawn(), 100);

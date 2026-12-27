@@ -62,12 +62,11 @@ pub(crate) struct Bind {
 impl Bind {
     pub(crate) fn finish(self, span: Span, result: Option<VortexResult<ByteBuffer>>) {
         let Some(io) = self.io.upgrade() else { return };
+        let result = result.map(|bytes| bytes.map(|b| paid(b, self.credit)));
         let mut io = io.lock();
         io.flying.retain(|s| *s != span);
         match result {
-            Some(bytes) => io
-                .completed
-                .push((span, bytes.map(|b| paid(b, self.credit)))),
+            Some(bytes) => io.completed.push((span, bytes)),
             None => io.wanted.push(span),
         }
     }
@@ -250,6 +249,9 @@ impl<T: Send + Sync + 'static> Load<T> {
             .collect();
         io.wanted = union(missing, &known);
         io.wanted.reverse();
+        if io.wanted.is_empty() && io.flying.is_empty() && io.completed.is_empty() {
+            vortex_bail!("a footer waits for nothing")
+        }
         Ok(None)
     }
 
@@ -258,9 +260,14 @@ impl<T: Send + Sync + 'static> Load<T> {
     pub fn next_read(&mut self) -> Option<Read> {
         let mut io = self.io.lock();
         let span = *io.wanted.last()?;
-        let credit = self
-            .bank
-            .take(span.len as usize, io.flying.is_empty(), &self.wake, || {})?;
+        let credit = match self.bank.take(span.len as usize, io.flying.is_empty(), &self.wake) {
+            Ok(credit) => credit,
+            Err(waiter) => {
+                drop(io);
+                waiter.park();
+                return None;
+            }
+        };
         io.wanted.pop();
         io.flying.push(span);
         Some(Read::bind(
