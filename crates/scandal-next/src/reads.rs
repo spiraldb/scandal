@@ -185,16 +185,6 @@ impl<D: Driver> Flight<D> {
         }
     }
 
-    pub fn more_for_object(&self) -> bool {
-        let Some(owner) = self.scheduler.upgrade() else { return false };
-        let Some(queue) = owner.reads().queue.try_lock() else { return false };
-        let mut first = self.pieces[0].0.clone();
-        first.span.offset = 0;
-        first.span.len = 0;
-        queue.pending.range(first.clone()..).take_while(|(a, _)| a.source == first.source)
-            .any(|(_, pieces)| pieces.iter().any(|p| p.strong_count() > 0))
-    }
-
     pub fn land(self, now: u64, result: VortexResult<ByteBuffer>) {
         self.records
             .flying

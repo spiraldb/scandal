@@ -20,7 +20,7 @@ use scandal_next::scan::{
     Config, LinkEstimate, Memory, Progress, Query, Scan, TopK, Wanted, Worker,
 };
 use scandal_next::seam::Load;
-use scandal_next::files::{Handoff, Reader};
+use scandal_next::files::{FileOps, Reader};
 use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
 use vortex::array::memory::MemorySessionExt;
@@ -99,7 +99,7 @@ impl Bound {
         let mut reader = Reader::default();
         let file = File {
             files: Arc::clone(&files), start: Instant::now(),
-            context: ClientContextPtr(context), remote: None,
+            context: ClientContextPtr(context),
             allocator: DuckDbAllocator::for_read(session.allocator()),
         };
         file.fetch(Span { object: 0, offset: 0, len: 0 }, &mut reader)?;
@@ -303,7 +303,7 @@ impl Files {
 
     fn check(&self, index: usize, context: &ClientContextPtr) -> VortexResult<()> {
         if self.list.version(index).is_some_and(Snapshot::local) {
-            let (_, version) = Snapshot::open(context, &self.list.locations[index])?;
+            let version = Snapshot::check_local(context, &self.list.locations[index])?;
             self.list.pin(index, version)?;
         }
         Ok(())
@@ -315,7 +315,6 @@ impl Files {
 }
 
 pub(crate) struct File {
-    remote: Option<Handoff<FsFile>>,
     files: Arc<Files>,
     allocator: BufferAllocatorRef,
     start: Instant,
@@ -334,10 +333,7 @@ impl File {
 
     pub(super) fn fetch_read(&self, read: &scandal_next::scan::Read, reader: &mut Reader<FsFile>) -> VortexResult<ByteBuffer> {
         let span = read.span_in(&self.files.list.objects)?;
-        let result = match &self.remote {
-            Some(handles) => handles.serve(read, span, |h| self.fetch(span, h)),
-            None => self.fetch(span, reader),
-        }?;
+        let result = self.fetch(span, reader)?;
         if span.len == 0 {
             let i = span.object as usize;
             let cell = self.files.footer(&self.context, span.object, self.files.list.version(i).unwrap().len())?;
@@ -347,15 +343,29 @@ impl File {
     }
 
     fn fetch(&self, span: Span, reader: &mut Reader<FsFile>) -> VortexResult<ByteBuffer> {
-        let list = &self.files.list;
+        Ok(reader.read(&self.files.list, self, span, true)?.expect("blocking read"))
+    }
+}
+
+impl FileOps for FsFile {
+    type Location = String;
+    type Version = Snapshot;
+    type Context = File;
+
+    fn open(context: &File, path: &String) -> VortexResult<(Self, Snapshot)> {
+        Snapshot::open(&context.context, path)
+    }
+
+    fn read(&mut self, context: &File, span: Span, wait: bool) -> VortexResult<Option<ByteBuffer>> {
+        if !wait { return Ok(None); }
         let request = ByteRead::Range {
             byte_offset: span.offset, len_bytes: span.len, alignment: Alignment::new(64),
         };
-        Ok(reader.read(list, span, true,
-            |path| Snapshot::open(&self.context, path),
-            |file| file.range(&self.files.session, &self.allocator, request).map(|r| Some(r.bytes.unwrap_host())),
-            |file, prior| Snapshot::observe(file, &list.locations[span.object as usize], Some(prior)),
-        )?.expect("blocking read"))
+        self.range(&context.files.session, &context.allocator, request).map(|r| Some(r.bytes.unwrap_host()))
+    }
+
+    fn version(&self, path: &String) -> VortexResult<Snapshot> {
+        Snapshot::observe(self, path)
     }
 }
 
@@ -393,7 +403,6 @@ pub(super) struct Local {
     // Withdraw a parked task before dropping the worker can notify its peers.
     wait: WorkerWaitState,
     worker: Worker,
-    reader: Reader<FsFile>,
     #[cfg(feature = "_test-harness")]
     thread: ThreadId,
 }
@@ -415,7 +424,6 @@ impl Host {
         config.bank = Some(bank);
         let file = File {
             allocator: DuckDbAllocator::for_read(files.session.allocator()),
-            remote: remote.then(|| Handoff::new(files.list.locations.len())),
             files,
             start: Instant::now(),
             context: ClientContextPtr(context),
@@ -465,7 +473,6 @@ impl Host {
     pub fn local(&self) -> Local {
         Local {
             worker: self.reading.scan.worker(),
-            reader: Reader::default(),
             wait: WorkerWaitState::default(),
             #[cfg(feature = "_test-harness")]
             thread: thread::current().id(),
@@ -491,95 +498,93 @@ impl Host {
             Ok(seat) => &bells.0[seat],
             Err(error) => return Polled::Ready(Some(Err(error))),
         };
-        loop {
-            if file.interrupted() {
-                scan.cancel(vortex_err!("DuckDB query interrupted"));
-            }
-            let epoch = bell.epoch();
-            let progress = local.worker.step(|| file.now());
-            self.reading.keep_reading();
-            match progress {
-                Err(error) => return Polled::Ready(Some(Err(error))),
-                Ok(Progress::Done) => {
-                    local.reader = Reader::default();
-                    let result = self.validated.get_or_init(|| {
-                        file.files.validate(&file.context)
-                            .inspect_err(|e| scan.cancel(e.clone()))
-                    });
-                    return Polled::Ready(result.as_ref().err().cloned().map(Err));
-                }
-                Ok(Progress::Output(batch)) => {
-                    // A LIMIT can stop the pipeline without asking for Done.
-                    let index = if file.files.list.locations.len() == 1 {
-                        0
-                    } else {
-                        (batch.start / Directory::STRIDE) as usize
-                    };
-                    let valid = if self.local && cfg!(unix) {
-                        file.fetch(Span { object: index as u32, offset: 0, len: 0 }, &mut local.reader).map(drop)
-                    } else {
-                        local.reader = Reader::default();
-                        file.files.check(index, &file.context)
-                    };
-                    if let Err(e) = valid {
-                        scan.cancel(e.clone());
-                        return Polled::Ready(Some(Err(e)));
+        let batch = 'drive: loop {
+            // A reader belongs to one uninterrupted turn. No handle
+            // survives into a wait, validation or output conversion.
+            let epoch = {
+                let mut reader = Reader::default();
+                loop {
+                    if file.interrupted() {
+                        scan.cancel(vortex_err!("DuckDB query interrupted"));
                     }
-                    if cfg!(any(test, feature = "_test-harness")) {
-                        NATIVE_IO_STATS
-                            .next_bytes
-                            .fetch_add(batch.array.nbytes(), Relaxed);
-                        NATIVE_IO_STATS
-                            .next_rows
-                            .fetch_add(batch.array.len() as u64, Relaxed);
-                    }
-                    if matches!(self.output, Output::Rows(Some(_))) {
-                        let ids = batch.positions();
-                        let mut ctx = session.create_execution_ctx();
-                        let array =
-                            batch
-                                .array
-                                .execute::<StructArray>(&mut ctx)
-                                .and_then(|array| {
-                                    let len = array.len();
-                                    let parts = array.into_data_parts();
-                                    let names: FieldNames =
-                                        std::iter::once("file_row_number".into())
-                                            .chain(parts.struct_fields.names().iter().cloned())
-                                            .collect();
-                                    let mut fields =
-                                        vec![PrimitiveArray::from_iter(ids).into_array()];
-                                    fields.extend(parts.fields);
-                                    Ok(StructArray::try_new(names, fields, len, parts.validity)?
-                                        .into_array())
-                                });
-                        return Polled::Ready(Some(array));
-                    }
-                    return Polled::Ready(Some(Ok(batch.array)));
-                }
-                Ok(Progress::Idle) => {
-                    // Without anything else to do it reads, unless tasks do and it can leave its thread.
-                    let leaves = !self.local
-                        && self.reading.has_tasks()
-                        && matches!(waiting, Waiting::Park(_));
-                    if !leaves && self.reading.read_one(&mut local.reader) {
-                        continue;
-                    }
-                    match local.wait.wait(bell.waiter_at(epoch), waiting, || file.interrupted()) {
-                        Ok(true) => return Polled::Blocked(IoWait::Parked),
-                        Ok(false) => {}
-                        Err(error) => {
-                            scan.cancel(error.clone());
-                            return Polled::Ready(Some(Err(error)));
+                    let epoch = bell.epoch();
+                    let progress = local.worker.step(|| file.now());
+                    self.reading.keep_reading();
+                    match progress {
+                        Err(error) => return Polled::Ready(Some(Err(error))),
+                        Ok(Progress::Done) => break 'drive None,
+                        Ok(Progress::Output(batch)) => break 'drive Some(batch),
+                        Ok(Progress::Idle) => {
+                            let leaves = !self.local && self.reading.has_tasks()
+                                && matches!(waiting, Waiting::Park(_));
+                            if leaves || !self.reading.read_one(&mut reader) {
+                                break epoch;
+                            }
+                        }
+                        Ok(Progress::Continue) => {
+                            if self.local || !self.reading.has_tasks() {
+                                self.reading.read_one(&mut reader);
+                            }
                         }
                     }
                 }
-                Ok(Progress::Continue) => {
-                    if self.local || !self.reading.has_tasks() {
-                        self.reading.read_one(&mut local.reader);
-                    }
+            };
+            match local.wait.wait(bell.waiter_at(epoch), waiting, || file.interrupted()) {
+                Ok(true) => return Polled::Blocked(IoWait::Parked),
+                Ok(false) => {}
+                Err(error) => {
+                    scan.cancel(error.clone());
+                    return Polled::Ready(Some(Err(error)));
                 }
             }
+        };
+        let Some(batch) = batch else {
+            let result = self.validated.get_or_init(|| {
+                file.files.validate(&file.context)
+                    .inspect_err(|e| scan.cancel(e.clone()))
+            });
+            return Polled::Ready(result.as_ref().err().cloned().map(Err));
+        };
+        // A LIMIT can stop the pipeline without asking for Done.
+        let index = if file.files.list.locations.len() == 1 {
+            0
+        } else {
+            (batch.start / Directory::STRIDE) as usize
+        };
+        if let Err(e) = file.files.check(index, &file.context) {
+            scan.cancel(e.clone());
+            return Polled::Ready(Some(Err(e)));
         }
+        if cfg!(any(test, feature = "_test-harness")) {
+            NATIVE_IO_STATS
+                .next_bytes
+                .fetch_add(batch.array.nbytes(), Relaxed);
+            NATIVE_IO_STATS
+                .next_rows
+                .fetch_add(batch.array.len() as u64, Relaxed);
+        }
+        if matches!(self.output, Output::Rows(Some(_))) {
+            let ids = batch.positions();
+            let mut ctx = session.create_execution_ctx();
+            let array =
+                batch
+                    .array
+                    .execute::<StructArray>(&mut ctx)
+                    .and_then(|array| {
+                        let len = array.len();
+                        let parts = array.into_data_parts();
+                        let names: FieldNames =
+                            std::iter::once("file_row_number".into())
+                                .chain(parts.struct_fields.names().iter().cloned())
+                                .collect();
+                        let mut fields =
+                            vec![PrimitiveArray::from_iter(ids).into_array()];
+                        fields.extend(parts.fields);
+                        Ok(StructArray::try_new(names, fields, len, parts.validity)?
+                            .into_array())
+                    });
+            return Polled::Ready(Some(array));
+        }
+        Polled::Ready(Some(Ok(batch.array)))
     }
 }

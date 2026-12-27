@@ -447,37 +447,48 @@ pub(crate) struct Snapshot(FooterVersion, Option<(i64, i64)>);
 impl Snapshot {
     pub(crate) fn open(context: &ClientContextPtr, path: &str) -> VortexResult<(FsFile, Self)> {
         let file = FsFile::open(context.0, path)?;
-        let snapshot = Self::observe(&file, path, None)?;
+        let snapshot = Self::observe(&file, path)?;
+        #[cfg(unix)]
+        if let FooterVersion::Local(meta) = &snapshot.0 {
+            let id = file.local_stats()?.ok_or_else(|| vortex_err!("no stable identity for {path}"))?;
+            if (meta.dev, meta.ino) != (id.dev, id.ino) {
+                vortex_bail!("file changed while opening {path}")
+            }
+        }
         Ok((file, snapshot))
     }
 
-    pub(crate) fn observe(file: &FsFile, path: &str, prior: Option<&Self>) -> VortexResult<Self> {
+    pub(crate) fn observe(file: &FsFile, path: &str) -> VortexResult<Self> {
         if !file.is_local_parallel_safe() {
             let version = file.version()?.ok_or_else(|| vortex_err!("no stable version for {path}"))?;
             return Ok(Self(FooterVersion::Remote(version, file.size()?), None));
         }
         #[cfg(unix)]
-        {
-            // DuckDB identifies the opened inode but Stats lacks ctime.
-            // Once matched, the held descriptor keeps that same inode.
-            let meta = std::fs::metadata(path).map_err(|e| vortex_err!("{path}: {e}"))?;
-            if prior.is_none() {
-                let id = file.local_stats()?.ok_or_else(|| vortex_err!("no stable identity for {path}"))?;
-                if (meta.dev(), meta.ino()) != (id.dev, id.ino) {
-                    vortex_bail!("file changed while opening {path}")
-                }
-            }
-            let version = LocalFileIdentity {
-                len: meta.len(),
-                mtime_us: meta.mtime().saturating_mul(1_000_000).saturating_add(meta.mtime_nsec() / 1000),
-                dev: meta.dev(),
-                ino: meta.ino(),
-            };
-            Ok(Self(FooterVersion::Local(version), Some((meta.ctime(), meta.ctime_nsec()))))
-        }
+        return Self::at_path(path);
         #[cfg(not(unix))]
         Ok(Self(FooterVersion::Local(file.local_stats()?
             .ok_or_else(|| vortex_err!("no stable identity for {path}"))?), None))
+    }
+
+    pub(crate) fn check_local(_context: &ClientContextPtr, path: &str) -> VortexResult<Self> {
+        #[cfg(unix)]
+        return Self::at_path(path);
+        #[cfg(not(unix))]
+        Ok(Self::open(_context, path)?.1)
+    }
+
+    #[cfg(unix)]
+    fn at_path(path: &str) -> VortexResult<Self> {
+        // DuckDB identifies the opened inode but Stats lacks ctime.
+        // Once matched, the held descriptor keeps that same inode.
+        let meta = std::fs::metadata(path).map_err(|e| vortex_err!("{path}: {e}"))?;
+        let version = LocalFileIdentity {
+            len: meta.len(),
+            mtime_us: meta.mtime().saturating_mul(1_000_000).saturating_add(meta.mtime_nsec() / 1000),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        Ok(Self(FooterVersion::Local(version), Some((meta.ctime(), meta.ctime_nsec()))))
     }
 
     pub(crate) fn len(&self) -> u64 {

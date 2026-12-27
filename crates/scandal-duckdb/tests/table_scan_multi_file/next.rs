@@ -223,11 +223,18 @@ fn next_interrupt_and_bad_middle_page() -> VortexResult<()> {
     ))?;
     let sources = ["read_parquet", "scandal_parquet", "next_parquet"]
         .map(|name| format!("{name}('{}')", file.display()));
+    let handles = IO.open_files.load(Ordering::Relaxed);
     for source in &sources {
         interrupt(
             &conn,
             &format!("SELECT sum(hash(id+i)) FROM {source} CROSS JOIN range(1000) t(i)"),
         );
+        if source.starts_with("next_") {
+            assert_eq!(IO.open_files.load(Ordering::Relaxed), handles);
+            let result = conn.query(&format!("SELECT id FROM {source} LIMIT 1"))?;
+            assert_eq!(result.row_count(), 1);
+            assert_eq!(IO.open_files.load(Ordering::Relaxed), handles);
+        }
         assert_eq!(
             conn.query(&format!("SELECT id FROM {source} WHERE id=7"))?
                 .row_count(),
@@ -256,6 +263,7 @@ fn next_interrupt_and_bad_middle_page() -> VortexResult<()> {
         let before = counters();
         let error = conn.query(&format!("SELECT id FROM {bad}")).unwrap_err();
         if bad.starts_with("next_") {
+            assert_eq!(IO.open_files.load(Ordering::Relaxed), handles);
             assert!(
                 counters()[6] > before[6],
                 "failure before first output: {error}"

@@ -3,12 +3,10 @@ use once_cell::race::OnceBox;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use crossbeam_queue::SegQueue;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::plan::{Object, Span};
-use crate::scan::Read;
 
 pub struct Files<L, V> {
     pub objects: Vec<Object>,
@@ -61,26 +59,7 @@ impl<L, V: Eq> Files<L, V> {
         Ok(version)
     }
 
-    /// A store's metadata is its handle. Conditional range requests
-    /// return their own observation, with no second HEAD.
-    pub async fn read_async(
-        &self, span: Span,
-        open: impl AsyncFnOnce() -> VortexResult<V>,
-        read: impl AsyncFnOnce(&V) -> VortexResult<(ByteBuffer, V)>,
-    ) -> VortexResult<ByteBuffer> {
-        let i = span.object as usize;
-        let handle = match self.version(i) {
-            Some(pin) => pin,
-            None => self.pin(i, open().await?)?,
-        };
-        if span.len == 0 { return Ok(ByteBuffer::empty()); }
-        self.issue(span);
-        let (bytes, observed) = read(handle).await?;
-        self.pin(i, observed)?;
-        Ok(bytes)
-    }
-
-    fn issue(&self, span: Span) {
+    pub fn issue(&self, span: Span) {
         self.reads.fetch_add(1, Relaxed);
         self.bytes.fetch_add(span.len.into(), Relaxed);
     }
@@ -90,85 +69,113 @@ impl<L, V: Eq> Files<L, V> {
     }
 }
 
+/// Host operations on a checked handle. A nonblocking read may decline,
+/// leaving its prefix on the handle for the same range on a blocking thread.
+pub trait FileOps: Sized {
+    type Location;
+    type Version: Eq;
+    type Context;
+    fn open(context: &Self::Context, location: &Self::Location) -> VortexResult<(Self, Self::Version)>;
+    fn read(&mut self, context: &Self::Context, span: Span, wait: bool) -> VortexResult<Option<ByteBuffer>>;
+    fn version(&self, location: &Self::Location) -> VortexResult<Self::Version>;
+    fn lend(&self) -> Option<Self> { None }
+}
+
 pub struct Reader<H>(Option<(Arc<()>, u32, H)>);
 
 impl<H> Default for Reader<H> {
     fn default() -> Self { Self(None) }
 }
 
-impl<H> Reader<H> {
-    pub fn handle(&self) -> Option<&H> {
-        self.0.as_ref().map(|(_, _, h)| h)
-    }
-
-    pub fn handle_mut(&mut self) -> Option<&mut H> {
-        self.0.as_mut().map(|(_, _, h)| h)
-    }
-
-    pub fn lend(&self, share: impl FnOnce(&H) -> Option<H>) -> Option<Self> {
+impl<H: FileOps> Reader<H> {
+    pub fn lend(&self) -> Option<Self> {
         let (bind, id, handle) = self.0.as_ref()?;
-        Some(Self(Some((bind.clone(), *id, share(handle)?))))
+        Some(Self(Some((bind.clone(), *id, handle.lend()?))))
     }
 
-    /// May decline only before a blocking operation. A prefix belongs to
-    /// the handle until this same span is resumed on a blocking thread.
-    pub fn read<L, V: Eq>(
-        &mut self, files: &Files<L, V>, span: Span, wait: bool,
-        open: impl FnOnce(&L) -> VortexResult<(H, V)>,
-        read: impl FnOnce(&mut H) -> VortexResult<Option<ByteBuffer>>,
-        version: impl FnOnce(&H, &V) -> VortexResult<V>,
+    pub fn read(
+        &mut self, files: &Files<H::Location, H::Version>, context: &H::Context,
+        span: Span, wait: bool,
     ) -> VortexResult<Option<ByteBuffer>> {
         let i = span.object as usize;
-        if self.0.as_ref().is_none_or(|(bind, id, _)| {
-            *id != span.object || !Arc::ptr_eq(bind, &files.bind)
+        let prior = self.0.take();
+        let Some(location) = files.locations.get(i) else { vortex_bail!("unknown file {i}") };
+        // Only a successful read or a nonblocking miss can retain the handle.
+        let mut active = match prior.filter(|(bind, id, _)| {
+            *id == span.object && Arc::ptr_eq(bind, &files.bind)
         }) {
-            self.0 = None;
-            if !wait { return Ok(None); }
-            let Some(location) = files.locations.get(i) else { vortex_bail!("unknown file {i}") };
-            let (handle, observed) = open(location)?;
-            files.pin(i, observed)?;
-            self.0 = Some((files.bind.clone(), span.object, handle));
-            if span.len == 0 { return Ok(Some(ByteBuffer::empty())); }
-        }
-        let (_, _, handle) = self.0.as_mut().unwrap();
-        let result = if span.len == 0 {
-            if !wait { return Ok(None); }
-            Ok(Some(ByteBuffer::empty()))
-        } else {
-            let result = read(handle);
-            if matches!(result, Ok(None)) { return result; }
-            files.issue(span);
-            result
+            Some(active) => active,
+            None if !wait => return Ok(None),
+            None => {
+                let (handle, observed) = H::open(context, location)?;
+                files.pin(i, observed)?;
+                let active = (files.bind.clone(), span.object, handle);
+                if span.len == 0 {
+                    self.0 = Some(active);
+                    return Ok(Some(ByteBuffer::empty()));
+                }
+                active
+            }
         };
-        files.pin(i, version(handle, files.version(i).unwrap())?)?;
-        result
-    }
-}
-
-/// Exclusive handles circulate only within one execution.
-pub struct Handoff<H>(Vec<SegQueue<Reader<H>>>);
-
-impl<H> Handoff<H> {
-    pub fn new(count: usize) -> Self {
-        Self((0..count).map(|_| SegQueue::new()).collect())
-    }
-
-    pub fn serve<T>(&self, request: &Read, span: Span, run: impl FnOnce(&mut Reader<H>) -> VortexResult<T>) -> VortexResult<T> {
-        let queue = &self.0[span.object as usize];
-        let mut reader = queue.pop().unwrap_or_default();
-        let result = run(&mut reader)?;
-        if span.len == 0 || request.more_for_object() {
-            queue.push(reader);
+        let result = if span.len == 0 {
+            Ok(wait.then(ByteBuffer::empty))
+        } else {
+            active.2.read(context, span, wait)
+        };
+        if !matches!(result, Ok(None)) {
+            if span.len != 0 { files.issue(span); }
+            files.pin(i, active.2.version(location)?)?;
         }
-        Ok(result)
+        let bytes = result?;
+        self.0 = Some(active);
+        Ok(bytes)
     }
 }
 
-#[test]
-fn repeated_locations_keep_distinct_rows_but_share_the_bind_version() {
-    let files = Files::new(vec!["a", "b", "a"], |p| p.as_bytes().to_vec());
-    files.pin(0, 1).unwrap();
-    files.pin(1, 2).unwrap();
-    assert_ne!(files.objects[0].revision, files.objects[2].revision);
-    assert!(files.pin(2, 2).is_err());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_locations_keep_distinct_rows_but_share_the_bind_version() {
+        let files = Files::new(vec!["a", "b", "a"], |p| p.as_bytes().to_vec());
+        files.pin(0, 1).unwrap();
+        files.pin(1, 2).unwrap();
+        assert_ne!(files.objects[0].revision, files.objects[2].revision);
+        assert!(files.pin(2, 2).is_err());
+    }
+
+    struct Handle(Arc<AtomicU64>);
+
+    impl FileOps for Handle {
+        type Location = u8;
+        type Version = ();
+        type Context = Arc<AtomicU64>;
+
+        fn open(opens: &Self::Context, _: &u8) -> VortexResult<(Self, ())> {
+            assert_eq!(Arc::strong_count(opens), 1, "previous handle still open");
+            opens.fetch_add(1, Relaxed);
+            Ok((Self(opens.clone()), ()))
+        }
+
+        fn read(&mut self, _: &Self::Context, span: Span, _: bool) -> VortexResult<Option<ByteBuffer>> {
+            if span.offset != 0 { vortex_bail!("read failed") }
+            Ok(Some(vec![self.0.load(Relaxed) as u8].into()))
+        }
+
+        fn version(&self, _: &u8) -> VortexResult<()> { Ok(()) }
+    }
+
+    #[test]
+    fn a_reader_reuses_only_consecutive_successes() {
+        let files = Files::new(vec![0, 1], |id| vec![*id]);
+        let opens = Arc::new(AtomicU64::new(0));
+        let mut reader = Reader::<Handle>::default();
+        let mut read = |object, offset| reader.read(&files, &opens, Span { object, offset, len: 1 }, true);
+        for (i, n) in [(0, 1), (0, 1), (1, 2)] {
+            assert_eq!(read(i, 0).unwrap().unwrap().as_slice(), [n]);
+        }
+        assert!(read(1, 1).is_err());
+        assert_eq!(Arc::strong_count(&opens), 1);
+    }
 }

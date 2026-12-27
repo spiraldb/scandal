@@ -213,3 +213,33 @@ fn an_early_sink_drains_the_async_readers() -> VortexResult<()> {
     assert_eq!(IO.open_files.load(Relaxed), before);
     Ok(())
 }
+
+#[test]
+fn parked_pipeline_leaves_only_the_read_in_progress_open() -> VortexResult<()> {
+    let Some(slow) = slow()? else { return Ok(()) };
+    let conn = slow.db.connect()?;
+    let conn: &ConnectionRef = &conn;
+    conn.query("SET threads=1")?;
+    conn.query("SET async_threads=1")?;
+    let sql = format!("SELECT sum(hash(id)) FROM {}", slow.table);
+    let handles = IO.open_files.load(SeqCst);
+    let parks = IO.parked.load(SeqCst);
+    *slow.server.gate.held.lock().unwrap() = slow.groups[3].clone();
+    thread::scope(|scope| {
+        let query = scope.spawn(|| rows(conn, &sql).map(|r| r.len()));
+        let start = Instant::now();
+        while (slow.server.gate.blocked.load(SeqCst) == 0 || IO.parked.load(SeqCst) == parks)
+            && !query.is_finished() && start.elapsed() < PATIENCE
+        {
+            thread::yield_now();
+        }
+        let live = IO.open_files.load(SeqCst);
+        let blocked = slow.server.gate.blocked.load(SeqCst);
+        *slow.server.gate.held.lock().unwrap() = 0..0;
+        assert_eq!(query.join().unwrap().unwrap(), 1);
+        assert!(IO.parked.load(SeqCst) > parks && blocked > 0);
+        assert_eq!(live, handles + 1);
+    });
+    assert_eq!(IO.open_files.load(SeqCst), handles);
+    Ok(())
+}

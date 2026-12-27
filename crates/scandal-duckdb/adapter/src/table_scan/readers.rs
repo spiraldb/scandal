@@ -219,8 +219,19 @@ impl Reader {
                 return;
             };
             NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
-            let bytes = reading.perform(&read, &mut FileReader::default());
-            read.complete(reading.file.now(), bytes);
+            let mut reader = FileReader::default();
+            let mut current = read;
+            loop {
+                let bytes = reading.perform(&current, &mut reader);
+                current.complete(reading.file.now(), bytes);
+                if reading.file.interrupted() {
+                    return reading.scan.cancel(vortex_err!("DuckDB query interrupted"));
+                }
+                let Some(next) = reading.scan.next_read(reading.file.now()) else { break };
+                current = next;
+                NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
+                reading.keep_reading();
+            }
             reading.keep_reading();
         }));
         if let Err(panic) = result {

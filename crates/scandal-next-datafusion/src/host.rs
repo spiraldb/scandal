@@ -50,9 +50,55 @@ pub(crate) struct Host {
 struct Readers {
     tasks: Mutex<JoinSet<()>>,
     queue: ReaderQueue,
-    // Empty while no partitions are alive. Readers lend one descriptor
-    // across partitions, including the one used for initial validation.
-    checked: Arc<Mutex<Option<LocalReader>>>,
+    checked: Arc<Checked>,
+}
+
+// A descriptor can be lent only while a caller can use it. Neither the
+// shared validation future nor a late completion owns an idle descriptor.
+#[derive(Default)]
+pub(crate) struct Checked(Mutex<Loans>);
+
+#[derive(Default)]
+struct Loans {
+    active: usize,
+    file: LocalReader,
+    closed: bool,
+}
+
+struct Active<'a>(&'a Mutex<Loans>);
+
+impl Checked {
+    fn enter(&self) -> Active<'_> {
+        self.0.lock().active += 1;
+        Active(&self.0)
+    }
+
+    fn borrow(&self) -> Option<LocalReader> {
+        self.0.lock().file.lend()
+    }
+
+    pub(crate) fn offer(&self, file: LocalReader) {
+        let mut loans = self.0.lock();
+        if loans.active != 0 && !loans.closed {
+            loans.file = file;
+        }
+    }
+
+    fn close(&self) {
+        let mut loans = self.0.lock();
+        loans.closed = true;
+        loans.file = LocalReader::default();
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        let mut loans = self.0.lock();
+        loans.active -= 1;
+        if loans.active == 0 {
+            loans.file = LocalReader::default();
+        }
+    }
 }
 
 pub(crate) fn memory_limit(limit: MemoryLimit) -> usize {
@@ -98,7 +144,7 @@ impl Host {
         // partition that first polled it never gets another turn.
         let validation = |slot| {
             let files = Arc::clone(&files);
-            async move { files.validate_for(slot).await }.boxed().shared()
+            async move { files.validate(slot).await }.boxed().shared()
         };
         Ok(Arc::new(Self {
             before: validation(local.then(|| Arc::clone(&readers.checked))),
@@ -117,6 +163,7 @@ impl Host {
     // The scan may already be done when conversion or final validation fails.
     fn abort(&self, error: DataFusionError) -> DataFusionError {
         let error = self.failure.get_or_init(|| Arc::new(error));
+        self.readers.checked.close();
         self.scan.cancel(vortex_err!("{error}"));
         self.readers.tasks.lock().abort_all();
         self.progress.notify_waiters();
@@ -124,9 +171,7 @@ impl Host {
     }
 
     pub fn partition(self: &Arc<Self>) -> Partition {
-        if self.partitions.fetch_add(1, SeqCst) == 0 {
-            self.readers.checked.lock().get_or_insert_default();
-        }
+        self.partitions.fetch_add(1, SeqCst);
         Partition {
             worker: self.scan.worker(),
             left: STEPS,
@@ -139,7 +184,7 @@ impl Host {
         if !self.local || self.scan.more_reads() == 0 {
             return Ok(false);
         }
-        let Some(mut file) = self.readers.checked.lock().as_ref().and_then(|r| r.lend(crate::files::Local::lend)) else {
+        let Some(mut file) = self.readers.checked.borrow() else {
             return Ok(false);
         };
         let Some(read) = self.scan.next_read(now()) else { return Ok(false) };
@@ -246,11 +291,8 @@ impl Reader<Read> {
         loop {
             let bytes = read.span_in(&host.files.0.objects)
                 .and_then(|span| host.files.read_local(span, &mut file));
-            if bytes.is_ok() && let Some(checked) = file.lend(crate::files::Local::lend) {
-                let mut slot = host.readers.checked.lock();
-                if let Some(file) = slot.as_mut() {
-                    *file = checked;
-                }
+            if bytes.is_ok() && let Some(checked) = file.lend() {
+                host.readers.checked.offer(checked);
             }
             read.complete(now(), bytes);
             if host.partitions.load(SeqCst) == 0 || host.failure.get().is_some() {
@@ -312,6 +354,7 @@ impl Partition {
     /// The next batch, stepped on the thread that polls. It waits without blocking that thread.
     async fn take(&mut self) -> VortexResult<Option<Batch>> {
         let Self { worker, host, left } = self;
+        let mut active = host.readers.checked.enter();
         host.before.clone().await?;
         loop {
             if *left == 0 {
@@ -336,7 +379,12 @@ impl Partition {
                 Progress::Done => break,
                 Progress::Continue => {}
                 Progress::Idle => {
-                    progress.await;
+                    tokio::pin!(progress);
+                    if futures::poll!(&mut progress).is_pending() {
+                        drop(active);
+                        progress.await;
+                        active = host.readers.checked.enter();
+                    }
                 }
             }
             // A decode can wake another partition on this runtime. Let it run
@@ -347,6 +395,7 @@ impl Partition {
         }
         // A completed scan can no longer record a failure. Keep the
         // final validation result for partitions that arrive after it.
+        host.readers.checked.close();
         host.after.clone().await?;
         Ok(None)
     }
@@ -393,7 +442,6 @@ impl Drop for Partition {
             if host.partitions.load(SeqCst) != 0 {
                 return;
             }
-            *host.readers.checked.lock() = None;
             (std::mem::take(&mut *tasks), reset)
         };
         if reset {
@@ -429,12 +477,22 @@ fn queued_directory_readers_leave_demand_in_the_scan() {
             tokio::pin!(next);
             for _ in 0..100 {
                 assert!(futures::poll!(&mut next).is_pending());
-                if host.scan.more_reads() > 0 {
+                if host.scan.more_reads() > 0 && host.readers.checked.0.lock().active == 0 {
                     break;
                 }
             }
             assert_eq!(host.scan.stats().reads, 0);
             assert!(host.scan.more_reads() > 0);
+            // The future is parked, still alive. A late offer must close
+            // immediately, even before the next poll or cancellation.
+            let mut reader = LocalReader::default();
+            host.files.read_local(scandal_next::plan::Span { object: 0, offset: 0, len: 0 }, &mut reader).unwrap();
+            host.readers.checked.offer(reader);
+            assert_eq!(host.readers.checked.0.lock().active, 0);
+            #[cfg(target_os = "linux")]
+            assert!(!std::fs::read_dir("/proc/self/fd").unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .any(|p| p.starts_with(dir.path())));
         }
         drop(partition);
         release.send(()).unwrap();
@@ -566,4 +624,73 @@ fn two_scans_share_one_blocking_thread_when_one_stops_polling() {
         }
         assert_eq!(rows, other_rows);
     });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn parked_and_finished_consumers_release_descriptors_even_on_late_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = directory(&dir, 1).await;
+    let mut partition = host.partition();
+    let slot = &host.readers.checked;
+    let count = || std::fs::read_dir("/proc/self/fd").unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|p| p.starts_with(dir.path()))
+        .count();
+    let offer = || {
+        let mut reader = LocalReader::default();
+        host.files.read_local(scandal_next::plan::Span { object: 0, offset: 0, len: 0 }, &mut reader).unwrap();
+        slot.offer(reader);
+    };
+    let active = slot.enter();
+    offer();
+    assert_eq!(count(), 1);
+    drop(active);
+    offer();
+    assert_eq!(count(), 0);
+    while partition.next(|_| Ok(())).await.unwrap().is_some() {}
+    let _late = slot.enter();
+    offer();
+    assert_eq!(count(), 0);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn a_failed_or_abandoned_partition_cannot_leave_a_lent_file() {
+    for cause in ["export", "interrupt", "early stop", "panic"] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = directory(&dir, 1).await;
+        let mut partition = host.partition();
+        assert!(partition.next(|_| Ok(())).await.unwrap().is_some());
+        let mut tasks = std::mem::take(&mut *host.readers.tasks.lock());
+        while tasks.join_next().await.is_some() {}
+        let slot = &host.readers.checked;
+        let active = slot.enter();
+        let offer = || {
+            let mut reader = LocalReader::default();
+            host.files.read_local(scandal_next::plan::Span { object: 0, offset: 0, len: 0 }, &mut reader).unwrap();
+            slot.offer(reader);
+        };
+        offer();
+        match cause {
+            "export" => {
+                let failure: Result<()> = partition.export(|| datafusion::common::internal_err!("failed"));
+                assert!(failure.is_err());
+            }
+            "interrupt" => { host.abort(DataFusionError::Execution("interrupted".into())); }
+            "panic" => {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _partition = partition;
+                    panic!("unwinding partition")
+                }));
+                assert!(result.is_err());
+            }
+            _ => drop(partition),
+        }
+        offer();
+        assert!(!std::fs::read_dir("/proc/self/fd").unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .any(|p| p.starts_with(dir.path())), "{cause}");
+        drop(active);
+    }
 }
