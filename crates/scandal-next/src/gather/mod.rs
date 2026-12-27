@@ -13,10 +13,13 @@ use scandal_next_core::work::Charge;
 use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 
 use crate::fields::Path;
-use crate::plan::Plan;
+use crate::plan::{Plan, Span};
+use vortex_buffer::ByteBuffer;
 use crate::scan::{Config, Memory, Progress, Query, Read, Scan, Wanted, Worker};
 
+mod resident;
 mod scatter;
+use resident::Resident;
 use scatter::{Part, Ready};
 
 pub enum Delivery {
@@ -65,6 +68,8 @@ pub struct Gather {
     current: ArcSwapOption<Window>,
     decoded: AtomicU64,
     width: usize,
+    resident: Arc<Mutex<Resident>>,
+    keep: Arc<dyn Fn(Span, &ByteBuffer) + Send + Sync>,
 }
 
 impl Gather {
@@ -83,8 +88,19 @@ impl Gather {
         let fields = plan.dtype().as_struct_fields();
         let width = columns.iter().filter_map(|p| fields.field_by_index(p[0].0))
             .map(|t| t.element_size().unwrap_or(size_of::<u128>())).sum();
+        let resident = Arc::new(Mutex::new(Resident::default()));
+        let keep = {
+            let map = resident.clone();
+            let bank = bank.clone();
+            Arc::new(move |span, data: &ByteBuffer| map.lock().keep(&bank, span, data))
+        };
+        let host = config.resident.take();
+        let map = resident.clone();
+        config.resident = Some(Arc::new(move |s| {
+            host.as_ref().and_then(|f| f(s)).or_else(|| map.lock().lend(s))
+        }));
         Ok(Self {
-            plan, columns, config, bank, clock, width,
+            plan, columns, config, bank, clock, width, resident, keep,
             current: ArcSwapOption::empty(),
             queue: Mutex::default(),
             decoded: AtomicU64::new(0),
@@ -116,14 +132,17 @@ impl Gather {
             q.requests.remove(i);
         } else {
             q.requests[i].cancelled = true;
-            if q.requests.iter().take(q.sealed).all(|r| r.cancelled)
-                && let Some(old) = self.current.swap(None)
-            {
-                q.discard();
-                drop(q);
-                old.scan.cancel(vortex_err!("gather cancelled"));
-                (self.config.notify)();
-                return;
+            if q.requests.iter().take(q.sealed).all(|r| r.cancelled) {
+                if let Some(old) = self.current.swap(None) {
+                    q.discard();
+                    drop(q);
+                    old.scan.cancel(vortex_err!("gather cancelled"));
+                    (self.config.notify)();
+                    return;
+                }
+                if q.ready.take().is_some() {
+                    q.discard();
+                }
             }
         }
         drop(q);
@@ -135,7 +154,11 @@ impl Gather {
     }
 
     pub fn next_read(&self, now: u64) -> Option<Read> {
-        self.current.load().as_ref()?.scan.next_read(now)
+        let mut read = self.current.load().as_ref()?.scan.next_read(now)?;
+        if read.object().is_none() && self.config.objects.is_empty() {
+            read.keep = Some(self.keep.clone());
+        }
+        Some(read)
     }
 
     pub fn decoded(&self) -> u64 {
@@ -146,19 +169,31 @@ impl Gather {
     /// every announced batch that fits alongside a scan working set.
     fn start(&self) -> VortexResult<bool> {
         let mut q = self.queue.lock();
+        if let Some(e) = &q.failure {
+            return Err(e.clone());
+        }
         if q.sealed != 0 || q.requests.is_empty() {
             return Ok(false);
         }
         let width = q.measured.unwrap_or(self.width);
         let per_row = width + size_of::<(u64, usize)>() + size_of::<(usize, usize)>()
             + size_of::<u64>();
-        let mut credit = self.bank.empty();
-        let mut n = 0;
-        let mut count = 0;
-        for req in &q.requests {
+        let head = q.requests[0].rows.len();
+        let first = head.saturating_mul(per_row);
+        let metadata = q.requests.len() * size_of::<Request>();
+        vortex_ensure!(first.saturating_add(metadata) <= self.config.memory, "batch exceeds gather budget");
+        if self.bank.available() < first {
+            self.resident.lock().clear();
+        }
+        let Some(mut credit) = self.bank.take(first, false, &self.config.notify, || {}) else {
+            return Ok(false);
+        };
+        let mut n = head;
+        let mut count = 1;
+        for req in q.requests.iter().skip(1) {
             let bytes = req.rows.len().saturating_mul(per_row);
             // Allow space for input as well as output. Always try the oldest request.
-            if count != 0 && (q.measured.is_none() || bytes > self.bank.available().saturating_sub(n * width)) {
+            if q.measured.is_none() || bytes > self.bank.available().saturating_sub((n + req.rows.len()) * width) {
                 break;
             }
             if !credit.extend(bytes) {
@@ -166,10 +201,6 @@ impl Gather {
             }
             count += 1;
             n += req.rows.len();
-        }
-        if count == 0 {
-            vortex_ensure!(q.requests[0].rows.len() <= self.config.memory / per_row, "batch exceeds gather budget");
-            return Ok(false);
         }
         q.sealed = count;
         let inputs: Vec<_> = q.requests.iter().take(count).map(|r| r.rows.clone()).collect();

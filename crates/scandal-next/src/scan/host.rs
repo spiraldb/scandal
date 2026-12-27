@@ -174,6 +174,8 @@ impl Batch {
 pub struct Read {
     span: Span,
     completion: Option<Completion>,
+    #[cfg(feature = "gather")]
+    pub(crate) keep: Option<Arc<dyn Fn(Span, &ByteBuffer) + Send + Sync>>,
 }
 
 /// The engine's side of a read that is under way.
@@ -186,12 +188,16 @@ impl Read {
     pub(crate) fn bind(span: Span, bind: crate::seam::Bind) -> Self {
         Self {
             span,
+            #[cfg(feature = "gather")]
+            keep: None,
             completion: Some(Completion::Bind(bind)),
         }
     }
     fn flight(flight: scheduler::Flight, scan: Weak<ScanState>) -> Self {
         Self {
             span: flight.span(),
+            #[cfg(feature = "gather")]
+            keep: None,
             completion: Some(Completion::Scan(flight, scan)),
         }
     }
@@ -232,7 +238,12 @@ impl Read {
             Some(Completion::Bind(bind)) => bind.finish(self.span, Some(result)),
             Some(Completion::Scan(read, owner)) => {
                 if let Some(scan) = owner.upgrade() {
-                    scan.guard(|| read.land(now_ns, result))
+                    scan.guard(|| read.land(now_ns, result, |_bytes| {
+                        #[cfg(feature = "gather")]
+                        if let Some(keep) = self.keep.take() {
+                            keep(self.span, _bytes);
+                        }
+                    }))
                 }
             }
             None => {}

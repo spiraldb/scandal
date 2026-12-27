@@ -131,3 +131,44 @@ fn required_read_failure_is_terminal_and_wakes_the_consumer() {
     drop(g);
     assert_eq!(bank.drawn(), 0);
 }
+
+#[test]
+fn late_reuse_cancel_sealed_member_and_wait_for_credit() {
+    let (g, bank, bells) = fixture(1 << 20);
+    let mut other = bank.empty();
+    g.announce(31, Arc::from([1, 1, 2, 3])).unwrap();
+    assert!(other.extend(bank.available()));
+    assert!(!g.turn(0).unwrap());
+    let before = bells.load(Relaxed);
+    drop(other);
+    assert!(bells.load(Relaxed) > before);
+
+    let drain = |id| {
+        let mut count = 0;
+        for t in 0..1000 {
+            g.turn(t % 2).unwrap();
+            while let Some(r) = g.next_read(now()) {
+                count += 1;
+                serve(r, now());
+            }
+            if let Delivery::Batch(got, rows, _credit) = g.pop().unwrap() {
+                assert_eq!(got, id);
+                assert_eq!(rows.num_rows(), 4);
+                return count;
+            }
+        }
+        panic!("failed to drain")
+    };
+    assert!(drain(31) > 0);
+    for id in [42, 11, 7] {
+        g.announce(id, Arc::from([3, 2, 1, 1])).unwrap();
+    }
+    assert!(g.turn(1).unwrap());
+    g.cancel(11);
+    assert_eq!(drain(42), 0);
+    g.end();
+    g.cancel(7);
+    assert!(matches!(g.pop().unwrap(), Delivery::Done));
+    drop(g);
+    assert_eq!(bank.drawn(), 0);
+}

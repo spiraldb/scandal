@@ -86,7 +86,7 @@ impl Flight {
         }
     }
 
-    pub fn land(self, now: u64, result: VortexResult<ByteBuffer>) {
+    pub fn land(self, now: u64, result: VortexResult<ByteBuffer>, keep: impl FnOnce(&ByteBuffer)) {
         self.records
             .flying
             .fetch_sub(self.span.len as usize, Relaxed);
@@ -135,6 +135,7 @@ impl Flight {
                 return d.settle();
             }
         };
+        keep(&bytes.0);
         d.link.land(n, start, now);
         d.landed.fetch_add(1, Relaxed);
         for (addr, piece) in pieces {
