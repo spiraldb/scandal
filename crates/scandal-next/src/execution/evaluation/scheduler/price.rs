@@ -26,7 +26,7 @@ impl File {
         let program = &d.program;
         let book = program.rates.load();
         let link = d.link.estimate();
-        let queued = d.wants.bytes.load(Relaxed);
+        let queued = d.outstanding();
         let tests = &program.query.conditions;
         // A stream pays one exposed wait across its unvisited stretches.
         // A prefix or an explicit selection promises no subsequent visit.

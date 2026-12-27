@@ -270,8 +270,12 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
     while !matches!(scan.step(&mut worker, &now).unwrap(), Progress::Idle) {}
     let root = scan.root.load_full().unwrap();
     let d = root.as_ref().as_ref().unwrap();
+    let mut outstanding = d.outstanding();
     while let Some(read) = scan.next_read(now()) {
+        assert_eq!(d.outstanding(), outstanding, "pulling does not drain the link");
         read.land(now(), Ok(vec![0].into()));
+        outstanding -= 1;
+        assert_eq!(d.outstanding(), outstanding);
     }
     loop {
         match scan.step(&mut worker, &now).unwrap() {

@@ -226,6 +226,11 @@ impl Scheduler {
         self.changed()
     }
 
+    // Transfers can cover the wait for another input until they land.
+    pub(super) fn outstanding(&self) -> u64 {
+        self.wants.bytes.load(Relaxed) + self.records.flying.load(Relaxed) as u64
+    }
+
     // An invitation only. Only the pull can price a physical read.
     pub(super) fn more(&self) -> usize {
         let count = self.wants.count.load(Acquire);
