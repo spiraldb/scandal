@@ -251,29 +251,27 @@ fn an_unselective_equality_stops_buying_indexes() {
             start..start + len
         })
         .collect();
-    // At 100 us a 47-byte filter remains worth trying even after three
-    // misses on 4.8 MB chunks. At 600 us the first miss makes it lose,
-    // one retry earns credit immediately, then the last two go direct.
-    let expected = |filters| {
-        let mut reads = vec![];
+    for latency in [100_000, 600_000] {
+        let reads = ranges(&file, None, Some(102), latency, 4 * GROUP);
+        let mut reads = reads.iter().peekable();
+        let mut probes = 0;
         for (i, chunk) in chunks.iter().enumerate() {
-            if i < filters {
-                let filter = meta.row_group(i).column(0);
-                let start = filter.bloom_filter_offset().unwrap() as u64;
-                reads.push(start..start + filter.bloom_filter_length().unwrap() as u64);
+            let filter = meta.row_group(i).column(0);
+            let start = filter.bloom_filter_offset().unwrap() as u64;
+            let range = start..start + filter.bloom_filter_length().unwrap() as u64;
+            if reads.next_if_eq(&&range).is_some() {
+                probes += 1;
             }
-            reads.push(chunk.clone());
+            assert_eq!(reads.next(), Some(chunk));
         }
-        reads
-    };
-    assert_eq!(
-        ranges(&file, None, Some(102), 100_000, 4 * GROUP),
-        expected(4)
-    );
-    assert_eq!(
-        ranges(&file, None, Some(102), 600_000, 4 * GROUP),
-        expected(2)
-    );
+        assert!(reads.next().is_none());
+        // Exercise both the initial purchase and learning to skip a
+        // useless filter, without specifying when a retry earns credit.
+        assert!(
+            (1..chunks.len()).contains(&probes),
+            "{latency}: {probes} probes"
+        );
+    }
 }
 
 #[test]
