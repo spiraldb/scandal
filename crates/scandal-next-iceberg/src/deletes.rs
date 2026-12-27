@@ -469,4 +469,36 @@ mod tests {
             .collect();
         assert_eq!(rows, [0..3, 0..1, 1..3]);
     }
+
+    #[test]
+    fn zero_rows_cannot_have_a_deleted_position() -> VortexResult<()> {
+        let page = |values| {
+            Arc::new(Column(vec![Page {
+                rows: 0..1,
+                zone: Zone::default(),
+                values: Cell::ready(values),
+            }]))
+        };
+        let source = Positions {
+            file: Cell::ready(Arc::new(Plan::concat(
+                DType::Struct(Default::default(), Nullability::NonNullable),
+                vec![],
+            )?)),
+            index: Cell::ready(vec![
+                page(Values::Paths(vec![(0..1, "a".into())])),
+                page(Values::Positions {
+                    array: vec![0],
+                    sorted: true,
+                }),
+            ]),
+        };
+        let cell = source.selected("a".into(), 0, RowSet::empty());
+        let answer = scandal_next::seam::load(
+            &cell,
+            &scandal::session::new_scan_session(),
+            |_| unreachable!(),
+        );
+        assert!(answer.is_err_and(|e| e.to_string().contains("delete outside")));
+        Ok(())
+    }
 }
