@@ -349,13 +349,16 @@ impl Remaining {
         link.cost_ns(self.bytes + self.later, f64::from(self.bytes > 0.), queued, self.cpu_ns)
     }
 
-    /// In F = cost + survival * F(suffix), a substitute resolving the
-    /// same obligation leaves the suffix unchanged, even on a miss.
-    /// Count only bytes that still need buying after this step.
-    pub fn saving(self, link: Estimate, queued: u64, step: Self, bought: f64, resolved: f64) -> f64 {
+    /// Change in cost on success, and what remains to pay on failure.
+    /// Any inputs the step buys stay bought in both outcomes.
+    pub fn replace(self, link: Estimate, queued: u64, step: Self, bought: f64) -> (f64, f64) {
         let after = Self { bytes: (self.bytes - bought).max(0.), ..self };
-        self.cost(link, queued) - step.cost(link, queued)
-            - (1. - resolved) * after.cost(link, queued)
+        (step.cost(link, queued) - self.cost(link, queued), after.cost(link, queued))
+    }
+
+    pub fn saving(self, link: Estimate, queued: u64, step: Self, bought: f64, resolved: f64) -> f64 {
+        let (change, residual) = self.replace(link, queued, step, bought);
+        -change - (1. - resolved) * residual
     }
 }
 

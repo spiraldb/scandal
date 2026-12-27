@@ -108,6 +108,15 @@ impl Learn {
     pub fn decline(&self, buy: Purchase) -> bool {
         self.update(buy.version, |h| h.decline(buy.cost, buy.gain))
     }
+    /// Another stretch won this table between estimation and purchase.
+    /// It will report against its own condition, so release our turn.
+    pub fn withdraw(&self, buy: Purchase) {
+        self.update(buy.version, |h| {
+            h.pending = false;
+            h.credit = 2. * h.failed as f64 + 1.;
+            true
+        });
+    }
     pub fn observe(&self, buy: Purchase, hit: f64, rejected: f64, cpu: u64) {
         self.update(buy.version, |h| {
             h.sample(buy, hit, rejected, cpu);
@@ -142,6 +151,23 @@ mod tests {
         }
         assert_eq!(s.get(0).p(), 0.75);
         assert_eq!(s.get(1).p(), 0.5);
+    }
+
+    #[test]
+    fn a_lost_purchase_cannot_absorb_future_trials() {
+        let s = Learn::default();
+        let mut b = purchase();
+        b.gain = 1.25;
+        for _ in 0..3 { assert!(!s.decline(b)) }
+        assert!(s.decline(b));
+        assert!(!s.decline(b));
+        s.withdraw(b);
+        assert!(s.decline(b));
+        b.version = 1;
+        s.observe(b, 1., 1., 50_000);
+        b.version = 0;
+        s.observe(b, 0., 0., 100);
+        assert_eq!(s.get(1).cpu, 50_000.);
     }
 
     #[test]

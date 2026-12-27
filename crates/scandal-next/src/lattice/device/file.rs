@@ -35,7 +35,7 @@ struct Table {
     cell: Arc<dyn AnyCell>,
     args: Args,
     buyer: OnceLock<Purchase>,
-    left: AtomicU64,
+    left: AtomicUsize,
     installed: AtomicBool,
 }
 
@@ -233,7 +233,10 @@ impl Device {
                 pages::needs(cell.inputs(), &scope, &mut spans, &mut vec![]);
                 let inputs = scope.keyed(spans).0;
                 Table {
-                    left: AtomicU64::new(range.end - range.start),
+                    left: AtomicUsize::new(
+                        strips.partition_point(|s| s.start < range.end)
+                            - strips.partition_point(|s| s.end <= range.start)
+                    ),
                     range,
                     col: i,
                     kind,
@@ -406,8 +409,9 @@ impl File {
             room = room.saturating_sub(self.install(d, i)?);
             // Planning walks each stretch once, including on a reordered visit.
             for t in &self.cold {
-                let n = span.end.min(t.range.end).saturating_sub(span.start.max(t.range.start));
-                if n > 0 { t.left.fetch_sub(n, Relaxed); }
+                if span.start < t.range.end && t.range.start < span.end {
+                    t.left.fetch_sub(1, Relaxed);
+                }
             }
             let pos = self.position(i);
             let strip = self.strip(i);

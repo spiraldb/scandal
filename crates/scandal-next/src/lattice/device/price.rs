@@ -88,7 +88,7 @@ impl File {
                 let j = page_at(column, bounds.start);
                 let slot = self.inputs[col][j].lock();
                 let Some(input) = slot.as_ref() else { continue };
-                let mut offer = |next, kind, args: &[(Address, Input<Bytes, Op>)], left: u64, joined: bool| {
+                let mut offer = |next, kind, args: &[(Address, Input<Bytes, Op>)], left: usize, joined: bool| {
                     let key = (id, col, kind);
                     let version = test.generation();
                     let history = d.learning[&key].get(version);
@@ -106,22 +106,24 @@ impl File {
                             }
                         }
                     }
-                    let more = if joined || d.prefix || self.selected.is_some() { 0. } else { left as f64 / width };
+                    let more = if joined || d.prefix || self.selected.is_some() { 0. } else { left as f64 };
                     let count = 1. + more;
-                    let direct = Inputs::unread(&input.args[..input.direct]);
+                    let pages = page_at(column, bounds.end - 1) + 1 - j;
+                    let direct = Inputs::unread(&input.args[..input.direct]) * pages as f64;
                     let now = Remaining { later: direct * more, cpu_ns: work.cpu_ns * count, ..work };
                     if matches!(next, Next::Map(_, Some(_))) {
                         let extra = (Inputs::unread(&input.args) - bought).max(0.);
                         step.bytes += extra;
                         bought += extra;
                     }
-                    let cost = -now.saving(link, queued, step, bought, 0.) / count;
-                    let gain = now.saving(link, queued, step, bought, 1.) / count + cost;
-                    // Amortize only this inspection's change to the term.
-                    let residual = gain;
+                    // Amortize the change in F across remaining visits.
+                    // An overlap buys the first page even on a hit.
+                    let (fee, gain) = now.replace(link, queued, step, bought);
+                    let gain = gain / count;
+                    let cost = (fee / count + gain).max(0.);
                     let proof = Proof {
-                        step: (exact + cost - residual).max(0.),
-                        p, reject: history.reject(), residual,
+                        step: (exact + fee / count).max(0.),
+                        p, reject: history.reject(), residual: gain,
                     };
                     let buy = Purchase {
                         id, version, weight: state.0.len() as f64 / width, cost, gain,
@@ -160,7 +162,6 @@ impl File {
         let (head, base) = plan.base();
         let mut best = None;
         let mut price = base;
-        let mut retry = None;
         for (index, o) in offers.iter().enumerate() {
             let hint = terms[o.k].omitted;
             let q = if hint {
@@ -171,16 +172,20 @@ impl File {
             if q < price || q == price && head == o.k && o.proof.effective() <= terms[head].cost {
                 best = Some(index);
                 price = q;
-            } else if head == o.k && o.buy.gain > o.buy.cost && !o.joined {
-                retry = Some(index);
             }
         }
-        let index = match (best, retry) {
-            (Some(k), _) => k,
-            (_, Some(k)) if d.learning[&offers[k].key].decline(offers[k].buy) => k,
-            _ => return Some(head),
-        };
-        let Offer { next, mut buy, .. } = offers.swap_remove(index);
+        let Some(index) = best.or_else(|| {
+            // A decline becomes final when the fallback is about to
+            // run. Two placements of one map earn only one credit.
+            let mut declined = SmallVec::<[_; 2]>::new();
+            offers.iter().rposition(|o| {
+                if o.k != head || o.joined || o.buy.gain <= o.buy.cost
+                    || declined.contains(&o.key) { return false }
+                declined.push(o.key);
+                d.learning[&o.key].decline(o.buy)
+            })
+        }) else { return Some(head) };
+        let Offer { next, key, mut buy, .. } = offers.swap_remove(index);
         buy.retry = best.is_none();
         let fields = fields.unwrap();
         let trial = match next {
@@ -190,7 +195,9 @@ impl File {
             }
             Next::Map(index, overlap) => {
                 let table = &self.cold[index];
-                table.buyer.get_or_init(|| buy);
+                if table.buyer.set(buy).is_err() && buy.retry {
+                    d.learning[&key].withdraw(buy);
+                }
                 fields.push(Want::Proof(i, index));
                 if let Some(j) = overlap {
                     fields.push(Want::Page(table.col, j, false));
