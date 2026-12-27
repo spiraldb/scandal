@@ -257,8 +257,8 @@ impl Read {
             _ => None,
         };
         self.complete(landed, result);
-        if let Some((traffic, setup)) = handling {
-            traffic.handled(setup.saturating_add(now().saturating_sub(landed)));
+        if let Some((traffic, setup, pieces)) = handling {
+            traffic.handled(setup.saturating_add(now().saturating_sub(landed)), pieces);
         }
     }
 

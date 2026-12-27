@@ -5,6 +5,82 @@ use super::finish::{Bill, Finish, Proof, Term};
 use scandal_next_core::link::{Estimate, Remaining};
 use smallvec::SmallVec;
 
+type Piece = (Address, Input<VortexResult<Bytes>, Op>);
+
+fn unpaid((_, slot): &Piece) -> bool {
+    slot.get().is_none() && !slot.any_waiter(|_| true)
+}
+
+struct Price {
+    link: Estimate,
+    queued: u64,
+    piece: f64,
+    workers: f64,
+}
+
+impl Price {
+    fn new(d: &Scheduler) -> Self {
+        let workers = d.workers as f64;
+        Self {
+            link: d.io.link.estimate(), queued: d.outstanding(),
+            piece: d.io.traffic.piece_ns() / workers, workers,
+        }
+    }
+
+    // All CPU is in scan ns. Only the remainder after one transfer
+    // wave can hide the wait for inputs selected by the proof.
+    fn offer(&self, step: Remaining, rest: Remaining, visits: f64, count: f64, rates: (f64, f64)) -> Proof {
+        let (left, wave) = if step.bytes > 0. {
+            (Scheduler::after_wave(self.queued, self.link), visits.min(count))
+        } else {
+            (self.queued, visits)
+        };
+        Proof {
+            step: step.cost(self.link, self.queued) / count,
+            residual: per_visit(rest, self.link, left, visits, wave),
+            p: rates.0, reject: rates.1,
+        }
+    }
+
+    fn inputs(&self, args: &[Piece]) -> Remaining {
+        let mut work = Remaining::default();
+        for piece in args.iter().filter(|a| unpaid(a)) {
+            work.bytes += f64::from(piece.0.span.len);
+            work.cpu_ns += self.piece;
+        }
+        work
+    }
+}
+
+impl Inputs {
+    // Here the selection is already known. Predict the fine continuation
+    // by the covered runs of pages. Adjacent pages take one request.
+    pub(super) fn refinement_pays(&self, d: &Scheduler, key: usize, span: &Range<u64>, live: &RowSet, index: &Args) -> bool {
+        let price = Price::new(d);
+        let book = d.program.rates.load();
+        let width = book.width(key).unwrap_or(1);
+        let n = span.end - span.start;
+        let (mut through, mut covered, mut runs) = (0, 0, 0u64);
+        live.visit_runs(|run| {
+            let first = (run.start - span.start) / width * width;
+            if through == 0 || first > through { runs += 1 }
+            let end = (run.end - span.start).div_ceil(width).saturating_mul(width).min(n);
+            covered += end.saturating_sub(first.max(through));
+            through = end;
+        });
+        let coarse = price.inputs(&self.args[..self.direct]);
+        let mut step = price.inputs(index);
+        step.cpu_ns += book.recipe(Goal::Field(key)) / price.workers;
+        let fine = Remaining {
+            bytes: coarse.bytes * covered as f64 / n as f64,
+            cpu_ns: coarse.cpu_ns * runs as f64,
+            ..Default::default()
+        };
+        let proof = price.offer(step, fine, 1., 1., (0., 0.));
+        proof.step + proof.residual < coarse.cost(price.link, price.queued)
+    }
+}
+
 enum Next {
     Values(usize),
     Map(usize, Option<usize>),
@@ -32,9 +108,8 @@ impl File {
     ) -> Option<usize> {
         let program = &d.program;
         let book = program.rates.load();
-        let link = d.io.link.estimate();
-        let queued = d.outstanding();
-        let request = d.io.traffic.request_ns() / d.workers as f64;
+        let price = Price::new(d);
+        let Price { link, queued, piece: request, workers } = price;
         let tests = &program.query.conditions;
         // A stream pays one exposed wait across its unvisited stretches.
         // A prefix or an explicit selection promises no subsequent visit.
@@ -46,11 +121,11 @@ impl File {
             !t.is_advice() && !t.must_follow().contains(&first)
         });
         let bounds = state.0.bounds().unwrap();
-        let cpu = |goal| book.recipe(goal) / d.workers as f64;
+        let cpu = |goal| book.recipe(goal) / workers;
         let mut terms = SmallVec::<[Term; 8]>::new();
         let mut offers = SmallVec::<[Offer; 4]>::new();
         let mut bills = SmallVec::<[Bill; 8]>::new();
-        let mut slots = rustc_hash::FxHashSet::default();
+        let mut slots = SmallVec::<[usize; 24]>::new();
         let mut shared = false;
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
@@ -70,19 +145,20 @@ impl File {
                     owned.push((column.2.as_ptr() as usize, decode));
                 }
                 if let Some(input) = self.inputs[col][j].lock().as_ref() {
-                    for (s, (a, slot)) in input.args.iter().enumerate() {
+                    for (s, piece @ (a, slot)) in input.args.iter().enumerate() {
                         let key = Arc::as_ptr(slot) as usize;
-                        if slot.get().is_none() && !slot.any_waiter(|_| true) && !owned.iter().any(|v| v.0 == key) {
-                            let count = if s < input.direct { n } else { 1 };
+                        if unpaid(piece) && !owned.iter().any(|v| v.0 == key) {
+                            let local = s < input.direct || !matches!(column.1.shape(), Shape::Dict { .. });
+                            let count = if local { n } else { 1 };
                             let bytes = f64::from(a.span.len) * count as f64;
                             work.bytes += bytes;
-                            let share = if s < input.direct {
+                            let share = if local {
                                 work.later += bytes * (visits - 1.);
                                 bytes
                             } else {
                                 bytes / visits
                             };
-                            let setup = if s < input.direct { request * count as f64 } else { request / visits };
+                            let setup = if local { request * count as f64 } else { request / visits };
                             work.cpu_ns += setup;
                             owned.push((key, link.cost_ns(share, 0., 0, setup)));
                         }
@@ -98,7 +174,10 @@ impl File {
             let exact = per_visit(work, link, queued, visits, visits);
             let term = Term { cost: (exact - rows).max(0.), cpu: rows, cut, guarded, reject, omitted: hint };
             if !hint {
-                for &(key, _) in &owned { shared |= !slots.insert(key) }
+                for &(key, _) in &owned {
+                    shared |= slots.contains(&key);
+                    slots.push(key);
+                }
             }
             bills.push(owned);
             terms.push(term);
@@ -110,59 +189,35 @@ impl File {
                 let j = page_at(column, bounds.start);
                 let slot = self.inputs[col][j].lock();
                 let Some(input) = slot.as_ref() else { continue };
-                let mut offer = |next, kind, args: &[(Address, Input<VortexResult<Bytes>, Op>)], left: usize, joined: bool| {
+                let mut offer = |next, kind, args: &[Piece], count: f64, joined: bool| {
                     let key = (id, col, kind);
-                    let version = test.generation();
-                    let history = d.learning[&key].get(version);
-                    let (p, reject) = history.rates();
+                    let history = d.learning[&key].get(test.generation());
                     let mut step = Remaining::default();
-                    let mut bought = 0.;
-                    let mut handling = 0.;
+                    let mut rest = work;
                     if !joined {
-                        step.cpu_ns = history.cpu / d.workers as f64;
-                        for (addr, cell) in args {
-                            if cell.get().is_some() || cell.any_waiter(|_| true) { continue }
+                        step.cpu_ns = history.cpu / workers;
+                        let overlap = matches!(next, Next::Map(_, Some(_)));
+                        let extra = input.args.iter().filter(|(_, cell)| overlap
+                            && !args.iter().any(|(_, s)| Arc::ptr_eq(s, cell)));
+                        for (addr, cell) in args.iter().chain(extra).filter(|a| unpaid(a)) {
                             let bytes = f64::from(addr.span.len);
                             step.bytes += bytes;
                             step.cpu_ns += request;
                             if input.args.iter().any(|(_, s)| Arc::ptr_eq(s, cell)) {
-                                bought += bytes;
-                                handling += request;
+                                rest = rest.after(bytes);
+                                rest.cpu_ns = (rest.cpu_ns - request).max(0.);
                             }
                         }
                     }
-                    let count = 1. + if stream { left as f64 } else { 0. };
-                    if matches!(next, Next::Map(_, Some(_))) {
-                        for (addr, cell) in &input.args {
-                            if cell.get().is_some() || cell.any_waiter(|_| true)
-                                || args.iter().any(|(_, s)| Arc::ptr_eq(s, cell)) { continue }
-                            let bytes = f64::from(addr.span.len);
-                            step.bytes += bytes;
-                            step.cpu_ns += request;
-                            bought += bytes;
-                            handling += request;
-                        }
-                    }
-                    // Overlap buys the first page even on a hit.
-                    let (left, wave) = if step.bytes > 0. {
-                        (d.after_wave(link), visits.min(count))
-                    } else {
-                        (queued, visits)
-                    };
-                    let mut rest = work.after(bought);
-                    rest.cpu_ns = (rest.cpu_ns - handling).max(0.);
-                    let proof = Proof {
-                        step: step.cost(link, queued) / count,
-                        p, reject,
-                        residual: per_visit(rest, link, left, visits, wave),
-                    };
+                    let proof = price.offer(step, rest, visits, count, history.rates());
                     offers.push(Offer { k, next, proof, key, history, joined });
                 };
                 if test.decided_by() == Some(&program.query.columns[col].path)
                     && !test.is_advice() && !program.query.columns[col].dtype.is_struct()
                     && let Some(entries) = input.entries(d)
                 {
-                    offer(Next::Values(j), Kind::Dictionary, entries, 0, false);
+                    let count = if matches!(column.1.shape(), Shape::Dict { .. }) { visits } else { 1. };
+                    offer(Next::Values(j), Kind::Dictionary, entries, count, false);
                 }
                 for (index, table) in self.cold.iter().enumerate() {
                     if table.col != col || table.installed.load(Acquire)
@@ -173,11 +228,12 @@ impl File {
                     }
                     let joined = table.buyer.get().is_some();
                     let left = table.left.load(Relaxed);
-                    offer(Next::Map(index, None), table.kind, &table.args, left, joined);
+                    let count = 1. + if stream { left as f64 } else { 0. };
+                    offer(Next::Map(index, None), table.kind, &table.args, count, joined);
                     if !hint && !joined && left > 0 && input.finer.is_none() && !d.prefix
                         && d.reads > 1 && self.selected.is_none()
                     {
-                        offer(Next::Map(index, Some(j)), table.kind, &table.args, left, false);
+                        offer(Next::Map(index, Some(j)), table.kind, &table.args, count, false);
                     }
                 }
             }

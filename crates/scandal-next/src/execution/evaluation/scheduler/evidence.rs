@@ -15,15 +15,6 @@ pub(in crate::execution::evaluation::scheduler) struct Inputs {
 }
 
 impl Inputs {
-    // A keyed span can still be waiting for its first subscriber.
-    // Pricing counts any unlanded bytes.
-    pub(super) fn unread(args: &[(Address, Input<VortexResult<Bytes>, Op>)]) -> f64 {
-        args.iter()
-            .filter(|(_, s)| s.get().is_none())
-            .map(|(s, _)| u64::from(s.span.len))
-            .sum::<u64>() as f64
-    }
-
     pub(super) fn new(
         node: Arc<ColumnPlan>,
         base: u64,
@@ -120,38 +111,6 @@ impl Inputs {
 }
 
 impl File {
-    // Until a refinement states its ends, the selected count is the lower
-    // bound on coverage. Then visit whichever is fewer, pages or live rows.
-    fn coverage(span: &Range<u64>, live: &RowSet, width: u64) -> u64 {
-        if width == 1 {
-            return live.len();
-        }
-        let n = span.end - span.start;
-        if n.div_ceil(width) <= live.len() {
-            return (0..n.div_ceil(width))
-                .map(|i| {
-                    let start = span.start + i * width;
-                    let end = start.saturating_add(width).min(span.end);
-                    if live.overlaps_range(start..end) {
-                        end - start
-                    } else {
-                        0
-                    }
-                })
-                .sum();
-        }
-        let (mut covered, mut through) = (0, 0);
-        live.visit_runs(|run| {
-            let first = ((run.start - span.start) / width * width).max(through);
-            through = (run.end - span.start)
-                .div_ceil(width)
-                .saturating_mul(width)
-                .min(n);
-            covered += through.saturating_sub(first);
-        });
-        covered
-    }
-
     pub(in crate::execution::evaluation::scheduler) fn offer(
         &self,
         d: &Scheduler,
@@ -228,19 +187,7 @@ impl File {
                 let mut spans = vec![];
                 crate::decode::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut vec![]);
                 let index = self.scope.keyed(spans).0;
-                let bytes = Inputs::unread(&index);
-                let width = d.program.rates.load().width(col).unwrap_or(1);
-                let covered = Self::coverage(&page.rows, &live, width);
-                let saved = Inputs::unread(&input.args[..input.direct]) * ((n - covered) as f64 / n as f64);
-                let link = d.io.link.estimate();
-                let setup = d.program.rates.load().recipe(Goal::Field(key));
-                let price = link.cost_ns(
-                    bytes,
-                    f64::from(bytes > 0.),
-                    d.after_wave(link),
-                    (setup + f64::from(bytes > 0.) * d.io.traffic.request_ns()) / d.workers as f64,
-                );
-                if link.cost_ns(saved, 0., 0, 0.) > price {
+                if input.refinement_pays(d, key, &page.rows, &live, &index) {
                     input.direct = 0;
                     input.args = index;
                     goal = Goal::Field(key);
@@ -431,7 +378,7 @@ impl Inputs {
     pub(super) fn entries(&self, d: &Scheduler) -> Option<&[(Address, Input<VortexResult<Bytes>, Op>)]> {
         let entries = &self.args[self.direct..];
         if self.finer.is_some() || !matches!(self.plan.shape(), Shape::Dict { .. })
-            || Self::unread(entries) == 0.
+            || entries.iter().all(|(_, s)| s.get().is_some())
         {
             return None;
         }

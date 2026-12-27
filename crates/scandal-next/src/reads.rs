@@ -23,16 +23,17 @@ pub(crate) struct Traffic {
     pub withdrawn: AtomicU64,
     pub abandoned: AtomicU64,
     handling_ns: AtomicU64,
-    samples: AtomicU64,
+    pieces: AtomicU64,
 }
 impl Traffic {
-    pub fn handled(&self, ns: u64) {
+    pub fn handled(&self, ns: u64, pieces: usize) {
         self.handling_ns.fetch_add(ns, Relaxed);
-        self.samples.fetch_add(1, Relaxed);
+        self.pieces.fetch_add(pieces as u64, Relaxed);
     }
 
-    pub fn request_ns(&self) -> f64 {
-        self.handling_ns.load(Relaxed) as f64 / self.samples.load(Relaxed).max(1) as f64
+    // The measured flight cost is shared by its logical inputs.
+    pub fn piece_ns(&self) -> f64 {
+        self.handling_ns.load(Relaxed) as f64 / self.pieces.load(Relaxed).max(1) as f64
     }
 
     pub(crate) fn snapshot(&self) -> crate::scan::Stats {
@@ -198,9 +199,9 @@ impl<D: Driver> Flight<D> {
 
     // Keep formation off the fitted link. It consumes a processor
     // even when another transfer covers the whole wait.
-    pub fn sent(&mut self, at: u64) -> (Arc<Traffic>, u64) {
+    pub fn sent(&mut self, at: u64) -> (Arc<Traffic>, u64, usize) {
         let began = std::mem::replace(&mut self.start, at);
-        (self.records.clone(), at.saturating_sub(began))
+        (self.records.clone(), at.saturating_sub(began), self.pieces.len())
     }
 
     pub fn land(self, now: u64, result: VortexResult<ByteBuffer>) {
