@@ -703,7 +703,7 @@ fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
             },
             Config {
                 memory: limit,
-                reads: if positions { 2 } else { 8 },
+                reads: if positions { usize::MAX } else { 8 },
                 ..config()
             },
         )

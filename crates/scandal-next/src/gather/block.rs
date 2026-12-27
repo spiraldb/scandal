@@ -250,7 +250,7 @@ impl Work {
                             && row_ends.len() as u64 == plan.rows()
                         {
                             let rows = selection()?;
-                            let whole = g.io.whole(&plan, 0, &rows, g.depth);
+                            let whole = g.io.whole(&plan, 0, &rows);
                             selected = Some(rows);
                             if whole { break }
                         }

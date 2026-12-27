@@ -85,7 +85,7 @@ impl Inputs {
         });
         let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
         if records
-            && d.io.whole(stream, self.base, rows, d.reads)
+            && d.io.whole(stream, self.base, rows)
         {
             *self = Self::new(self.plan.clone(), self.base, &rows.shifted_back(self.base), at.scope)?;
             self.finer = None;

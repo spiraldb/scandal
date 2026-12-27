@@ -589,7 +589,7 @@ impl Driver for Gather {
     fn gap_limit(&self) -> impl Fn(&crate::decode::scope::Address) -> u64 {
         // Blocks release their inputs independently. Price gaps against
         // concurrent pulls. The pull also limits the entire allocation.
-        let limit = self.io.link.scatter_gap(self.depth);
+        let limit = self.io.pull_gap();
         move |_| limit
     }
     fn priority(&self) -> impl Fn(&User) -> bool {

@@ -84,7 +84,7 @@ impl<W> Reads<W> {
 
     /// Avoid making per-record slots only to join them back together.
     /// The leading and trailing holes count against the same price.
-    pub fn whole(&self, stream: &ColumnPlan, base: u64, rows: &RowSet, depth: usize) -> bool {
+    pub fn whole(&self, stream: &ColumnPlan, base: u64, rows: &RowSet) -> bool {
         let Shape::Leaf(leaf) = stream.shape() else { return false };
         let [Need::Bytes(span)] = leaf.inputs() else { return false };
         let Some(stride) = stream.dtype().element_size() else { return false };
@@ -100,10 +100,16 @@ impl<W> Reads<W> {
             end = run.end;
         });
         gap = gap.max((base + stream.rows()).saturating_sub(end));
-        gap * stride as u64 <= self.link.scatter_gap(depth)
+        gap * stride as u64 <= self.pull_gap()
     }
 
-    pub fn scatter_gap(&self, depth: usize, growth: (u64, u64)) -> u64 {
+    /// This pull shares a trip with the reads already under way. A host
+    /// ceiling can be unbounded and says nothing about that overlap.
+    pub fn pull_gap(&self) -> u64 {
+        self.link.scatter_gap(self.link.flying().saturating_add(1))
+    }
+
+    pub fn scatter_gap(&self, growth: (u64, u64)) -> u64 {
         // A skipped gap also competes with the remaining payload and
         // its decode. Share only the spare space among pending keys.
         let pending = self.bytes.load(Relaxed) as usize;
@@ -113,7 +119,7 @@ impl<W> Reads<W> {
             .and_then(|b| usize::try_from(b).ok()).unwrap_or(pending);
         let spare = self.memory.available().saturating_sub(pending.saturating_add(decoded));
         let gap = spare / self.count.load(Relaxed).max(1);
-        self.link.scatter_gap(depth).min(gap as u64)
+        self.pull_gap().min(gap as u64)
     }
 
     pub fn retain(&self, mark: impl FnOnce(), mut keep: impl FnMut(&Slot<VortexResult<Bytes>, W>, bool) -> bool) {

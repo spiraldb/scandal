@@ -82,9 +82,9 @@ impl Driver for Scheduler {
         let gap = if scatter {
             let growth = self.grown.iter().fold((0, 0), |(read, made), c|
                 (read + c[0].load(Relaxed), made + c[1].load(Relaxed)));
-            self.io.scatter_gap(self.reads, growth)
+            self.io.scatter_gap(growth)
         } else { self.gap() };
-        let record = self.io.link.scatter_gap(self.reads);
+        let record = self.io.pull_gap();
         move |a| if a.record { record } else if scatter { gap } else { gap.min(a.span.len.into()) }
     }
     fn priority(&self) -> impl Fn(&Self::User) -> bool {
