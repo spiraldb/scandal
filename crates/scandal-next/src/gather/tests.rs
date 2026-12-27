@@ -95,7 +95,9 @@ fn cancelled_flight_does_not_feed_a_later_batch() {
     let (g, _) = fixture(4096);
     g.announce(1, Arc::from([0])).unwrap();
     while g.turn().unwrap() {}
+    let before = g.io.memory.drawn();
     let old = g.next_read(0).unwrap();
+    assert_eq!(g.io.memory.drawn() - before, old.span().len as usize);
     g.cancel(1);
     g.announce(2, Arc::from([0])).unwrap();
     g.end();

@@ -81,10 +81,20 @@ impl Block {
         work.cells.extend(at.cells.take());
         match result {
             Ok(Some((array, selected))) => return work.scatter(g, array, &selected),
-            Err(e) => return Err(e),
+            Err(e) => {
+                // The last interested batch can depart during a turn.
+                if work.hits.iter().any(|h| work.users[h.batch as usize].strong_count() > 0) {
+                    return Err(e);
+                }
+                return Ok(());
+            }
             Ok(None) if missing.is_empty() => return Ok(()), // split among children
             Ok(None) => {}
         }
+        vortex_ensure!(
+            missing.iter().all(|a| !matches!(a.source, crate::decode::scope::Source::Missing(_))),
+            "unbound object in gather"
+        );
         let inputs = work.scope.keyed(missing).0;
         work.args.extend(inputs.iter().cloned());
         *self.work.lock() = Some(work);

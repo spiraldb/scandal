@@ -93,7 +93,10 @@ impl Gather {
     }
 
     pub fn end(&self) {
+        // Serialize the end of input against the last announcement.
+        let order = self.order.lock();
         self.ended.store(true, Release);
+        drop(order);
         (self.notify)();
     }
 
@@ -103,6 +106,7 @@ impl Gather {
             let batch = q.remove(i).unwrap();
             drop(q);
             drop(batch);
+            if i == 0 { self.io.memory.handoff(&self.io.wake) }
             self.io.blocked.store(false, Release);
             self.changed();
             (self.notify)();
@@ -230,6 +234,7 @@ impl Driver for Gather {
     fn reads(&self) -> &Reads<User> { &self.io }
     fn landed(user: User) { Block::landed(user) }
     fn demand(&self) -> usize {
+        if self.failure.lock().is_some() { return 0 }
         let flying = self.io.link.flying();
         if self.io.memory.debt() != 0 {
             return usize::from(flying == 0 && self.ready.is_empty());
