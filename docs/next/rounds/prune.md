@@ -1,4 +1,4 @@
-# Pruning at formula review
+# Pruning
 
 The cursor prices unfinished work in ns. A step costs its unread transfer,
 exposed wait and measured CPU, plus expected work after it. For independent
@@ -40,8 +40,9 @@ with the misses. Workers update separate histories by compare and swap.
    trials. The initial 1.02 claim was corrected in the script.
 4. A 16 KB proof replacing 10 MB saves 9.984 ms on a hit at 1 GB/s.
    Only misses add a trip. One byte of codes cannot justify a cold split.
-5. One 16 KiB footer in 30.016 ms implies 546 KB/s and zero fitted wait.
-   The footer test uses the resulting estimate. Link fitting belongs to harden.
+5. One 16 KiB footer in 30.016 ms gave 546 KB/s and zero fitted wait.
+   That was the old fit. The merged link retains the host wait/transfer ratio
+   until different read sizes supply more information.
 6. The 1,000-key test records judging time. Each new table adds its own
    facts unless a bound changed. Stopping OR at BOTH would miss the NULL
    outcome of a later SQL NULL. Under NOT, YES or NULL can reject a whole zone.
@@ -66,8 +67,18 @@ after a miss. It misses the 600 → 555.5 reversal in the continuation test.
 Raw checks in /mnt/nvme/sn/bench/prune/review. The isolated release test
 replays 20,000 picks for 20 conditions on a 1,000-page layout with five
 declined maps, without I/O or decoding. Three alternating quiet runs give
-median wall times of 976 → 113 ms and CPU of 976 → 113 ms. Targeted cursor/device, ledger, link, guard and delete tests
-and the device generator at 2,000 cases cover this checkpoint. Full suites
-belong to integration. Many-file and query comparisons await review.
-The 55 → 18 GETs on the 32-key semi-join at 30 ms in the parent directory
-were measured at b46d02c76 and have yet to be confirmed here.
+median wall times of 976 → 113 ms and CPU of 976 → 113 ms.
+
+## Merged comparison
+
+DataFusion on cfdf6253d and 60ce17f29 (includes harden at 9252eae4a).
+The projection split is unchanged. Ohm release, local and simulated 30 ms
+at 100 MiB/s, one and eight workers. Open through collection, including
+footers. Count local reads or remote GETs. SQL and raw results live in
+`/mnt/nvme/sn/bench/prune/paired`.
+
+SF1 for TPC-H and the original 32 keys, 10M hits for ClickBench.
+Ties use SearchPhrase on C21/C22 and WatchID on C23. Eight SF10 lineitem
+files provide about 30M rows. The sorted list matches 123 rows on order
+key, the unsorted list 516 on part key. First matches 17 rows in file zero
+and none elsewhere, with keys inside every file's range.
