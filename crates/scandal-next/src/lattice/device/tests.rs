@@ -714,7 +714,8 @@ fn generated_heaps() {
 
 /// The first or last group fills the heap, depending on which end the host wants.
 #[test]
-fn a_heap_starts_where_the_catalog_puts_the_best_keys() {
+fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
+    for catalog in [true,false] {
     for descending in [false,true] {
         let dtype = DType::Primitive(PType::I64,NonNullable);
         let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
@@ -737,7 +738,12 @@ fn a_heap_starts_where_the_catalog_puts_the_best_keys() {
             let zones = crate::plan::Evidence::Zones(Arc::new(move |_|Some(crate::plan::Cell::ready(zone.clone()))));
             Ok((Children::resident(vec![Arc::new(column)]),vec![zones]))
         }).unwrap();
-        let plan = Arc::new(plan).with_catalog(move |_|Some(crate::plan::Cell::ready(parts.clone()))).unwrap();
+        let plan = if catalog {
+            Arc::new(plan).with_catalog(move |_|Some(crate::plan::Cell::ready(parts.clone()))).unwrap()
+        } else {
+            // A single file whose footer states the zones of its groups.
+            Arc::new(Plan::concat(root.clone(),vec![Arc::new(plan)]).unwrap())
+        };
         let query = Query { rows:None,filter:None,ordered:false,wanted:Wanted::Candidates(vec![Advice::new(expr.bind(&schema).unwrap()).unwrap()]),
             emit:Path::project(&schema,vec![FieldOrdinal(0).into()]).unwrap() };
         let mut issued = vec![];
@@ -769,6 +775,7 @@ fn a_heap_starts_where_the_catalog_puts_the_best_keys() {
         let ranked = if descending { [(0..1,-1),(1..2,-1)] } else { [(7..8,-1),(6..7,-1)] };
         assert!(!issued.is_empty() && ranked.starts_with(&issued), "{issued:?}");
         assert_eq!(scan.stats().reads,issued.len() as u64);
+    }
     }
 }
 

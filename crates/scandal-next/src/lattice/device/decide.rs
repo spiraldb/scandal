@@ -110,7 +110,7 @@ impl File {
         strip.settle(state.0.clone(), |col,run| ready.push((col,run)));
         let required = cols[..projected].iter().filter_map(|c| c.2.get(page_at(c,strip.rows.end-1)))
             .map(|p|p.rows.end).max().unwrap_or(strip.rows.end);
-        self.strip(i).mark.store(self.at+required,Release);
+        self.strip(i).mark.store(self.position(i)+(required-strip.rows.start),Release);
         if !state.0.is_empty() {
             for (col,c) in cols[..projected].iter().enumerate() {
                 if first.is_some() && d.advice[col].is_none() { continue }

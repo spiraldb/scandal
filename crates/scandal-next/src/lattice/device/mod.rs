@@ -194,6 +194,7 @@ impl Device {
         }
         (through>start || through==0 && ahead==0,ahead)
     }
+    fn heap(&self) -> bool { self.lattice.order.is_some() && !self.ordered && !self.prefix }
     fn admit(&self,start:u64,file:Option<usize>) -> bool {
         let mut path = self.history.lock();
         while path.front().is_some_and(|(_,p)| p.load(Acquire)==u64::MAX) { path.pop_front(); }
@@ -201,6 +202,17 @@ impl Device {
         let row_file = self.planning.load(Acquire);
         let lead = file.unwrap_or_default().saturating_sub(row_file);
         if start>=self.until.load(Acquire) || head && lead==0 { return true }
+        // Without catalog evidence a heap still needs the descriptions
+        // after a bound arrives. They occupy reader capacity, no row bets.
+        if lead>0 && self.heap() && self.catalog.is_empty() {
+            return lead<=self.reads && !self.wait_memory.load(Acquire)
+        }
+        // Cap the extra bet at its source. A funded stretch may need
+        // many reads to produce the very first bound.
+        if !head && file.is_none() && self.heap() && self.proof_version()==0
+            && self.scan.stock()+self.link.flying()+self.wants.count.load(Acquire)>self.workers {
+            return false
+        }
         if self.prefix {
             let from = path.front().map_or(self.groups[row_file].2,|p|p.0);
             let book = self.lattice.rates.load();
@@ -231,7 +243,7 @@ impl Device {
         // 4. Until a bound arrives, none of the observed work includes its
         // pruning. Replace a missing turn but risk only one further read.
         let unpriced = self.speculative && self.advice.iter().any(Option::is_some) && self.proof_version()==0;
-        let extra = if unpriced { extra.min(1) } else { extra };
+        let extra = if unpriced && !self.heap() { extra.min(1) } else { extra };
         deficit.saturating_add(extra).min(self.reads).saturating_sub(self.link.flying())
     }
 
@@ -279,7 +291,8 @@ impl Device {
     }
     fn begin_file(&self,k:usize,expose:&Expose<'_>) {
         if k==0 || self.boundaries[k].fetch_or(4,AcqRel)&4!=0 {
-            expose(k,Goal::Visible(0),0,self.groups[k].2);
+            let (g,i) = self.first(k);
+            expose(g,Goal::Visible(0),i,self.groups[k].2);
         }
     }
     fn poll(&self,worker:&mut Worker<Arc<Scan>>,left:&mut Option<u64>,now:&dyn Fn()->u64) -> VortexResult<Progress> {

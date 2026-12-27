@@ -2,7 +2,7 @@
 use super::*;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::{IntoArray, arrays::{ConstantArray,StructArray}, validity::Validity};
-use crate::lattice::rank;
+use super::file::order;
 use std::sync::Weak;
 use pages::{Arrived,Found,Shared};
 use crate::condition::Runs;
@@ -166,16 +166,9 @@ impl Lattice {
             _ => vec![(0,0..self.plan.rows(),0)],
         };
         if let Some((_,descending)) = &self.order && let Some(table) = keys && !ordered && self.limit==u64::MAX {
-            let mut ctx = self.ctx.clone();
-            let ends = table.row_ends().clone();
-            groups.sort_by_cached_key(|(_,rows,_)| {
-                let zones = ends.partition_point(|&e|e<=rows.start)..ends.len();
-                zones.take_while(|&i|i==0 || ends[i-1]<rows.end).filter_map(|i| {
-                    let zone = table.claim(i,&mut ctx).ok()?;
-                    let key = rank::encode(&if *descending { zone.upper?.0 } else { zone.min? })?;
-                    Some(if *descending { !key } else { key })
-                }).min().unwrap_or(u64::MAX)
-            });
+            let mut runs:Vec<_> = groups.into_iter().map(|g|(order::bounds(self,&table,g.1.clone(),*descending),g)).collect();
+            order::sort(&mut runs);
+            groups = runs.into_iter().map(|(_,g)|g).collect();
         }
         let mut start = 0;
         for (_,rows,at) in &mut groups { *at = start; start += rows.end-rows.start; }

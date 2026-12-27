@@ -11,12 +11,15 @@ use crate::plan::AnyCell;
 #[path="evidence.rs"] mod evidence;
 pub(super) use evidence::Inputs;
 
+#[path="order.rs"] pub(super) mod order;
+
 struct Table {
     range:Range<u64>, col:usize, kind:Kind, cell:Arc<dyn AnyCell>, args:Args,
     buyer:OnceLock<ConditionId>, installed:AtomicBool,
 }
 
 pub(super) struct File {
+    visits:OnceLock<Vec<order::Visit>>,
     g:usize, base:u64, end:u64, at:u64, rows:u64,
     cols:Vec<Column>, known:Arc<[Arc<[Page]>]>, strips:planning::Layout,
     tables:Mutex<plan::Tables>, cold:Vec<Table>, proofs:ArcSwapOption<(u64,Tests)>,
@@ -137,7 +140,7 @@ impl Device {
         let users:Vec<Vec<_>> = cols.iter().map(|c| c.2.iter()
             .map(|p| (AtomicUsize::new(overlaps(&strips,&p.rows).len()),Mutex::new(None))).collect()).collect();
         let inputs = cols.iter().map(|c| c.2.iter().map(|_|PlanInputs::default()).collect()).collect();
-        let file = Arc::new(File { g,base,end,at,rows,cols,known,through,retained:users,inputs,tables:Mutex::new(tables),cold,
+        let file = Arc::new(File { visits:OnceLock::new(),g,base,end,at,rows,cols,known,through,retained:users,inputs,tables:Mutex::new(tables),cold,
             remaining:AtomicUsize::new(strips.len()),strips,proofs,
             selected:selected_rows,conditions:lattice.query.conditions.iter().count(),scope });
         self.active[g].store(Some(file));
@@ -159,6 +162,9 @@ impl Device {
 }
 
 impl File {
+    fn position(&self,i:usize) -> u64 {
+        self.visits.get().map_or_else(|| self.at+self.strips[i].0.start,|v|v[i].at)
+    }
     fn strip(&self,i:usize) -> &Strip {
         self.strips[i].1.get_or_init(|| {
             let range = self.strips[i].0.clone();
@@ -215,8 +221,8 @@ impl File {
             let span = &self.strips[i].0;
             if i>=self.through.load(Acquire) { return Ok(()) }
 
-            let Some(grant) = d.fund(self.strip(i),self.at+span.start,self.install(d,i)?) else {
-                expose(self.g,goal,i,self.at+span.start);
+            let Some(grant) = d.fund(self.strip(i),self.position(i),self.install(d,i)?) else {
+                expose(self.g,goal,i,self.position(i));
                 return Ok(())
             };
             // The starting stretch bought this page. A later
@@ -229,7 +235,12 @@ impl File {
                 }
             }
             // Publish the refill together.
-            if i+1==self.strips.len() { d.advance(self.g+1,expose) }
+            if let Some(visits) = self.visits.get() {
+                if let Some((g,j)) = visits[i].next {
+                    let next = d.active[g].load_full().unwrap();
+                    expose(g,goal,j,next.position(j));
+                } else { d.advance(visits[i].end,expose) }
+            } else if i+1==self.strips.len() { d.advance(self.g+1,expose) }
 
             let version = d.proof_version();
             // The same resident evidence can exclude a different set of pages after a delivery.
@@ -246,6 +257,7 @@ impl File {
             }
             drop(state);
             self.choose(d,push,fields,goal,i,None)?;
+            if self.visits.get().is_some() { break }
             if i+1<self.strips.len() && (i+1-start>=more || !d.admit(self.at+span.end,None)) {
                 expose(self.g,goal,i+1,self.at+span.end);
                 break
