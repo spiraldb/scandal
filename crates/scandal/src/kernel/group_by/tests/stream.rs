@@ -1,5 +1,5 @@
 use super::*;
-use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::{DecimalArray, VarBinArray};
 use vortex_array::dtype::DecimalDType;
 use vortex_array::stats::{Precision, Stat};
 
@@ -209,14 +209,58 @@ fn repeated_integer_runs_share_one_slot_per_key() -> VortexResult<()> {
     let out = reduce(keys, &mut scratch)?;
     assert_eq!(out.len(), 31);
     let mut ctx = ExecutionCtx::new(VortexSession::empty());
-    let sums = out.unmasked_field(1).clone().execute::<StructArray>(&mut ctx)?;
+    let sums = out
+        .unmasked_field(1)
+        .clone()
+        .execute::<StructArray>(&mut ctx)?;
     for row in 0..31 {
         let key = row as i64 * 100003 - 17;
-        assert_eq!(out.unmasked_field(0).execute_scalar(row, &mut ctx)?, key.into());
-        let expected = values.clone().enumerate().filter(|(_, k)| *k == key)
-            .map(|(i, _)| i as i64 - 10).sum::<i64>();
+        assert_eq!(
+            out.unmasked_field(0).execute_scalar(row, &mut ctx)?,
+            key.into()
+        );
+        let expected = values
+            .clone()
+            .enumerate()
+            .filter(|(_, k)| *k == key)
+            .map(|(i, _)| i as i64 - 10)
+            .sum::<i64>();
         let sum = sums.unmasked_field(0).execute_scalar(row, &mut ctx)?;
-        assert_eq!(sum.as_decimal().decimal_value().unwrap().cast::<i64>(), Some(expected));
+        assert_eq!(
+            sum.as_decimal().decimal_value().unwrap().cast::<i64>(),
+            Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scattered_runs_return_the_views_used_to_compare_keys() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let values = VarBinViewArray::from_iter_str(["first", "second"]).into_array();
+    let labels = VarBinArray::from_iter_nonnull(
+        ["first", "second"].into_iter().cycle().take(128),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
+    let batch = StructArray::from_fields(&[("s", labels.clone())])?.into_array();
+    let out = adaptive::runs(
+        &batch,
+        &mut [labels],
+        &[AggRequest::row_count()],
+        &mut GroupScratch::default(),
+        &mut ctx,
+    )?
+    .unwrap()
+    .execute::<StructArray>(&mut ctx)?;
+    assert_eq!(out.len(), 128);
+    let key = out.unmasked_field(0);
+    assert!(key.is_canonical());
+    for i in 0..128 {
+        assert_eq!(
+            key.execute_scalar(i, &mut ctx)?,
+            values.execute_scalar(i % 2, &mut ctx)?
+        );
     }
     Ok(())
 }

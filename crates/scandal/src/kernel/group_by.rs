@@ -435,7 +435,7 @@ fn eval_group_by_with_constant_keys(
 
 fn eval_group_by_key_arrays(
     batch: &ArrayRef,
-    key_arrays: Vec<ArrayRef>,
+    mut key_arrays: Vec<ArrayRef>,
     aggs: &[AggRequest],
     policy: &mut PolicyHandle<'_>,
     mut opts: GroupByExecOpts<'_>,
@@ -518,7 +518,7 @@ fn eval_group_by_key_arrays(
     }
 
     if matches!(policy, PolicyHandle::Adaptive)
-        && let Some(out) = adaptive::runs(batch, &key_arrays, aggs, opts.scratch, ctx)?
+        && let Some(out) = adaptive::runs(batch, &mut key_arrays, aggs, opts.scratch, ctx)?
     {
         return Ok(out);
     }
