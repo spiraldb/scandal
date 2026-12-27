@@ -18,9 +18,9 @@
 use std::sync::Arc;
 
 use datafusion::execution::SessionStateBuilder;
-use scandal_datafusion::rules::topk_probe::TopKRule;
+use scandal_datafusion::rules::fetch::RestoreFetch;
 use scandal_datafusion::rules::{
-    AggregatePushdownRule, ScalarInputs, ScandalUnnestRule, TopKZoneOrderRule,
+    AggregatePushdownRule, ScalarInputs, ScandalUnnestRule,
 };
 
 mod exec;
@@ -66,9 +66,9 @@ pub fn register_rules_with_aggregates(
         !matches!(
             rule.name(),
             "scandal_unnest_pushdown"
-                | "scandal_topk_late_materialize_probe"
+                | "scandal_next_topn"
+                | "scandal_restore_fetch"
                 | "scandal_aggregate_pushdown"
-                | "scandal_topk_zone_order"
                 | "scandal_scalar_inputs"
         )
     });
@@ -77,14 +77,25 @@ pub fn register_rules_with_aggregates(
         .position(|rule| matches!(rule.name(), "PushdownSort" | "FilterPushdown(Post)"))
         .unwrap_or(rules.len());
     rules.insert(before, Arc::new(ScandalUnnestRule::<NextExec>::default()));
-    builder = builder
-        .with_physical_optimizer_rules(rules)
-        .with_physical_optimizer_rule(Arc::new(TopKRule::<NextExec>::new()));
+    let guard = || Arc::new(RestoreFetch::with_scan(|p| p.is::<NextExec>()));
+    let mut pending = true;
+    for i in (0..rules.len()).rev() {
+        let name = rules[i].name();
+        let guarded = matches!(name, "FilterPushdown" | "FilterPushdown(Post)");
+        if name == "FilterPushdown(Post)" && pending {
+            rules.insert(i, Arc::new(exec::topk::PushTopN));
+            pending = false;
+        }
+        if guarded {
+            rules.insert(i, guard());
+        }
+    }
+    if pending { rules.push(Arc::new(exec::topk::PushTopN)); }
+    builder = builder.with_physical_optimizer_rules(rules);
     if enabled {
         builder = builder
             .with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<NextExec>::default()));
     }
     builder
-        .with_physical_optimizer_rule(Arc::new(TopKZoneOrderRule::with_scan(NextExec::ranked)))
         .with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<NextExec>())))
 }

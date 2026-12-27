@@ -1,206 +1,129 @@
-//! The narrow sort sees root positions. Reopening the same concatenation of
-//! file snapshots gives every (file, position) the same address in both scans.
-
-use hashbrown::HashMap;
+//! Restrict a global sort's input. Keep both the sort and its fetch.
 use std::sync::Arc;
-use vortex_error::VortexExpect;
 
-use super::{FieldOrdinal, NextExec, TopK};
-use crate::to_df;
-use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
-use async_trait::async_trait;
-use datafusion::arrow::array::{RecordBatch, UInt64Array};
-use datafusion::arrow::compute::{concat_batches, take_record_batch};
-use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::TaskContext;
-use datafusion::physical_expr::EquivalenceProperties;
-use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{ExecutionPlan, PlanProperties, collect_partitioned};
-use scandal::kernel::RowSet;
-use scandal_datafusion::exec::ScanEmit;
-use scandal_datafusion::expr::{extract_dynamic_field_ordinals, rebind_columns};
-use scandal_datafusion::rules::topk_probe::{HydrateMetrics, ROW_ADDR_ROW_IDX_COL, TopKSource};
-use scandal_next::scan::LinkEstimate;
+use datafusion::common::Result;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::physical_expr::PhysicalSortExpr;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use scandal_datafusion::expr::convert_table_expr;
+use scandal_next::plan::FloatOrder;
+use scandal_next::scan::OrderKey;
 
-impl NextExec {
-    pub(crate) fn ranked(
-        plan: &dyn ExecutionPlan,
-        slot: usize,
-        options: SortOptions,
-        fetch: usize,
-    ) -> Option<Arc<dyn ExecutionPlan>> {
-        let scan = plan.downcast_ref::<Self>()?;
-        if !matches!(scan.emit, ScanEmit::Columns) || scan.limit.is_some() {
-            return None;
+use super::{Column, ExecutionPlan, NextExec, ProjectionExec, ScanEmit, TopN, remap_physical_expr_to_table};
+
+type Plan = Arc<dyn ExecutionPlan>;
+
+#[derive(Debug)]
+pub(crate) struct PushTopN;
+
+fn replace(plan: &Plan, child: Plan) -> Result<Plan> {
+    Arc::clone(plan).replace_children(
+        vec![child],
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    )
+}
+
+fn unproject(keys: &mut [PhysicalSortExpr], projection: &ProjectionExec) -> Result<()> {
+    for key in keys {
+        key.expr = Arc::clone(&key.expr).transform_up(|expr| {
+            if let Some(col) = expr.downcast_ref::<Column>() {
+                return Ok(Transformed::yes(Arc::clone(&projection.expr()[col.index()].expr)));
+            }
+            Ok(Transformed::no(expr))
+        })?.data;
+    }
+    Ok(())
+}
+
+fn attach(plan: &Plan, keys: &mut [PhysicalSortExpr], fetch: usize) -> Result<Option<Plan>> {
+    if plan.fetch().is_some() { return Ok(None) }
+    if let Some(scan) = plan.downcast_ref::<NextExec>() {
+        if scan.top_n.is_some() || scan.filters.iter().any(|p| p.has_residual()) {
+            return Ok(None);
         }
-        let field = FieldOrdinal(*scan.projection.get(slot)?);
+        match &scan.emit {
+            ScanEmit::Columns => {}
+            ScanEmit::Project(p) => unproject(keys, p.df_projection())?,
+            _ => return Ok(None),
+        }
+        let table = &scan.table.0;
+        let mut prefix = vec![];
+        for key in keys.iter() {
+            let Some(expr) = remap_physical_expr_to_table(&key.expr, &scan.projection, &table.schema)
+                .and_then(|expr| convert_table_expr(&expr, &table.schema, &table.session).ok().flatten())
+                .and_then(|expr| expr.bind(table.plan.dtype()).ok())
+            else { break };
+            let field = OrderKey {
+                expr, descending: key.options.descending, nulls_first: key.options.nulls_first,
+            };
+            if !field.supported() { break }
+            prefix.push(field);
+        }
+        if prefix.is_empty() { return Ok(None) }
         let mut next = scan.fresh();
-        next.top_k = Some(TopK {
-            field,
-            descending: options.descending,
-            fetch: fetch as u64,
+        next.top_n = Some(TopN {
+            complete: prefix.len() == keys.len(),
+            keys: prefix,
+            float_order: FloatOrder::TotalOrder,
+            // DataFusion includes the offset in the physical sort's fetch.
+            limit: fetch as u64,
+            offset: 0,
         });
-        Some(Arc::new(next))
+        return Ok(Some(Arc::new(next)));
     }
-
-    fn add_positions(&mut self) {
-        let mut fields = self.schema.fields().to_vec();
-        fields.push(Arc::new(Field::new(
-            ROW_ADDR_ROW_IDX_COL,
-            DataType::UInt64,
-            false,
-        )));
-        let schema = Arc::new(Schema::new(fields));
-        self.properties = Arc::new(
-            PlanProperties::clone(&self.properties)
-                .with_eq_properties(EquivalenceProperties::new(schema)),
-        );
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        unproject(keys, projection)?;
+    } else if !plan.is::<CoalescePartitionsExec>() && !plan.is::<RepartitionExec>()
+        && !matches!(plan.name(), "CooperativeExec" | "BufferExec")
+    {
+        // In particular a residual filter must see every input.
+        return Ok(None);
     }
-
-    /// The physical projection excludes the virtual row address.
-    pub(super) fn positioned(&self) -> bool {
-        self.schema().fields().len() > self.schema.fields().len()
-    }
+    attach(plan.children()[0], keys, fetch)?.map(|c| replace(plan, c)).transpose()
 }
 
-pub(super) fn with_positions(
-    batch: RecordBatch,
-    schema: &SchemaRef,
-    ids: Vec<u64>,
-) -> Result<RecordBatch> {
-    let mut columns = batch.columns().to_vec();
-    columns.push(Arc::new(UInt64Array::from(ids)));
-    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
+fn push(plan: &Plan, global: Option<usize>) -> Result<Option<Plan>> {
+    let child = if let Some(sort) = plan.downcast_ref::<SortExec>() {
+        let Some(fetch) = sort.fetch() else { return Ok(None) };
+        // A local fetch alone promises k rows per partition.
+        if global.is_none() && sort.properties().partitioning.partition_count() != 1 {
+            return Ok(None);
+        }
+        if global.is_some_and(|k| k > fetch) { return Ok(None) }
+        let mut keys = sort.expr().iter().cloned().collect::<Vec<_>>();
+        attach(sort.input(), &mut keys, global.unwrap_or(fetch))?
+    } else if global.is_some() && plan.fetch().is_none()
+        && (plan.is::<ProjectionExec>() || matches!(plan.name(), "CooperativeExec" | "BufferExec"))
+    {
+        push(plan.children()[0], global)?
+    } else {
+        return Ok(None);
+    };
+    child.map(|c| replace(plan, c)).transpose()
 }
 
-#[async_trait]
-impl TopKSource for NextExec {
-    fn topk_input(&self) -> Option<(&Self, Option<&ProjectionExec>)> {
-        (matches!(self.emit, ScanEmit::Columns)
-            && self.limit.is_none()
-            && !self.positioned()
-            && self.schema.field_with_name(ROW_ADDR_ROW_IDX_COL).is_err())
-        .then_some((self, None))
-    }
-
-    fn table_projection(&self) -> &[usize] {
-        &self.projection
-    }
-
-    fn dynamic_columns(&self) -> Vec<usize> {
-        extract_dynamic_field_ordinals(&self.dynamic, &self.projection, &self.table.0.schema)
-            .into_iter()
-            .map(|field| field.0)
-            .collect()
-    }
-
-    fn required_columns(&self) -> Vec<usize> {
-        let mut columns = self.dynamic_columns();
-        for filter in &self.filters {
-            for &FieldOrdinal(i) in filter.referenced_cols() {
-                if self.projection.contains(&i) {
-                    columns.push(i);
-                }
+impl PhysicalOptimizerRule for PushTopN {
+    fn optimize(&self, plan: Plan, _: &ConfigOptions) -> Result<Plan> {
+        Ok(plan.transform_up(|node| {
+            if let Some(merge) = node.downcast_ref::<SortPreservingMergeExec>()
+                && let Some(k) = merge.fetch()
+                && let Some(child) = push(merge.input(), Some(k))?
+            {
+                return Ok(Transformed::yes(replace(&node, child)?));
             }
-        }
-        columns
-    }
-
-    fn worth_fetching(&self, k: usize, deferred: &[usize]) -> Option<bool> {
-        let link = if self.table.files().are_local() {
-            LinkEstimate::LOCAL_DISK
-        } else {
-            LinkEstimate::OBJECT_STORE
-        };
-        Some(TopK::worth_fetching(
-            &self.table.0.plan,
-            self.file_count(),
-            link,
-            k,
-            deferred,
-        ))
-    }
-
-    fn narrow(&self, columns: Vec<usize>, _: Option<(usize, SortOptions)>) -> Result<Self> {
-        let mut scan = Self::try_new(
-            self.table.clone(),
-            columns,
-            self.filters.clone(),
-            None,
-            self.partitions(),
-        )?;
-        scan.add_positions();
-        let schema = scan.schema();
-        let remap = |slot| {
-            scan.projection
-                .iter()
-                .position(|field| Some(field) == self.projection.get(slot))
-        };
-        scan.dynamic = self
-            .dynamic
-            .iter()
-            .map(|expr| rebind_columns(expr, &schema, remap))
-            .collect::<Result<_>>()?;
-        Ok(scan)
-    }
-
-    fn fetch_source(&self) -> Arc<Self> {
-        Arc::new(self.fresh())
-    }
-    fn reset_source(&self) -> Arc<Self> {
-        self.fetch_source()
-    }
-    fn file_count(&self) -> usize {
-        self.table.files().len()
-    }
-
-    async fn fetch_rows(
-        &self,
-        task: Arc<TaskContext>,
-        columns: &[usize],
-        rows: Vec<u64>,
-        counters: &HydrateMetrics,
-    ) -> Result<RecordBatch> {
-        // The sort is finished. Let DataFusion use the source partitions
-        // again for the independent payload pages, even for a single winner.
-        let mut scan = Self::try_new(
-            self.table.clone(),
-            columns.to_vec(),
-            vec![],
-            None,
-            self.partitions(),
-        )?;
-        scan.add_positions();
-        let selected = RowSet::from_indices(rows.clone()).map_err(to_df)?;
-        let running = scan.execution(|| scan.start(Some(selected), &task))?;
-        let host = Arc::clone(&running.host);
-        let schema = Arc::clone(&scan.schema);
-        let parts = collect_partitioned(Arc::new(scan), task).await?;
-        let mut batches = Vec::new();
-        let mut slots = HashMap::with_capacity(rows.len());
-        for mut batch in parts.into_iter().flatten() {
-            let positions = batch.remove_column(columns.len());
-            let ids = positions
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .vortex_expect("root positions");
-            for id in ids.values() {
-                slots.insert(*id, slots.len() as u64);
-            }
-            batches.push(batch);
-        }
-        let stats = host.scan.stats();
-        counters.record(rows.len(), stats.reads, stats.reads, stats.bytes_read);
-        let indices = rows
-            .iter()
-            .map(|id| {
-                slots
-                    .get(id)
-                    .copied()
-                    .ok_or_else(|| DataFusionError::Internal(format!("missing Top-K row {id}")))
+            Ok(match push(&node, None)? {
+                Some(plan) => Transformed::yes(plan),
+                None => Transformed::no(node),
             })
-            .collect::<Result<Vec<_>>>()?;
-        let payload = concat_batches(&schema, &batches)?;
-        Ok(take_record_batch(&payload, &UInt64Array::from(indices))?)
+        })?.data)
     }
+
+    fn name(&self) -> &'static str { "scandal_next_topn" }
+    fn schema_check(&self) -> bool { true }
 }

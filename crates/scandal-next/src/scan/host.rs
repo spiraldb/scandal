@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 use scandal::kernel::RowSet;
 use scandal::plan::Emit;
 use vortex_array::ArrayRef;
+use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult};
@@ -427,6 +428,15 @@ pub struct OrderKey {
     pub expr: BoundExpression,
     pub descending: bool,
     pub nulls_first: bool,
+}
+
+impl OrderKey {
+    /// Whether the scan can rank this expression without introducing errors.
+    pub fn supported(&self) -> bool {
+        let ty = self.expr.dtype();
+        !crate::condition::may_fail(&self.expr) && (matches!(ty, DType::Primitive(..) | DType::Bool(_) | DType::Utf8(_)
+                | DType::Binary(_) | DType::Decimal(..)) || matches!(ty, DType::Extension(e) if e.storage_dtype().is_int()))
+    }
 }
 
 /// The host applies offset and limit after sorting the returned candidates.

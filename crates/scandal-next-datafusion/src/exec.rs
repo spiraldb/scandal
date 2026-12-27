@@ -1,7 +1,7 @@
 //! The leaf of a physical plan.
 
 mod reduce;
-mod topk;
+pub(crate) mod topk;
 
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -45,7 +45,7 @@ use scandal_datafusion::rules::aggregate::AggregateSource;
 use scandal_datafusion::rules::unnest::{UnnestInput, UnnestSource};
 use scandal_datafusion::{PushedPredicate, remap_physical_expr_to_table};
 use scandal_next::condition::Advice;
-use scandal_next::scan::{Query, Scan, Stats, TopK, Wanted};
+use scandal_next::scan::{Query, Scan, Stats, TopN, Wanted};
 use scandal_tokio::arrow_export::ArrowBatchExport;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowExportOptions, CompactBuffers};
@@ -63,7 +63,7 @@ pub struct NextExec {
     filters: Vec<PushedPredicate>,
     /// Owned by operators above, which check them again. Their columns are positions in `projection`.
     dynamic: Vec<Arc<dyn PhysicalExpr>>,
-    top_k: Option<TopK>,
+    top_n: Option<TopN>,
     limit: Option<usize>,
     aggregate_rows: Option<std::ops::Range<u64>>,
     emit: ScanEmit,
@@ -100,7 +100,7 @@ impl NextExec {
             projection,
             filters,
             dynamic: vec![],
-            top_k: None,
+            top_n: None,
             emit: ScanEmit::Columns,
             limit,
             aggregate_rows: None,
@@ -118,7 +118,7 @@ impl NextExec {
             projection: self.projection.clone(),
             filters: self.filters.clone(),
             dynamic: self.dynamic.clone(),
-            top_k: self.top_k,
+            top_n: self.top_n.clone(),
             emit: self.emit.clone(),
             limit: self.limit,
             aggregate_rows: self.aggregate_rows.clone(),
@@ -132,7 +132,7 @@ impl NextExec {
     fn can_emit(&self) -> bool {
         self.table.projection_pushdown()
             && matches!(self.emit, ScanEmit::Columns)
-            && !self.positioned()
+            && self.top_n.is_none()
     }
 
     fn exact_rows(&self) -> Option<u64> {
@@ -172,7 +172,7 @@ impl NextExec {
         })
     }
 
-    fn query(&self, rows: Option<RowSet>) -> Result<Query> {
+    fn query(&self) -> Result<Query> {
         let table = &self.table.0;
         let mut advice = vec![];
         for filter in &self.dynamic {
@@ -199,21 +199,21 @@ impl NextExec {
         // Directory addresses have gaps. Count the input rows across those
         // gaps instead of treating a LIMIT as an address in the first file.
         let mut limit = self.limit;
-        let rows = rows.or_else(|| {
-            let range = self.aggregate_rows.clone()?;
+        let rows = self.aggregate_rows.clone().and_then(|range| {
             if self.exact_rows().is_some() {
                 return Some(RowSet::from_range(range));
             }
             limit = Some(usize::try_from(range.end - range.start).unwrap_or(usize::MAX));
             Some(RowSet::from_range(range.start..table.plan.rows()))
         });
-        let wanted = match limit {
-            Some(_) if !advice.is_empty() => {
+        let wanted = match (limit, &self.top_n) {
+            (Some(_), _) if !advice.is_empty() => {
                 return internal_err!("a limit below a dynamic filter");
             }
-            Some(limit) => Wanted::First(limit as u64),
-            None if advice.is_empty() => Wanted::All,
-            None => Wanted::Candidates(advice),
+            (Some(limit), _) => Wanted::First(limit as u64),
+            (None, Some(top)) => Wanted::TopN(top.clone()),
+            (None, None) if advice.is_empty() => Wanted::All,
+            (None, None) => Wanted::Candidates(advice),
         };
         Ok(Query {
             rows,
@@ -225,9 +225,9 @@ impl NextExec {
         })
     }
 
-    fn start(&self, rows: Option<RowSet>, task: &TaskContext) -> Result<Arc<Host>> {
+    fn start(&self, task: &TaskContext) -> Result<Arc<Host>> {
         let table = &self.table.0;
-        let query = self.query(rows)?;
+        let query = self.query()?;
         Host::start(
             Arc::clone(&table.files),
             &table.session,
@@ -235,7 +235,6 @@ impl NextExec {
             self.partitions(),
             |mut config| {
                 config.batch_rows = task.session_config().batch_size();
-                config.top_k = self.top_k;
                 Scan::open(Arc::clone(&table.plan), query, config)
             },
         )
@@ -254,7 +253,7 @@ impl NextExec {
         if partition >= self.partitions() {
             return internal_err!("partition {partition} is outside NextExec with {} partitions", self.partitions());
         }
-        let Running { host, started } = self.execution(|| self.start(None, task))?;
+        let Running { host, started } = self.execution(|| self.start(task))?;
         if started[partition].swap(true, Relaxed) {
             return internal_err!(
                 "partition {partition} of NextExec has been executed, and reset_state is needed for another execution"
@@ -420,6 +419,9 @@ impl DisplayAs for NextExec {
                 .collect();
             write!(f, ", filters=[{}]", filters.join(", "))?;
         }
+        if let Some(top) = &self.top_n {
+            write!(f, ", top_n={}, keys={}, complete={}", top.limit, top.keys.len(), top.complete)?;
+        }
         if !self.dynamic.is_empty() {
             let dynamic: Vec<_> = self.dynamic.iter().map(ToString::to_string).collect();
             write!(f, ", dynamic=[{}]", dynamic.join(", "))?;
@@ -530,6 +532,7 @@ impl ExecutionPlan for NextExec {
     /// A limit over all partitions together. Never below a dynamic filter, which would come first here.
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         if matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_))
+            || self.top_n.is_some()
             || !self.dynamic.is_empty()
             || self.filters.iter().any(PushedPredicate::has_residual)
         {
@@ -613,7 +616,7 @@ impl ExecutionPlan for NextExec {
     ) -> Result<Arc<Statistics>> {
         // How rows fall to partitions is decided at run time.
         let statistics = if args.partition().is_some()
-            || self.positioned()
+            || self.top_n.is_some()
             || !matches!(self.emit, ScanEmit::Columns)
         {
             Statistics::new_unknown(&self.schema())
@@ -662,7 +665,6 @@ impl ExecutionPlan for NextExec {
         let metrics = BaselineMetrics::new(&self.metrics, partition);
         let bytes = MetricBuilder::new(&self.metrics).counter("encoded_bytes", partition);
         let schema = self.schema();
-        let positioned = self.positioned();
         let output = self.emit.clone();
         if let ScanEmit::Aggregate(agg) = &output
             && !agg.streams_partials()
@@ -737,15 +739,7 @@ impl ExecutionPlan for NextExec {
                                 &schema,
                             )?
                         }
-                        _ => {
-                            let ids = positioned.then(|| batch.positions());
-                            let array = export.export(batch.array, &options, &mut ctx).map_err(to_df)?;
-                            if let Some(ids) = ids {
-                                topk::with_positions(array, &schema, ids)?
-                            } else {
-                                array
-                            }
-                        }
+                        _ => export.export(batch.array, &options, &mut ctx).map_err(to_df)?,
                     };
                     Ok(batch)
                 }).await? else {
@@ -824,7 +818,7 @@ async fn stats_are_available_during_initialization() {
     let exec = NextExec::try_new(table, vec![0], vec![], None, 1).unwrap();
     exec.execution(|| {
         assert!(exec.stats().is_none());
-        exec.start(None, &TaskContext::default())
+        exec.start(&TaskContext::default())
     }).unwrap();
     assert!(exec.stats().is_some());
 }

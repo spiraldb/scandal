@@ -44,11 +44,8 @@ impl Order {
         vortex_ensure!(matches!(request.float_order, FloatOrder::TotalOrder
             | FloatOrder::ZerosEqual | FloatOrder::Canonical), "unordered float comparison");
         for key in &request.keys {
-            let ty = key.expr.dtype();
             vortex_ensure!(key.expr.is_root_bound_to(root), "wrong order key root");
-            vortex_ensure!(matches!(ty, DType::Primitive(..) | DType::Bool(_) | DType::Utf8(_)
-                | DType::Binary(_) | DType::Decimal(..)) || matches!(ty, DType::Extension(e) if e.storage_dtype().is_int()),
-                "unsupported order key {ty}");
+            vortex_ensure!(key.supported(), "unsupported order key {}", key.expr);
         }
         let spec = RowEncoder::new(request.keys.iter().map(|k| RowSortField::new(k.descending, k.nulls_first)));
         let result = Arc::new(Self { request, spec, prune, bound: Default::default() });
