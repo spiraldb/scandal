@@ -401,25 +401,12 @@ pub struct Leaf {
 
 pub type Opened = Value;
 
-/// Cheap interior cuts in leaf-local row coordinates. An unopened leaf
-/// with no metadata uses Unknown. At lists strictly increasing interior
-/// ends, excluding zero and the length of the leaf.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Whether the decoder can cheaply restrict a leaf to an arbitrary row interval.
+/// Use Whole until the opened representation proves otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cuts {
-    Unknown,
     Anywhere,
-    At(Arc<[u64]>),
     Whole,
-}
-
-impl Cuts {
-    pub fn allows(&self, row: u64) -> bool {
-        match self {
-            Self::Anywhere => true,
-            Self::At(ends) => ends.binary_search(&row).is_ok(),
-            Self::Unknown | Self::Whole => false,
-        }
-    }
 }
 
 /// Plan interface for interpreters that supply the declared inputs in order.

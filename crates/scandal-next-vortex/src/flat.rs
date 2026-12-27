@@ -98,7 +98,7 @@ impl Codec for Blocks {
 
     fn cuts(&self, part: u32, opened: Option<&Self::Opened>) -> Cuts {
         if let Some((_, cuts)) = opened {
-            return cuts.clone();
+            return *cuts;
         }
         let layout = if self.chunked {
             let Ok(block) = child(&self.layout, part as usize) else {
@@ -110,12 +110,12 @@ impl Codec for Blocks {
         };
         let flat = layout.as_::<Flat>();
         let Some(bytes) = flat.array_tree() else {
-            return Cuts::Unknown;
+            return Cuts::Whole;
         };
         let Ok(tree) = SerializedArray::from_array_tree(bytes.clone()) else {
             return Cuts::Whole;
         };
-        cuts::tree(&tree, flat.array_ctx(), layout.dtype(), layout.row_count())
+        cuts::tree(&tree, flat.array_ctx())
     }
 
     fn dtype(&self) -> DType {
@@ -130,12 +130,7 @@ impl Codec for Blocks {
         };
         let weight = data.len();
         let (array, tree) = parse(&self.file, &block, data.clone())?;
-        let cuts = cuts::tree(
-            &tree,
-            block.as_::<Flat>().array_ctx(),
-            block.dtype(),
-            block.row_count(),
-        );
+        let cuts = cuts::tree(&tree, block.as_::<Flat>().array_ctx());
         Ok(Step::Ready((array, cuts), weight))
     }
 
