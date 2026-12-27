@@ -14,8 +14,8 @@ use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
 use super::Object;
-use crate::lattice::cursor::Arrived;
-use crate::plan::{AnyCell, Cell, Need, Span, Value};
+use crate::lattice::cursor::{Arrived,Scope};
+use crate::plan::{AnyCell, Cell, Need, Span};
 
 #[cfg(test)]
 mod tests;
@@ -29,7 +29,7 @@ pub fn load<T: Send + Sync + 'static>(
 
 /// A value on its way, with every cell that it needs.
 pub struct Load<T> {
-    cells: Vec<Arc<dyn AnyCell>>, objects: Vec<Object>, ctx: ExecutionCtx, landed: Landed, made: Vec<(Arc<dyn AnyCell>, Value)>,
+    cells: Vec<Arc<dyn AnyCell>>, objects: Vec<Object>, ctx: ExecutionCtx, landed: Landed, scope: Scope,
     /// What the last step lacked, and what the host reads now.
     wanted: Vec<Span>, flying: Vec<Span>, value: PhantomData<fn() -> T>,
 }
@@ -89,7 +89,7 @@ impl<T: Send + Sync + 'static> Load<T> {
         let mut cells = vec![];
         visit(root.erase(), &mut FxHashSet::default(), &mut cells);
         Self {
-            cells, objects: objects.to_vec(), ctx: ExecutionCtx::new(session.clone()), landed: Landed::default(), made: vec![],
+            cells, objects: objects.to_vec(), ctx: ExecutionCtx::new(session.clone()), landed: Landed::default(), scope: Scope::default(),
             wanted: vec![], flying: vec![], value: PhantomData,
         }
     }
@@ -97,18 +97,16 @@ impl<T: Send + Sync + 'static> Load<T> {
     /// Parses what has landed. Without a value there is a read to ask for or one to wait for.
     pub fn step(&mut self) -> VortexResult<Option<Arc<T>>> {
         let (landed, mut root, mut missing) = (&self.landed, None, vec![]);
-        let read = |span| landed.get(span);
-        let scope = Default::default();
-        let seen = Arrived::new(&read, &self.ctx, &scope);
-        *seen.cells.borrow_mut() = std::mem::take(&mut self.made);
+        let read = |address: &crate::lattice::cursor::Address| landed.get(address.span);
+        let seen = Arrived::new(&read, &self.ctx, &self.scope);
         for cell in &self.cells {
             root = catch_unwind(AssertUnwindSafe(|| seen.value(cell))).unwrap_or_else(|_| Err(vortex_err!("a parser panicked"))).map_err(|e| {
                 let object = cell.inputs().iter().find_map(|need| match need { Need::Bytes(span) => Some(span.object), Need::Value(_) => None });
                 self.named(object, "", e)
             })?;
-            missing.extend(seen.missing.take());
+            missing.extend(seen.missing.take().into_iter().map(|address| address.span));
         }
-        self.made = seen.cells.take();
+        self.scope.keep(seen.cells.take());
         if let Some(value) = root { return value.downcast().map(Some).map_err(|_| vortex_err!("wrong bind result type")) }
         if !self.objects.is_empty() && let Some(span) = missing.iter().find(|span| span.object as usize >= self.objects.len()) {
             vortex_bail!("unknown object {}", span.object)

@@ -16,7 +16,7 @@ impl Inputs {
     // Admission charges its maker once. Pricing counts any unlanded bytes.
     pub(super) fn unread(args:&Args) -> f64 {
         args.iter().filter(|(_,s)|s.value.get().is_none())
-            .map(|(s,_)|u64::from(s.len)).sum::<u64>() as f64
+            .map(|(s,_)|u64::from(s.span.len)).sum::<u64>() as f64
     }
 
     pub(super) fn new(node:Arc<ColumnPlan>,base:u64,rows:&RowSet,scope:&Scope) -> VortexResult<Self> {
@@ -32,7 +32,7 @@ impl Inputs {
     pub(super) fn refine(&mut self,d:&Device,col:usize,rows:&RowSet,scope:&Scope) -> VortexResult<()> {
         let cell = self.finer.take().unwrap();
         let args = std::mem::take(&mut self.args);
-        let read = |s|io::bytes(&args,s);
+        let read = |s:&Address|io::bytes(&args,s);
         let at = Arrived::new(&read,&d.lattice.ctx,scope);
         let Some(fine) = at.plan(&cell).ok().flatten() else {
             // If the description is unusable the coarse plan still suffices.
@@ -190,7 +190,7 @@ impl File {
                         if !needed.overlaps_range(self.cols[c].2[j].rows.clone()) { continue }
                         let page = self.inputs[c][j].lock();
                         let Some(input) = page.as_ref() else { continue };
-                        shared |= args.iter().all(|(_,a)|input.args.iter().any(|(_,b)|Arc::ptr_eq(a,b)));
+                        shared |= args.iter().all(|(a,_)|input.args.iter().any(|(b,_)|a==b));
                         coarse += Inputs::unread(&input.args);
                     }
                 }
@@ -241,7 +241,7 @@ impl File {
                 if let Some(rows) = &self.selected { before = before.intersect(rows) }
                 for (_,_,reject) in tests { before = before.difference(reject) }
                 before = before.difference(&tests[id.0 as usize].1);
-                let read = |s|io::bytes(args,s);
+                let read = |s:&Address|io::bytes(args,s);
                 let at = Arrived::new(&read,&lattice.ctx,&self.scope);
                 let mut decided = 0;
                 if let Some(table) = lattice.table(cell,&at) {

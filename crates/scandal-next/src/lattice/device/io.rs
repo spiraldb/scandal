@@ -5,12 +5,13 @@ use scandal_next_core::seam::Buffer;
 use std::collections::BTreeMap;
 use std::sync::Weak;
 
-pub(super) type Args = Vec<(Span, Input<Bytes>)>;
+pub(super) type Args = Vec<(Address, Input<Bytes>)>;
 
 #[derive(Default)]
 pub(super) struct Wants { queue:Mutex<Queue>, pub bytes:AtomicU64, pub count:AtomicUsize }
 type Queue = BTreeMap<(Span,Option<Arc<Object>>),Vec<Piece>>;
 /// The stretch that wants it, where it lands.
+type Instance = ((Span,Option<Arc<Object>>),Piece);
 type Piece = (u64,Input<Bytes>);
 
 pub(super) fn fetch(after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:&mut Args, op:Option<Op>, i:usize, args:&Args) {
@@ -18,8 +19,8 @@ pub(super) fn fetch(after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:
     after(op,i,&inputs,&mut |j| wants.push(args[j].clone()));
 }
 
-pub(super) fn bytes(args:&Args, span:Span) -> Option<ByteBuffer> {
-    args.iter().find(|(s,..)| *s==span)?.1.value.get().map(|b|b.0.clone())
+pub(super) fn bytes(args:&Args, span:&Address) -> Option<ByteBuffer> {
+    args.iter().find(|(s,..)| s==span)?.1.value.get().map(|b|b.0.clone())
 }
 
 /// One read under way. The host has it, and only it can settle it.
@@ -47,29 +48,36 @@ impl Flight {
     /// The host let go of it. What it was to bring is wanted again.
     pub fn back(self) {
         let Some(d) = self.device.upgrade() else { return };
-        d.wants.add(self.pieces,|_|self.object.clone());
+        d.wants.add(self.pieces.into_iter().map(|(s,p)|((s,self.object.clone()),p)));
         d.settle()
     }
 }
 
 impl Wants {
-    fn add(&self,args:Vec<(Span,Piece)>,name:impl Fn(u32)->Option<Arc<Object>>) {
+    fn add(&self,args:impl Iterator<Item=Instance>) {
         let mut queue = self.queue.lock();
-        self.bytes.fetch_add(args.iter().map(|(s,_)|u64::from(s.len)).sum(),AcqRel);
-        for (span,piece) in args { queue.entry((span,name(span.object))).or_default().push(piece) }
+        let mut added = 0;
+        for (key,piece) in args {
+            added += u64::from(key.0.len);
+            queue.entry(key).or_default().push(piece);
+        }
+        self.bytes.fetch_add(added,AcqRel);
         self.count.store(queue.len(),Release);
     }
 }
 
 impl Device {
-    pub(super) fn offer(&self,g:usize,names:&Sources,args:Args) {
+    pub(super) fn offer(&self,g:usize,args:Args) {
         if args.is_empty() { return }
-        if names.0.is_some() && let Some((span,..)) = args.iter().find(|(s,..)|names.object(s.object).is_none()) {
-            self.scan.fail(Failure::Format(vortex_err!("object {} is listed by no node",span.object)));
+        if let Some((addr,..)) = args.iter().find(|(s,..)|matches!(s.source,scope::Source::Missing(_))) {
+            self.scan.fail(Failure::Format(vortex_err!("object {} is listed by no node",addr.span.object)));
             return
         }
         let base = self.groups[g].2;
-        self.wants.add(args.into_iter().map(|(s,slot)|(s,(base,slot))).collect(),|i|names.object(i).cloned());
+        self.wants.add(args.into_iter().map(|(addr,slot)| {
+            let name = match addr.source { scope::Source::Named(name) => Some(name), _ => None };
+            ((addr.span,name),(base,slot))
+        }));
         self.changed()
     }
 

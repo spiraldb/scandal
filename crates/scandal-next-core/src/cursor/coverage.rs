@@ -51,6 +51,19 @@ impl<F,T,W> Stretch<F,T,W> {
     }
 }
 
+// Synchronous recipes never register waiters. Serialize a cold parse through the same
+// slot, publishing only complete values. A miss may try again after its inputs land.
+impl<T> Slot<T> {
+    pub fn try_make<E>(&self, make:impl FnOnce()->Result<Option<T>,E>) -> Result<Option<&T>,E> {
+        if let Some(value) = self.value.get() { return Ok(Some(value)) }
+        let _maker = self.users.lock().unwrap();
+        if self.value.get().is_none() && let Some(value) = make()? {
+            assert!(self.value.set(value).is_ok());
+        }
+        Ok(self.value.get())
+    }
+}
+
 /// A page's key and coverage travel with its single assignment.
 pub struct Slot<T,W=()> {
     users: Mutex<Vec<W>>,

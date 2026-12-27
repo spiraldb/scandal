@@ -1,7 +1,6 @@
 //! What a file states of its columns, and how a page of one is made.
 //! A page owns the inputs of all its nodes: values, flags and entries.
 use super::*;
-use device::Scope;
 use crate::ledger::Kind;
 use std::cell::RefCell;
 use crate::plan::{self, AnyCell, Cuts, Inputs, Input, Need, Piece, Plan, Step};
@@ -21,14 +20,14 @@ use vortex_error::{vortex_bail,vortex_ensure,vortex_err};
 /// Tables on the rows they describe, by column.
 pub(super) type Found = Vec<(Range<u64>,Vec<(usize,Kind,Arc<dyn AnyCell>)>)>;
 /// A cell that several pages use, and its value once one of them has made it.
-pub(super) type Shared = (Arc<dyn AnyCell>,Mutex<Option<plan::Value>>);
+pub(crate) type Shared = (Arc<dyn AnyCell>,Slot<plan::Value>);
 
 /// What a take can see. It collects the spans it lacks, and the take runs again when they are there.
 pub(crate) struct Arrived<'a> {
     read:&'a Read<'a>, ctx:&'a ExecutionCtx, pub scope:&'a Scope,
-    pub(crate) cells:RefCell<Vec<(Arc<dyn AnyCell>,plan::Value)>>, pub missing:RefCell<Vec<Span>>,
+    pub(crate) cells:RefCell<Vec<Arc<Shared>>>, pub missing:RefCell<Vec<Address>>,
     /// Of nodes that reach past the rows taken, so that a neighbour may need them.
-    pub edges:RefCell<Vec<Span>>,
+    pub edges:RefCell<Vec<Address>>,
     /// What the nodes visited hold.
     pub held:RefCell<Vec<Arc<dyn AnyCell>>>,
 }
@@ -40,18 +39,19 @@ impl<'a> Arrived<'a> {
 
     pub fn hold<const R:bool>(&self,plan:&Plan<R>) { self.held.borrow_mut().extend(plan.held().iter().cloned()) }
 
-    fn lend(&self,span:Span) -> Option<Bytes> {
-        self.scope.lend(span).or_else(|| self.held.borrow().iter().find_map(|c|c.ready()?.downcast_ref::<plan::Retained>()?.lend(span)).map(Bytes))
-    }
-
-    fn inputs(&self,needs:&[Need],args:&mut Vec<Input>) -> VortexResult<bool> {
+    fn inputs(&self,scope:&Scope,needs:&[Need],args:&mut Vec<Input>) -> VortexResult<bool> {
         let mut all = true;
         for need in needs {
             let input = match need {
-                Need::Bytes(span) => (self.read)(*span).map(Bytes).or_else(||self.lend(*span))
-                    .or_else(||self.scope.extend(*span,|s|(self.read)(s))).map(|b|b.input())
-                    .or_else(|| { self.missing.borrow_mut().push(*span); None }),
-                Need::Value(cell) => self.value(cell)?.map(Input::Value),
+                Need::Bytes(span) => {
+                    let addr = scope.bind(*span);
+                    (self.read)(&addr).map(Bytes).or_else(||scope.lend(&addr))
+                        .or_else(||self.held.borrow().iter().find_map(|c|c.ready()?.downcast_ref::<plan::Retained>()?.lend(*span)).map(Bytes)
+                            .filter(|_|self.scope.bind(*span)==addr))
+                        .or_else(||scope.extend(&addr,self.read)).map(|b|b.input())
+                        .or_else(|| { self.missing.borrow_mut().push(addr); None })
+                }
+                Need::Value(cell) => self.resolve(scope,cell)?.map(Input::Value),
             };
             all &= input.is_some();
             args.extend(input);
@@ -59,9 +59,9 @@ impl<'a> Arrived<'a> {
         Ok(all)
     }
 
-    fn make(&self,needs:&[Need],parse:impl Fn(&Inputs)->VortexResult<Step<plan::Value>>) -> VortexResult<Option<plan::Value>> {
+    fn make(&self,scope:&Scope,needs:&[Need],parse:impl Fn(&Inputs)->VortexResult<Step<plan::Value>>) -> VortexResult<Option<plan::Value>> {
         let (mut args,mut more) = (vec![],needs.to_vec());
-        while self.inputs(&more,&mut args)? {
+        while self.inputs(scope,&more,&mut args)? {
             match parse(&Inputs(&args))? {
                 Step::Ready(value,_) => return Ok(Some(value)),
                 Step::More(next) if next.is_empty() => vortex_bail!("a parser asked for more and named nothing"),
@@ -72,21 +72,19 @@ impl<'a> Arrived<'a> {
     }
 
     pub fn value(&self,cell:&Arc<dyn AnyCell>) -> VortexResult<Option<plan::Value>> {
-        if let Some(value) = cell.ready() { return Ok(Some(value)) }
-        let make = || self.make(cell.inputs(),|args|cell.parse_in(args,Some(self.ctx.session())));
-        if let Some(shared) = self.scope.find(cell) {
-            let mut value = shared.1.lock();
-            if value.is_none() { *value = make()?; }
-            return Ok(value.clone())
-        }
-        if let Some((_,value)) = self.cells.borrow().iter().find(|(key,_)|Arc::ptr_eq(key,cell)) { return Ok(Some(value.clone())) }
-        let value = make()?;
-        self.cells.borrow_mut().extend(value.clone().map(|v|(cell.clone(),v)));
-        Ok(value)
+        self.resolve(self.scope,cell)
     }
 
-    /// The cells made here, for those who take after this one.
-    pub fn made(self) -> Vec<(Arc<dyn AnyCell>,plan::Value)> { self.cells.into_inner() }
+    fn resolve(&self,scope:&Scope,cell:&Arc<dyn AnyCell>) -> VortexResult<Option<plan::Value>> {
+        if let Some(value) = cell.ready() { return Ok(Some(value)) }
+        let (owner,shared) = scope.find(cell).unwrap_or_else(|| {
+            let slot = scope.intern(cell.clone());
+            self.cells.borrow_mut().push(slot.clone());
+            (scope,slot)
+        });
+        shared.1.try_make(||self.make(owner,cell.inputs(),|args|cell.parse_in(args,Some(self.ctx.session()))))
+            .map(|value|value.cloned())
+    }
 
     fn edge(&self,range:Range<u64>,rows:&RowSet,inputs:&[Need]) {
         let taken = rows.bounds().unwrap();
@@ -198,7 +196,7 @@ impl<'a> Arrived<'a> {
                 for (base,plan) in run {
                     let Shape::Leaf(leaf) = plan.shape() else { unreachable!("alike") };
                     self.edge(*base..*base+plan.rows(),rows,leaf.inputs());
-                    let Some(opened) = self.make(leaf.inputs(),|args|leaf.open(args))? else { continue };
+                    let Some(opened) = (match leaf.codec().array_cell() { Some(cell) => self.value(&cell.erase())?, None => self.make(self.scope,leaf.inputs(),|args|leaf.open(args))? }) else { continue };
                     let mut span = *base..*base+plan.rows();
                     if leaf.cuts(Some(&opened))==Cuts::Anywhere {
                         let b = rows.bounds().unwrap();
@@ -494,14 +492,18 @@ impl Lattice {
     }
 }
 
-pub(super) fn needs(inputs:&[Need],scope:&Scope,spans:&mut Vec<Span>,cells:&mut Vec<Arc<dyn AnyCell>>) {
+pub(super) fn needs(inputs:&[Need],scope:&Scope,spans:&mut Vec<Address>,cells:&mut Vec<Arc<dyn AnyCell>>) {
     for input in inputs {
         match input {
-            Need::Bytes(span) => spans.push(*span),
+            Need::Bytes(span) => spans.push(scope.bind(*span)),
             Need::Value(cell) if cell.ready().is_none() && !cells.iter().any(|c|Arc::ptr_eq(c,cell)) => {
                 cells.push(cell.clone());
                 // A value at hand asks for nothing more.
-                if scope.find(cell).is_none_or(|s|s.1.try_lock().is_none_or(|v|v.is_none())) { needs(cell.inputs(),scope,spans,cells); }
+                match scope.find(cell) {
+                    Some((_,s)) if s.1.value.get().is_some() => (),
+                    Some((owner,_)) => needs(cell.inputs(),owner,spans,cells),
+                    None => needs(cell.inputs(),scope,spans,cells),
+                }
             }
             Need::Value(_) => (),
         }
@@ -510,9 +512,9 @@ pub(super) fn needs(inputs:&[Need],scope:&Scope,spans:&mut Vec<Span>,cells:&mut 
 
 /// The nodes under a page, in the coordinates of the column. A lazy child is visited here only, and
 /// the later decode uses the same description.
-pub(super) fn page_inputs(plan:&Arc<ColumnPlan>,rows:&RowSet,scope:&Scope,spans:&mut Vec<Span>,cells:&mut Vec<Arc<dyn AnyCell>>) -> VortexResult<Arc<ColumnPlan>> {
+pub(super) fn page_inputs(plan:&Arc<ColumnPlan>,rows:&RowSet,scope:&Scope,spans:&mut Vec<Address>,cells:&mut Vec<Arc<dyn AnyCell>>) -> VortexResult<Arc<ColumnPlan>> {
     vortex_ensure!(plan.objects().is_empty(),"unsupported cursor input: objects listed below a file");
-    let own = |cell:Arc<dyn AnyCell>,spans:&mut Vec<Span>,cells:&mut Vec<_>| needs(&[Need::Value(cell)],scope,spans,cells);
+    let own = |cell:Arc<dyn AnyCell>,spans:&mut Vec<Address>,cells:&mut Vec<_>| needs(&[Need::Value(cell)],scope,spans,cells);
     Ok(match plan.shape() {
         Shape::Concat { row_ends,.. } => {
             let bounds = rows.bounds().unwrap();
@@ -539,7 +541,13 @@ pub(super) fn page_inputs(plan:&Arc<ColumnPlan>,rows:&RowSet,scope:&Scope,spans:
         }
         Shape::Validity { child,valid } => Arc::new(ColumnPlan::nullable(
             page_inputs(child,rows,scope,spans,cells)?,page_inputs(valid,rows,scope,spans,cells)?)?),
-        Shape::Leaf(leaf) => { needs(leaf.inputs(),scope,spans,cells); plan.clone() }
+        Shape::Leaf(leaf) => {
+            match leaf.codec().array_cell() {
+                Some(cell) => own(cell.erase(),spans,cells),
+                None => needs(leaf.inputs(),scope,spans,cells),
+            }
+            plan.clone()
+        }
         Shape::Packed(cell) | Shape::Unopened(cell) => { own(cell.erase(),spans,cells); plan.clone() }
         // The elements are known when the offsets are here.
         Shape::List { offsets,elements,sizes } => {

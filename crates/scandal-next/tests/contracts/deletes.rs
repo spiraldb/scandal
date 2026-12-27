@@ -1,6 +1,7 @@
 //! Deleted rows, validity, and the files a plan names.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
@@ -353,4 +354,30 @@ fn a_trailer_supplies_the_suffix_of_a_page_or_the_whole_page() {
         assert_eq!(rows, [0, 1, 2, 3]);
         assert_eq!(reads, [usize::from(prefix != 0)]);
     }
+}
+
+#[test]
+fn binding_a_held_cell_cannot_redirect_an_unrelated_leaf() {
+    let child = Arc::try_unwrap(group_in(1,0)).ok().unwrap().with_objects([(1,object(b"other"))]).unwrap();
+    let plan = Plan::concat(root(),vec![Arc::new(child)]).unwrap().holding(&blob(0..16));
+    let got = found(plan,&[(b"unused",&[]),(b"parent",&ints(0..4)),(b"other",&ints(4..8))],2,true).unwrap();
+    assert_eq!(got, (vec![4,5,6,7],vec![0,0,1]));
+}
+
+#[test]
+fn binding_list_elements_does_not_rematerialize_offsets() {
+    let int = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let list = DType::List(Arc::new(int.clone()),Nullability::NonNullable);
+    let ty = DType::Struct(StructFields::new(["a"].into(),vec![list.clone()]),Nullability::NonNullable);
+    let counter = Arc::new(AtomicUsize::new(0));
+    let calls = counter.clone();
+    let offsets = ColumnPlan::array(3,int.clone(),Span{object:0,offset:0,len:12},move |_| {
+        calls.fetch_add(1,Ordering::Relaxed);
+        Ok(PrimitiveArray::from_iter(0..3i32).into_array())
+    });
+    let elements = ColumnPlan::array(2,int,Span{object:0,offset:100,len:8},|_|Ok(PrimitiveArray::from_iter(0..2i32).into_array()));
+    let col = ColumnPlan::list(list,Arc::new(offsets),Arc::new(elements),None).unwrap();
+    let plan = Plan::group(2,ty,Children::resident(vec![Arc::new(col)])).unwrap();
+    let (batches,reads) = drive(plan,&[(b"file",&ints(0..27))],1,None,vec![FieldOrdinal(0).into()],true,&scandal::session::new_scan_session()).unwrap();
+    assert_eq!((batches[0].len(),reads,counter.load(Ordering::Relaxed)),(2,vec![2],1));
 }

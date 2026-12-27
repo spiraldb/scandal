@@ -234,6 +234,20 @@ impl File {
         unsafe { cpp::duckdb_vx_interrupted(self.context.0) }
     }
 
+    pub(super) fn fetch_read(&self, read:&scandal_next::scan::Read) -> VortexResult<ByteBuffer> {
+        let span = read.span();
+        if let Some(object) = read.object() {
+            // The revision is a snapshot index in this execution, even for equal paths.
+            let index = usize::from_le_bytes(object.revision.as_slice().try_into()
+                .map_err(|_|vortex_err!("unknown snapshot revision"))?);
+            if self.objects.get(index).is_none_or(|(_,id)|id.location.as_bytes()!=object.name) {
+                vortex_bail!("unknown snapshot {index}")
+            }
+            return self.fetch(Span { object:u32::try_from(index)?, ..span })
+        }
+        self.fetch(span)
+    }
+
     pub(super) fn fetch(&self, span: Span) -> VortexResult<ByteBuffer> {
         let request = ByteRead::Range {
             byte_offset: span.offset, len_bytes: span.len, alignment: Alignment::new(64),

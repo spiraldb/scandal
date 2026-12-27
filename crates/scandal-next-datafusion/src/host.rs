@@ -88,7 +88,10 @@ impl Host {
         if !self.files.are_local() || self.scan.more_reads() == 0 { return false }
         let from = now();
         let Some(read) = self.scan.next_read(from) else { return false };
-        let span = read.span();
+        let span = match read.span_in(&self.files.objects) {
+            Ok(span) => span,
+            Err(e) => { read.complete(now(),Err(e)); return true }
+        };
         let (bytes, done) = self.files.cached(span);
         if done == bytes.len() {
             trace::landed(from, done);
@@ -116,14 +119,17 @@ impl Host {
             if self.files.are_local() {
                 tasks.spawn_blocking_on(move || {
                     if let Some(reader) = reader.start() {
-                        let bytes = reader.files().read_blocking(reader.work.span());
+                        let bytes = reader.work.span_in(&reader.files().objects).and_then(|s|reader.files().read_blocking(s));
                         reader.complete(bytes);
                     }
                 }, &runtime);
             } else {
                 tasks.spawn_on(async move {
                     if let Some(reader) = reader.start() {
-                        let bytes = reader.files().read(reader.work.span()).await;
+                        let bytes = match reader.work.span_in(&reader.files().objects) {
+                            Ok(span) => reader.files().read(span).await,
+                            Err(e) => Err(e),
+                        };
                         reader.complete(bytes);
                     }
                 }, &runtime);

@@ -218,6 +218,15 @@ impl Read {
 
     pub fn span(&self) -> Span { self.span }
 
+    /// Resolve a numbered host's handle. An ordinal from a listing is only a hint.
+    pub fn span_in(&self, objects:&[Object]) -> VortexResult<Span> {
+        let Some(object) = self.object() else { return Ok(self.span) };
+        if objects.get(self.span.object as usize)==Some(object) { return Ok(self.span) }
+        let index = objects.iter().position(|o|o==object)
+            .ok_or_else(||vortex_error::vortex_err!("unopened revision of {:?}",object.name))?;
+        Ok(Span { object:u32::try_from(index)?, ..self.span })
+    }
+
     /// The batch that the present engine issued it for.
     pub(super) fn at(&self) -> Option<u64> {
         match &self.of {

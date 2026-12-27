@@ -14,6 +14,7 @@ mod planning;
 use planning::{selected,covering};
 use pages::page_at;
 pub(crate) use pages::Arrived;
+pub(crate) use device::{Address,Scope};
 use arc_swap::ArcSwapOption;
 use scandal_next_core::Worker;
 use scandal_next_core::seam::Failure;
@@ -32,7 +33,7 @@ mod fallible;
 #[cfg(test)]
 mod listed;
 
-type Read<'a> = dyn Fn(Span) -> Option<ByteBuffer> + 'a;
+type Read<'a> = dyn Fn(&device::Address) -> Option<ByteBuffer> + 'a;
 type Decoded = Mutex<Option<(RowSet,ArrayRef,Option<(ConditionId,RowSet)>)>>;
 type User = (Option<ConditionId>,usize);
 type Page = Slot<Decoded,User>;

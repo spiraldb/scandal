@@ -22,7 +22,7 @@ pub(super) struct File {
     tables:Mutex<plan::Tables>, cold:Vec<Table>, proofs:ArcSwapOption<(u64,Tests)>,
     through:AtomicUsize, remaining:AtomicUsize,
     inputs:Vec<Vec<PlanInputs>>, retained:Vec<Vec<(AtomicUsize,Mutex<Option<Grant>>)> >,
-    selected:Option<RowSet>, conditions:usize, pub(super) scope:plan::Scope,
+    selected:Option<RowSet>, conditions:usize, pub(super) scope:Scope,
 }
 pub(crate) struct Strip {
     decision:Decision, state:Mutex<Facts>,
@@ -45,11 +45,11 @@ impl Device {
             self.enqueue(0,RowSet::empty(),answer,None);
             return Ok(())
         }
-        let (file,Range { start:base,end },at) = self.groups[g].clone();
-        let request = |goal,args:&Args,scope:&plan::Scope| {
+        let (file,Range { start:base,end },at,parent) = self.groups[g].clone();
+        let request = |goal,args:&Args| {
             let mut pending = vec![];
             io::fetch(after,&mut pending,Some((g,goal)),0,args);
-            scope.offer(self,g,pending);
+            self.offer(g,pending);
         };
         let selected_rows = lattice.query.rows.as_ref().map(|set|
             set.intersect(&RowSet::from_range(base..end)).shifted_back(base));
@@ -69,20 +69,20 @@ impl Device {
                     _ => lattice.plan.clone(),
                 };
                 if g+1<self.groups.len() { expose(g+1,Goal::Describe,0,at+end-base) }
-                (child,vec![],plan::Scope::below(&self.scope))
+                (child,vec![],Scope::below(&parent))
             }
         };
         let (mut rows,mut cols,mut strips,mut tables,mut cold) = (0,vec![],vec![0..0],vec![],vec![]);
         if !skip {
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
-            let read = |s|io::bytes(&args,s);
-            scope.names.add(root.objects().iter().cloned());
+            let read = |s:&Address|io::bytes(&args,s);
+            scope.list(root.objects());
             let mut seen = Arrived::new(&read,&lattice.ctx,&scope);
             while let Shape::Unopened(cell) = root.shape() && let Some(value) = seen.value(&cell.erase())? {
                 root = root.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
                 if !root.objects().is_empty() {
                     drop(seen);
-                    scope.names.add(root.objects().iter().cloned());
+                    scope.list(root.objects());
                     seen = Arrived::new(&read,&lattice.ctx,&scope);
                 }
             }
@@ -115,10 +115,11 @@ impl Device {
                 }
             }
             if !wave.is_empty() {
+                scope.keep(seen.cells.take());
                 args.extend(wave.iter().cloned());
                 let mut opening = self.opening[g].lock();
                 *opening = Some((root,args,scope));
-                request(Goal::Describe,&wave,&opening.as_ref().unwrap().2);
+                request(Goal::Describe,&wave);
                 return Ok(())
             }
             scope.hold(held);
@@ -300,16 +301,12 @@ impl File {
                     }
                     let n = rows.len();
                     let start = now();
-                    let read = |s|io::bytes(&input.args,s);
+                    let read = |s:&Address|io::bytes(&input.args,s);
                     let at = Arrived::new(&read,&lattice.ctx,&self.scope);
                     let decoded = lattice.decode_page(col,input.base,&input.plan,rows,&at)?;
                     let (missing,edges) = (at.missing.take(),at.edges.take());
                     let Some(decoded) = decoded else {
-                        for (cell,value) in at.made() {
-                            let kept = self.scope.share(vec![cell]);
-                            *kept[0].1.lock() = Some(value);
-                            input.held.extend(kept);
-                        }
+                        input.held.extend(at.cells.take());
                         input.args.extend(self.scope.keyed(missing).0);
                         *self.inputs[col][i].lock() = Some(input);
                         fields.push(Want::Page(col,i,true));

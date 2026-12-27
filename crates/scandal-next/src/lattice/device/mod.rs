@@ -42,7 +42,7 @@ use crate::scan::{Batch, Config, Progress, Stats};
 #[cfg(test)]
 use crate::scan::Query;
 use crate::plan::Object;
-use plan::Sources;
+mod scope;
 use crossbeam_queue::SegQueue;
 use rustc_hash::FxHashMap;
 use scandal::kernel::group_by::eval_grouped_partials;
@@ -68,7 +68,7 @@ mod plan;
 pub(super) mod records;
 use records::Records;
 use file::File;
-pub(crate) use plan::Scope;
+pub(crate) use scope::{Scope,Address};
 pub(super) use file::Strip;
 
 type Grant = Arc<dyn Send+Sync>;
@@ -87,9 +87,9 @@ struct Device {
     lattice:Lattice, scan:Arc<Scan>, workers:usize, ordered:bool, prefix:bool, speculative:bool,
     advice:Vec<Option<ConditionId>>, records:Arc<Records>,
     groups:Vec<plan::Group>, active:Vec<ArcSwapOption<File>>, boundaries:Vec<AtomicUsize>,
-    opening:Vec<Mutex<Option<(Arc<Plan>,Args,plan::Scope)>>>, planning:AtomicUsize,
+    opening:Vec<Mutex<Option<(Arc<Plan>,Args,Scope)>>>, planning:AtomicUsize,
     front:SegQueue<(u64,Option<usize>,Input<()>)>, history:Mutex<Path>, width:AtomicUsize,
-    needed:AtomicU64, until:AtomicU64, memory:Arc<Memory>, tail:AtomicU64, scope:Arc<plan::Scope>, catalog:crate::condition::Facts,
+    needed:AtomicU64, until:AtomicU64, memory:Arc<Memory>, tail:AtomicU64,  catalog:crate::condition::Facts,
     wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
     notify:Arc<dyn Fn()+Send+Sync>,
     /// What is wanted, how many reads the host says it can have under way, and those that are.
@@ -104,10 +104,10 @@ impl Lattice {
         if let Some(heap) = config.top_k { lattice.top_k(heap) }
         // The host's objects, under those that the table lists. A host that starts reads itself
         // knows an object by its number, as the format does.
-        let mut scope = plan::Scope::default();
+        let mut scope = Scope::default();
         scope.names.add((0..).zip(config.objects));
         let mut catalog = crate::condition::Facts::default();
-        let groups = lattice.enter(ordered,&mut scope,&mut catalog)?;
+        let groups = lattice.enter(ordered,scope,&mut catalog)?;
         if !lattice.plan.is_dense() { lattice.query.drop_deleted()? }
         lattice.query.unnest(&lattice.plan.dtype().clone(),&mut lattice.ctx.clone())?;
 
@@ -138,7 +138,7 @@ impl Lattice {
             boundaries:(0..=groups.len()).map(|_|AtomicUsize::new(0)).collect(),
             lattice,ordered,scan,workers,prefix,speculative,advice,records:records.clone(),groups,width,
             planning:Default::default(),front:Default::default(),history:Default::default(),
-            tail:Default::default(), scope:Arc::new(scope),catalog,
+            tail:Default::default(), catalog,
             memory:Memory::new(config.memory),wait_memory,wake,notify,reads:config.reads.max(1),grown,link,
             ask:Ask::new(move || reader()),spent:Default::default(),landed:Default::default(),wants:Default::default(),
             output:Default::default(),sequence:Default::default(),drain:Default::default(),
@@ -299,7 +299,7 @@ impl Device {
         let result = worker.run_io(|&(g,goal),range,seat,push,after,delay| {
             let begin = now();
             self.movement.store(halfway(self.movement.load(Relaxed),begin.saturating_sub(polled)),Relaxed);
-            let Some(&(_,_,base)) = self.groups.get(g) else { return Ok(()) };
+            let Some(&(_,_,base,_)) = self.groups.get(g) else { return Ok(()) };
             if self.lattice.plan.rows()==0 || base>=self.until.load(Acquire) { return Ok(()) }
             let expose = |g,op,i,start| {
                 let gate = Arc::new(Slot::new(start..start));
@@ -311,7 +311,7 @@ impl Device {
             let Some(file) = self.active[g].load_full() else { return Ok(()) };
             let mut fields = vec![];
             file.run(self,goal,range,push,&expose,&mut fields,seat,now)?;
-            file.scope.offer(self,g,file.offer(self,fields,after));
+            self.offer(g,file.offer(self,fields,after));
             let took = now().saturating_sub(begin);
             if !matches!(goal,Goal::Visible(_) | Goal::Entries) {
                 self.spent[0].fetch_add(took,Relaxed);

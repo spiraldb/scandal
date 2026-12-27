@@ -81,13 +81,13 @@ impl Reading {
         if cfg!(any(test, feature = "_test-harness")) { NATIVE_IO_STATS.inline_reads.fetch_add(1, Relaxed); }
         // Tasks are kept coming by the caller.
         if !self.has_tasks() && self.scan.more_reads() > 0 { self.bells.ring_one() }
-        let bytes = self.perform(read.span());
+        let bytes = self.perform(&read);
         read.complete(self.file.now(), bytes);
         true
     }
 
-    fn perform(&self, span: scandal_next::plan::Span) -> VortexResult<vortex::buffer::ByteBuffer> {
-        catch_unwind(AssertUnwindSafe(|| self.file.fetch(span)))
+    fn perform(&self, read: &scandal_next::scan::Read) -> VortexResult<vortex::buffer::ByteBuffer> {
+        catch_unwind(AssertUnwindSafe(|| self.file.fetch_read(read)))
             .unwrap_or_else(|panic| Err(vortex_err!("a read panicked: {}", panic_message(&*panic))))
     }
 
@@ -125,7 +125,7 @@ impl Reader {
             }
             let Some(read) = self.1.next_read(&reading.scan, reading.file.now()) else { return };
             NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
-            let bytes = reading.perform(read.span());
+            let bytes = reading.perform(&read);
             read.complete(reading.file.now(), bytes);
             reading.keep_reading();
         }));

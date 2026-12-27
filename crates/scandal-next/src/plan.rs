@@ -312,6 +312,7 @@ impl Cuts {
 /// Use [`Codec`] to implement a reader.
 #[doc(hidden)]
 pub trait ErasedCodec: Any + Send + Sync {
+    fn array_cell(&self) -> Option<&Cell<ArrayRef>> { None }
     fn output_type(&self) -> DType;
     fn fixed_inputs(&self) -> bool { false }
     fn cuts(&self, _part:u32, _opened:Option<&Opened>) -> Cuts { Cuts::Whole }
@@ -429,18 +430,14 @@ impl Leaf {
     }
 }
 
-struct Whole<F> { read: F, dtype: DType, rows: u64 }
+struct Whole { array:Cell<ArrayRef>, dtype:DType }
 
-impl<F> ErasedCodec for Whole<F>
-where F: Fn(&Inputs) -> VortexResult<ArrayRef> + Send + Sync + 'static {
+impl ErasedCodec for Whole {
+    fn array_cell(&self) -> Option<&Cell<ArrayRef>> { Some(&self.array) }
     fn output_type(&self) -> DType { self.dtype.clone() }
     fn cuts(&self, _:u32, _:Option<&Opened>) -> Cuts { Cuts::Anywhere }
     fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
-        let array = (self.read)(inputs)?;
-        vortex_ensure!(array.len() as u64 == self.rows, "a whole array returned {} rows for {}", array.len(), self.rows);
-        vortex_ensure!(array.dtype() == &self.dtype, "a whole array returned {} for {}", array.dtype(), self.dtype);
-        let weight = array.nbytes() as usize;
-        Ok(Step::Ready(Arc::new(array), weight))
+        self.array.erase().parse(inputs)
     }
     fn decode_erased(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let run = Run(run, PhantomData::<ArrayRef>);
@@ -506,8 +503,15 @@ impl<const R: bool> Plan<R> {
     ) -> Self {
         let mut inputs = SmallVec::new();
         let (layout, shape) = requests.declare(&mut inputs);
-        let read = move |inputs: &Inputs| read(Q::bind(inputs.0, layout, &shape, sealed::Key));
-        let codec = Arc::new(Whole { read, dtype, rows });
+        let expected = dtype.clone();
+        let array = Cell::recipe(inputs.to_vec(),vec![],Mode::Fixed,move |inputs,_| {
+            let array = read(Q::bind(inputs.0, layout, &shape, sealed::Key))?;
+            vortex_ensure!(array.len() as u64 == rows, "a whole array returned {} rows for {}", array.len(), rows);
+            vortex_ensure!(array.dtype() == &expected, "a whole array returned {} for {}", array.dtype(), expected);
+            let weight = array.nbytes() as usize;
+            Ok(Step::Ready(array, weight))
+        });
+        let codec = Arc::new(Whole { array,dtype });
         Self::leaf(rows, Leaf { part: 0, inputs, layout, likely: SmallVec::new(), codec })
     }
 
