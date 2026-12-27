@@ -30,6 +30,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
+use object_store::chunked::ChunkedStore;
 use object_store::local::LocalFileSystem;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use parking_lot::Mutex;
@@ -61,7 +62,7 @@ fn args() -> Args {
     args
 }
 
-type Slow = ThrottledStore<LocalFileSystem>;
+type Slow = ThrottledStore<ChunkedStore>;
 
 /// What the kernel has counted for the process: time in it and outside of it, sleeps, switches forced on a
 /// thread, and pages mapped at first touch.
@@ -195,7 +196,7 @@ fn median(samples: &[Sample], of: impl Fn(&Sample) -> u64) -> u64 {
 
 async fn duel(case: &Case, args: &Args) -> Result<()> {
     // A case with a delay reads from an object store that has it.
-    let slow = (case.delay_ns > 0 && !args.record).then(|| Arc::new(Slow::new(LocalFileSystem::new(), ThrottleConfig::default())));
+    let slow = (case.delay_ns > 0 && !args.record).then(|| Arc::new(Slow::new(ChunkedStore::new(Arc::new(LocalFileSystem::new()), 16 << 20), ThrottleConfig::default())));
     let (ctx, leaf, whole) = plan(case, args.workers, slow.as_ref()).await?;
     let next = leaf.downcast_ref::<NextExec>().unwrap();
     if args.plan { println!("{}\n{}\n{}", case.name, DisplayableExecutionPlan::new(whole.as_ref()).indent(false), DisplayableExecutionPlan::new(leaf.as_ref()).indent(true)) }
