@@ -124,10 +124,11 @@ impl File {
                         bought += extra;
                     }
                     // Overlap buys the first page even on a hit.
+                    let left = if step.bytes > 0. { d.after_wave(link) } else { queued };
                     let proof = Proof {
                         step: step.cost(link, queued) / count,
                         p, reject: history.reject(),
-                        residual: work.after(bought).cost(link, queued) / visits,
+                        residual: work.after(bought).cost(link, left) / visits,
                     };
                     let buy = Purchase {
                         id, version, weight: state.0.len() as f64 / width,

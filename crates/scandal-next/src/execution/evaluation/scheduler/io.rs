@@ -231,6 +231,12 @@ impl Scheduler {
         self.wants.bytes.load(Relaxed) + self.records.flying.load(Relaxed) as u64
     }
 
+    // A dependent wave cannot overlap the transfers already in
+    // flight. Only the queue left after one trip can cover its wait.
+    pub(super) fn after_wave(&self, link: scandal_next_core::Estimate) -> u64 {
+        self.wants.bytes.load(Relaxed).saturating_sub(link.round_trip_bytes())
+    }
+
     // An invitation only. Only the pull can price a physical read.
     pub(super) fn more(&self) -> usize {
         let count = self.wants.count.load(Acquire);

@@ -223,7 +223,7 @@ impl File {
                 let price = link.cost_ns(
                     bytes,
                     f64::from(bytes > 0.),
-                    d.outstanding(),
+                    d.after_wave(link),
                     0.,
                 );
                 if link.cost_ns(saved, 0., 0, 0.) > price {
