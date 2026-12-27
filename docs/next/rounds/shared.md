@@ -59,3 +59,46 @@ The gather generator ran 2,000 seeds with and without deletes.
 A dictionary embedded in an unsplit chunk saved no bytes. Only separately
 addressable dictionary pages enter the store. The stored value is the
 uncompressed physical page. Array construction and casts run after lookup.
+
+## Repeat work
+
+ClickBench, 100 local files, eight workers. Median reads / bytes over three
+pairs, fresh store per pair. DataFusion reused its registration. DuckDB
+rebound the query each time. DuckDB counts are from the build before the
+final changes to discovery, loan callbacks and allocation of zone slots.
+
+| Query | DataFusion Parquet, first → repeat | DuckDB Parquet, first → repeat | DuckDB Vortex, first → repeat |
+|---|---|---|---|
+| C0 | 200 / 8,044,543 → 0 / 0 | 200 / 8,044,543 → 0 / 0 | 110 / 6,611,168 → 0 / 0 |
+| C6 | 211 / 8,515,408 → 11 / 470,865 | 207 / 8,369,497 → 11 / 470,865 | 110 / 6,611,168 → 0 / 0 |
+| C2 | 1,784 / 92,357,627 → 1,584 / 84,313,084 | 1,784 / 92,357,627 → 1,584 / 84,313,084 | 346 / 67,504,412 → 217 / 60,893,316 |
+| C23 | 407 / 282,025,129 → 221 / 272,802,479 | 540 / 439,092,562 → 332 / 431,256,221 | 938 / 379,677,540 → 792 / 374,625,588 |
+
+C2 on Parquet saves exactly the footer reads. The same counts held at
+3f345a828. The separate sparse tests above establish the additional savings.
+C23 stops at a limit. With simulated delay DuckDB Vortex dropped from 566
+to 434 reads but rose from 655 to 681 decimal MB on repeat.
+
+## First bind and scan
+
+DataFusion's local open now takes the runtime's worker count when available.
+Tracing the comparison exposed 12 reads of cgroup files per bind from asking
+the OS again. The session-aware open already takes the partition count.
+A one-worker C0 exercises file discovery and lookup. C2 also passes data
+pages through the file-local range map. These are whole first queries with
+a fresh store on every iteration. They include planning and decoding.
+
+Both builds used Ohm release, LTO off, 16 codegen units. From
+`/mnt/nvme/sn/bench/s2`, `bash revised-hot C0 1 6 100`,
+`bash revised-hot C2 1 1 100` and `bash revised-hot C2 8 8 50` run
+`python3 ../../ab.py -w W -- ./before ARGS -- ./revised ARGS`.
+ARGS are `hot.sql hits=FILES --only QUERY --engines cursor --partitions W --reps N`
+with the first six, one and eight Parquet files respectively. The baseline
+is 3f345a828.
+
+First-run CPU ratios against that baseline were 0.997 for C0, 1.006 for C2
+and 0.990 for eight-worker C2. Reads and bytes matched in every round.
+There is no measurable CPU change. Eight-worker elapsed ratio was 1.064
+(range 1.030–1.584), so equal latency is unproven. On 100 files both answers
+matched DataFusion's own Parquet reader. Only targeted tests and the covering
+generator ran. The interrupted timing sweep was dropped.
