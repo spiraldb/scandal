@@ -272,10 +272,10 @@ impl Compact<'_> {
                     _ => return None,
                 }
             }
-            count?;
+            let count = count?;
             match page? {
-                0 | 3 => bits |= encoding?,
-                1 | 2 => {
+                0 | 3 if count > 0 => bits |= encoding?,
+                0..=3 => {
                     encoding?;
                 }
                 _ => return None,
@@ -394,4 +394,21 @@ pub(super) fn legacy(bytes: &[u8]) -> parquet::errors::Result<ParquetMetaData> {
         file = file.add_row_group(group.set_column_metadata(columns).build()?);
     }
     Ok(file.build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_plain_pages_do_not_change_dictionary_encoding() {
+        // Two PageEncodingStats entries, PLAIN x 0 and RLE_DICTIONARY x 1.
+        let data = [
+            0x2c, 0x15, 0, 0x15, 0, 0x15, 0, 0, 0x15, 0, 0x15, 16, 0x15, 2, 0,
+        ];
+        assert_eq!(
+            Compact(&data).page_encodings(),
+            EncodingMask::try_new(1 << 8).ok()
+        );
+    }
 }
