@@ -111,10 +111,14 @@ impl Search {
         ctx: &mut ExecutionCtx,
         now: &dyn Fn() -> u64,
     ) -> VortexResult<Option<Mask>> {
-        if array.is::<Dict>() || array.is::<Constant>() {
+        let keys = self.keys();
+        // For a larger byte set, decode the smaller side before building
+        // a second lookup over every key. Test order on the actual rows.
+        if array.is::<Constant>() || (array.is::<Dict>()
+            && (!matches!(keys.values, Values::Scalars(_)) || keys.entries < array.len()))
+        {
             return Ok(None);
         }
-        let keys = self.keys();
         let n = array.len();
         if n == 0 || self.negated && keys.null {
             return Ok(Some(Mask::new_false(n)));
