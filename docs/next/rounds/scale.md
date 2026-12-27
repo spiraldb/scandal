@@ -1,31 +1,52 @@
-# Scaling the cursor from bed6b2a8b
+# Scaling the cursor
 
-Two sockets × eight cores × two threads. 32 uses all hardware threads. 64 and 128 oversubscribe.
-One byte slot lands with every seat asleep. The one seat it calls takes the continuation
-and publishes one successor. The last driver then broadcasts, before scan completion.
+bed6b2a8b → b69eeeeaf, Ohm release, two sockets × eight cores × SMT2.
+32 uses all hardware threads. R replays the leaf with one OS thread per seat,
+blocking reads and targeted unparks. F runs full SQL with DataFusion partitions.
+Totals cover V-T6, V-sparse and V-T18 (grouped lineitem replay) at SF10,
+P-T1 at SF30, V-C20 over 100 hits files and P-top over 20 (recorded replay
+bounds, SQL breaks ties on SearchPhrase).
 
-| Seats | Landing callbacks | Successor callbacks |
-|---:|---:|---:|
-|1|1|0|
-|8|1|7|
-|32|1|31|
-|64|1|63|
-|128|1|127|
+CPU per input row relative to each build's one worker uses the same six inputs,
+summed worker CPU for R and process CPU including planning for F. Separate
+probes measure thread CPU ms holding/acquiring history, wants and landing sums
+(includes clock overhead), failed explicit CAS + RCU retries (excludes library
+internals), sleep returns per landed byte slot / per output batch, and pieces
+taken by another seat / all takes. The maker of a continuation subscribed it.
 
-Ohm core test `one_landing_followed_by_one_successor`. This isolates callbacks, not the cost of waking real threads.
-SQL, replay and concurrency measurements pending.
+|Workers|CPU ×|Held/acquire ms|Retries|Wakes/page, batch|Foreign/all|Reads/MB|
+|---|---:|---:|---:|---:|---:|---:|
+|R 1|1.00→1.00|66/39→85/51|0+0→0+0|0.000/0.00→0.000/0.00|0/49154→0/49163|8143/4454→8101/4458|
+|R 8|1.16→1.46|78/49→96/61|0+140→3+227|0.013/0.06→0.025/0.08|44177/51668→44143/53630|7039/4471→7068/4468|
+|R 32|2.07→1.53|101/118→116/125|8+325→5+169|0.077/0.44→0.084/0.51|45291/48242→44614/48988|5964/4521→7235/4504|
+|R 64|1.83→1.56|117/194→115/145|40+535→12+178|0.204/1.05→0.157/1.07|47219/49722→44505/47975|7045/4530→6190/4550|
+|R 128|2.03→1.79|119/207→116/149|71+988→10+282|0.354/1.47→0.339/1.75|50007/52431→45093/50030|7613/4569→7462/4558|
+|F 1|1.00→1.00|75/48→97/56|0+0→0+0|0.000/0.00→0.000/0.00|0/54467→0/54546|8963/4748→8935/4749|
+|F 8|1.14→1.33|87/57→120/78|3+109→1+128|0.026/0.14→0.033/0.22|46481/55052→43902/53764|7618/4755→7685/4760|
+|F 32|1.73→1.42|119/120→127/136|11+216→1+101|0.235/1.90→0.165/1.65|48967/52599→47804/51967|7792/4769→7779/4778|
+|F 64|1.83→1.44|129/175→134/189|27+314→1+135|0.621/4.05→0.371/2.45|50731/53638→50249/53651|7931/4774→7566/4771|
+|F 128|1.97→1.65|136/208→137/182|46+607→1+296|0.942/4.16→0.745/2.29|54580/57175→56698/59652|8206/4788→7189/4787|
 
-## First measurement
+The three locks cost little here. At R64, acquiring/holding took 0.04/0.05%
+of CPU for history, 0.50/0.27% for wants and 0.03/0.02% for landing sums.
+V-sparse alone spent 2.06% acquiring wants on one object, where sharding
+by object cannot help. All three locks remain. Count live bets on funding
+and retirement, follow only the first delivery's page dependencies and
+remove at most one old head per admission. R64 history visits fell from
+184,982 to 19,897. F64 file locality checks fell from 1,662,008 to 127 at open.
 
-Ohm release, six cases, one OS thread per cursor seat and full DataFusion SQL separately.
-V-T6, V-T18 (grouped lineitem replay), V-sparse on SF10, P-T1 on SF30, V-C20 on 100 files,
-P-top on 20. At 64, across 49,722 replay takes, 47,219 were taken away from their maker.
-Thread CPU acquiring / holding as a share of replay CPU was 0.04/0.05% history,
-0.50/0.27% wants and 0.03/0.02% landing sums, including clock overhead.
-V-sparse alone spent 2.06% acquiring wants. DataFusion checked locality over 1,662,008 entries.
-Logs and temporary probes in `/mnt/nvme/sn/bench/scale` (base and instr).
+One landing rang once. Its single successor used to ring 0/7/31/63/127 peers
+and now rings 0/1/1/1/1. Each take passes on a suffix. A shared bell calls
+DataFusion once because a partition can stay unpolled after Pending. At F128
+callbacks fell from 10,587 to 1,451, sleep returns from 30,938 to 24,588.
+Broadcast still costs, and wakes can rise at eight.
 
-The cursor now rings once for a run and once when a take gives back a suffix.
-One successor rings one peer at 128. DataFusion needs a shared bell because a partition
-can be kept unpolled even after Pending (lifetime.rs). One registration covers them all.
-The suffix race and shared registration passed Loom. Locality is fixed when the scan opens.
+A seat tries another read first after I/O. CPU and frontier seats defer
+a switch while runnable work, output, flights and (for planning) wants
+cover moving and landing a read. Empty takes help any queue. Dedicated
+host readers still pull directly. Alternating the role patch with f6924ada1
+reduced replay role changes by 24% at 32 and 16% at 64. The shared FIFO
+still sends most pieces to another seat.
+
+Logs, temporary probes and replay harness in `/mnt/nvme/sn/bench/scale`.
+Cursor suites, four generators ×2,000 and core/list passed.
