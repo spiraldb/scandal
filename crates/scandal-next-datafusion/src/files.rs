@@ -4,7 +4,7 @@ use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(target_os = "linux")]
 use {
@@ -22,7 +22,7 @@ use scandal::host::LocalFileDriver;
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::Memory;
 use scandal_next::seam::{Load, Object};
-use tokio::sync::{Notify, OnceCell};
+use tokio::sync::Notify;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
@@ -139,30 +139,26 @@ impl Location {
         ))
     }
 
-    async fn open(self) -> VortexResult<(Opened, Object, u64)> {
-        let format = |path: &Path| {
-            Format::of(path)
-                .ok_or_else(|| vortex_err!("{} is neither .parquet nor .vortex", path.display()))
+    fn open_local(path: &Path) -> VortexResult<(Opened, Object, u64)> {
+        let format = Format::of(path)
+            .ok_or_else(|| vortex_err!("{} is neither .parquet nor .vortex", path.display()))?;
+        let file = File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
+        let metadata = file.metadata()?;
+        let object = Object {
+            name: path.as_os_str().as_encoded_bytes().to_vec(),
+            revision: revision(&metadata)?,
         };
+        Ok((Opened::new(Place::Local(file), format), object, metadata.len()))
+    }
+
+    async fn open(self) -> VortexResult<(Opened, Object, u64)> {
         match self {
-            Self::Path(path) => tokio::task::spawn_blocking(move || {
-                let format = format(&path)?;
-                let file = File::open(&path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
-                let metadata = file.metadata()?;
-                let object = Object {
-                    name: path.as_os_str().as_encoded_bytes().to_vec(),
-                    revision: revision(&metadata)?,
-                };
-                Ok((
-                    Opened::new(Place::Local(file), format),
-                    object,
-                    metadata.len(),
-                ))
-            })
-            .await
-            .map_err(|e| vortex_err!("{e}"))?,
+            Self::Path(path) => tokio::task::spawn_blocking(move || Self::open_local(&path))
+                .await
+                .map_err(|e| vortex_err!("{e}"))?,
             Self::Object(store, url) => {
-                let format = format(Path::new(url.prefix().as_ref()))?;
+                let format = Format::of(Path::new(url.prefix().as_ref()))
+                    .ok_or_else(|| vortex_err!("{url} is neither .parquet nor .vortex"))?;
                 let meta = store
                     .head(url.prefix())
                     .await
@@ -193,7 +189,7 @@ impl Location {
 /// then its position identifies the slot, even for repeated URLs.
 struct Entry {
     location: Location,
-    pinned: OnceCell<(Opened, Object, u64)>,
+    pinned: OnceLock<(Opened, Object, u64)>,
 }
 
 pub struct Files {
@@ -225,7 +221,7 @@ impl Files {
         }).collect();
         let files = places.into_iter().map(|location| Entry {
             location,
-            pinned: OnceCell::new(),
+            pinned: OnceLock::new(),
         }).collect();
         let files = Arc::new(Self { files, objects });
         assert!(files.files[0].pinned.set(initial).is_ok());
@@ -241,7 +237,8 @@ impl Files {
         self.files.iter().all(|entry| matches!(entry.location, Location::Path(_)))
     }
 
-    pub(crate) fn opened(&self, span: Span) -> Option<&Opened> {
+    #[cfg(target_os = "linux")]
+    fn opened(&self, span: Span) -> Option<&Opened> {
         Some(&self.files[span.object as usize].pinned.get()?.0)
     }
 
@@ -284,7 +281,21 @@ impl Files {
     /// For the threads that may block.
     #[doc(hidden)]
     pub fn read_blocking(&self, span: Span) -> VortexResult<ByteBuffer> {
-        let file = self.opened(span).ok_or_else(|| vortex_err!("file not open"))?;
+        let entry = &self.files[span.object as usize];
+        let (file, _, _) = match entry.pinned.get() {
+            Some(pin) => pin,
+            None => {
+                let Location::Path(path) = &entry.location else {
+                    vortex_bail!("a file of an object store")
+                };
+                // Concurrent scans must use whichever handle was published first.
+                let opened = Location::open_local(path)?;
+                entry.pinned.get_or_init(|| opened)
+            }
+        };
+        if span.len == 0 {
+            return Ok(ByteBuffer::empty());
+        }
         let len = span.len as usize;
         let Place::Local(local) = &file.place else {
             vortex_bail!("a file of an object store")
@@ -302,7 +313,13 @@ impl Files {
     /// For the threads of the runtime.
     pub(crate) async fn read(self: &Arc<Self>, span: Span) -> VortexResult<ByteBuffer> {
         let entry = &self.files[span.object as usize];
-        let (file, _, _) = entry.pinned.get_or_try_init(|| entry.location.clone().open()).await?;
+        let (file, _, _) = match entry.pinned.get() {
+            Some(pin) => pin,
+            None => {
+                let opened = entry.location.clone().open().await?;
+                entry.pinned.get_or_init(|| opened)
+            }
+        };
         let len = span.len as usize;
         if len == 0 {
             return Ok(ByteBuffer::empty());
@@ -420,11 +437,11 @@ fn a_partial_cache_hit_keeps_its_prefix_and_counts_one_read() {
     let files = Files {
         files: vec![Entry {
             location: Location::Path(PathBuf::new()),
-            pinned: OnceCell::new_with(Some((
+            pinned: OnceLock::from((
                 Opened::new(Place::Local(file), Format::Vortex),
                 Object { name: vec![], revision: vec![] },
                 6,
-            ))),
+            )),
         }],
         objects: vec![],
     };

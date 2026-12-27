@@ -132,14 +132,6 @@ impl Host {
                 return;
             }
         };
-        if self.files.opened(span).is_none() {
-            let reader = Reader::new(self, read);
-            self.readers.tasks.lock().spawn(async move {
-                let bytes = reader.files().read(span).await;
-                reader.complete(bytes);
-            });
-            return;
-        }
         let (bytes, done) = self.files.cached(span);
         if done == bytes.len() {
             read.complete(now(), Ok(bytes.freeze()));
@@ -164,7 +156,7 @@ impl Host {
         while tasks.try_join_next().is_some() {}
         for queued in batch {
             let reader = Reader::new(self, queued);
-            if self.local && self.files.len() == 1 {
+            if self.local {
                 tasks.spawn_blocking_on(
                     move || {
                         if let Some(reader) = reader.start() {
@@ -286,9 +278,11 @@ impl Partition {
             let progress = host.progress.notified();
             let done = worker.step(now)?;
             #[cfg(target_os = "linux")]
-            // Try a local read before submitting calls to the pool.
+            // Only a single local file is guaranteed open. A directory
+            // reader must be ready to open a file when it takes a read.
             if left > 0
                 && host.local
+                && host.files.len() == 1
                 && matches!(done, Progress::Continue | Progress::Idle)
                 && host.scan.more_reads() > 0
                 && let Some(read) = host.scan.next_read(now())
@@ -362,4 +356,65 @@ impl Drop for Partition {
             host.readers.tasks.lock().abort_all()
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn queued_directory_readers_leave_demand_in_the_scan() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let _first = crate::tests::export_table(&dir).await;
+        let path = dir.path().join("t.parquet");
+        let table = crate::NextTable::open([&path, &path]).await.unwrap();
+        let table = &table.0;
+        let query = scandal_next::scan::Query {
+            rows: None,
+            filter: None,
+            emit: scandal_next::fields::Path::project(
+                table.plan.dtype(),
+                vec![scandal::FieldOrdinal(0).into()],
+            ).unwrap(),
+            ordered: false,
+            wanted: scandal_next::scan::Wanted::All,
+        };
+        let host = Host::start(
+            Arc::clone(&table.files),
+            &table.session,
+            &TaskContext::default(),
+            1,
+            |config| Scan::open(Arc::clone(&table.plan), query, config),
+        ).unwrap();
+        let mut partition = host.partition();
+        host.before.clone().await.unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let busy = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+        });
+        ready.await.unwrap();
+        {
+            let next = partition.next(|_| Ok(()));
+            tokio::pin!(next);
+            for _ in 0..100 {
+                assert!(futures::poll!(&mut next).is_pending());
+                if host.scan.more_reads() > 0 {
+                    break;
+                }
+            }
+            assert_eq!(host.scan.stats().reads, 0);
+            assert!(host.scan.more_reads() > 0);
+        }
+        release.send(()).unwrap();
+        busy.await.unwrap();
+        let mut rows = 0;
+        while let Some(n) = partition.next(|batch| Ok(batch.array.len())).await.unwrap() {
+            rows += n;
+        }
+        assert_eq!(rows, 140_000);
+    });
 }
