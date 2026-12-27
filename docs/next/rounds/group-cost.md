@@ -91,3 +91,36 @@ In the column controls, host merge now took 0.09 and 0.16 s. Even
 eliminating it entirely would save little on this query. I kept batch
 ownership. The cursor still pays vector slicing and export costs on
 raw reads. Parquet also pays for mapped conversion and extra copies.
+
+## Remaining costs
+
+The DataFusion Parquet profile put 15% of cursor samples in the SUM
+kernel, including the floating lanes for AVG. Signed integer inputs
+whose largest possible absolute subtotal fits 53 bits can widen once
+per slot instead. Three eight-worker rounds before / after / reader
+gave 3.433 / 3.144 / 2.748 CPU seconds on Parquet and 2.095 / 1.616 /
+2.161 on Vortex. The Parquet gap remains. In the pre-change profile
+stream discovery, map entries and the generic hash path took about
+35% together vs 26% for DataFusion primitive grouping and hashing.
+Mapped page conversion took another 4%. Samples cannot assign the
+residual precisely.
+
+Adding OS or ResolutionWidth to RegionID still emitted 21–24M partials.
+Packing all-valid integer tuples for run reuse saved 12–21% on Parquet
+but cost 8–14% on Vortex, so I discarded it. Vortex avoided only about
+2M partials, against 15–16M on Parquet. A future test should sample
+recurrence before paying to pack or translate encoded keys.
+
+[group-cost.csv](group-cost.csv) gives process CPU at eight, quiet.sh,
+one pair per query except the RegionID medians above. Both arms matched
+the stored hashes in all 100 standard comparisons. RegionID was checked
+against the reader in each host. The last widening change applies to
+DataFusion's integer casts. I repeated T1, C9, C27 and C30–32 there
+on both formats. The remaining rows are from the preceding sweep.
+
+84 of 104 cursor timings were at or below reader CPU, 87 within 5%
+or faster. The biggest misses include C28 (host regexp, 81M rows
+exported), C29 (scalar expressions, no group table), C32 (100M
+singletons) and C39 (filtered composite string keys). Short filtered
+Parquet C40–42 in DataFusion also lost. The matrix identifies where
+work remains, without separating scheduling noise from small differences.
