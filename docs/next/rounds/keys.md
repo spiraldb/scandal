@@ -43,3 +43,9 @@ At 32 clustered keys Vortex still submitted 10.49M sequence rows to the
 decoder (4.4 vs 1.7 CPU ms). Letting the ordinary expression compete saved
 materialization on most pages (15.2 to 4.3 ms in a separate paired run).
 No search inside compressed blocks.
+
+The eight-worker premerge list (T1/6/9/18 at SF1, C2/13/20/23/24)
+matched all 36 answers on DataFusion and DuckDB, Parquet and Vortex,
+against f6e819eff. Only DuckDB Parquet T18 exceeded 5% more CPU (+14.4%).
+Five alternating rounds starting in the opposite order gave +2.6%
+(897 to 920 CPU ms, 311 to 315 reads, 43.49 to 43.42 MB).
