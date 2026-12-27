@@ -105,7 +105,7 @@ impl Inputs {
                 .map(|a| a.0.span.len),
         );
         let mut step = price.inputs(index);
-        step.cpu_ns += book.recipe(Goal::Field(key)) / price.workers;
+        step.cpu_ns += book.at(Goal::Field(key), 0).recipe() / price.workers;
         let fine = Remaining {
             bytes: coarse.bytes * covered as f64 / n as f64,
             cpu_ns: coarse.cpu_ns * runs as f64,
@@ -173,7 +173,7 @@ impl File {
             !t.is_advice() && !t.must_follow().contains(&first)
         });
         let bounds = state.0.bounds().unwrap();
-        let cpu = |goal| book.recipe(goal) / workers;
+        let cpu = |goal| book.at(goal, 0).recipe() / workers;
         let mut terms = SmallVec::<[Term; 8]>::new();
         let mut streams = SmallVec::<[(usize, Remaining); 8]>::new();
         let mut bills = SmallVec::<[Bill; 8]>::new();
@@ -183,7 +183,8 @@ impl File {
             let test = tests.get(id);
             let goal = Goal::Test(id);
             let guarded = test.must_follow().contains(&first);
-            let rows = cpu(goal) * state.0.len() as f64;
+            let rate = book.at(goal, test.generation());
+            let rows = rate.recipe() / workers * state.0.len() as f64;
             let mut work = Remaining::default();
             let mut owned = Bill::new();
             for &col in &test.input.columns {
@@ -227,7 +228,7 @@ impl File {
             // A hypothetical miss belongs in Proof::after. Once it lands,
             // exact samples already describe the surviving rows. Applying
             // the old forecast again can zero both rates on a cold miss.
-            let (cut, reject) = book.rejection(goal);
+            let (cut, reject) = rate.rejection();
             let hint = test.is_advice() && required && work.bytes > 0.;
             work.cpu_ns = (work.cpu_ns + rows) * visits;
             let exact = per_visit(work, link, queued, visits, visits);
@@ -290,7 +291,7 @@ impl File {
                         &plan,
                         k,
                         history,
-                        book.batches(Goal::Test(id)),
+                        book.at(Goal::Test(id), history.version).batches,
                         ready,
                         joined,
                     ) && (bid < best || bid == best && winner.is_none())

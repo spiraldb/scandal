@@ -418,7 +418,7 @@ impl Scheduler {
                 .query
                 .conditions
                 .iter()
-                .map(|c| book.filter(Goal::Test(c.id())))
+                .map(|c| book.at(Goal::Test(c.id()), c.generation()).filter())
                 .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
                 .map(|(_, cut, _)| 1. - cut)
                 .product::<f64>();

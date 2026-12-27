@@ -53,6 +53,7 @@ impl Program {
         if self.query.top.is_some() && c.is_advice() && c.input.columns.len() > 1 {
             super::super::tests::FULL.set(super::super::tests::FULL.get() + 1);
         }
+        let version = c.generation();
         let mut evaluated = 0;
         let mut unary = |rows: &Range<u64>, array: &ArrayRef| {
             evaluated += array.len() as u64;
@@ -104,7 +105,7 @@ impl Program {
             under.try_intersect_by_rank(&c.filter(&batch, &mut self.ctx.clone())?)?
         };
         seat.2.push((
-            Goal::Test(id),
+            (Goal::Test(id), version),
             under.len(),
             under.len() - hits.len(),
             span.end - span.start,

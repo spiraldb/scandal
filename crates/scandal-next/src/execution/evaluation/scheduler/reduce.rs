@@ -67,7 +67,7 @@ impl File {
         }
         // Without samples share the seats among waiting units. Afterwards
         // each handoff must also shorten the uncovered critical path.
-        let (rate, saved, _) = d.program.rates.load().filter(Goal::Groups);
+        let (rate, saved, _) = d.program.rates.load().at(Goal::Groups, 0).filter();
         let Some(ns) = rate else { return slots };
         let work = n as f64 * ns;
         let ready = waiting as f64 * d.cover().0 as f64 / d.workers as f64;
@@ -234,7 +234,7 @@ impl File {
             }
         }
         seat.2.push((
-            Goal::Groups,
+            (Goal::Groups, 0),
             rows.len(),
             saved,
             rows.len(),

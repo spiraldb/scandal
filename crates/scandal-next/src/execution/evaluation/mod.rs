@@ -88,8 +88,8 @@ impl Decision {
 use scheduler::records::Counts;
 type Column = (usize, Arc<ColumnPlan>, Arc<[Page]>, Counts);
 use scheduler::Strip;
-// Goal, live rows, rejected, stretch width, evaluated units, elapsed ns.
-type Sample = (Goal, u64, u64, u64, u64, u64);
+// (Goal, generation), live rows, rejected, stretch width, evaluated units, elapsed ns.
+type Sample = ((Goal, u64), u64, u64, u64, u64, u64);
 type Seat = (
     Option<(u64, AccumulatorSet)>,
     scandal::kernel::group_by::GroupScratch,

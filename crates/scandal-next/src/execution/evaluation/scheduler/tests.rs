@@ -1646,3 +1646,29 @@ fn a_moving_bound_does_not_repeat_the_set_proof() -> VortexResult<()> {
     assert_eq!(last.1[1].2.len(), 2);
     Ok(())
 }
+
+#[test]
+fn tightening_replaces_the_old_selectivity() -> VortexResult<()> {
+    let plan = table(vec![ints(0..100, &[100], 0)]);
+    let bound = Arc::new(AtomicI64::new(101));
+    let read = bound.clone();
+    let hint = dynamic(CompareOperator::Lt, move || Some(read.load(Relaxed).into()),
+        DType::Primitive(PType::I64, NonNullable), true, vortex_expr::col("a"));
+    let query = Query {
+        rows: None, ordered: false, filter: None,
+        wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    let program = Program::new(plan, query, scandal::session::new_scan_session())?;
+    let test = program.query.conditions.get(ConditionId(0));
+    let before = test.generation();
+    let goal = Goal::Test(test.id());
+    program.publish_samples(&mut vec![((goal, before), 100, 0, 100, 100, 1)]);
+    bound.store(1, Relaxed);
+    assert!(test.generation() > before);
+    program.publish_samples(&mut vec![((goal, test.generation()), 100, 99, 100, 100, 1)]);
+    // A previous worker can finish after the new generation.
+    program.publish_samples(&mut vec![((goal, before), 100, 0, 100, 100, 1)]);
+    assert!(program.rates.load().at(goal, test.generation()).rejection().0 > 0.95);
+    Ok(())
+}

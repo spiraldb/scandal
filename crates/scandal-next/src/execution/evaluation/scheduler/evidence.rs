@@ -315,7 +315,7 @@ impl File {
                     hit,
                     hit,
                     now().saturating_sub(start),
-                    d.program.rates.load().batches(Goal::Test(buy.id)),
+                    d.program.rates.load().at(Goal::Test(buy.id), buy.version).batches,
                 );
                 return self.choose(d, push, fields, Goal::Entries, i, None);
             }
@@ -366,7 +366,7 @@ impl File {
                         decided as f64 / rows,
                         rejected as f64 / rows,
                         elapsed,
-                        program.rates.load().batches(Goal::Test(id)),
+                        program.rates.load().at(Goal::Test(id), buy.version).batches,
                     );
                 } else {
                     history.withdraw(buy);

@@ -647,7 +647,7 @@ impl File {
                         let start = now();
                         input.refine(d, col, &rows, &self.scope)?;
                         seat.2.push((
-                            goal,
+                            (goal, 0),
                             rows.len(),
                             0,
                             rows.len(),
@@ -741,7 +741,7 @@ impl File {
                     }
                     d.records.page(program, col, n, &decoded, elapsed);
                     if !tests.is_empty() {
-                        seat.2.push((goal, n, 0, n, 1, elapsed))
+                        seat.2.push(((goal, 0), n, 0, n, 1, elapsed))
                     }
                     page.land(decoded, |user| self.resume(push, user, col));
                     // Elements at the edge of a page belong to its neighbour too.
