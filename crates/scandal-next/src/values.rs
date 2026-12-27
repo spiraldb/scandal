@@ -214,7 +214,8 @@ mod tests {
         assert!(waiting > 0 && waiting < keys.len());
         std::thread::scope(|scope| {
             let handles: Vec<_> = keys.chunks(keys.len() / workers).map(|chunk| {
-                scope.spawn(|| {
+                let store = &store;
+                scope.spawn(move || {
                     let mut done = 0;
                     for key in chunk {
                         if shard(key, workers) == 0 { continue }
