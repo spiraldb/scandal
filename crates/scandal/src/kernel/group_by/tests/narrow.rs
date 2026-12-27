@@ -159,3 +159,30 @@ fn scalar_products_promote_only_after_proving_each_operation_and_prefix() -> Vor
     }
     Ok(())
 }
+
+#[test]
+fn nullable_sum_keeps_zero_and_rejects_prefix_overflow() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let mut scratch = GroupScratch::default();
+    let opts = NumericalAggregateOpts::include_nans();
+    for (values, expected) in [
+        ([None, None, None], Ok(None)),
+        ([Some(7), None, Some(-7)], Ok(Some(0))),
+        ([Some(i64::MAX), Some(1), Some(-1)], Err(())),
+    ] {
+        let input = PrimitiveArray::from_option_iter(values).into_array();
+        let v = get_item("a0", root()).bind(one_key(&input)?.dtype())?;
+        let sum = AggRequest::expr(v, crate::plan::NullableSum.bind(opts));
+        let result = by_one_key(&input, std::slice::from_ref(&sum), &mut scratch, &mut ctx);
+        let Ok(expected) = expected else {
+            assert!(result.is_err());
+            continue;
+        };
+        let field = result?.unmasked_field(1).clone();
+        assert_eq!(Some(field.dtype()), sum.partial_dtype().as_ref());
+        let mut acc = AccumulatorSet::try_new(&[sum])?;
+        acc.merge_planned_partial(0, &field.execute_scalar(0, &mut ctx)?)?;
+        assert_eq!(acc.finish()?.remove(0).as_primitive().typed_value::<i64>(), expected);
+    }
+    Ok(())
+}

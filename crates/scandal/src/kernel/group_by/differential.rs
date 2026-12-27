@@ -44,6 +44,7 @@ fn check_keys(keys: &[ArrayRef], values: ArrayRef, rows: &[&[u32]]) -> VortexRes
         AggRequest::expr(v.clone(), AllNull.bind(EmptyOptions)),
         AggRequest::expr(v.clone(), First.bind(EmptyOptions)),
         AggRequest::expr(v.clone(), SumV2.bind(skip)),
+        AggRequest::expr(v.clone(), crate::plan::NullableSum.bind(skip)),
         AggRequest::expr(v.clone(), Mean::combined().bind(PairOptions(skip, skip))),
         AggRequest::expr(
             v.clone(),

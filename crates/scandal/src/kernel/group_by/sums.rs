@@ -46,6 +46,7 @@ impl DecimalAdd for i256 {
 }
 
 pub(super) fn decimal_sum_out_dtype(out: &DType) -> VortexResult<DecimalDType> {
+    if let Some(&dt) = out.as_decimal_opt() { return Ok(dt); }
     out.as_struct_fields_opt()
         .and_then(|sf| sf.field("sum"))
         .and_then(|dt| dt.as_decimal_opt().copied())
@@ -61,6 +62,7 @@ fn decimal_fits_precision<I: NativeDecimalType>(value: I, out_dec: DecimalDType)
 #[derive(Clone, Copy, Debug)]
 pub(super) enum SlotSum {
     CheckedInteger,
+    Nullable { skip_nans: bool },
     Wide,
     SumV2 {
         skip_nans: bool,
@@ -84,6 +86,9 @@ impl SlotSum {
             && !dtype.is_decimal()
         {
             return None;
+        }
+        if let Some(opts) = req.func().as_opt::<crate::plan::NullableSum>() {
+            return Some(Self::Nullable { skip_nans: opts.skip_nans });
         }
         if let Some(opts) = req.func().as_opt::<SumV2>() {
             return Some(Self::SumV2 {
@@ -372,7 +377,7 @@ impl Slots<'_> {
     fn float_nan_flags(kind: SlotSum) -> (bool, bool) {
         match kind {
             // A skipped NaN still makes a SumV2 partial nonempty.
-            SlotSum::SumV2 { skip_nans } => (skip_nans, false),
+            SlotSum::SumV2 { skip_nans } | SlotSum::Nullable { skip_nans } => (skip_nans, false),
             SlotSum::Mean {
                 skip_nans,
                 skip_count_nans,
@@ -442,6 +447,14 @@ impl Slots<'_> {
                     active().map(|p| (!p.overflow).then_some(p.sum)),
                 )
                 .into_array());
+            }
+            SlotSum::Nullable { .. } => {
+                if active().any(|p| p.overflow) {
+                    vortex_bail!("grouped sum overflow");
+                }
+                return Ok(PrimitiveArray::from_option_iter(
+                    active().map(|p| (p.count != 0).then_some(p.sum)),
+                ).into_array());
             }
             SlotSum::SumV2 { .. } => StructArray::try_new(
                 FieldNames::from(["sum", "is_overflow", "is_empty"]),
@@ -577,6 +590,15 @@ impl Slots<'_> {
     ) -> VortexResult<ArrayRef> {
         let n = self.active.len();
         let partials = match kind {
+            SlotSum::Nullable { .. } => {
+                let active = || self.active.iter().map(|&s| states[s]);
+                if active().any(|p| p.overflow || !decimal_fits_precision(p.sum, out_dec)) {
+                    vortex_bail!("grouped decimal sum overflow");
+                }
+                return Ok(DecimalArray::from_option_iter(
+                    active().map(|p| (p.count != 0).then_some(p.sum)), out_dec,
+                ).into_array());
+            }
             SlotSum::SumV2 { .. } => {
                 let mut sums = BufferMut::<I>::with_capacity(n);
                 let mut overflows = Vec::with_capacity(n);
@@ -650,6 +672,13 @@ pub(super) fn singleton_sum(
     let valid = prim.validity()?.execute_mask(n, ctx)?;
 
     match kind {
+        SlotSum::Nullable { skip_nans } => {
+            if skip_nans && prim.dtype().is_float() {
+                let values = singleton_sum_v2_f64(&prim, &valid, widen_to_f64, true)?;
+                return values.mask(prim.validity()?.to_array(n));
+            }
+            prim.into_array().cast(out.clone())
+        }
         SlotSum::CheckedInteger => singleton_sum_int(&prim, &valid)?.cast(out.clone()),
         SlotSum::Wide => {
             let decimal = out
@@ -974,6 +1003,7 @@ fn singleton_sum_decimal(
         valid.all_true() && dec.values_type() == out_dec.canonical_values_type() && in_fits_out;
 
     match kind {
+        SlotSum::Nullable { .. } => dec.clone().into_array().cast(out.clone()),
         SlotSum::SumV2 { .. } => {
             let (sum_col, is_overflow) = if zero_copy {
                 let col = match_each_decimal_value_type!(out_dec.canonical_values_type(), |I| {

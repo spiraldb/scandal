@@ -325,8 +325,7 @@ impl Slots<'_> {
             let Some(kind) = SlotSum::classify(req, expr.dtype()) else { return Ok(None) };
             let out = output_dtype(req)?;
             let decimal = if expr.dtype().is_decimal() {
-                let Some(dt) = out.as_struct_fields_opt().and_then(|s| s.field("sum"))
-                    .and_then(|dt| dt.as_decimal_opt().copied()) else { return Ok(None) };
+                let dt = sums::decimal_sum_out_dtype(&out)?;
                 if dt.precision() < 19 { return Ok(None); }
                 Some(dt)
             } else if expr.dtype().is_signed_int() {
