@@ -38,7 +38,14 @@ fn file(groups: usize, constant: bool) -> (Bytes, ParquetMetaData) {
 }
 
 fn fixture(groups: usize, constant: bool, dictionary: bool, pages: bool) -> (Bytes, ParquetMetaData) {
+    fixture_with_limit(groups, constant, dictionary, pages, 1 << 20)
+}
+
+fn fixture_with_limit(
+    groups: usize, constant: bool, dictionary: bool, pages: bool, limit: usize,
+) -> (Bytes, ParquetMetaData) {
     let props = WriterProperties::builder()
+        .set_dictionary_page_size_limit(limit)
         .set_dictionary_enabled(dictionary)
         .set_statistics_enabled(if constant {
             EnabledStatistics::None
@@ -313,8 +320,23 @@ fn cached_filter_proves_absence_without_a_read() {
     let run = || ranges_with(&file, None, Some(101), 100_000, 0, Some(store.clone()));
     let column = meta.row_group(0).column(0);
     let start = column.bloom_filter_offset().unwrap() as u64;
-    assert_eq!(run(), [start..start + column.bloom_filter_length().unwrap() as u64]);
+    assert_eq!(run(), std::iter::once(start..start + column.bloom_filter_length().unwrap() as u64).collect::<Vec<_>>());
     assert!(run().is_empty());
+}
+
+#[test]
+fn mixed_chunk_shares_its_dictionary_without_an_extra_cold_read() {
+    let (file, meta) = fixture_with_limit(1, false, true, true, 128);
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || ranges_with(&file, None, None, 100_000, GROUP, Some(store.clone()));
+    let column = meta.row_group(0).column(0);
+    let (start, len) = column.byte_range();
+    let data = column.data_page_offset() as u64;
+    assert!(data > start);
+    assert_eq!(run().as_slice(), std::slice::from_ref(&(start..start + len)));
+    let sparse = ranges_with(&file, Some(RowSet::from_range(1..2)), None, 10_000, 1, Some(store));
+    assert!(sparse.iter().any(|r| r.start == data));
+    assert!(!sparse.iter().any(|r| r.start < data && start < r.end));
 }
 
 #[test]

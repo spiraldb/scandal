@@ -105,7 +105,8 @@ impl Sources {
 
 pub(crate) type Arg<W> = (Address, Arc<Slot<VortexResult<Bytes>, W>>);
 pub(crate) type Args<W> = Vec<Arg<W>>;
-type Keys<W> = FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, W>>>;
+type Keys<W> =
+    FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, W>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
 #[derive(PartialEq, Eq, Hash)]
@@ -467,10 +468,10 @@ impl Source {
 #[test]
 fn distinct_handles_share_ranges_and_decodes_only_with_a_revision() {
     for revision in [vec![], vec![1]] {
-        let mut scope = Scope::<()>::default();
-        scope.names = Sources::Pinned((0..2).map(|_| OnceLock::from(Arc::new(Object {
+        let names = Sources::Pinned((0..2).map(|_| OnceLock::from(Arc::new(Object {
             name: vec![1], revision: revision.clone(),
         }))).collect());
+        let scope = Scope::<()> { names, ..Default::default() };
         let get = |object| {
             let span = Span { object, offset: 0, len: 10 };
             let cell = crate::plan::Cell::read(span, |_| Ok(crate::plan::Step::Ready(1u32, 0)))

@@ -144,7 +144,7 @@ fn exercise(seed: usize, with_deletes: bool) {
         let mut config = Config::new(g.ctx.session().clone());
         config.memory = limit;
         let file = Arc::new(file);
-        let footer = if seed % 3 == 0 {
+        let footer = if seed.is_multiple_of(3) {
             Cell::ready(file.clone())
         } else {
             struct Trailer;
@@ -982,7 +982,7 @@ fn a_credit_starved_tail_publishes_once_promoted() {
 
 #[test]
 fn scatter_keeps_alignment_padding_but_detaches_a_small_slice() {
-    let buffer = vortex_buffer::ByteBuffer::copy_from(&[1u8; 4096]);
+    let buffer = vortex_buffer::ByteBuffer::copy_from([1u8; 4096]);
     let mut ctx = vortex_array::ExecutionCtx::new(scandal::session::new_scan_session());
     let compact = |bytes: vortex_buffer::ByteBuffer, ctx: &mut vortex_array::ExecutionCtx| {
         let data = PrimitiveArray::new(bytes, vortex_array::validity::Validity::NonNullable);

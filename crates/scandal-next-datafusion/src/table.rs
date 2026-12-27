@@ -48,8 +48,8 @@ impl NextTable {
     pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
         // The runtime already knows its width. Rediscovering the machine
         // on each bind walks the cgroup hierarchy on Linux.
-        let workers = tokio::runtime::Handle::try_current().map_or_else(
-            |_| 1,
+        let workers = tokio::runtime::Handle::try_current().map_or(
+            1,
             |runtime| runtime.metrics().num_workers(),
         );
         let store = Store::with_workers(scandal_next::scan::Config::DEFAULT_MEMORY, workers);

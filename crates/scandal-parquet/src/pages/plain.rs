@@ -428,6 +428,50 @@ impl PlainDecoder {
         views.reserve(count);
         let base = views.len();
         let dst = &mut views.spare_capacity_mut()[..count];
+        // Equal-length records let us issue independent loads. Check every
+        // header before committing the views or the cross-page order proof.
+        if start == 0
+            && let Some(header) = buffer.first_chunk::<4>()
+            && let len = u32::from_le_bytes(*header)
+            && len as usize > BinaryView::MAX_INLINED_SIZE
+            && (!check_utf8 || header.is_ascii())
+            && u32::try_from(buffer.len()).is_ok()
+            && let Some(stride) = (len as usize).checked_add(4)
+            && stride.checked_mul(count) == Some(buffer.len())
+        {
+            let mut previous = increasing.unwrap_or_default();
+            let mut ordered = increasing.is_some();
+            let complete = buffer
+                .chunks_exact(stride)
+                .zip(dst.iter_mut())
+                .enumerate()
+                .all(|(i, (record, slot))| {
+                    if record.first_chunk() != Some(header) {
+                        return false;
+                    }
+                    let prefix = &record[4..];
+                    let Some(bytes) = prefix.first_chunk() else {
+                        return false;
+                    };
+                    let word = u64::from_be_bytes(*bytes);
+                    ordered &= word > previous;
+                    previous = word;
+                    slot.write(BinaryView::new_ref(
+                        len,
+                        [bytes[0], bytes[1], bytes[2], bytes[3]],
+                        buf_index,
+                        u32::try_from(i * stride + 4).unwrap_or(u32::MAX),
+                    ));
+                    true
+                });
+            if complete {
+                cursor.validate_run(buffer.len())?;
+                *increasing = ordered.then_some(previous);
+                // SAFETY: exactly count complete records initialized dst.
+                unsafe { views.set_len(base + count) };
+                return Ok(true);
+            }
+        }
         // Strictly increasing big-endian prefixes suffice to prove binary
         // order. A short or equal prefix leaves order unknown.
         for slot in dst.iter_mut() {

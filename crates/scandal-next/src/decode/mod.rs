@@ -224,11 +224,9 @@ impl<'a, W> Arrived<'a, W> {
                     // The store budgets shared values. A gather worker may
                     // park for private buffers, never for a published slot.
                     if let Some(weight) = made
-                        && let Some((store, key)) = cache
-                        && let Some(link) = &owner.link
-                    {
-                        let remake = link.estimate().cost_ns(own.0 as f64, own.1, 0, own.2 as f64);
-                        store.insert(key, value.clone(), weight, remake);
+                        && let Some((store, key)) = cache && let Some(link) = &owner.link {
+                            let remake = link.estimate().cost_ns(own.0 as f64, own.1, 0, own.2 as f64);
+                            store.insert(key, value.clone(), weight, remake);
                     }
                     return Ok(Some(value.clone()));
                 }
@@ -358,11 +356,15 @@ impl<'a, W> Arrived<'a, W> {
             return Ok(Some(lists::empty(plan.dtype())));
         }
         let mut parts = vec![];
-        let all = self.parts(plan, base, rows, &mut parts)?;
+        let mut all = self.parts(plan, base, rows, &mut parts)?;
         // Every run asks for what it lacks, even after one that has to wait.
         let arrays = parts
             .chunk_by(|(_, a), (_, b)| alike(a, b))
-            .map(|run| self.run(run, rows, wanted, ctx))
+            .map(|run| {
+                let array = self.run(run, rows, wanted, ctx, all)?;
+                all &= array.is_some();
+                Ok(array)
+            })
             .collect::<VortexResult<Vec<_>>>()?;
         Ok(
             match arrays
@@ -426,10 +428,12 @@ impl<'a, W> Arrived<'a, W> {
         rows: &RowSet,
         wanted: &lists::Wanted<'_>,
         ctx: &mut ExecutionCtx,
+        ready: bool,
     ) -> VortexResult<Option<ArrayRef>> {
         let (base, plan) = &run[0];
         Ok(match plan.shape() {
             Shape::Dict { codes, values } => {
+                let entries = self.value(&values.entries().erase())?;
                 let codes = if matches!(codes.shape(), Shape::Leaf(_)) {
                     let codes: Vec<_> = run
                         .iter()
@@ -443,13 +447,12 @@ impl<'a, W> Arrived<'a, W> {
                             )
                         })
                         .collect();
-                    self.run(&codes, rows, wanted, ctx)?
+                    self.run(&codes, rows, wanted, ctx, ready && entries.is_some())?
                 } else {
                     self.chunk(codes, *base, rows, wanted, ctx)?
                 };
                 match codes.zip(
-                    self.value(&values.entries().erase())?
-                        .map(|v| v.downcast::<Dictionary>().unwrap()),
+                    entries.map(|v| v.downcast::<Dictionary>().unwrap()),
                 ) {
                     Some((codes, dict)) => Some(dict.select(dict.checked(codes, ctx)?)?),
                     None => None,
@@ -473,6 +476,12 @@ impl<'a, W> Arrived<'a, W> {
                     };
                     let whole = leaf.codec().array_cell();
                     self.edge(*base..*base + plan.rows(), rows, leaf.inputs(), whole);
+                    // Gather missing prerequisites together, but don't inflate
+                    // pages that cannot contribute to a result this turn.
+                    if !ready && whole.is_none() {
+                        self.inputs(self.scope, leaf.inputs(), &mut vec![], None)?;
+                        continue;
+                    }
                     let opened = match whole {
                         Some(cell) => self.value(&cell.erase())?,
                         None => self.make(self.scope, leaf.inputs(), |args| leaf.open(args))?,

@@ -6,7 +6,7 @@ use vortex_error::VortexExpect;
 use bytes::Bytes;
 use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
-use scandal_next::plan::{Buffer, Cell, ColumnPlan, Step};
+use scandal_next::plan::{Buffer, Cell, ColumnPlan, Span, Step};
 use scandal_parquet::pages::decompress::FastPageDecompressor;
 use scandal_parquet::pages::vortex_page::decode::finalize_validity;
 use scandal_parquet::pages::vortex_page::dict_array::append_dict_codes;
@@ -28,40 +28,34 @@ pub(crate) struct Dictionary {
 
 impl Dictionary {
     pub fn new(
-        span: Buffer<Cell<ByteBuffer>>,
-        offset: u64,
+        span: Span,
+        embedded: Option<Cell<ByteBuffer>>,
         ordinal: usize,
         meta: &ColumnChunkMetaData,
         dtype: &DType,
         output: &DType,
     ) -> Self {
-        let key = match &span {
-            Buffer::Read(span) => Some(*span),
-            // A dictionary discovered inside an already read chunk
-            // cannot save a read of its own.
-            Buffer::Shared(_) => None,
-        };
+        // A whole chunk already paid for the bytes. Its dictionary
+        // has the same physical identity as a separately read page.
+        let input = embedded.map_or(Buffer::Read(span), Buffer::Shared);
         let owner = meta.clone();
-        let page = Cell::read(span, move |input| {
+        let page = Cell::read(input, move |input| {
             let bytes = match input {
                 Buffer::Read(b) => b.clone(),
                 Buffer::Shared(b) => b.as_ref().clone(),
             };
             let bytes = bytes.into_bytes();
-            let mut page = Self::page(&bytes, offset, &owner)?;
+            let mut page = Self::page(&bytes, span.offset, &owner)?;
             // A compressed page owns its output. An uncompressed page
             // can point into a larger paid read.
-            if key.is_some() && let Page::DictionaryPage { buf, .. } = &mut page
+            if let Page::DictionaryPage { buf, .. } = &mut page
                 && bytes.as_ptr_range().contains(&buf.as_ptr()) {
                 *buf = Bytes::copy_from_slice(buf);
             }
             let weight = page.buffer().len();
             Ok(Step::Ready(page, weight))
         });
-        let page = match key {
-            Some(span) => page.keyed_range::<Page>(span, ordinal),
-            None => page,
-        };
+        let page = page.keyed_range::<Page>(span, ordinal);
         Self::from_page(page, meta, dtype, output)
     }
 
@@ -220,7 +214,7 @@ mod tests {
             len: raw.len() as u32,
         };
         let ty = DType::Utf8(Nullability::NonNullable);
-        let dictionary = Dictionary::new(Buffer::Read(span), first, 0, meta, &ty, &ty);
+        let dictionary = Dictionary::new(span, None, 0, meta, &ty, &ty);
         let extent = dictionary.values.refinement().unwrap().erase();
         let [Need::Value(values)] = extent.inputs() else {
             panic!()
@@ -260,7 +254,7 @@ mod tests {
         let [Need::Value(shared)] = values.inputs() else {
             panic!()
         };
-        assert!(Arc::ptr_eq(&page, shared));
+        assert!(Arc::ptr_eq(page, shared));
         let Step::Ready(_, weight) = values.parse(&Inputs(&input)).unwrap() else {
             panic!()
         };

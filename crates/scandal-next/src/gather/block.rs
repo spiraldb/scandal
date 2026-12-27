@@ -393,7 +393,7 @@ impl Work {
         }
         self.args.clear();
         self.cells.clear();
-        g.packed.fetch_add(array.nbytes() as u64, Relaxed);
+        g.packed.fetch_add(array.nbytes(), Relaxed);
         let value = array;
         vortex_ensure!(value.len() as u64 == selected.len(), "wrong gather result length");
         // Keep the subscribers in announcement order. The selection

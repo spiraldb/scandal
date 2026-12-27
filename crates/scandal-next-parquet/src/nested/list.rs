@@ -101,8 +101,8 @@ impl Pack {
             .row_group(self.group)
             .column(self.leaves[i]);
         Ok(Dictionary::new(
-            Buffer::Read(self.footer.need(&range)?),
-            range.start,
+            self.footer.need(&range)?,
+            None,
             self.group * self.footer.metadata.file_metadata().schema_descr().num_columns() + self.leaves[i],
             meta,
             &values.dtype,

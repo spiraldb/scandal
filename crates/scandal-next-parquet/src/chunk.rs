@@ -150,8 +150,8 @@ impl Chunk {
         }
         Some(self.footer.need(&(self.bytes.start..first)).map(|span| {
             let dictionary = Dictionary::new(
-                Buffer::Read(span),
-                span.offset,
+                span,
+                None,
                 self.ordinal(),
                 self.meta(),
                 &self.dtype,
@@ -228,12 +228,12 @@ impl Chunk {
                 .ok_or_else(|| vortex_err!("malformed Parquet page at {}", offset + at as u64))?;
             let start = at;
             at += head.len;
-            let input = Buffer::Shared(Cell::ready(raw.slice(start..at)));
+            let page = Cell::ready(raw.slice(start..at));
             let Some(count) = head.values else {
                 vortex_ensure!(dict.is_none() && rows == 0, "unexpected dictionary page");
                 dict = Some(Dictionary::new(
-                    input,
-                    offset + start as u64,
+                    self.footer.need(&(offset + start as u64..offset + at as u64))?,
+                    Some(page),
                     self.ordinal(),
                     self.meta(),
                     &self.dtype,
@@ -247,7 +247,7 @@ impl Chunk {
             let encoded = uses_dictionary(head.encoding);
             vortex_ensure!(!coded || encoded, "expected dictionary codes");
             let codec = if encoded { &keys } else { &plain };
-            let leaf = Plan::leaf(count.into(), codec.leaf(count, input));
+            let leaf = Plan::leaf(count.into(), codec.leaf(count, Buffer::Shared(page)));
             let plan = if encoded && !coded {
                 let dict = dict
                     .as_ref()
