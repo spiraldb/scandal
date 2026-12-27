@@ -364,7 +364,7 @@ pub fn for_file(
     positions: Vec<Positions>,
     object: &impl Fn(&str) -> VortexResult<u32>,
     session: &VortexSession,
-) -> VortexResult<Option<Arc<ColumnPlan>>> {
+) -> VortexResult<Arc<ColumnPlan>> {
     let rows = data.row_count;
     if let Some(dv) = &data.dv {
         let span = Span {
@@ -406,7 +406,7 @@ pub fn for_file(
             )?;
             flags = flags.with_evidence(Evidence::zones(Cell::ready(table)));
         }
-        return Ok(Some(Arc::new(flags)));
+        return Ok(Arc::new(flags));
     }
     if positions.is_empty() {
         let mut flags = ColumnPlan::flags(rows, Cell::ready(RowSet::empty()));
@@ -428,7 +428,7 @@ pub fn for_file(
             )?;
             flags = flags.with_evidence(Evidence::zones(Cell::ready(table)));
         }
-        return Ok(Some(Arc::new(flags)));
+        return Ok(Arc::new(flags));
     }
     let path: Arc<str> = data.path.clone().into();
     let flags = ColumnPlan::selected_flags(rows, move |live| {
@@ -445,7 +445,7 @@ pub fn for_file(
             Ok(Step::Ready(set, weight))
         })
     });
-    Ok(Some(Arc::new(flags)))
+    Ok(Arc::new(flags))
 }
 
 #[cfg(test)]
