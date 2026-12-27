@@ -42,7 +42,7 @@ and use the same link price on bytes they can avoid.
 
 ## Merged comparison
 
-DataFusion on cfdf6253d and f50b7db8a (includes harden at 9252eae4a).
+DataFusion on cfdf6253d and 32bd1ef91 (includes harden at 9252eae4a).
 The projection split is unchanged. Ohm release, local and simulated 30 ms
 at 100 MiB/s, one and eight workers. Open through collection, including
 footers. Count local reads or remote GETs. SQL and raw results live in
@@ -53,3 +53,20 @@ Ties use SearchPhrase on C21/C22 and WatchID on C23. Eight SF10 lineitem
 files provide about 30M rows. The sorted list matches 123 rows on order
 key, the unsorted list 516 on part key. First matches 17 rows in file zero
 and none elsewhere, with keys inside every file's range.
+
+## Losses traced
+
+* One worker could not overlap inputs despite spare reader capacity.
+  On the 32-key semi-join that cost a 295,076-byte key block. Removing
+  the CPU cap recovered the bytes. Letting the inputs of already planned
+  turns travel together before the first landing recovered the trip.
+* Dropping bytes from the price on issue instead of landing made local
+  offset indexes too expensive. Counting outstanding transfers took the
+  eight-worker Parquet list from 6.85 to 4.92 MB and 76 to 71 ms CPU
+  in five alternating pairs.
+* Serial admission of seven later file opens cost 210 ms on one worker.
+  File descriptions can now use measured reader demand. On eight workers
+  deferred opening still adds a dependency after schema discovery. For
+  Sorted Vortex, 198 → 225 ms cold became 162 → 159 with cached sizes
+  and unchanged 30 ms GETs. Both return 123 rows from 32 GETs. The old
+  host issued all HEADs at bind, including files a prefix may never use.
