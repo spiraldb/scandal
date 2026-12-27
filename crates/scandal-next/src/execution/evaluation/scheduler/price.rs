@@ -42,10 +42,10 @@ impl Price {
         }
     }
 
-    fn inputs(&self, args: &[Piece]) -> Remaining {
+    fn inputs(&self, sizes: impl Iterator<Item = u32>) -> Remaining {
         let mut work = Remaining::default();
-        for piece in args.iter().filter(|a| unpaid(a)) {
-            work.bytes += f64::from(piece.0.span.len);
+        for size in sizes {
+            work.bytes += f64::from(size);
             work.cpu_ns += self.piece;
         }
         work
@@ -55,7 +55,7 @@ impl Price {
 impl Inputs {
     // Here the selection is already known. Predict the fine continuation
     // by the covered runs of pages. Adjacent pages take one request.
-    pub(super) fn refinement_pays(&self, d: &Scheduler, key: usize, span: &Range<u64>, live: &RowSet, index: &Args) -> bool {
+    pub(super) fn refinement_pays(&self, d: &Scheduler, key: usize, span: &Range<u64>, live: &RowSet, index: impl Iterator<Item = u32>) -> bool {
         let price = Price::new(d);
         let book = d.program.rates.load();
         let width = book.width(key).unwrap_or(1);
@@ -68,7 +68,7 @@ impl Inputs {
             covered += end.saturating_sub(first.max(through));
             through = end;
         });
-        let coarse = price.inputs(&self.args[..self.direct]);
+        let coarse = price.inputs(self.args[..self.direct].iter().filter(|a| unpaid(a)).map(|a| a.0.span.len));
         let mut step = price.inputs(index);
         step.cpu_ns += book.recipe(Goal::Field(key)) / price.workers;
         let fine = Remaining {
@@ -87,9 +87,7 @@ enum Next {
 }
 
 struct Offer {
-    k: usize,
     next: Next,
-    proof: Proof,
     key: (ConditionId, usize, Kind),
     history: learn::History,
     joined: bool,
@@ -123,7 +121,7 @@ impl File {
         let bounds = state.0.bounds().unwrap();
         let cpu = |goal| book.recipe(goal) / workers;
         let mut terms = SmallVec::<[Term; 8]>::new();
-        let mut offers = SmallVec::<[Offer; 4]>::new();
+        let mut streams = SmallVec::<[(usize, Remaining); 8]>::new();
         let mut bills = SmallVec::<[Bill; 8]>::new();
         let mut slots = SmallVec::<[usize; 24]>::new();
         let mut shared = false;
@@ -181,9 +179,17 @@ impl File {
             }
             bills.push(owned);
             terms.push(term);
-            if fields.is_none() || test.can_fail() || work.bytes == 0. {
-                continue;
+            if fields.is_some() && !test.can_fail() && work.bytes > 0. {
+                streams.push((k, work));
             }
+        }
+        let wait = link.cost_ns(0., 1., queued, 0.) / visits;
+        let plan = Finish::new(&terms, if shared { &bills } else { &[] }, wait);
+        let (head, mut best) = plan.base();
+        let mut winner = None;
+        for (k, work) in streams {
+            let id = state.1[k];
+            let test = tests.get(id);
             for &col in &test.input.columns {
                 let column = &self.cols[col];
                 let j = page_at(column, bounds.start);
@@ -210,7 +216,13 @@ impl File {
                         }
                     }
                     let proof = price.offer(step, rest, visits, count, history.rates());
-                    offers.push(Offer { k, next, proof, key, history, joined });
+                    let ready = joined && bills[head].is_empty();
+                    if let Some(bid) = proof.bid(&plan, k, history, book.batches(Goal::Test(id)), ready, joined)
+                        && (bid < best || bid == best && winner.is_none())
+                    {
+                        best = bid;
+                        winner = Some(Offer { next, key, history, joined });
+                    }
                 };
                 if test.decided_by() == Some(&program.query.columns[col].path)
                     && !test.is_advice() && !program.query.columns[col].dtype.is_struct()
@@ -230,7 +242,7 @@ impl File {
                     let left = table.left.load(Relaxed);
                     let count = 1. + if stream { left as f64 } else { 0. };
                     offer(Next::Map(index, None), table.kind, &table.args, count, joined);
-                    if !hint && !joined && left > 0 && input.finer.is_none() && !d.prefix
+                    if !terms[k].omitted && !joined && left > 0 && input.finer.is_none() && !d.prefix
                         && d.reads > 1 && self.selected.is_none()
                     {
                         offer(Next::Map(index, Some(j)), table.kind, &table.args, count, false);
@@ -238,11 +250,8 @@ impl File {
                 }
             }
         }
-        let wait = link.cost_ns(0., 1., queued, 0.) / visits;
-        let plan = Finish::new(&terms, if shared { &bills } else { &[] }, wait);
-        let (head, best) = choose(&plan, &bills, &offers, &book, &d.learning);
-        let Some(index) = best else { return Some(head) };
-        let Offer { next, key, joined, history, .. } = offers.swap_remove(index);
+        let Some(Offer { next, key, joined, history }) = winner else { return Some(head) };
+        if !joined && !d.learning[&key].reserve(history) { return Some(head) }
         let buy = Purchase { id: key.0, version: history.version };
         let fields = fields.unwrap();
         let trial = match next {
@@ -273,41 +282,26 @@ impl File {
     }
 }
 
-fn choose(
-    plan: &Finish, bills: &[Bill], offers: &[Offer], book: &Book,
-    learning: &FxHashMap<(ConditionId, usize, Kind), Learn>,
-) -> (usize, Option<usize>) {
-    let (head, base) = plan.base();
-    let mut best = None;
-    let mut price = base;
-    for (index, o) in offers.iter().enumerate() {
-        let step = o.proof.step + plan.exposed(o.joined && bills[head].is_empty());
-        if step > price { continue }
-        let cost = |p: Proof| if plan.terms[o.k].omitted {
+impl Proof {
+    fn bid(self, plan: &Finish, k: usize, history: learn::History, batches: u64, ready: bool, joined: bool) -> Option<f64> {
+        let base = plan.base().1;
+        let step = self.step + plan.exposed(ready);
+        if step > base { return None }
+        let cost = |p: Proof| if plan.terms[k].omitted {
             step + (1. - p.reject) * base
         } else {
-            let without = if p.p == 0. { base } else { p.without(plan, o.k) };
-            base + (Proof { step, ..p }.after(plan, o.k) - without)
+            let without = if p.p == 0. { base } else { p.without(plan, k) };
+            base + (Proof { step, ..p }.after(plan, k) - without)
         };
-        let q = cost(o.proof);
-        let risk = (cost(Proof { p: 0., reject: 0., ..o.proof }) - base).max(0.);
-        // Rank funded probes at the midpoint between a miss and rejection.
-        let bid = if q < base {
-            q
-        } else if risk == 0. || !o.joined && o.history.probe(book.batches(Goal::Test(o.key.0)), base - step, risk) {
-            cost(Proof { p: 0.5, reject: 0.5, ..o.proof })
-        } else {
-            continue;
-        };
-        if bid < price || (risk == 0. && bid == price && best.is_none()) {
-            best = Some(index);
-            price = bid;
+        let q = cost(self);
+        if q < base { return Some(q) }
+        let risk = if self.p == 0. { q } else { cost(Proof { p: 0., reject: 0., ..self }) } - base;
+        if risk <= 0. || !joined && history.probe(batches, base - step, risk) {
+            let bid = cost(Proof { p: 0.5, reject: 0.5, ..self });
+            return (bid < base || risk <= 0.).then_some(bid.min(base));
         }
+        None
     }
-    (head, best.filter(|&i| {
-        let o = &offers[i];
-        o.joined || learning[&o.key].reserve(o.history)
-    }))
 }
 
 #[cfg(test)]
@@ -340,18 +334,14 @@ mod tests {
     #[test]
     fn a_free_miss_cannot_lock_the_map_out() {
         let id = ConditionId(0);
-        let key = (id, 0, Kind::ColumnZones);
-        let mut learning = FxHashMap::default();
-        learning.insert(key, Learn::default());
+        let h = Learn::default();
         let terms = [Term { cost: 10., ..Default::default() }];
         let plan = Finish::new(&terms, &[], 0.);
-        let h = &learning[&key];
+        let offer = Proof { p: 0., reject: 0., step: 0., residual: 10. };
         for _ in 0..3 {
-            let offer = Offer {
-                k: 0, next: Next::Map(0, None), key, history: h.get(0), joined: false,
-                proof: Proof { p: 0., reject: 0., step: 0., residual: 10. },
-            };
-            assert_eq!(choose(&plan, &[], &[offer], &Book::default(), &learning).1, Some(0));
+            let snapshot = h.get(0);
+            assert!(offer.bid(&plan, 0, snapshot, 0, false, false).is_some());
+            assert!(h.reserve(snapshot));
             h.observe(Purchase { id, version: 0 }, 0., 0., 0, 0);
         }
     }

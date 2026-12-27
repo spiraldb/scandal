@@ -273,6 +273,17 @@ impl<W> Scope<W> {
         keys.contains_key(key).then_some(keys)
     }
 
+    pub(crate) fn unpaid(&self, addr: &Address) -> Option<u32> {
+        let addr = self.short(addr);
+        let slot = self.above.as_ref().and_then(|a| a.declared(&addr))
+            .unwrap_or_else(|| self.keys.lock()).get(&addr).and_then(Weak::upgrade);
+        if slot.map_or_else(|| self.lend(&addr).is_some(), |s| s.get().is_some() || s.any_waiter(|_| true)) {
+            None
+        } else {
+            Some(addr.span.len)
+        }
+    }
+
     pub(crate) fn keyed(&self, spans: Vec<Address>) -> (Args<W>, usize) {
         let mut new_bytes = 0;
         // One owner for the run unless an enclosing recipe declared

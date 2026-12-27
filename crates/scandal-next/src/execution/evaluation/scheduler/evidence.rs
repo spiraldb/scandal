@@ -1,6 +1,7 @@
 //! Until a slot is required, the coarse spans are a price, not a subscription.
 use super::*;
 use crate::plan::Cell;
+use smallvec::SmallVec;
 
 pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) plan: Arc<ColumnPlan>,
@@ -184,12 +185,13 @@ impl File {
             let n = page.rows.end - page.rows.start;
             let mut goal = Goal::Open(key);
             if !live.is_empty() && live.len() < n {
-                let mut spans = vec![];
-                crate::decode::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut vec![]);
-                let index = self.scope.keyed(spans).0;
-                if input.refinement_pays(d, key, &page.rows, &live, &index) {
+                let mut spans = SmallVec::<[Address; 4]>::new();
+                let mut cells = SmallVec::<[Arc<dyn AnyCell>; 4]>::new();
+                crate::decode::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut cells);
+                let index = spans.iter().filter_map(|a| self.scope.unpaid(a));
+                if input.refinement_pays(d, key, &page.rows, &live, index) {
                     input.direct = 0;
-                    input.args = index;
+                    input.args = self.scope.keyed(spans.into_vec()).0;
                     goal = Goal::Field(key);
                 }
             }
