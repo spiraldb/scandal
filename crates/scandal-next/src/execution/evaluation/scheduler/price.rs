@@ -65,14 +65,19 @@ impl Inputs {
         let book = d.program.rates.load();
         let width = book.width(key).unwrap_or(1);
         let n = span.end - span.start;
-        let (mut through, mut covered, mut runs) = (0, 0, 0u64);
-        live.visit_runs(|run| {
-            let first = (run.start - span.start) / width * width;
-            if through == 0 || first > through { runs += 1 }
-            let end = (run.end - span.start).div_ceil(width).saturating_mul(width).min(n);
-            covered += end.saturating_sub(first.max(through));
-            through = end;
-        });
+        let (covered, runs) = if width == 1 {
+            (live.len(), live.run_count())
+        } else {
+            let (mut through, mut covered, mut runs) = (0, 0, 0u64);
+            live.visit_runs(|run| {
+                let first = (run.start - span.start) / width * width;
+                if through == 0 || first > through { runs += 1 }
+                let end = (run.end - span.start).div_ceil(width).saturating_mul(width).min(n);
+                covered += end.saturating_sub(first.max(through));
+                through = end;
+            });
+            (covered, runs)
+        };
         let coarse = price.inputs(self.args[..self.direct].iter().filter(|a| unpaid(a)).map(|a| a.0.span.len));
         let mut step = price.inputs(index);
         step.cpu_ns += book.recipe(Goal::Field(key)) / price.workers;
