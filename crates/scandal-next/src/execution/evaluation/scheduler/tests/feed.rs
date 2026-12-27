@@ -553,9 +553,9 @@ fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
 #[test]
 fn measured_demand_can_cover_later_footers_with_one_worker() {
     let root = table(vec![ints([0], &[1], 100)]).dtype().clone();
-    let files = (0..4).map(|i| {
-        let group = table(vec![ints([i as i64], &[1], 100 + i * 10)]);
-        Cell::read(Span { object: 0, offset: i * 10, len: 1 },
+    let files = (0..8).map(|i| {
+        let group = table(vec![ints([i as i64], &[1], 1000 + i * 10)]);
+        Cell::read(Span { object: 0, offset: i * 100, len: 10 },
             move |_| Ok(Step::Ready(group.clone(), 0)))
     }).collect();
     let plan = crate::plan::Directory::plan(root.clone(), files);
@@ -564,7 +564,8 @@ fn measured_demand_can_cover_later_footers_with_one_worker() {
         emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
     };
     let scan = scan::Scan::open(Arc::new(plan), query, Config {
-        workers: 1, reads: 4, link: LinkEstimate::OBJECT_STORE,
+        workers: 1, reads: 8,
+        link: LinkEstimate { latency_ns: 30_000_000, bytes_per_s: 1000 },
         ..Config::new(scandal::session::new_scan_session())
     }).unwrap();
     let mut worker = scan.worker();
@@ -584,9 +585,11 @@ fn measured_demand_can_cover_later_footers_with_one_worker() {
     assert_eq!(first.len(), 1);
     let read = first.pop().unwrap();
     assert_eq!(read.span().offset, 0);
-    let now = clock.fetch_add(30_000_000, Relaxed) + 30_000_000;
-    read.complete(now, Ok(vec![0].into()));
+    let now = clock.fetch_add(40_000_000, Relaxed) + 40_000_000;
+    read.complete(now, Ok(vec![0; 10].into()));
     let mut next: Vec<_> = drain().iter().map(|read| read.span().offset).collect();
     next.sort_unstable();
-    assert_eq!(next, [10, 20, 30, 100]);
+    // 40 ms covers four transfers at 10 ms each, plus one turn
+    // for the waiting worker. CPU alone would admit all eight.
+    assert_eq!(next, [100, 200, 300, 400, 1000]);
 }

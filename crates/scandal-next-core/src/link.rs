@@ -205,6 +205,11 @@ impl Link {
         (self.told(0) * self.told(5)).min(self.told(2)) as u64
     }
 
+    /// Mean bytes in the same sample as the issue-to-landing time.
+    pub fn mean_bytes(&self) -> f64 {
+        self.told(2)
+    }
+
     /// Average time from issue to landing.
     pub fn mean_ns(&self) -> u64 {
         if self.told(3) > 0. {
