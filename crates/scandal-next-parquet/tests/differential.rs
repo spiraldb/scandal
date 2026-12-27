@@ -707,9 +707,14 @@ fn large_file_does_not_reserve_megabytes_for_a_small_footer() {
     let session = scandal::session::new_scan_session();
     let cell = open(0, 1 << 30, &session);
     let root = cell.erase();
-    let [Need::Bytes(span)] = root.inputs() else {
+    let mut needs = root.inputs();
+    while let [Need::Value(shared)] = needs {
+        needs = shared.inputs();
+    }
+    let [Need::Bytes(span)] = needs else {
         panic!("expected one suffix")
     };
+    assert_eq!(span.offset + u64::from(span.len), 1 << 30);
     assert!(span.len <= TAIL as u32, "initial read {span:?}");
 }
 
