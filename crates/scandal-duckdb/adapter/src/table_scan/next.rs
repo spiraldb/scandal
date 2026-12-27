@@ -280,6 +280,12 @@ impl Bound {
                 fetch: *fetch,
             });
         }
+        // A chunk can be larger than one worker's share of the
+        // whole input. Hand it out in independently drainable slices.
+        let share = plan.rows().div_ceil(config.workers.max(1) as u64);
+        config.batch_rows = usize::try_from(share)
+            .unwrap_or(usize::MAX)
+            .max(super::duckdb_vector_size());
         Host::new(
             context,
             objects,

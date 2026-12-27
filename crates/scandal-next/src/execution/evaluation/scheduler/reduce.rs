@@ -14,17 +14,15 @@ impl File {
                 // 10. Each extra partial buys a shorter critical path, but also one more
                 // handoff. The first wave measures both with one piece per seat.
                 let seats = (d.workers as u64).min(n).max(1);
-                let rate = d.program.rates.load().filter(Goal::Groups, 0).0;
+                let (rate, saved, _) = d.program.rates.load().filter(Goal::Groups, 0);
                 let ready = d.scan.stock() as f64 * d.cover().0 as f64 / d.workers as f64;
                 let Some(ns) = rate else {
-                    return if d.scan.stock() >= d.workers {
-                        1
-                    } else {
-                        seats
-                    };
+                    return seats;
                 };
                 let work = n as f64 * ns;
-                let handoff = d.host.load(Relaxed) as f64;
+                // Splitting a singleton stream adds a turn, but no
+                // host merges. Charge the host only for lost reduction.
+                let handoff = d.movement.load(Relaxed) as f64 + saved * d.host.load(Relaxed) as f64;
                 (2..=seats)
                     .find(|&k| {
                         let left = work / (k - 1) as f64;
@@ -95,7 +93,8 @@ impl File {
                         eval_grouped_partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
                     let elapsed = now().saturating_sub(started);
                     d.records.group(array.len(), elapsed);
-                    seat.2.push((Goal::Groups, rows.len(), 0, elapsed));
+                    let saved = rows.len().saturating_sub(array.len() as u64);
+                    seat.2.push((Goal::Groups, rows.len(), saved, elapsed));
                     emit(self.base + span.start, RowSet::empty(), array);
                 }
                 Output::Project(expr) => {

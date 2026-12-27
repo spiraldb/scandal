@@ -17,7 +17,8 @@ pub(super) type Group = (usize, Range<u64>, u64, Arc<Scope>);
 
 pub(super) type Cold = Vec<(Range<u64>, usize, Kind, Arc<dyn AnyCell>)>;
 
-pub(super) type Tables = Vec<(Range<u64>, Vec<(usize, Arc<ZoneTable>)>)>;
+type Evidence = (Range<u64>, Vec<(usize, Arc<ZoneTable>)>);
+pub(super) type Tables = Vec<Evidence>;
 
 impl Program {
     /// The files, or the groups of the only one, with their addresses and where they stand in the
@@ -313,6 +314,11 @@ impl Program {
                 }) else {
                     continue;
                 };
+                if let Some(value) = self.winning_extremum(slot, req, table, &mut ctx) {
+                    state.merge_partial(slot, &value)?;
+                    through = range.end;
+                    continue;
+                }
                 let ends = table.row_ends();
                 let known: Option<Vec<_>> = (0..ends.len())
                     .filter(|&i| table.zone_len(i) > 0)
@@ -364,7 +370,7 @@ impl Program {
         ))
     }
 
-    pub(super) fn judge(&self, tables: &Tables) -> VortexResult<Tests> {
+    pub(super) fn judge(&self, tables: &[Evidence]) -> VortexResult<Tests> {
         let mut ctx = self.ctx.clone();
         self.query
             .conditions
