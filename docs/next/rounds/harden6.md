@@ -123,3 +123,45 @@ partial continuation, and two scans on one blocking thread with a consumer
 paused. The worker generator passed 2000 cases. Loom passed the queued-reader
 model and a temporary model of offer, wait and close in the discarded arm.
 No full suites or clippy.
+
+## Retained values — design question
+
+On SF1 original Parquet, P returns 562 rows. A temporary tagged allocator
+tracked requested bytes allocated inside each operation and still live on
+return, including owners later shared or exported. One partition. These
+sums across calls are neither peak memory nor a bill to add to existing
+array charges. Some allocations may belong to runtime caches.
+
+| Operation | Calls retaining bytes | Sum | Largest | Still live after collect |
+|---|---:|---:|---:|---:|
+| P root plan | 3 | 358691 | 358643 | 358619 |
+| P child plans | 341 | 497888 | 4868 | 0 |
+| P zone tables | 9 | 165184 | 69080 | 81800 |
+| P page indexes | 62 | 20192 | 376 | 0 |
+| P pages | 194 | 146702310 | 1255042 | 139082988 |
+| P dictionaries | 194 | 25841152 | 549664 | 0 |
+| P filter including masks | 49 | 772496 | 15816 | 0 |
+| V partial creation | 1 | 7240 | 7240 | 0 |
+| V accumulation | 12 | 73220 | 9160 | 320 |
+
+No direct charge at these transitions. The 194 dictionaries declared
+118328136 bytes. Using those weights would count unrelated bytes, and
+some buffers already have a charge through reads or decoded arrays.
+The two Ready arms in evaluation/pages.rs discard weights. plan::Value is
+Arc<dyn Any>. A format can hold a cloned buffer in a closure, expose a
+one-byte slice, then drop the Value before the last clone. No inspection
+at Ready can establish backing identity, capacity or last release.
+The same issue applies to growing aggregate state and opaque foreign owners.
+
+A second failure occurs even for arrays. scheduler/memory.rs compares
+visible address intervals. Disjoint slices of one new allocation can each
+claim its capacity. Conversely Vortex f76cabae returns the visible length
+for an external owner of unknown capacity. bytes::Bytes can itself arrive
+already sliced. The existing paid read buffer solves the last-drop part
+for reads by attaching the charge to the underlying owner.
+
+May we require every retained allocation to carry its own transferable bank
+charge, with an owner contract for foreign buffers and mutable state, even
+when this changes format and accumulator APIs? That would let aliases share
+one charge, transfer it to a cache, and refund on the actual last drop.
+A wrapper around Value alone cannot enforce that lifetime.
