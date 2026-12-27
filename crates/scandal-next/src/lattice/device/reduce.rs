@@ -54,7 +54,7 @@ impl File {
                     emit(self.base+span.start,RowSet::empty(),array);
                 }
                 Output::Project(expr) => {
-                    let array = execute_projected_array(apply_bound_rebound(batch,expr)?,&mut ctx)?;
+                    let array = crate::recipes::apply(&batch,expr,&mut ctx)?;
                     let rows = rows.shifted_forward(self.base)?;
                     for start in (0..array.len()).step_by(lattice.batch as usize) {
                         let end = start.saturating_add(lattice.batch as usize).min(array.len());
@@ -65,7 +65,16 @@ impl File {
                     }
                     if array.len() as u64>lattice.batch { (d.notify)() }
                 }
-                _ => unimplemented!("unnest"),
+                // The last row before a limit may put out more than is left of it.
+                Output::Unnest(program) => if let Some(mut array) = program.unnest_decoded(batch,&RowSet::from_range(0..rows.len()),&mut ctx)? {
+                    if d.prefix && self.base+self.strip(index).decision.rows.end==d.until.load(Acquire) {
+                        array = array.slice(0..array.len().min(d.tail.load(Acquire) as usize))?;
+                    }
+                    for start in (0..array.len()).step_by(lattice.batch as usize) {
+                        emit(self.base+span.start,RowSet::empty(),array.slice(start..array.len().min(start.saturating_add(lattice.batch as usize)))?);
+                    }
+                    if array.len() as u64>lattice.batch { (d.notify)() }
+                },
             }
         }
         lattice.publish_samples(&mut seat.2);

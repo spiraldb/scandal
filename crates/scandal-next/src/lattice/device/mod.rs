@@ -12,8 +12,6 @@ use plan::Sources;
 use crossbeam_queue::SegQueue;
 use rustc_hash::FxHashMap;
 use scandal::kernel::group_by::eval_grouped_partials;
-use scandal::kernel::project::execute_projected_array;
-use scandal::compile::apply_bound_rebound;
 use scandal_next_core::cursor::{Await,Input,Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use vortex_error::{VortexError, VortexResult, vortex_err};
@@ -51,7 +49,7 @@ struct Device {
     groups:Vec<plan::Group>, active:Vec<ArcSwapOption<File>>, boundaries:Vec<AtomicUsize>,
     opening:Vec<Mutex<Option<(Arc<Plan>,Args,plan::Scope)>>>, planning:AtomicUsize,
     front:SegQueue<(u64,Option<usize>,Input<()>)>, history:Mutex<Path>, width:AtomicUsize,
-    needed:AtomicU64, until:AtomicU64, budget:scandal_next_core::Budget<Engine>,
+    needed:AtomicU64, until:AtomicU64, tail:AtomicU64, budget:scandal_next_core::Budget<Engine>,
     wait_slot:Arc<AtomicBool>, wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
     notify:Arc<dyn Fn()+Send+Sync>, scope:Arc<plan::Scope>, named:bool,
     /// What the table knows of its files before any of them is opened.
@@ -64,7 +62,6 @@ impl Lattice {
     pub(crate) fn drive(self, config:Config, ordered:bool, named:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Host> {
         let mut lattice = self;
         if let Some(heap) = config.top_k { lattice.top_k(heap) }
-        if let Some(reason) = lattice.gap() { return Err(vortex_err!("the cursor has no {reason} yet")) }
         // The host's objects, under those that the table lists. A host that starts reads itself
         // knows an object by its number, as the format does.
         let mut scope = plan::Scope::default();
@@ -72,6 +69,7 @@ impl Lattice {
         let mut catalog = crate::condition::Facts::default();
         let groups = lattice.enter(ordered,named,&mut scope,&mut catalog)?;
         if !lattice.plan.is_dense() { lattice.query.drop_deleted()? }
+        lattice.query.unnest(&lattice.plan.dtype().clone(),&mut lattice.ctx.clone())?;
         let bank = config.bank.ok_or_else(|| vortex_err!("a cursor needs a bank"))?;
         let budget = bank.budget().clone();
         let costs = Arc::new(std::array::from_fn::<_,3,_>(|_| AtomicU64::new(u64::MAX)));
@@ -101,7 +99,7 @@ impl Lattice {
         };
         let notify = config.notify.clone();
         let device = Device {
-            needed:AtomicU64::new(lattice.limit), until:AtomicU64::new(u64::MAX),
+            needed:AtomicU64::new(lattice.limit), until:AtomicU64::new(u64::MAX),tail:Default::default(),
             active:groups.iter().map(|_|ArcSwapOption::empty()).collect(),
             opening:groups.iter().map(|_|Mutex::default()).collect(),
             boundaries:(0..=groups.len()).map(|_|AtomicUsize::new(0)).collect(),
@@ -224,14 +222,19 @@ impl Device {
         }
         idle && can_issue && self.issue(polled)
     }
-    fn rank(&self,rows:&mut RowSet,end:u64) -> bool {
+    /// `places` has the row of each occurrence, if a row can put out any other number than one.
+    fn rank(&self,rows:&mut RowSet,places:Option<&[usize]>,end:u64) -> bool {
         if !self.prefix { return false }
         let left = self.needed.load(Acquire);
-        *rows = rows.delivery_prefix(left,false);
-        let left = left-rows.len();
-        self.needed.store(left,Release);
-        if left==0 { self.until.store(end,Release) }
-        left==0
+        let n = places.map_or(rows.len(),|p|p.len() as u64).min(left);
+        let last = if n==0 { 0 } else { places.map_or(n,|p|p[n as usize-1] as u64+1) };
+        *rows = rows.delivery_prefix(last,false);
+        self.needed.store(left-n,Release);
+        if left==n {
+            self.tail.store(n,Release);
+            self.until.store(end,Release)
+        }
+        left==n
     }
     fn enqueue(&self,start:u64,rows:RowSet,array:ArrayRef,credit:Option<Grant>) {
         let sequence = self.sequence.fetch_add(1,Relaxed);
@@ -316,4 +319,4 @@ impl Device {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

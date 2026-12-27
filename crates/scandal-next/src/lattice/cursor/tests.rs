@@ -80,7 +80,11 @@ fn cursor_staggered() {
 
 use crate::fields::Path;
 use vortex_array::arrays::{StructArray,struct_::StructArrayExt};
-use vortex_expr::and;
+use vortex_expr::{Expression,Lambda,and,var};
+use scandal::plan::{UnnestNullHandling,UnnestSpec};
+use vortex_functions::expr::{in_list,list_length,list_transform};
+use vortex_array::scalar::Scalar;
+use vortex_array::scalar::NumericOperator;
 
 /// Marks 0, 0.1, 50, 99.9 or 100% of the rows. The two shares next to the ends are one row of these few.
 pub(super) fn share(n:u64,pick:&mut dyn FnMut(u64)->u64) -> Vec<bool> {
@@ -148,10 +152,86 @@ fn shape(values:Vec<Option<i64>>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u6
     Arc::new(plan.unwrap())
 }
 
-/// Rows x, y, s.a and s.b.c in random shapes, and what a filter over them leaves.
+/// The fields p and q of an element, or only p.
+type Element = (Option<i64>,i64);
+type List = Option<Vec<Element>>;
+
+fn elements(values:Vec<Element>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u64)->u64) -> Arc<ColumnPlan> {
+    let Some(fields) = dtype.as_struct_fields_opt() else { return shape(values.into_iter().map(|v|v.0).collect(),dtype,depth,pick) };
+    let columns = vec![shape(values.iter().map(|v|v.0).collect(),&fields.field_by_index(0).unwrap(),depth,pick),
+        shape(values.iter().map(|v|Some(v.1)).collect(),&fields.field_by_index(1).unwrap(),depth,pick)];
+    Arc::new(ColumnPlan::structure(values.len() as u64,dtype.clone(),Children::resident(columns),None).unwrap())
+}
+
+/// Lists in any shape. A null list may span elements, and views stand in any order.
+fn lists(rows:Vec<List>,dtype:&DType,depth:usize,pick:&mut dyn FnMut(u64)->u64) -> Arc<ColumnPlan> {
+    let n = rows.len() as u64;
+    let DType::List(element,nullable) = dtype else { unreachable!() };
+    Arc::new(match if depth==0 { 0 } else { pick(5) } {
+        1 | 2 if n>1 => {
+            let mut parts = vec![];
+            let mut left = &rows[..];
+            while !left.is_empty() {
+                let (part,rest) = left.split_at(1+pick(left.len() as u64) as usize);
+                parts.push(lists(part.to_vec(),dtype,depth-1,pick));
+                left = rest;
+            }
+            ColumnPlan::concat(dtype.clone(),parts).unwrap()
+        }
+        3 => {
+            let inner = lists(rows,dtype,depth-1,pick);
+            ColumnPlan::packed(n,dtype.clone(),Cell::read(Span { object:0,offset:1+pick(1<<32),len:1 },move |_|Ok(Step::Ready(inner.clone(),0))))
+        }
+        _ => {
+            let views = pick(2)==0;
+            let mut order:Vec<_> = (0..rows.len()).collect();
+            if views { for i in 1..rows.len() { order.swap(i,pick(i as u64+1) as usize) } }
+            let mut values:Vec<Element> = (0..pick(3)).map(|i|(Some(-7),i as i64)).collect();
+            let mut spans = vec![(0,0);rows.len()];
+            for i in order {
+                let start = values.len() as i64;
+                match &rows[i] { Some(list) => values.extend(list), None => values.extend((0..pick(3)).map(|_|(Some(-8),0))) }
+                spans[i] = (start,values.len() as i64-start);
+            }
+            let end = values.len() as i64;
+            values.extend((0..pick(3)).map(|_|(None,-9)));
+            let int = DType::Primitive(PType::I64,NonNullable);
+            let mut offsets:Vec<_> = spans.iter().map(|s|Some(s.0)).collect();
+            if !views { offsets.push(Some(end)) }
+            let sizes = views.then(||shape(spans.iter().map(|s|Some(s.1)).collect(),&int,2,pick));
+            let inner = ColumnPlan::list(dtype.as_nonnullable(),shape(offsets,&int,2,pick),elements(values,element,3,pick),sizes).unwrap();
+            if nullable.is_nullable() {
+                let flags = rows.iter().map(|r|Some(r.is_some() as i64)).collect();
+                ColumnPlan::nullable(Arc::new(inner),shape(flags,&DType::Bool(NonNullable),2,pick)).unwrap()
+            } else { inner }
+        }
+    })
+}
+
+/// Marks rows as deleted by a node, or by one below another. Each row goes in either or both.
+fn delete(plan:Arc<Plan>,gone:&[bool],pick:&mut dyn FnMut(u64)->u64) -> Arc<Plan> {
+    if !gone.contains(&true) && pick(4)!=0 { return plan }
+    if pick(4)==0 {
+        let who:Vec<_> = gone.iter().map(|g|if *g { 1+pick(3) } else { 0 }).collect();
+        let [low,high] = [1,2].map(|bit|who.iter().map(|w|w&bit!=0).collect::<Vec<_>>());
+        return delete(delete(plan,&low,pick),&high,pick)
+    }
+    // A set of positions, which has to be read, or a column of flags.
+    Arc::new(if pick(2)==0 {
+        let set = marked(gone);
+        Plan::deleting(plan,Cell::read(Span { object:0,offset:1+pick(1<<32),len:1 },move |_|Ok(Step::Ready(set.clone(),0))))
+    } else {
+        let flags = gone.iter().map(|g|Some(*g as i64)).collect();
+        Plan::deletes(plan,shape(flags,&DType::Bool(NonNullable),3,pick))
+    }.unwrap())
+}
+
+/// Rows x, y, s.a and s.b.c in random shapes, lists l and t.m, and what a filter over them leaves.
 pub(super) struct Case {
     pub n:u64, pub plan:Arc<Plan>, pub filter:vortex_array::expr::BoundExpression, pub emit:Emit,
-    pub given:Option<RowSet>, pub y:Vec<i64>, pub rows:Vec<(u64,[Option<i64>;4])>,
+    pub given:Option<RowSet>, pub y:Vec<i64>, pub rows:Vec<(u64,Vec<Option<i64>>)>,
+    /// The first row that the last test fails on. The rows are those before it.
+    pub fails:Option<u64>,
 }
 pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     let n = 1+pick(137);
@@ -159,9 +239,16 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     let null = int.as_nullable();
     let b = DType::Struct(StructFields::new(["c"].into(),vec![null.clone()]),Nullable);
     let s = DType::Struct(StructFields::new(["a","b"].into(),vec![int.clone(),b.clone()]),Nullable);
-    let root = DType::Struct(StructFields::new(["x","y","s"].into(),vec![null.clone(),int.clone(),s.clone()]),NonNullable);
+    let root = DType::Struct(StructFields::new(["x","y","s","l","t"].into(),{
+        let pair = DType::Struct(StructFields::new(["p","q"].into(),vec![null.clone(),int.clone()]),NonNullable);
+        let t = StructFields::new(["m"].into(),vec![DType::List(Arc::new(pair),NonNullable)]);
+        vec![null.clone(),int.clone(),s.clone(),DType::List(Arc::new(null.clone()),Nullable),DType::Struct(t,Nullable)]
+    }),NonNullable);
     let mut nulls = || share(n,pick);
-    let (nx,ns,nb,nc) = (nulls(),nulls(),nulls(),nulls());
+    let (nx,ns,nb,nc,nl,nt) = (nulls(),nulls(),nulls(),nulls(),nulls(),nulls());
+    let mut listed = |nulls:&[bool]| nulls.iter().map(|null|(!null).then(||(0..pick(6)).map(|_|((pick(4)!=0).then(||pick(9) as i64),pick(9) as i64)).collect()))
+        .collect::<Vec<List>>();
+    let (l,m) = (listed(&nl),listed(&vec![false;n as usize]));
     let value = |i:u64,factor:u64,null:bool| (!null).then_some(((i*factor)%n) as i64);
     let x:Vec<_> = (0..n).map(|i|value(i,1,nx[i as usize])).collect();
     let y:Vec<_> = (0..n).map(|i|value(i,31,false)).collect();
@@ -177,29 +264,27 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
         Arc::new(ColumnPlan::structure(rows,s.clone(),Children::resident(fields),flags(&ns[range],pick)).unwrap())
     };
     let gone = if pick(2)==0 { vec![false;n as usize] } else { share(n,pick) };
+    let top = if pick(4)==0 { share(n,pick) } else { vec![false;n as usize] };
     let mut group = |range:std::ops::Range<usize>| {
         let cut = range.start+pick(range.len() as u64) as usize;
         let nested = if cut==range.start { structs(range.clone(),pick) } else {
             Arc::new(ColumnPlan::concat(s.clone(),vec![structs(range.start..cut,pick),structs(cut..range.end,pick)]).unwrap())
         };
+        let of = |i|root.as_struct_fields().field_by_index(i).unwrap();
+        let t = ColumnPlan::structure(range.len() as u64,of(4),
+            Children::resident(vec![lists(m[range.clone()].to_vec(),&of(4).as_struct_fields().field_by_index(0).unwrap(),2,pick)]),flags(&nt[range.clone()],pick)).unwrap();
         let fields = vec![shape(x[range.clone()].to_vec(),&null,3,pick),
-            shape(y[range.clone()].to_vec(),&int,3,pick),nested];
+            shape(y[range.clone()].to_vec(),&int,3,pick),nested,lists(l[range.clone()].to_vec(),&of(3),2,pick),Arc::new(t)];
         let plan = Arc::new(Plan::group(range.len() as u64,root.clone(),Children::resident(fields)).unwrap());
-        let gone = &gone[range];
-        if !gone.contains(&true) && pick(4)!=0 { return plan }
-        // A set of positions, which has to be read, or a column of flags.
-        Arc::new(if pick(2)==0 {
-            let set = marked(gone);
-            Plan::deleting(plan,Cell::read(Span { object:0,offset:1+pick(1<<32),len:1 },move |_|Ok(Step::Ready(set.clone(),0))))
-        } else {
-            let flags = gone.iter().map(|g|Some(*g as i64)).collect();
-            Plan::deletes(plan,shape(flags,&DType::Bool(NonNullable),3,pick))
-        }.unwrap())
+        delete(plan,&gone[range],pick)
     };
     // One group, two files, or a file of two groups behind its footer.
     let cut = n as usize/2;
-    let plan = if cut==0 || seed%2==0 { group(0..n as usize) } else {
+    let split = cut>0 && seed%2==1;
+    let plan = if !split { group(0..n as usize) } else {
         let both = Arc::new(Plan::concat(root.clone(),vec![group(0..cut),group(cut..n as usize)]).unwrap());
+        // The table may delete rows of its files, whatever they delete themselves.
+        let both = delete(both,&top,pick);
         if seed%3==0 { both } else {
             Arc::new(Plan::unopened(n,root.clone(),Cell::read(Span { object:0,offset:0,len:1 },move |_|Ok(Step::Ready(both.clone(),0)))))
         }
@@ -208,7 +293,7 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     let given = (pick(2)==0).then(||share(n,pick));
     let high = [0,1,n/2,n-1,n,pick(n)][seed%6] as i64;
     let low = pick(n+1) as i64;
-    let mut kept:Vec<_> = (0..n as usize).filter(|&i|!gone[i] && given.as_ref().is_none_or(|g|g[i])).collect();
+    let mut kept:Vec<_> = (0..n as usize).filter(|&i|!gone[i] && !(split && top[i]) && given.as_ref().is_none_or(|g|g[i])).collect();
     let sa = || vortex_expr::get_item("a",col("s"));
     let sc = || vortex_expr::get_item("c",vortex_expr::get_item("b",col("s")));
     let mut filter = vortex_expr::lt(col("y"),lit(high));
@@ -220,22 +305,124 @@ pub(super) fn case(seed:usize,pick:&mut dyn FnMut(u64)->u64) -> Case {
     if pick(4)==0 { also(lt(sa(),lit(low)),&|i|!ns[i] && a[i].unwrap()<low) }
     if pick(4)==0 { also(vortex_expr::is_not_null(col("s")),&|i|!ns[i]) }
     if pick(4)==0 { also(vortex_expr::not(vortex_expr::is_not_null(sc())),&|i|!sees(i) || c[i].is_none()) }
-    let paths:Vec<Path> = [&[1][..],&[0],&[2,0],&[2,1,0]].map(|p|Path::from(&p.iter().map(|&i|FieldOrdinal(i)).collect::<Vec<_>>()[..])).into();
-    let rows = kept.into_iter().map(|i|(i as u64,[y[i],x[i],a[i].filter(|_|!ns[i]),c[i].filter(|_|sees(i))])).collect();
-    Case { n,plan,filter:filter.bind(&root).unwrap(),emit:Path::project(&root,paths).unwrap(),given:given.map(|g|marked(&g)),y:y.into_iter().flatten().collect(),rows }
+    let tm = || vortex_expr::get_item("m",col("t"));
+    let least = pick(9) as i64;
+    let any = |list,e| in_list(lit(true),list_transform(list,Lambda::new(["e"],vortex_expr::gt(e,lit(least))).unwrap()));
+    if pick(6)==0 { also(vortex_expr::gt(list_length(col("l")),lit(2u64)),&|i|l[i].as_ref().is_some_and(|l|l.len()>2)) }
+    if pick(6)==0 { also(any(col("l"),var("e")),&|i|l[i].iter().flatten().any(|e|e.0>Some(least))) }
+    if pick(6)==0 { also(any(tm(),vortex_expr::get_item("q",var("e"))),&|i|!nt[i] && m[i].iter().flatten().any(|e|e.1>least)) }
+    // A quotient that fails at one value of y, behind a test that keeps the value away from it, or not.
+    let mut fails = None;
+    let by = |op,a,b|vortex_expr::binary(op,a,b);
+    let unnested = pick(3)==0;
+    if !unnested && pick(3)==0 {
+        let zero = pick(n) as i64;
+        if pick(3)!=0 { also(vortex_expr::gt(col("y"),lit(zero)),&|i|y[i].unwrap()>zero) }
+        let test = vortex_expr::gt(by(NumericOperator::Div,lit(100i64),by(NumericOperator::Sub,col("y"),lit(zero))),lit(3i64));
+        filter = and(filter,test);
+        fails = kept.iter().position(|&i|y[i]==Some(zero)).map(|at| { let row = kept[at]; kept.truncate(at); row as u64 });
+        kept.retain(|&i|100/(y[i].unwrap()-zero)>3);
+    }
+    let filter = filter.bind(&root).unwrap();
+    let (given,y0) = (given.map(|g|marked(&g)),y.iter().flatten().copied().collect());
+    if unnested {
+        // The elements of l or t.m beside other columns. An element is p and q, or p alone.
+        let pair = pick(2)==0;
+        let path = scandal::plan::FieldPath::from_iter(if pair { &["t","m"][..] } else { &["l"] }.iter().map(|&n|vortex_array::dtype::Field::from(n)));
+        let element = UnnestSpec::elem_dtype(&root,&path).unwrap();
+        let nulls = [UnnestNullHandling::Drop,UnnestNullHandling::PreserveNulls,UnnestNullHandling::PreserveNullsAndEmpty][pick(3) as usize];
+        let table = UnnestSpec::virtual_row_dtype(&root,&path,nulls).unwrap();
+        let of = |e:Expression,name:&str| if pair { vortex_expr::get_item(name.to_string(),e) } else { e };
+        let list = || if pair { tm() } else { col("l") };
+        let last = if pair { "q" } else { "p" };
+        let mut out = vec![("y",col("y")),("a",sa()),("p",of(list(),"p"))];
+        let mixed = pick(2)==0;
+        if mixed { out.extend([("q",of(list(),last)),("n",list_length(col("l")))].into_iter().take(1+pair as usize)) }
+        let mut spec = UnnestSpec::new(path,vortex_expr::pack(out,NonNullable).bind(&table).unwrap());
+        // What a test says of an element, or of no element.
+        type Says = Box<dyn Fn(usize,Option<Element>)->Option<bool>>;
+        let mut tests:Vec<Says> = vec![];
+        let value = move |e:Option<Element>|e.and_then(|e|if pair { Some(e.1) } else { e.0 });
+        let zero = pick(9) as i64;
+        let test = match pick(5) {
+            0 | 1 => { tests.push(Box::new(move |_,e|Some(value(e).is_some_and(|v|v>least)))); Some(vortex_expr::gt(of(vortex_expr::root(),last),lit(least))) }
+            2 => { tests.push(Box::new(|_,e|Some(e.and_then(|e|e.0).is_none()))); Some(vortex_functions::expr::is_null(of(vortex_expr::root(),"p"))) }
+            3 => {
+                tests.push(Box::new(move |_,e|match value(e) { None => Some(false),Some(v) if v==zero => None,Some(v) => Some(100/(v-zero)>3) }));
+                Some(vortex_expr::gt(by(NumericOperator::Div,lit(100i64),by(NumericOperator::Sub,of(vortex_expr::root(),last),lit(zero))),lit(3i64)))
+            }
+            _ => None,
+        };
+        spec = spec.with_element_filter(test.map(|t|t.bind(&element).unwrap()));
+        if pick(3)==0 {
+            let y:Vec<_> = y.clone();
+            tests.push(Box::new(move |i,e|Some(e.and_then(|e|e.0).is_some_and(|p|p<y[i].unwrap()))));
+            spec = spec.with_post_filter(lt(of(list(),"p"),col("y")).bind(&table).unwrap());
+        }
+        let mut rows = vec![];
+        'rows: for i in kept {
+            let lists = if pair { (!nt[i]).then(||m[i].clone().unwrap()) } else { l[i].clone() };
+            let synthetic = match &lists { None => nulls.preserves_nulls(),Some(l) => l.is_empty() && nulls.expands_empty() };
+            let start = rows.len();
+            for e in lists.into_iter().flatten().map(Some).chain(synthetic.then_some(None)) {
+                let mut kept = true;
+                for test in &tests {
+                    let Some(hit) = test(i,e) else { fails = Some(i as u64); rows.truncate(start); break 'rows };
+                    kept &= hit;
+                    if !kept { break }
+                }
+                if !kept { continue }
+                let mut row = vec![y[i],a[i].filter(|_|!ns[i]),e.and_then(|e|e.0)];
+                if mixed {
+                    row.push(if pair { e.map(|e|e.1) } else { e.and_then(|e|e.0) });
+                    if pair { row.push(l[i].as_ref().map(|l|l.len() as i64)) }
+                }
+                rows.push((i as u64,row));
+            }
+        }
+        return Case { n,plan,filter,emit:Emit::unnest(spec.with_null_handling(nulls)),given,y:y0,rows,fails }
+    }
+    let mut fields = vec![("y",col("y")),("x",col("x")),("a",sa()),("c",sc())];
+    let wide = pick(2)==0;
+    if wide { fields.extend([("n",list_length(col("l"))),("l",col("l")),("m",tm())]) }
+    let rows = kept.into_iter().map(|i| {
+        let mut row = vec![y[i],x[i],a[i].filter(|_|!ns[i]),c[i].filter(|_|sees(i))];
+        if wide {
+            row.push(l[i].as_ref().map(|l|l.len() as i64));
+            row.push(l[i].as_ref().map(|l|l.len() as i64));
+            row.extend(l[i].iter().flatten().map(|e|e.0));
+            row.push((!nt[i]).then_some(m[i].as_ref().unwrap().len() as i64));
+            if !nt[i] { row.extend(m[i].iter().flatten().flat_map(|e|[e.0,Some(e.1)])) }
+        }
+        (i as u64,row)
+    }).collect();
+    let emit = Emit::Project(vortex_expr::pack(fields,NonNullable).bind(&root).unwrap());
+    Case { n,plan,filter,emit,given,y:y0,rows,fails }
 }
 
-pub(super) fn values(array:&ArrayRef,ctx:&mut ExecutionCtx) -> Vec<[Option<i64>;4]> {
+/// Each row flat, a list as its length and its elements.
+pub(super) fn values(array:&ArrayRef,ctx:&mut ExecutionCtx) -> Vec<Vec<Option<i64>>> {
+    fn flat(value:&Scalar,out:&mut Vec<Option<i64>>) {
+        if let Some(list) = value.as_list_opt() {
+            out.push((!value.is_null()).then_some(list.len() as i64));
+            for e in list.elements().into_iter().flatten() { flat(&e,out) }
+        } else if let Some(pair) = value.as_struct_opt() {
+            for i in 0..value.dtype().as_struct_fields().nfields() { flat(&pair.field_by_idx(i).unwrap(),out) }
+        } else { out.push(value.as_primitive().as_::<i64>()) }
+    }
     let batch = array.clone().execute::<StructArray>(ctx).unwrap();
-    (0..batch.len()).map(|i|std::array::from_fn(|j|
-        batch.unmasked_field(j).execute_scalar(i,ctx).unwrap().as_primitive().as_::<i64>())).collect()
+    (0..batch.len()).map(|i| {
+        let mut row = vec![];
+        for j in 0..batch.names().len() { flat(&batch.unmasked_field(j).execute_scalar(i,ctx).unwrap(),&mut row) }
+        row
+    }).collect()
 }
 
 #[test]
 fn generated_cases() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64,|s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
-    for seed in 0..cases {
+    'seeds: for seed in 0..cases {
         let mut state = seed as u64+1;
         let mut pick = |n| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -251,7 +438,8 @@ fn generated_cases() {
         for turn in 0..10_000 {
             match poll[pick(workers as u64) as usize](&||0) {
                 Poll::Ready(Ok(true)) => (),
-                Poll::Ready(Ok(false)) => break,
+                Poll::Ready(Ok(false)) => { assert_eq!(case.fails,None,"seed {seed}"); break }
+                Poll::Ready(Err(_)) if case.fails.is_some() => continue 'seeds,
                 other => panic!("{other:?} at seed {seed}"),
             }
             assert!(turn<9999,"seed {seed}");

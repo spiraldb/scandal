@@ -190,7 +190,7 @@ fn bound_between_decodes_tightens_settled_rows() {
 fn generated_cases_on_device() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64,|s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
-    for seed in 0..cases {
+    'seeds: for seed in 0..cases {
         let mut state = seed as u64+1;
         let mut pick = |n| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -202,6 +202,7 @@ fn generated_cases_on_device() {
         let case = case(seed,&mut pick);
         let limit = if seed%5 < 3 { pick(case.n+1) } else { u64::MAX };
         let wanted = if limit == u64::MAX { Wanted::All } else { Wanted::First(limit) };
+        let unnested = matches!(case.emit,Emit::Unnest(_));
         let query = Query { rows:case.given,filter:Some(case.filter),ordered,wanted,emit:case.emit };
         let (tx,rx) = mpsc::channel();
         let bank = scan::Bank::new(1024,slots,move |jobs| tx.send(jobs).unwrap());
@@ -215,13 +216,22 @@ fn generated_cases_on_device() {
         let mut ctx = ExecutionCtx::new(session.clone());
         for turn in 1..10000 {
             let seat = if seed%2 == 0 { 0 } else { pick(workers as u64) as usize };
-            let step = pollers[seat].step(||turn,0).unwrap();
+            let step = pollers[seat].step(||turn,0);
+            // The failure counts unless the rows before it are all that is wanted.
+            let step = match step {
+                Err(_) if case.fails.is_some() && (case.rows.len() as u64)<limit => continue 'seeds,
+                step => step.unwrap(),
+            };
             pending.extend(rx.try_iter().flatten());
             assert!(pending.len() <= slots);
             let idle = matches!(step,Progress::Idle);
             match step {
                 Progress::Idle | Progress::Continue => (),
-                Progress::Output(batch) => out.extend(batch.positions().into_iter().zip(values(&batch.array,&mut ctx))),
+                Progress::Output(batch) => {
+                    // The output of an UNNEST has no place in the table.
+                    let mut at = batch.positions().into_iter();
+                    out.extend(values(&batch.array,&mut ctx).into_iter().map(|row|(at.next(),row)));
+                }
                 Progress::Done => break,
                 Progress::Reads(_) => unreachable!(),
             }
@@ -234,8 +244,9 @@ fn generated_cases_on_device() {
             assert!(turn<9999,"seed {seed}");
         }
         assert!(pending.is_empty());
-        if !ordered { out.sort_unstable() }
-        let expected:Vec<_> = case.rows.into_iter().take(limit as usize).collect();
+        assert!(case.fails.is_none() || case.rows.len() as u64>=limit,"no failure at seed {seed}");
+        let mut expected:Vec<_> = case.rows.into_iter().take(limit as usize).map(|(at,row)|((!unnested).then_some(at),row)).collect();
+        if !ordered { out.sort_unstable(); expected.sort_unstable() }
         assert_eq!(out,expected,"seed {seed}");
     }
 }
@@ -775,6 +786,8 @@ fn generated_heaps() {
             (state>>32)%n
         };
         let case = case(seed,&mut pick);
+        // A bound may hide the failure or not.
+        if case.fails.is_some() { continue }
         let (k,descending) = (1+pick(9),pick(2)==0);
         let (mut ends,mut zones) = (vec![],vec![]);
         while ends.last()!=Some(&case.n) {
@@ -881,5 +894,68 @@ fn a_heap_starts_where_the_catalog_puts_the_best_keys() {
         let ranked = if descending { [(0..1,-1),(1..2,-1)] } else { [(7..8,-1),(6..7,-1)] };
         assert!(!issued.is_empty() && ranked.starts_with(&issued), "{issued:?}");
         assert_eq!(scan.stats().reads,issued.len() as u64);
+    }
+}
+
+/// Pages of a column that end where given, each with a read of its own.
+pub(in super::super) fn ints(values:impl IntoIterator<Item=i64>,ends:&[u64],offset:u64) -> Arc<ColumnPlan> {
+    let values:Vec<_> = values.into_iter().collect();
+    let mut start = 0;
+    let pages = ends.iter().map(|&end| {
+        let from = std::mem::replace(&mut start,end);
+        let page = values[from as usize..end as usize].to_vec();
+        Arc::new(ColumnPlan::array(end-from,DType::Primitive(PType::I64,NonNullable),Span { object:0,offset:offset+2*from,len:1 },
+            move |_|Ok(PrimitiveArray::from_iter(page.clone()).into_array())))
+    }).collect();
+    Arc::new(ColumnPlan::concat(DType::Primitive(PType::I64,NonNullable),pages).unwrap())
+}
+
+/// One group of the columns a, b and c.
+pub(in super::super) fn table(columns:Vec<Arc<ColumnPlan>>) -> Arc<Plan> {
+    let names = ["a","b","c"].into_iter().take(columns.len()).collect();
+    let root = DType::Struct(StructFields::new(names,columns.iter().map(|c|c.dtype().clone()).collect()),NonNullable);
+    Arc::new(Plan::group(columns[0].rows(),root,Children::resident(columns)).unwrap())
+}
+
+/// One question to either engine. The first worker of several gets the turns that the others leave.
+pub(in super::super) struct Ask {
+    pub engine:scan::Engine, pub workers:usize, pub plan:Arc<Plan>, pub filter:Option<vortex_expr::Expression>,
+    pub rows:Option<RowSet>, pub wanted:Wanted, pub emit:Option<Emit>,
+}
+impl Ask {
+    pub fn batches(self) -> Result<Vec<Batch>,String> { Ok(self.run(None)?.0) }
+    /// A late read arrives when nothing else is left to do.
+    fn run(self,late:Option<u64>) -> Result<(Vec<Batch>,Vec<u64>),String> {
+        let Self { engine,workers,plan,filter,rows,wanted,emit } = self;
+        let emit = emit.unwrap_or_else(||Path::project(plan.dtype(),vec![FieldOrdinal(0).into()]).unwrap());
+        let query = Query { rows,filter:filter.map(|f|f.bind(plan.dtype()).unwrap()),ordered:true,wanted,emit };
+        let read = Arc::new(Mutex::new(vec![]));
+        let log = read.clone();
+        let (hold,held) = mpsc::channel();
+        let config = Config { engine,workers,objects:vec![Object { name:vec![1],revision:vec![] }],
+            bank:Some(scan::Bank::new(1<<20,4,move |jobs|for job in jobs { log.lock().push(job.span().bytes.clone()); if Some(job.span().bytes.start)==late { hold.send(job).unwrap(); continue } let len = job.span().len() as usize; job.take(0).complete(Ok(Bytes(vec![0;len].into())),0) })),
+            ..Config::new(scandal::session::new_scan_session()) };
+        let scan = scan::Scan::open(plan,query,config).map_err(|e|e.to_string())?;
+        let mut seats:Vec<_> = (0..workers).map(|_|scan.worker()).collect();
+        let mut out = vec![];
+        for turn in 0..10_000 {
+            match seats[turn%workers].step(||0,0).map_err(|e|e.to_string())? {
+                Progress::Output(batch) => out.push(batch),
+                Progress::Done => return Ok((out,read.lock().iter().map(|r|r.start).collect())),
+                Progress::Idle => for job in held.try_iter() { job.take(0).complete(Ok(Bytes(vec![0].into())),0) },
+                _ => (),
+            }
+        }
+        panic!("no end")
+    }
+    pub fn positions(self) -> Result<Vec<u64>,String> { Ok(self.batches()?.iter().flat_map(|b|b.positions()).collect()) }
+    /// Every value as a number, lists flat.
+    pub fn output(self) -> Result<Vec<Vec<Option<i64>>>,String> { Ok(self.reads(None)?.0) }
+    /// And where each read starts, sorted.
+    pub fn reads(self,late:Option<u64>) -> Result<(Vec<Vec<Option<i64>>>,Vec<u64>),String> {
+        let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let (out,mut reads) = self.run(late)?;
+        reads.sort_unstable();
+        Ok((out.iter().flat_map(|b|values(&b.array,&mut ctx)).collect(),reads))
     }
 }

@@ -56,7 +56,6 @@ fn reduction_ignores_moving_advice_and_enforces_exact_filter() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn length_output_and_test_never_read_elements() {
     let p = lists(page(0,1),&[0,0,3,4]);
     let len = list_length(col("a"));
@@ -69,7 +68,6 @@ fn length_output_and_test_never_read_elements() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn sum_lengths_counts_elements_without_values() {
     let p = lists(page(0,1),&[0,0,3,4]);
     let req = AggRequest::expr(list_length(col("a")).bind(p.dtype()).unwrap(),Sum.bind(NumericalAggregateOpts::default()));
@@ -85,7 +83,7 @@ fn quantifier(any:bool) -> Expression {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
+#[ignore = "gap of the cursor: a witness cannot retire later element pages"]
 fn a_witness_retires_the_remaining_pages_of_a_parent() {
     let elements = Arc::new(Plan::concat(ints([1]).dtype().clone(),vec![page(0,1),page(8192,5)]).unwrap());
     let p = lists(elements,&[0,8,8]);
@@ -99,7 +97,7 @@ fn a_witness_retires_the_remaining_pages_of_a_parent() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
+#[ignore = "gap of the cursor: proofs over element ranges"]
 fn element_zones_only_cover_their_elements() {
     let zone = |n:i64| Zone { min:Some(n.into()),upper:Some(InclusiveUpper((n+3).into())),null_count:Some(0),..Default::default() };
     let dt = ints([0]).dtype().clone();
@@ -112,7 +110,6 @@ fn element_zones_only_cover_their_elements() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn transform_selects_one_field() {
     let dt = DType::Struct(StructFields::new(["x","y"].into_iter().collect(),vec![ints([1]).dtype().clone();2]),Nullability::NonNullable);
     let points = ColumnPlan::structure(4,dt,Children::resident(vec![page(0,1),page(8192,5)]),None).unwrap();
@@ -124,7 +121,7 @@ fn transform_selects_one_field() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: unnest"]
+#[ignore = "gap of the cursor: a limit reads the whole list page"]
 fn unnest_applies_the_cap_in_passing_element_order() {
     let elements = Arc::new(Plan::concat(ints([1]).dtype().clone(),vec![page(0,1),page(8192,5)]).unwrap());
     let p = lists(elements,&[0,2,4,8]);
@@ -138,7 +135,7 @@ fn unnest_applies_the_cap_in_passing_element_order() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
+#[ignore = "gap of the cursor: proofs over element ranges"]
 fn failed_element_zone_is_only_lost_evidence() {
     let stats = Cell::<ZoneTable>::read(Span { object:0,offset:20_000,len:32 },
         |_| Err(vortex_err!("invalid optional map")));
@@ -150,7 +147,7 @@ fn failed_element_zone_is_only_lost_evidence() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
+#[ignore = "gap of the cursor: proofs over element ranges"]
 fn element_field_proof_uses_its_own_path() {
     let dt = ints([1]).dtype().clone();
     let zone = Zone { min:Some(1i64.into()),upper:Some(InclusiveUpper(4i64.into())),null_count:Some(0),..Default::default() };
@@ -167,7 +164,7 @@ fn element_field_proof_uses_its_own_path() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
+#[ignore = "gap of the cursor: proofs over element ranges"]
 fn a_resident_element_proof_wins_before_a_cold_map() {
     let zone = Zone { min:Some(5i64.into()),null_count:Some(0),..Default::default() };
     let table = ZoneTable::from_zones(ints([0]).dtype().clone(),vec![4].into(),&[zone],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
@@ -183,7 +180,6 @@ fn a_resident_element_proof_wins_before_a_cold_map() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: unnest"]
 fn unnest_describes_only_the_passing_output_page() {
     let dt = ints([1]).dtype().clone();
     let lazy = |at,base| {
@@ -205,7 +201,7 @@ fn unnest_describes_only_the_passing_output_page() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
+#[ignore = "gap of the cursor: proofs over element ranges"]
 fn a_fetched_element_proof_applies_only_to_elements() {
     let zone = Zone { min:Some(5i64.into()),null_count:Some(0),..Default::default() };
     let table = ZoneTable::from_zones(ints([0]).dtype().clone(),vec![4].into(),&[zone],&mut ExecutionCtx::new(SESSION.clone())).unwrap();

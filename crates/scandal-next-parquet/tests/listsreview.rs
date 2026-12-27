@@ -150,7 +150,6 @@ fn case(seed:u64) {
     }
 }
 #[test]
-#[ignore = "gap of the cursor: unnest"]
 fn arrow_differential(){
     let mut failures=[0usize;8];
     let n=std::env::var("N").ok().and_then(|s|s.parse().ok()).unwrap_or(4096);
@@ -170,7 +169,6 @@ fn structure(ns:&[&'static str],cs:Vec<Arc<C>>,valid:Option<Arc<C>>)->Arc<C>{
     Arc::new(C::structure(cs[0].rows(),schema(ns,&cs,valid.is_some()),Children::resident(cs),valid).unwrap())
 }
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn nested_lists(){
     let inner=masked(list(ints([99,1,2,3,4]),[1,1,2,4,5]),bools([true,false,true,true]));
     let outer=list(inner,[0,2,2,4]);
@@ -181,7 +179,6 @@ fn nested_lists(){
     assert_eq!(got,vec![vec![Some(vec![]),None],vec![],vec![Some(vec![2,3]),Some(vec![4])]]);
 }
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn nullable_struct_of_lists(){
     let s=structure(&["l"],vec![list(ints([10,11,12]),[0,2,2,3])],Some(bools([false,true,true])));
     let p=group(&["s"],vec![s]);
@@ -189,7 +186,6 @@ fn nullable_struct_of_lists(){
     assert_eq!(v.iter().map(|r|length(&r[0])).collect::<Vec<_>>(),[None,Some(0),Some(1)]);
 }
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn list_of_nullable_structs(){
     let s=structure(&["x","y"],vec![ints([10,20,30]),ints([1,2,3])],Some(bools([false,true,true])));
     let p=group(&["l"],vec![list(s,[0,2,3])]);
@@ -198,7 +194,6 @@ fn list_of_nullable_structs(){
     assert_eq!(v[0][0].as_list().elements().unwrap().iter().map(number).collect::<Vec<_>>(),[None,Some(20)]);
 }
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn dictionary_strings(){
     let codes=C::resident(PrimitiveArray::from_option_iter([Some(0u32),None,Some(1),Some(1),Some(0)]).into_array());
     let dict=C::dict(codes,C::resident(VarBinArray::from_strs(vec!["a","b"]).into_array())).unwrap();
@@ -207,7 +202,6 @@ fn dictionary_strings(){
     assert_eq!(v.iter().map(|r|r[0].as_bool().value()).collect::<Vec<_>>(),[None,Some(false),Some(true)]);
 }
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn work(){
     let calls=Arc::new(Mutex::new(vec![]));
     let page=|i:u64,start:i64|{
@@ -261,7 +255,6 @@ fn sparse_delete(){
     assert_eq!(number(&got[0][0]),Some(11));
 }
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn masked_element_proof(){
     let x=ints([1,1]);
     let z=Zone{min:Some(1i64.into()),null_count:Some(0),..Default::default()};
@@ -275,7 +268,6 @@ fn masked_element_proof(){
     assert_eq!(v.iter().map(|r|r[0].as_bool().value()).collect::<Vec<_>>(),[None,Some(true)]);
 }
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn nullable_dictionary_values(){
     let values=masked(C::resident(VarBinArray::from_strs(vec!["a","b"]).into_array()),bools([true,false]));
     let codes=C::resident(PrimitiveArray::from_iter([1u32,0]).into_array());
@@ -285,7 +277,6 @@ fn nullable_dictionary_values(){
     assert_eq!(v.iter().map(|r|r[0].as_bool().value()).collect::<Vec<_>>(),[None,Some(true)]);
 }
 #[test]
-#[ignore = "gap of the cursor: unnest"]
 fn view_expansion(){
     let child=ints([1,2,3,4,5]);
     let l=C::list(DType::List(Arc::new(child.dtype().clone()),N),ints([3,0,2]),child,Some(ints([2,4,3]))).unwrap();
@@ -302,7 +293,6 @@ fn view_expansion(){
 
 use vortex_array::dtype::Field as VField;
 #[test]
-#[ignore = "gap of the cursor: unnest"]
 fn unnest_struct_of_lists(){
     let other=Arc::new(C::lazy(ints([0]).dtype().clone(),vec![3].into(),|_|panic!("unused sibling")).unwrap());
     let s=structure(&["l","other"],vec![list(ints([10,11,12]),[0,2,2,3]),other],Some(bools([false,true,true])));
@@ -318,7 +308,6 @@ fn unnest_struct_of_lists(){
     }
 }
 #[test]
-#[ignore = "gap of the cursor: unnest"]
 fn list_of_struct_parent_field(){
     let s=structure(&["x","y"],vec![ints([1,2,3]),ints([4,5,6])],None);
     let p=group(&["l","id"],vec![list(s,[0,2,3]),ints([1,2])]);
@@ -329,7 +318,6 @@ fn list_of_struct_parent_field(){
     assert_eq!(v.iter().map(|r|number(&r[0])).collect::<Vec<_>>(),[Some(1),Some(2),Some(3)]);
 }
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn chunked_list_validity(){
     let l=masked(concat(vec![list(ints([1,2]),[0,2,2]),list(ints([3,4]),[0,1,2])]),bools([false,true,true,true]));
     let p=group(&["l"],vec![l]);
@@ -337,7 +325,6 @@ fn chunked_list_validity(){
     assert_eq!(v.iter().map(|r|length(&r[0])).collect::<Vec<_>>(),[None,Some(0),Some(1),Some(1)]);
 }
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn masked_list_views(){
     let e=ints([1,2,3,4]);
     let l=C::list(DType::List(Arc::new(e.dtype().clone()),N),ints([3,0,1]),e,Some(ints([1,2,3]))).unwrap();
@@ -369,7 +356,6 @@ fn lazy_delete_work(){
     eprintln!("128 flag pages. Construct {before}, scan {} visits",visits.load(Relaxed)-before);
 }
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn lazy_element_work(){
     for n in [8u64,16,32] {
         for needle in [0i64,-1] {
@@ -389,7 +375,6 @@ fn lazy_element_work(){
     }
 }
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn lazy_dictionary_null_work(){
     let values=VarBinArray::from_strs(vec!["a","b"]).into_array();
     let v=Arc::new(C::array(2,values.dtype().clone(),Span{object:0,offset:65536,len:5000},|_|panic!("non-null entries cannot affect validity")));

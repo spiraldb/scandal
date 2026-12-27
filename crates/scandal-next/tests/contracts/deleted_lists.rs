@@ -117,7 +117,6 @@ fn key(from: i32, to: i32) -> Expression {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn the_lists_of_the_selected_rows_read_their_elements_only() {
     // Rows 0 to 7 hold the elements 0..2, 2..2, 2..5, 5..5, 5..5, 5..6, 6..10 and 10..12.
     let (table, lists) = Table::plain(&[2, 0, 3, 0, 0, 1, 4, 2], 5, None);
@@ -134,7 +133,6 @@ fn the_lists_of_the_selected_rows_read_their_elements_only() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn a_condition_on_a_list_is_true_of_the_right_rows() {
     let (table, lists) = Table::plain(&[2, 0, 3, 0, 0, 1, 4, 2], 5, None);
     let long = compare(CompareOperator::Gte, list_length(col("l")), lit(2u64));
@@ -145,7 +143,6 @@ fn a_condition_on_a_list_is_true_of_the_right_rows() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn whether_a_list_is_null_reads_its_validity_alone() {
     let valid = [true, false, true, true, false, true, true, false];
     let (table, lists) = Table::plain(&[2, 0, 3, 0, 0, 1, 4, 2], 5, Some(&valid));
@@ -165,7 +162,6 @@ fn whether_a_list_is_null_reads_its_validity_alone() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn lists_with_sizes_may_overlap_and_stand_in_any_order() {
     // Twelve elements. The lists of rows 1 and 2 overlap, row 3 comes before them, row 4 is empty.
     let (offsets, sizes) = ([8, 2, 4, 0, 7, 10], [2, 4, 3, 1, 0, 2]);
@@ -207,7 +203,6 @@ fn points() -> Table {
 }
 
 #[test]
-#[ignore = "gap of the cursor: lists"]
 fn lists_of_structs_read_both_fields() {
     let table = points();
     for at_once in [true, false] {

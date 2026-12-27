@@ -139,7 +139,6 @@ fn empty_scalar_still_emits_a_state() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: unnest"]
 fn unnest_limits_elements_after_the_element_filter() {
     let lists = ListArray::try_new(PrimitiveArray::from_iter([-1i64,2,3,4]).into_array(),
         PrimitiveArray::from_iter([0u32,1,4]).into_array(),Validity::NonNullable,&mut ExecutionCtx::new(SESSION.clone())).unwrap().into_array();

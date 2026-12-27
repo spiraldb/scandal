@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use scandal::plan::{Emit, FieldOrdinal};
 use smallvec::SmallVec;
 use vortex_array::arrays::{ConstantArray, StructArray};
-use vortex_array::dtype::{DType, FieldName, FieldNames, Nullability};
+use vortex_array::dtype::{DType, Field as Part, FieldMask, FieldName, FieldNames, Nullability};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar_fn::builtin::get_item::GetItem;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
@@ -16,6 +16,8 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 use vortex_expr::{get_item, pack, root};
 use vortex_functions::is_null::IsNull;
+use vortex_functions::list_length::ListLength;
+use scandal::compile::ScanMasks;
 
 use crate::plan::{ColumnPlan, FieldPath, Span};
 
@@ -67,12 +69,41 @@ impl Field {
         if self.dtype.is_struct() { &DType::Bool(Nullability::NonNullable) } else { &self.dtype }
     }
 
+    pub(crate) fn names(&self) -> Vec<&FieldName> {
+        let mut names:Vec<_> = std::iter::successors(Some(self), |f| f.parent.as_deref()).take(self.path.len()).map(|f| &f.name).collect();
+        names.reverse();
+        names
+    }
+
     pub(crate) fn nullable_parents(&self) -> impl Iterator<Item = &Arc<Field>> {
         std::iter::successors(self.parent.as_ref(), |f| f.parent.as_ref()).filter(|f| f.dtype.is_nullable())
     }
 
     pub(crate) fn nulls(&self) -> impl Iterator<Item = usize> {
         std::iter::once(self).filter(|f| f.dtype.is_nullable()).chain(self.nullable_parents().map(Arc::as_ref)).map(|f| f.path.len())
+    }
+
+    /// What an expression reads below this field, as masks from here.
+    pub(crate) fn wanted_by(&self, expr: &BoundExpression) -> Vec<FieldMask> {
+        if !self.values_read(expr) { return vec![] }
+        let names = self.names();
+        ScanMasks::referenced_field_masks(expr).into_iter().filter_map(|mask| match mask {
+            FieldMask::All => Some(FieldMask::All),
+            FieldMask::Exact(path) | FieldMask::Prefix(path) => {
+                let parts = path.parts();
+                let shared = parts.iter().zip(&names).all(|(part, name)| matches!(part, Part::Name(n) if n == *name));
+                shared.then(|| if parts.len() <= names.len() { FieldMask::All } else { FieldMask::Exact(parts[names.len()..].to_vec().into()) })
+            }
+        }).collect()
+    }
+
+    /// Whether more is read of the field than its length and its nulls.
+    fn values_read(&self, expr: &BoundExpression) -> bool {
+        if (expr.is::<IsNull>() || expr.is::<IsNotNull>() || expr.is::<ListLength>()) && self.matches(expr.child(0)) { return false }
+        let mut parents = std::iter::successors(self.parent.as_deref(), |f| f.parent.as_deref());
+        if self.matches(expr) || parents.clone().any(|f| f.matches(expr)) { return true }
+        if expr.is::<GetItem>() && parents.any(|f| f.matches(expr.child(0))) { return false }
+        expr.children().iter().any(|e| self.values_read(e))
     }
 
     /// Match a compiler statistic to an already bound input, including after an advice update.
@@ -184,6 +215,11 @@ impl Input {
         self.value.build(len, &mut |_, column| get(column), 0, None)
     }
 
+    /// The same rows with columns renumbered, and without those that get no number.
+    pub(crate) fn map(&self, to: &dyn Fn(usize) -> Option<usize>) -> Self {
+        Self { columns: self.columns.iter().filter_map(|&i| to(i)).collect(), value: self.value.map(to).expect("a struct root") }
+    }
+
     /// Substitute the one field's dictionary at its depth. Only ancestor validity remains.
     pub(crate) fn trial(&self, field: &Field, values: &ArrayRef, null_at: Option<usize>) -> VortexResult<ArrayRef> {
         let mut get = |depth, _| Ok(ConstantArray::new(null_at != Some(depth), values.len()).into_array());
@@ -192,6 +228,16 @@ impl Input {
 }
 
 impl Value {
+    fn map(&self, to: &dyn Fn(usize) -> Option<usize>) -> Option<Self> {
+        Some(match self {
+            Self::Column(i) => Self::Column(to(*i)?),
+            Self::Struct { names, fields, validity } => {
+                let (names, fields):(Vec<_>, Vec<_>) = names.iter().zip(fields).filter_map(|(name, f)| Some((name.clone(), f.map(to)?))).unzip();
+                Self::Struct { names: names.into(), fields, validity: validity.and_then(to) }
+            }
+        })
+    }
+
     fn build(&self, len: usize, get: &mut dyn FnMut(usize, usize) -> VortexResult<ArrayRef>, depth: usize, trial: Option<(usize, &ArrayRef)>) -> VortexResult<ArrayRef> {
         if let Some((at, values)) = trial && depth == at { return Ok(values.clone()) }
         let Self::Struct { names, fields, validity } = self else {

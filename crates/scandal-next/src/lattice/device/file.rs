@@ -134,7 +134,7 @@ impl File {
             let n = self.cols[..self.known.len()].iter().map(|c|covering(c,&range).len()).sum();
             let mut live = RowSet::from_range(range.clone());
             if let Some(rows) = &self.selected { live = live.intersect(rows) }
-            Strip { decision:Decision::new(range,self.known.clone()),state:Mutex::new((live,vec![],vec![0;self.conditions])),
+            Strip { decision:Decision::new(range,self.known.clone()),state:Mutex::new((live,vec![],vec![0;self.conditions],None)),
                 left:AtomicUsize::new(n),
                 grant:Default::default(),deferred:Default::default(),mark:Default::default(),
                 gate:Default::default(),missing:Default::default() }
@@ -209,7 +209,7 @@ impl File {
                 if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() { state.1.push(*id) }
             }
             drop(state);
-            self.choose(d,push,fields,goal,i,None);
+            self.choose(d,push,fields,goal,i,None)?;
             if i+1==stop && stop<self.strips.len() { expose(self.g,goal,stop,self.at+span.end) }
             if i+1==self.strips.len() { d.advance(self.g+1,expose) }
         }
@@ -256,7 +256,7 @@ impl File {
                     self.proofs.store(Some(Arc::new((d.proof_version(),lattice.judge(&self.tables.lock())?))));
                     d.begin_file(self.g,expose)
                 }
-                Goal::Rank => if i<self.through.load(Acquire) { self.choose(d,push,fields,goal,i,None) },
+                Goal::Rank => if i<self.through.load(Acquire) { self.choose(d,push,fields,goal,i,None)? },
                 Goal::Visible(_) => return self.plan(d,i,expose,push,fields),
                 Goal::Open(col) => {
                     let column = &cols[col];
@@ -264,7 +264,7 @@ impl File {
                     let selected = self.users(page).map(|j| self.strip(j).current(d,cols,seat,now).map(|r| r.intersect(&RowSet::from_range(page.rows.clone()))))
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
-                    let (plan,mut args,new_bytes,cells) = self.inputs[col][i].lock().take().unwrap();
+                    let (plan,mut args,new_bytes,mut cells) = self.inputs[col][i].lock().take().unwrap();
                     if rows.is_empty() {
                         page.land(Mutex::new(None), |user| self.resume(push,user,col));
                         continue
@@ -273,9 +273,14 @@ impl File {
                     let start = now();
                     let read = |s|io::bytes(&args,s);
                     let at = Arrived::new(&read,&lattice.ctx,&self.scope);
-                    let decoded = lattice.decode_page(column,&plan,rows,&at)?;
-                    let missing = at.missing.take();
+                    let decoded = lattice.decode_page(col,column,&plan,rows,&at)?;
+                    let (missing,edges) = (at.missing.take(),at.edges.take());
                     let Some(decoded) = decoded else {
+                        for (cell,value) in at.made() {
+                            let kept = self.scope.share(vec![cell]);
+                            *kept[0].1.lock() = Some(value);
+                            cells.extend(kept);
+                        }
                         args.extend(self.scope.keyed(missing).0);
                         *self.inputs[col][i].lock() = Some((plan,args,new_bytes,cells));
                         fields.push((col,i,true));
@@ -285,6 +290,14 @@ impl File {
                     d.records.page(lattice,col,n,&decoded,elapsed);
                     if !tests.is_empty() { seat.2.push((goal,n,0,elapsed)) }
                     page.land(decoded,|user| self.resume(push,user,col));
+                    // Elements at the edge of a page belong to its neighbour too.
+                    if !edges.is_empty() {
+                        for near in [i.wrapping_sub(1),i+1] {
+                            if let Some(input) = self.inputs[col].get(near) && let Some(input) = input.lock().as_mut() {
+                                input.1.extend(args.iter().filter(|a|edges.contains(&a.0)).cloned());
+                            }
+                        }
+                    }
                 }
                 Goal::Test(id) => {
                     if i>=self.through.load(Acquire) { continue }
@@ -294,16 +307,26 @@ impl File {
                     let live = state.lock().0.clone();
                     let under = live.difference(accepted);
                     if under.is_empty() {
-                        self.choose(d,push,fields,goal,i,Some(accepted.clone()));
+                        self.choose(d,push,fields,goal,i,Some(accepted.clone()))?;
                         continue
                     }
                     let c = tests.get(id);
                     let version = c.generation();
-                    let hits = lattice.test_rows(id,cols,&strip.rows,&under,seat,now)?;
+                    let hits = match lattice.test_rows(id,cols,&strip.rows,&under,seat,now) {
+                        // The rows before the failure may be all that a limit needs.
+                        Err(cause) if d.prefix => {
+                            let (hits,end) = lattice.before_failure(id,cols,&strip.rows,&under)?;
+                            let mut state = state.lock();
+                            state.0 = state.0.intersect(&RowSet::from_range(0..end));
+                            state.3 = Some(cause);
+                            hits
+                        }
+                        hits => hits?,
+                    };
                     let before = std::mem::replace(&mut state.lock().2[id.0 as usize],version);
                     if c.is_advice() && version>before && hits.is_empty() && under.len()==live.len()
                         && let Some((_,Some(lost))) = self.strip(i).grant.lock().as_mut() { *lost = true; }
-                    self.choose(d,push,fields,goal,i,Some(hits.union(accepted)))
+                    self.choose(d,push,fields,goal,i,Some(hits.union(accepted)))?
                 }
                 Goal::Advice(_) => {
                     self.release_payload(d,push,fields,seat,now,i)?;

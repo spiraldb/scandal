@@ -16,6 +16,7 @@ pub use scandal_next_core::link;
 pub mod plan;
 mod policy;
 mod query;
+mod recipes;
 mod reads;
 mod resolve;
 pub mod scan;

@@ -15,7 +15,6 @@ fn a_failed_optional_table_leaves_the_filter_to_the_rows() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: sibling guards a fallible test"]
 fn only_unguarded_divisions_can_fail() {
     let plan = group(vec![ints([1, 0, 0]), ints([0, 3, 9])]);
     let ratio = binary(NumericOperator::Div, lit(12i64), col("b"));
@@ -33,7 +32,6 @@ fn only_unguarded_divisions_can_fail() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: nested delete wrappers guard a fallible test"]
 fn both_delete_wrappers_guard_the_test() {
     let plan = group(vec![ints([0, 1, 2, 0])]);
     let wrap = |child, rows| Arc::new(Plan::deleting(child, Cell::ready(RowSet::from_range(rows))).unwrap());

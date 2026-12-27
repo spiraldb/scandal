@@ -26,7 +26,6 @@ use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::{boolean::Boolean, compare::Compare, literal::Literal, operators::{BooleanOperator,CompareOperator}};
-use vortex_expr::ArrayExprExt;
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_functions::dynamic::DynamicComparison;
@@ -75,6 +74,8 @@ pub struct Condition {
     fallible: bool,
     is_advice: bool,
     updates: Option<DynamicExprUpdates>,
+    /// Instead of an expression, the rows that an UNNEST puts anything out for.
+    expands: Option<Box<ScanProgram>>,
     /// Proofs for the latest generation seen.
     membership: Option<MembershipClause>,
     proofs: Mutex<Arc<Proofs>>,
@@ -129,11 +130,23 @@ impl Conditions {
         Ok((Self(conditions), demanded))
     }
 
-    pub(crate) fn push(&mut self, schema: &mut Fields, expr: BoundExpression) -> VortexResult<()> {
-        let id = ConditionId(u32::try_from(self.0.len())?);
-        self.0.push(Condition::compile(id, schema, expr, false)?);
+    /// One more test, before those that are there.
+    pub(crate) fn precede(&mut self, schema: &mut Fields, expr: BoundExpression) -> VortexResult<()> {
+        self.0.insert(0, Condition::compile(ConditionId(0), schema, expr, false)?);
+        for (id, test) in (0..).zip(&mut self.0) { test.id = ConditionId(id) }
         Ok(())
     }
+
+    /// One more test behind the others, for rows whose lists put nothing out. `program` gives the
+    /// place of the row for each occurrence.
+    pub(crate) fn expand(&mut self, input: Input, program: ScanProgram, fallible: bool) -> VortexResult<ConditionId> {
+        let mut test = Condition::compile(ConditionId(u32::try_from(self.0.len())?), &mut Fields::new(&DType::Null), vortex_expr::lit(true).bind(&DType::Null)?, false)?;
+        (test.input, test.fallible, test.expands) = (input, fallible, Some(Box::new(program)));
+        self.0.push(test);
+        Ok(self.0.last().unwrap().id)
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, Condition> { self.0.iter_mut() }
 
     pub fn iter(&self) -> std::slice::Iter<'_, Condition> { self.0.iter() }
 
@@ -157,7 +170,7 @@ impl Condition {
         let membership = if !is_advice && !fallible && fields.len() == 1 && fields[0].path.len() == 1 {
             MembershipClause::extract_all(&expr).into_iter().find(|c| c.column == fields[0].path[0])
         } else { None };
-        Ok(Self { id, expr, input, fields, membership, fallible, is_advice, updates,
+        Ok(Self { id, expr, input, fields, membership, fallible, is_advice, updates, expands: None,
             proofs: Mutex::new(Arc::new(proofs)) })
     }
 
@@ -238,7 +251,7 @@ impl Condition {
 
     pub(crate) fn judge(&self, facts: &Facts, rows: Range<u64>, valid: bool, ctx: &mut ExecutionCtx) -> VortexResult<Conclusion> {
         let p = self.proofs();
-        if self.fallible || !p.is_usable { return Ok(Conclusion::default()) }
+        if self.fallible || self.expands.is_some() || !p.is_usable { return Ok(Conclusion::default()) }
         if let Some(clause) = self.membership()
             && facts.indexes(&self.fields[0].path,&rows).any(|index| index.excludes(clause)) {
             return Ok(Conclusion { reject: RowSet::from_range(rows), ..Default::default() })
@@ -305,7 +318,15 @@ impl Condition {
     pub fn filter(&self, rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
         #[cfg(test)]
         crate::tests::work::ENTRIES.set(crate::tests::work::ENTRIES.get() + rows.len());
-        self.proofs().filter(rows, ctx)
+        if self.expands.is_none() { return self.proofs().filter(rows, ctx) }
+        let mut hits = self.occurrences(rows, ctx)?;
+        hits.dedup();
+        Ok(Mask::from_indices(rows.len(), hits))
+    }
+
+    /// The row of each occurrence in the output of an UNNEST.
+    pub(crate) fn occurrences(&self, rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Vec<usize>> {
+        crate::lattice::cursor::unnest::places(self.expands.as_ref().unwrap(), rows, ctx)
     }
 
     fn proofs(&self) -> Arc<Proofs> {
@@ -324,7 +345,7 @@ impl Proofs {
     fn filter(&self, rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
         if rows.is_empty() { return Ok(Mask::new_false(0)) }
         if !self.is_usable { return Ok(Mask::new_true(rows.len())) }
-        rows.clone().apply_bound(&self.expr)?.execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)
+        crate::recipes::apply(rows, &self.expr, ctx)?.execute::<BoolArray>(ctx)?.to_mask_fill_null_false(ctx)
     }
 
     fn compile(expr: &BoundExpression, is_advice: bool, generation: Generation, fields: &[Arc<Binding>]) -> Self {
@@ -340,7 +361,7 @@ impl Proofs {
 }
 
 /// Apart from what a dynamic predicate may turn into, which is looked at whenever it changes.
-fn may_fail(expr: &BoundExpression) -> bool {
+pub(crate) fn may_fail(expr: &BoundExpression) -> bool {
     match expr.as_opt::<Boolean>() {
         Some(BooleanOperator::And | BooleanOperator::Or) => expr.children().iter().any(may_fail),
         _ if expr.is::<DynamicExpression>() => expr.children().iter().any(may_fail),

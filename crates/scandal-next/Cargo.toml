@@ -19,6 +19,7 @@ parking_lot = { workspace = true }
 rustc-hash = { workspace = true }
 scandal = { workspace = true }
 scandal-next-core = { path = "../scandal-next-core" }
+scandal-next-list = { path = "../scandal-next-list" }
 smallvec = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }

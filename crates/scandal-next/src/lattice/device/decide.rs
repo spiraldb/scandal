@@ -16,11 +16,11 @@ impl File {
             self.send(push,id.map_or(Goal::Emit(col), Goal::Test),i..i+1)
         }
     }
-    pub(super) fn choose(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,goal:Goal,i:usize,hits:Option<RowSet>) {
+    pub(super) fn choose(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,goal:Goal,i:usize,hits:Option<RowSet>) -> VortexResult<()> {
         let (lattice,cols) = (&d.lattice,&self.cols);
         let Strip {decision:strip,state,..} = self.strip(i);
         let mut state = state.lock();
-        if strip.decided().is_some() { return }
+        if strip.decided().is_some() { return Ok(()) }
         // When every remaining test has always left survivors,
         // offer the whole handoff together. Its page counts
         // still decide when decoding may start.
@@ -55,17 +55,18 @@ impl File {
             for (col,j) in need {
                 cols[col].2[j].require((Some(id),i),|| fields.push((col,j,true)),|u| self.resume(push,u,col));
             }
-            return
+            return Ok(())
         }
-        if d.prefix && goal!=Goal::Rank { self.signal(d,push,i,Goal::Rank); return }
+        if d.prefix && goal!=Goal::Rank { self.signal(d,push,i,Goal::Rank); return Ok(()) }
         self.settle(d,push,fields,i,state)
     }
 
-    fn settle(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize,mut state:parking_lot::MutexGuard<'_,Facts>) {
+    fn settle(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize,mut state:parking_lot::MutexGuard<'_,Facts>) -> VortexResult<()> {
         let (cols,projected,strip) = (&self.cols,self.known.len(),&self.strip(i).decision);
         let first = d.advice.iter().flatten().copied().next().filter(|_|self.rows>0);
         let mut ready = vec![];
-        if d.rank(&mut state.0,self.base+strip.rows.end) {
+        let places = if d.prefix && !state.0.is_empty() { d.lattice.occurrences(cols,&strip.rows,&state.0)? } else { None };
+        if d.rank(&mut state.0,places.as_deref(),self.base+strip.rows.end) {
             self.through.store(i+1,Release);
             self.remaining.fetch_sub(self.strips.len()-i-1,AcqRel);
             // The entire unexplored suffix is now known
@@ -76,7 +77,8 @@ impl File {
                 if run.start < end { ready.push((col,run.start..end)) }
             });
             d.scan.delivered(&tail);
-        } else if i+1==self.strips.len() && self.base+self.rows<self.end {
+        } else if let Some(cause) = state.3.take() { return Err(cause) }
+        else if i+1==self.strips.len() && self.base+self.rows<self.end {
             // Unused addresses in this directory slot contain no rows.
             let gap = Stretch::<()>::new(self.base+self.rows..self.end,Arc::default());
             gap.settle((),|_,_|unreachable!());
@@ -119,6 +121,7 @@ impl File {
         if d.prefix && d.needed.load(Acquire)>0 && (i+1<self.strips.len() || self.g+1<d.groups.len()) {
             self.signal(d,push,i+1,Goal::Rank)
         }
+        Ok(())
     }
     pub(super) fn payload(&self,push:&SendWork<'_>,fields:&mut Fields,col:usize,j:usize,used:bool) {
         if used { self.cols[col].2[j].require((None,j),||fields.push((col,j,true)),|u|self.resume(push,u,col)) }

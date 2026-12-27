@@ -77,6 +77,20 @@ impl Plan {
 }
 
 impl ColumnPlan {
+    /// The rows that any of these columns flags, each from its own row on.
+    pub(crate) fn any_flag(rows: u64, parts: Vec<(u64, Arc<Self>)>) -> VortexResult<Self> {
+        let sets = parts.iter().map(|(_, flags)| Ok(Need::Value(flags.delete_set()?))).collect::<VortexResult<_>>()?;
+        let starts: Vec<_> = parts.iter().map(|part| part.0).collect();
+        let union = Cell::recipe(sets, vec![], super::Mode::Fixed, move |args, _| {
+            let sets = args.0.iter().zip(&starts).map(|(arg, &start)| {
+                let super::Input::Value(set) = arg else { unreachable!() };
+                set.downcast_ref::<RowSet>().expect("a set of rows").shifted_forward(start)
+            }).collect::<VortexResult<Vec<_>>>()?;
+            Ok(Step::Ready(RowSet::union_all(sets), 0))
+        });
+        Ok(Self::flags(rows, union))
+    }
+
     // Scan only. Remove with evidence::Visit, whose delete consumer
     // takes a whole set. Lattice places the flag plan directly.
     pub(crate) fn delete_set(&self) -> VortexResult<Arc<dyn AnyCell>> {
