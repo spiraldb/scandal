@@ -29,7 +29,18 @@ C24 saved 6.4% of bytes. C20 wall rose 6.1%. T6 spent 23 extra reads
 for 1,955 more bytes. An earlier T6 CPU regression prompted checking the
 smaller of page and survivor counts when estimating coverage.
 
-Final checks pending.
+With SCANDAL_NEXT_ENGINE=cursor, all 29 cursor and four core tests passed,
+including 2,000 cases each for generated_cases, generated_cases_on_device and
+generated_heaps. All nine shares checks and four damaged-file tests passed.
+Three new range tests verified full and one-row scans at 0.1×, 1× and 10×
+local latency with identical reads and bytes across guesses, separated pages,
+Bloom exclusion, one trial across four groups keeping everything, and skipping
+both optional reads when a trip costs more than the chunk.
+
+Parquet differential passed 21 including the unchanged membership test.
+The documented list fallback still fails the leaves_opened assertion after
+returning the right count. exact_reads was ignored without its external fixture.
+No Loom, full workspace, or steps 2–3.
 
 <details><summary>Earlier D33 round</summary>
 
