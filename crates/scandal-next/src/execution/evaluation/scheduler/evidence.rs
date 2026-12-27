@@ -17,7 +17,7 @@ pub(in crate::execution::evaluation::scheduler) struct Inputs {
 impl Inputs {
     // A keyed span can still be waiting for its first subscriber.
     // Pricing counts any unlanded bytes.
-    pub(super) fn unread(args: &[(Address, Input<Bytes, Op>)]) -> f64 {
+    pub(super) fn unread(args: &[(Address, Input<VortexResult<Bytes>, Op>)]) -> f64 {
         args.iter()
             .filter(|(_, s)| s.get().is_none())
             .map(|(s, _)| u64::from(s.span.len))
@@ -426,7 +426,7 @@ impl File {
 
 impl Inputs {
     /// Entries packed together with the codes are not a separate choice.
-    pub(super) fn entries(&self, d: &Scheduler) -> Option<&[(Address, Input<Bytes, Op>)]> {
+    pub(super) fn entries(&self, d: &Scheduler) -> Option<&[(Address, Input<VortexResult<Bytes>, Op>)]> {
         let entries = &self.args[self.direct..];
         if self.finer.is_some() || !matches!(self.plan.shape(), Shape::Dict { .. })
             || Self::unread(entries) == 0.

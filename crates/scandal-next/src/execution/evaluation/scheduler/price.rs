@@ -88,7 +88,7 @@ impl File {
                 let j = page_at(column, bounds.start);
                 let slot = self.inputs[col][j].lock();
                 let Some(input) = slot.as_ref() else { continue };
-                let mut offer = |next, kind, args: &[(Address, Input<Bytes, Op>)], left: usize, joined: bool| {
+                let mut offer = |next, kind, args: &[(Address, Input<VortexResult<Bytes>, Op>)], left: usize, joined: bool| {
                     let key = (id, col, kind);
                     let version = test.generation();
                     let history = d.learning[&key].get(version);
