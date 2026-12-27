@@ -1,4 +1,4 @@
-//! One file or table of any format on the cursor and on the first engine. The rows and their
+//! One file or table of any format against the rows used to write it. The rows and their
 //! addresses must agree where a test keeps none, 0.1, 50, 99.9 or 100% of them, alone or with
 //! rows that the host selects.
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use vortex_session::VortexSession;
 type Out = (Vec<Vec<Scalar>>, RowSet);
 
 fn run(
-    engine: Engine, plan: Arc<Plan>, files: &[(Object, impl AsRef<[u8]>)], session: &VortexSession,
+    plan: Arc<Plan>, files: &[(Object, impl AsRef<[u8]>)], session: &VortexSession,
     fields: &[usize], below: Option<(&str, i64)>, rows: Option<RowSet>,
 ) -> Out {
     let filter = below.map(|(key, bound)| {
@@ -29,14 +29,14 @@ fn run(
     });
     let emit = Path::project(plan.dtype(), fields.iter().map(|&i| FieldOrdinal(i).into()).collect()).unwrap();
     let query = Query { rows, filter, emit, ordered: true, wanted: Wanted::All };
-    execute(engine,plan,files,session,query,fields.len())
+    execute(plan,files,session,query,fields.len())
 }
 
 fn execute(
-    engine: Engine, plan: Arc<Plan>, files: &[(Object, impl AsRef<[u8]>)], session: &VortexSession,
+    plan: Arc<Plan>, files: &[(Object, impl AsRef<[u8]>)], session: &VortexSession,
     query: Query, width: usize,
 ) -> Out {
-    let config = Config { engine, objects: files.iter().map(|f| f.0.clone()).collect(), ..Config::new(session.clone()) };
+    let config = Config { engine: Engine::Cursor, objects: files.iter().map(|f| f.0.clone()).collect(), ..Config::new(session.clone()) };
     let scan = Scan::open(plan, query, config).unwrap();
     let (mut worker, mut ctx, mut out, mut places) = (scan.worker(), session.create_execution_ctx(), vec![], vec![]);
     loop {
@@ -61,11 +61,32 @@ fn execute(
     }
 }
 
-/// `key` names a column of integers. Its smallest values pass.
-pub fn check(plan: impl Fn() -> Arc<Plan>, files: &[(Object, impl AsRef<[u8]>)], session: &VortexSession, key: &str, fields: &[usize]) {
-    let ordinal = plan().dtype().as_struct_fields().find(key).unwrap();
-    let (keys, places) = run(Engine::Present, plan(), files, session, &[ordinal], None, None);
-    let mut keys: Vec<i64> = keys.iter().filter_map(|row| row[0].as_primitive().as_()).collect();
+/// Source address and values in projection order, after fixture deletes.
+pub type Row = (u64, Vec<Scalar>);
+
+/// The three-column fixture shared by the file writers.
+#[allow(dead_code)]
+pub fn triples() -> impl Iterator<Item = Row> {
+    (0..9000i64).map(|i| (i as u64, vec![
+        (i * 7919 % 9001).into(),
+        (i % 5 != 0).then(|| format!("text {}", i % 700)).into(),
+        (i as f64 / 3.0).into(),
+    ]))
+}
+
+/// The first projected field is the integer key.
+pub fn check(plan: impl Fn() -> Arc<Plan>, files: &[(Object, impl AsRef<[u8]>)], session: &VortexSession,
+    key: &str, fields: &[usize], source: impl IntoIterator<Item = Row>) {
+    let schema = plan();
+    let types = schema.dtype().as_struct_fields();
+    assert_eq!(types.find(key), Some(fields[0]));
+    let source: Vec<_> = source.into_iter().map(|(at, row)| {
+        assert_eq!(row.len(), fields.len());
+        let row = row.into_iter().zip(fields).map(|(v,&i)| v.cast(&types.field_by_index(i).unwrap()).unwrap()).collect::<Vec<_>>();
+        (at, row[0].as_primitive().as_::<i64>(), row)
+    }).collect();
+    let places = RowSet::from_indices(source.iter().map(|r|r.0).collect()).unwrap();
+    let mut keys: Vec<i64> = source.iter().filter_map(|r|r.1).collect();
     keys.sort_unstable();
     let last = *keys.last().expect("a key");
     let at = |share: usize| keys[(keys.len() * share).div_ceil(1000).min(keys.len() - 1)];
@@ -76,9 +97,16 @@ pub fn check(plan: impl Fn() -> Arc<Plan>, files: &[(Object, impl AsRef<[u8]>)],
     let mut kept = vec![];
     for bound in [None, Some(keys[0]), Some(at(1)), Some(at(500)), Some(at(999)), Some(last + 1)] {
         for (i, rows) in sets.iter().enumerate() {
-            let [older, cursor] = [Engine::Present, Engine::Cursor]
-                .map(|engine| run(engine, plan(), files, session, fields, bound.map(|b| (key, b)), rows.clone()));
-            assert!(older == cursor, "{key} < {bound:?}, selection {i}: {} rows, {} on the cursor", older.0.len(), cursor.0.len());
+            let expected: Vec<_> = source.iter().filter(|(at,k,_)|
+                rows.as_ref().is_none_or(|set|set.contains(*at)) &&
+                bound.is_none_or(|b|k.is_some_and(|v|v < b))).collect();
+            let addresses = RowSet::from_indices(expected.iter().map(|r|r.0).collect()).unwrap();
+            let cursor = run(plan(), files, session, fields, bound.map(|b| (key, b)), rows.clone());
+            assert_eq!(cursor.0.len(), expected.len(), "{key} < {bound:?}, selection {i}");
+            for (got, (at,_,want)) in cursor.0.iter().zip(expected) {
+                assert_eq!(got, want, "source row {at}, {key} < {bound:?}, selection {i}");
+            }
+            assert_eq!(cursor.1, addresses, "{key} < {bound:?}, selection {i}");
             if i == 0 { kept.push(cursor.0.len()) }
         }
     }
@@ -121,7 +149,7 @@ pub fn lists(plan: Arc<Plan>, bytes: impl AsRef<[u8]>, session: &VortexSession, 
         let whole = Emit::Project(pack([("items", col(name))], NonNullable).bind(dtype).unwrap());
         [whole, Emit::unnest(expand.clone()), Emit::unnest(expand.with_element_filter(is_not_null(root()).bind(&element).unwrap()))].map(|emit| {
             let query = Query { rows: None, filter: None, emit, ordered: true, wanted: Wanted::All };
-            execute(Engine::Cursor, plan.clone(), &files, session, query, 1)
+            execute(plan.clone(), &files, session, query, 1)
         })
     };
     for (i, (rows, places)) in cursor.into_iter().enumerate() {

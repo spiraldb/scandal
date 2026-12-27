@@ -1,4 +1,4 @@
-//! The cursor against the first engine, on Vortex files.
+//! The cursor against the source batch, on Vortex files.
 
 #[allow(dead_code)]
 #[path = "../../scandal-next-parquet/tests/common/mod.rs"]
@@ -68,10 +68,9 @@ fn write(rng: &mut Rng, batch: &RecordBatch, session: &VortexSession) -> VortexR
 }
 
 #[test]
-fn a_filter_and_a_projection_return_the_rows_of_the_present_engine() {
+fn a_filter_and_a_projection_match_the_source_batch() {
     let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
     let session = session();
-    let mut baseline = on_seam::Present::default();
     let (mut total, mut queries, mut selected) = (Counts::default(), 0, 0);
     let types: Vec<_> = types().into_iter().filter(|dtype| !matches!(dtype, DataType::FixedSizeBinary(_))).collect();
     for seed in env("SCANDAL_SEED", 0)..env("SCANDAL_SEED", 0) + env("SCANDAL_CASE_COUNT", 40) {
@@ -91,23 +90,22 @@ fn a_filter_and_a_projection_return_the_rows_of_the_present_engine() {
             if projection.is_empty() { projection.push(0); }
             let context = format!("seed {seed}, filter {filter:?}, projection {projection:?}\n{:?}", batch.schema());
             let want = expected(&batch, filter.as_ref(), &projection, &session);
-            let (present,got,counts) = on_seam::compare(&mut baseline,seed,&mut rng,open,&file,
+            let (got,counts) = on_seam::scan(&mut rng,open,&file,
                 filter.as_ref(),&projection,&session).unwrap_or_else(|e| panic!("{e}\n{context}"));
-            let (present, got) = (concat(present, &want, &session), concat(got, &want, &session));
-            assert_eq!(got.len(), present.len(), "{context}");
-            assert!(same_rows(&got, &present) && same_rows(&got, &want), "{context}");
+            let got = concat(got, &want, &session);
+            assert!(same_rows(&got, &want), "{context}");
             total += counts;
             (queries, selected) = (queries + 1, selected + usize::from(want.len() > 0 && want.len() < rows));
         }
     }
-    println!("{queries} queries, {selected} selective: {total:?} {baseline:?}");
+    println!("{queries} queries, {selected} selective: {total:?}");
 }
 
 #[path = "../../scandal-next/tests/support/shares.rs"]
 mod shares;
 
 #[test]
-fn shares_match_the_first_engine() {
+fn shares_match_source() {
     use arrow_array::{ArrayRef, Float64Array, Int64Array, StringArray};
     let session = session();
     let batch = RecordBatch::try_from_iter([
@@ -118,6 +116,7 @@ fn shares_match_the_first_engine() {
     for seed in 0..6 {
         let file = write(&mut Rng(seed), &batch, &session).unwrap();
         let plan = common::resolve(&open(0, file.len() as u64, &session), &file, &mut Rng(0), &session).unwrap();
-        shares::check(|| Arc::clone(&plan), &shares::file(&file), &session, "k", &[0, 1, 2]);
+        shares::check(|| Arc::clone(&plan), &shares::file(&file), &session, "k", &[0, 1, 2],
+        shares::triples());
     }
 }

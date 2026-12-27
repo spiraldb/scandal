@@ -1,4 +1,4 @@
-//! The same queries on both engines, through nothing but what a host has: `Scan::open`, workers
+//! The cursor through nothing but what a host has: `Scan::open`, workers
 //! that step, reads by number and one callback.
 
 use std::sync::{Condvar, Mutex};
@@ -45,7 +45,7 @@ impl Case {
         Self { plan, filter: None, rows: None, projection: vec![0, 1, 2], ordered: true, limit: None, seats: 1, workers: 1 }
     }
 
-    fn open(&self, engine: Engine, bell: &Arc<Bell>) -> Scan {
+    fn open(&self, bell: &Arc<Bell>) -> Scan {
         let plan = (self.plan)();
         let projection = self.projection.iter().map(|field| FieldOrdinal(*field).into()).collect();
         let query = Query {
@@ -57,7 +57,7 @@ impl Case {
         };
         let bell = Arc::clone(bell);
         let config = Config {
-            engine,
+            engine: Engine::Cursor,
             workers: self.seats,
             reads: 4,
             // Object `field` holds column `field`.
@@ -70,12 +70,12 @@ impl Case {
 
     /// The rows in the order of the batches, the positions that the batches say, and the counters.
     /// Each worker is a thread that starts the reads it is handed and waits when it is idle.
-    fn run(&self, engine: Engine) -> VortexResult<(Vec<Vec<i64>>, Vec<u64>, Stats)> {
+    fn run(&self) -> VortexResult<(Vec<Vec<i64>>, Vec<u64>, Stats)> {
         let bell = Arc::new(Bell::default());
-        let scan = self.open(engine, &bell);
+        let scan = self.open(&bell);
         let batches = Mutex::new(vec![]);
         let ends: Vec<VortexResult<()>> = thread::scope(|scope| {
-            let workers: Vec<_> = (0..if engine == Engine::Cursor { self.workers.min(self.seats) } else { self.workers }).map(|_| {
+            let workers: Vec<_> = (0..self.workers.min(self.seats)).map(|_| {
                 let (mut worker, bell, batches) = (scan.worker(), &bell, &batches);
                 scope.spawn(move || loop {
                     let seen = bell.count();
@@ -102,21 +102,19 @@ impl Case {
         Ok((rows, positions, scan.stats()))
     }
 
-    /// Both engines give `expected`, in order if the case is ordered, and say which rows they are.
+    /// Check `expected`, in order if the case is ordered, and say which rows they are.
     #[track_caller]
     fn check(&self, expected: Vec<Vec<i64>>, at: Vec<u64>) {
-        for engine in [Engine::Present, Engine::Cursor] {
-            let (mut rows, mut positions, stats) = self.run(engine).unwrap();
-            if !self.ordered {
-                rows.sort();
-                positions.sort();
-            }
-            let mut expected = expected.clone();
-            if !self.ordered { expected.sort() }
-            assert!(rows == expected, "{engine:?}: {} rows and not the {} expected", rows.len(), expected.len());
-            assert_eq!(positions, at, "{engine:?}");
-            assert!(expected.is_empty() || stats.reads > 0 && stats.bytes_read > 0, "{engine:?}: {stats:?}");
+        let (mut rows, mut positions, stats) = self.run().unwrap();
+        if !self.ordered {
+            rows.sort();
+            positions.sort();
         }
+        let mut expected = expected;
+        if !self.ordered { expected.sort() }
+        assert!(rows == expected, "{} rows and not the {} expected", rows.len(), expected.len());
+        assert_eq!(positions, at);
+        assert!(expected.is_empty() || stats.reads > 0 && stats.bytes_read > 0, "{stats:?}");
     }
 }
 
@@ -124,7 +122,7 @@ fn two_groups() -> Plan { concat(vec![flat(0, 700, [100, 30, 7], false), flat(70
 fn many_pages() -> Plan { concat((0..20).map(|group| flat(group * 2000, 2000, [500, 128, 250], true)).collect()) }
 
 #[test]
-fn both_engines_filter_and_project_for_any_number_of_workers() {
+fn cursor_filters_and_projects_for_any_number_of_workers() {
     let filter = and(gte(col("a"), 100), and(lt(col("b"), 3), lt(col("a"), 903)));
     let keep = |row: u64| (100..903).contains(&row) && row % 10 < 3;
     for (seats, workers) in [(1, 1), (3, 3), (1, 3), (4, 2)] {
@@ -140,7 +138,7 @@ fn both_engines_filter_and_project_for_any_number_of_workers() {
 }
 
 #[test]
-fn both_engines_stop_at_a_limit_and_read_the_rows_they_are_given() {
+fn cursor_stops_at_a_limit_and_reads_the_given_rows() {
     let case = Case { limit: Some(250), filter: Some(lt(col("b"), 5)), seats: 2, workers: 2, ..Case::new(many_pages) };
     let keep = |row: u64| row % 10 < 5;
     case.check(expect(40_000, &[0, 1, 2], keep).into_iter().take(250).collect(), (0..40_000).filter(|row| keep(*row)).take(250).collect());
@@ -150,7 +148,7 @@ fn both_engines_stop_at_a_limit_and_read_the_rows_they_are_given() {
 }
 
 #[test]
-fn both_engines_end_a_scan_that_has_nothing_to_emit() {
+fn cursor_ends_a_scan_that_has_nothing_to_emit() {
     let nothing = |case: Case| case.check(vec![], vec![]);
     nothing(Case { filter: Some(lt(col("a"), 0)), ..Case::new(two_groups) });
     nothing(Case { filter: Some(and(lt(col("b"), 1), gte(col("b"), 9))), seats: 3, workers: 3, ordered: false, ..Case::new(many_pages) });
@@ -177,21 +175,20 @@ fn until_error(scan: &Scan, fail: impl Fn(Read) -> Option<Read>) -> VortexError 
 }
 
 #[test]
-fn both_engines_fail_for_every_worker_when_the_host_fails() {
+fn cursor_fails_for_every_worker_when_the_host_fails() {
     let (case, bell) = (Case { seats: 2, ..Case::new(two_groups) }, Arc::new(Bell::default()));
-    for engine in [Engine::Present, Engine::Cursor] {
-        let error = until_error(&case.open(engine, &bell), |read| { read.complete(now(),Err(vortex_err!("bad read"))); None });
-        assert!(error.to_string().contains("bad read"), "{error}");
-        let scan = case.open(engine, &bell);
-        let mut worker = scan.worker();
-        scan.cancel(vortex_err!("enough"));
-        assert!(worker.step(now, 2).is_err_and(|error| error.to_string().contains("enough")), "{engine:?}");
-    }
+    let error = until_error(&case.open(&bell), |read| { read.complete(now(),Err(vortex_err!("bad read"))); None });
+    assert!(error.to_string().contains("bad read"), "{error}");
+    let scan = case.open(&bell);
+    let mut worker = scan.worker();
+    scan.cancel(vortex_err!("enough"));
+    assert!(worker.step(now, 2).is_err_and(|error| error.to_string().contains("enough")));
 }
 
 /// A host that could not do its own part with the last batch.
-fn cancel_after_the_last_batch(engine: Engine) {
-    let scan = Case { limit: Some(1), projection: vec![0], ..Case::new(two_groups) }.open(engine, &Arc::default());
+#[test]
+fn the_cursor_fails_when_cancelled_after_its_last_batch() {
+    let scan = Case { limit: Some(1), projection: vec![0], ..Case::new(two_groups) }.open(&Arc::default());
     let mut worker = scan.worker();
     let last = (0..1000).find_map(|_| match worker.step(now, 2).unwrap() {
         Progress::Reads(reads) => { reads.into_iter().for_each(|read| serve(read, now())); None }
@@ -204,21 +201,12 @@ fn cancel_after_the_last_batch(engine: Engine) {
 }
 
 #[test]
-fn the_first_engine_fails_when_cancelled_after_its_last_batch() { cancel_after_the_last_batch(Engine::Present) }
-#[test]
-fn the_cursor_fails_when_cancelled_after_its_last_batch() { cancel_after_the_last_batch(Engine::Cursor) }
-
-fn a_worker_outlives_its_scan(engine: Engine) {
-    let scan = Case::new(two_groups).open(engine, &Arc::default());
+fn a_worker_of_the_cursor_fails_without_its_scan() {
+    let scan = Case::new(two_groups).open(&Arc::default());
     let mut worker = scan.worker();
     drop(scan);
     assert!((0..1000).any(|_| worker.step(now, 0).is_err()));
 }
-
-#[test]
-fn a_worker_of_the_first_engine_fails_without_its_scan() { a_worker_outlives_its_scan(Engine::Present) }
-#[test]
-fn a_worker_of_the_cursor_fails_without_its_scan() { a_worker_outlives_its_scan(Engine::Cursor) }
 
 #[test]
 fn a_read_of_an_object_that_the_host_did_not_name_fails_on_the_cursor() {
@@ -233,7 +221,7 @@ fn a_read_of_an_object_that_the_host_did_not_name_fails_on_the_cursor() {
 
 #[test]
 fn cancellation_after_done_leaves_every_seat_done() {
-    let scan = Case { seats: 2, ..Case::new(two_groups) }.open(Engine::Cursor, &Arc::default());
+    let scan = Case { seats: 2, ..Case::new(two_groups) }.open(&Arc::default());
     let mut worker = scan.worker();
     while !matches!(worker.step(now, 0).unwrap(), Progress::Done) { while let Some(read) = scan.next_read(now()) { serve(read,now()) } }
     scan.cancel(vortex_err!("late"));

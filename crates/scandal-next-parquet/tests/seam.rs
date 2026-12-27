@@ -1,4 +1,4 @@
-//! The cursor against the first engine, on Parquet files.
+//! The cursor against the source batch, on Parquet files.
 
 #[allow(dead_code)]
 mod common;
@@ -44,10 +44,9 @@ fn write(rng: &mut Rng, batch: &RecordBatch) -> Bytes {
 }
 
 #[test]
-fn a_filter_and_a_projection_return_the_rows_of_the_present_engine() {
+fn a_filter_and_a_projection_match_the_source_batch() {
     let env = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
     let session = scandal::session::new_scan_session();
-    let mut baseline = on_seam::Present::default();
     let (mut total, mut queries, mut selected) = (Counts::default(), 0, 0);
     let types: Vec<_> = types().into_iter().filter(|dtype| !matches!(dtype, DataType::FixedSizeBinary(_))).collect();
     for seed in env("SCANDAL_SEED", 0)..env("SCANDAL_SEED", 0) + env("SCANDAL_CASE_COUNT", 40) {
@@ -67,16 +66,15 @@ fn a_filter_and_a_projection_return_the_rows_of_the_present_engine() {
             if projection.is_empty() { projection.push(0); }
             let context = format!("seed {seed}, filter {filter:?}, projection {projection:?}\n{:?}", batch.schema());
             let want = expected(&batch, filter.as_ref(), &projection, &session);
-            let (present,got,counts) = on_seam::compare(&mut baseline,seed,&mut rng,open,&file,
+            let (got,counts) = on_seam::scan(&mut rng,open,&file,
                 filter.as_ref(),&projection,&session).unwrap_or_else(|e| panic!("{e}\n{context}"));
-            let (present, got) = (concat(present, &want, &session), concat(got, &want, &session));
-            assert_eq!(got.len(), present.len(), "{context}");
-            assert!(same_rows(&got, &present) && same_rows(&got, &want), "{context}");
+            let got = concat(got, &want, &session);
+            assert!(same_rows(&got, &want), "{context}");
             total += counts;
             (queries, selected) = (queries + 1, selected + usize::from(want.len() > 0 && want.len() < rows));
         }
     }
-    println!("{queries} queries, {selected} selective: {total:?} {baseline:?}");
+    println!("{queries} queries, {selected} selective: {total:?}");
 }
 
 /// Re-encode one batch so that the test needs no particular page layout on disk.
@@ -117,7 +115,6 @@ fn clustered_hits() {
         let offset = urls.offset_index_range().unwrap();
         assert_eq!(offset.end <= file.len() as u64 - (64 << 10), cold);
         let index = decode_offset_index(&file[offset.start as usize..offset.end as usize]).unwrap();
-        let mut baseline = on_seam::Present::default();
         let (start, len) = urls.byte_range();
         let first = &index.page_locations()[0];
         let page = first.offset as u64..first.offset as u64 + first.compressed_page_size as u64;
@@ -125,18 +122,15 @@ fn clustered_hits() {
         let suffix = file.len() as u64 - (64 << 10)..file.len() as u64;
         let data = RowSet::from_range(start..start + len);
         let expected = RowSet::from_ranges(vec![page, suffix]).intersect(&data);
-        let (present, got, counts) = on_seam::compare_reads(&mut baseline, 0, &mut Rng(1), open, &file,
-            Some(&filter), &[1], &session, |present, serial| {
-                for reads in [present, serial] {
-                    let fetched = RowSet::from_ranges(reads.to_vec());
-                    assert_eq!(fetched.len(), reads.iter().map(|r| r.end - r.start).sum::<u64>());
-                    assert_eq!(fetched.intersect(&data), expected);
-                    assert!(RowSet::from_range(offset.clone()).difference(&fetched).is_empty());
-                }
-            }).unwrap();
-        assert!(same_rows(&concat(present, &want, &session), &want));
+        let mut reads = vec![];
+        let (got, counts) = on_seam::measured(&mut reads, None, &mut Rng(1), open, &file,
+            Some(&filter), &[1], &session).unwrap();
+        let fetched = RowSet::from_ranges(reads.clone());
+        assert_eq!(fetched.len(), reads.iter().map(|r| r.end - r.start).sum::<u64>());
+        assert_eq!(fetched.intersect(&data), expected);
+        assert!(RowSet::from_range(offset.clone()).difference(&fetched).is_empty());
         assert!(same_rows(&concat(got, &want, &session), &want));
-        println!("cold={cold} rows={} URL={} fetched={} pages={} first={} index={offset:?} {counts:?} {baseline:?}",
+        println!("cold={cold} rows={} URL={} fetched={} pages={} first={} index={offset:?} {counts:?}",
             want.len(), urls.compressed_size(), expected.len(), index.page_locations().len(), first.compressed_page_size);
     }
 }

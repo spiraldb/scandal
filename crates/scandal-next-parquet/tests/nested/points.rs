@@ -70,7 +70,7 @@ fn point_pages() {
                 let plan = crate::common::resolve(&cell, &file, &mut rng, &session).unwrap();
                 let query = Query { rows:None, filter:Some(predicate.clone().bind(plan.dtype()).unwrap()),
                     emit:Path::project(plan.dtype(),vec![FieldOrdinal(1).into()]).unwrap(), ordered:true, wanted:Wanted::All };
-                let mut config = Config::new(session.clone());
+                let mut config = Config { engine: scandal_next::scan::Engine::Cursor, objects: (0..1u8).map(|i| scandal_next::plan::Object { name: vec![i], revision: vec![] }).collect(), ..Config::new(session.clone()) };
                 config.link.latency_ns = 0;
                 let scan = Scan::open(plan,query,config).unwrap();
                 let mut exact = vec![];

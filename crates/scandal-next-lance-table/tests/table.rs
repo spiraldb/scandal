@@ -71,7 +71,7 @@ fn scan(root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, 
     let named = by_name(root, Arc::clone(&table.plan), query()?, project.len(), &session);
     let query = query()?;
     let config = Config {
-        memory: 1 << 20, link: LinkEstimate::OBJECT_STORE, ..Config::new(session.clone())
+        memory: 1 << 20, link: LinkEstimate::OBJECT_STORE, engine: scandal_next::scan::Engine::Cursor, ..Config::new(session.clone())
     };
     let scan = Scan::open(table.plan, query, config)?;
     let mut worker = scan.worker();
@@ -365,7 +365,7 @@ async fn exact_renamed_column_after_deletes() -> Result<()> {
 mod shares;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shares_match_the_first_engine() -> Result<()> {
+async fn shares_match_source() -> Result<()> {
     let session = new_scan_session();
     for modulus in [2, 101] {
         let tmp = tempfile::tempdir()?;
@@ -377,7 +377,11 @@ async fn shares_match_the_first_engine() -> Result<()> {
         let (table, paths) = listing(&root, &manifest, &session)?;
         let files = paths.iter().map(|path| Ok((scandal_next::plan::Object { name: path.clone().into_bytes(), revision: vec![] }, fs::read(root.join(path))?)))
             .collect::<Result<Vec<_>>>()?;
-        shares::check(|| Arc::clone(&table.plan), &files, &session, "key_id", &[0, 1, 2]);
+        shares::check(|| Arc::clone(&table.plan), &files, &session, "key_id", &[0, 1, 2],
+        keys.iter().enumerate().filter(|(_,k)| **k % modulus != 0).map(|(i,&k)| {
+            let at = (i / 3000) as u64 * scandal_next::plan::Directory::STRIDE + (i % 3000) as u64;
+            (at, vec![k.into(),(k+7).into(),(i >= 3000).then_some(k*3).into()])
+        }));
     }
     Ok(())
 }

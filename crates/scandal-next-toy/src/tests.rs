@@ -41,7 +41,7 @@ fn scan_file(data: &[Vec<u8>; 2], plan: Plan, emit: Emit, filter: Option<Express
     let filter = filter.map(|e| e.bind(plan.dtype())).transpose()?;
     let query = Query { rows: None, filter, emit, ordered: true, wanted };
     let session = VortexSession::empty();
-    let scan = Scan::open(Arc::new(plan), query, Config::new(session.clone()))?;
+    let scan = Scan::open(Arc::new(plan), query, Config { engine: scandal_next::scan::Engine::Cursor, objects: (0..2u8).map(|i| scandal_next::plan::Object { name: vec![i], revision: vec![] }).collect(), ..Config::new(session.clone()) })?;
     let mut ctx = ExecutionCtx::new(session);
     let mut output = vec![];
     loop {
@@ -215,11 +215,12 @@ fn footer_larger_than_initial_suffix() -> VortexResult<()> {
 mod shares;
 
 #[test]
-fn shares_match_the_first_engine() -> VortexResult<()> {
+fn shares_match_source() -> VortexResult<()> {
     let data = write(&rows(), true, &[]);
     let names = [0, 1].map(|i: u8| scandal_next::plan::Object { name: vec![i], revision: vec![] });
     let files: Vec<_> = names.into_iter().zip(&data).collect();
     let key = schema().as_struct_fields().names()[0].to_string();
-    shares::check(|| Arc::new(file(data[0].len() as u64).unwrap()), &files, &scandal::session::new_scan_session(), &key, &[0, 1]);
+    shares::check(|| Arc::new(file(data[0].len() as u64).unwrap()), &files, &scandal::session::new_scan_session(), &key, &[0, 1],
+        rows().into_iter().enumerate().map(|(i,(id,label))| (i as u64, vec![id.into(),label.into()])));
     Ok(())
 }

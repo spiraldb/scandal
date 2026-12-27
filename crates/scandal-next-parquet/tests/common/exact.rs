@@ -34,7 +34,7 @@ pub fn aggregate(open: Open, file: &Bytes, session: &VortexSession, name: &str, 
     }
     let filter = threshold.map(|v| gt_eq(col(name.to_owned()), lit(Scalar::from(v).cast(&dtype).unwrap())).bind(plan.dtype()).unwrap());
     let query = Query { rows: None, filter, emit: Emit::scalar_aggregate(requests), ordered: false, wanted: Wanted::All };
-    let scan = Scan::open(plan, query, Config::new(session.clone())).unwrap();
+    let scan = Scan::open(plan, query, Config { engine: scandal_next::scan::Engine::Cursor, objects: (0..1u8).map(|i| scandal_next::plan::Object { name: vec![i], revision: vec![] }).collect(), ..Config::new(session.clone()) }).unwrap();
     let trace = std::env::var_os("EXACT_TRACE").is_some();
     let batches = drive(|span| if trace { eprintln!("{span:?}") }, &mut rng, &scan, std::slice::from_ref(file)).unwrap();
     let mut ctx = session.create_execution_ctx();

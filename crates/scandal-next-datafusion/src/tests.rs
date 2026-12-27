@@ -118,23 +118,21 @@ async fn equal_heap_keys_leave_the_tie_break_to_the_host() {
         path
     });
     let table = NextTable::open(paths).await.unwrap();
-    for engine in [Engine::Present,Engine::Cursor] {
-        let state = crate::register_rules(SessionStateBuilder::new().with_default_features());
-        let ctx = SessionContext::new_with_state(state.build());
-        ctx.register_table("t",Arc::new(table.clone().with_engine(engine))).unwrap();
-        for order in ["k","k, id DESC"] {
-            let sql = format!("SELECT id FROM t ORDER BY {order} LIMIT 5");
-            let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
-            let mut ids:Vec<_> = batches.iter().flat_map(|b|
-                b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied()).collect();
-            if order=="k" {
-                ids.sort_unstable();
-                ids.dedup();
-                assert_eq!(ids.len(),5);
-                assert!(ids.iter().all(|id|id%8>=4));
-            } else {
-                assert_eq!(ids,[23,22,21,20,15]);
-            }
+    let state = crate::register_rules(SessionStateBuilder::new().with_default_features());
+    let ctx = SessionContext::new_with_state(state.build());
+    ctx.register_table("t",Arc::new(table.with_engine(Engine::Cursor))).unwrap();
+    for order in ["k","k, id DESC"] {
+        let sql = format!("SELECT id FROM t ORDER BY {order} LIMIT 5");
+        let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        let mut ids:Vec<_> = batches.iter().flat_map(|b|
+            b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied()).collect();
+        if order=="k" {
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(),5);
+            assert!(ids.iter().all(|id|id%8>=4));
+        } else {
+            assert_eq!(ids,[23,22,21,20,15]);
         }
     }
 }
