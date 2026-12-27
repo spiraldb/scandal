@@ -8,7 +8,8 @@ use vortex_error::{VortexResult, vortex_err};
 use crate::plan::{Cell, Span, Step};
 use crate::scan::Memory;
 use crate::values::Store;
-use scandal_next_core::Estimate;
+use futures::FutureExt;
+use scandal_next_core::{Estimate, Link};
 use crate::seam::{Load, Object, load};
 
 fn part(object: u32, offset: u64, len: u32) -> Span {
@@ -194,6 +195,26 @@ fn dropping_a_bind_read_returns_it_to_its_load() -> VortexResult<()> {
     assert_eq!(retry.span(), part(0, 1, 1));
     retry.complete(0, Ok(vec![42].into()));
     assert_eq!(*bind.step()?.unwrap(), 42);
+    Ok(())
+}
+
+#[test]
+fn a_supplied_suffix_pays_memory_but_only_the_original_trip() -> VortexResult<()> {
+    let suffix = part(0, 8, 2);
+    let root = Cell::read(suffix, |b| Ok(Step::Ready(b.clone(), 2)));
+    let bank = Memory::new(1);
+    let link = Arc::new(Link::new(Estimate::OBJECT_STORE));
+    link.land(2, 1, 30_000_001);
+    let mut load = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), || {})
+        .with_link(None, link.clone(), || panic!("unexpected trip"), Default::default());
+    load.supply(suffix, vec![3, 4].into(), futures::future::pending)
+        .now_or_never().unwrap();
+    let view = load.run(|_| unreachable!(), || unreachable!())?;
+    assert_eq!(view.as_slice(), &[3, 4]);
+    assert_eq!(link.mean_ns(), 30_000_000);
+    assert_eq!(bank.drawn(), 2);
+    drop(view);
+    assert_eq!(bank.drawn(), 0);
     Ok(())
 }
 

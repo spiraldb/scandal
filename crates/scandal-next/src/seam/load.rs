@@ -186,13 +186,36 @@ impl<T: Send + Sync + 'static> Load<T> {
         }
     }
 
-    pub fn with_store(mut self, store: Option<Arc<crate::values::Store>>,
+    pub fn with_store(self, store: Option<Arc<crate::values::Store>>,
         link: scandal_next_core::Estimate, clock: fn() -> u64, pinned: crate::files::Pins) -> Self {
+        self.with_link(store, Arc::new(scandal_next_core::Link::new(link)), clock, pinned)
+    }
+
+    /// Keep the observations from discovery available to the host.
+    pub fn with_link(mut self, store: Option<Arc<crate::values::Store>>,
+        link: Arc<scandal_next_core::Link>, clock: fn() -> u64, pinned: crate::files::Pins) -> Self {
         self.scope.store = store;
-        self.scope.link = Some(Arc::new(scandal_next_core::Link::new(link)));
+        self.scope.link = Some(link);
         self.scope.clock = clock;
         if !pinned.is_empty() { self.scope.names = crate::scan::Sources::Pinned(pinned); }
         self
+    }
+
+    /// Bytes already fetched to identify the object. Keep the original
+    /// transfer sample instead of timing a second, in-memory delivery.
+    pub async fn supply<W: Future<Output = ()>>(
+        &mut self, span: Span, bytes: ByteBuffer, mut wait: impl FnMut() -> W,
+    ) {
+        let credit = loop {
+            match self.bank.take(bytes.len(), true, &self.wake) {
+                Ok(credit) => break credit,
+                Err(waiter) => {
+                    waiter.park();
+                    wait().await;
+                }
+            }
+        };
+        self.io.lock().completed.push((span, Ok(paid(bytes, credit))));
     }
 
     /// Parses what has landed. Without a value there is a read to ask for or one to wait for.

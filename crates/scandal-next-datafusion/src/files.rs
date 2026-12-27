@@ -19,6 +19,7 @@ use datafusion::datasource::listing::ListingTableUrl;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
 use scandal::host::LocalFileDriver;
 use scandal_next::files::{FileOps, Reader};
+use scandal_next::link::Link;
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::{LinkEstimate, Memory};
 use scandal_next::values::Store;
@@ -243,7 +244,7 @@ impl FileOps for Local {
     }
 }
 
-pub struct Files(pub(crate) scandal_next::files::Files<Location, Version>, pub(crate) Arc<Store>);
+pub struct Files(pub(crate) scandal_next::files::Files<Location, Version>, pub(crate) Arc<Store>, pub(crate) Arc<Link>);
 
 impl Files {
     pub(crate) fn len(&self) -> usize {
@@ -265,10 +266,15 @@ impl Files {
     }
 
     pub(crate) fn new(places: Vec<Location>, store: Arc<Store>) -> VortexResult<Arc<Self>> {
+        let link = if places.iter().all(|p| matches!(p, Location::Path(_))) {
+            LinkEstimate::LOCAL_DISK
+        } else {
+            LinkEstimate::OBJECT_STORE
+        };
         let files = Arc::new(Self(scandal_next::files::Files::new(places, |location| match location {
             Location::Path(path) => path.as_os_str().as_encoded_bytes().to_vec(),
             Location::Object(_, url) => url.to_string().into_bytes(),
-        }), store));
+        }), store, Arc::new(Link::new(link))));
         if files.len() == 0 { vortex_bail!("a table needs a file") }
         Ok(files)
     }
@@ -377,6 +383,7 @@ impl Files {
                 range: Some(GetRange::Suffix(Span::TRAILER_BYTES)),
                 ..Default::default()
             };
+            let started = crate::host::now();
             let result = store.get_opts(url.prefix(), options).await
                 .map_err(|e| vortex_err!("{url}: {e}"))?;
             let size = result.meta.size;
@@ -387,6 +394,7 @@ impl Files {
             self.0.pin(0, Version::Store(result.meta.clone()))?;
             self.0.issue(span);
             let bytes = result.bytes().await.map_err(|e| vortex_err!("{url}: {e}"))?;
+            self.2.land(span.len.into(), started, crate::host::now());
             Some((span, ByteBuffer::from(bytes).aligned(location.format()?.alignment())))
         } else {
             self.read(Span { object: 0, offset: 0, len: 0 }).await?;
@@ -398,17 +406,13 @@ impl Files {
         let load = Load::with_bank(&root, session, &self.0.objects, bank, move || {
             wake.notify_one()
         });
-        let link = if self.are_local() { LinkEstimate::LOCAL_DISK } else { LinkEstimate::OBJECT_STORE };
-        load.with_store(Some(Arc::clone(&self.1)), link, crate::host::now, Arc::clone(&self.0.pinned))
-            .run_async(|span| {
-                let trailer = &trailer;
-                async move {
-                    match trailer {
-                        Some((known, bytes)) if *known == span => Ok(bytes.clone()),
-                        _ => self.read(span).await,
-                    }
-                }
-            }, || progress.notified()).await.map(Arc::unwrap_or_clone)
+        let mut load = load.with_link(
+            Some(Arc::clone(&self.1)), Arc::clone(&self.2), crate::host::now, Arc::clone(&self.0.pinned),
+        );
+        if let Some((span, bytes)) = trailer {
+            load.supply(span, bytes, || progress.notified()).await;
+        }
+        load.run_async(|span| self.read(span), || progress.notified()).await.map(Arc::unwrap_or_clone)
     }
 
     /// Local files may change while they are open. A store says so itself with each read.
