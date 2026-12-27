@@ -69,13 +69,13 @@ impl<'a, W> Arrived<'a, W> {
         self.held.borrow_mut().extend(plan.held().iter().cloned())
     }
 
-    fn inputs(&self, scope: &Scope<W>, needs: &[Need], args: &mut Vec<Input>, shared: bool, cost: &mut (usize, f64)) -> VortexResult<bool> {
+    fn inputs(&self, scope: &Scope<W>, needs: &[Need], args: &mut Vec<Input>, mut cost: Option<&mut (usize, f64, u64)>) -> VortexResult<bool> {
         let mut all = true;
         for need in needs {
             let input = match need {
                 Need::Bytes(span) => {
                     let mut addr = scope.bind(*span);
-                    addr.shared = shared;
+                    addr.shared = cost.is_some();
                     (self.read)(&addr)
                         .transpose()?
                         .or_else(|| scope.lend(&addr))
@@ -93,7 +93,10 @@ impl<'a, W> Arrived<'a, W> {
                         .or_else(|| scope.extend(&addr, self.read))
                         .transpose()?
                         .map(|b| {
-                            if shared && b.1 > 0. { cost.0 += b.0.len(); cost.1 += b.1; }
+                            if b.1 > 0. && let Some(work) = cost.as_deref_mut() {
+                                work.0 += b.0.len();
+                                work.1 += b.1;
+                            }
                             b.input()
                         })
                         .or_else(|| {
@@ -101,7 +104,7 @@ impl<'a, W> Arrived<'a, W> {
                             None
                         })
                 }
-                Need::Value(cell) => self.resolve(scope, cell)?.map(Input::Value),
+                Need::Value(cell) => self.resolve(scope, cell, cost.as_deref_mut())?.map(Input::Value),
             };
             all &= input.is_some();
             args.extend(input);
@@ -116,7 +119,7 @@ impl<'a, W> Arrived<'a, W> {
         parse: impl Fn(&Inputs) -> VortexResult<Step<plan::Value>>,
     ) -> VortexResult<Option<plan::Value>> {
         let (mut args, mut more) = (vec![], needs.to_vec());
-        while self.inputs(scope, &more, &mut args, false, &mut (0, 0.))? {
+        while self.inputs(scope, &more, &mut args, None)? {
             match parse(&Inputs(&args))? {
                 Step::Ready(value, weight) => {
                     if let Some(bill) = self.storage && weight != 0 {
@@ -141,10 +144,11 @@ impl<'a, W> Arrived<'a, W> {
     }
 
     pub fn value(&self, cell: &Arc<dyn AnyCell>) -> VortexResult<Option<plan::Value>> {
-        self.resolve(self.scope, cell)
+        self.resolve(self.scope, cell, None)
     }
 
-    fn resolve(&self, scope: &Scope<W>, cell: &Arc<dyn AnyCell>) -> VortexResult<Option<plan::Value>> {
+    fn resolve(&self, scope: &Scope<W>, cell: &Arc<dyn AnyCell>,
+        parent: Option<&mut (usize, f64, u64)>) -> VortexResult<Option<plan::Value>> {
         if let Some(value) = cell.ready() {
             return Ok(Some(value));
         }
@@ -173,7 +177,10 @@ impl<'a, W> Arrived<'a, W> {
             let mut args = vec![];
             let cache = owner.store.as_ref().zip(owner.key(cell));
             let mut needs = cell.inputs().to_vec();
-            let (mut cost, mut cpu) = ((0, 0.), 0u64);
+            // Attribute direct input work to the nearest cacheable
+            // ancestor. Independently keyed dependencies price themselves.
+            let mut own = (0, 0., 0u64);
+            let mut cost = if cell.recipe().is_some() { Some(&mut own) } else { parent };
             loop {
                 let hit = || -> VortexResult<Option<plan::Value>> {
                     if let Some((value, _)) = shared.1.get() { return Ok(Some(value.clone())) }
@@ -184,12 +191,12 @@ impl<'a, W> Arrived<'a, W> {
                     Ok(None)
                 };
                 if let Some(value) = hit()? { return Ok(Some(value)) }
-                if !self.inputs(owner, &needs, &mut args, cell.recipe().is_some(), &mut cost)? { break }
+                if !self.inputs(owner, &needs, &mut args, cost.as_deref_mut())? { break }
                 if let Some(value) = hit()? { return Ok(Some(value)) }
                 let mut made = None;
-                let start = cache.as_ref().map(|_| (owner.clock)());
+                let start = cost.as_ref().map(|_| (owner.clock)());
                 self.parsing.set(needs.iter().find_map(|n| match n {
-                    Need::Bytes(s) => Some(s.object), _ => None,
+                    Need::Bytes(s) => Some(s.object), Need::Value(child) => child.recipe().map(|r| r.object),
                 }));
                 let value = shared.1.try_make(|| {
                     match cell.parse_in(&Inputs(&args), Some(self.ctx.session()))? {
@@ -207,8 +214,8 @@ impl<'a, W> Arrived<'a, W> {
                         }
                     }
                 })?;
-                if let Some(start) = start {
-                    cpu = cpu.saturating_add((owner.clock)().saturating_sub(start));
+                if let (Some(start), Some(work)) = (start, cost.as_deref_mut()) {
+                    work.2 = work.2.saturating_add((owner.clock)().saturating_sub(start));
                 }
                 if let Some((value, charge)) = value {
                     // Billing may enter gather. Neither the slot nor the store
@@ -216,7 +223,7 @@ impl<'a, W> Arrived<'a, W> {
                     if let Some(weight) = made {
                         if let Some(bill) = self.storage { let _ = charge.set(bill(weight)?); }
                         if let Some((store, key)) = cache && let Some(link) = &owner.link {
-                            let remake = link.estimate().cost_ns(cost.0 as f64, cost.1, 0, cpu as f64);
+                            let remake = link.estimate().cost_ns(own.0 as f64, own.1, 0, own.2 as f64);
                             store.insert(key, value.clone(), weight, remake);
                         }
                     }

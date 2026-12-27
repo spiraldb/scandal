@@ -79,7 +79,6 @@ impl Host {
         let mut config = Config {
             notify,
             workers,
-            objects: files.0.objects.clone(),
             store: Some(files.1.clone()), pinned: files.0.pinned.clone(), clock: now,
             ..Config::new(session.clone())
         };

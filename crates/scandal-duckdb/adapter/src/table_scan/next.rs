@@ -418,7 +418,6 @@ impl Host {
                 config.reads = threads + if trial { config.workers } else { 0 };
             }
         }
-        config.objects = file.files.list.objects.clone();
         let bells = Arc::new(Bells::new(config.workers.max(1)));
         let (all, one) = (Arc::clone(&bells), Arc::clone(&bells));
         config.notify = Arc::new(move || {

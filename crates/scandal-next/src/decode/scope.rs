@@ -190,7 +190,11 @@ impl<W> Scope<W> {
         Address {
             shared: false, record: false,
             span,
-            source: if span.len == 0 { self.names.original(span.object) } else { self.names.source(span.object) },
+            // Discovery opens a handle for this ordinal, even for the
+            // same path twice. Only subsequent byte ranges use its pin.
+            source: if span.len == 0 && !self.names.pinned.is_empty() {
+                Source::Number(span.object)
+            } else { self.names.source(span.object) },
         }
     }
 

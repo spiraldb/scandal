@@ -25,8 +25,8 @@ impl<L, V: Eq> Files<L, V> {
     pub fn new(locations: Vec<L>, name: impl Fn(&L) -> Vec<u8>) -> Self {
         Self {
             pinned: locations.iter().map(|_| Default::default()).collect(),
-            objects: locations.iter().enumerate().map(|(i, l)| Object {
-                name: name(l), revision: i.to_le_bytes().to_vec(),
+            objects: locations.iter().map(|l| Object {
+                name: name(l), revision: vec![],
             }).collect(),
             bind: Arc::new(()),
             versions: locations.iter().map(|_| OnceBox::new()).collect(),
