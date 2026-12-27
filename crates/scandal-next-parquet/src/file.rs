@@ -312,9 +312,6 @@ fn column_chunk(
         (Err(_), Some(refine)) => Plan::unopened(chunk.rows, chunk.output.clone(), refine),
         (whole, None) => whole?,
     })?;
-    if let Some(index) = &index {
-        plan = plan.holding(index);
-    }
     if chunk.dtype == chunk.output {
         if let Some(filter) = bloom(&chunk, FieldOrdinal(field)) {
             plan = plan.with_evidence(Evidence::Membership(Arc::new(move |path| {

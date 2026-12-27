@@ -170,6 +170,17 @@ impl<T: Send + Sync + 'static> Cell<T> {
         self
     }
 
+    /// A physical subrange of a pinned file, interpreted by C. Use
+    /// part to distinguish different interpretations of the same bytes.
+    pub fn keyed_range<C: 'static>(mut self, span: Span, part: usize) -> Self {
+        if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing") {
+            let mut recipe = crate::values::Recipe::file::<C, T>(span.object, span.len.into(), part);
+            recipe.offset = span.offset;
+            *key = Some(Box::new(recipe));
+        }
+        self
+    }
+
     /// Lazily convert statistics into the parsed file's own slot. The
     /// closure belongs to the bind, only its physical answer survives.
     pub fn derived(slot: Arc<std::sync::OnceLock<Arc<T>>>, make: impl Fn() -> VortexResult<T> + Send + Sync + 'static) -> Self {

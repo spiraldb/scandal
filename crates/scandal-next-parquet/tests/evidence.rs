@@ -74,6 +74,13 @@ fn ranges(
     latency: u64,
     expected: usize,
 ) -> Vec<Range<u64>> {
+    ranges_with(file, rows, key, latency, expected, None)
+}
+
+fn ranges_with(
+    file: &Bytes, rows: Option<RowSet>, key: Option<i64>, latency: u64,
+    expected: usize, store: Option<Arc<scandal_next::values::Store>>,
+) -> Vec<Range<u64>> {
     let session = scandal::session::new_scan_session();
     let mut rng = common::Rng(1);
     let plan = common::load(&mut rng, open, file, &session).unwrap();
@@ -92,6 +99,8 @@ fn ranges(
     };
     let mut config = Config::new(session);
     config.link.latency_ns = latency;
+    config.store = store;
+    config.objects = vec![scandal_next::plan::Object { name: vec![1], revision: vec![1] }];
     config.reads = 1;
     let scan = Scan::open(plan, query, config).unwrap();
     let mut reads = vec![];
@@ -263,4 +272,16 @@ fn projection_keeps_only_the_leading_sort_keys() {
             assert_eq!(key.nulls, Some(NullsOrder::Last));
         }
     }
+}
+
+#[test]
+fn second_sparse_scan_reads_only_the_selected_page() {
+    let (file, meta) = file(1, false);
+    let store = scandal_next::values::Store::new(1 << 20);
+    let run = || ranges_with(&file, Some(RowSet::from_range(50_001..50_002)), None,
+        100_000, 1, Some(store.clone()));
+    let cold = run();
+    assert_eq!(cold.len(), 2);
+    assert_eq!(cold[0], meta.row_group(0).column(0).offset_index_range().unwrap());
+    assert_eq!(run(), cold[1..]);
 }

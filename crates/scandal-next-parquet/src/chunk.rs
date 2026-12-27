@@ -67,6 +67,11 @@ pub(crate) struct Pages {
 }
 
 impl Chunk {
+    // The descriptor for this chunk is fixed by the same pinned footer.
+    pub(crate) fn ordinal(&self) -> usize {
+        self.group * self.footer.metadata.file_metadata().schema_descr().num_columns() + self.leaf
+    }
+
     pub fn try_new(
         footer: &Arc<Footer>,
         group: usize,
