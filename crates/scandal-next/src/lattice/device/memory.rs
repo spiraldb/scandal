@@ -2,16 +2,18 @@
 //! delivery and the operations on its path can borrow.
 use super::*;
 
-pub(in super::super) fn buffers(array:&ArrayRef) -> impl Iterator<Item=(usize,usize)> + '_ {
+pub(in super::super) fn buffers(array:&ArrayRef) -> impl Iterator<Item=(usize,usize,usize)> + '_ {
     array.depth_first_traversal().flat_map(|a|a.buffers())
-        .map(|b|(b.as_ptr() as usize,b.len()))
+        .map(|b|(b.as_ptr() as usize,b.len(),b.backing_capacity()))
 }
 
 impl Device {
     pub(in super::super) fn retry(&self) {
         let reads = self.blocked.swap(false,AcqRel);
         let parked = !self.retry.is_empty();
-        while let Some(gate) = self.retry.pop() { gate.landed() }
+        for _ in 0..self.retry.len() {
+            if let Some(gate) = self.retry.pop() { gate.landed() }
+        }
         if parked || reads { (self.notify)() }
         if reads {
             self.changed();
@@ -44,22 +46,29 @@ impl Device {
         if goal==Goal::Describe { return false }
         let end = mark.load(Acquire).max(at.saturating_add(1));
         let Some(file) = self.active[g].load_full() else { return false };
-        let decision = |k| (at..end).contains(&file.position(k));
+        // A projected page serves the head directly or supplies the
+        // advice holding one of its payloads. The end in the planning
+        // window is only an upper bound on which decisions those need.
+        let serves = |col:usize,page:&Page| file.users(page).any(|j| {
+            if file.position(j)==at { return true }
+            self.advice[col].is_some() && file.strip(j).deferred.lock().iter().any(|(c,run)|
+                run.clone().any(|p|file.users(&file.cols[*c].2[p]).any(|k|file.position(k)==at)))
+        });
+        let decision = |k| {
+            let pos = file.position(k);
+            if pos==at { return true }
+            if !(at..end).contains(&pos) { return false }
+            file.cols[..file.known.len()].iter().enumerate().any(|(col,c)|
+                covering(c,&file.strips[k].0).any(|p|serves(col,&c.2[p])))
+        };
         let (Goal::Open(col) | Goal::Field(col)) = goal else { return decision(i) };
         let page = &file.cols[col].2[i];
-        page.any_waiter(|&(test,k)| {
-            if test.is_some() { return decision(k) }
-            file.users(page).any(|j| {
-                if file.position(j)==at { return true }
-                // The strip settling a shared payload waits for its own advice
-                // first. Its other projections have no such claim.
-                self.advice[col].is_some() && file.strip(j).deferred.lock().iter().any(|(c,run)|
-                    run.clone().any(|p|file.users(&file.cols[*c].2[p]).any(|k|file.position(k)==at)))
-            })
-        })
+        page.any_waiter(|&(test,k)|if test.is_some() { decision(k) } else { serves(col,page) })
     }
 
     pub(super) fn decode(&self,op:Op,i:usize,bytes:usize,park:impl FnOnce()->Resume) -> Option<Charge> {
+        let mut credit = self.memory.empty(&self.wake);
+        if credit.extend(bytes) { return Some(credit) }
         let path = self.history.lock();
         self.memory.take(bytes,self.urgent(&path,op,i),&self.wake,||self.retry.push(park()))
     }

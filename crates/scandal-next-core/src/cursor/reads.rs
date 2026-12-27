@@ -7,12 +7,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, AcqRel};
 
 pub struct Resume<T=()> {
-    pub waiting:Option<(T,usize)>,
+    waiting:Option<(T,usize)>,
     from:u64,
     action:Option<Box<dyn FnOnce(bool)+Send>>,
 }
 
 impl<T> Resume<T> {
+    pub fn waiting(&self) -> Option<&(T,usize)> {
+        self.action.as_ref()?;
+        self.waiting.as_ref()
+    }
     pub fn landed(mut self) { if let Some(f) = self.action.take() { f(true) } }
 }
 

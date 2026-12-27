@@ -2,7 +2,7 @@
 //! neighbours joined, across all the columns of the last stretch, and one read is formed.
 use super::*;
 use scandal_next_core::seam::Buffer;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,btree_map::Entry};
 use std::sync::Weak;
 use scandal_next_core::cursor::Resume;
 
@@ -22,6 +22,8 @@ type Piece = Weak<Slot<Bytes,Resume<Op>>>;
 pub(super) fn fetch(d:&Device,from:u64,after:&scandal_next_core::cursor::Await<'_,Op,Seat,Engine>, wants:&mut Args, op:Option<Op>, i:usize, args:&Args) {
     if from>=d.until.load(Acquire) { return }
     after.after(op,i,from,args,wants);
+    // A new subscriber can promote an existing maker without adding a want.
+    if op.is_some() && d.blocked.load(Acquire) { d.promoted(); }
     // Rank may have passed while we joined an existing maker.
     let end = d.until.load(Acquire);
     if from>=end { for (_,slot) in args { slot.prune(end,true); } }
@@ -180,7 +182,7 @@ impl Device {
         if self.heap() || self.wants.bytes.load(Acquire)>=room as u64 {
             if let Some((key,_)) = queue.pending.iter().find(|(_,slots)|
                 slots.iter().any(|p|p.upgrade().is_some_and(|s|s.any_waiter(|u|
-                    u.waiting.is_some_and(|(op,i)|self.urgent(&path,op,i)))))) {
+                    u.waiting().is_some_and(|&(op,i)|self.urgent(&path,op,i)))))) {
                 seed = key;
                 required = true;
             } else if let Some((key,_)) = queue.pending.iter().find(|(k,v)|
@@ -188,22 +190,37 @@ impl Device {
                 seed = key;
             }
         }
-        let mut credit = self.memory.take(seed.span.len as usize,required,&self.wake,
-            ||self.blocked.store(true,Release))?;
+        let size = seed.span.len as usize;
+        let Some(mut credit) = self.memory.take(size,required,&self.wake,
+            ||self.blocked.store(true,Release)) else {
+            // Another scan spent what we saw between selection and issue.
+            // Re-select under pressure before sleeping on an ordinary miss.
+            if !required && size<=room { self.blocked.store(false,Release) }
+            return None
+        };
         drop(path);
+        let physical = seed==first;
         let seed = seed.clone();
         let mut run = seed.span.offset..seed.span.offset+u64::from(seed.span.len);
         let mut pieces = vec![];
         let (mut bytes,mut bridged) = (0,0);
-        while let Some((next,slots)) = queue.pending.range(&seed..).next() {
-            let span = next.span;
+        loop {
+            let next = if physical {
+                let Some(next) = queue.pending.first_entry() else { break };
+                next
+            } else {
+                let Some((key,_)) = queue.pending.range(&seed..).next() else { break };
+                let key = key.clone();
+                let Entry::Occupied(next) = queue.pending.entry(key) else { unreachable!() };
+                next
+            };
+            let span = next.key().span;
             let (from,to) = (span.offset,span.offset+u64::from(span.len));
-            let useful = slots.iter().any(|p|p.strong_count()!=0);
-            if useful && (next.source!=seed.source || to-run.start>u32::MAX as u64
+            let useful = next.get().iter().any(|p|p.strong_count()!=0);
+            if useful && (next.key().source!=seed.source || to-run.start>u32::MAX as u64
                 || from.saturating_sub(run.end)>gap.min(span.len.into())
                 || !credit.extend(to.saturating_sub(run.end) as usize)) { break }
-            let key = next.clone();
-            let (address,slots) = queue.pending.remove_entry(&key).unwrap();
+            let (address,slots) = next.remove_entry();
             bytes += slots.len() as u64*u64::from(span.len);
             if !useful { continue }
             bridged += from.saturating_sub(run.end);

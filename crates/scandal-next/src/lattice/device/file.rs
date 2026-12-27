@@ -263,7 +263,8 @@ impl File {
     fn release_payload(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,seat:&mut Seat,
         now:&dyn Fn()->u64,i:usize) -> VortexResult<()> {
         let cols = &self.cols;
-        for (col,run) in std::mem::take(&mut *self.strip(i).deferred.lock()) {
+        let ready = std::mem::take(&mut *self.strip(i).deferred.lock());
+        for (col,run) in ready {
             for j in run {
                 let page = &cols[col].2[j];
                 let mut used = false;
@@ -314,7 +315,10 @@ impl File {
                     let bytes = input.args.iter().map(|(a,_)|u64::from(a.span.len)).sum::<u64>();
                     let estimate = if read>0 { bytes.saturating_mul(made)/read } else {
                         match input.plan.dtype() {
-                            vortex_array::dtype::DType::Primitive(p,_) => n.saturating_mul(p.byte_width() as u64),
+                            vortex_array::dtype::DType::Primitive(p,_) => {
+                                let full = n.saturating_mul(p.byte_width() as u64);
+                                if bytes==full { 0 } else { full }
+                            }
                             _ => bytes.max(n),
                         }
                     };

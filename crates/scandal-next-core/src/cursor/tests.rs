@@ -75,6 +75,23 @@ mod models {
     }
 
     #[test]
+    fn loom_a_refund_racing_the_other_heads_request() {
+        check(|| {
+            let bank = Memory::new(1);
+            let first:Arc<dyn Fn()+Send+Sync> = Arc::new(||{});
+            let charge = bank.take(2,true,&first,||unreachable!()).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = calls.clone();
+            let second:Arc<dyn Fn()+Send+Sync> = Arc::new(move || { called.fetch_add(1,Relaxed); });
+            let t = thread::spawn(move ||drop(charge));
+            let got = bank.take(2,true,&second,||{});
+            t.join().unwrap();
+            assert_eq!(usize::from(got.is_some())+calls.load(Relaxed),1);
+            assert_eq!(bank.peak(),2);
+        })
+    }
+
+    #[test]
     fn loom_last_cover() {
         check(|| {
             let pages:Arc<[_]> = Arc::from([Arc::from([Slot::<()>::new(5..12)])]);

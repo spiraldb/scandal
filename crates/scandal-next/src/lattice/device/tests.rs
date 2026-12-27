@@ -458,18 +458,20 @@ fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
     let root = DType::Struct(StructFields::new(["x","y"].into(),vec![dtype.clone();2]),NonNullable);
     let expr = dynamic(CompareOperator::Lt,||None,dtype.clone(),true,vortex_expr::col("x"));
     let advice = Advice::new(expr.bind(&root).unwrap()).unwrap();
-    let pieces = |ends:&[i64]| {
+    let pieces = |base:u64,ends:&[i64]| {
         let mut start = 0;
         let chunks = ends.iter().map(|&end| {
-            let array = PrimitiveArray::from_iter(start..end).into_array();
-            start=end;
-            ColumnPlan::resident(array)
+            let from = std::mem::replace(&mut start,end);
+            let span = Span { object:0,offset:base+from as u64,len:(end-from) as u32 };
+            Arc::new(ColumnPlan::array((end-from) as u64,dtype.clone(),span,move |_| {
+                Ok(PrimitiveArray::from_iter(from..end).into_array())
+            }))
         }).collect();
         Arc::new(ColumnPlan::concat(dtype.clone(),chunks).unwrap())
     };
     // The step is four. The payload at 0..5 needs the second
     // decision. That decision's advice column at 4..9 needs the third.
-    let fields = Children::resident(vec![pieces(&[4,9,12]),pieces(&[5,12])]);
+    let fields = Children::resident(vec![pieces(0,&[4,9,12]),pieces(12,&[5,12])]);
     let plan = Plan::group(12,root.clone(),fields).unwrap();
     let query = Query { rows:None,filter:None,ordered:true,wanted:Wanted::Candidates(vec![advice]),
         emit:Path::project(&root,vec![FieldOrdinal(1).into(),FieldOrdinal(0).into()]).unwrap() };
@@ -483,7 +485,13 @@ fn head_needs_a_crossing_payload_whose_last_user_needs_a_crossing_bound() {
         match advance(&mut worker).unwrap() {
             Progress::Output(batch) => positions.extend(batch.positions()),
             Progress::Done => break,
-            _ => panic!("head held back"),
+            Progress::Idle => {
+                let read = scan.next_read(2).expect("head held back");
+                let n = read.span().len;
+                assert!(n<=7);
+                read.complete(3,Ok(vec![0;n as usize].into()));
+            }
+            _ => unreachable!(),
         }
     }
     assert_eq!(positions,(0..12).collect::<Vec<_>>());

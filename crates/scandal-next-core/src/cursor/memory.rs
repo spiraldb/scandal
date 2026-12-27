@@ -1,7 +1,11 @@
 //! A bank shared by host scans. Only one head can borrow until it
 //! hands off, repays the debt or leaves. Returns wake outside the lock.
 use std::collections::BTreeMap;
-use std::sync::{Arc,Mutex,Weak};
+use std::sync::{Arc,Weak};
+#[cfg(all(loom,feature="loom"))]
+use loom::sync::Mutex;
+#[cfg(not(all(loom,feature="loom")))]
+use std::sync::Mutex;
 
 type Wake = dyn Fn() + Send + Sync;
 #[derive(Default)]
@@ -40,13 +44,13 @@ fn wake(waiters:Vec<Weak<Wake>>) {
 
 impl Memory {
     pub fn new(total:usize) -> Arc<Self> {
-        Arc::new(Self { total,book:Mutex::default() })
+        Arc::new(Self { total,book:Mutex::new(Book::default()) })
     }
 
     /// One live bank per host pool. The host identifies its pool by
     /// a stable address across scans. Keep only weak references here.
     pub fn shared(pool:usize,total:usize) -> Arc<Self> {
-        static POOLS: Mutex<Vec<(usize,Weak<Memory>)>> = Mutex::new(Vec::new());
+        static POOLS: std::sync::Mutex<Vec<(usize,Weak<Memory>)>> = std::sync::Mutex::new(Vec::new());
         let mut pools = POOLS.lock().unwrap();
         pools.retain(|(_,bank)|bank.strong_count()!=0);
         if let Some(bank) = pools.iter().find_map(|(id,w)|(*id==pool).then(||w.upgrade()).flatten()) {
@@ -61,6 +65,12 @@ impl Memory {
     pub fn peak(&self) -> usize { self.book.lock().unwrap().peak }
     pub fn debt(&self) -> usize { self.drawn().saturating_sub(self.total) }
     pub fn available(&self) -> usize { self.total.saturating_sub(self.drawn()) }
+
+    /// An empty charge can grow within the ordinary allowance. Only a
+    /// refusal needs a dependency check and a wake registration.
+    pub fn empty(self:&Arc<Self>,owner:&Arc<Wake>) -> Charge {
+        Charge { bank:self.clone(),owner:Arc::as_ptr(owner).cast::<()>() as usize,bytes:0,start:None }
+    }
 
     /// A refusal and registration are indivisible. The callbacks only
     /// transfer local work, never calling back into this bank.
@@ -77,7 +87,9 @@ impl Memory {
             b.borrower = Some(id);
         }
         b.add(bytes);
-        Some(Charge { bank:self.clone(),owner:Arc::as_ptr(owner).cast::<()>() as usize,bytes,start:None })
+        let mut credit = self.empty(owner);
+        credit.bytes = bytes;
+        Some(credit)
     }
 
     pub fn handoff(&self,owner:&Arc<Wake>) {
@@ -92,7 +104,7 @@ impl Memory {
 }
 
 impl Charge {
-    /// Growing a read can never use the head exception.
+    /// Growth never uses the head exception.
     pub fn extend(&mut self,extra:usize) -> bool {
         if extra==0 { return true }
         let mut b = self.bank.book.lock().unwrap();
@@ -102,38 +114,41 @@ impl Charge {
         true
     }
 
-    fn bind(mut self,b:&mut Book,start:usize) -> Arc<Self> {
+    fn bind(mut self,b:&mut Book,start:usize,len:usize) -> Arc<Self> {
         self.start = Some(start);
         let value = Arc::new(self);
-        b.buffers.insert((value.owner,start),(start+value.bytes,Arc::downgrade(&value)));
+        b.buffers.insert((value.owner,start),(start+len,Arc::downgrade(&value)));
         value
     }
 
     /// The whole physical read stays with its backing, including gaps.
     pub fn read(self,start:usize) -> Arc<Self> {
         let bank = self.bank.clone();
-        self.bind(&mut bank.book.lock().unwrap(),start)
+        let len = self.bytes;
+        self.bind(&mut bank.book.lock().unwrap(),start,len)
     }
 
     /// Replace the estimate with the buffers actually retained. Each
     /// new buffer can outlive its siblings. Queue entries do this too.
-    pub fn retain(mut self,ranges:impl IntoIterator<Item=(usize,usize)>) -> (usize,Vec<Arc<Self>>) {
+    pub fn retain(mut self,ranges:impl IntoIterator<Item=(usize,usize,usize)>) -> (usize,Vec<Arc<Self>>) {
         let mut held = vec![];
         let mut b = self.bank.book.lock().unwrap();
         let estimate = std::mem::take(&mut self.bytes);
         b.drawn -= estimate;
         let mut made = 0;
-        for (start,len) in ranges {
-            if len==0 { continue }
+        for (start,len,capacity) in ranges {
+            if capacity==0 { continue }
             if let Some((_,(end,w))) = b.buffers.range((self.owner,0)..=(self.owner,start)).next_back()
                 && start+len<=*end && let Some(existing) = w.upgrade() {
                 held.push(existing);
                 continue
             }
-            let new = Charge { bank:self.bank.clone(),owner:self.owner,bytes:len,start:None };
-            made += len;
-            b.add(len);
-            held.push(new.bind(&mut b,start));
+            // A visible slice can pin a larger allocation. Only the
+            // visible extent establishes aliasing with later slices.
+            let new = Charge { bank:self.bank.clone(),owner:self.owner,bytes:capacity,start:None };
+            made += capacity;
+            b.add(capacity);
+            held.push(new.bind(&mut b,start,len));
         }
         if made<estimate {
             let waiters = self.bank.refund(&mut b,0);

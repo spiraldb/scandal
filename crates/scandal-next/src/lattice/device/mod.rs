@@ -40,7 +40,9 @@ impl Outside {
             cause.map(|e|Arc::new(Err(e)))
         });
     }
-    pub fn stats(&self) -> Stats { Stats { peak_bytes:self.bank.peak(),..self.records.snapshot() } }
+    pub fn stats(&self) -> Stats {
+        Stats { peak_bytes:self.bank.peak(),debt_bytes:self.bank.debt(),..self.records.snapshot() }
+    }
     #[cfg(test)]
     pub fn drawn(&self) -> usize {
         self.root.load().as_deref().and_then(|r|r.as_ref().ok()).map_or(0,|d|d.memory.drawn())
@@ -191,25 +193,18 @@ impl Device {
     fn proof_version(&self) -> u64 { self.lattice.query.conditions.iter().map(|c|c.generation()).sum() }
 
     fn exposure(&self, path:&Path, start:u64) -> (bool,usize) {
-        let (mut through,mut ahead) = (0,0usize);
-        for (at,mark) in path {
-            let end = mark.load(Acquire);
-            if end==u64::MAX { continue }
-            // Before settlement the first candidate is the bet.
-            // A decided handoff and its dependencies cost no window.
-            if *at<through || through==0 && ahead==0 && end>0 {
-                through = through.max(end);
-            } else {
-                ahead += 1;
-                if !self.speculative { break }
-            }
-        }
-        (through>start || through==0 && ahead==0,ahead)
+        let Some((_,first)) = path.front() else { return (true,0) };
+        // Only the first delivery defines the path. Extending it by
+        // every later projection can reach the other end of a file.
+        let end = first.load(Acquire);
+        let ahead = if self.speculative {
+            path.iter().filter(|(at,m)|*at>=end && m.load(Acquire)!=u64::MAX).count()
+        } else { 0 };
+        (start<end,ahead)
     }
     fn heap(&self) -> bool { self.lattice.order.is_some() && !self.ordered && !self.prefix }
     fn admit(&self,start:u64,file:Option<usize>) -> bool {
-        let mut path = self.history.lock();
-        while path.front().is_some_and(|(_,p)| p.load(Acquire)==u64::MAX) { path.pop_front(); }
+        let path = self.history.lock();
         let (head,ahead) = self.exposure(&path,start);
         let row_file = self.planning.load(Acquire);
         let lead = file.unwrap_or_default().saturating_sub(row_file);
@@ -283,7 +278,7 @@ impl Device {
         left==n
     }
     fn enqueue(&self,start:u64,rows:RowSet,array:ArrayRef) {
-        let output = self.memory.take(0,false,&self.wake,||unreachable!()).unwrap();
+        let output = self.memory.empty(&self.wake);
         let (_,credit) = output.retain(memory::buffers(&array));
         let sequence = self.sequence.fetch_add(1,Relaxed);
         self.output.push((Batch {start,rows,array,sequence},credit))

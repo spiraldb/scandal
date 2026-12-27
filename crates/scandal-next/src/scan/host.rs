@@ -94,9 +94,11 @@ pub struct Config {
     /// name and gives the host the number back; the present engine does not look at them.
     pub objects: Vec<Object>,
     /// Private byte limit when the host supplies no shared bank.
-    /// Cursor reads, decoded buffers and queued output can borrow for one head.
-    pub bank: Option<Arc<super::Memory>>,
     pub memory: usize,
+    /// Cursor scans sharing a host pool use its bank in place of the private limit.
+    /// One head at a time can borrow. The bank includes queued output until pop.
+    /// Physical read buffers retained by the host keep their charge until dropped.
+    pub bank: Option<Arc<super::Memory>>,
     pub lookahead: Lookahead,
     /// What the host expects of the link, for the first round trips. Measurements replace it.
     pub link: LinkEstimate,
@@ -290,7 +292,9 @@ pub struct Stats {
     pub nodes_explored: u64,
     /// Most tasks that explored at the same time.
     pub explorers: usize,
+    /// For the cursor, high water and outstanding debt of the whole bank.
     pub peak_bytes: usize,
+    pub debt_bytes: usize,
     pub lookahead_target: usize,
     /// Current link estimate, including the preset before the first measurement.
     pub link_bytes_per_s: u64,

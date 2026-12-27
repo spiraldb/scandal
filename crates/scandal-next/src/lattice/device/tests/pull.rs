@@ -313,6 +313,7 @@ fn one_borrower_and_a_refund_wakes_the_other_scan() {
         let a = first.next_read(1).unwrap();
         assert_eq!(bank.drawn(),8);
         assert_eq!(bank.debt(),8-limit);
+        assert_eq!(first.stats().debt_bytes,8-limit);
         if limit==1 {
             assert!(second.next_read(1).is_none());
             let before = bell.load(Relaxed);
@@ -332,6 +333,7 @@ fn one_borrower_and_a_refund_wakes_the_other_scan() {
         assert_eq!(bank.drawn(),8);
         assert!(matches!(advance(&mut v),Ok(Progress::Done)));
         assert_eq!(bank.drawn(),8);
+        assert_eq!(bank.peak(),if limit==1 {8} else {16});
         drop(out);
         assert_eq!(bank.drawn(),0);
         assert_eq!(finish(&first,&mut w).unwrap(),(0..8).collect::<Vec<_>>());
@@ -365,4 +367,27 @@ fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
         assert_eq!(finish(&scan,&mut worker).unwrap(),[0]);
         assert_eq!(scan.drawn(),0);
     }
+}
+
+#[test]
+fn the_queue_keeps_a_sliced_allocation_until_the_last_handoff() {
+    let bank = Memory::new(1);
+    let field = ColumnPlan::array(4,DType::from(PType::U8),Span { object:0,offset:0,len:1 },|_| {
+        let backing = ByteBuffer::copy_from(vec![0;4096]);
+        Ok(PrimitiveArray::new(backing.slice(1..5),vortex_array::validity::Validity::NonNullable).into_array())
+    });
+    let plan = table(vec![Arc::new(field)]);
+    let emit = Path::project(plan.dtype(),vec![FieldOrdinal(0).into()]).unwrap();
+    let scan = scan::Scan::open(plan,Query { emit,rows:None,filter:None,ordered:true,wanted:Wanted::All },
+        Config { engine:scan::Engine::Cursor,batch_rows:1,bank:Some(bank.clone()),..config() }).unwrap();
+    let mut w = scan.worker();
+    assert!(matches!(advance(&mut w),Ok(Progress::Idle)));
+    scan.next_read(0).unwrap().complete(1,Ok(vec![0].into()));
+    let mut out = vec![];
+    for i in 0..4 {
+        let Progress::Output(batch) = advance(&mut w).unwrap() else { panic!("missing output") };
+        out.push(batch);
+        assert_eq!(bank.drawn(),if i<3 {4096} else {0});
+    }
+    assert!(matches!(advance(&mut w),Ok(Progress::Done)));
 }
