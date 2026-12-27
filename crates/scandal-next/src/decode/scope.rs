@@ -96,7 +96,7 @@ type Keys<W> =
 #[derive(PartialEq, Eq, Hash)]
 enum Id {
     Local(usize),
-    Physical(Box<(Source, crate::values::Recipe)>),
+    Physical(Source, crate::values::Recipe),
 }
 
 pub(crate) struct Scope<W> {
@@ -108,7 +108,7 @@ pub(crate) struct Scope<W> {
     declared_ranges: OnceLock<()>,
     keys: Mutex<Keys<W>>,
     orders: Vec<SortKey>,
-    made: MapLock<FxHashMap<Id, Weak<Shared>>>,
+    made: smallvec::SmallVec<[MapLock<FxHashMap<Id, Weak<Shared>>>; 1]>,
     held: OnceLock<Mutex<Vec<Arc<Shared>>>>,
     lent: Vec<Retained>,
     above: Option<Arc<Scope<W>>>,
@@ -122,7 +122,7 @@ impl<W> Default for Scope<W> {
             store: None, link: None, clock: || 0, declared_ranges: OnceLock::new(),
             keys: Mutex::default(),
             orders: vec![],
-            made: MapLock::default(),
+            made: smallvec::smallvec![MapLock::default()],
             held: OnceLock::new(),
             lent: vec![],
             above: None,
@@ -130,6 +130,27 @@ impl<W> Default for Scope<W> {
     }
 }
 impl<W> Scope<W> {
+    pub(crate) fn execution(config: &mut crate::scan::Config, plan: &Plan,
+        link: Arc<scandal_next_core::Link>) -> Self {
+        let mut scope = Self::default();
+        scope.store = config.store.take().or_else(|| {
+            (!plan.objects().is_empty()).then(|| {
+                crate::values::Store::with_workers(config.memory, config.workers)
+            })
+        });
+        scope.made.resize_with(config.workers.max(1), MapLock::default);
+        scope.clock = config.clock;
+        scope.link = Some(link);
+        scope.resident = config.resident.take();
+        scope.names.pinned = std::mem::take(&mut config.pinned);
+        scope.names.add((0..).zip(std::mem::take(&mut config.objects)));
+        scope
+    }
+
+    fn slots(&self, id: &Id) -> &MapLock<FxHashMap<Id, Weak<Shared>>> {
+        &self.made[crate::values::shard(id, self.made.len())]
+    }
+
     pub(crate) fn below(above: &Arc<Self>) -> Self {
         Self {
             names: above.names.clone(),
@@ -234,7 +255,7 @@ impl<W> Scope<W> {
         if let Some(mut recipe) = cell.recipe() {
             let source = self.names.source(recipe.object);
             recipe.object = 0;
-            Id::Physical(Box::new((source, recipe)))
+            Id::Physical(source, recipe)
         } else {
             Id::Local(Arc::as_ptr(cell).cast::<()>() as usize)
         }
@@ -244,14 +265,14 @@ impl<W> Scope<W> {
         let id = self.id(cell);
         if matches!(id, Id::Physical(..)) {
             // Always resolve the caller's numbered inputs in its own namespace.
-            return Some((self, self.root().made.lock().unwrap_or_else(|e| e.into_inner()).get(&id)?.upgrade()?));
+            return Some((self, self.root().slots(&id).lock().unwrap_or_else(|e| e.into_inner()).get(&id)?.upgrade()?));
         }
         self.local(&id)
     }
 
     fn local(&self, id: &Id) -> Option<(&Self, Arc<Shared>)> {
         self.above.as_ref().and_then(|a| a.local(id)).or_else(|| {
-            Some((self, self.made.lock().unwrap_or_else(|e| e.into_inner()).get(id)?.upgrade()?))
+            Some((self, self.slots(id).lock().unwrap_or_else(|e| e.into_inner()).get(id)?.upgrade()?))
         })
     }
 
@@ -266,7 +287,7 @@ impl<W> Scope<W> {
                 self
             }
         };
-        let mut made = owner.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = owner.slots(&id).lock().unwrap_or_else(|e| e.into_inner());
         if made.len() == made.capacity() { made.retain(|_, v| v.strong_count() > 0); }
         let entry = made.entry(id).or_default();
         entry.upgrade().unwrap_or_else(|| {

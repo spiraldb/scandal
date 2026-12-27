@@ -82,10 +82,11 @@ impl Drop for Gather {
 }
 
 impl Gather {
-    pub fn open(plan: Arc<Plan>, columns: Vec<usize>, config: Config) -> VortexResult<Arc<Self>> {
+    pub fn open(plan: Arc<Plan>, columns: Vec<usize>, mut config: Config) -> VortexResult<Arc<Self>> {
         vortex_ensure!(config.top_k.is_none(), "top-k requires a scan");
         let (memory, link) = config.resources();
         let workers = config.workers.max(1);
+        let mut scope = Scope::execution(&mut config, &plan, link.clone());
         let notify = match config.ring {
             Some(ring) => Arc::new(move || { for seat in 0..workers { ring(seat) } }) as Arc<dyn Fn()+Send+Sync>,
             None => config.notify,
@@ -93,15 +94,6 @@ impl Gather {
         vortex_ensure!(!columns.is_empty() && plan.dtype().is_struct(), "expected projected fields");
         let fields = plan.dtype().as_struct_fields();
         vortex_ensure!(columns.iter().all(|&i| i < fields.names().len()), "unknown field");
-        let mut scope = Scope::default();
-        scope.store = config.store.or_else(|| {
-            (!plan.objects().is_empty()).then(|| crate::values::Store::with_workers(config.memory, config.workers))
-        });
-        scope.link = Some(link.clone());
-        scope.clock = config.clock;
-        scope.names.pinned = config.pinned;
-        scope.resident = config.resident;
-        scope.names.add(config.objects.into_iter().enumerate().map(|(i, o)| (i as u32, o)));
         scope.list(plan.objects());
         scope.hold(plan.held().to_vec());
         Ok(Arc::new_cyclic(|weak: &Weak<Self>| {

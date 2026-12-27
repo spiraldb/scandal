@@ -523,13 +523,6 @@ async fn exact_renamed_column_after_deletes() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let manifest = write(root, &[2, 3, 8, 5, 5, 5], 3, 2).await?;
-    scan_with(root, manifest, project, filter, None)
-}
-
-fn scan_with(
-    root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, i64)>,
-    store: Option<Arc<scandal_next::values::Store>>,
-) -> Result<Output> {
     let session = new_scan_session();
     let (table, paths) = listing(root, &manifest, &session)?;
     let files = paths

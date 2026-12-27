@@ -186,23 +186,13 @@ pub(crate) struct Scheduler {
     drain: AtomicUsize,
 }
 impl Program {
-    pub(crate) fn drive(self, config: Config, ordered: bool) -> VortexResult<Arc<ScanState>> {
+    pub(crate) fn drive(self, mut config: Config, ordered: bool) -> VortexResult<Arc<ScanState>> {
         let (bank, link) = config.resources();
         let mut program = self;
+        let scope = Scope::execution(&mut config, &program.plan, link.clone());
         if let Some(heap) = config.top_k {
             program.top_k(heap)
         }
-        // The host's objects, under those that the table lists. A host that starts reads itself
-        // knows an object by its number, as the format does.
-        let mut scope = Scope::default();
-        scope.store = config.store.or_else(|| {
-            (!program.plan.objects().is_empty()).then(|| crate::values::Store::with_workers(config.memory, config.workers))
-        });
-        scope.link = Some(link.clone());
-        scope.clock = config.clock;
-        scope.names.pinned = config.pinned;
-        scope.resident = config.resident;
-        scope.names.add((0..).zip(config.objects));
         let mut catalog = catalog::Catalog::default();
         let groups = program.enter(ordered, scope, &mut catalog)?;
         if !program.plan.is_dense() {

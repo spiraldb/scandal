@@ -49,6 +49,13 @@ pub struct Store {
     shards: Box<[Mutex<State>]>,
 }
 
+pub(crate) fn shard(key: &impl Hash, count: usize) -> usize {
+    if count == 1 { return 0 }
+    let mut hash = rustc_hash::FxHasher::default();
+    key.hash(&mut hash);
+    hash.finish() as usize % count
+}
+
 impl Store {
     /// For a serial host.
     pub fn new(bytes: usize) -> Arc<Self> { Self::with_workers(bytes, 1) }
@@ -62,9 +69,7 @@ impl Store {
     }
 
     fn shard(&self, key: &Key) -> &Mutex<State> {
-        let mut hash = rustc_hash::FxHasher::default();
-        key.hash(&mut hash);
-        &self.shards[hash.finish() as usize % self.shards.len()]
+        &self.shards[shard(key, self.shards.len())]
     }
 
     pub(crate) fn get(&self, key: &Key) -> Option<Value> {
@@ -193,6 +198,41 @@ mod models {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_hits_can_complete_while_one_shard_is_locked() {
+        let workers = 16;
+        let store = Store::with_workers(usize::MAX, workers);
+        let keys: Vec<_> = (0..10_000usize).map(|i| {
+            let file = Object { name: i.to_le_bytes().to_vec(), revision: vec![1] };
+            let key = (Arc::new(file), Recipe::file::<(), usize>(0, 1, 0));
+            store.insert(key.clone(), Arc::new(i), 1, 1.);
+            key
+        }).collect();
+        let held = store.shards[0].lock().unwrap();
+        let waiting = held.values.len();
+        assert!(waiting > 0 && waiting < keys.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = keys.chunks(keys.len() / workers).map(|chunk| {
+                scope.spawn(|| {
+                    let mut done = 0;
+                    for key in chunk {
+                        if shard(key, workers) == 0 { continue }
+                        let hit = store.get(key).unwrap().downcast::<usize>().unwrap();
+                        assert_eq!(key.0.name, hit.to_le_bytes());
+                        done += 1;
+                    }
+                    done
+                })
+            }).collect();
+            assert_eq!(handles.into_iter().map(|h| h.join().unwrap()).sum::<usize>(), keys.len() - waiting);
+        });
+        drop(held);
+        for key in keys.iter().filter(|k| shard(k, workers) == 0) {
+            assert!(store.get(key).is_some());
+        }
+        eprintln!("{} of 10000 hits independent of the held shard", keys.len() - waiting);
+    }
 
     #[test]
     fn reuse_and_remake_cost_per_byte_compete_with_new_arrivals() {
