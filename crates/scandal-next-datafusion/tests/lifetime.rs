@@ -326,9 +326,9 @@ async fn a_new_bind_reuses_only_unchanged_files() -> Result<()> {
         }
         // Change both local object numbers on the second bind.
         let paths = if step == 1 { [&second, &first] } else { [&first, &second] };
-        let table = Arc::new(NextTable::open_with_store(paths, store.clone()).await?);
+        let table = Arc::new(NextTable::open_with_store(paths, Arc::clone(&store)).await?);
         let ctx = SessionContext::new();
-        ctx.register_table("t", table.clone())?;
+        ctx.register_table("t", Arc::<NextTable>::clone(&table))?;
         let mut rows = Vec::new();
         for batch in ctx.sql("SELECT b FROM t").await?.collect().await? {
             let values = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
@@ -341,9 +341,9 @@ async fn a_new_bind_reuses_only_unchanged_files() -> Result<()> {
         if step == 1 {
             // Two occurrences still contribute two sets of rows. The
             // physical footer can serve both positions under its own key.
-            let duplicate = Arc::new(NextTable::open_with_store([&first, &first], store.clone()).await?);
+            let duplicate = Arc::new(NextTable::open_with_store([&first, &first], Arc::clone(&store)).await?);
             let other = SessionContext::new();
-            other.register_table("t", duplicate.clone())?;
+            other.register_table("t", Arc::<NextTable>::clone(&duplicate))?;
             let chunks = other.sql("SELECT b FROM t").await?.collect().await?;
             let mut copies = Vec::new();
             for chunk in chunks {

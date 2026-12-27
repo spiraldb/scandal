@@ -79,7 +79,7 @@ impl Version {
         match self {
             Version::Local(len, modified, id) => {
                 let changed = std::time::UNIX_EPOCH.checked_add(
-                    std::time::Duration::new(id[2], id[3] as u32));
+                    std::time::Duration::new(id[2], u32::try_from(id[3]).unwrap_or_default()));
                 let mature = |t: std::time::SystemTime| t.elapsed().is_ok_and(|age| age.as_secs() >= 1);
                 if cfg!(unix) && mature(*modified) && changed.is_some_and(mature) {
                     format!("local:{len}:{modified:?}:{id:?}").into_bytes()
@@ -218,8 +218,9 @@ impl Files {
         Self::open_with(places, Store::new(usize::MAX)).await
     }
 
-    fn publish(&self, index: usize) {
-        self.0.publish(index, self.0.version(index).unwrap().revision());
+    fn publish(&self, index: usize) -> VortexResult<()> {
+        self.0.publish(index, self.0.version(index).ok_or_else(|| vortex_err!("unopened file"))?.revision());
+        Ok(())
     }
 
     pub(crate) async fn open_with(places: Vec<Location>, store: Arc<Store>) -> VortexResult<Arc<Self>> {
@@ -233,7 +234,7 @@ impl Files {
     }
 
     pub(crate) fn footer(&self, i: usize, session: &VortexSession) -> Option<Cell<Arc<Plan>>> {
-        Some(self.0.locations[i].format().ok()?.open(i as u32, self.0.version(i)?.len(), session))
+        Some(self.0.locations[i].format().ok()?.open(u32::try_from(i).ok()?, self.0.version(i)?.len(), session))
     }
 
     pub(crate) fn are_local(&self) -> bool {
@@ -246,13 +247,13 @@ impl Files {
     }
 
     pub(crate) fn read_local(&self, span: Span, reader: &mut LocalReader) -> VortexResult<ByteBuffer> {
-        Ok(self.try_local(span, reader, true)?.expect("blocking read"))
+        self.try_local(span, reader, true)?.ok_or_else(|| vortex_err!("blocking read did not complete"))
     }
 
     pub(crate) fn try_local(&self, span: Span, reader: &mut LocalReader, wait: bool) -> VortexResult<Option<ByteBuffer>> {
         let result = reader.read(&self.0, span, wait, Local::open, |h| h.read(span, wait),
             |h, _| Version::local(h.file.metadata()?))?;
-        if span.len == 0 && result.is_some() { self.publish(span.object as usize); }
+        if span.len == 0 && result.is_some() { self.publish(span.object as usize)?; }
         Ok(result)
     }
 
@@ -291,7 +292,7 @@ impl Files {
                 .map_err(|e| vortex_err!("{}: {e}", meta.location))?;
             Ok((ByteBuffer::from(bytes).aligned(format.alignment()), observed))
         }).await?;
-        if span.len == 0 { self.publish(i); }
+        if span.len == 0 { self.publish(i)?; }
         Ok(result)
     }
 
@@ -303,12 +304,12 @@ impl Files {
         bank: Arc<Memory>,
     ) -> VortexResult<Arc<T>> {
         let progress = Arc::new(Notify::new());
-        let wake = progress.clone();
+        let wake = Arc::clone(&progress);
         let load = Load::with_bank(root, session, &self.0.objects, bank, move || {
             wake.notify_one()
         });
         let link = if self.are_local() { LinkEstimate::LOCAL_DISK } else { LinkEstimate::OBJECT_STORE };
-        load.with_store(Some(self.1.clone()), link, crate::host::now, self.0.pinned.clone()).run_async(|span| self.read(span), || progress.notified()).await
+        load.with_store(Some(Arc::clone(&self.1)), link, crate::host::now, Arc::clone(&self.0.pinned)).run_async(|span| self.read(span), || progress.notified()).await
     }
 
     /// Local files may change while they are open. A store says so itself with each read.

@@ -190,7 +190,7 @@ fn footer<T: Send + Sync + 'static>(
         move |inputs| parse(object, len, inputs),
     ).keyed::<Parsed>(object, len, 0);
     Cell::read(parsed, move |parsed| {
-        let file = Arc::new(File { object, session: session.clone(), parsed: parsed.clone() });
+        let file = Arc::new(File { object, session: session.clone(), parsed: Arc::clone(&parsed) });
         Ok(Step::Ready(bind(file, len - parsed.tail.len() as u64, parsed.tail.clone())?, 0))
     })
 }

@@ -260,7 +260,7 @@ mod tests {
         let [Need::Value(shared)] = values.inputs() else {
             panic!()
         };
-        assert!(Arc::ptr_eq(&page, shared));
+        assert!(Arc::ptr_eq(page, shared));
         let Step::Ready(_, weight) = values.parse(&Inputs(&input)).unwrap() else {
             panic!()
         };

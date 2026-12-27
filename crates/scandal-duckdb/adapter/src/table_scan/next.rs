@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 #[cfg(feature = "_test-harness")]
 use std::thread::ThreadId;
+#[cfg(feature = "_test-harness")]
 use std::thread;
 use std::task::Wake;
 use std::time::Instant;
@@ -65,7 +66,7 @@ fn memory(context: cpp::duckdb_client_context) -> (usize, Arc<Memory>) {
 
 fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl Bound {
@@ -98,12 +99,12 @@ impl Bound {
             allocator: DuckDbAllocator::for_read(session.allocator()),
         };
         file.fetch(Span { object: 0, offset: 0, len: 0 }, &mut reader)?;
-        let snapshot = files.list.version(0).unwrap();
+        let snapshot = files.list.version(0).ok_or_else(|| vortex_err!("unopened file"))?;
         let root = files.footer(&file.context, 0, snapshot.len())?;
         let (limit, bank) = memory(context);
-        let store = cache.zip(current).map(|(store, _)| store.get_or_init(|| {
-            Store::with_workers(limit, thread::available_parallelism().map_or(1, usize::from))
-        }).clone());
+        let store = cache.zip(current).map(|(store, _)| Arc::clone(store.get_or_init(|| {
+            Store::with_workers(limit, vortex_utils::parallelism::get_available_parallelism().unwrap_or(1))
+        })));
         let link = if files.remote { LinkEstimate::OBJECT_STORE } else { LinkEstimate::LOCAL_DISK };
         let latch = Arc::new(Latch::default());
         let wake = Arc::clone(&latch);
@@ -118,7 +119,7 @@ impl Bound {
             source.fetch(span, &mut reader)
         };
         let wait = || latch.wait_for_bind(|| file.interrupted());
-        let first = load.with_store(store.clone(), link, now, files.list.pinned.clone()).run(read, wait)?;
+        let first = load.with_store(store.clone(), link, now, Arc::clone(&files.list.pinned)).run(read, wait)?;
         #[cfg(feature = "_test-harness")]
         if files.list.io().0 == 0 && let Some(edit) = crate::native_io::AFTER_PLAN_HIT.take() {
             edit(&input.paths[0]);
@@ -140,8 +141,8 @@ impl Bound {
             estimated_rows,
             files,
             query,
-            facts,
             store,
+            facts,
         })
     }
 
@@ -221,10 +222,10 @@ impl Bound {
         } else {
             Output::Rows(row_number)
         };
-        let plan = self.plan.clone();
+        let plan = Arc::clone(&self.plan);
         let mut config = Config {
             workers: input.max_threads(),
-            store: self.store.clone(), objects: scandal_next::scan::Sources::Pinned(self.files.list.pinned.clone()), clock: now,
+            store: self.store.clone(), objects: scandal_next::scan::Sources::Pinned(Arc::clone(&self.files.list.pinned)), clock: now,
             ..Config::new(bind.session.clone())
         };
         if let Some((name, descending, _, fetch)) = &bind.topk_zone_order
@@ -270,7 +271,7 @@ struct Files {
 impl Files {
     fn footer(&self, context: &ClientContextPtr, index: u32, len: u64) -> VortexResult<Cell<Arc<Plan>>> {
         let i = index as usize;
-        self.list.publish(i, self.connection.map(|c| self.list.version(i).unwrap().revision(c)).unwrap_or_default());
+        self.list.publish(i, self.connection.zip(self.list.version(i)).map(|(c, v)| v.revision(c)).unwrap_or_default());
         let path = &self.list.locations[i];
         let input = BindInput {
             paths: std::slice::from_ref(path),
@@ -320,7 +321,7 @@ impl File {
         }?;
         if span.len == 0 {
             let i = span.object as usize;
-            let cell = self.files.footer(&self.context, span.object, self.files.list.version(i).unwrap().len())?;
+            let cell = self.files.footer(&self.context, span.object, self.files.list.version(i).ok_or_else(|| vortex_err!("unopened file"))?.len())?;
             self.files.footers[i].get_or_init(|| cell);
         }
         Ok(result)
@@ -331,11 +332,11 @@ impl File {
         let request = ByteRead::Range {
             byte_offset: span.offset, len_bytes: span.len, alignment: Alignment::new(64),
         };
-        Ok(reader.read(list, span, true,
+        reader.read(list, span, true,
             |path| Snapshot::open(&self.context, path),
             |file| file.range(&self.files.session, &self.allocator, request).map(|r| Some(r.bytes.unwrap_host())),
             |file, prior| Snapshot::observe(file, &list.locations[span.object as usize], Some(prior)),
-        )?.expect("blocking read"))
+        )?.ok_or_else(|| vortex_err!("blocking read did not complete"))
     }
 }
 
@@ -495,7 +496,9 @@ impl Host {
                         (batch.start / Directory::STRIDE) as usize
                     };
                     let valid = if self.local && cfg!(unix) {
-                        file.fetch(Span { object: index as u32, offset: 0, len: 0 }, &mut local.reader).map(drop)
+                        u32::try_from(index).map_err(Into::into).and_then(|object| {
+                            file.fetch(Span { object, offset: 0, len: 0 }, &mut local.reader).map(drop)
+                        })
                     } else {
                         local.reader = Reader::default();
                         file.files.check(index, &file.context)

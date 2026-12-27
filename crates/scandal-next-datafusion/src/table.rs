@@ -48,8 +48,8 @@ impl NextTable {
     pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
         // The runtime already knows its width. Rediscovering the machine
         // on each bind walks the cgroup hierarchy on Linux.
-        let workers = tokio::runtime::Handle::try_current().map_or_else(
-            |_| std::thread::available_parallelism().map_or(1, usize::from),
+        let workers = tokio::runtime::Handle::try_current().map_or(
+            1,
             |runtime| runtime.metrics().num_workers(),
         );
         let store = Store::with_workers(scandal_next::scan::Config::DEFAULT_MEMORY, workers);
@@ -103,7 +103,7 @@ impl NextTable {
     async fn open_all(places: Vec<Location>, bank: Arc<Memory>, store: Arc<Store>) -> Result<Self> {
         let session = default_scandal_session();
         let files = Files::open_with(places, store).await.map_err(to_df)?;
-        let root = files.footer(0, &session).expect("schema file is open");
+        let root = files.footer(0, &session).ok_or_else(|| datafusion::common::DataFusionError::Internal("missing schema file".into()))?;
         let first = files.load(&root, &session, bank).await.map_err(to_df)?;
         let directory = Arc::clone(&files);
         let recipes = session.clone();

@@ -138,7 +138,7 @@ fn open_file(
         }, weight))
     }).keyed::<Parsed>(object, len, 0);
     Cell::read(parsed, move |parsed| {
-        let footer = Footer { object, len, parsed: parsed.clone(), session: session.clone() };
+        let footer = Footer { object, len, parsed: Arc::clone(&parsed), session: session.clone() };
         let mut plan = bind(File::new(Arc::new(footer), leaves.as_deref(), apart)?)?;
         if let Some(bytes) = &parsed.payload {
             plan = plan.holding_bytes(object, Span::trailer(object, len).offset, bytes.clone());

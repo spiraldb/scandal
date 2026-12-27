@@ -22,7 +22,7 @@ pub(crate) fn retain<W>(
     mut estimate: Charge,
     array: &ArrayRef,
     inputs: &[Backing],
-    reads: &[(Address, Arc<Slot<VortexResult<Bytes>, W>>)],
+    reads: &[scope::Arg<W>],
     short: impl FnOnce(usize) -> Option<Charge>,
 ) -> Option<(usize, Vec<Backing>)> {
     let mut fresh = SmallVec::<[(_, _); 2]>::new();

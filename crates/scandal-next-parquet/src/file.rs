@@ -145,10 +145,10 @@ impl File {
     pub fn zones(&self, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
         let field = self.scalar(field)?;
         Some(self.zones[field.0].get_or_init(|| {
-            let ends = self.row_ends.clone();
-            let ordinals = self.groups.clone();
-            let footer = self.footer.clone();
-            Cell::derived(footer.zones.clone(), field.0, move || {
+            let ends = Arc::clone(&self.row_ends);
+            let ordinals = Arc::clone(&self.groups);
+            let footer = Arc::clone(&self.footer);
+            Cell::derived(Arc::clone(&footer.zones), field.0, move || {
                 stats::groups(&footer, field, Arc::clone(&ends), &ordinals)?
                     .ok_or_else(|| vortex_err!("missing column statistics"))
             })

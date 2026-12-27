@@ -11,11 +11,18 @@ use loom::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 #[cfg(all(loom, feature = "loom"))]
-use loom::sync::Mutex;
+pub(crate) use loom::sync::Mutex;
 #[cfg(not(all(loom, feature = "loom")))]
-use std::sync::Mutex;
+pub(crate) use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use crate::plan::{Object, Value};
+
+pub(crate) fn lock<T>(map: &Mutex<T>) -> impl std::ops::DerefMut<Target = T> + '_ {
+    #[cfg(all(loom, feature = "loom"))]
+    return map.lock().unwrap();
+    #[cfg(not(all(loom, feature = "loom")))]
+    map.lock()
+}
 
 /// A format names a physical interpretation. Resolve the local number
 /// in the declaring scope, before comparing keys.
@@ -79,7 +86,7 @@ impl Store {
     }
 
     pub(crate) fn get(&self, key: &Key) -> Option<Value> {
-        let mut state = self.shard(key).lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock(self.shard(key));
         let State { values, rank } = &mut *state;
         let entry = values.get_mut(key)?;
         rank.remove(&(entry.priority.to_bits(), key.clone()));
@@ -95,7 +102,7 @@ impl Store {
         let density = cost.max(1.) / bytes as f64;
         let priority = f64::from_bits(self.floor.load(Relaxed)) + density;
         if bytes > self.capacity.saturating_sub(self.used.load(Relaxed))
-            && self.shard(&key).lock().unwrap_or_else(|e| e.into_inner()).values.contains_key(&key)
+            && lock(self.shard(&key)).values.contains_key(&key)
         {
             return;
         }
@@ -106,11 +113,11 @@ impl Store {
             let used = self.used.load(Relaxed);
             if used == 0 || bytes <= self.capacity.saturating_sub(used) { break }
             let Some((score, shard)) = self.shards.iter().filter_map(|shard| {
-                let state = shard.lock().unwrap_or_else(|e| e.into_inner());
+                let state = lock(shard);
                 state.rank.first().map(|(score, _)| (*score, shard))
             }).min_by_key(|v| v.0) else { break };
             if score > priority.to_bits() { return }
-            let mut state = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock(shard);
             if state.rank.first().map(|v| v.0) != Some(score)
                 || self.used.load(Relaxed) < used { continue }
             let (_, victim) = state.rank.pop_first().unwrap();
@@ -120,7 +127,7 @@ impl Store {
             drop(state);
             drop(entry);
         }
-        let mut state = self.shard(&key).lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock(self.shard(&key));
         if state.values.contains_key(&key) { return }
         self.used.fetch_add(bytes, Relaxed);
         state.rank.insert((priority.to_bits(), key.clone()));
@@ -222,7 +229,7 @@ mod tests {
             store.insert(key.clone(), Arc::new(i), 1, 1.);
             key
         }).collect();
-        let held = store.shards[0].lock().unwrap();
+        let held = store.shards[0].lock();
         let waiting = held.values.len();
         assert!(waiting > 0 && waiting < keys.len());
         std::thread::scope(|scope| {

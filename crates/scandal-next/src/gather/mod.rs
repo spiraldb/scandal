@@ -356,7 +356,7 @@ impl Gather {
             return Ok(Poll::Pending);
         };
         let Some(result) = head.output.lock().take() else { return Ok(Poll::Pending) };
-        self.output_bytes.fetch_add(result.array.nbytes() as u64, Relaxed);
+        self.output_bytes.fetch_add(result.array.nbytes(), Relaxed);
         self.delivered.fetch_add(head.positions.len() as u64, Relaxed);
         let retired = q.pop_front();
         self.advance(&q);
@@ -419,7 +419,7 @@ impl Gather {
                 let Some(next) = positions.iter().position(|p|
                     p.iter().any(|r| rows.contains(r)))
                 else {
-                    self.forget(&entry);
+                    self.forget(entry);
                     continue;
                 };
                 *rank = next;

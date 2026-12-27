@@ -299,7 +299,7 @@ fn cached_filter_proves_absence_without_a_read() {
     let run = || ranges_with(&file, None, Some(101), 100_000, 0, Some(store.clone()));
     let column = meta.row_group(0).column(0);
     let start = column.bloom_filter_offset().unwrap() as u64;
-    assert_eq!(run(), [start..start + column.bloom_filter_length().unwrap() as u64]);
+    assert_eq!(run(), std::iter::once(start..start + column.bloom_filter_length().unwrap() as u64).collect::<Vec<_>>());
     assert!(run().is_empty());
 }
 

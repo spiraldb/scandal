@@ -2,10 +2,8 @@
 //! while the byte registry and the queue see the revision named by the declaring scope.
 use super::*;
 use parking_lot::Mutex;
-#[cfg(all(loom, feature = "loom"))]
-use loom::sync::Mutex as MapLock;
-#[cfg(not(all(loom, feature = "loom")))]
-use std::sync::Mutex as MapLock;
+use crate::values::{lock, Mutex as MapLock};
+type Slots = MapLock<FxHashMap<Id, Weak<Shared>>>;
 use rustc_hash::FxHashMap;
 use crate::plan::Object;
 use crate::plan::{AnyCell, Evidence, Need, Retained, SortKey};
@@ -106,7 +104,8 @@ impl Sources {
     }
 }
 
-pub(crate) type Args<W> = Vec<(Address, Arc<Slot<VortexResult<Bytes>, W>>)>;
+pub(crate) type Arg<W> = (Address, Arc<Slot<VortexResult<Bytes>, W>>);
+pub(crate) type Args<W> = Vec<Arg<W>>;
 type Keys<W> =
     FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, W>>>;
 
@@ -126,7 +125,7 @@ pub(crate) struct Scope<W> {
     declared_ranges: OnceLock<()>,
     keys: smallvec::SmallVec<[Mutex<Keys<W>>; 1]>,
     orders: Vec<SortKey>,
-    made: smallvec::SmallVec<[MapLock<FxHashMap<Id, Weak<Shared>>>; 1]>,
+    made: smallvec::SmallVec<[Slots; 1]>,
     held: OnceLock<Mutex<FxHashMap<usize, Arc<Shared>>>>,
     lent: Vec<Retained>,
     above: Option<Arc<Scope<W>>>,
@@ -150,12 +149,12 @@ impl<W> Default for Scope<W> {
 impl<W> Scope<W> {
     pub(crate) fn execution(config: &mut crate::scan::Config, plan: &Plan,
         link: Arc<scandal_next_core::Link>) -> Self {
-        let mut scope = Self::default();
-        scope.store = config.store.take().or_else(|| {
+        let store = config.store.take().or_else(|| {
             (!plan.objects().is_empty()).then(|| {
                 crate::values::Store::with_workers(config.memory, config.workers)
             })
         });
+        let mut scope = Self { store, ..Self::default() };
         scope.keys.resize_with(config.workers.max(1), Mutex::default);
         scope.made.resize_with(config.workers.max(1), MapLock::default);
         scope.clock = config.clock;
@@ -169,7 +168,7 @@ impl<W> Scope<W> {
         &self.keys[crate::values::shard(addr, self.keys.len())]
     }
 
-    fn slots(&self, id: &Id) -> &MapLock<FxHashMap<Id, Weak<Shared>>> {
+    fn slots(&self, id: &Id) -> &Slots {
         &self.made[crate::values::shard(id, self.made.len())]
     }
 
@@ -290,14 +289,14 @@ impl<W> Scope<W> {
         let id = self.id(cell);
         if matches!(id, Id::Physical(..)) {
             // Always resolve the caller's numbered inputs in its own namespace.
-            return Some((self, self.root().slots(&id).lock().unwrap_or_else(|e| e.into_inner()).get(&id)?.upgrade()?));
+            return Some((self, lock(self.root().slots(&id)).get(&id)?.upgrade()?));
         }
         self.local(&id)
     }
 
     fn local(&self, id: &Id) -> Option<(&Self, Arc<Shared>)> {
         self.above.as_ref().and_then(|a| a.local(id)).or_else(|| {
-            Some((self, self.slots(id).lock().unwrap_or_else(|e| e.into_inner()).get(id)?.upgrade()?))
+            Some((self, lock(self.slots(id)).get(id)?.upgrade()?))
         })
     }
 
@@ -312,7 +311,7 @@ impl<W> Scope<W> {
                 self
             }
         };
-        let mut made = owner.slots(&id).lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = lock(owner.slots(&id));
         if made.len() == made.capacity() {
             made.retain(|_, v| v.strong_count() > 0);
             let live = made.len();
@@ -393,9 +392,7 @@ impl<W> Scope<W> {
         {
             return Some(keys);
         }
-        if self.declared_ranges.get().is_none() {
-            return None;
-        }
+        self.declared_ranges.get()?;
         let keys = self.ranges(key).lock();
         keys.contains_key(key).then_some(keys)
     }
@@ -457,10 +454,10 @@ impl Source {
 #[test]
 fn distinct_handles_share_ranges_and_decodes_only_with_a_revision() {
     for revision in [vec![], vec![1]] {
-        let mut scope = Scope::<()>::default();
-        scope.names = Sources::Pinned((0..2).map(|_| OnceLock::from(Arc::new(Object {
+        let names = Sources::Pinned((0..2).map(|_| OnceLock::from(Arc::new(Object {
             name: vec![1], revision: revision.clone(),
         }))).collect());
+        let scope = Scope::<()> { names, ..Default::default() };
         let get = |object| {
             let span = Span { object, offset: 0, len: 10 };
             let cell = crate::plan::Cell::read(span, |_| Ok(crate::plan::Step::Ready(1u32, 0)))

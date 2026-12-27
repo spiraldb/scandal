@@ -54,11 +54,13 @@ struct Requests {
     completed: Vec<(Span, VortexResult<ByteBuffer>)>,
 }
 
+type Timing = (Arc<scandal_next_core::Link>, fn() -> u64, u64);
+
 pub(crate) struct Bind {
     io: Weak<Mutex<Requests>>,
     credit: Charge,
     pub object: Option<Arc<Object>>,
-    timing: Option<(Arc<scandal_next_core::Link>, fn() -> u64, u64)>,
+    timing: Option<Timing>,
 }
 
 impl Bind {

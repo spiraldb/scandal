@@ -156,7 +156,7 @@ impl Memory {
                 .is_some_and(|w| w.strong_count() != 0 && !w.ptr_eq(&id))
         {
             let ready = Arc::new(AtomicBool::new(false));
-            b.waiting.push(Waiter { owner: id.clone(), ready: ready.clone() });
+            b.waiting.push(Waiter { owner: Weak::clone(&id), ready: Arc::clone(&ready) });
             return Err(Waiter { owner: id, ready });
         }
         b.borrower = Some(id);
