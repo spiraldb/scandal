@@ -231,3 +231,35 @@ fn dictionary_group_cost() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn widened_means_match_float_lanes_on_plain_and_encoded_input() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let mut scratch = GroupScratch::default();
+    let opts = NumericalAggregateOpts::default();
+    let n = 8192usize;
+    let keys = PrimitiveArray::from_iter((0..n).map(|i| (i % 7) as i32)).into_array();
+    let codes = PrimitiveArray::from_iter((0..n).map(|i| (i % 3) as u8));
+    let vals = PrimitiveArray::from_iter([i32::MIN, -1, i32::MAX]);
+    let dict = DictArray::try_new(codes.into_array(), vals.into_array())?.into_array();
+    let flat = dict.clone().execute::<PrimitiveArray>(&mut ctx)?.into_array();
+    for input in [dict, flat] {
+        let batch = StructArray::from_fields(&[("k", keys.clone()), ("v", input)])?.into_array();
+        let key = get_item("k", root()).bind(batch.dtype())?;
+        let dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let value = vortex_expr::cast(col("v"), dtype).bind(batch.dtype())?;
+        let req = AggRequest::expr(value, Mean::combined().bind(PairOptions(opts, opts)));
+        let out = eval_grouped_partials(&batch, &[key], &[req], &mut scratch, &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
+        let avg = out.unmasked_field(1).clone().execute::<StructArray>(&mut ctx)?;
+        for k in 0..7 {
+            let group = (k..n).step_by(7);
+            let count = group.len();
+            let sum = group.map(|i| [i32::MIN, -1, i32::MAX][i % 3] as f64).sum::<f64>();
+            let actual = avg.unmasked_field(0).execute_scalar(k, &mut ctx)?;
+            assert_eq!(actual.as_primitive().as_::<f64>(), Some(sum));
+            assert_eq!(avg.unmasked_field(1).execute_scalar(k, &mut ctx)?, Scalar::from(count as u64));
+        }
+    }
+    Ok(())
+}
