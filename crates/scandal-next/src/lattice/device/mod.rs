@@ -119,6 +119,9 @@ type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 
 pub(crate) type Drive = dyn FnMut(&dyn Fn() -> u64) -> VortexResult<Progress> + Send;
 
+mod learn;
+use learn::{Learn, Purchase};
+use crate::ledger::Kind;
 mod file;
 mod plan;
 pub(super) mod records;
@@ -176,6 +179,7 @@ struct Device {
     wants: Wants,
     reads: usize,
     link: Link,
+    learning: FxHashMap<(ConditionId, usize, Kind), Learn>,
     ask: Ask,
     spent: [AtomicU64; 2],
     grown: Vec<[AtomicU64; 2]>,
@@ -248,12 +252,22 @@ impl Lattice {
         });
         let bank = config.bank.unwrap_or_else(|| Memory::new(config.memory));
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
+        let mut learning = FxHashMap::default();
+        for test in tests.iter() {
+            for &col in &test.input.columns {
+                for kind in [Kind::TreeZones, Kind::ColumnZones, Kind::Membership,
+                    Kind::Dictionary, Kind::Joint, Kind::Refinement] {
+                    learning.insert((test.id(), col, kind), Learn::default());
+                }
+            }
+        }
         let device = Arc::new_cyclic(|weak: &std::sync::Weak<Device>| Device {
             needed: AtomicU64::new(lattice.limit),
             until: AtomicU64::new(u64::MAX),
             active: groups.iter().map(|_| ArcSwapOption::empty()).collect(),
             opening: groups.iter().map(|_| Mutex::default()).collect(),
             boundaries: (0..=groups.len()).map(|_| AtomicUsize::new(0)).collect(),
+            learning,
             lattice,
             ordered,
             scan,

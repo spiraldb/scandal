@@ -3,7 +3,6 @@
 use super::*;
 #[path = "memory.rs"]
 pub(super) mod memory;
-use crate::ledger::Kind;
 use crate::plan::AnyCell;
 use pages::Arrived;
 #[path = "advice.rs"]
@@ -17,6 +16,8 @@ mod reduce;
 mod evidence;
 #[path = "price.rs"]
 mod price;
+#[path = "finish.rs"]
+mod finish;
 pub(super) use evidence::Inputs;
 
 #[path = "order.rs"]
@@ -28,7 +29,8 @@ struct Table {
     kind: Kind,
     cell: Arc<dyn AnyCell>,
     args: Args,
-    buyer: OnceLock<ConditionId>,
+    buyer: OnceLock<Purchase>,
+    left: AtomicU64,
     installed: AtomicBool,
 }
 
@@ -58,7 +60,7 @@ pub(super) struct File {
 pub(crate) struct Strip {
     decision: Decision,
     state: Mutex<Facts>,
-    trial: Mutex<Option<usize>>,
+    trial: Mutex<Option<Result<usize, Purchase>>>,
     missing: AtomicUsize,
     left: AtomicUsize,
     deferred: Mutex<Vec<(usize, Range<usize>)>>,
@@ -226,6 +228,7 @@ impl Device {
                 pages::needs(cell.inputs(), &scope, &mut spans, &mut vec![]);
                 let inputs = scope.keyed(spans).0;
                 Table {
+                    left: AtomicU64::new(range.end - range.start),
                     range,
                     col: i,
                     kind,
@@ -396,6 +399,11 @@ impl File {
 
             // A prediction can shorten this refill. Only host pulls and makers spend.
             room = room.saturating_sub(self.install(d, i)?);
+            // Planning walks each stretch once, including on a reordered visit.
+            for t in &self.cold {
+                let n = span.end.min(t.range.end).saturating_sub(span.start.max(t.range.start));
+                if n > 0 { t.left.fetch_sub(n, Relaxed); }
+            }
             let pos = self.position(i);
             let strip = self.strip(i);
             {
@@ -588,7 +596,7 @@ impl File {
                     }
                     d.records.page(lattice, col, n, &decoded, elapsed);
                     if !tests.is_empty() {
-                        seat.2.push((goal, n, 0, elapsed))
+                        seat.2.push((goal, n, 0, n, elapsed))
                     }
                     page.land(decoded, |user| self.resume(push, user, col));
                     // Elements at the edge of a page belong to its neighbour too.

@@ -1,0 +1,158 @@
+//! One independent history per condition, physical input and evidence kind.
+//! A retry is the only purchase that reserves a turn across files.
+use super::*;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct History {
+    version: u64,
+    hits: f64,
+    rejects: f64,
+    trials: f64,
+    misses: f64,
+    loss: f64,
+    failed: u64,
+    credit: f64,
+    pending: bool,
+    pub cpu: f64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Purchase {
+    pub id: ConditionId,
+    pub version: u64,
+    pub weight: f64,
+    pub cost: f64,
+    pub gain: f64,
+    pub retry: bool,
+}
+
+impl History {
+    pub fn p(self) -> f64 {
+        (self.hits + 0.5) / (self.trials + 1.)
+    }
+
+    pub fn reject(self) -> f64 {
+        (self.rejects + 0.5) / (self.trials + 1.)
+    }
+
+    fn sample(&mut self, buy: Purchase, hit: f64, rejected: f64, cpu: u64) {
+        let w = buy.weight;
+        if buy.retry {
+            self.pending = false;
+            if hit > 0. {
+                *self = Self { version: self.version, ..Default::default() };
+            } else {
+                self.failed += 1;
+            }
+        }
+        self.hits += w * hit;
+        self.rejects += w * rejected;
+        self.trials += w;
+        if self.trials > 0. {
+            self.cpu += w * (cpu as f64 - self.cpu) / self.trials;
+        }
+        if hit > 0. {
+            self.misses = 0.;
+            self.loss = 0.;
+        } else {
+            self.misses += w;
+            self.loss += buy.cost;
+            if self.loss > self.p() * buy.gain {
+                self.hits = 0.;
+                self.rejects = 0.;
+                self.trials = self.misses;
+            }
+        }
+    }
+
+    fn decline(&mut self, cost: f64, gain: f64) -> bool {
+        if self.pending || gain <= cost || cost <= 0. {
+            return false;
+        }
+        self.credit += ((gain - cost) / cost).min(1.);
+        // k consecutive failed retries have consumed k² credits.
+        if self.credit < 2. * self.failed as f64 + 1. {
+            return false;
+        }
+        self.credit = 0.;
+        self.pending = true;
+        true
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Learn(ArcSwapOption<History>);
+
+impl Learn {
+    fn at(old: &Option<Arc<History>>, version: u64) -> History {
+        old.as_deref().filter(|h| h.version == version).copied()
+            .unwrap_or(History { version, ..Default::default() })
+    }
+    pub fn get(&self, version: u64) -> History {
+        Self::at(&self.0.load(), version)
+    }
+    fn update(&self, version: u64, mut change: impl FnMut(&mut History) -> bool) -> bool {
+        let mut result = false;
+        self.0.rcu(|old| {
+            if old.as_ref().is_some_and(|h| h.version > version) {
+                result = false;
+                return old.clone();
+            }
+            let mut h = Self::at(old, version);
+            result = change(&mut h);
+            Some(Arc::new(h))
+        });
+        result
+    }
+    pub fn decline(&self, buy: Purchase) -> bool {
+        self.update(buy.version, |h| h.decline(buy.cost, buy.gain))
+    }
+    pub fn observe(&self, buy: Purchase, hit: f64, rejected: f64, cpu: u64) {
+        self.update(buy.version, |h| {
+            h.sample(buy, hit, rejected, cpu);
+            true
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn purchase() -> Purchase {
+        Purchase { id: ConditionId(0), version: 0, weight: 1., cost: 1., gain: 3., retry: false }
+    }
+
+    #[test]
+    fn retry_costs_odd_credits_and_a_hit_restarts() {
+        let s = Learn::default();
+        let mut b = purchase();
+        assert_eq!(s.get(0).p(), 0.5);
+        s.observe(b, 0., 0., 2300);
+        assert_eq!(s.get(0).p(), 0.25);
+        assert_eq!(s.get(0).cpu, 2300.);
+        b.retry = true;
+        for k in 0..10 {
+            for _ in 0..2*k { assert!(!s.decline(b)); }
+            assert!(s.decline(b));
+            assert!(!s.decline(b));
+            let hit = f64::from(k == 9);
+            s.observe(b, hit, hit, 1000);
+        }
+        assert_eq!(s.get(0).p(), 0.75);
+        assert_eq!(s.get(1).p(), 0.5);
+    }
+
+    #[test]
+    fn residual_and_reversal() {
+        let mut b = purchase();
+        let mut h = History::default();
+        b.weight = 1. / 65536.;
+        h.sample(b, 1., 1., 0);
+        assert!((0.5..0.501).contains(&h.p()));
+        b.weight = 1.;
+        for _ in 0..500 { h.sample(b, 1., 1., 0); }
+        for _ in 0..3 { h.sample(b, 0., 0., 0); }
+        assert_eq!(h.p(), 0.125);
+    }
+}

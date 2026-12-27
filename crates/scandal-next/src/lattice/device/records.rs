@@ -36,7 +36,7 @@ impl Records {
     }
     pub(super) fn late(&self, _seat: &Seat) {
         #[cfg(any(test, feature = "counters"))]
-        if let Some(&(_, n, cut, ns)) = _seat.2.last() {
+        if let Some(&(_, n, cut, _, ns)) = _seat.2.last() {
             self.sample(4, cut);
             self.sample(10, n);
             self.sample(11, ns)

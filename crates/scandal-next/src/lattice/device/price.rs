@@ -1,231 +1,203 @@
-//! Compare the work left after one legal step. With the same exact
-//! obligations as the baseline, maximize nanoseconds saved minus spent.
+//! Price only the first input of each stream. The already installed
+//! recipe gives the sample, including its shared domains.
 use super::*;
+use super::finish::{finish, Proof, Term};
+use scandal_next_core::link::Remaining;
 use smallvec::SmallVec;
 
 enum Next {
-    Exact(usize),
     Values(Args),
     Map(usize, Option<usize>),
 }
 
+struct Offer {
+    k: usize,
+    next: Next,
+    proof: Proof,
+    key: (ConditionId, usize, Kind),
+    buy: Purchase,
+    joined: bool,
+}
+
 impl File {
-    /// A settled stretch only admits new advice on resident columns.
     pub(super) fn pick(
-        &self,
-        d: &Device,
-        i: usize,
-        state: &Facts,
-        fields: Option<&mut Fields>,
+        &self, d: &Device, i: usize, state: &Facts, fields: Option<&mut Fields>,
     ) -> Option<usize> {
         let lattice = &d.lattice;
         let book = lattice.rates.load();
         let link = d.link.estimate();
         let queued = d.wants.bytes.load(Relaxed);
-        let cost = |bytes, trips, cpu| link.cost_ns(bytes, trips, queued, cpu);
         let tests = &lattice.query.conditions;
-        let proofs = self.proofs.load();
-        let facts = &proofs.as_ref().unwrap().1;
         let span = &self.strips[i].0;
-        let mut work = SmallVec::<[_; 4]>::new();
-        let (mut transfer, mut compute) = (0., 0.);
-        for &id in &state.1 {
-            let rows = state.0.difference(&facts[id.0 as usize].1);
-            let cpu = |goal| {
-                let (fixed, unit) = book.recipe(goal).unwrap_or_default();
-                fixed + unit * rows.len() as f64
-            };
-            let mut ns = cpu(Goal::Test(id));
-            let mut unread = vec![];
-            for &col in &tests.get(id).input.columns {
-                let column = &self.cols[col];
-                for j in covering(column, span) {
-                    let page = &column.2[j];
-                    if page.get().is_some() || !rows.overlaps_range(page.rows.clone()) {
-                        continue;
-                    }
-                    ns += cpu(Goal::Open(column.0));
-                    if let Some(input) = self.inputs[col][j].lock().as_ref() {
-                        extend(&mut unread, &input.args);
-                    }
-                }
-            }
-            let bytes = Inputs::unread(&unread);
-            transfer += bytes;
-            compute += ns;
-            work.push((rows, bytes, ns));
-        }
-
+        let width = (span.end - span.start) as f64;
         let first = state.1.iter().map(|c| c.0).min().unwrap();
-        let legal = |id| !tests.get(id).must_follow().contains(&first);
-        // An expansion can itself be waiting for the hint to run.
-        let required = state.1.iter().any(|&id| legal(id) && !tests.get(id).is_advice());
-        let mut best = None;
+        let required = state.1.iter().any(|&id| {
+            let t = tests.get(id);
+            !t.is_advice() && !t.must_follow().contains(&first)
+        });
+        let bounds = state.0.bounds().unwrap();
+        let cpu = |goal| {
+            let (setup, each) = book.recipe(goal).unwrap_or_default();
+            setup + each * state.0.len() as f64
+        };
+        let mut terms = SmallVec::<[Term; 8]>::new();
+        let mut offers = vec![];
+        let mut paid = rustc_hash::FxHashSet::default();
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
-            if !legal(id) {
-                continue;
-            }
-            let (rows, bytes, cpu) = &work[k];
-            let own = cost(*bytes, 0., *cpu);
-            let read = cost((transfer - bytes).max(0.), 0., 0.);
-            let evaluate = (compute - cpu).max(0.);
-            let rest = read + evaluate;
             let goal = Goal::Test(id);
-            let (cut, empty) = book.rejection(goal, span.end - span.start);
-            // A rejected row spares evaluation. A page is saved only
-            // when nothing still needs it.
-            let saved = cut * evaluate + empty * read;
-            let mut offer = |action, gain: f64| {
-                if best.as_ref().is_none_or(|&(_, _, score)| gain > score) {
-                    best = Some((k, action, gain));
+            let guarded = test.must_follow().contains(&first);
+            let mut work = Remaining { cpu_ns: cpu(goal), ..Default::default() };
+            let mut owned = SmallVec::<[usize; 2]>::new();
+            for &col in &test.input.columns {
+                let column = &self.cols[col];
+                let j = page_at(column, bounds.start);
+                if column.2[j].get().is_some() { continue }
+                let n = page_at(column, bounds.end - 1) + 1 - j;
+                work.cpu_ns += cpu(Goal::Open(column.0));
+                if let Some(input) = self.inputs[col][j].lock().as_ref() {
+                    for (s, (a, slot)) in input.args.iter().enumerate() {
+                        let key = Arc::as_ptr(slot) as usize;
+                        if slot.get().is_none() && !slot.any_waiter(|_| true) && !owned.contains(&key) {
+                            let count = if s < input.direct { n } else { 1 };
+                            work.bytes += f64::from(a.span.len) * count as f64;
+                            owned.push(key);
+                        }
+                    }
                 }
-            };
-            // An optional exact hint cannot force the projected keys
-            // ahead of a required predicate that could spare them.
-            if *bytes == 0. || !test.is_advice() || !required {
-                offer(Next::Exact(k), saved);
             }
-            if fields.is_none() || test.can_fail() || *bytes == 0. {
+            let (cut, empty) = book.rejection(goal);
+            let hint = test.is_advice() && required && work.bytes > 0.;
+            let exact = work.cost(link, queued);
+            let mut term = Term {
+                cost: exact, guarded, reject: if work.bytes > 0. { empty } else { cut },
+            };
+            // Price first users at full cost for rank. Shared bytes
+            // belong to just one term of the continuation.
+            let shared = owned.iter().any(|s| paid.contains(s));
+            if !hint { paid.extend(owned) }
+            if shared {
+                term.cost = work.cpu_ns;
+            }
+            if hint { term = Term::default() }
+            terms.push(term);
+            if fields.is_none() || test.can_fail() || work.bytes == 0. || shared {
                 continue;
             }
-            let generation = test.generation();
-            let rate = |col: usize, kind| {
-                book.evidence_price(goal, generation, &lattice.query.columns[col].path, kind)
-            };
-            if let [col] = test.input.columns[..]
-                && !test.is_advice()
-                && !lattice.query.columns[col].dtype.is_struct()
-                && test.decided_by() == Some(&lattice.query.columns[col].path)
-                && let (p, _, _) = rate(col, Kind::Dictionary)
-                && p > 0.
-                && let Some((entries, codes)) = self.entries(d, col, span, rows)
-            {
-                // Both paths need the entries. Only a miss exposes a
-                // subsequent wave for the codes.
-                offer(Next::Values(entries), p * (cost(codes, 0., *cpu) + rest)
-                    - cost(0., 1. - p, 0.));
-            }
-            for (index, table) in self.cold.iter().enumerate() {
-                let Table { col, kind, range, args, installed, .. } = table;
-                if installed.load(Acquire) || !test.input.columns.contains(col)
-                    || *kind == Kind::Membership && test.membership().is_none()
-                    || !rows.overlaps_range(range.clone())
-                {
-                    continue;
-                }
-                // Join the same decision even before its bytes go out.
-                if table.buyer.get().is_some() {
-                    offer(Next::Map(index, None), f64::INFINITY);
-                    continue;
-                }
-                let (p, ns, _) = rate(*col, *kind);
-                if p == 0. {
-                    continue;
-                }
-                let column = &self.cols[*col];
-                let Some(j) = covering(column, span).find(|&j| {
-                    let page = &column.2[j];
-                    page.get().is_none() && rows.overlaps_range(page.rows.clone())
-                        && range.start < page.rows.end && page.rows.start < range.end
-                }) else { continue };
-                let slot = self.inputs[*col][j].lock();
+            for &col in &test.input.columns {
+                let column = &self.cols[col];
+                let j = page_at(column, bounds.start);
+                let slot = self.inputs[col][j].lock();
                 let Some(input) = slot.as_ref() else { continue };
-                let first = Inputs::unread(&input.args);
-                let shared = args.iter().all(|(a, _)| input.args.iter().any(|(b, _)| a == b));
-                let map = Inputs::unread(args);
-                let later = if d.prefix || range.end <= span.end && range.start >= span.start {
-                    0.
-                } else {
-                    let live = self.undecided(range, facts, id);
-                    let count = covering(column, range).filter(|&k| {
-                        let page = &column.2[k];
-                        page.get().is_none() && live.overlaps_range(page.rows.clone())
-                            && self.users(page).next().is_some_and(|s| self.position(s) > self.position(i))
-                    }).count();
-                    // Sample only the page's own stream. A shared
-                    // vocabulary is paid once by the first page.
-                    count as f64 * Inputs::unread(&input.args[..input.direct])
+                let mut offer = |next, kind, args: &[(Address, Input<Bytes, Op>)], left: u64, joined: bool| {
+                    let key = (id, col, kind);
+                    let version = test.generation();
+                    let history = d.learning[&key].get(version);
+                    let p = history.p();
+                    let mut step = Remaining::default();
+                    let mut bought = 0.;
+                    if !joined {
+                        step.cpu_ns = history.cpu;
+                        for (addr, cell) in args {
+                            if cell.get().is_some() || cell.any_waiter(|_| true) { continue }
+                            let bytes = f64::from(addr.span.len);
+                            step.bytes += bytes;
+                            if input.args.iter().any(|(_, s)| Arc::ptr_eq(s, cell)) {
+                                bought += bytes;
+                            }
+                        }
+                    }
+                    let more = if joined || d.prefix || self.selected.is_some() { 0. } else { left as f64 / width };
+                    let count = 1. + more;
+                    let direct = Inputs::unread(&input.args[..input.direct]);
+                    let now = Remaining { later: direct * more, cpu_ns: work.cpu_ns * count, ..work };
+                    if matches!(next, Next::Map(_, Some(_))) {
+                        let extra = (Inputs::unread(&input.args) - bought).max(0.);
+                        step.bytes += extra;
+                        bought += extra;
+                    }
+                    let cost = -now.saving(link, queued, step, bought, 0.) / count;
+                    let gain = now.saving(link, queued, step, bought, 1.) / count + cost;
+                    let buy = Purchase {
+                        id, version, weight: state.0.len() as f64 / width, cost, gain, retry: false,
+                    };
+                    // Amortize only this inspection's change to the term.
+                    let residual = gain.min(exact);
+                    let proof = Proof {
+                        step: (exact + cost - p * gain - (1. - p) * residual).max(0.),
+                        p, reject: history.reject(), residual,
+                    };
+                    if !hint {
+                        terms[k].cost = terms[k].cost.min(proof.effective());
+                    }
+                    offers.push(Offer { k, next, proof, key, buy, joined });
                 };
-                let other = if test.is_advice() || *kind == Kind::Membership { rest } else { saved };
-                let credit = own + other + cost(later, 0., 0.);
-                let paid = if shared { p * map } else { map };
-                let trips = if map == 0. { 0. } else if shared { 1. - p } else { 1. };
-                offer(Next::Map(index, None), p * credit - cost(paid, trips, ns));
-                if later > 0. && first > 0. && !shared && input.finer.is_none()
-                    && !d.prefix && d.reads > 1 && d.workers > 1
+                if test.decided_by() == Some(&lattice.query.columns[col].path)
+                    && !test.is_advice() && !lattice.query.columns[col].dtype.is_struct()
+                    && let Some(entries) = input.entries(d)
                 {
-                    offer(Next::Map(index, Some(j)),
-                        p * (credit - cost(first, 0., 0.)) - cost(map, 0., ns));
+                    offer(Next::Values(entries.to_vec()), Kind::Dictionary, entries, 0, false);
+                }
+                for (index, table) in self.cold.iter().enumerate() {
+                    if table.col != col || table.installed.load(Acquire)
+                        || table.kind == Kind::Membership && test.membership().is_none()
+                        || !state.0.overlaps_range(table.range.clone())
+                    {
+                        continue;
+                    }
+                    let joined = table.buyer.get().is_some();
+                    let left = table.left.load(Relaxed);
+                    offer(Next::Map(index, None), table.kind, &table.args, left, joined);
+                    if !joined && left > 0 && input.finer.is_none() && !d.prefix
+                        && d.reads > 1 && d.workers > 1 && self.selected.is_none()
+                    {
+                        offer(Next::Map(index, Some(j)), table.kind, &table.args, left, false);
+                    }
                 }
             }
         }
-        let (k, next, _) = best.expect("a legal exact test");
-        match next {
-            Next::Exact(index) => return Some(index),
-            Next::Values(args) => fields.unwrap().push(Want::Values(i, args)),
+        let (head, base) = finish(&terms, None);
+        let mut best = None;
+        let mut price = base;
+        let mut retry = None;
+        for (index, o) in offers.iter().enumerate() {
+            let hint = tests.get(o.buy.id).is_advice() && required;
+            let q = if hint {
+                o.buy.cost + (1. - o.proof.reject) * base
+            } else {
+                o.proof.after(&terms, o.k)
+            };
+            if q < price || q == price && head == o.k && o.proof.effective() <= terms[head].cost {
+                best = Some(index);
+                price = q;
+            } else if head == o.k && o.buy.gain > o.buy.cost && !o.joined {
+                retry = Some(index);
+            }
+        }
+        let index = match (best, retry) {
+            (Some(k), _) => k,
+            (_, Some(k)) if d.learning[&offers[k].key].decline(offers[k].buy) => k,
+            _ => return Some(head),
+        };
+        let Offer { next, mut buy, .. } = offers.swap_remove(index);
+        buy.retry = best.is_none();
+        let fields = fields.unwrap();
+        let trial = match next {
+            Next::Values(args) => {
+                fields.push(Want::Values(i, args));
+                Err(buy)
+            }
             Next::Map(index, overlap) => {
-                let fields = fields.unwrap();
                 let table = &self.cold[index];
-                table.buyer.get_or_init(|| state.1[k]);
-                *self.strip(i).trial.lock() = Some(index);
+                table.buyer.get_or_init(|| buy);
                 fields.push(Want::Proof(i, index));
                 if let Some(j) = overlap {
                     fields.push(Want::Page(table.col, j, false));
                 }
+                Ok(index)
             }
-        }
+        };
+        *self.strip(i).trial.lock() = Some(trial);
         None
-    }
-
-    /// Expose only independently readable entries. Never split a read
-    /// the device would join or bypass an unresolved refinement.
-    fn entries(&self, d: &Device, col: usize, span: &Range<u64>, rows: &RowSet) -> Option<(Args, f64)> {
-        let mut pending = vec![];
-        let mut all = vec![];
-        for j in covering(&self.cols[col], span) {
-            if !rows.overlaps_range(self.cols[col].2[j].rows.clone()) {
-                continue;
-            }
-            let slot = self.inputs[col][j].lock();
-            let Some(input) = slot.as_ref().filter(|p| p.finer.is_none()) else { continue };
-            let entries = &input.args[input.direct..];
-            if !matches!(input.plan.shape(), Shape::Dict { .. }) || Inputs::unread(entries) == 0. {
-                continue;
-            }
-            let split = || {
-                let gap = d.gap();
-                input.args.iter().any(|(a, cell)| {
-                    cell.get().is_none()
-                        && !entries.iter().any(|(b, _)| a == b)
-                        && entries.iter().any(|(b, _)| {
-                            if a.source != b.source {
-                                return false;
-                            }
-                            let (x, y) = if a < b {
-                                (a.span, b.span)
-                            } else {
-                                (b.span, a.span)
-                            };
-                            y.offset.saturating_sub(x.offset + u64::from(x.len))
-                                <= gap.min(y.len.into())
-                        })
-                })
-            };
-            if !split() {
-                extend(&mut pending, entries);
-                extend(&mut all, &input.args);
-            }
-        }
-        let codes = Inputs::unread(&all) - Inputs::unread(&pending);
-        (codes > 0.).then_some((pending, codes))
-    }
-}
-
-fn extend(out: &mut Args, args: &[(Address, Input<Bytes, Op>)]) {
-    for (addr, slot) in args {
-        if slot.get().is_none() && !out.iter().any(|(a, _)| a == addr) {
-            out.push((addr.clone(), slot.clone()));
-        }
     }
 }

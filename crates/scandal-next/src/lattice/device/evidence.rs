@@ -252,28 +252,26 @@ impl File {
         i: usize,
         id: ConditionId,
         live: &mut RowSet,
-    ) -> VortexResult<()> {
+    ) -> VortexResult<f64> {
         let test = d.lattice.query.conditions.get(id);
         let [col] = test.input.columns[..] else {
-            return Ok(());
+            return Ok(0.);
         };
         let Some(path) = test.decided_by().filter(|_| !test.is_advice()) else {
-            return Ok(());
+            return Ok(0.);
         };
         // A single physical input can be a validity stream or the only
         // child of a struct. Neither dictionary describes the parent.
         let field = &d.lattice.query.columns[col];
         if field.dtype.is_struct() || path != &field.path {
-            return Ok(());
+            return Ok(0.);
         }
-        let goal = Goal::Test(id);
-        let generation = test.generation();
         let column = &self.cols[col];
         let shared = matches!(column.1.shape(), Shape::Dict { .. });
         let domain = &self.domains[id.0 as usize];
         if shared && let Some(&reject) = domain.get() {
             if reject { *live = RowSet::empty() }
-            return Ok(());
+            return Ok(f64::from(reject));
         }
         let (mut tried, mut saved) = (0, 0);
         let facts = self.proofs.load();
@@ -308,14 +306,7 @@ impl File {
                 *live = live.difference(&proof.reject);
             }
         }
-        if tried > 0 {
-            d.lattice.rates.rcu(|old| {
-                let mut book = Book::clone(old);
-                book.observed((goal, generation), path, Kind::Dictionary, tried, saved, 0);
-                Arc::new(book)
-            });
-        }
-        Ok(())
+        Ok(saved as f64 / tried.max(1) as f64)
     }
 
     pub(super) fn undecided(&self, range: &Range<u64>, tests: &Tests, id: ConditionId) -> RowSet {
@@ -338,9 +329,17 @@ impl File {
         now: &dyn Fn() -> u64,
     ) -> VortexResult<()> {
         let strip = self.strip(i);
-        let trial = strip.trial.lock().take();
-        let Some(index) = trial else {
-            return self.choose(d, push, fields, Goal::Entries, i, None);
+        let trial = strip.trial.lock().take().unwrap();
+        let index = match trial {
+            Ok(index) => index,
+            Err(buy) => {
+                let start = now();
+                let col = d.lattice.query.conditions.get(buy.id).input.columns[0];
+                let hit = self.dictionary(d, i, buy.id, &mut strip.state.lock().0)?;
+                d.learning[&(buy.id, col, Kind::Dictionary)]
+                    .observe(buy, hit, hit, now().saturating_sub(start));
+                return self.choose(d, push, fields, Goal::Entries, i, None);
+            }
         };
         let Table {
             range,
@@ -349,12 +348,11 @@ impl File {
             cell,
             args,
             buyer,
-            installed,
+            installed, ..
         } = &self.cold[index];
-        let id = *buyer.get().unwrap();
+        let buy = *buyer.get().unwrap();
+        let id = buy.id;
         let lattice = &d.lattice;
-        let path = &lattice.query.columns[*col].path;
-        let generation = lattice.query.conditions.get(id).generation();
         // Install the table once, under the same lock as a moving bound's
         // refresh. All later stretches see it through the ordinary proofs.
         if !installed.load(Acquire) {
@@ -368,7 +366,7 @@ impl File {
                 let before = self.undecided(range, tests, id);
                 let read = |s: &Address| io::bytes(args, s);
                 let at = Arrived::new(&read, &lattice.ctx, &self.scope);
-                let mut decided = 0;
+                let (mut decided, mut rejected) = (0, 0);
                 if let Some(table) = lattice.table(cell, &at) {
                     tables.push((range.clone(), vec![(*col, table)]));
                     let version = d.proof_version();
@@ -385,24 +383,17 @@ impl File {
                         lattice.judge(&tables)?
                     };
                     let (_, accept, reject) = &next[id.0 as usize];
+                    rejected = before.intersect(reject).len();
                     decided = before.len() - before.difference(reject).difference(accept).len();
                     self.proofs.store(Some(Arc::new((version, next))));
                 }
                 installed.store(true, Release);
                 drop(tables);
                 let elapsed = now().saturating_sub(started);
-                lattice.rates.rcu(|old| {
-                    let mut book = Book::clone(old);
-                    book.observed(
-                        (Goal::Test(id), generation),
-                        path,
-                        *kind,
-                        before.len(),
-                        decided,
-                        elapsed,
-                    );
-                    Arc::new(book)
-                });
+                let rows = before.len().max(1) as f64;
+                d.learning[&(id, *col, *kind)].observe(
+                    buy, decided as f64 / rows, rejected as f64 / rows, elapsed,
+                );
             }
         }
         let mut state = strip.state.lock();
@@ -416,5 +407,29 @@ impl File {
         drop(state);
         self.choose(d, push, fields, Goal::Entries, i, None)?;
         Ok(())
+    }
+}
+
+impl Inputs {
+    /// Entries packed together with the codes are not a separate choice.
+    pub(super) fn entries(&self, d: &Device) -> Option<&[(Address, Input<Bytes, Op>)]> {
+        let entries = &self.args[self.direct..];
+        if self.finer.is_some() || !matches!(self.plan.shape(), Shape::Dict { .. })
+            || Self::unread(entries) == 0.
+        {
+            return None;
+        }
+        let gap = d.gap();
+        for (a, cell) in &self.args[..self.direct] {
+            if cell.get().is_some() { continue }
+            for (b, _) in entries {
+                if a.source != b.source { continue }
+                let (x, y) = if a < b { (a.span, b.span) } else { (b.span, a.span) };
+                if y.offset.saturating_sub(x.offset + u64::from(x.len)) <= gap.min(y.len.into()) {
+                    return None;
+                }
+            }
+        }
+        Some(entries)
     }
 }

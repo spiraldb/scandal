@@ -55,7 +55,7 @@ impl File {
                 let rows = self.best(lattice, &live, first.max(had.div_ceil(d.workers as u64)))?;
                 self.strip(index).state.lock().0 = live.difference(&rows);
                 *self.strip(index).ahead.lock() = None;
-                seat.2.push((Goal::Emit(0), rows.len(), 0, 0));
+                seat.2.push((Goal::Emit(0), rows.len(), 0, rows.len(), 0));
                 rows
             } else if count == 1 {
                 live
@@ -95,7 +95,7 @@ impl File {
                         eval_grouped_partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
                     let elapsed = now().saturating_sub(started);
                     d.records.group(array.len(), elapsed);
-                    seat.2.push((Goal::Groups, rows.len(), 0, elapsed));
+                    seat.2.push((Goal::Groups, rows.len(), 0, rows.len(), elapsed));
                     emit(self.base + span.start, RowSet::empty(), array);
                 }
                 Output::Project(expr) => {

@@ -69,7 +69,7 @@ use device::Strip;
 type Seat = (
     Option<(u64, AccumulatorSet)>,
     scandal::kernel::group_by::GroupScratch,
-    Vec<(Goal, u64, u64, u64)>,
+    Vec<(Goal, u64, u64, u64, u64)>,
 );
 
 impl Lattice {

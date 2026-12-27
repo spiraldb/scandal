@@ -109,7 +109,8 @@ fn shared_entries_do_not_pay_for_a_map_of_tiny_code_pages() {
     ));
     let dict = ColumnPlan::dict(codes, values).unwrap();
     let plan = table(vec![zoned(dict, 500_000, 500, 0..12)]);
-    assert_eq!(first_wave(remote(plan, small_keys(), 4)), [1000]);
+    let first = first_wave(remote(plan, small_keys(), 16));
+    assert!(first.contains(&0) && first.contains(&1000) && !first.contains(&500_000), "{first:?}");
 }
 
 #[test]

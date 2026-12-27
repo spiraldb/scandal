@@ -186,11 +186,15 @@ fn a_cold_test_leaves_even_adjacent_payload_unread() {
 #[test]
 fn a_dictionary_in_a_chunk_can_rule_out_its_codes() {
     let chunk = |base, entries: [i64; 2]| {
-        let codes = ints([0, 1, 0, 1], &[4], base);
-        let values = ints(entries, &[2], base + 10);
+        let codes = Arc::new(ColumnPlan::array(
+            4, DType::Primitive(PType::I64, NonNullable),
+            Span { object: 0, offset: base, len: 1_000_000 },
+            |_| Ok(PrimitiveArray::from_iter([0i64, 1, 0, 1]).into_array()),
+        ));
+        let values = ints(entries, &[2], base + 2_000_000);
         Arc::new(ColumnPlan::dict(codes, values).unwrap())
     };
-    let pages = vec![chunk(0, [7, 8]), chunk(20, [9, 1])];
+    let pages = vec![chunk(0, [7, 8]), chunk(4_000_000, [9, 1])];
     let col = ColumnPlan::concat(pages[0].dtype().clone(), pages).unwrap();
     let ask = Ask {
         engine: scan::Engine::Cursor,
@@ -206,7 +210,7 @@ fn a_dictionary_in_a_chunk_can_rule_out_its_codes() {
     };
     let (rows, reads) = ask.reads(None).unwrap();
     assert_eq!(rows, vec![vec![Some(1)]; 2]);
-    assert_eq!(reads, [10, 20, 30]);
+    assert_eq!(reads, [2_000_000, 4_000_000, 6_000_000]);
 }
 
 #[test]

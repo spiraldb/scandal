@@ -80,6 +80,7 @@ impl Lattice {
             Goal::Test(id),
             under.len(),
             under.len() - hits.len(),
+            span.end - span.start,
             now().saturating_sub(start),
         ));
         Ok(hits)
