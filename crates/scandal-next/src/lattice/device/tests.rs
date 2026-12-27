@@ -341,7 +341,7 @@ fn small_on(engine:scan::Engine,bank:Arc<scan::Bank>, bells:Arc<AtomicUsize>, si
     let plan = Plan::concat(root.clone(),files).unwrap();
     let query = Query { rows:None, filter:None, ordered:true, wanted:Wanted::All,
         emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
-    let config = Config { engine, workers:1, bank:Some(bank),
+    let config = Config { engine, workers:2, bank:Some(bank),
         objects:vec![Object { name:vec![1],revision:vec![] }],
         notify:Arc::new(move || { bells.fetch_add(1,Relaxed); }), ..Config::new(scandal::session::new_scan_session()) };
     scan::Scan::open(Arc::new(plan),query,config).unwrap()
@@ -566,7 +566,7 @@ fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
         let query = Query { rows:selection.map(|x|RowSet::from_range(x..x+1)),filter,ordered:true,wanted:limit.map_or(Wanted::All,Wanted::First),
             emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
         let (tx,rx) = mpsc::channel();
-        let config = Config { engine:scan::Engine::Cursor,workers:1,
+        let config = Config { engine:scan::Engine::Cursor,workers:2,
             bank:Some(scan::Bank::new(1024,4,move |jobs|tx.send(jobs).unwrap())),
             objects:vec![Object { name:vec![1],revision:vec![] }],..Config::new(scandal::session::new_scan_session()) };
         let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
@@ -624,16 +624,20 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         ..Config::new(scandal::session::new_scan_session()) };
     let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
     let mut worker = scan.worker();
+    // Work takes little beside a read, so only the window holds back.
+    let clock = AtomicU64::new(1);
     let mut pending = vec![];
     let mut rows = vec![];
-    for (turn,limit,expected) in [(None,-1,vec![0,1]),(Some(0),8,vec![1,2,3]),(Some(2),2,vec![1,3])] {
+    for (turn,limit,expected) in [(None,-1,vec![0]),(Some(0),8,vec![1,2]),(Some(2),2,vec![1])] {
         bound.store(limit,Relaxed);
         if let Some(page) = turn {
             let i = pending.iter().position(|r:&scandal_next_core::seam::Read<Engine>|r.span().bytes.start==2*page).unwrap();
-            pending.remove(i).take(1).complete(Ok(Bytes(vec![0].into())),2);
+            clock.fetch_add(1_000_000,Relaxed);
+            pending.remove(i).take(1).complete(Ok(Bytes(vec![0].into())),clock.load(Relaxed));
         }
         loop {
-            match advance(&mut worker).unwrap() {
+            match worker.step(||clock.fetch_add(1,Relaxed),0).unwrap() {
+                Progress::Continue => (),
                 Progress::Output(batch) => rows.extend(batch.positions()),
                 Progress::Idle => break,
                 _ => panic!("unfinished reads"),

@@ -28,14 +28,14 @@ pub enum Role { Explore, Io, Cpu }
 
 
 impl Role {
-    /// Keep a productive role up to high, otherwise take the largest low deficit.
+    /// Whatever is short by most. The current role is measured up to high.
     pub fn choose(current: Option<Self>, offers: impl IntoIterator<Item=(Self, Option<Marks>)>) -> Option<Self> {
         let mut best = None;
         let mut deficit = 0;
         for (role, marks) in offers {
             let Some(m) = marks else { continue };
-            if Some(role) == current && m.cover_ns < m.high_ns { return current; }
-            let short = m.low_ns.saturating_sub(m.cover_ns);
+            let mark = if Some(role) == current { m.high_ns } else { m.low_ns };
+            let short = mark.saturating_sub(m.cover_ns);
             if short > deficit {
                 best = Some(role);
                 deficit = short;

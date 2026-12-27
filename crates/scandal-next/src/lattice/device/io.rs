@@ -4,7 +4,8 @@ use super::*;
 use scandal_next_core::seam::Name;
 
 pub(super) type Args = Vec<(Span, Input<Bytes>)>;
-pub(super) type Wants = (SegQueue<(Args,u64)>,AtomicU64);
+/// What is wanted, by the first row that asked, and its bytes.
+pub(super) type Wants = (Mutex<Vec<(u64,Args,u64)>>,AtomicU64);
 
 pub(super) fn fetch(after:&scandal_next_core::cursor::Await<'_,Op,Bytes>, wants:&mut (Args,u64), op:Option<Op>, i:usize, args:&Args) {
     let inputs:Vec<_> = args.iter().map(|(_,cell)| cell.clone()).collect();
@@ -24,40 +25,29 @@ pub(super) fn bytes(args:&Args, span:Span) -> Option<ByteBuffer> {
     args.iter().find(|(s,_)| *s==span)?.1.value.get().map(|b|b.0.clone())
 }
 
-pub(super) fn offer(queue:&Wants,(args,page):(Args,u64)) {
+pub(super) fn offer(queue:&Wants,at:u64,(args,page):(Args,u64)) {
     if args.is_empty() { return }
     queue.1.fetch_add(args.iter().map(|(s,_)|u64::from(s.len)).sum(),Relaxed);
-    queue.0.push((args,page));
+    queue.0.lock().push((at,args,page));
 }
 
 impl Device {
-    /// One ready piece per consumer, one wave being read and one queued
-    /// for refill. A smaller target never revokes reads.
-    pub(super) fn slots(&self) -> usize {
-        self.readers.as_ref().map_or(self.capacity, |depth|
-            self.capacity.min(self.workers.saturating_add(depth.load(Relaxed).saturating_mul(2))))
-    }
-
     pub(super) fn issue(&self,now:u64) -> bool {
-        let slots = self.slots();
+        let slots = self.capacity;
         let Self { wait_slot:parked,wants,flying,link,busy,outstanding,scan,records,notify,.. } = self;
-        if parked.load(Acquire) || wants.0.is_empty() || flying.load(Acquire)>=slots || busy.swap(true,AcqRel) { return false }
+        if parked.load(Acquire) || flying.load(Acquire)>=slots || busy.swap(true,AcqRel) { return false }
         let free = slots.saturating_sub(flying.load(Acquire));
-        let mut page = 0;
-        let mut all:Args = (0..wants.0.len()).map_while(|_|wants.0.pop())
-            .flat_map(|(args,n)| { page = page.max(n); args }).collect();
+        let (mut page,mut first) = (0,u64::MAX);
+        let mut all:Args = std::mem::take(&mut *wants.0.lock()).into_iter()
+            .flat_map(|(at,args,n)| { page = page.max(n); first = first.min(at); args }).collect();
         all.sort_unstable_by_key(|p| p.0);
         let volume:u64 = all.iter().map(|(s,_)|u64::from(s.len)).sum();
         // What costs as much to transfer as a read costs before its first byte. Halving a
         // read any further takes more than it saves. Nothing says so of the first one.
         let (gap,trip) = (link.gap(),link.price().map_or(u64::MAX,|_|link.gap()));
-        // An indivisible page also sets a lower bound on a slot.
+        // An indivisible page also sets a lower bound.
         let biggest = all.iter().map(|(s,_)|u64::from(s.len)).max().unwrap_or(0);
-        let flight = volume + outstanding.load(Acquire);
-        // Spread the bytes over the readers that can run together.
-        // Queued replacements and ready CPU work add no transfer lanes.
-        let lanes = self.readers.as_ref().map_or(slots, |n| n.load(Relaxed).clamp(1, slots));
-        let share = flight.div_ceil(lanes as u64).max(trip).max(biggest).max(page);
+        let share = trip.max(biggest).max(page);
         let mut jobs:Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
         let mut rest = vec![];
         for (span,slot) in all {
@@ -72,6 +62,7 @@ impl Device {
                 jobs.push((name,span.offset..end,vec![slot]));
             } else { rest.push((span,slot)); }
         }
+        let landed = self.landed.clone();
         let (active,notify) = (flying.clone(),notify.clone());
         let count = jobs.len();
         let balance = outstanding.clone();
@@ -81,6 +72,7 @@ impl Device {
             records.issue(n,bytes)
         },move |n| {
             balance.fetch_sub(n,AcqRel);
+            landed.fetch_add(n,Relaxed);
             active.fetch_sub(1,AcqRel);
             notify();
         });
@@ -90,7 +82,7 @@ impl Device {
             rest.extend(pieces.into_iter().map(|p|(Span { object,offset:p.rows.start,len:(p.rows.end-p.rows.start) as u32 },p)));
         }
         wants.1.fetch_sub(volume,Relaxed);
-        offer(wants,(rest,page));
+        offer(wants,first,(rest,page));
         busy.store(false,Release);
         sent
     }

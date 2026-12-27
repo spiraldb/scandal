@@ -41,10 +41,11 @@ type Path = VecDeque<(u64,Arc<AtomicU64>)>;
 type Expose<'a> = dyn Fn(usize,Goal,usize,u64)+'a;
 type SendWork<'a> = Push<'a,Op>;
 type Fields = Vec<(usize,usize,bool)>;
-/// What a worker did last, and what it costs it to take up work.
-type Habit = (Option<Role>,u64);
+/// What a worker did last, what it costs it to take up work, and the time and units it has not told the others of.
+type Habit = (Option<Role>,u64,[u64;2]);
 
 /// The first sample as it is, then each new one counts as much as all before it.
+pub(super) fn x(b:u64)->bool { static X:std::sync::OnceLock<u64>=std::sync::OnceLock::new(); *X.get_or_init(||std::env::var("X").ok().and_then(|v|v.parse().ok()).unwrap_or(0))&b!=0 }
 fn halfway(mean:u64,ns:u64) -> u64 { if mean==0 { ns } else { mean.midpoint(ns) } }
 
 struct Device {
@@ -57,7 +58,7 @@ struct Device {
     wait_slot:Arc<AtomicBool>, wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
     notify:Arc<dyn Fn()+Send+Sync>, objects:Vec<crate::lattice::Object>,
     busy:AtomicBool, outstanding:Arc<AtomicU64>,
-    wants:Wants, link:Arc<Link>, flying:Arc<AtomicUsize>, capacity:usize, readers:Option<Arc<AtomicUsize>>,
+    wants:Wants, link:Arc<Link>, flying:Arc<AtomicUsize>, capacity:usize, spent:[AtomicU64;2], landed:Arc<AtomicU64>,
     output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize,
     // When the host last took a batch, and the time between two.
     host:[AtomicU64;2],
@@ -84,7 +85,6 @@ impl Lattice {
         let scan = Arc::new(Cursor::new((0..workers).map(|_| Seat::default()).collect(),
             ring, (0,Goal::Describe), 0..1, 1, lattice.plan.rows()));
         let capacity = budget.lock().unwrap().cursor_slots();
-        let readers = config.bank.as_ref().unwrap().readers.clone();
         let records = Arc::new(Records::new(lattice.query.columns.len()));
         let wait_memory = Arc::new(AtomicBool::new(false));
         let wait_slot = Arc::new(AtomicBool::new(false));
@@ -100,7 +100,7 @@ impl Lattice {
             boundaries:(0..=groups.len()).map(|_|AtomicUsize::new(0)).collect(),
             lattice,ordered,scan,workers,prefix,speculative,advice,records:records.clone(),groups,width,
             planning:Default::default(),front:Default::default(),history:Default::default(),
-            budget,wait_slot,wait_memory,wake,notify,objects:config.objects,capacity,readers,link:Default::default(),
+            budget,wait_slot,wait_memory,wake,notify,objects:config.objects,capacity,spent:Default::default(),landed:Default::default(),link:Default::default(),
             busy:Default::default(),outstanding:Default::default(),wants:Default::default(),flying:Default::default(),
             output:Default::default(),sequence:Default::default(),drain:Default::default(),host:Default::default(),
         });
@@ -111,7 +111,7 @@ impl Lattice {
         for _ in 0..workers {
             let (root,scan) = (root.clone(),scan.clone());
             let mut worker = scan.seat().unwrap();
-            let mut role = (None,0);
+            let mut role = Habit::default();
             seats.push(Box::new(move |now| {
                 let step = root.load().as_ref().map(|d|d.poll(&mut worker,&mut role,now));
                 match step {
@@ -169,37 +169,49 @@ impl Device {
                 .filter(|(_,_,seen)|!self.lattice.query.deletes || seen.is_some()).map(|(_,cut,_)|1.-cut).product::<f64>();
             if start.saturating_sub(from) as f64*survive >= self.needed.load(Acquire) as f64 { return false }
         }
-        lead<self.slots() && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
+        // The next files' footers, one for each worker.
+        lead<self.workers && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
     }
-    fn schedule(&self,idle:bool,(role,movement):&mut Habit,polled:u64) -> bool {
-        let bytes = self.wants.1.load(Relaxed);
-        if bytes==0 && self.front.is_empty() { return false }
-        let flights = self.flying.load(Acquire);
-        let (wait,movement) = (self.link.wait_ns(polled).max(1),*movement);
+    /// How long all workers would be busy with what is runnable and what `bytes` will bring.
+    /// Before anything has been measured one offer is enough.
+    fn cover(&self,bytes:u64) -> u64 {
+        let [spent,units] = self.spent.each_ref().map(|n|u128::from(n.load(Relaxed)));
+        let landed = u128::from(self.landed.load(Relaxed));
+        let stock = self.scan.stock() as u128;
+        if spent==0 || landed==0 { return if bytes==0 && stock==0 { 0 } else { u64::MAX } }
+        ((stock*spent/units + u128::from(bytes)*spent/landed)/self.workers as u128) as u64
+    }
+    /// Whether one more read is worth starting now, and the row whose stretch needs it most.
+    /// It is while workers would run dry before a read that starts now could land.
+    fn need(&self,now:u64,movement:u64) -> Option<u64> {
+        let start = self.wants.0.lock().iter().map(|w|w.0).min()?;
+        let pending = self.flying.load(Acquire)+self.scan.stock();
+        (pending<self.workers || self.cover(self.outstanding.load(Relaxed))<self.link.wait_ns(now)+movement).then_some(start)
+    }
+    /// Whoever would sleep plans. A busy worker does before what is wanted runs dry.
+    fn schedule(&self,idle:bool,(role,movement,_):&mut Habit,polled:u64) -> bool {
+        let need = self.need(polled,*movement);
+        if need.is_none() && self.front.is_empty() { return false }
         let plan = self.lattice.ledger.rates.load().recipe(Goal::Visible(0),0.).map_or(0,|(begun,each)|(begun+each) as u64);
-        let mut wanted = Marks::new(1,1,plan,wait,movement);
-        // Before anything has landed one offer is enough.
-        wanted.cover_ns = u128::from(bytes).saturating_mul(1_000_000_000).checked_div(self.link.drain().into())
-            .map_or(if bytes==0 { 0 } else { u64::MAX },|ns|ns as u64);
-        let io = Marks::new(flights as u64+self.scan.stock().min(self.slots()) as u64,self.workers,wait.div_ceil(self.slots() as u64),wait,movement);
+        let wait = self.link.wait_ns(polled)+*movement;
+        let coming = self.outstanding.load(Relaxed);
+        let marks = |cover_ns,low_ns| Marks { cover_ns,low_ns,high_ns:low_ns+*movement };
+        let short = self.flying.load(Acquire)+self.scan.stock()+self.wants.0.lock().len()<self.workers;
+        let wanted = if short { marks(0,u64::MAX-*movement) } else { marks(self.cover(self.wants.1.load(Relaxed)+coming),wait+plan) };
         // Not before the host has taken two: it may want nothing until the end.
-        let cpu = Marks::new(self.output.len() as u64,self.workers,self.host[1].load(Relaxed),0,movement);
-        let can_issue = bytes!=0 && flights<self.slots() && !self.wait_slot.load(Acquire);
-        let can_plan = !self.front.is_empty() && flights+self.wants.0.len()<self.slots() && (idle || io.below_low());
-        // Keep the neighbours of an offer together while a flight
-        // covers the next planning turn. An idle worker may still issue.
-        let refill = can_plan && flights>0 && wanted.below_low();
-        *role = Role::choose(*role,[(Role::Explore,can_plan.then_some(wanted)),(Role::Io,(can_issue && !refill).then_some(io)),
-            (Role::Cpu,(!idle).then_some(cpu))]);
-        if *role==Some(Role::Io) && self.issue(polled) { return true }
-        if can_plan && (*role==Some(Role::Explore) || idle) {
-          for _ in 0..self.front.len() {
-            let Some((start,file,gate)) = self.front.pop() else { break };
-            if self.admit(start,file) { gate.land((),|f|f()); return true }
-            self.front.push((start,file,gate));
-          }
+        let cpu = Marks::new(self.output.len() as u64,self.workers,self.host[1].load(Relaxed),0,*movement);
+        let can_issue = need.is_some() && !self.wait_slot.load(Acquire);
+        if idle && can_issue && self.issue(polled) { return true }
+        *role = Role::choose(role.filter(|_|!idle),[(Role::Explore,(!self.front.is_empty()).then_some(wanted)),
+            (Role::Io,can_issue.then_some(marks(self.cover(coming),wait))),(Role::Cpu,(!idle).then_some(cpu))]);
+        if *role==Some(Role::Explore) {
+            for _ in 0..self.front.len() {
+                let Some((start,file,gate)) = self.front.pop() else { break };
+                if self.admit(start,file) { gate.land((),|f|f()); return true }
+                self.front.push((start,file,gate));
+            }
         }
-        idle && can_issue && self.issue(polled)
+        *role!=Some(Role::Cpu) && can_issue && self.issue(polled)
     }
     fn rank(&self,rows:&mut RowSet,end:u64) -> bool {
         if !self.prefix { return false }
@@ -239,7 +251,7 @@ impl Device {
         }
         if self.schedule(!self.scan.available(),role,polled) { return Ok(Progress::Continue) }
         let polled = now();
-        let movement = &mut role.1;
+        let (_,movement,own) = role;
         let result = worker.run_io(|&(g,goal),range,seat,push,after,delay| {
             let begin = now();
             *movement = halfway(*movement,begin.saturating_sub(polled));
@@ -254,10 +266,18 @@ impl Device {
             let Some(file) = self.active[g].load_full() else { return Ok(()) };
             let mut fields = vec![];
             let units = file.run(self,goal,range,push,&expose,&mut fields,seat,now)?;
-            io::offer(&self.wants,file.offer(fields,after));
+            file.offer(self,fields,after);
+            let took = now().saturating_sub(begin);
             if matches!(goal,Goal::Visible(_)) {
-                seat.2.push((goal,units as u64,0,now().saturating_sub(begin)));
+                seat.2.push((goal,units as u64,0,took));
                 self.lattice.publish_samples(&mut seat.2);
+            } else if goal!=Goal::Entries {
+                own[0] += took;
+                own[1] += 1;
+                // The first tells at once, then each at its handoffs.
+                if matches!(goal,Goal::Reduce(_)) || self.spent[1].load(Relaxed)==0 {
+                    for (all,own) in self.spent.iter().zip(own) { all.fetch_add(std::mem::take(own),Relaxed); }
+                }
             }
             Ok(())
         },|&(g,op),push| {

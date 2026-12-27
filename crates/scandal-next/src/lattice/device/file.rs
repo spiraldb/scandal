@@ -31,7 +31,7 @@ impl Device {
         let request = |goal,args:&Args| {
             let mut pending = (vec![],0);
             io::fetch(after,&mut pending,Some((g,goal)),0,args);
-            io::offer(&self.wants,pending);
+            io::offer(&self.wants,at,pending);
         };
         let (mut root,mut args) = match self.opening[g].lock().take() {
             Some(turn) => turn,
@@ -146,51 +146,43 @@ impl File {
         }
         Ok(charge.max(1))
     }
-    fn plan(&self,d:&Device,start:usize,expose:&Expose<'_>,push:&SendWork<'_>,fields:&mut Fields) -> VortexResult<usize> {
+    fn plan(&self,d:&Device,i:usize,expose:&Expose<'_>,push:&SendWork<'_>,fields:&mut Fields) -> VortexResult<()> {
         let (lattice,cols,goal) = (&d.lattice,&self.cols,Goal::Visible(0));
         let tests = &lattice.query.conditions;
-        let stop = if d.speculative {start+1} else {self.strips.len()};
-        let mut units = 0;
-        for i in start..stop {
-            if i>=self.through.load(Acquire) { break }
-            let span = &self.strips[i].0;
-            if i>start && (i-start+d.flying.load(Acquire)+d.wants.0.len()>=d.slots() ||
-                !d.admit(self.at+span.start,None)) {
-                expose(self.g,goal,i,self.at+span.start);
-                break
+        let span = &self.strips[i].0;
+        if i>=self.through.load(Acquire) { return Ok(()) }
+        let Some(grant) = d.fund(self.strip(i),self.at+span.start,self.install(i)?) else {
+            expose(self.g,goal,i,self.at+span.start);
+            return Ok(())
+        };
+        // The starting stretch bought this page. A later
+        // user can outlive its buyer.
+        for (col,c) in cols.iter().enumerate() {
+            let j = page_at(c,span.end-1);
+            let rows = &c.2[j].rows;
+            if span.start<=rows.start && rows.end>span.end {
+                *self.retained[col][j].1.lock() = Some(grant.clone());
             }
-            units = i-start+1;
-            let Some(grant) = d.fund(self.strip(i),self.at+span.start,self.install(i)?) else {
-                expose(self.g,goal,i,self.at+span.start);
-                break
-            };
-            // The starting stretch bought this page. A later
-            // user can outlive its buyer.
-            for (col,c) in cols.iter().enumerate() {
-                let j = page_at(c,span.end-1);
-                let rows = &c.2[j].rows;
-                if span.start<=rows.start && rows.end>span.end {
-                    *self.retained[col][j].1.lock() = Some(grant.clone());
-                }
-            }
-            let version = d.proof_version();
-            let mut state = self.strip(i).state.lock();
-            // The same resident evidence can exclude a different
-            // set of pages after a delivery. Only the planner writes.
-            if self.proofs.load().as_ref().unwrap().0!=version {
-                self.proofs.store(Some(Arc::new((version,lattice.judge(&self.tables.lock())?))));
-            }
-            for (id,accept,reject) in &self.proofs.load().as_ref().unwrap().1 {
-                state.2[id.0 as usize] = tests.get(*id).generation();
-                state.0 = state.0.difference(reject);
-                if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() { state.1.push(*id) }
-            }
-            drop(state);
-            self.choose(d,push,fields,goal,i,None);
-            if i+1==stop && stop<self.strips.len() { expose(self.g,goal,stop,self.at+span.end) }
-            if i+1==self.strips.len() { d.advance(self.g+1,expose) }
         }
-        Ok(units)
+        // Another worker may take the next stretch from here.
+        if i+1==self.strips.len() { d.advance(self.g+1,expose) }
+        else { expose(self.g,goal,i+1,self.at+span.end) }
+        let version = d.proof_version();
+        // The same resident evidence can exclude a different set of pages after a delivery.
+        let mut proofs = self.proofs.load_full().unwrap();
+        if proofs.0!=version {
+            proofs = Arc::new((version,lattice.judge(&self.tables.lock())?));
+            self.proofs.store(Some(proofs.clone()));
+        }
+        let mut state = self.strip(i).state.lock();
+        for (id,accept,reject) in &proofs.1 {
+            state.2[id.0 as usize] = tests.get(*id).generation();
+            state.0 = state.0.difference(reject);
+            if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() { state.1.push(*id) }
+        }
+        drop(state);
+        self.choose(d,push,fields,goal,i,None);
+        Ok(())
     }
 
     fn release_payload(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,seat:&mut Seat,
@@ -209,14 +201,15 @@ impl File {
         Ok(())
     }
 
-    pub(super) fn offer(&self,fields:Fields,after:&Await<'_,Op,Bytes>) -> (Args,u64) {
+    pub(super) fn offer(&self,d:&Device,fields:Fields,after:&Await<'_,Op,Bytes>) {
+        let Some(at) = fields.iter().map(|&(col,i,_)|self.at+self.cols[col].2[i].rows.start).min() else { return };
         let mut pending = (vec![],0);
         for (col,i,open) in fields {
             let input = self.inputs[col][i].lock();
             let Some((_,args,..)) = input.as_ref() else { assert!(!open); continue };
             io::fetch(after,&mut pending,open.then_some((self.g,Goal::Open(self.cols[col].0))),i,args);
         }
-        pending
+        io::offer(&d.wants,at,pending);
     }
     pub(super) fn run(&self,d:&Device,goal:Goal,range:Range<usize>,push:&SendWork<'_>,expose:&Expose<'_>,
         fields:&mut Fields,seat:&mut Seat,now:&dyn Fn()->u64) -> VortexResult<usize> {
@@ -234,7 +227,7 @@ impl File {
                     d.begin_file(self.g,expose)
                 }
                 Goal::Rank => if i<self.through.load(Acquire) { self.choose(d,push,fields,goal,i,None) },
-                Goal::Visible(_) => return self.plan(d,i,expose,push,fields),
+                Goal::Visible(_) => self.plan(d,i,expose,push,fields)?,
                 Goal::Open(key) => {
                     let col = key.index() as usize;
                     let column = &cols[col];
