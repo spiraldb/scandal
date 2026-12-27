@@ -438,3 +438,21 @@ fn exact_dictionary_and_parent_nulls() -> VortexResult<()> {
     assert_eq!(v, [2u64.into(), 7i32.into(), 7i32.into(), 2u64.into(), 2i32.into(), 9i32.into()]);
     Ok(())
 }
+
+#[path = "../../scandal-next/tests/support/shares.rs"]
+mod shares;
+
+#[test]
+fn shares_match_the_older_core() {
+    let session = scandal::session::new_scan_session();
+    let groups: Vec<_> = (0..3).map(|g| batch(vec![
+        ("k", Arc::new(arrow_array::Int64Array::from_iter_values((g * 3000..(g + 1) * 3000).map(|x| x * 7919 % 9001))) as ArrayRef),
+        ("s", Arc::new(StringArray::from_iter((0..3000).map(|x| (x % 5 != 0).then(|| format!("text {}", x % 700)))))),
+    ])).collect();
+    for compression in [None, Some(CompressionType::ZSTD)] {
+        let file = write(&groups, compression);
+        let dtype = session.arrow().from_arrow_schema(&groups[0].schema()).unwrap();
+        let plan = || Arc::new(Directory::plan(dtype.clone(), vec![open(0, file.len() as u64, session.clone()).unwrap()]));
+        shares::check(plan, &shares::file(&file), &session, "k", &[0, 1]);
+    }
+}

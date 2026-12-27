@@ -135,3 +135,14 @@ fn count_uses_only_the_footer() {
     let data = write(&sample(), &[]);
     assert_eq!(count(&data).unwrap(), (11500, 65536));
 }
+
+#[path = "../../scandal-next/tests/support/shares.rs"]
+mod shares;
+
+#[test]
+fn shares_match_the_older_core() {
+    let gone = |n: usize| Some((0..n).map(|i| i % 3 == 0).collect());
+    let data = write(&sample(), &[None, gone(2500), gone(5000)]);
+    let plan = || std::sync::Arc::new(scandal_next_tablet::plan(scandal_next_format::File { object: 0, len: data.len() as u64 }).unwrap());
+    shares::check(plan, &shares::file(&data), &scandal::session::new_scan_session(), "id", &[0, 1, 2]);
+}

@@ -553,3 +553,25 @@ fn one_data_page_is_the_decoded_shape_of_the_chunk() {
         assert!(matches!(page.shape(),Shape::Leaf(_)),"{page:?}");
     }
 }
+
+#[path = "../../scandal-next/tests/support/shares.rs"]
+mod shares;
+
+#[test]
+fn shares_match_the_older_core() {
+    let session = scandal::session::new_scan_session();
+    let batch = RecordBatch::try_from_iter([
+        ("k", Arc::new(Int64Array::from_iter_values((0..9000).map(|x| x * 7919 % 9001))) as ArrayRef),
+        ("s", Arc::new(StringArray::from_iter((0..9000).map(|x| (x % 5 != 0).then(|| format!("text {}", x % 700)))))),
+        ("d", Arc::new(Float64Array::from_iter_values((0..9000).map(|x| f64::from(x) / 3.0)))),
+    ]).unwrap();
+    for dictionary in [false, true] {
+        let props = WriterProperties::builder().set_dictionary_enabled(dictionary)
+            .set_max_row_group_row_count(Some(4000)).set_data_page_row_count_limit(500).set_write_batch_size(100).build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        let file = Bytes::from(writer.into_inner().unwrap());
+        let plan = common::load(&mut Rng(0), open, &file, &session).unwrap();
+        shares::check(|| Arc::clone(&plan), &shares::file(&file), &session, "k", &[0, 1, 2]);
+    }
+}

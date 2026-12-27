@@ -281,3 +281,21 @@ fn nested_multiple_blocks() {
         }
     }
 }
+
+#[path = "../../scandal-next/tests/support/shares.rs"]
+mod shares;
+
+#[test]
+fn shares_match_the_older_core() {
+    let session = scandal::session::new_scan_session();
+    let batch = RecordBatch::try_from_iter([
+        ("k", Arc::new(Int64Array::from_iter_values((0..9000).map(|x| x * 7919 % 9001))) as ArrayRef),
+        ("s", Arc::new(StringArray::from_iter((0..9000).map(|x| (x % 5 != 0).then(|| format!("text {}", x % 700)))))),
+        ("d", Arc::new(Float64Array::from_iter_values((0..9000).map(|x| f64::from(x) / 3.0)))),
+    ]).unwrap();
+    for version in [ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2] {
+        let file = write(&batch, &Options { version, rows: 1000, page: 16384, settings: Default::default() });
+        let plan = common::load(&mut Rng(0), open, &file, &session).unwrap();
+        shares::check(|| Arc::clone(&plan), &shares::file(&file), &session, "k", &[0, 1, 2]);
+    }
+}

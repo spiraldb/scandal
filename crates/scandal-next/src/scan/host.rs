@@ -61,13 +61,12 @@ pub enum Engine {
     Present,
     /// The core with the planner as its frontier.
     Owner,
-    /// Prototype cursor on a host-supplied device.
+    /// Prototype cursor. A host without a bank gets the reads from [`Worker::step`].
     Cursor,
 }
 
 impl Engine {
     /// Process default for hosts that do not select an engine explicitly.
-    /// The cursor requires a host device bank.
     fn chosen() -> Self {
         static CHOSEN: OnceLock<Engine> = OnceLock::new();
         *CHOSEN.get_or_init(|| match std::env::var("SCANDAL_NEXT_ENGINE").as_deref() {
