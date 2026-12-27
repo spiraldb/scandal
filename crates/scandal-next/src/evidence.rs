@@ -14,7 +14,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use crate::condition::{Condition, ConditionId, Conditions, Runs, ZoneTable};
 use crate::fields::{Field, Path};
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, Dictionary, Evidence, Need, Plan, Shape};
+use crate::plan::{AnyCell, Dictionary, Need, Plan, Shape};
 use crate::query::Output;
 use crate::reads::Class;
 use crate::region::{Rows, root_rows};
@@ -143,31 +143,6 @@ impl Conditions {
             }
         }
         paths
-    }
-}
-
-impl<const R: bool> Plan<R> {
-    pub(crate) fn zone_cells<'a>(
-        &'a self,
-        path: &'a crate::plan::FieldPath,
-        membership: bool,
-    ) -> impl Iterator<Item = (Kind, Arc<dyn AnyCell>)> + 'a {
-        self.evidence().iter().filter_map(move |offer| match offer {
-            Evidence::Zones(get) => get(path).map(|t| {
-                (
-                    if R {
-                        Kind::TreeZones
-                    } else {
-                        Kind::ColumnZones
-                    },
-                    t.erase(),
-                )
-            }),
-            Evidence::Membership(get) if membership => {
-                get(path).map(|t| (Kind::Membership, t.erase()))
-            }
-            Evidence::Membership(_) => None,
-        })
     }
 }
 

@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use rustc_hash::FxHashSet;
 use scandal::kernel::RowSet;
 use scandal::kernel::group_by::GroupScratch;
-use scandal::plan::FieldOrdinal;
 use scandal_next_core::cursor::Ask;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::ByteBuffer;
@@ -17,13 +16,13 @@ use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::batch;
-use crate::condition::{ConditionId, ZoneTable};
+use crate::condition::ConditionId;
 use crate::explore::{Explore, Explored};
 use crate::handle::{Handle, WeakHandle};
 #[cfg(test)]
 use crate::ledger::Kind;
 use crate::ledger::Ledger;
-use crate::plan::{Cell, Evidence, Leaf, Need, Plan, Span};
+use crate::plan::{Leaf, Need, Plan, Span};
 use crate::policy::{
     BATCH_BYTES, BATCH_ROWS, CONSUMPTION, LIMIT_MARGIN, Link, MAX_GAP, MIN_BATCH_BYTES,
     REGION_BATCHES, Window,
@@ -177,28 +176,6 @@ enum Claim {
 
 /// Dropped after the locks.
 type Dropped = Vec<Entry>;
-
-impl Plan {
-    /// A planner may convert resident metadata but must never issue an optional read.
-    /// Return the source cell too, so a host can reuse the conversion for this snapshot.
-    pub fn resident_zones(
-        &self,
-        field: FieldOrdinal,
-        session: &VortexSession,
-    ) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
-        self.evidence().iter().find_map(|offer| {
-            let Evidence::Zones(get) = offer else {
-                return None;
-            };
-            let cell = get(&[field])?;
-            let table = crate::seam::load(&cell, session, |_| {
-                Err(vortex_err!("nonresident statistics"))
-            })
-            .ok()?;
-            table.covers(self.rows()).then_some((cell, table))
-        })
-    }
-}
 
 impl Present {
     #[cfg(test)]

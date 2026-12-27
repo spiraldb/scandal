@@ -428,7 +428,7 @@ impl Slot {
             node: Arc::clone(node),
             _holds: holds,
         };
-        let bytes = source.leaf().map_or(0, leaf_bytes);
+        let bytes = source.leaf().map_or(0, crate::plan::leaf_bytes);
         // Exploration can run ahead of a stalled filter. If the leaf would not
         // fit, consult the lender when its wave is admitted instead.
         let lend = reads
@@ -942,16 +942,6 @@ impl Source {
             }
         }
     }
-}
-
-pub fn leaf_bytes(leaf: &Leaf) -> usize {
-    leaf.inputs
-        .iter()
-        .map(|need| match need {
-            Need::Bytes(span) => span.len as usize,
-            Need::Value(_) => 0,
-        })
-        .sum()
 }
 
 /// A walk over slots and what they depend on. It only ever locks one slot at a time. What it finds

@@ -18,6 +18,7 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::condition::ZoneTable;
+use crate::ledger::Kind;
 
 mod deletes;
 mod list;
@@ -983,7 +984,7 @@ impl ColumnPlan {
                     .sum(),
             ),
             Shape::Dict { codes, .. } => codes.coarse_bytes(),
-            Shape::Leaf(leaf) => Some(crate::resolve::leaf_bytes(leaf)),
+            Shape::Leaf(leaf) => Some(leaf_bytes(leaf)),
             _ => None,
         }
     }
@@ -1165,5 +1166,64 @@ impl<const R: bool> fmt::Debug for Plan<R> {
                 ""
             }
         )
+    }
+}
+
+impl Plan {
+    /// A planner may convert resident metadata but must never issue an optional read.
+    /// Return the source cell too, so a host can reuse the conversion for this snapshot.
+    pub fn resident_zones(
+        &self,
+        field: FieldOrdinal,
+        session: &VortexSession,
+    ) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
+        self.evidence().iter().find_map(|offer| {
+            let Evidence::Zones(get) = offer else {
+                return None;
+            };
+            let cell = get(&[field])?;
+            let table = crate::seam::load(&cell, session, |_| {
+                Err(vortex_err!("nonresident statistics"))
+            })
+            .ok()?;
+            table.covers(self.rows()).then_some((cell, table))
+        })
+    }
+}
+
+
+pub(crate) fn leaf_bytes(leaf: &Leaf) -> usize {
+    leaf.inputs
+        .iter()
+        .map(|need| match need {
+            Need::Bytes(span) => span.len as usize,
+            Need::Value(_) => 0,
+        })
+        .sum()
+}
+
+
+impl<const R: bool> Plan<R> {
+    pub(crate) fn zone_cells<'a>(
+        &'a self,
+        path: &'a crate::plan::FieldPath,
+        membership: bool,
+    ) -> impl Iterator<Item = (Kind, Arc<dyn AnyCell>)> + 'a {
+        self.evidence().iter().filter_map(move |offer| match offer {
+            Evidence::Zones(get) => get(path).map(|t| {
+                (
+                    if R {
+                        Kind::TreeZones
+                    } else {
+                        Kind::ColumnZones
+                    },
+                    t.erase(),
+                )
+            }),
+            Evidence::Membership(get) if membership => {
+                get(path).map(|t| (Kind::Membership, t.erase()))
+            }
+            Evidence::Membership(_) => None,
+        })
     }
 }

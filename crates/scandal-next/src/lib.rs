@@ -2,6 +2,7 @@
 
 pub mod aggregate;
 #[cfg(feature = "audit")]
+#[path = "../tests/support/audit/mod.rs"]
 pub mod audit;
 mod batch;
 pub mod condition;
