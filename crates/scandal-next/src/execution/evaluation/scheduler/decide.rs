@@ -90,7 +90,7 @@ impl File {
             if d.top.is_none() || !test.is_advice() || !state.1.is_empty() {
                 let needed = state.0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
                 drop(state);
-                return self.require(d, push, fields, i, Goal::Test(id), &test.input.columns, &needed);
+                return self.require(d, push, fields, (Goal::Test(id), i), &test.input.columns, &needed);
             }
         }
         if let Some(top) = &d.top {
@@ -103,7 +103,7 @@ impl File {
             let keys = &program.query.conditions.iter().last().unwrap().input.columns;
             let live = state.0.clone();
             drop(state);
-            return self.require(d, push, fields, i, Goal::Rank, keys, &live);
+            return self.require(d, push, fields, (Goal::Rank, i), keys, &live);
         }
         if d.prefix && goal != Goal::Rank {
             drop(state);
@@ -114,8 +114,8 @@ impl File {
     }
 
     fn require(
-        &self, d: &Scheduler, push: &SendWork<'_>, fields: &mut Fields, i: usize,
-        goal: Goal, columns: &[usize], needed: &RowSet,
+        &self, d: &Scheduler, push: &SendWork<'_>, fields: &mut Fields,
+        (goal, i): (Goal, usize), columns: &[usize], needed: &RowSet,
     ) -> VortexResult<()> {
         let cols = &self.cols;
         let strip = &self.strip(i).decision;

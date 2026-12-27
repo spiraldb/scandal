@@ -45,6 +45,23 @@ pub(crate) async fn export_table(dir: &TempDir) -> NextTable {
     NextTable::open([path]).await.unwrap()
 }
 
+#[tokio::test]
+async fn arrow_slices_keep_the_session_size_and_the_last_partial_batch() {
+    let dir = TempDir::new().unwrap();
+    let exec = NextExec::try_new(export_table(&dir).await, vec![0], vec![], None, 1).unwrap();
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(997));
+    let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+    let mut values = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
+        assert!(batch.num_rows() <= 997);
+        let column = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        values.extend_from_slice(column.values());
+    }
+    values.sort_unstable();
+    assert_eq!(values, (0..70_000).collect::<Vec<_>>());
+}
+
 /// The rows were scanned, and one partition could not convert its share.
 #[tokio::test]
 async fn every_partition_hears_of_a_failed_export() {

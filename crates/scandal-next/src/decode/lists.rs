@@ -41,6 +41,7 @@ pub(crate) struct Wanted<'a> {
     pub masks: Vec<FieldMask>,
     pub keep: Option<&'a Keep>,
     pub(crate) limit: Option<u64>,
+    pub lengths: bool,
     pub membership: Option<&'a Membership>,
 }
 impl From<Vec<FieldMask>> for Wanted<'_> {

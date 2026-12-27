@@ -114,7 +114,15 @@ impl<E: IntegerPType> RunEndExporter<E> {
                 .to_usize()
                 .vortex_expect("run length fits usize");
             let code = u32::try_from(first_run + index).vortex_expect("run index exceeds u32");
-            remaining[..run_len].fill(code);
+            // Like Vortex's RunWriter, use one vector store for short
+            // runs. Subsequent runs overwrite the surplus. The final
+            // selection has no padding, so keep the tail exact.
+            const LANES: usize = 256 / u32::BITS as usize;
+            if run_len <= LANES && remaining.len() >= LANES {
+                remaining[..LANES].fill(code);
+            } else {
+                remaining[..run_len].fill(code);
+            }
             remaining = &mut remaining[run_len..];
             if remaining.is_empty() {
                 return;

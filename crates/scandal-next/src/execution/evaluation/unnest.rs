@@ -257,6 +257,7 @@ impl crate::query::BoundQuery {
                     keep: unnest.keep.as_ref(),
                     limit,
                     membership: None,
+                    lengths: false,
                 };
             }
             // The name of the list means the element there.

@@ -78,6 +78,7 @@ fn open_file(
     apart: bool,
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
+    scandal_parquet::pages::vortex_page::register_parquet_page_kernels(session);
     let session = session.clone();
     Cell::trailer(object, len, move |(last, prefix)| {
         let start = len - last.len() as u64;
