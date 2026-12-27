@@ -1,6 +1,7 @@
 //! Scan-specific subscriptions and priority for the shared read queue.
 use super::*;
 pub(super) use crate::reads::bytes;
+pub(super) type Arg = scope::Arg<Resume<Op>>;
 pub(super) type Args = scope::Args<Resume<Op>>;
 
 pub(super) fn fetch(
