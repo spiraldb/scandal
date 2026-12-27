@@ -1,0 +1,75 @@
+//! Charge the exact ranges after opening the footer. Keep all indexes outside its tail.
+#[allow(dead_code)]
+mod common;
+
+use std::ops::Range;
+use std::sync::Arc;
+use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use bytes::Bytes;
+use parquet::arrow::ArrowWriter;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter};
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use scandal::kernel::RowSet;
+use scandal::plan::FieldOrdinal;
+use scandal_next::fields::Path;
+use scandal_next::scan::{Config, Engine, Query, Scan, Wanted};
+use scandal_next_parquet::open;
+use vortex_expr::{col, eq, lit};
+
+const GROUP: usize = 600_000;
+
+fn file(groups:usize) -> (Bytes,ParquetMetaData) {
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_offset_index_disabled(false)
+        .set_data_page_row_count_limit(50_000)
+        .set_write_batch_size(50_000)
+        .set_bloom_filter_enabled(true)
+        .set_bloom_filter_fpp(0.0001)
+        .build();
+    let mut bytes = vec![];
+    let values = Int64Array::from_iter_values((0..GROUP as i64).map(|i|2*i));
+    let batch = RecordBatch::try_from_iter([("x",Arc::new(values) as ArrayRef)]).unwrap();
+    let mut writer = ArrowWriter::try_new(&mut bytes,batch.schema(),Some(props)).unwrap();
+    for _ in 0..groups {
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+    }
+    writer.close().unwrap();
+    let meta = ParquetMetaDataReader::new().parse_and_finish(&Bytes::copy_from_slice(&bytes)).unwrap();
+    bytes.resize(bytes.len()+(1<<16),0);
+    ParquetMetaDataWriter::new(&mut bytes,&meta).finish().unwrap();
+    (bytes.into(),meta)
+}
+
+fn ranges(file:&Bytes,rows:Option<RowSet>,key:Option<i64>,latency:u64,expected:usize) -> Vec<Range<u64>> {
+    let session = scandal::session::new_scan_session();
+    let mut rng = common::Rng(1);
+    let plan = common::load(&mut rng,open,file,&session).unwrap();
+    let query = Query { rows,filter:key.map(|v|eq(col("x"),lit(v)).bind(plan.dtype()).unwrap()),
+        emit:Path::project(plan.dtype(),vec![FieldOrdinal(0).into()]).unwrap(),ordered:true,wanted:Wanted::All };
+    let mut config = Config::new(session);
+    config.engine = Engine::Cursor;
+    config.link.latency_ns = latency;
+    config.reads = 1;
+    let scan = Scan::open(plan,query,config).unwrap();
+    let mut reads = vec![];
+    let batches = common::drive(|s|reads.push(s.offset..s.offset+u64::from(s.len)),
+        &mut rng,&scan,std::slice::from_ref(file)).unwrap();
+    assert_eq!(batches.iter().map(|b|b.array.len()).sum::<usize>(),expected);
+    assert_eq!(scan.stats().reads,reads.len() as u64);
+    assert_eq!(scan.stats().bytes_read,reads.iter().map(|r|r.end-r.start).sum::<u64>());
+    reads
+}
+
+#[test]
+
+#[test]
+fn a_missing_key_costs_only_the_filter() {
+    let (file,meta) = file(1);
+    let chunk = meta.row_group(0).column(0);
+    let start = chunk.bloom_filter_offset().unwrap() as u64;
+    let len = chunk.bloom_filter_length().unwrap() as u64;
+    assert_eq!(ranges(&file,None,Some(101),100_000,0),[start..start+len]);
+}

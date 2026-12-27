@@ -4,6 +4,7 @@ use crate::lattice::rank;
 use std::sync::Weak;
 use pages::{Arrived,Found,Shared};
 use crate::condition::Runs;
+use crate::ledger::Kind;
 use crate::plan::{AnyCell,Children,Need,Retained};
 
 type Keys = FxHashMap<Span, Weak<Slot<Bytes,Box<dyn FnOnce()+Send>>>>;
@@ -92,6 +93,8 @@ impl Scope {
 /// A child of the root, its addresses, and its place among those visited.
 pub(super) type Group = (usize,Range<u64>,u64);
 
+pub(super) type Cold = Vec<(Range<u64>,usize,Kind,Arc<dyn AnyCell>)>;
+
 pub(super) type Tables = Vec<(Range<u64>, Vec<(usize, Arc<ZoneTable>)>)>;
 
 impl Lattice {
@@ -163,20 +166,20 @@ impl Lattice {
 
     /// The tables at hand, and those of the whole file that some test still needs. None if no row can
     /// pass, which is asked before layouts are read and before any of those tables is.
-    pub(in crate::lattice::cursor) fn zone_inputs(&self,rows:u64,found:Found,at:&Arrived<'_>,early:bool) -> VortexResult<Option<(Tables,Vec<(usize,Arc<dyn AnyCell>)>)>> {
+    pub(in crate::lattice::cursor) fn zone_inputs(&self,rows:u64,found:Found,at:&Arrived<'_>,early:bool) -> VortexResult<Option<(Tables,Cold)>> {
         let (mut tables,mut cold) = (vec![],vec![]);
         for (range,cells) in found {
             let whole = range==(0..rows);
             let mut warm = vec![];
-            for (i,cell) in cells {
+            for (i,kind,cell) in cells {
                 let mut spans = vec![];
                 pages::needs(cell.inputs(),at.scope,&mut spans,&mut vec![]);
                 // The parts of a file repeat what its own table says
                 // unless they came with a layout.
-                if !whole && cell.ready().is_none() && spans.is_empty() { continue }
+                if !whole && kind!=Kind::Membership && cell.ready().is_none() && spans.is_empty() { continue }
                 match self.table(&cell,at) {
                     Some(table) => warm.push((i,table)),
-                    None if whole && !at.missing.take().is_empty() => cold.push((i,cell)),
+                    None if (whole || kind==Kind::Membership) && !at.missing.take().is_empty() => cold.push((range.clone(),i,kind,cell)),
                     None => { at.missing.take(); }
                 }
             }
@@ -189,9 +192,10 @@ impl Lattice {
             let live = proofs.iter().fold(RowSet::from_range(0..rows),
                 |rows,(_,_,reject)| rows.difference(reject));
             if live.is_empty() { return Ok(None) }
-            cold.retain(|(i,_)| proofs.iter().any(|(id,accept,_)| {
+            cold.retain(|(range,i,kind,_)| proofs.iter().any(|(id,accept,_)| {
                 let test = self.query.conditions.get(*id);
-                test.is_usable() && test.input.columns.contains(i) && !live.difference(accept).is_empty()
+                test.is_usable() && test.input.columns.contains(i) && (*kind!=Kind::Membership || test.membership().is_some())
+                    && live.difference(accept).overlaps_range(range.clone())
             }));
         }
         Ok(Some((tables,cold)))

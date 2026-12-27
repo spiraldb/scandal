@@ -2,7 +2,7 @@
 //! turn installs page inputs. The last handoff releases the file.
 use super::*;
 use pages::Arrived;
-use crate::plan::AnyCell;
+use crate::ledger::Kind;
 #[path="decide.rs"] mod decide;
 #[path="reduce.rs"] mod reduce;
 #[path="advice.rs"] mod advice;
@@ -10,7 +10,7 @@ use crate::plan::AnyCell;
 pub(super) struct File {
     g:usize, base:u64, end:u64, at:u64, rows:u64,
     cols:Vec<Column>, known:Arc<[Arc<[Page]>]>, strips:planning::Layout,
-    tables:Mutex<plan::Tables>, cold:Vec<(usize,Arc<dyn AnyCell>)>, args:Args, proofs:ArcSwapOption<(u64,Tests)>,
+    tables:Mutex<plan::Tables>, cold:plan::Cold, args:Args, proofs:ArcSwapOption<(u64,Tests)>,
     through:AtomicUsize, remaining:AtomicUsize,
     inputs:Vec<Vec<PlanInputs>>, retained:Vec<Vec<(AtomicUsize,Mutex<Option<Grant>>)> >,
     selected:Option<RowSet>, conditions:usize, pub(super) scope:plan::Scope,
@@ -83,7 +83,19 @@ impl Device {
             scope.hold(held);
         }
         let mut spans = vec![];
-        for (_,cell) in &cold { pages::needs(cell.inputs(),&scope,&mut spans,&mut vec![]) }
+        cold.retain(|(range,i,kind,cell)| {
+            let mut missing = vec![];
+            pages::needs(cell.inputs(),&scope,&mut missing,&mut vec![]);
+            if *kind==Kind::Membership {
+                let mut coarse = vec![];
+                if pages::page_inputs(&cols[*i].1,range.clone(),&scope,&mut coarse,&mut vec![]).is_err() { return false }
+                let bytes = |s:&[Span]|s.iter().map(|s|u64::from(s.len)).sum::<u64>();
+                let trip = self.link.estimate().round_trip_bytes();
+                if bytes(&missing)+trip >= bytes(&coarse)+trip { return false }
+            }
+            spans.extend(missing);
+            true
+        });
         args.extend(scope.keyed(spans).0);
         let strips:planning::Layout = strips.into_iter().map(|r|(r,OnceLock::new())).collect();
         let through = AtomicUsize::new(strips.len());
@@ -239,8 +251,11 @@ impl File {
                 Goal::Entries => {
                     let read = |s|io::bytes(&self.args,s);
                     let at = Arrived::new(&read,&lattice.ctx,&self.scope);
-                    let cold:Vec<_> = self.cold.iter().filter_map(|(i,cell)|Some((*i,lattice.table(cell,&at)?))).collect();
-                    if !cold.is_empty() { self.tables.lock().push((0..self.rows,cold)) }
+                    for (range,i,_,cell) in &self.cold {
+                        if let Some(table) = lattice.table(cell,&at) {
+                            self.tables.lock().push((range.clone(),vec![(*i,table)]));
+                        }
+                    }
                     self.proofs.store(Some(Arc::new((d.proof_version(),lattice.judge(&self.tables.lock())?))));
                     d.begin_file(self.g,expose)
                 }
