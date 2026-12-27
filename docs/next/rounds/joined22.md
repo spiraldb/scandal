@@ -26,3 +26,13 @@ metadata-only and missing inputs.
 * Seed 1992 hit the simulator's cumulative 300,000 busy-step cap twice. A trace showed
   1,178 batches at 300k total steps and 1,317 at 340k, then completion. The simulator now
   bounds work between batches and bounds deliveries separately.
+* The old Parquet membership fixture priced a miss at 436 µs including the residual
+  against 367 µs direct. A 600k-row chunk makes the proof worthwhile. The 47-byte
+  filter on constant chunks still wins after three misses at 100 µs. At 600 µs one
+  failed retry sends the last two groups straight to data. Both range traces are tested.
+* Tablet at 100 µs priced a vocabulary check at 150 µs against 34 µs direct.
+  The test checks exact city ranges for three nonzero waits and vocabulary only for zero.
+* Pre-merge compact() converted map entries to plain lists. Seed 2 with leaves 0, 6, 7
+  reproduces the rejection. Restore the list view required by Map before replacing slots.
+* Deterministic, threaded and naive simulator oracles each passed 2,000 cases.
+  Parquet level files and random nested cases passed 2,000 each.
