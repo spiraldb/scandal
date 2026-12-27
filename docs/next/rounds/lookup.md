@@ -1,7 +1,8 @@
 # Index lookup and shuffled reads
 
-At 7bb658f96 the two expensive loops can be measured separately. [Condition::truth](../../../crates/scandal-next/src/condition/truth.rs) folds every literal into the answer for a zone, even for a prepared set. Preparing a hash table for rows does not shorten that loop.
-Use the public proof and filter calls on the same sorted values to separate them from key reads and decoding. Compare against known matching positions and charge payload to both.
+[Decision and evidence](../probes.md). Disposable examples, fixtures, logs and counters in `/mnt/nvme/sn/bench/lookup`, using 7bb658f96. No engine changes.
+Ohm 1.100.0-18 release, defaults and LTO off, 16 codegen units. One scan worker, at most eight cores under quiet.sh. Timings start after open. Inputs are ready, OS pages may be warm.
 
-For training, compare consecutive slices of the same permutation. Count work per delivered row, including the first cold batch. Repeating hot addresses would test a different kind of reuse.
-Disposable drivers and measurements live in `/mnt/nvme/sn/bench/lookup`. No engine changes.
+- The public [zone test](../../../crates/scandal-next/src/condition/truth.rs) folds every literal even in a prepared set. With a million keys it spent 1.41 CPU seconds on ten zones alone. Testing 10.49M plain integers took 28 ms with the prepared bitmap.
+- For 32 contiguous hits on Parquet the set read 0.10 MB, SortedProbe 1.44 MB. For a million uniform keys, half missing, the set took 33.70 CPU seconds and SortedProbe 0.52. Neither wins across the range.
+- The Parquet offset index for the 32 positions was inside the retained trailer. Knowing the page could save no request here.
