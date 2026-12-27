@@ -330,16 +330,9 @@ impl<'a, W> Arrived<'a, W> {
                 }
             }
             Shape::Concat { row_ends, .. } => {
-                let bounds = rows.bounds().unwrap();
                 let mut all = true;
-                for i in row_ends.partition_point(|&e| base + e <= bounds.start)..row_ends.len() {
-                    let start = base + if i == 0 { 0 } else { row_ends[i - 1] };
-                    if start >= bounds.end {
-                        break;
-                    }
-                    if rows.overlaps_range(start..base + row_ends[i]) {
-                        all &= self.parts(&plan.get(i)?, start, rows, out)?
-                    }
+                for (i, start) in selected_children(row_ends, base, rows) {
+                    all &= self.parts(&plan.get(i)?, start, rows, out)?
                 }
                 Ok(all)
             }
@@ -447,6 +440,30 @@ impl<'a, W> Arrived<'a, W> {
     }
 }
 
+/// Walk neighbours directly. On a hole seek to the next selected
+/// position, even if a fixed-width column has a child per record.
+fn selected_children<'a>(
+    ends: &'a [u64],
+    base: u64,
+    rows: &'a RowSet,
+) -> impl Iterator<Item = (usize, u64)> + 'a {
+    let mut i = 0;
+    let mut start = base;
+    std::iter::from_fn(move || {
+        let end = base + *ends.get(i)?;
+        if !rows.overlaps_range(start..end) {
+            let next = rows.first_at_or_after(end)?;
+            i += ends[i..].partition_point(|&e| base + e <= next);
+            if i == ends.len() { return None }
+            start = base + ends[i - 1];
+        }
+        let child = (i, start);
+        start = base + ends[i];
+        i += 1;
+        Some(child)
+    })
+}
+
 /// Whether one codec call can decode both, with the same entries.
 fn alike(a: &Arc<ColumnPlan>, b: &Arc<ColumnPlan>) -> bool {
     match (a.shape(), b.shape()) {
@@ -512,29 +529,15 @@ pub(crate) fn page_inputs<W>(
     };
     Ok(match plan.shape() {
         Shape::Concat { row_ends, .. } => {
-            let bounds = rows.bounds().unwrap();
-            let first = row_ends.partition_point(|&e| e <= bounds.start);
             let mut parts = vec![];
-            for i in first..row_ends.len() {
-                let start = if i == 0 { 0 } else { row_ends[i - 1] };
-                if start >= bounds.end {
-                    break;
-                }
-                if rows.overlaps_range(start..row_ends[i]) {
-                    let local = if row_ends[i] - start == 1 {
-                        RowSet::from_range(0..1)
-                    } else {
-                        rows.intersect(&RowSet::from_range(start..row_ends[i])).shifted_back(start)
-                    };
-                    let child = page_inputs(
-                        &plan.get(i)?,
-                        &local,
-                        scope,
-                        spans,
-                        cells,
-                    )?;
-                    parts.push((i, child));
-                }
+            for (i, start) in selected_children(row_ends, 0, rows) {
+                let local = if row_ends[i] - start == 1 {
+                    RowSet::from_range(0..1)
+                } else {
+                    rows.intersect(&RowSet::from_range(start..row_ends[i])).shifted_back(start)
+                };
+                let child = page_inputs(&plan.get(i)?, &local, scope, spans, cells)?;
+                parts.push((i, child));
             }
             Arc::new(ColumnPlan::lazy(
                 plan.dtype().clone(),
