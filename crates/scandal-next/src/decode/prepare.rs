@@ -31,8 +31,8 @@ pub(crate) fn selected(
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let compact = if let Some(batch) = batch {
-        // A single take exports several vectors from this page.
-        // Keep directly exportable encodings and shared domains intact.
+        // One or more workers will export several vectors from this page.
+        // Resolve encoded strings once before any worker takes a slice.
         if wanted.len() <= batch
             || !matches!(
                 array.dtype(),
@@ -40,7 +40,6 @@ pub(crate) fn selected(
             )
             || array.is_canonical()
             || array.is::<Constant>()
-            || array.is::<Dict>()
             || array.is::<Chunked>()
         {
             return Ok(None);

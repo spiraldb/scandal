@@ -181,7 +181,9 @@ impl File {
                     Evaluated::new(child, ctx)
                 };
                 let array = crate::recipes::apply_with(&batch, expr, &mut ctx, &mut values)?;
-                let array = if filtered {
+                // A slice shares its prepared page with the other batches.
+                // Charging the whole backing to each slice would copy it repeatedly.
+                let array = if filtered && self.strip(index).spans.get().is_none() {
                     crate::decode::prepare::survivors(array, &mut ctx)?
                 } else {
                     array
