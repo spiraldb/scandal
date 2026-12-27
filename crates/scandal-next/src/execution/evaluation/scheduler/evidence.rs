@@ -402,10 +402,13 @@ impl File {
                 installed.store(true, Release);
                 drop(tables);
                 let elapsed = now().saturating_sub(started);
-                let rows = before.len().max(1) as f64;
-                d.learning[&(id, *col, *kind)].observe(
-                    buy, decided as f64 / rows, rejected as f64 / rows, elapsed,
-                );
+                let history = &d.learning[&(id, *col, *kind)];
+                if !before.is_empty() {
+                    let rows = before.len() as f64;
+                    history.observe(buy, decided as f64 / rows, rejected as f64 / rows, elapsed);
+                } else if buy.retry {
+                    history.withdraw(buy);
+                }
             }
         }
         let mut state = strip.state.lock();

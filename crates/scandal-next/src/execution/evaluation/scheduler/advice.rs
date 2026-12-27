@@ -122,7 +122,7 @@ impl File {
             return Ok(facts.0.clone());
         }
         while !facts.1.is_empty() && !facts.0.is_empty() {
-            let best = self.pick(d, i, &facts, None).expect("only resident tests");
+            let best = self.pick(d, i, &mut facts, None).expect("only resident tests");
             let id = facts.1.remove(best);
             facts.0 = d.program.test_rows(id, cols, rows, &facts.0, seat, now)?;
             d.records.late(seat);

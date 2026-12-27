@@ -47,11 +47,12 @@ type Decoded = Mutex<
 >;
 type User = (Option<ConditionId>, usize);
 type Page = Slot<Decoded, User>;
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Seen {
     generation: u64,
     residual: Option<f64>,
     entries: bool,
+    credited: Vec<(usize, crate::ledger::Kind)>,
 }
 
 /// The rows still live, the tests to come, what they saw of advice, and why the rows end early under a limit.

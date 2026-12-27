@@ -45,7 +45,7 @@ fn twenty_conditions() {
     for _ in 0..1000 {
         state.1.extend((0..20).map(ConditionId));
         while !state.1.is_empty() {
-            let k = file.pick(d, 0, &state, Some(&mut vec![])).unwrap();
+            let k = file.pick(d, 0, &mut state, Some(&mut vec![])).unwrap();
             state.1.remove(k);
         }
     }

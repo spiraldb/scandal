@@ -54,6 +54,7 @@ pub(super) struct File {
     proofs: ArcSwapOption<(u64, Tests)>,
     partition: OnceLock<Partition>,
     through: AtomicUsize,
+    unvisited: AtomicUsize,
     remaining: AtomicUsize,
     inputs: Vec<Vec<PlanInputs>>,
     retained: Vec<Vec<AtomicUsize>>,
@@ -329,6 +330,7 @@ impl Scheduler {
             inputs,
             tables: Mutex::new(tables),
             cold,
+            unvisited: AtomicUsize::new(strips.len()),
             remaining: AtomicUsize::new(strips.len()),
             strips,
             proofs,
@@ -452,6 +454,7 @@ impl File {
             // A prediction can shorten this refill. Only host pulls and makers spend.
             room = room.saturating_sub(self.install(d, i)?);
             // Planning walks each stretch once, including on a reordered visit.
+            self.unvisited.fetch_sub(1, Relaxed);
             for t in &self.cold {
                 if span.start < t.range.end && t.range.start < span.end {
                     t.left.fetch_sub(1, Relaxed);

@@ -13,7 +13,7 @@ pub(super) struct Term {
 
 impl Term {
     fn before(self, b: Self) -> bool {
-        self.cost * b.reject < b.cost * self.reject
+        self.reject > 0. && (b.reject == 0. || self.cost * b.reject < b.cost * self.reject)
     }
 
     fn then(self, next: Self) -> Self {
@@ -31,7 +31,7 @@ pub(super) type Bill = SmallVec<[(usize, f64); 2]>;
 /// Price the first use of a physical input in execution order. Keep
 /// standalone prices for sorting, even for repeated tests of one column.
 pub(super) struct Finish<'a> {
-    terms: &'a [Term],
+    pub terms: &'a [Term],
     order: Order,
     shared: &'a [Bill],
     wait: f64,
@@ -129,17 +129,15 @@ pub(super) struct Proof {
 }
 
 impl Proof {
-    pub fn effective(self) -> f64 {
-        self.step + (1. - self.p) * self.residual
-    }
-
     pub fn miss(self, e: f64) -> f64 {
         ((e - self.reject) / (1. - self.p)).clamp(0., 1.)
     }
 
     pub fn after(self, plan: &Finish, i: usize) -> f64 {
         let e = plan.terms[i].reject;
-        let reject = self.reject.min(e);
+        // The fallback is sampled only where earlier evidence missed.
+        // It cannot bound the rejection of the evidence itself.
+        let reject = self.reject;
         let miss = Term {
             cost: self.residual,
             reject: self.miss(e),
@@ -166,7 +164,6 @@ mod tests {
         let terms = [term(100., 0.5), term(1000., 0.99)];
         let proof = Proof { step: 55., p: 0.5, reject: 0.5, residual: 100. };
         assert_eq!(Finish::new(&terms, &[], 0.).base(), (0, 600.));
-        assert_eq!(proof.effective(), 105.);
         assert_eq!(proof.after(&Finish::new(&terms, &[], 0.), 0), 555.5);
     }
 
@@ -181,18 +178,28 @@ mod tests {
     }
 
     #[test]
-    fn advice_cannot_save_the_full_price_of_a_discounted_test() {
-        let proof = Proof { step: 1., p: 0.9, reject: 0.9, residual: 100. };
-        let terms = [term(proof.effective().min(100.), 0.9)];
-        let (_, base) = Finish::new(&terms, &[], 0.).base();
-        assert!(10. + 0.5 * base > base);
-        assert!(10. + 0.5 * 100. < 100.);
+    fn the_map_leaves_a_shared_column_unpaid_even_on_acceptance() {
+        let terms = [term(10.1, 0.5); 2];
+        let bills = [Bill::from_slice(&[(0, 10.)]), Bill::from_slice(&[(0, 10.)])];
+        let plan = Finish::new(&terms, &bills, 0.1);
+        let proof = Proof { step: 0.101, p: 0.8, reject: 0.5, residual: 10.1 };
+        assert_eq!(plan.base(), (0, 10.1));
+        assert!((proof.after(&plan, 0) - 5.151).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_exact_continuation_does_not_include_its_competing_offer() {
+        let terms = [term(10., 0.7), term(1000., 0.5)];
+        let plan = Finish::new(&terms, &[], 0.);
+        let proof = Proof { step: 1., p: 0.3, reject: 0.3, residual: 10. };
+        assert!((plan.base().1 - 310.).abs() < 1e-12);
+        assert!((proof.after(&plan, 0) - 308.).abs() < 1e-12);
     }
 
     #[test]
     fn joining_a_paid_map_cannot_save_cpu_hidden_by_the_read() {
         let paid = Proof { step: 0., p: 0.5, reject: 0.5, residual: 10. };
-        let terms = [term(0.001, 1.), term(paid.effective(), 0.5)];
+        let terms = [term(0.001, 1.), term(10., 0.5)];
         let plan = Finish::new(&terms, &[], 30.);
         let (head, base) = plan.base();
         assert_eq!(head, 0);
