@@ -30,5 +30,12 @@ and after, then current Scandal. All answers agreed.
 | Filtered customer | 43.8 → 17.9 / 15.3 | 46.3 → 17.8 / 15.6 |
 
 T10 at eight took 77 → 76 reads and 332 → 298 CPU ms. One worker
-never splits. T22 CPU rose 10% in one session and 3% with order
-reversed, with identical reads. No repeatable loss on one worker.
+never splits. A 10% T22 CPU increase did not repeat on a fixed core
+(82.3 → 80.8 ms). The final T10-only pairing gave 70.6 / 67.0 ms at
+eight and 67.9 / 65.9 at sixteen, with identical answers.
+
+Scandal prices the deferred winner blocks. DataFusion supplies the
+columns and link. The shared-map test sees the first exact page and
+map in flight together, then just one new judgment. DataFusion's
+winner-order and strategy test, 2,000 worker cases and all three Loom
+log checks passed. Full integration and the 65 queries are deferred.
