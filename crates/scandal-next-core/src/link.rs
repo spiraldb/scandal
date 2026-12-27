@@ -202,7 +202,11 @@ impl Link {
         // When larger reads were no slower, the fit cannot identify a
         // transfer rate. We still observed throughput across busy intervals.
         let each = self.told(1);
-        let rate = if each > 0. { drain.max(1. / each) } else { drain };
+        let rate = if each > 0. {
+            drain.max(1. / each)
+        } else {
+            drain
+        };
         Estimate {
             latency_ns: self.told(0).round() as u64,
             bytes_per_s: (rate * 1e9).round() as u64,
