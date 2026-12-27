@@ -29,7 +29,7 @@ fn objects(n: usize) -> Vec<Object> {
 fn only_required_bytes_join_across_cells_and_keep_argument_order() -> VortexResult<()> {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let shared = Cell::read_likely(part(0, 4, 2), vec![part(0, 6, 1)], move |bytes| {
+    let shared = Cell::read(part(0, 4, 2), move |bytes| {
         count.fetch_add(1, SeqCst);
         Ok(Step::Ready(bytes[1], 1))
     });

@@ -11,12 +11,6 @@ pub struct Range64 {
     pub len: u64,
 }
 
-impl Range64 {
-    pub fn end(&self) -> u64 {
-        self.off + self.len
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct Group {
     pub rows: u64,
