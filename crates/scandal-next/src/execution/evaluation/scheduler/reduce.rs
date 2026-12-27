@@ -236,12 +236,9 @@ impl File {
     /// The rows with the best keys give a heap the tightest bound. The host owns the order, so
     /// this one only chooses who goes first: rows it misjudges stay behind with the others.
     fn best(&self, program: &Program, live: &RowSet, count: u64) -> VortexResult<RowSet> {
-        let (path, descending) = program.order.as_ref().unwrap();
-        let col = program.query.columns[..self.known.len()]
-            .iter()
-            .position(|c| c.path == *path);
-        if let Some(col) = col
-            && live.len() > count
+        let key = &program.order[0];
+        let col = key.col;
+        if col < self.known.len() && live.len() > count
         {
             let mut ctx = program.ctx.clone();
             let mut keys = selected(&self.cols[col], &live.bounds().unwrap(), live)?;
@@ -260,7 +257,7 @@ impl File {
                     if at.len() > count as usize {
                         at.select_nth_unstable_by(count as usize - 1, |&a, &b| {
                             let order = keys[a].total_compare(keys[b]);
-                            if *descending { order.reverse() } else { order }
+                            if key.descending { order.reverse() } else { order }
                         });
                         at.truncate(count as usize);
                     }

@@ -1,4 +1,6 @@
 use super::*;
+use std::cmp::Ordering;
+use vortex_array::arrays::VarBinViewArray;
 use crate::scan::{TopN, OrderKey};
 use vortex_expr::col;
 
@@ -30,7 +32,9 @@ fn generated_topn() {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut done = 0;
-    for seed in std::iter::once(2469usize).chain(0..) {
+    // 2469 at one worker fills a tiny bank with early payload reads
+    // before the next rank turn can run.
+    for seed in std::iter::once(2469usize).chain((0..).filter(|i| *i != 2469)) {
         if done == count { break }
         let mut state = seed as u64 + 1;
         let mut pick = |n| {
@@ -108,8 +112,6 @@ fn generated_topn() {
     }
 }
 
-use std::cmp::Ordering;
-use vortex_array::arrays::VarBinViewArray;
 
 #[test]
 fn tuple_order_matches_host_sort_across_files() {
@@ -173,19 +175,27 @@ fn tuple_order_matches_host_sort_across_files() {
 // published cutoff then rules out all other files before their data.
 #[test]
 fn catalog_order_and_pruning_use_the_seat_bound() {
-    let groups: Vec<_> = (0..8).map(|i| table(vec![ints([7-i], &[1], i as u64 * 100)])).collect();
+    let groups: Vec<_> = (0..8).map(|i| table(vec![
+        ColumnPlan::resident(PrimitiveArray::from_iter([7_i64]).into_array()),
+        ints([7-i], &[1], i as u64 * 100),
+    ])).collect();
     let dtype = groups[0].dtype().clone();
     let zones: Vec<_> = (0..8i64).rev().map(|x| Zone {
         min: Some(x.into()), upper: Some(InclusiveUpper(x.into())), null_count: Some(0), ..Default::default()
     }).collect();
     let catalog = ZoneTable::from_zones(DType::Primitive(PType::I64, NonNullable),
         (1..=8).collect(), &zones, &mut ExecutionCtx::new(scandal::session::new_scan_session())).unwrap();
+    let ties = ZoneTable::from_zones(DType::Primitive(PType::I64, NonNullable),
+        (1..=8).collect(), &vec![zones[0].clone(); 8],
+        &mut ExecutionCtx::new(scandal::session::new_scan_session())).unwrap();
     let plan = Arc::new(Plan::concat(dtype.clone(), groups).unwrap())
-        .with_catalog(move |_| Some(Cell::ready(catalog.clone()))).unwrap();
+        .with_catalog(move |i| Some(Cell::ready(if i == 0 { ties.clone() } else { catalog.clone() }))).unwrap();
     let query = Query {
         rows: None, filter: None, ordered: false,
         wanted: Wanted::TopN(TopN {
-            keys: vec![OrderKey { expr: col("a").bind(&dtype).unwrap(), descending: false, nulls_first: false }],
+            keys: ["a", "b"].map(|name| OrderKey {
+                expr: col(name).bind(&dtype).unwrap(), descending: false, nulls_first: false,
+            }).into(),
             limit: 1, offset: 0, complete: true, float_order: FloatOrder::TotalOrder,
         }),
         emit: Path::project(&dtype, vec![FieldOrdinal(0).into()]).unwrap(),
@@ -211,4 +221,21 @@ fn catalog_order_and_pruning_use_the_seat_bound() {
     }
     assert_eq!(positions, [7]);
     assert_eq!(seen, [700]);
+}
+
+#[test]
+fn one_scan_reuses_key_pages_and_only_requests_surviving_payload() {
+    let plan = table(vec![
+        ints([4,3,2,1], &[1,2,3,4], 0),
+        ints([10,20,30,40], &[1,2,3,4], 100),
+    ]);
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()]).unwrap();
+    let wanted = Wanted::TopN(TopN {
+        keys: vec![OrderKey { expr: col("a").bind(plan.dtype()).unwrap(), descending: false, nulls_first: true }],
+        limit: 1, offset: 0, complete: true, float_order: FloatOrder::TotalOrder,
+    });
+    let ask = Ask { workers: 1, plan, wanted, rows: None, filter: None, emit: Some(emit) };
+    let (rows, reads) = ask.reads(None).unwrap();
+    assert_eq!(rows, [vec![Some(1), Some(40)]]);
+    assert_eq!(reads, [0, 2, 4, 6, 106]);
 }

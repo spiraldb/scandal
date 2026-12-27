@@ -138,3 +138,22 @@ impl Payload {
         price(self.now, queued) <= price(self.late, 0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_hidden_wait_can_outweigh_wasted_transfer_and_decode() {
+        let link = Estimate { latency_ns: 1000, bytes_per_s: 1_000_000_000 };
+        let payload = |bytes: f64, cpu_ns: f64| Payload {
+            now: Remaining { bytes, cpu_ns, ..Default::default() },
+            late: Remaining { bytes: bytes / 2., cpu_ns: cpu_ns / 2., ..Default::default() },
+        };
+        // Two visits sharing one trip, one candidate with even odds.
+        assert!(!payload(100., 0.).early(link, 0, 2., 1, 0.5));
+        assert!(payload(100., 0.).early(link, 1000, 2., 1, 0.5));
+        assert!(!payload(100., 1000.).early(link, 1000, 2., 1, 0.5));
+        assert!(!payload(1100., 0.).early(link, 1000, 2., 1, 0.5));
+    }
+}

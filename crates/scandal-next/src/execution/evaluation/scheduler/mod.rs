@@ -191,9 +191,13 @@ impl Program {
         let (bank, link) = config.resources();
         let mut program = self;
         if let Some(top) = &program.query.top {
-            program.order = program.query.columns.iter()
-                .find(|f| f.matches(&top.request.keys[0].expr))
-                .map(|f| (f.path.clone(), top.request.keys[0].descending));
+            for key in &top.request.keys {
+                let Some(col) = program.query.columns.iter().position(|f| f.matches(&key.expr))
+                    else { break };
+                program.order.push(crate::execution::VisitKey {
+                    col, descending: key.descending, nulls_first: key.nulls_first,
+                });
+            }
         } else if let Some(heap) = config.top_k {
             program.top_k(heap)
         }
@@ -364,7 +368,7 @@ impl Scheduler {
         (start < end, path.len() - path.range(..end).count())
     }
     fn heap(&self) -> bool {
-        self.program.order.is_some() && !self.ordered && !self.prefix
+        !self.program.order.is_empty() && !self.ordered && !self.prefix
     }
     fn admit(&self, start: u64, file: Option<usize>) -> bool {
         let path = self.history.lock();

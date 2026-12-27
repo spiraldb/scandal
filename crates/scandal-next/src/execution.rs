@@ -38,6 +38,12 @@ pub(crate) enum Goal {
     Map,
 }
 
+struct VisitKey {
+    col: usize,
+    descending: bool,
+    nulls_first: bool,
+}
+
 pub struct Program {
     plan: Arc<Plan>,
     query: BoundQuery,
@@ -45,7 +51,7 @@ pub struct Program {
     // An attained integer bound from a seat, in scalar request order.
     extrema: Vec<arc_swap::ArcSwapOption<vortex_array::scalar::Scalar>>,
     limit: u64,
-    order: Option<(crate::fields::Path, bool)>,
+    order: Vec<VisitKey>,
     fetch: Option<u64>,
     // Clone the pristine kernel snapshot for each planner turn.
     ctx: ExecutionCtx,
@@ -65,7 +71,7 @@ impl Program {
             membership,
             extrema,
             limit,
-            order: None,
+            order: vec![],
             fetch: None,
             ctx: ExecutionCtx::new(session),
             rates: Default::default(),
@@ -74,8 +80,10 @@ impl Program {
     }
 
     fn top_k(&mut self, heap: scan::TopK) {
-        if heap.fetch > 0 && self.query.conditions.iter().any(|c| c.is_advice()) {
-            self.order = Some((heap.field.into(), heap.descending));
+        if heap.fetch > 0 && self.query.conditions.iter().any(|c| c.is_advice())
+            && let Some(col) = self.query.columns.iter().position(|f| f.path[..] == [heap.field])
+        {
+            self.order.push(VisitKey { col, descending: heap.descending, nulls_first: false });
             self.fetch = Some(heap.fetch);
         }
     }
