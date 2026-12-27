@@ -1561,3 +1561,39 @@ fn sorted_catalog_skips_unopened_groups() {
     assert_eq!(output, vec![vec![Some(512)]]);
     assert!(ZONES.get() - before < 100);
 }
+
+#[test]
+fn a_moving_bound_does_not_repeat_the_set_proof() -> VortexResult<()> {
+    let plan = table(vec![ints([2,4],&[2],1),ints([2,4],&[2],3)]);
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let keys = Scalar::list(Arc::new(dtype.clone()),[2_i64,6].map(Scalar::from).to_vec(),NonNullable);
+    let bound = Arc::new(AtomicI64::new(10));
+    let read = bound.clone();
+    let hint = dynamic(CompareOperator::Lt,move || Some(read.load(Relaxed).into()),dtype.clone(),true,vortex_expr::col("b"));
+    let query = Query{
+        filter:Some(vortex_functions::expr::in_list(vortex_expr::col("a"),vortex_expr::lit(keys)).bind(plan.dtype())?),
+        rows:None,ordered:false,
+        wanted:Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
+        emit:Path::project(plan.dtype(),vec![FieldOrdinal(0).into()])?,
+    };
+    let program = Program::new(plan,query,scandal::session::new_scan_session())?;
+    let mut tables = plan::Tables::default();
+    let catalog = catalog::Catalog::default();
+    assert!(!catalog.excludes(&program,0..2,&mut tables)?);
+    let column = |i| program.query.columns.iter().position(|f| *f.path==[FieldOrdinal(i)]).unwrap();
+    let zone = Zone {min: Some(2_i64.into()), upper:Some(InclusiveUpper(4_i64.into())),..Default::default()};
+    let coarse = Arc::new(ZoneTable::from_zones(dtype,[2].into(), &[zone],&mut program.ctx.clone())?);
+    tables.bounds.push((0..2,vec![(column(0),coarse.clone())]));
+    let before = ZONES.get();
+    let first = program.judge(&mut tables)?;
+    assert_eq!(ZONES.get()-before,1);
+    tables.bounds.push((0..2,vec![(column(1),coarse)]));
+    program.judge(&mut tables)?;
+    assert_eq!(ZONES.get()-before,2);
+    bound.store(2,Relaxed);
+    let last = program.judge(&mut tables)?;
+    assert_eq!(ZONES.get()-before,3);
+    assert!(first.1[1].2.is_empty());
+    assert_eq!(last.1[1].2.len(),2);
+    Ok(())
+}
