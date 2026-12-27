@@ -57,11 +57,14 @@ impl File {
             work.push((rows, bytes, ns));
         }
 
+        let first = state.1.iter().map(|c| c.0).min().unwrap();
+        let legal = |id| !tests.get(id).must_follow().contains(&first);
+        // An expansion can itself be waiting for the hint to run.
+        let required = state.1.iter().any(|&id| legal(id) && !tests.get(id).is_advice());
         let mut best = None;
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
-            let earlier = test.must_follow();
-            if state.1.iter().any(|other| earlier.contains(&other.0)) {
+            if !legal(id) {
                 continue;
             }
             let (rows, bytes, cpu) = &work[k];
@@ -81,7 +84,7 @@ impl File {
             };
             // An optional exact hint cannot force the projected keys
             // ahead of a required predicate that could spare them.
-            if *bytes == 0. || !test.is_advice() || state.1.iter().all(|&t| tests.get(t).is_advice()) {
+            if *bytes == 0. || !test.is_advice() || !required {
                 offer(Next::Exact(k), saved);
             }
             if fields.is_none() || test.can_fail() || *bytes == 0. {
