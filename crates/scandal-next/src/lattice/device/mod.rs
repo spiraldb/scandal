@@ -45,7 +45,6 @@ type Fields = Vec<(usize,usize,bool)>;
 type Habit = (Option<Role>,u64,[u64;2]);
 
 /// The first sample as it is, then each new one counts as much as all before it.
-pub(super) fn x(b:u64)->bool { static X:std::sync::OnceLock<u64>=std::sync::OnceLock::new(); *X.get_or_init(||std::env::var("X").ok().and_then(|v|v.parse().ok()).unwrap_or(0))&b!=0 }
 fn halfway(mean:u64,ns:u64) -> u64 { if mean==0 { ns } else { mean.midpoint(ns) } }
 
 struct Device {
@@ -169,7 +168,6 @@ impl Device {
                 .filter(|(_,_,seen)|!self.lattice.query.deletes || seen.is_some()).map(|(_,cut,_)|1.-cut).product::<f64>();
             if start.saturating_sub(from) as f64*survive >= self.needed.load(Acquire) as f64 { return false }
         }
-        // The next files' footers, one for each worker.
         lead<self.workers && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
     }
     /// How long all workers would be busy with what is runnable and what `bytes` will bring.
@@ -178,7 +176,7 @@ impl Device {
         let [spent,units] = self.spent.each_ref().map(|n|u128::from(n.load(Relaxed)));
         let landed = u128::from(self.landed.load(Relaxed));
         let stock = self.scan.stock() as u128;
-        if spent==0 || landed==0 { return if bytes==0 && stock==0 { 0 } else { u64::MAX } }
+        if units==0 || spent==0 || landed==0 { return if bytes==0 && stock==0 { 0 } else { u64::MAX } }
         ((stock*spent/units + u128::from(bytes)*spent/landed)/self.workers as u128) as u64
     }
     /// Whether one more read is worth starting now, and the row whose stretch needs it most.
