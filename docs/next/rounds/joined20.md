@@ -25,3 +25,12 @@
   values across any unordered batches. Its single-batch assertion
   predated the projection split. The list validity case passed
   unchanged, including 30 repetitions on 7a6273030.
+* Discounting even the first trial reversed which column map landed
+  first on one-worker delayed V-C22. URL saw 8.38M rows instead of
+  0.30M. Use potential savings for discovery, learned hit probability
+  for retry credits. In the 1% partial-hit fixture that cuts the
+  consecutive failed purchases after 1,000 opportunities to nine.
+* A forecast of rejection on a proof miss belongs in its price.
+  Saving it for the next pick turned two cold halves into a permanent
+  zero for the buyer. Later exact samples already describe survivors.
+  Dropping the forecast brought V-T6 and V-T12 reads down in controls.
