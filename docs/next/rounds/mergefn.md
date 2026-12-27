@@ -41,3 +41,20 @@ from DuckDB's JSON profiler. Rows in each set are base, trial, reader.
 | vortex-region base | 0.363 | 2.799 | 0.406 | 2.518 | 0.025 | 0.229 | 0 |
 | vortex-region trial | 0.377 | 2.836 | 0.389 | 2.709 | 0.002 | 0.21 | 0 |
 | vortex-region native | 0.278 | 1.966 | 0.174 | 1.043 | 0.009 | 1.052 | 0 |
+
+## Shared output
+
+A grouped SQL sum is a nullable column. Empty groups yield NULL and
+checked overflow fails the batch. DataFusion keeps wrapping integer sums.
+DuckDB receives wide integer sums as HUGEINT (Vortex requires i256
+storage at precision 39). AVG requests the sum and the count separately.
+DuckDB's optimizer sometimes replaces AVG itself when the query also
+asks for the same SUM. In that case its own division projection remains.
+An explicit FILTER can mask the argument before grouping when both CASE
+branches are safe. The previous rule declined these filters altogether.
+
+Parquet C32 sampled with a process CPU timer on the trial binary had
+0.9% of samples in singleton integer SUM widening and 0.7% in the mean
+equivalent. Page decompression accounted for 3.8%. The two widened
+columns occupy 1.60 GB across 99,997,497 rows. The trial's measured
+scan gap was 0.14 s, much smaller than the earlier study's 0.91 s.

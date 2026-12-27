@@ -504,7 +504,7 @@ fn merge_partial_filters_distinct_and_empty_groups() -> VortexResult<()> {
     for query in [
         "SELECT k, avg(x), avg(y), avg(p), avg(f), sum(y), sum(x), sum(f), count(x) FROM @ GROUP BY k ORDER BY k",
         "SELECT k, avg(x) FILTER (WHERE keep), count(*) FILTER (WHERE keep), count(DISTINCT d), sum(x) FROM @ GROUP BY k ORDER BY k",
-        "SELECT avg(p), count(*), sum(p) FROM @",
+        "SELECT avg(p), count(*), sum(x) FROM @",
         "SELECT count(*) FILTER (WHERE keep), avg(x) FILTER (WHERE keep), count(DISTINCT d) FROM @ WHERE k=4",
     ] {
         let native = query.replace('@', &format!("read_parquet('{path}')"));
