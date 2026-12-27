@@ -9,6 +9,8 @@ pub(super) struct History {
     rejects: f64,
     trials: f64,
     misses: f64,
+    partial: f64,
+    partial_rejects: f64,
     loss: f64,
     failed: u64,
     credit: f64,
@@ -42,7 +44,11 @@ impl History {
         if buy.retry {
             self.pending = false;
             if net > 0. {
-                *self = Self { version: self.version, ..Default::default() };
+                // Keep consecutive profitable samples. At a break-even
+                // above 3/4 one hit alone cannot justify regular use.
+                if self.misses > 0. || self.failed > 0 {
+                    *self = Self { version: self.version, ..Default::default() };
+                }
             } else {
                 self.failed += 1;
             }
@@ -55,13 +61,17 @@ impl History {
         }
         if net > 0. {
             self.misses = 0.;
+            self.partial = 0.;
+            self.partial_rejects = 0.;
             self.loss = 0.;
         } else {
             self.misses += w;
+            self.partial += w * hit;
+            self.partial_rejects += w * rejected;
             self.loss -= net;
             if self.loss > self.p() * buy.gain {
-                self.hits = 0.;
-                self.rejects = 0.;
+                self.hits = self.partial;
+                self.rejects = self.partial_rejects;
                 self.trials = self.misses;
             }
         }
