@@ -306,6 +306,20 @@ impl Scheduler {
                 seed = key;
             }
         }
+        // A spare slot at planning time can be the last one by the
+        // time the host pulls. Prefer a continuation to read-ahead,
+        // preserving the oldest delivery's right to exceed the budget.
+        if !required
+            && let Some((key, _)) = queue.pending.iter().find(|(k, slots)| {
+                k.span.len as usize <= room
+                    && slots.iter().any(|p| {
+                        p.upgrade()
+                            .is_some_and(|s| s.any_waiter(|u| u.waiting().is_some()))
+                    })
+            })
+        {
+            seed = key;
+        }
         let size = seed.span.len as usize;
         let Some(mut credit) = self.memory.take(size, required, &self.wake, || {
             self.blocked.store(true, Release)

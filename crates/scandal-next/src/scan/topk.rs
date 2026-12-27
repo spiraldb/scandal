@@ -59,12 +59,12 @@ impl TopK {
         }
         // The address travels with every candidate. Hydration exposes
         // a data wave and, for a directory, potentially a footer wave.
-        let trip = Estimate {
+        let estimate = Estimate {
             latency_ns: link.latency_ns,
             bytes_per_s: link.bytes_per_s,
-        }
-        .round_trip_bytes();
+        };
         let positions = files as u128 * u128::from(file.rows()) * size_of::<u64>() as u128;
-        saved > positions + u128::from(trip) * (1 + u128::from(files > 1))
+        estimate.cost_ns(saved as f64, 0., 0, 0.)
+            > estimate.cost_ns(positions as f64, 1. + f64::from(files > 1), 0, 0.)
     }
 }

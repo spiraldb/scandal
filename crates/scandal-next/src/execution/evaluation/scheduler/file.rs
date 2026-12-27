@@ -15,6 +15,8 @@ mod reduce;
 
 #[path = "evidence.rs"]
 mod evidence;
+#[path = "price.rs"]
+mod price;
 pub(super) use evidence::Inputs;
 
 #[path = "order.rs"]
@@ -511,8 +513,7 @@ impl File {
                 let mut used = false;
                 for k in self.users(page) {
                     used |= self
-                        .strip(k)
-                        .current(d, cols, seat, now)?
+                        .current(d, k, seat, now)?
                         .overlaps_range(page.rows.clone());
                 }
                 self.payload(push, fields, col, j, used);
@@ -556,8 +557,7 @@ impl File {
                     let selected = self
                         .users(page)
                         .map(|j| {
-                            self.strip(j)
-                                .current(d, cols, seat, now)
+                            self.current(d, j, seat, now)
                                 .map(|r| r.intersect(&RowSet::from_range(page.rows.clone())))
                         })
                         .collect::<VortexResult<Vec<_>>>()?;
@@ -623,15 +623,17 @@ impl File {
                     let made = {
                         let mut value = decoded.lock();
                         let (_, array, _, held) = value.as_mut().unwrap();
-                        let Some((made, buffers)) = memory::retain(credit, array, &[], &args, |n| {
-                            d.decode(op, i, n, || {
-                                // Retry with the measured size and the same landed reads.
-                                input.retry_bytes = n;
-                                input.args = args.clone();
-                                *self.inputs[col][i].lock() = Some(input);
-                                after.delay(op, i)
+                        let Some((made, buffers)) =
+                            memory::retain(credit, array, &[], &args, |n| {
+                                d.decode(op, i, n, || {
+                                    // Retry with the measured size and the same landed reads.
+                                    input.retry_bytes = n;
+                                    input.args = args.clone();
+                                    *self.inputs[col][i].lock() = Some(input);
+                                    after.delay(op, i)
+                                })
                             })
-                        }) else {
+                        else {
                             continue;
                         };
                         *held = buffers;
@@ -665,9 +667,9 @@ impl File {
                             }
                             if let Some(other) = slot.as_mut() {
                                 other.held.extend(edge_cells.iter().cloned());
-                                other.args.extend(
-                                    args.iter().filter(|a| edges.contains(&a.0)).cloned(),
-                                );
+                                other
+                                    .args
+                                    .extend(args.iter().filter(|a| edges.contains(&a.0)).cloned());
                             }
                         }
                     }
@@ -730,7 +732,7 @@ impl File {
                     }
                 }
                 Goal::Groups => {
-                    let live = self.strip(i).current(d, cols, seat, now)?;
+                    let live = self.current(d, i, seat, now)?;
                     let pieces = self.pieces(d, i, &live) as usize;
                     // A parked piece can outlive its original work range.
                     if pieces > 1 {

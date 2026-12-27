@@ -15,6 +15,14 @@ pub struct Estimate {
 }
 
 impl Estimate {
+    /// Estimated elapsed nanoseconds. Only work already queued can hide
+    /// a dependent read. Independent reads share a trip.
+    pub fn cost_ns(self, bytes: f64, trips: f64, queued: u64, cpu_ns: f64) -> f64 {
+        let each = 1e9 / self.bytes_per_s.max(1) as f64;
+        let wait = (self.latency_ns as f64 - queued as f64 * each).max(0.);
+        cpu_ns + bytes * each + trips * wait
+    }
+
     pub fn round_trip_bytes(self) -> u64 {
         let bytes = u128::from(self.latency_ns) * u128::from(self.bytes_per_s) / 1_000_000_000;
         u64::try_from(bytes).unwrap_or(u64::MAX)
