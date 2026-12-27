@@ -910,7 +910,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
     );
 
     // Invalid num_deleted_rows > physical_rows is rejected as an error, never a wrong answer.
-    let mut bad_manifest = with_deletes.clone();
+    let mut bad_manifest = with_deletes;
     Arc::make_mut(&mut bad_manifest.fragments)[0]
         .deletion_file
         .as_mut()
