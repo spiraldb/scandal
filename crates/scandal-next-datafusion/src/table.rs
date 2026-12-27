@@ -125,7 +125,7 @@ impl TableProvider for NextTable {
         let limit = limit.filter(|_| translated.iter().all(TranslatedFilter::is_exact));
         let filters: Vec<PushedPredicate> = translated.into_iter().filter_map(TranslatedFilter::into_predicate).collect();
         let projection = projection.map_or_else(|| (0..self.0.schema.fields().len()).collect(), <[usize]>::to_vec);
-        let partitions = NextExec::useful_partitions(self.0.plan.rows(), state.config().target_partitions());
+        let partitions = NextExec::useful_partitions(self, state.config().target_partitions());
         Ok(Arc::new(NextExec::try_new(self.clone(), projection, filters, limit, partitions)?))
     }
 }

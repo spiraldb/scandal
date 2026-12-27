@@ -7,7 +7,7 @@ impl File {
     pub(super) fn pieces(&self,d:&Device,n:u64) -> u64 {
         match d.lattice.query.aggregate() {
             Some(Output::Aggregate { keys,.. }) if !keys.is_empty() => {
-                // Each extra partial buys a shorter critical path, but also one more
+                // 10. Each extra partial buys a shorter critical path, but also one more
                 // handoff. The first wave measures both with one piece per seat.
                 let seats = (d.workers as u64).min(n).max(1);
                 let rate = d.lattice.rates.load().filter(Goal::Groups,0).0;

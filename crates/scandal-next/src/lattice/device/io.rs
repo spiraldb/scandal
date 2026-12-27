@@ -43,7 +43,7 @@ impl Flight {
         let result = result.and_then(|b| if b.len() as u64==n { Ok(b) } else { Err(vortex_err!("read of {span:?} returned {} bytes",b.len())) });
         let bytes = match result { Ok(b) => Bytes(b), Err(e) => { d.scan.fail(Failure::Format(e)); return d.settle(start) } };
         d.clock.fetch_max(now,Relaxed);
-        d.link.land(n,start,start,now);
+        d.link.land(n,start,now);
         d.landed.fetch_add(1,Relaxed);
         for (s,(_,slot,_)) in pieces {
             let at = (s.offset-span.offset) as usize;
@@ -83,7 +83,6 @@ impl Device {
 
     fn settle(&self,start:u64) {
         self.link.settle(start);
-        self.flying.fetch_sub(1,AcqRel);
         self.changed()
     }
 
@@ -91,7 +90,8 @@ impl Device {
     pub(super) fn reach(&self) -> u64 {
         let Some((setup,each)) = self.link.price() else { return u64::MAX };
         let ready = self.scan.stock() as f64 * self.cover().0 as f64 / self.workers as f64;
-        (ready.max(self.link.mean_ns() as f64).mul_add(self.link.drain() as f64 / 1e9,0.).max(setup/each)) as u64
+        let rate = self.link.drain() as f64 / 1e9;
+        (ready.max(self.link.mean_ns() as f64)*rate).max(setup/each) as u64
     }
 
     // Each queued span already has its stretch's grant. Do not join or remove any here.
@@ -115,14 +115,14 @@ impl Device {
         }
     }
 
-    /// The first place that is wanted, with its neighbours, and what a met limit made useless.
+    // 6. Only a pull takes spans, in object and offset order, discarding those past the limit.
     fn form(self:&Arc<Self>,now:u64) -> (Vec<Input<Bytes>>,Option<Flight>) {
         let mut dead = vec![];
         if self.more()==0 { return (dead,None) }
         // 8. Never pay more gap bytes than the fragment, or than a setup or one turn buys.
         let gap = self.link.gap().max((self.movement.load(Relaxed) as f64 * self.link.drain() as f64 / 1e9) as u64);
-        let until = self.until.load(Acquire);
         let mut queue = self.wants.queue.lock();
+        let until = self.until.load(Acquire);
         // Others may have taken what was left, or the last flight.
         if self.more()==0 { return (dead,None) }
         let reach = self.reach();
@@ -151,8 +151,7 @@ impl Device {
         let flight = taken.map(|run| {
             // Under way before it is no longer wanted, so that nobody sees it nowhere.
             let len = run.end-run.start;
-            self.flying.fetch_add(1,AcqRel);
-            self.link.issue(1,now);
+            self.link.issue(now);
             self.records.issue(len,bridged);
             Flight { object:name,device:Arc::downgrade(self),pieces,span:Span { object,offset:run.start,len:len as u32 },start:now }
         });

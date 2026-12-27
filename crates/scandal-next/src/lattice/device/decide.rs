@@ -16,7 +16,7 @@ impl File {
             self.send(push,id.map_or(Goal::Emit(col), Goal::Test),i..i+1)
         }
     }
-    // Without a survival sample, look for a join that waiting would
+    // 9. Without a survival sample, look for a join that waiting would
     // lose. Every run must include a test. Never start a payload-only
     // read on this evidence. Opening still waits for the decision.
     fn together(&self,d:&Device,span:&Range<u64>,state:&Facts) -> bool {

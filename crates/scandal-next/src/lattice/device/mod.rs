@@ -93,7 +93,7 @@ struct Device {
     wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
     notify:Arc<dyn Fn()+Send+Sync>,
     /// What is wanted, how many reads the host says it can have under way, and those that are.
-    wants:Wants, reads:usize, flying:AtomicUsize, link:Link, ask:Ask,
+    wants:Wants, reads:usize, link:Link, ask:Ask,
     spent:[AtomicU64;2], grown:Vec<[AtomicU64;2]>, landed:AtomicU64,
     movement:AtomicU64, clock:AtomicU64, host:AtomicU64,
     output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize,
@@ -140,7 +140,7 @@ impl Lattice {
             planning:Default::default(),front:Default::default(),history:Default::default(),
             tail:Default::default(), scope:Arc::new(scope),catalog,
             memory:Memory::new(config.memory),wait_memory,wake,notify,reads:config.reads.max(1),grown,link,
-            ask:Ask::new(move || reader()),spent:Default::default(),landed:Default::default(),wants:Default::default(),flying:Default::default(),
+            ask:Ask::new(move || reader()),spent:Default::default(),landed:Default::default(),wants:Default::default(),
             output:Default::default(),sequence:Default::default(),drain:Default::default(),
             movement:Default::default(),clock:Default::default(),host:Default::default(),
         });
@@ -151,7 +151,7 @@ impl Lattice {
         for seat in 0..workers {
             let outside = outside.clone();
             let mut worker = scan.seat().unwrap();
-            let mut role = None;
+            let mut left = None;
             seats.push((seat,Box::new(move |now| loop {
                 let active = outside.root.load();
                 let device = match active.as_deref() {
@@ -159,7 +159,7 @@ impl Lattice {
                     Some(Err(e)) => return Err(e.clone()),
                     Some(Ok(device)) => device,
                 };
-                match device.poll(&mut worker,&mut role,now) {
+                match device.poll(&mut worker,&mut left,now) {
                     Ok(Progress::Done) => outside.close(None),
                     Err(e) => outside.cancel(e),
                     step => return step,
@@ -210,8 +210,7 @@ impl Device {
         }
         lead<self.workers && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
     }
-    /// Ready work has already been bought. Reserve the next turn for each
-    /// consumer, then cover the time until a replacement can land.
+    // 1. Worker ns per completed turn and per landed read.
     fn cover(&self) -> (u64,u64) {
         let [spent,units] = self.spent.each_ref().map(|n|n.load(Relaxed));
         let unit = spent.checked_div(units).unwrap_or(0);
@@ -223,14 +222,15 @@ impl Device {
         let (unit,read) = self.cover();
         let ready = self.scan.stock();
         let deficit = self.workers.saturating_sub(ready);
+        // 3. Reserve one turn per worker. Only surplus work covers the wait.
         let reserve = ready.saturating_sub(self.workers) as u64;
         let uncovered = wait.saturating_mul(self.workers as u64).saturating_sub(reserve.saturating_mul(unit));
         let extra = if read==0 { 0 } else { uncovered.div_ceil(read) as usize };
-        // Until a bound arrives, none of the observed work includes its
+        // 4. Until a bound arrives, none of the observed work includes its
         // pruning. Replace a missing turn but risk only one further read.
         let unpriced = self.speculative && self.advice.iter().any(Option::is_some) && self.proof_version()==0;
         let extra = if unpriced { extra.min(1) } else { extra };
-        deficit.saturating_add(extra).min(self.reads).saturating_sub(self.flying.load(Acquire))
+        deficit.saturating_add(extra).min(self.reads).saturating_sub(self.link.flying())
     }
 
     // 2. Give a replacement read time to land and a worker time to take its turn.
@@ -243,7 +243,7 @@ impl Device {
         let wants = self.wants.count.load(Acquire);
         if wants>0 { self.changed() }
         if self.front.is_empty() { return false }
-        if !idle || self.flying.load(Acquire)>0 || wants>0 {
+        if !idle || self.link.flying()>0 || wants>0 {
             let plan = self.lattice.rates.load().recipe(Goal::Visible(0)).map_or(0,|(begun,each)|(begun+each) as u64);
             if self.need(self.wait().saturating_add(plan))<=wants { return false }
         }

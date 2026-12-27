@@ -98,7 +98,9 @@ impl NextExec {
         })
     }
 
-    pub(crate) fn useful_partitions(rows: u64, target: usize) -> usize {
+    pub(crate) fn useful_partitions(table: &NextTable, target: usize) -> usize {
+        if table.engine().unwrap_or_else(Engine::chosen) == Engine::Cursor { return target }
+        let rows = table.0.plan.rows();
         usize::try_from(rows.div_ceil(PARTITION_ROWS)).unwrap_or(target).min(target).max(1)
     }
 
@@ -207,10 +209,11 @@ impl NextExec {
         let query = self.query(rows)?;
         let engine = self.table.engine();
         Host::start(Arc::clone(&table.files), &table.session, task, self.partitions(), engine, |mut config| {
-            // Export a full region of compressed rows once. Split the
-            // resulting Arrow buffers at the task's batch boundary.
-            let take = self.exact_rows().unwrap_or(0).div_ceil(2*self.partitions() as u64);
-            config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS).max(take as usize);
+            config.batch_rows = task.session_config().batch_size().max(Config::SPLIT_ROWS);
+            if config.engine == Engine::Present {
+                let take = self.exact_rows().unwrap_or(0).div_ceil(2*self.partitions() as u64);
+                config.batch_rows = config.batch_rows.max(take as usize);
+            }
             config.top_k = self.top_k;
             Scan::open(Arc::clone(&table.plan), query, config)
         }).map_err(to_df)
@@ -334,7 +337,7 @@ impl ExecutionPlan for NextExec {
 
     fn repartitioned(&self, target: usize, _: &ConfigOptions) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         if matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_)) { return Ok(None) }
-        let partitions = Self::useful_partitions(self.table.0.plan.rows(), target);
+        let partitions = Self::useful_partitions(&self.table, target);
         if partitions == self.partitions() {
             return Ok(None);
         }
