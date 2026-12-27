@@ -1,4 +1,4 @@
-//! Pull requested lanes from a pinned, visible file. A worker owns a block
+//! Pull requested lanes from a pinned row plan. A worker owns a block
 //! for one turn. Decoding and delivery never hold the announcement lock.
 mod block;
 mod output;
@@ -6,7 +6,7 @@ mod output;
 mod tests;
 
 use crate::decode::scope::Scope;
-use crate::plan::{Plan, Retained, Shape, Span};
+use crate::plan::{Plan, Shape, Span};
 use crate::reads::{Driver, Reads};
 use crate::scan::Config;
 pub use crate::scan::Read;
@@ -29,10 +29,9 @@ use vortex_error::{VortexError, VortexResult, vortex_ensure};
 // ownership of a block or acquiring the announcement lock.
 type User = Arc<(Weak<Block>, Box<[Weak<Batch>]>)>;
 
-// Only on this pinned plan, whose object numbers never change. The
+// Only store spans in the pinned root namespace. Files may rebind numbers. The
 // underlying paid allocation owns the credit, even across evictions.
-type Paid = (Retained, Charge, Option<std::ops::Range<u64>>);
-type Index = crossbeam_skiplist::SkipMap<(u32, u64, usize), Weak<Paid>>;
+type Paid = (ByteBuffer, Charge, Option<std::ops::Range<u64>>);
 type Recent = Vec<(usize, Arc<Paid>)>;
 
 // Scatter can finish many batches on one landing. Let the same
@@ -45,8 +44,6 @@ enum Ready {
 pub struct Gather {
     recent: Mutex<Recent>,
     incoming: SegQueue<(usize, Arc<Paid>)>,
-    index: Arc<Index>,
-    longest: Arc<AtomicU64>,
     active: AtomicBool,
     head: std::sync::atomic::AtomicPtr<Batch>,
     plan: Arc<Plan>,
@@ -97,24 +94,7 @@ impl Gather {
         let fields = plan.dtype().as_struct_fields();
         vortex_ensure!(columns.iter().all(|&i| i < fields.names().len()), "unknown field");
         let mut scope = Scope::default();
-        let index = Arc::new(Index::new());
-        let longest = Arc::new(AtomicU64::new(0));
-        let bound = longest.clone();
-        let retained = index.clone();
-        let host = config.resident;
-        scope.resident = Some(Arc::new(move |span| {
-            let end = span.offset + u64::from(span.len);
-            let start = end.saturating_sub(bound.load(Relaxed));
-            let loan = if start > span.offset { None } else {
-                retained.range((span.object, start, 0)..=(span.object, span.offset, usize::MAX))
-                    .rev().find_map(|e| {
-                        let (_, off, len) = *e.key();
-                        if off + (len as u64) < end { return None }
-                        e.value().upgrade()?.0.lend(span)
-                    })
-            };
-            loan.or_else(|| host.as_ref()?(span))
-        }));
+        scope.resident = config.resident;
         scope.names.add(config.objects.into_iter().enumerate().map(|(i, o)| (i as u32, o)));
         scope.list(plan.objects());
         scope.hold(plan.held().to_vec());
@@ -125,11 +105,13 @@ impl Gather {
                     g.guarded(|| { g.retry(); g.changed(); (g.notify)(); });
                 }
             });
+            let io = Reads::new(memory, wake, link, config.reader, Arc::default());
+            scope.resident = Some(io.loans(scope.names.clone(), scope.resident.take()));
             Self {
-                plan, columns, index, longest, active: false.into(), head: Default::default(),
+                plan, columns, active: false.into(), head: Default::default(),
                 recent: Default::default(), incoming: Default::default(), scope: Arc::new(scope),
                 ctx: ExecutionCtx::new(config.session),
-                io: Reads::new(memory, wake, link, config.reader, Arc::default()),
+                io,
                 depth: config.reads.max(1), workers: config.workers.max(1), expansion: 0.into(),
                 notify, batch_rows: config.batch_rows.max(1),
                 order: Default::default(),
@@ -142,6 +124,7 @@ impl Gather {
         }))
     }
 
+    /// For Directory plans use file index * Directory::STRIDE + physical row.
     /// Positions are lent until cancellation or handoff. IDs identify live batches.
     pub fn announce(&self, id: u64, positions: Arc<[u64]>) -> VortexResult<()> {
         self.guard(|| self.enqueue(id, positions))
@@ -309,18 +292,7 @@ impl Gather {
                 Shape::Concat { .. } => self.plan.get(index)?,
                 _ => self.plan.clone(),
             };
-            vortex_ensure!(matches!(group.shape(), Shape::Struct { .. }), "expected a visible row group");
-            let scope = if group.held().is_empty() || Arc::ptr_eq(&group, &self.plan) {
-                scope.clone()
-            } else {
-                let mut child = Scope::below(&scope);
-                child.hold(group.held().to_vec());
-                Arc::new(child)
-            };
-            for (col, &field) in self.columns.iter().enumerate() {
-                let scope = Arc::new(Scope::below(&scope));
-                Block::schedule(self, &users, &scope, col, group.field(field)?, None, hits.clone());
-            }
+            Block::route(self, &users, &scope, group, hits)?;
         }
         (self.notify)();
         Ok(true)
@@ -425,25 +397,16 @@ impl Gather {
         }
     }
 
-    fn keep(&self, span: Span, bytes: &ByteBuffer, next: usize, rows: Option<std::ops::Range<u64>>) {
+    fn keep(&self, bytes: &ByteBuffer, next: usize, rows: Option<std::ops::Range<u64>>) {
         let mut credit = self.io.memory.empty();
-        if !credit.extend(size_of::<((u32, u64), Paid, usize)>()) { return }
-        let entry = Retained { object: span.object, offset: span.offset, bytes: bytes.clone() };
+        if !credit.extend(size_of::<(Paid, usize)>()) { return }
         self.cached.fetch_add(bytes.len() as u64, Relaxed);
-        let paid = Arc::new((entry, credit, rows));
-        self.longest.fetch_max(bytes.len() as u64, Relaxed);
-        self.index.insert((span.object, span.offset, bytes.len()), Arc::downgrade(&paid));
+        let paid = Arc::new((bytes.clone(), credit, rows));
         self.incoming.push((next, paid));
     }
 
     fn forget(&self, entry: &Arc<Paid>) {
-        let r = &entry.0;
-        self.cached.fetch_sub(r.bytes.len() as u64, Relaxed);
-        if let Some(e) = self.index.get(&(r.object, r.offset, r.bytes.len()))
-            && e.value().as_ptr() == Arc::as_ptr(entry)
-        {
-            e.remove();
-        }
+        self.cached.fetch_sub(entry.0.len() as u64, Relaxed);
     }
 
     // Weak entries never extend a reservation after eviction.
@@ -559,8 +522,10 @@ fn locate(ends: &[u64], row: u64) -> (usize, u64) {
 impl Driver for Gather {
     type User = User;
     fn reads(&self) -> &Reads<User> { &self.io }
-    fn remember(&self, span: Span, bytes: &ByteBuffer) {
-        if !self.ended.load(Acquire) { self.keep(span, bytes, usize::MAX, None) }
+    fn remember(&self, span: Span, source: &crate::decode::scope::Source, bytes: &ByteBuffer) {
+        if !self.ended.load(Acquire) && self.scope.bind(span).source == *source {
+            self.keep(bytes, usize::MAX, None)
+        }
     }
     fn landed(user: User) { Block::landed(user) }
     fn scattered(&self) -> bool { true }
@@ -589,7 +554,7 @@ impl Driver for Gather {
     fn gap_limit(&self) -> impl Fn(&crate::decode::scope::Address) -> u64 {
         // Blocks release their inputs independently. Price gaps against
         // concurrent pulls. The pull also limits the entire allocation.
-        let limit = self.io.link.scatter_gap(self.depth);
+        let limit = self.io.pull_gap();
         move |_| limit
     }
     fn priority(&self) -> impl Fn(&User) -> bool {

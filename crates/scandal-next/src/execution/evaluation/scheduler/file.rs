@@ -3,7 +3,6 @@
 use super::*;
 #[path = "memory.rs"]
 pub(super) mod memory;
-use crate::ledger::Kind;
 use crate::plan::AnyCell;
 #[path = "advice.rs"]
 mod advice;
@@ -16,10 +15,17 @@ mod reduce;
 mod evidence;
 #[path = "price.rs"]
 mod price;
+#[path = "finish.rs"]
+mod finish;
 pub(super) use evidence::Inputs;
 
 #[path = "order.rs"]
 pub(super) mod order;
+
+enum Trial {
+    Map(usize),
+    Entries(Purchase),
+}
 
 struct Table {
     range: Range<u64>,
@@ -27,7 +33,8 @@ struct Table {
     kind: Kind,
     cell: Arc<dyn AnyCell>,
     args: Args,
-    buyer: OnceLock<ConditionId>,
+    buyer: OnceLock<Purchase>,
+    left: AtomicUsize,
     installed: AtomicBool,
 }
 
@@ -46,17 +53,19 @@ pub(super) struct File {
     proofs: ArcSwapOption<Answers>,
     partition: OnceLock<Partition>,
     through: AtomicUsize,
+    unvisited: AtomicUsize,
     remaining: AtomicUsize,
     inputs: Vec<Vec<PlanInputs>>,
     retained: Vec<Vec<AtomicUsize>>,
     selected: Option<RowSet>,
     conditions: usize,
+    domains: Vec<OnceLock<bool>>,
     pub(super) scope: Scope,
 }
 pub(crate) struct Strip {
     decision: Decision,
     state: Mutex<Facts>,
-    trial: Mutex<Option<usize>>,
+    trial: Mutex<Option<Trial>>,
     missing: AtomicUsize,
     left: AtomicUsize,
     spans: OnceLock<Vec<Range<u64>>>,
@@ -268,6 +277,10 @@ impl Scheduler {
                 crate::decode::needs(cell.inputs(), &scope, &mut spans, &mut vec![]);
                 let inputs = scope.keyed(spans).0;
                 Table {
+                    left: AtomicUsize::new(
+                        strips.partition_point(|s| s.start < range.end)
+                            - strips.partition_point(|s| s.end <= range.start)
+                    ),
                     range,
                     col: i,
                     kind,
@@ -313,10 +326,12 @@ impl Scheduler {
             inputs,
             tables: Mutex::new(tables),
             cold,
+            unvisited: AtomicUsize::new(strips.len()),
             remaining: AtomicUsize::new(strips.len()),
             strips,
             proofs,
             selected: selected_rows,
+            domains: program.query.conditions.iter().map(|_| OnceLock::new()).collect(),
             conditions: program.query.conditions.iter().count(),
             scope,
         });
@@ -348,7 +363,7 @@ impl File {
                     rows: range,
                     claim: OnceLock::new(),
                 },
-                state: Mutex::new((live, vec![], vec![0; self.conditions], None)),
+                state: Mutex::new((live, vec![], vec![Seen::default(); self.conditions], None)),
                 left: AtomicUsize::new(n),
                 ahead: Default::default(),
                 spans: Default::default(),
@@ -435,6 +450,13 @@ impl File {
 
             // A prediction can shorten this refill. Only host pulls and makers spend.
             room = room.saturating_sub(self.install(d, i)?);
+            // Planning walks each stretch once, including on a reordered visit.
+            self.unvisited.fetch_sub(1, Relaxed);
+            for t in &self.cold {
+                if span.start < t.range.end && t.range.start < span.end {
+                    t.left.fetch_sub(1, Relaxed);
+                }
+            }
             let pos = self.position(i);
             let strip = self.strip(i);
             {
@@ -473,7 +495,7 @@ impl File {
             }
             let mut state = self.strip(i).state.lock();
             for (id, accept, reject) in &proofs.1 {
-                state.2[id.0 as usize] = tests.get(*id).generation();
+                state.2[id.0 as usize].generation = tests.get(*id).generation();
                 state.0 = state.0.difference(reject);
                 if tests.get(*id).is_usable() && !state.0.difference(accept).is_empty() {
                     state.1.push(*id)
@@ -541,7 +563,7 @@ impl File {
 
         'units: for i in range {
             match goal {
-                Goal::Map | Goal::Entries => self.apply_proof(d, push, fields, i)?,
+                Goal::Map | Goal::Entries => self.apply_proof(d, push, fields, i, now)?,
                 Goal::Rank => {
                     if i < self.through.load(Acquire) {
                         self.choose(d, push, fields, goal, i, None)?
@@ -651,7 +673,7 @@ impl File {
                     }
                     d.records.page(program, col, n, &decoded, elapsed);
                     if !tests.is_empty() {
-                        seat.2.push((goal, n, 0, elapsed))
+                        seat.2.push((goal, n, 0, n, elapsed))
                     }
                     page.land(decoded, |user| self.resume(push, user, col));
                     // Elements at the edge of a page belong to its neighbour too.
@@ -719,7 +741,7 @@ impl File {
                         }
                         hits => hits?,
                     };
-                    let before = std::mem::replace(&mut state.lock().2[id.0 as usize], version);
+                    let before = std::mem::replace(&mut state.lock().2[id.0 as usize].generation, version);
                     if c.is_advice()
                         && version > before
                         && hits.is_empty()
@@ -786,3 +808,7 @@ impl File {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "tests/cost.rs"]
+mod cost;

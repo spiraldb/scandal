@@ -53,6 +53,16 @@ impl Scheduler {
         self.subscribe(args)
     }
 
+    // Independent transfers can cover a wait until they land.
+    pub(super) fn outstanding(&self) -> u64 {
+        self.io.bytes.load(Relaxed) + self.io.traffic.flying.load(Relaxed) as u64
+    }
+
+    // Only the queue left after one trip can hide a dependent wave.
+    pub(super) fn after_wave(&self, link: scandal_next_core::Estimate) -> u64 {
+        self.io.bytes.load(Relaxed).saturating_sub(link.round_trip_bytes())
+    }
+
     pub(super) fn gap(&self) -> u64 {
         self.io.link
             .gap()
@@ -75,6 +85,11 @@ impl Driver for Scheduler {
             }
             return self.reads.saturating_sub(flying);
         }
+        // Before CPU per landing is known, independent inputs of
+        // turns already planned can travel together.
+        if self.io.landed.load(Relaxed) == 0 && self.scan.stock() < self.workers {
+            return self.reads.saturating_sub(self.io.link.flying());
+        }
         self.need()
     }
     fn gap_limit(&self) -> impl Fn(&scope::Address) -> u64 {
@@ -82,9 +97,9 @@ impl Driver for Scheduler {
         let gap = if scatter {
             let growth = self.grown.iter().fold((0, 0), |(read, made), c|
                 (read + c[0].load(Relaxed), made + c[1].load(Relaxed)));
-            self.io.scatter_gap(self.reads, growth)
+            self.io.scatter_gap(growth)
         } else { self.gap() };
-        let record = self.io.link.scatter_gap(self.reads);
+        let record = self.io.pull_gap();
         move |a| if a.record { record } else if scatter { gap } else { gap.min(a.span.len.into()) }
     }
     fn priority(&self) -> impl Fn(&Self::User) -> bool {

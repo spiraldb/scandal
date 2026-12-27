@@ -7,7 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-gather = ["dep:crossbeam-skiplist"]
+gather = []
 audit = []
 counters = ["scandal-next-core/counts"]
 loom = ["dep:loom"]
@@ -15,7 +15,6 @@ loom = ["dep:loom"]
 [dependencies]
 futures.workspace = true
 once_cell = "1"
-crossbeam-skiplist = { version = "0.1.3", optional = true }
 bytes.workspace = true
 arc-swap.workspace = true
 crossbeam-queue = "0.3"

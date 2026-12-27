@@ -30,12 +30,17 @@ pub struct Block {
     work: Mutex<Option<Work>>,
 }
 
+#[derive(Clone)]
+enum Target {
+    Field(usize, Arc<ColumnPlan>, Option<(Arc<ColumnPlan>, u64)>),
+    Open(Arc<Plan>),
+    Deletes(Arc<Plan>, Arc<dyn crate::plan::AnyCell>),
+}
+
 struct Work {
     users: Arc<[Weak<Batch>]>,
     scope: Arc<Scope<User>>,
-    column: usize,
-    validity: Option<(Arc<ColumnPlan>, u64)>,
-    plan: Arc<ColumnPlan>,
+    target: Target,
     hits: Vec<Hit>,
     args: Args<User>,
     cells: Vec<Arc<Shared>>,
@@ -47,13 +52,53 @@ fn live(user: &Weak<Batch>) -> bool {
 }
 
 impl Block {
-    pub(super) fn schedule(
+    // Only surviving subscribers reach fields, in child coordinates.
+    pub(super) fn route(
+        g: &Arc<Gather>, users: &Arc<[Weak<Batch>]>, parent: &Arc<Scope<User>>,
+        plan: Arc<Plan>, hits: Vec<Hit>,
+    ) -> VortexResult<()> {
+        if hits.is_empty() { return Ok(()) }
+        let scope = if (plan.held().is_empty() && plan.objects().is_empty()) || Arc::ptr_eq(&plan, &g.plan) {
+            parent.clone()
+        } else {
+            let mut scope = Scope::below(parent);
+            scope.list(plan.objects());
+            scope.hold(plan.held().to_vec());
+            Arc::new(scope)
+        };
+        match plan.shape() {
+            Shape::Concat { row_ends, .. } => {
+                let mut groups = FxHashMap::<usize, Vec<Hit>>::default();
+                for hit in hits {
+                    let (index, lane) = locate(row_ends, hit.lane);
+                    groups.entry(index).or_default().push(Hit { lane, ..hit });
+                }
+                for (index, hits) in groups {
+                    Self::route(g, users, &scope, plan.get(index)?, hits)?;
+                }
+            }
+            Shape::Unopened(_) => Self::schedule(g, users, &scope, Target::Open(plan), hits),
+            Shape::Deletes { child, deleted } => {
+                let target = Target::Deletes(child.clone(), deleted.delete_set()?);
+                Self::schedule(g, users, &scope, target, hits);
+            }
+            Shape::Struct { .. } => {
+                for (col, &field) in g.columns.iter().enumerate() {
+                    let local = Arc::new(Scope::below(&scope));
+                    let target = Target::Field(col, plan.field(field)?, None);
+                    Self::schedule(g, users, &local, target, hits.clone());
+                }
+            }
+            _ => return Err(VortexError::external("expected a row group")),
+        }
+        Ok(())
+    }
+
+    fn schedule(
         g: &Arc<Gather>,
         users: &Arc<[Weak<Batch>]>,
         scope: &Arc<Scope<User>>,
-        column: usize,
-        plan: Arc<ColumnPlan>,
-        validity: Option<(Arc<ColumnPlan>, u64)>,
+        target: Target,
         hits: Vec<Hit>,
     ) {
         let storage = vec![];
@@ -68,7 +113,7 @@ impl Block {
             }
         }
         *block.work.lock() = Some(Work {
-            users: Arc::clone(users), scope: scope.clone(), column, validity, plan, hits,
+            users: Arc::clone(users), scope: scope.clone(), target, hits,
             args: vec![], cells: vec![], storage,
         });
         g.ready.push(Ready::Block(Arc::downgrade(&block)));
@@ -82,8 +127,8 @@ impl Block {
             let mut slot = self.work.lock();
             let Some(w) = slot.as_ref() else { return };
             // A single indivisible leaf input remains shared by every surviving lane.
-            if w.args.len() == 1 && matches!(w.plan.shape(), Shape::Leaf(_))
-                && w.plan.refinement().is_none() && w.validity.is_none()
+            if w.args.len() == 1 && matches!(&w.target, Target::Field(_, p, None)
+                if matches!(p.shape(), Shape::Leaf(_)) && p.refinement().is_none())
             {
                 return;
             }
@@ -94,7 +139,7 @@ impl Block {
         let hits = work.hits.into_iter().filter(|h| work.users[h.batch as usize].as_ptr() != gone)
             .collect::<Vec<_>>();
         if !hits.is_empty() {
-            Self::schedule(&g, &work.users, &work.scope, work.column, work.plan, work.validity, hits);
+            Self::schedule(&g, &work.users, &work.scope, work.target, hits);
         }
     }
 
@@ -187,8 +232,7 @@ impl Work {
                 // only the surviving lanes before attributing the error.
                 if short.get() || !self.retain_live() { return Err(e) }
                 if !self.hits.is_empty() {
-                    Block::schedule(g, &self.users, &self.scope, self.column,
-                        self.plan.clone(), self.validity.clone(), std::mem::take(&mut self.hits));
+                    Block::schedule(g, &self.users, &self.scope, self.target.clone(), std::mem::take(&mut self.hits));
                     (g.notify)();
                 }
                 return Ok(None);
@@ -203,7 +247,7 @@ impl Work {
         let _registration = bill(missing.len() * size_of::<[(Address, Arc<Input>); 2]>())?;
         // Record subscriptions grow with lanes even when a wave
         // touches every page. Budget both slot and useful payload.
-        if self.plan.refinement().is_some() && missing.len() > 1 {
+        if matches!(&self.target, Target::Field(_, p, _) if p.refinement().is_some()) && missing.len() > 1 {
             let bytes = missing.iter().map(|a| a.span.len as u64).sum::<u64>();
             g.records.fetch_add(bytes + (missing.len()*PER_INPUT) as u64, Relaxed);
         } else {
@@ -222,8 +266,37 @@ impl Work {
         bill: &Bill<'_>,
         short: &Cell<bool>,
     ) -> VortexResult<Option<(ArrayRef, RowSet)>> {
-        let mut plan = self.plan.clone();
-        let mut validity = self.validity.clone();
+        let (column, mut plan, mut validity) = match self.target.clone() {
+            Target::Field(column, plan, validity) => (column, plan, validity),
+            Target::Open(plan) => {
+                let Shape::Unopened(cell) = plan.shape() else { unreachable!() };
+                let Some(value) = at.value(&cell.erase())? else { return Ok(None) };
+                let file = plan.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                vortex_ensure!(self.hits.iter().all(|h| h.lane < file.rows()), "position outside opened file");
+                // Descendants retain the footer and its charge through their last turn.
+                let mut scope = Scope::below(&self.scope);
+                scope.keep(self.cells.clone());
+                scope.keep(at.cells.take());
+                Block::route(g, &self.users, &Arc::new(scope), file, self.hits.clone())?;
+                (g.notify)();
+                return Ok(None);
+            }
+            Target::Deletes(child, cell) => {
+                let Some(value) = at.value(&cell)? else { return Ok(None) };
+                let deleted = value.downcast_ref::<RowSet>().expect("delete set");
+                vortex_ensure!(deleted.bounds().is_none_or(|b| b.end <= child.rows()), "delete outside group");
+                let (gone, live): (Vec<_>, Vec<_>) = self.hits.iter().copied()
+                    .partition(|hit| deleted.contains(hit.lane));
+                Block::route(g, &self.users, &self.scope, child, live)?;
+                for hit in gone {
+                    if let Some(batch) = self.users[hit.batch as usize].upgrade() {
+                        batch.exclude(g, hit.ordinal);
+                    }
+                }
+                (g.notify)();
+                return Ok(None);
+            }
+        };
         let selection = || RowSet::from_indices(self.hits.iter().map(|h| h.lane).collect());
         let mut selected = None;
         loop {
@@ -250,7 +323,7 @@ impl Work {
                             && row_ends.len() as u64 == plan.rows()
                         {
                             let rows = selection()?;
-                            let whole = g.io.whole(&plan, 0, &rows, g.depth);
+                            let whole = g.io.whole(&plan, 0, &rows);
                             selected = Some(rows);
                             if whole { break }
                         }
@@ -286,7 +359,7 @@ impl Work {
             for (i, hits) in parts {
                 let start = i.checked_sub(1).map_or(0, |j| row_ends[j]);
                 let flags = validity.as_ref().map(|(valid, base)| (valid.clone(), base + start));
-                Block::schedule(g, &self.users, &scope, self.column, plan.get(i)?, flags, hits);
+                Block::schedule(g, &self.users, &scope, Target::Field(column, plan.get(i)?, flags), hits);
             }
             (g.notify)();
             return Ok(None);
@@ -307,6 +380,7 @@ impl Work {
     }
 
     fn scatter(&mut self, g: &Gather, array: ArrayRef, selected: &RowSet, bill: &Bill<'_>) -> VortexResult<()> {
+        let Target::Field(column, plan, _) = &self.target else { unreachable!() };
         g.decoded.fetch_add(array.nbytes() as u64, Relaxed);
         // A sparse take can still reference the entire page.
         g.expansion.fetch_max(array.nbytes() as u64, Relaxed);
@@ -328,16 +402,18 @@ impl Work {
                 Some(b.positions[h.ordinal as usize] - h.lane)
             })
         {
-            let range = start..start+self.plan.rows();
+            let range = start..start+plan.rows();
             let future = g.future.load();
             let touches = |b: &Weak<Batch>| b.upgrade().is_some_and(|b|
                 b.positions.iter().any(|r| range.contains(r)));
             if let Some(next) = future.iter().position(touches) {
-                g.covered.fetch_add(self.plan.rows(), Relaxed);
+                g.covered.fetch_add(plan.rows(), Relaxed);
                 if g.ended.load(Acquire) && self.args.len() == 1 {
                     let (addr, slot) = &self.args[0];
-                    if let Some(Ok(bytes)) = slot.get() {
-                        g.keep(addr.span, &bytes.0, next, Some(range));
+                    if addr.source == g.scope.bind(addr.span).source
+                        && let Some(Ok(bytes)) = slot.get()
+                    {
+                        g.keep(&bytes.0, next, Some(range));
                     }
                 }
             }
@@ -356,7 +432,7 @@ impl Work {
         }
         for hits in self.hits.chunk_by(|a, b| a.batch == b.batch) {
             if let Some(batch) = self.users[hits[0].batch as usize].upgrade() {
-                batch.put(self.column, &value, hits);
+                batch.put(*column, &value, hits);
                 if batch.left.fetch_sub(hits.len(), AcqRel) == hits.len() {
                     if self.users.len() == 1 {
                         batch.publish(g)?;

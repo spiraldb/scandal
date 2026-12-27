@@ -6590,7 +6590,6 @@ dependencies = [
  "arc-swap",
  "bytes",
  "crossbeam-queue",
- "crossbeam-skiplist",
  "futures",
  "loom",
  "once_cell",
