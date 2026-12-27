@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan::{Cell, Children, ColumnPlan, Step};
+use crate::plan::{Cell, Children, ColumnPlan, Directory, Object, Step};
 use std::sync::atomic::AtomicUsize;
 use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray, struct_::StructArrayExt};
 use vortex_array::dtype::{Nullability::NonNullable, PType, StructFields};
@@ -119,51 +119,71 @@ fn cancelled_flight_does_not_feed_a_later_batch() {
 fn generated_cases() {
     let count = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |v| v.parse().unwrap());
     for seed in 0..count {
-        let mut state = seed as u64 + 1;
-        let mut pick = |n: u64| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (state >> 32) % n
-        };
-        let (g, _) = fixture([1, 128, 4096][pick(3) as usize]);
-        let mut reads = vec![];
-        let mut expected = VecDeque::new();
-        let mut left = 1 + pick(8);
-        let mut ended = false;
-        for _ in 0..1000 {
-            if left != 0 && pick(3) == 0 {
-                left -= 1;
-                let rows: Vec<u64> = (0..pick(12)).map(|_| pick(12)).collect();
-                g.announce(left, rows.clone().into()).unwrap();
-                expected.push_back((left, rows));
-            }
-            if left == 0 && !ended {
-                g.end();
-                ended = true;
-            }
-            if !expected.is_empty() && pick(23) == 0 {
-                let i = pick(expected.len() as u64) as usize;
-                g.cancel(expected.remove(i).unwrap().0);
-            }
-            g.turn().unwrap();
-            if let Some(read) = g.next_read(0) { reads.push(read) }
-            if !reads.is_empty() && pick(3) != 0 {
-                let read = reads.swap_remove(pick(reads.len() as u64) as usize);
-                if pick(7) != 0 { land(read) }
-            }
-            if pick(2) == 0 && let Poll::Ready(batch) = g.pop().unwrap() {
-                let Some(batch) = batch else {
-                    assert!(expected.is_empty() && ended, "seed {seed}");
-                    break
-                };
-                let (id, rows) = expected.pop_front().unwrap();
-                assert_eq!(batch.id, id, "seed {seed}");
-                assert_eq!(values(&batch, &g), rows.iter().map(|&r| r as i64).collect::<Vec<_>>(), "seed {seed}");
-            }
+        for with_deletes in [false, true] {
+            exercise(seed, with_deletes);
         }
-        assert!(ended && expected.is_empty(), "seed {seed}");
-        drop(reads);
-        assert_eq!(g.io.memory.drawn(), 0, "seed {seed}");
     }
+}
+
+fn exercise(seed: usize, with_deletes: bool) {
+    let mut state = seed as u64 + 1;
+    let mut pick = |n: u64| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 32) % n
+    };
+    let limit = [1, 128, 4096][pick(3) as usize];
+    let (g, _) = fixture(limit);
+    let deleted = |row: u64| with_deletes && seed as u64 & (1 << row) != 0;
+    let g = if with_deletes {
+        let rows = (0..12).filter(|&r| deleted(r)).collect();
+        let flags = Cell::ready(scandal::kernel::RowSet::from_indices(rows).unwrap());
+        let file = Plan::deleting(g.plan.clone(), flags).unwrap();
+        let dir = Directory::plan(file.dtype().clone(), vec![Cell::ready(Arc::new(file))]);
+        let mut config = Config::new(g.ctx.session().clone());
+        config.memory = limit;
+        Gather::open(Arc::new(dir), vec![0], config).unwrap()
+    } else { g };
+    let mut reads = vec![];
+    let mut expected = VecDeque::new();
+    let mut left = 1 + pick(8);
+    let mut ended = false;
+    for _ in 0..1000 {
+        if left != 0 && pick(3) == 0 {
+            left -= 1;
+            let rows: Vec<u64> = (0..pick(12)).map(|_| pick(12)).collect();
+            g.announce(left, rows.clone().into()).unwrap();
+            expected.push_back((left, rows));
+        }
+        if left == 0 && !ended {
+            g.end();
+            ended = true;
+        }
+        if !expected.is_empty() && pick(23) == 0 {
+            let i = pick(expected.len() as u64) as usize;
+            g.cancel(expected.remove(i).unwrap().0);
+        }
+        g.turn().unwrap();
+        if let Some(read) = g.next_read(0) { reads.push(read) }
+        if !reads.is_empty() && pick(3) != 0 {
+            let read = reads.swap_remove(pick(reads.len() as u64) as usize);
+            if pick(7) != 0 { land(read) }
+        }
+        if pick(2) == 0 && let Poll::Ready(batch) = g.pop().unwrap() {
+            let Some(batch) = batch else {
+                assert!(expected.is_empty() && ended, "seed {seed}");
+                break
+            };
+            let (id, rows) = expected.pop_front().unwrap();
+            assert_eq!(batch.id, id, "seed {seed}");
+            let gone = rows.iter().enumerate().filter_map(|(i, &r)| deleted(r).then_some(i as u32));
+            assert_eq!(batch.missing(), gone.collect::<Vec<_>>(), "seed {seed}");
+            let kept = rows.into_iter().filter(|&r| !deleted(r)).map(|r| r as i64);
+            assert_eq!(values(&batch, &g), kept.collect::<Vec<_>>(), "seed {seed}");
+        }
+    }
+    assert!(ended && expected.is_empty(), "seed {seed}");
+    drop(reads);
+    assert_eq!(g.io.memory.drawn(), 0, "seed {seed}");
 }
 
 #[test]
@@ -698,4 +718,123 @@ fn a_scan_returns_the_shared_bank_to_a_waiting_gather() {
     assert_eq!(values(&batch, &g), [2, 0, 2]);
     drop(batch);
     assert_eq!(g.io.memory.drawn(), 0);
+}
+
+#[test]
+fn delete_cell_precedes_payload_and_preserves_ordinal_holes() {
+    let (source, _) = fixture(1 << 20);
+    let deletes = Cell::read(Span { object: 0, offset: 99, len: 2 }, |bytes| {
+        let set = scandal::kernel::RowSet::from_indices(bytes.iter().copied().map(u64::from).collect())?;
+        Ok(Step::Ready(set, 16))
+    });
+    let plan = Plan::deleting(source.plan.clone(), deletes).unwrap();
+    let g = Gather::open(Arc::new(plan), vec![0], Config::new(scandal::session::new_scan_session())).unwrap();
+    g.announce(0, Arc::from([8, 2, 8, 4, 0])).unwrap();
+    g.announce(1, Arc::from([4, 8])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let r = g.next_read(0).unwrap();
+    assert_eq!(r.span().offset, 99);
+    assert!(g.next_read(0).is_none());
+    r.complete(1, Ok(vec![4, 8].into()));
+    while g.turn().unwrap() {}
+    while let Some(r) = g.next_read(1) {
+        assert_eq!(r.span().offset, 0);
+        land(r);
+    }
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(first)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&first, &g), [2, 0]);
+    assert_eq!(first.missing(), [0, 2, 3]);
+    let Poll::Ready(Some(second)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(second.array.len(), 0);
+    assert_eq!(second.missing(), [0, 1]);
+}
+
+
+#[test]
+fn local_delete_flags_under_a_file_delete_keep_physical_positions() {
+    let (source, _) = fixture(1 << 20);
+    let flags = ColumnPlan::resident(vortex_array::arrays::BoolArray::from_iter(
+        (0..12).map(|i| i == 2)).into_array());
+    let group = Plan::deletes(source.plan.clone(), flags).unwrap();
+    let file = Plan::concat(group.dtype().clone(), vec![source.plan.clone(), Arc::new(group)]).unwrap();
+    let set = scandal::kernel::RowSet::from_indices(vec![12]).unwrap();
+    let plan = Plan::deleting(Arc::new(file), Cell::ready(set)).unwrap();
+    let g = Gather::open(Arc::new(plan), vec![0], Config::new(scandal::session::new_scan_session())).unwrap();
+    g.announce(0, Arc::from([14, 2, 12, 13, 14])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    while let Some(r) = g.next_read(0) { land(r) }
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&batch, &g), [2, 1]);
+    assert_eq!(batch.missing(), [0, 2, 4]);
+}
+
+#[test]
+fn only_addressed_files_open_and_local_numbers_do_not_alias() {
+    let (source, _) = fixture(1 << 20);
+    let schema = source.plan.dtype().clone();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let visits = opens.clone();
+    let directory = Directory::lazy(schema.clone(), 1000, move |file| {
+        visits.fetch_add(1, Relaxed);
+        let schema = schema.clone();
+        Cell::read(Span { object: file as u32, offset: 0, len: 1 }, move |_| {
+            let field = ColumnPlan::array(2, DType::Primitive(PType::I64, NonNullable),
+                Span { object: 0, offset: 0, len: 2 },
+                |b| Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array()));
+            let plan = Plan::group(2, schema.clone(), Children::resident(vec![Arc::new(field)]))?
+                .with_objects([(0, Object { name: file.to_string().into_bytes(), revision: vec![1] })])?;
+            Ok(Step::Ready(Arc::new(plan), 128))
+        })
+    });
+    let mut config = Config::new(scandal::session::new_scan_session());
+    config.memory = 1 << 20;
+    let g = Gather::open(Arc::new(directory), vec![0], config).unwrap();
+    assert_eq!(opens.load(Relaxed), 0);
+    let ids = (0..32).map(|i| (i * 997 % 1000) * Directory::STRIDE + i % 2).collect::<Vec<_>>();
+    g.announce(0, ids.clone().into()).unwrap();
+    let mut reads = [0; 2];
+    loop {
+        while g.turn().unwrap() {}
+        let Some(r) = g.next_read(0) else { break };
+        let data = if let Some(obj) = r.object() {
+            reads[1] += 1;
+            let n = std::str::from_utf8(&obj.name).unwrap().parse::<usize>().unwrap() as u8;
+            vec![n, n.wrapping_add(1)]
+        } else {
+            reads[0] += 1;
+            vec![0]
+        };
+        r.complete(1, Ok(data.into()));
+    }
+    g.end();
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&batch, &g), ids.iter().map(|i|
+        (i / Directory::STRIDE + i % 2) as u8 as i64).collect::<Vec<_>>());
+    assert_eq!(opens.load(Relaxed), 32);
+    assert_eq!(reads, [32, 32]);
+    assert!(g.stats().peak_bytes <= 1 << 20);
+}
+
+#[test]
+fn text_scatter_preserves_nulls_and_repeated_long_values() {
+    let long = "shared text".repeat(20);
+    let chunks = [None, Some(long.as_str())].map(|s|
+        ColumnPlan::resident(VarBinViewArray::from_iter_nullable_str([s]).into_array()));
+    let col = ColumnPlan::concat(chunks[0].dtype().clone(), chunks.to_vec()).unwrap();
+    let g = one_column(Arc::new(col), Config::new(scandal::session::new_scan_session()));
+    g.announce(1, Arc::from([1, 0, 1])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    let ctx = &mut g.ctx.clone();
+    let a = batch.array.execute::<StructArray>(ctx).unwrap();
+    let text = a.unmasked_field(0).clone().execute::<VarBinViewArray>(ctx).unwrap();
+    assert!(text.is_invalid(1, ctx).unwrap());
+    for i in [0, 2] {
+        assert_eq!(text.bytes_at(i).as_slice(), long.as_bytes());
+    }
 }
