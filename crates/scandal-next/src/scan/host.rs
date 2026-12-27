@@ -12,7 +12,7 @@ use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use scandal_next_core::seam as core;
-use crate::seam as seam;
+use crate::seam;
 use super::bank::Bank;
 use crate::lattice::{Lattice,cursor::device::{Cancel,Drive}};
 use crossbeam_queue::SegQueue;
@@ -58,7 +58,7 @@ pub enum Wanted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
     Present,
-    /// Prototype cursor. A host without a bank gets the reads from [`Worker::step`].
+    /// A host without a bank gets the reads from [`Worker::step`].
     Cursor,
 }
 
@@ -287,7 +287,7 @@ enum Side {
     Cursor(Arc<SegQueue<Box<Drive>>>,Arc<Cancel>,Arc<dyn Fn()->Stats + Send + Sync>,Arc<Handed>),
 }
 
-/// Reads that a cursor issued for a host that gave no bank. A step hands them out, as reads. With a bank it stays empty.
+/// Reads that a cursor issued for a host that gave no bank. With a bank it stays empty.
 type Handed = SegQueue<core::Read<seam::Engine>>;
 
 /// Without a bank an object goes by its number. Reads that nobody waits for any more are dropped.

@@ -334,7 +334,7 @@ fn exact_uses_logical_fields_and_live_rows() -> VortexResult<()> {
 mod shares;
 
 #[test]
-fn shares_match_the_older_core() {
+fn shares_match_the_first_engine() {
     let session = new_scan_session();
     let mut table = Table::default();
     for part in [1, 2, 3] {

@@ -215,7 +215,7 @@ fn footer_larger_than_initial_suffix() -> VortexResult<()> {
 mod shares;
 
 #[test]
-fn shares_match_the_older_core() -> VortexResult<()> {
+fn shares_match_the_first_engine() -> VortexResult<()> {
     let data = write(&rows(), true, &[]);
     let names = [0, 1].map(|i: u8| scandal_next::plan::Object { name: vec![i], revision: vec![] });
     let files: Vec<_> = names.into_iter().zip(&data).collect();

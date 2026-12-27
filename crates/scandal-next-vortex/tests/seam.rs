@@ -107,7 +107,7 @@ fn a_filter_and_a_projection_return_the_rows_of_the_present_engine() {
 mod shares;
 
 #[test]
-fn shares_match_the_older_core() {
+fn shares_match_the_first_engine() {
     use arrow_array::{ArrayRef, Float64Array, Int64Array, StringArray};
     let session = session();
     let batch = RecordBatch::try_from_iter([

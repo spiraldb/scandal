@@ -524,7 +524,7 @@ fn exact_prefixes_limits_and_deleted_extrema() -> VortexResult<()> {
 mod shares;
 
 #[test]
-fn shares_match_the_older_core() {
+fn shares_match_the_first_engine() {
     let session = scandal::session::new_scan_session();
     for compression in ["uncompressed", "auto"] {
         let dir = tempfile::tempdir().unwrap();

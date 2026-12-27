@@ -556,7 +556,7 @@ fn one_data_page_is_the_decoded_shape_of_the_chunk() {
 mod shares;
 
 #[test]
-fn shares_match_the_older_core() {
+fn shares_match_the_first_engine() {
     let session = scandal::session::new_scan_session();
     let batch = RecordBatch::try_from_iter([
         ("k", Arc::new(Int64Array::from_iter_values((0..9000).map(|x| x * 7919 % 9001))) as ArrayRef),

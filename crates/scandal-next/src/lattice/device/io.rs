@@ -68,6 +68,8 @@ impl Device {
         let lanes = self.readers.as_ref().map_or(slots, |n| n.load(Relaxed).clamp(1, slots));
         let share = flight.max(trip).div_ceil(lanes as u64).max(biggest).max(page);
         let mut jobs:Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
+        // Only the prefix accepted by the bank counts toward physical work.
+        let mut bridged = Vec::new();
         let mut rest:Vec<Args> = vec![vec![];names.len()];
         for (i,span,slot) in all {
             let Some(object) = names[i].object(span.object) else {
@@ -77,8 +79,13 @@ impl Device {
             };
             let name = Name { object:&object.name,revision:&object.revision };
             let end = span.offset+u64::from(span.len);
+            let count = jobs.len();
             if let Some((prev,bytes,pieces)) = jobs.last_mut()
                 && *prev==name && end-bytes.start <= share && span.offset.saturating_sub(bytes.end)<trip.min(span.len as u64).max(1) {
+                if span.offset > bytes.end {
+                    bridged.resize(count,0u64);
+                    bridged[count-1] += span.offset-bytes.end;
+                }
                 bytes.end = end.max(bytes.end);
                 pieces.push(slot);
             } else if jobs.len()<free {
@@ -91,7 +98,7 @@ impl Device {
         let refused = Bank::issue_cursors(&self.budget,scan,jobs,now,link.clone(),&self.wake,parked,|n,bytes| {
             outstanding.fetch_add(bytes,AcqRel);
             flying.fetch_add(n,AcqRel);
-            records.issue(n,bytes)
+            records.issue(n,bytes,bridged.iter().take(n).sum())
         },move |n| {
             balance.fetch_sub(n,AcqRel);
             active.fetch_sub(1,AcqRel);

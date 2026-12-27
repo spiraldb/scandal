@@ -443,7 +443,7 @@ fn exact_dictionary_and_parent_nulls() -> VortexResult<()> {
 mod shares;
 
 #[test]
-fn shares_match_the_older_core() {
+fn shares_match_the_first_engine() {
     let session = scandal::session::new_scan_session();
     let groups: Vec<_> = (0..3).map(|g| batch(vec![
         ("k", Arc::new(arrow_array::Int64Array::from_iter_values((g * 3000..(g + 1) * 3000).map(|x| x * 7919 % 9001))) as ArrayRef),

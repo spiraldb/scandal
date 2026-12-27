@@ -11,7 +11,7 @@ pub(crate) fn add(_c:&Counts,_i:usize,_n:u64) {
 #[derive(Default)]
 pub(crate) struct Records {
     /// Reads and bytes of the scan, for the host's metrics.
-    issued:[AtomicU64;2],
+    issued:[AtomicU64;3],
     #[cfg(any(test,feature="counters"))]
     pages: Vec<Counts>,
     #[cfg(any(test,feature="counters"))]
@@ -34,7 +34,11 @@ impl Records {
         #[cfg(any(test,feature="counters"))]
         if let Some(&(_,n,cut,ns)) = _seat.2.last() { self.sample(4,cut); self.sample(10,n); self.sample(11,ns) }
     }
-    pub(super) fn issue(&self,n:usize,bytes:u64) -> u64 { self.issued[1].fetch_add(bytes,Relaxed); self.issued[0].fetch_add(n as u64,Relaxed) }
+    pub(super) fn issue(&self,n:usize,bytes:u64,bridged:u64) -> u64 {
+        if bridged>0 { self.issued[2].fetch_add(bridged,Relaxed); }
+        self.issued[1].fetch_add(bytes,Relaxed);
+        self.issued[0].fetch_add(n as u64,Relaxed)
+    }
     pub(super) fn group(&self,n:usize,ns:u64) { self.sample(6,1); self.sample(7,n as u64); self.sample(8,ns) }
     pub(super) fn handoff(&self,ns:u64) { self.sample(9,ns) }
     fn sample(&self,_i:usize,_n:u64) {
@@ -50,12 +54,12 @@ impl Records {
         }
     }
     pub(super) fn snapshot(&self) -> Stats {
-        let [reads,bytes_read] = self.issued.each_ref().map(|n|n.load(Relaxed));
+        let [reads,bytes_read,bytes_bridged] = self.issued.each_ref().map(|n|n.load(Relaxed));
         #[cfg(not(any(test,feature="counters")))]
-        return Stats { reads,bytes_read,..Stats::default() };
+        return Stats { reads,bytes_read,bytes_bridged,..Stats::default() };
         #[cfg(any(test,feature="counters"))] {
             let n = |i:usize| self.work[i].load(Relaxed);
-            Stats { reads,bytes_read, cursor_decoded:[n(2),n(3)], cursor_late:n(4), nodes_explored:n(5),
+            Stats { reads,bytes_read,bytes_bridged, cursor_decoded:[n(2),n(3)], cursor_late:n(4), nodes_explored:n(5),
                 cursor_rechecks:[n(10),n(11)], cursor_folds:std::array::from_fn(|i|n(6+i)),
                 leaves_opened:self.pages.iter().map(|c|c[0].load(Relaxed)).sum(),
                 cursor_max_pages:self.pages.iter().map(|c|c[0].load(Relaxed)).max().unwrap_or(0),

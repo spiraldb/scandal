@@ -147,7 +147,7 @@ fn count_uses_only_the_footer() {
 mod shares;
 
 #[test]
-fn shares_match_the_older_core() {
+fn shares_match_the_first_engine() {
     let gone = |n: usize| Some((0..n).map(|i| i % 3 == 0).collect());
     let data = write(&sample(), &[None, gone(2500), gone(5000)]);
     let plan = || std::sync::Arc::new(scandal_next_tablet::plan(scandal_next_format::File { object: 0, len: data.len() as u64 }).unwrap());

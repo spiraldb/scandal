@@ -365,7 +365,7 @@ async fn exact_renamed_column_after_deletes() -> Result<()> {
 mod shares;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shares_match_the_older_core() -> Result<()> {
+async fn shares_match_the_first_engine() -> Result<()> {
     let session = new_scan_session();
     for modulus in [2, 101] {
         let tmp = tempfile::tempdir()?;
