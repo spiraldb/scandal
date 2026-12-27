@@ -3,7 +3,7 @@ use crate::condition::Dictionary;
 use super::{Book,Bytes,Engine,Goal,ConditionId,Lattice,Output,Shape,ZoneTable};
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
-use scandal_next_core::cursor::{Cursor,Slot,Stretch};
+use scandal_next_core::cursor::{Cursor,Slot,Stretch,Partition,intersections};
 use std::sync::{Arc,OnceLock};
 use std::task::Poll;
 use vortex_array::ArrayRef;
@@ -39,7 +39,13 @@ type User = (Option<ConditionId>,usize);
 type Page = Slot<Decoded,User>;
 /// The rows still live, the tests to come, what they saw of advice, and why the rows end early under a limit.
 type Facts = (RowSet,Vec<ConditionId>,Vec<u64>,Option<vortex_error::VortexError>);
-type Decision = Stretch<RowSet,Decoded,User>;
+struct Decision {
+    rows:Range<u64>,
+    claim:OnceLock<Stretch<RowSet,Decoded,User>>,
+}
+impl Decision {
+    fn decided(&self) -> Option<&RowSet> { self.claim.get()?.decided() }
+}
 use device::records::Counts;
 type Column = (usize,Arc<ColumnPlan>,Arc<[Page]>,Counts);
 use device::Strip;

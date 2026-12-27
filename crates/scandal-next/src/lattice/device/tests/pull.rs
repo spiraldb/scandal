@@ -178,3 +178,12 @@ fn askers_that_leave_are_called_back() {
         assert_eq!(rows.load(Relaxed),64);
     }
 }
+
+#[test]
+fn interior_empty_chunk_is_neither_a_user_nor_an_arrival() {
+    let plan = table(vec![ints(0..4,&[4],0),ints(0..4,&[2,2,4],100)]);
+    let emit = Path::project(plan.dtype(),vec![FieldOrdinal(0).into(),FieldOrdinal(1).into()]).unwrap();
+    let scan = scan::Scan::open(plan,Query { emit,rows:None,filter:None,ordered:true,wanted:Wanted::All },
+        Config { engine:scan::Engine::Cursor,..config() }).unwrap();
+    assert_eq!(finish(&scan,&mut scan.worker()).unwrap(),[0,1,2,3]);
+}

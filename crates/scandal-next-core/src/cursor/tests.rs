@@ -78,8 +78,10 @@ mod models {
     fn loom_last_cover() {
         check(|| {
             let pages:Arc<[_]> = Arc::from([Arc::from([Slot::<()>::new(5..12)])]);
-            let left = Stretch::new(5..9,pages.clone());
-            let right = Stretch::new(9..12,pages);
+            let part = Partition::new(12);
+            part.split(0..5).finish();
+            let left = part.stretch(5..9,pages.clone());
+            let right = part.stretch(9..12,pages);
             let done = Arc::new(AtomicUsize::new(0));
             let d = done.clone();
             let t = thread::spawn(move || left.settle((), |_,r| { d.fetch_add(r.len(),Relaxed); }));
@@ -110,9 +112,9 @@ mod models {
             let mut run = || worker.run_io(|op,_,_,_,_,_| {
                 assert_eq!(*op,1);
                 assert_eq!(n.load(Acquire),1);
-                let strip = Stretch::<()>::new(0..1,Arc::default());
+                let strip = scan.partition().stretch::<(),(),()>(0..1,Arc::default());
                 strip.settle((),|_,_| unreachable!());
-                scan.delivered(&strip);
+                strip.deliver();
                 Ok(())
             }, |_,_| {});
             let second = run();

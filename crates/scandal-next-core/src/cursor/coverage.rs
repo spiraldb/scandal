@@ -8,17 +8,65 @@ use std::sync::Mutex;
 
 type Pages<T,W> = Arc<[Slot<T,W>]>;
 
+/// Physical indices, preserving holes in the layout but never reporting empty intersections.
+pub fn intersections<'a,T>(parts:&'a [T], span:&Range<u64>, rows:impl Fn(&T)->&Range<u64>+'a)
+    -> impl Iterator<Item=usize>+'a {
+    let begin = parts.partition_point(|p|rows(p).end<=span.start);
+    let end = if span.is_empty() { begin } else { parts.partition_point(|p|rows(p).start<span.end) };
+    (begin..end).filter(move |&i| !rows(&parts[i]).is_empty())
+}
+
+/// Only the next prefix can be transferred. Children use file-local coordinates
+/// and return their deliveries to the same scan, even when settled out of order.
+pub struct Partition {
+    next: AtomicUsize,
+    end: usize,
+    pub(super) remaining: Arc<AtomicUsize>,
+}
+
+impl Partition {
+    pub(super) fn new(rows:u64) -> Self {
+        let end = rows.try_into().unwrap();
+        Self { next:AtomicUsize::new(0), end, remaining:Arc::new(AtomicUsize::new(end)) }
+    }
+
+    fn take(&self, rows:&Range<u64>) {
+        assert!(rows.start<=rows.end && rows.end<=self.end as u64);
+        self.next.compare_exchange(rows.start as usize,rows.end as usize,AcqRel,super::Acquire)
+            .expect("non-contiguous partition");
+    }
+
+    pub fn split(&self, rows:Range<u64>) -> Self {
+        self.take(&rows);
+        Self { next:AtomicUsize::new(0), end:(rows.end-rows.start) as usize, remaining:self.remaining.clone() }
+    }
+
+    pub fn stretch<F,T,W>(&self, rows:Range<u64>, known:Arc<[Pages<T,W>]>) -> Stretch<F,T,W> {
+        self.take(&rows);
+        Stretch { rows, known, decided:OnceLock::new(), delivered:OnceLock::new(), remaining:self.remaining.clone() }
+    }
+
+    /// Reject exactly the part that hasn't been issued.
+    pub fn finish(&self) {
+        let start = self.next.swap(self.end,AcqRel);
+        self.remaining.fetch_sub(self.end-start,AcqRel);
+    }
+}
+
 pub struct Stretch<F,T=(),W=()> {
-    pub rows: Range<u64>,
+    rows: Range<u64>,
     decided: OnceLock<F>,
     known: Arc<[Pages<T,W>]>,
-    pub(super) delivered: OnceLock<()>,
+    remaining: Arc<AtomicUsize>,
+    delivered: OnceLock<()>,
 }
 
 impl<F,T,W> Stretch<F,T,W> {
-    pub fn new(rows: Range<u64>, known: Arc<[Pages<T,W>]>) -> Self {
-        Self { rows, decided: OnceLock::new(), known,
-            delivered: OnceLock::new() }
+    pub fn deliver(&self) {
+        assert!(self.decided().is_some());
+        self.delivered.get_or_init(|| {
+            self.remaining.fetch_sub((self.rows.end-self.rows.start) as usize,AcqRel);
+        });
     }
 
     pub fn decided(&self) -> Option<&F> { self.decided.get() }
@@ -31,12 +79,10 @@ impl<F,T,W> Stretch<F,T,W> {
     }
 
     fn cover(&self,node:usize,pages:&[Slot<T,W>],ready:&mut impl FnMut(usize,Range<usize>)) {
-        let from = pages.partition_point(|p| p.rows.end <= self.rows.start);
-        let mut run = from..from;
-        for (i,page) in pages.iter().enumerate().skip(from) {
-            if page.rows.start >= self.rows.end { break }
+        let mut run = 0..0;
+        for i in intersections(pages,&self.rows,|page| &page.rows) {
+            let page = &pages[i];
             let n = self.rows.end.min(page.rows.end) - self.rows.start.max(page.rows.start);
-            if n == 0 { continue }
             let before = page.left.fetch_update(AcqRel,super::Acquire,|v| v.checked_sub(n as usize))
                 .expect("overlapping coverage");
             if before == n as usize {

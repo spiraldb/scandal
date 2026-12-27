@@ -35,7 +35,7 @@ pub struct Cursor<T,S,K: Kinds> {
     end: AtomicUsize,
     armed: Vec<AtomicUsize>,
     issued: AtomicUsize,
-    remaining: AtomicUsize,
+    partition: Partition,
     cause: OnceLock<Failure<K>>,
     ring: Box<dyn Fn(usize) + Send + Sync>,
 }
@@ -52,7 +52,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
             live: AtomicUsize::new(0),
             end: AtomicUsize::new(0),
             issued: AtomicUsize::new(0),
-            remaining: AtomicUsize::new(rows.try_into().unwrap()),
+            partition: Partition::new(rows),
             cause: OnceLock::new(),
             ring: Box::new(ring),
         };
@@ -138,19 +138,13 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
 
     fn retire(&self) {
         if self.live.fetch_sub(1,AcqRel) == 1 {
-            let left = self.remaining.load(Acquire);
+            let left = self.partition.remaining.load(Acquire);
             if left == 0 { self.close(DONE) }
             else { self.fail(Failure::Lost(0..left as u64)) }
         }
     }
 
-    /// Account for the entire input interval, including rejected rows.
-    pub fn delivered<F,P,W>(&self, strip:&Stretch<F,P,W>) {
-        assert!(strip.decided().is_some());
-        assert!(strip.delivered.set(()).is_ok());
-        let n = (strip.rows.end-strip.rows.start) as usize;
-        self.remaining.fetch_update(AcqRel,Acquire,|v| v.checked_sub(n)).expect("extra rows");
-    }
+    pub fn partition(&self) -> &Partition { &self.partition }
 
     pub fn seat(self:&Arc<Self>) -> Option<Worker<Arc<Self>>> {
         let id = self.issued.fetch_add(1,Relaxed);
@@ -233,7 +227,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
 }
 
 mod coverage;
-pub use coverage::{Slot, Stretch};
+pub use coverage::{Slot, Stretch, Partition, intersections};
 
 #[cfg(test)]
 mod tests;

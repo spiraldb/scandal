@@ -20,7 +20,7 @@ pub(super) struct File {
     g:usize, base:u64, end:u64, at:u64, rows:u64,
     cols:Vec<Column>, known:Arc<[Arc<[Page]>]>, strips:planning::Layout,
     tables:Mutex<plan::Tables>, cold:Vec<Table>, proofs:ArcSwapOption<(u64,Tests)>,
-    through:AtomicUsize, remaining:AtomicUsize,
+    partition:OnceLock<Partition>, through:AtomicUsize, remaining:AtomicUsize,
     inputs:Vec<Vec<PlanInputs>>, retained:Vec<Vec<(AtomicUsize,Mutex<Option<Grant>>)> >,
     selected:Option<RowSet>, conditions:usize, pub(super) scope:Scope,
 }
@@ -39,9 +39,7 @@ impl Device {
         if g==0 && !self.prefix && lattice.query.rows.is_none() && lattice.query.conditions.is_empty()
             && let Some(Output::Aggregate { keys, requests }) = lattice.query.aggregate()
             && keys.is_empty() && let Some(answer) = lattice.plan.scalar_partial(requests,&mut lattice.ctx.clone()) {
-            let all = Stretch::<()>::new(0..lattice.plan.rows(),Arc::default());
-            all.settle((),|_,_|unreachable!());
-            self.scan.delivered(&all);
+            self.scan.partition().finish();
             self.enqueue(0,RowSet::empty(),answer,None);
             return Ok(())
         }
@@ -136,9 +134,9 @@ impl Device {
         let through = AtomicUsize::new(strips.len());
         let known:Arc<[_]> = cols.iter().take(lattice.query.projected).map(|c| c.2.clone()).collect();
         let users:Vec<Vec<_>> = cols.iter().map(|c| c.2.iter()
-            .map(|p| (AtomicUsize::new(overlaps(&strips,&p.rows).len()),Mutex::new(None))).collect()).collect();
+            .map(|p| (AtomicUsize::new(overlaps(&strips,&p.rows).count()),Mutex::new(None))).collect()).collect();
         let inputs = cols.iter().map(|c| c.2.iter().map(|_|PlanInputs::default()).collect()).collect();
-        let file = Arc::new(File { g,base,end,at,rows,cols,known,through,retained:users,inputs,tables:Mutex::new(tables),cold,
+        let file = Arc::new(File { partition:OnceLock::new(),g,base,end,at,rows,cols,known,through,retained:users,inputs,tables:Mutex::new(tables),cold,
             remaining:AtomicUsize::new(strips.len()),strips,proofs,
             selected:selected_rows,conditions:lattice.query.conditions.iter().count(),scope });
         self.active[g].store(Some(file));
@@ -163,20 +161,27 @@ impl File {
     fn strip(&self,i:usize) -> &Strip {
         self.strips[i].1.get_or_init(|| {
             let range = self.strips[i].0.clone();
-            let n = self.cols[..self.known.len()].iter().map(|c|covering(c,&range).len()).sum();
+            let n = self.cols[..self.known.len()].iter().map(|c|covering(c,&range).count()).sum();
             let mut live = RowSet::from_range(range.clone());
             if let Some(rows) = &self.selected { live = live.intersect(rows) }
-            Strip { decision:Decision::new(range,self.known.clone()),state:Mutex::new((live,vec![],vec![0;self.conditions],None)),
+            Strip { decision:Decision { rows:range,claim:OnceLock::new() },state:Mutex::new((live,vec![],vec![0;self.conditions],None)),
                 left:AtomicUsize::new(n),
                 grant:Default::default(),deferred:Default::default(),mark:Default::default(),
                 gate:Default::default(),trial:Default::default(),missing:Default::default() }
         })
     }
-    fn users(&self,page:&Page) -> Range<usize> {
-        let mut users = overlaps(&self.strips,&page.rows);
-        users.end = users.end.min(self.through.load(Acquire));
-        users
+    fn users(&self,page:&Page) -> impl Iterator<Item=usize> + '_ {
+        let end = self.through.load(Acquire);
+        overlaps(&self.strips,&page.rows).take_while(move |&i|i<end)
     }
+
+    fn claim(&self,d:&Device,i:usize) -> &Partition {
+        let part = self.partition.get_or_init(||d.scan.partition().split(self.at..self.at+(self.end-self.base)));
+        let strip = &self.strip(i).decision;
+        assert!(strip.claim.set(part.stretch(strip.rows.clone(),self.known.clone())).is_ok());
+        part
+    }
+
     fn page_input(&self,col:usize,j:usize) -> VortexResult<Inputs> {
         let column = &self.cols[col];
         let page = &column.2[j];
@@ -220,6 +225,7 @@ impl File {
                 expose(self.g,goal,i,self.at+span.start);
                 return Ok(())
             };
+            if !d.prefix { self.claim(d,i); }
             // The starting stretch bought this page. A later
             // user can outlive its buyer.
             for (col,c) in cols.iter().enumerate() {
@@ -325,7 +331,7 @@ impl File {
                             let mut slot = slot.lock();
                             // The next list page may belong to a later refill. Give
                             // its shared edge a home before dropping the last reference.
-                            if near>i && slot.is_none() && self.strips[self.users(&cols[col].2[near]).start].1.get().is_none() {
+                            if near>i && slot.is_none() && self.users(&cols[col].2[near]).next().is_some_and(|k|self.strips[k].1.get().is_none()) {
                                 *slot = Some(self.page_input(col,near)?);
                             }
                             if let Some(other) = slot.as_mut() {

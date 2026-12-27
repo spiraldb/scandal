@@ -27,7 +27,8 @@ impl Lattice {
         let hits = if let [col] = c.input.columns[..] && !c.is_advice() && !c.can_fail() {
             let column = &cols[col];
             let mut hits = vec![];
-            for page in &column.2[covering(column,span)] {
+            for j in covering(column,span) {
+                let page = &column.2[j];
                 if !under.overlaps_range(page.rows.clone()) { continue }
                 let mut value = page.value.get().unwrap().lock();
                 let (rows,array,cache) = value.as_mut().unwrap();
@@ -58,7 +59,7 @@ impl Strip {
             let seen = &mut facts.2[c.id().0 as usize];
             let version = c.generation();
             if version<=*seen || !c.is_usable() { continue }
-            if c.input.columns.iter().all(|&i|cols[i].2[covering(&cols[i],rows)].iter().all(|p|p.value.get().is_some())) {
+            if c.input.columns.iter().all(|&i|covering(&cols[i],rows).all(|j|cols[i].2[j].value.get().is_some())) {
                 *seen = version;
                 facts.1.push(c.id());
             }

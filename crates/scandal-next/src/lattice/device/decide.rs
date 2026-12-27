@@ -29,7 +29,7 @@ impl File {
                 covering(&cols[col],&strip.rows).map(|j| {
                     let page = &cols[col].2[j];
                     if page.value.get().is_some() { return 0. }
-                    self.inputs[col][j].lock().as_ref().map_or(0.,|input|Inputs::unread(&input.args) / self.users(page).len().max(1) as f64)
+                    self.inputs[col][j].lock().as_ref().map_or(0.,|input|Inputs::unread(&input.args) / self.users(page).count().max(1) as f64)
                 }).sum::<f64>()).sum::<f64>();
             let deletes = if lattice.query.deletes && state.1.len()>1 && state.1.contains(&ConditionId(0)) {
                 bytes(&ConditionId(0))
@@ -84,30 +84,30 @@ impl File {
         let first = d.advice.iter().flatten().copied().next().filter(|_|self.rows>0);
         let mut ready = vec![];
         let places = if d.prefix && !state.0.is_empty() { d.lattice.occurrences(cols,&strip.rows,&state.0)? } else { None };
+        if d.prefix { self.claim(d,i); }
         if d.rank(&mut state.0,places.as_deref(),self.base+strip.rows.end) {
             self.through.store(i+1,Release);
             self.remaining.fetch_sub(self.strips.len()-i-1,AcqRel);
             // The entire unexplored suffix is now known
             // not to contribute. Settle it in one step.
-            let tail = Stretch::new(strip.rows.end..d.lattice.plan.rows()-self.base,self.known.clone());
+            let tail = self.partition.get().unwrap().stretch(strip.rows.end..self.end-self.base,self.known.clone());
             tail.settle((),|col,run| {
                 let end = run.end.min(cols[col].2.partition_point(|p| p.rows.start < strip.rows.end));
                 if run.start < end { ready.push((col,run.start..end)) }
             });
-            d.scan.delivered(&tail);
+            tail.deliver();
+            d.scan.partition().finish();
         } else if let Some(cause) = state.3.take() { return Err(cause) }
         else if i+1==self.strips.len() && self.base+self.rows<self.end {
             // Unused addresses in this directory slot contain no rows.
-            let gap = Stretch::<()>::new(self.base+self.rows..self.end,Arc::default());
-            gap.settle((),|_,_|unreachable!());
-            d.scan.delivered(&gap);
+            self.partition.get().unwrap().finish();
         }
         if first.is_some() {
             let n:usize = d.advice.iter().enumerate().filter(|(_,id)|id.is_some())
-                .map(|(col,_)|covering(&cols[col],&strip.rows).len()).sum();
+                .map(|(col,_)|covering(&cols[col],&strip.rows).count()).sum();
             self.strip(i).missing.store(n+1,Release);
         }
-        strip.settle(state.0.clone(), |col,run| ready.push((col,run)));
+        strip.claim.get().unwrap().settle(state.0.clone(), |col,run| ready.push((col,run)));
         let required = cols[..projected].iter().filter_map(|c| c.2.get(page_at(c,strip.rows.end-1)))
             .map(|p|p.rows.end).max().unwrap_or(strip.rows.end);
         self.strip(i).mark.store(self.at+required,Release);

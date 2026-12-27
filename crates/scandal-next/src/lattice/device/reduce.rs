@@ -143,7 +143,7 @@ impl File {
             }
         }
         let (_,ahead) = self.strip(i).grant.lock().take().unwrap();
-        d.scan.delivered(strip);
+        strip.claim.get().unwrap().deliver();
         self.strip(i).mark.store(u64::MAX,Release);
         // A stretch pruned without making a bet says nothing about a wider window.
         if ahead==Some(true) || !strip.decided().unwrap().is_empty() {

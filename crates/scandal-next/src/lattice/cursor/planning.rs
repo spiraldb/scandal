@@ -68,12 +68,12 @@ impl Lattice {
     }
 }
 
-pub(super) fn overlaps(strips:&Layout, rows:&Range<u64>) -> Range<usize> {
-    strips.partition_point(|s| s.0.end<=rows.start)..strips.partition_point(|s| s.0.start<rows.end)
+pub(super) fn overlaps<'a>(strips:&'a Layout, rows:&Range<u64>) -> impl Iterator<Item=usize>+'a {
+    intersections(strips,rows,|s| &s.0)
 }
 
-pub(super) fn covering(column:&Column, rows:&Range<u64>) -> Range<usize> {
-    page_at(column,rows.start)..page_at(column,rows.end-1)+1
+pub(super) fn covering<'a>(column:&'a Column, rows:&Range<u64>) -> impl Iterator<Item=usize>+'a {
+    intersections(&column.2,rows,|p| &p.rows)
 }
 
 pub(super) fn selected(column:&Column, span:&Range<u64>, rows:&RowSet) -> VortexResult<ArrayRef> {
