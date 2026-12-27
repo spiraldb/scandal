@@ -418,6 +418,7 @@ impl PlainDecoder {
         buf_index: u32,
         check_utf8: bool,
         views: &mut BufferMut<BinaryView>,
+        increasing: &mut Option<u64>,
     ) -> VortexResult<bool> {
         let mut cursor = PlainByteArrays::new(buffer, check_utf8);
         for _ in 0..start {
@@ -427,8 +428,17 @@ impl PlainDecoder {
         views.reserve(count);
         let base = views.len();
         let dst = &mut views.spare_capacity_mut()[..count];
+        // Strictly increasing big-endian prefixes suffice to prove binary
+        // order. A short or equal prefix leaves order unknown.
         for slot in dst.iter_mut() {
+            let header = cursor.offset;
             slot.write(cursor.next_view(buf_index)?);
+            if let Some(previous) = *increasing {
+                *increasing = buffer[header + 4..cursor.offset]
+                    .first_chunk()
+                    .map(|b| u64::from_be_bytes(*b))
+                    .filter(|&prefix| prefix > previous);
+            }
         }
         // SAFETY: all `count` slots in `dst` were initialized above.
         unsafe { views.set_len(base + count) };
@@ -449,7 +459,9 @@ impl PlainDecoder {
         let mut cursor = PlainByteArrays::new(buffer, check_utf8);
         match page_valid {
             PageValidity::NonNullable(n) | PageValidity::AllValid(n) => {
-                return Self::append_plain_range(buffer, 0, *n, buf_index, check_utf8, views);
+                return Self::append_plain_range(
+                    buffer, 0, *n, buf_index, check_utf8, views, &mut None,
+                );
             }
             PageValidity::Nullable { valid, .. } => {
                 let count = valid.len();

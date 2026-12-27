@@ -8,6 +8,7 @@ use scandal::kernel::gallop::{Walk, sequence_mask};
 use vortex_array::arrays::chunked::ChunkedArrayExt;
 use vortex_array::arrays::{Chunked, Constant, Dict, PrimitiveArray, VarBinViewArray};
 use vortex_array::scalar::{Scalar, ScalarValue};
+use vortex_array::stats::{Precision, Stat, StatsProviderExt};
 use vortex_array::{ArrayRef, ExecutionCtx, match_each_integer_ptype};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
@@ -167,6 +168,13 @@ impl Search {
             }
             Values::Scalars(v) => {
                 let array = array.clone().execute::<VarBinViewArray>(ctx)?;
+                let direction = direction.or_else(|| {
+                    matches!(
+                        array.statistics().get_as::<bool>(Stat::IsSorted),
+                        Precision::Exact(true)
+                    )
+                    .then_some(SortDirection::Ascending)
+                });
                 let values = array.resolved_views();
                 let start = run.start;
                 let keys = &v[slice];
@@ -204,13 +212,13 @@ impl Search {
             Some(direction) => direction == SortDirection::Descending,
             None => {
                 let desc = row(0) > row(n - 1);
-                let values = (0..n).map(&row);
-                let sorted = if desc {
-                    values.rev().is_sorted()
-                } else {
-                    values.is_sorted()
-                };
-                if !sorted {
+                if !(1..n).all(|i| {
+                    if desc {
+                        row(i - 1) >= row(i)
+                    } else {
+                        row(i - 1) <= row(i)
+                    }
+                }) {
                     return None;
                 }
                 desc
