@@ -1,4 +1,5 @@
-[Probe use cases](../probes.md). Keep wide Top-N position reads. Both hosts reuse the snapshot but plan a fresh scan.
-T17 keeps 587 lines spread over all 49 groups. A live set gives the ordinary semi join only 73 lines for the optimizer bench keys.
-Exact anti membership can skip 8.02 MB of keys on that file. Repeated requests are the reason to retain a bounded scope.
-SQL, plans and raw counts are in `/mnt/nvme/sn/bench/probes`.
+[Probe use cases](../probes.md). Keep the position scan and price the DataFusion Top-N rewrite. Q23 saves 211 MB at ten, loses 120 MB at k=1,024.
+The selective star already decodes only the 9,760 survivors, spread across all 636 payload pages. Defer general join rewrites.
+The ordinary live set matches sorted semi within 0.05 MB. Exact anti exclusion saves about 9 MB on each format.
+Prepare the snapshot and bound reuse for library batches. Seven hot position waves at 30 ms drop from 400 GETs to 14 on Parquet.
+SQL, plans, methods and counts are in `/mnt/nvme/sn/bench/probes`. No engine changes.
