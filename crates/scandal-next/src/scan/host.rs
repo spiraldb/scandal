@@ -93,8 +93,9 @@ pub struct Config {
     /// The objects that spans number from 0, as a device knows them. The new engine reads by
     /// name and gives the host the number back; the present engine does not look at them.
     pub objects: Vec<Object>,
-    /// Registered, in flight, arrived and opened bytes, and values shared by leaves. What is left is
-    /// used to keep such values for later. Exceeded by at most the first live task.
+    /// Private byte limit when the host supplies no shared bank.
+    /// Cursor reads, decoded buffers and queued output can borrow for one head.
+    pub bank: Option<Arc<super::Memory>>,
     pub memory: usize,
     pub lookahead: Lookahead,
     /// What the host expects of the link, for the first round trips. Measurements replace it.
@@ -127,6 +128,7 @@ impl Config {
             reads: 8,
             objects: vec![],
             memory: 1 << 30,
+            bank: None,
             lookahead: Lookahead::Adaptive,
             link: LinkEstimate::LOCAL_DISK,
             resident: None,

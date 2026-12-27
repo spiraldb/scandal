@@ -6,22 +6,23 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, AcqRel};
 
-pub struct Resume {
+pub struct Resume<T=()> {
+    pub waiting:Option<(T,usize)>,
     from:u64,
     action:Option<Box<dyn FnOnce(bool)+Send>>,
 }
 
-impl Resume {
+impl<T> Resume<T> {
     pub fn landed(mut self) { if let Some(f) = self.action.take() { f(true) } }
 }
 
-impl Drop for Resume {
+impl<T> Drop for Resume<T> {
     fn drop(&mut self) { if let Some(f) = self.action.take() { f(false) } }
 }
 
 // A cancelled maker already in flight keeps its place until completion or return.
 // A new, earlier subscriber can still use that flight.
-impl<B> Slot<B,Resume> {
+impl<B,T> Slot<B,Resume<T>> {
     pub fn prune(&self,end:u64,flying:bool) -> bool {
         let mut users = self.users.lock().unwrap();
         let mut live = false;
@@ -41,7 +42,7 @@ impl<B> Slot<B,Resume> {
         false
     }
 }
-pub type Input<B> = Arc<Slot<B, Resume>>;
+pub type Input<B,T> = Arc<Slot<B, Resume<T>>>;
 
 /// Only a running take can create a continuation.
 pub struct Await<'a,T,S,K:Kinds>(&'a Arc<Cursor<T,S,K>>);
@@ -50,14 +51,14 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static,K:Kinds> Await<'_,T,S,K
     /// Called inside a take. Count the blocked continuation before subscribing
     /// even one input. A synchronous hit can be the last arrival.
     pub fn after<M:Clone>(&self, op:Option<T>, index:usize, from:u64,
-        inputs:&[(M,Input<K::Bytes>)], makers:&mut Vec<(M,Input<K::Bytes>)>) {
+        inputs:&[(M,Input<K::Bytes,T>)], makers:&mut Vec<(M,Input<K::Bytes,T>)>) {
         if inputs.is_empty() {
             if let Some(op) = op { self.0.publish(op, index..index+1, 1); }
             return
         }
         let Some(op) = op else {
             for input in inputs {
-                input.1.require(Resume { from,action:None },makers,input,Resume::landed);
+                input.1.require(Resume { waiting:None,from,action:None },makers,input,Resume::landed);
             }
             return
         };
@@ -66,7 +67,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static,K:Kinds> Await<'_,T,S,K
         for input in inputs {
             let scan = self.0.clone();
             let waiting = waiting.clone();
-            input.1.require(Resume { from,action:Some(Box::new(move |landed| {
+            input.1.require(Resume { waiting:Some((waiting.0.clone(),index)),from,action:Some(Box::new(move |landed| {
                 if !landed {
                     if waiting.1.swap(0,AcqRel)!=0 { scan.retire() }
                 } else if waiting.1.fetch_update(AcqRel,Acquire,|n|n.checked_sub(1))==Ok(1) {
@@ -81,7 +82,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static,K:Kinds> Await<'_,T,S,K
     pub fn delay(&self,op:T,index:usize) -> Resume {
         let scan = self.0.clone();
         scan.live.fetch_add(1,AcqRel);
-        Resume { from:0,action:Some(Box::new(move |landed| {
+        Resume { waiting:None,from:0,action:Some(Box::new(move |landed| {
             if landed { scan.publish(op,index..index+1,1) }
             scan.retire();
         })) }

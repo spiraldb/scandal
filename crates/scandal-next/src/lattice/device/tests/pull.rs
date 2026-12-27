@@ -73,6 +73,7 @@ fn a_dropped_read_can_be_read_again_and_holds_no_memory() {
     let mut worker = scan.worker();
     assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
     let held = scan.drawn();
+    assert_eq!(held,0);
     for _ in 0..100 {
         let spans:Vec<_> = reads(&scan).iter().map(scan::Read::span).collect();
         assert_eq!(spans.iter().map(|s|(s.offset,s.len)).collect::<Vec<_>>(),[(0,2),(1_000_000,2)]);
@@ -249,4 +250,119 @@ fn adjacent_spans_of_one_revision_join_across_local_ordinals() {
     assert_eq!(read.span().len,2);
     read.complete(2,Ok(vec![1,2].into()));
     assert_eq!(finish(&scan,&mut worker).unwrap(),[0]);
+}
+
+#[test]
+fn staggering_projection_pages_does_not_make_every_neighbour_urgent() {
+    for first in [1,2] {
+        let ty = DType::Primitive(PType::I64,NonNullable);
+        let pair = DType::Struct(StructFields::new(["a","b"].into(),vec![ty.clone();2]),NonNullable);
+        let col = |base:u64,first:u64| {
+            let mut at = 0;
+            let mut pages = vec![];
+            while at<64 {
+                let len = if at==0 { first } else { 2.min(64-at) };
+                let span = Span { object:0,offset:base+at,len:len as u32 };
+                pages.push(Arc::new(ColumnPlan::array(len,ty.clone(),span,move |_| {
+                    Ok(PrimitiveArray::from_iter(0..len as i64).into_array())
+                })));
+                at += len;
+            }
+            Arc::new(ColumnPlan::concat(ty.clone(),pages).unwrap())
+        };
+        let plan = Arc::new(Plan::group(64,pair.clone(),Children::resident(vec![col(0,2),col(64,first)])).unwrap());
+        let config = Config { engine:scan::Engine::Cursor,memory:1,workers:128,reads:128,..config() };
+        let q = Query { rows:None,ordered:true,wanted:Wanted::All,filter:None,
+            emit:Path::project(&pair,vec![FieldOrdinal(0).into(),FieldOrdinal(1).into()]).unwrap() };
+        let scan = scan::Scan::open(plan,q,config).unwrap();
+        let mut w = scan.worker();
+        for _ in 0..500 {
+            if matches!(w.step(||0,0).unwrap(),Progress::Idle) { break }
+        }
+        let pulls = reads(&scan);
+        let spans:Vec<_> = pulls.iter().map(|p|(p.span().offset,p.span().len)).collect();
+        assert_eq!(spans,if first==1 { vec![(0,2),(64,1),(65,2)] } else { vec![(0,2),(64,2)] });
+        drop(pulls);
+        assert_eq!(scan.drawn(),0);
+        assert_eq!(finish(&scan,&mut w).unwrap(),(0..64).collect::<Vec<_>>());
+    }
+}
+
+
+fn direct(bank:&Arc<Memory>,bell:Arc<AtomicUsize>) -> scan::Scan {
+    let col = ColumnPlan::array(8,DType::from(PType::U8),Span { object:0,offset:0,len:8 },
+        |b| Ok(PrimitiveArray::new(b.clone(),vortex_array::validity::Validity::NonNullable).into_array()));
+    let plan = table(vec![Arc::new(col)]);
+    let emit = Path::project(plan.dtype(),vec![FieldOrdinal(0).into()]).unwrap();
+    scan::Scan::open(plan,Query { emit,rows:None,filter:None,ordered:true,wanted:Wanted::All },
+        Config { engine:scan::Engine::Cursor,bank:Some(bank.clone()),
+            reader:Arc::new(move || { bell.fetch_add(1,Relaxed); }),..config() }).unwrap()
+}
+
+#[test]
+fn one_borrower_and_a_refund_wakes_the_other_scan() {
+    for limit in [1,8] {
+        let bank = Memory::new(limit);
+        let first = direct(&bank,Arc::default());
+        let bell = Arc::new(AtomicUsize::new(0));
+        let second = direct(&bank,bell.clone());
+        let (mut w,mut v) = (first.worker(),second.worker());
+        assert!(matches!(advance(&mut w),Ok(Progress::Idle)));
+        assert!(matches!(advance(&mut v),Ok(Progress::Idle)));
+        assert_eq!(bank.drawn(),0);
+        let a = first.next_read(1).unwrap();
+        assert_eq!(bank.drawn(),8);
+        assert_eq!(bank.debt(),8-limit);
+        if limit==1 {
+            assert!(second.next_read(1).is_none());
+            let before = bell.load(Relaxed);
+            drop(a);
+            assert!(bell.load(Relaxed)>before);
+            assert_eq!(bank.drawn(),0);
+        } else {
+            // Owning ordinary bytes confers no privilege to borrow.
+            let b = second.next_read(1).unwrap();
+            assert_eq!(bank.debt(),8);
+            drop((a,b));
+        }
+        let read = second.next_read(2).unwrap();
+        read.complete(3,Ok(vec![0;8].into()));
+        let out = advance(&mut v).unwrap();
+        assert!(matches!(out,Progress::Output(_)));
+        assert_eq!(bank.drawn(),8);
+        assert!(matches!(advance(&mut v),Ok(Progress::Done)));
+        assert_eq!(bank.drawn(),8);
+        drop(out);
+        assert_eq!(bank.drawn(),0);
+        assert_eq!(finish(&first,&mut w).unwrap(),(0..8).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_join_pays_for_its_gap_or_leaves_the_neighbour_wanted() {
+    for limit in [1,2,3] {
+        let col = ColumnPlan::array(1,DType::from(PType::I64),
+            (Span { object:0,offset:0,len:1 },Span { object:0,offset:2,len:1 }),
+            |(a,b)|Ok(PrimitiveArray::from_iter([i64::from(a[0])+i64::from(b[0])]).into_array()));
+        let plan = table(vec![Arc::new(col)]);
+        let emit = Path::project(plan.dtype(),vec![FieldOrdinal(0).into()]).unwrap();
+        let footer = Span { object:0,offset:100,len:1 };
+        let plan = crate::plan::Directory::plan(plan.dtype().clone(),vec![
+            crate::plan::Cell::read(footer,move |_|Ok(Step::Ready(plan.clone(),0)))]);
+        let scan = scan::Scan::open(Arc::new(plan),Query { emit,rows:None,filter:None,ordered:true,wanted:Wanted::All },
+            Config { engine:scan::Engine::Cursor,memory:limit,..config() }).unwrap();
+        let mut worker = scan.worker();
+        assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+        scan.next_read(1).unwrap().complete(2,Ok(vec![0].into()));
+        let tick = AtomicU64::new(2);
+        while matches!(worker.step(||tick.fetch_add(10,Relaxed),0).unwrap(),Progress::Continue) {}
+        let active = reads(&scan);
+        let joined = limit==3;
+        assert_eq!(active.len(),if joined {1} else {2});
+        assert_eq!(scan.drawn(),if joined {3} else {2});
+        for r in active { let b = bytes(&r); r.complete(4,Ok(b)); }
+        assert_eq!(scan.drawn(),if joined {3} else {2});
+        assert_eq!(finish(&scan,&mut worker).unwrap(),[0]);
+        assert_eq!(scan.drawn(),0);
+    }
 }

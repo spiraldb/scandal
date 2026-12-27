@@ -258,4 +258,4 @@ pub use reads::{Await,Input,Resume};
 mod ask;
 pub use ask::Ask;
 mod memory;
-pub use memory::Memory;
+pub use memory::{Memory,Charge};

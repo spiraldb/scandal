@@ -12,6 +12,7 @@ counters = ["scandal-next-core/counts"]
 loom = ["dep:loom"]
 
 [dependencies]
+bytes.workspace = true
 arc-swap.workspace = true
 crossbeam-queue = "0.3"
 loom = { workspace = true, optional = true }

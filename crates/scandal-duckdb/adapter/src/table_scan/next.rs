@@ -308,14 +308,15 @@ impl Host {
         context: cpp::duckdb_client_context, objects: Vec<(Arc<dyn ObjectReader>, ObjectIdentity)>, snapshots: Arc<[(SnapshotReader, ObjectIdentity)]>,
         remote: bool, output: Output, open: impl FnOnce(Config) -> VortexResult<Scan>, mut config: Config,
     ) -> VortexResult<Self> {
-        if let Some(budget) = config.session.scan_budget() {
+        if config.engine == scandal_next::scan::Engine::Cursor {
+            let mut manager = 0;
+            // SAFETY: the context is live during global init. Only the
+            // identity of its buffer manager crosses the call.
+            let limit = unsafe { cpp::duckdb_vx_memory_limit(context,&mut manager) };
+            config.memory = usize::try_from(limit).unwrap_or(usize::MAX);
+            config.bank = Some(scandal_next::scan::Memory::shared(manager,config.memory));
+        } else if let Some(budget) = config.session.scan_budget() {
             config.memory = budget.capacity_bytes();
-        } else if config.engine != scandal_next::scan::Engine::Present {
-            // DuckDB does not count what a scan holds. A quarter of its `memory_limit` is left
-            // to a scan until its buffer manager lends it the bytes.
-            // SAFETY: the context is live during global init.
-            let limit = unsafe { cpp::duckdb_vx_memory_limit(context) };
-            config.memory = usize::try_from(limit / 4).unwrap_or(usize::MAX);
         }
         let file = File { objects, start: Instant::now(), context: ClientContextPtr(context) };
         // Workers read local files themselves, so there are no more reads than workers. Those that

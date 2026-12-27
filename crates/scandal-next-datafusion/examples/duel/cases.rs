@@ -50,6 +50,7 @@ pub fn cases() -> Vec<Case> {
         case("V-T2", Tpch("partsupp"), Q2, Check::Rows),
         case("V-C2", Hits(100), "SELECT SUM(\"AdvEngineID\"), COUNT(*), AVG(\"ResolutionWidth\") FROM hits", Check::Sums(0)),
         case("V-T18", lineitem, "SELECT l_orderkey, SUM(l_quantity) FROM lineitem GROUP BY l_orderkey", Check::Sums(1)),
+        case("P-T18", lineitem, "SELECT l_orderkey, SUM(l_quantity) FROM lineitem GROUP BY l_orderkey", Check::Sums(1)),
         case("P-T12", lineitem, Q12, Check::Rows),
         case("P-LIKE", Hits(20), "SELECT COUNT(*) FROM hits WHERE \"URL\" LIKE '%google%'", Check::Sums(0)),
         case("P-hits", Hits(2), "SELECT * FROM hits", Check::Rows),

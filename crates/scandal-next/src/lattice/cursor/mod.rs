@@ -34,7 +34,7 @@ mod fallible;
 mod listed;
 
 type Read<'a> = dyn Fn(&device::Address) -> Option<ByteBuffer> + 'a;
-type Decoded = Mutex<Option<(RowSet,ArrayRef,Option<(ConditionId,RowSet)>)>>;
+type Decoded = Mutex<Option<(RowSet,ArrayRef,Option<(ConditionId,RowSet)>,Vec<Arc<scandal_next_core::cursor::Charge>>)>>;
 type User = (Option<ConditionId>,usize);
 type Page = Slot<Decoded,User>;
 /// The rows still live, the tests to come, what they saw of advice, and why the rows end early under a limit.

@@ -17,6 +17,7 @@ pub(crate) struct Outside {
     scan:Arc<Scan>,
     root: ArcSwapOption<VortexResult<Arc<Device>>>,
     records: Arc<Records>,
+    bank: Arc<Memory>,
 }
 
 impl Outside {
@@ -39,7 +40,7 @@ impl Outside {
             cause.map(|e|Arc::new(Err(e)))
         });
     }
-    pub fn stats(&self) -> Stats { self.records.snapshot() }
+    pub fn stats(&self) -> Stats { Stats { peak_bytes:self.bank.peak(),..self.records.snapshot() } }
     #[cfg(test)]
     pub fn drawn(&self) -> usize {
         self.root.load().as_deref().and_then(|r|r.as_ref().ok()).map_or(0,|d|d.memory.drawn())
@@ -79,7 +80,8 @@ use file::File;
 pub(crate) use scope::{Scope,Address};
 pub(super) use file::Strip;
 
-type Grant = Arc<dyn Send+Sync>;
+use scandal_next_core::cursor::{Charge,Resume};
+use file::memory;
 type Path = VecDeque<(u64,Arc<AtomicU64>)>;
 type Expose<'a> = dyn Fn(usize,Goal,usize,u64)+'a;
 type SendWork<'a> = Push<'a,Op>;
@@ -100,13 +102,13 @@ struct Device {
     opening:Vec<Mutex<Option<(Arc<Plan>,Args,Scope)>>>, planning:AtomicUsize,
     front:SegQueue<(u64,Option<usize>,scandal_next_core::cursor::Resume)>, history:Mutex<Path>, width:AtomicUsize,
     needed:AtomicU64, until:AtomicU64, memory:Arc<Memory>, tail:AtomicU64,  catalog:crate::condition::Facts,
-    wait_memory:Arc<AtomicBool>, wake:Arc<dyn Fn()+Send+Sync>,
+    blocked:AtomicBool, retry:SegQueue<Resume>, wake:Arc<dyn Fn()+Send+Sync>,
     notify:Arc<dyn Fn()+Send+Sync>,
     /// What is wanted, how many reads the host says it can have under way, and those that are.
     wants:Wants, reads:usize, link:Link, ask:Ask,
     spent:[AtomicU64;2], grown:Vec<[AtomicU64;2]>, landed:AtomicU64,
     movement:AtomicU64, host:AtomicU64,
-    output:SegQueue<(Batch,Option<Grant>)>, sequence:AtomicU64, drain:AtomicUsize,
+    output:SegQueue<(Batch,Vec<Arc<Charge>>)>, sequence:AtomicU64, drain:AtomicUsize,
 }
 impl Lattice {
     pub(crate) fn drive(self, config:Config, ordered:bool, ring:impl Fn(usize)+Send+Sync+'static) -> VortexResult<Arc<Outside>> {
@@ -135,13 +137,9 @@ impl Lattice {
             ring, (0,Goal::Describe), 0..1, 1, lattice.plan.rows()));
         let records = Arc::new(Records::new(lattice.query.columns.len()));
         let link = Link::new(Estimate { latency_ns:config.link.latency_ns,bytes_per_s:config.link.bytes_per_s });
-        let wait_memory = Arc::new(AtomicBool::new(false));
-        let wake:Arc<dyn Fn()+Send+Sync> = {
-            let (mem,notify) = (wait_memory.clone(),config.notify.clone());
-            Arc::new(move || { mem.store(false,Release); notify() })
-        };
+        let bank = config.bank.unwrap_or_else(||Memory::new(config.memory));
         let (notify,reader) = (config.notify.clone(),config.reader.clone());
-        let device = Arc::new(Device {
+        let device = Arc::new_cyclic(|weak:&std::sync::Weak<Device>| Device {
             needed:AtomicU64::new(lattice.limit), until:AtomicU64::new(u64::MAX),
             active:groups.iter().map(|_|ArcSwapOption::empty()).collect(),
             opening:groups.iter().map(|_|Mutex::default()).collect(),
@@ -149,12 +147,16 @@ impl Lattice {
             lattice,ordered,scan,workers,prefix,speculative,advice,records:records.clone(),groups,width,
             planning:Default::default(),front:Default::default(),history:Default::default(),
             tail:Default::default(), catalog,
-            memory:Memory::new(config.memory),wait_memory,wake,notify,reads:config.reads.max(1),grown,link,
+            memory:bank.clone(),blocked:Default::default(),retry:Default::default(),
+            wake:{
+                let weak = weak.clone();
+                Arc::new(move || if let Some(d) = weak.upgrade() { d.retry() })
+            },notify,reads:config.reads.max(1),grown,link,
             ask:Ask::new(move || reader()),spent:Default::default(),landed:Default::default(),wants:Default::default(),
             output:Default::default(),sequence:Default::default(),drain:Default::default(),
             movement:Default::default(),host:Default::default(),
         });
-        Ok(Arc::new(Outside { scan:device.scan.clone(), root:ArcSwapOption::new(Some(Arc::new(Ok(device)))), records }))
+        Ok(Arc::new(Outside { scan:device.scan.clone(), root:ArcSwapOption::new(Some(Arc::new(Ok(device)))), bank,records }))
     }
 }
 
@@ -182,7 +184,7 @@ impl Outside {
 
 /// Every worker has left, or the scan has ended. Nothing that is still wanted is read.
 impl Drop for Device {
-    fn drop(&mut self) { self.scan.cancel() }
+    fn drop(&mut self) { self.scan.cancel(); self.memory.handoff(&self.wake) }
 }
 
 impl Device {
@@ -215,7 +217,7 @@ impl Device {
         // Without catalog evidence a heap still needs the descriptions
         // after a bound arrives. They occupy reader capacity, no row bets.
         if lead>0 && self.heap() && self.catalog.is_empty() {
-            return lead<=self.reads && !self.wait_memory.load(Acquire)
+            return lead<=self.reads && !self.blocked.load(Acquire)
         }
         if self.prefix {
             let from = path.front().map_or(self.groups[row_file].2,|p|p.0);
@@ -224,7 +226,7 @@ impl Device {
                 .filter(|(_,_,seen)|!self.lattice.query.deletes || seen.is_some()).map(|(_,cut,_)|1.-cut).product::<f64>();
             if start.saturating_sub(from) as f64*survive >= self.needed.load(Acquire) as f64 { return false }
         }
-        lead<self.workers && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.wait_memory.load(Acquire)
+        lead<self.workers && ahead.saturating_add(lead)<self.width.load(Acquire) && !self.blocked.load(Acquire)
     }
     // 1. Worker ns per completed turn and per landed read.
     fn cover(&self) -> (u64,u64) {
@@ -256,7 +258,7 @@ impl Device {
         let wants = self.wants.count.load(Acquire);
         if wants>0 { self.changed() }
         if self.front.is_empty() { return false }
-        if !idle || self.link.flying()>0 || wants>0 {
+        if !self.blocked.load(Acquire) && (!idle || self.link.flying()>0 || wants>0) {
             if self.need()<=wants { return false }
         }
         for _ in 0..self.front.len() {
@@ -280,7 +282,9 @@ impl Device {
         }
         left==n
     }
-    fn enqueue(&self,start:u64,rows:RowSet,array:ArrayRef,credit:Option<Grant>) {
+    fn enqueue(&self,start:u64,rows:RowSet,array:ArrayRef) {
+        let output = self.memory.take(0,false,&self.wake,||unreachable!()).unwrap();
+        let (_,credit) = output.retain(memory::buffers(&array));
         let sequence = self.sequence.fetch_add(1,Relaxed);
         self.output.push((Batch {start,rows,array,sequence},credit))
     }
@@ -291,6 +295,7 @@ impl Device {
     fn advance(&self,k:usize,expose:&Expose<'_>) {
         if k>=self.groups.len() { return }
         self.planning.store(k,Release);
+        self.promoted();
         self.begin_file(k,expose)
     }
     fn begin_file(&self,k:usize,expose:&Expose<'_>) {
@@ -325,7 +330,7 @@ impl Device {
             if goal==Goal::Describe { return self.describe(g,&expose,after) }
             let Some(file) = self.active[g].load_full() else { return Ok(()) };
             let mut fields = vec![];
-            file.run(self,goal,range,push,&expose,&mut fields,seat,now)?;
+            file.run(self,goal,range,after,push,&expose,&mut fields,seat,now)?;
             self.offer(file.offer(self,fields,after));
             let took = now().saturating_sub(begin);
             if !matches!(goal,Goal::Visible(_) | Goal::Entries) {

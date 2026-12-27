@@ -96,7 +96,7 @@ mod models {
         check(|| {
             let scan = Arc::new(Cursor::<_,_,Toy>::new(vec![()], |_| {}, 0,0..1,1,1));
             let mut worker = scan.seat().unwrap();
-            let input: Input<Arc<[u8]>> = Arc::new(Slot::new(0..1));
+            let input: Input<Arc<[u8]>,i32> = Arc::new(Slot::new(0..1));
             let target = input.clone();
             let n = Arc::new(AtomicUsize::new(0));
             let seen = n.clone();
@@ -285,7 +285,7 @@ fn missing_rows_and_failed_take_are_terminal() {
 fn abandoned_delivery_refunds_the_memory() {
     let bank = Memory::new(100);
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _refund = bank.fund(100,false).unwrap();
+        let _refund = bank.take(100,false,&(Arc::new(||{}) as Arc<dyn Fn()+Send+Sync>),||unreachable!()).unwrap();
         assert_eq!(bank.drawn(),100);
         panic!("failed handoff")
     }));

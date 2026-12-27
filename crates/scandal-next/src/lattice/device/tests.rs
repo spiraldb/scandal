@@ -404,10 +404,9 @@ fn retained_after_landing_and_oversized_handoff_runs_alone() {
     for read in reads(&scan) { read.complete(3,Ok(vec![0].into())); }
     assert_eq!(scan.drawn(),2);
     assert!(reads(&scan).is_empty());
-    let before = bells.load(Relaxed);
     assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
     assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));
-    assert!(bells.load(Relaxed)>before);
+    assert!(scan.stats().peak_bytes>=32);
     assert!(matches!(advance(&mut a),Ok(Progress::Idle)));
     reads(&scan).pop().unwrap().complete(5,Ok(vec![0].into()));
     assert!(matches!(advance(&mut a),Ok(Progress::Output(_))));

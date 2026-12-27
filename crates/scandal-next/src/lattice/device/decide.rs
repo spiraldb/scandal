@@ -75,6 +75,7 @@ impl File {
             for (col,j) in need {
                 cols[col].2[j].require((Some(id),i),fields,&Want::Page(col,j,true),|u| self.resume(push,u,col));
             }
+            d.promoted();
             return Ok(())
         }
         if d.prefix && goal!=Goal::Rank { self.signal(d,push,i,Goal::Rank); return Ok(()) }
@@ -112,6 +113,15 @@ impl File {
         strip.claim.get().unwrap().settle(state.0.clone(), |col,run| ready.push((col,run)));
         let required = cols[..projected].iter().filter_map(|c| c.2.get(page_at(c,strip.rows.end-1)))
             .map(|p|p.rows.end).max().unwrap_or(strip.rows.end);
+        // Advice holding the last of these pages may itself straddle
+        // another decision. No independent projection extends this path.
+        let required = if first.is_some() {
+            let last = self.strips.partition_point(|(r,_)|r.start<required).saturating_sub(1);
+            let row = self.strips[last].0.end.saturating_sub(1);
+            d.advice.iter().enumerate().filter(|(_,id)|id.is_some())
+                .map(|(col,_)|cols[col].2[page_at(&cols[col],row)].rows.end)
+                .fold(required,u64::max)
+        } else { required };
         self.strip(i).mark.store(self.position(i)+(required-strip.rows.start),Release);
         if !state.0.is_empty() {
             for (col,c) in cols[..projected].iter().enumerate() {
@@ -137,6 +147,7 @@ impl File {
                 self.payload(push,fields,col,j,used);
             }
         }
+        d.promoted();
         if projected==0 { self.signal(d,push,i,Goal::Groups) }
         if d.prefix && d.needed.load(Acquire)>0 && (i+1<self.strips.len() || self.g+1<d.groups.len()) {
             self.signal(d,push,i+1,Goal::Rank)

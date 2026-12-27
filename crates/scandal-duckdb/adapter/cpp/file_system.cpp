@@ -172,8 +172,10 @@ extern "C" bool duckdb_vx_next_cursor(duckdb_client_context context) {
     return cursor;
 }
 
-extern "C" uint64_t duckdb_vx_memory_limit(duckdb_client_context context) {
-    return BufferManager::GetBufferManager(*reinterpret_cast<ClientContext *>(context)).GetMaxMemory();
+extern "C" uint64_t duckdb_vx_memory_limit(duckdb_client_context context, uintptr_t *manager) {
+    auto &pool = BufferManager::GetBufferManager(*reinterpret_cast<ClientContext *>(context));
+    *manager = reinterpret_cast<uintptr_t>(&pool);
+    return pool.GetMaxMemory();
 }
 
 extern "C" duckdb_state duckdb_vx_sidecar_size(duckdb_client_context context, const char *path, size_t len,
