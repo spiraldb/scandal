@@ -189,11 +189,15 @@ fn a_cold_test_leaves_even_adjacent_payload_unread() {
 #[test]
 fn a_dictionary_in_a_chunk_can_rule_out_its_codes() {
     let chunk = |base, entries: [i64; 2]| {
-        let codes = ints([0, 1, 0, 1], &[4], base);
-        let values = ints(entries, &[2], base + 10);
+        let codes = Arc::new(ColumnPlan::array(
+            4, DType::Primitive(PType::I64, NonNullable),
+            Span { object: 0, offset: base, len: 1_000_000 },
+            |_| Ok(PrimitiveArray::from_iter([0i64, 1, 0, 1]).into_array()),
+        ));
+        let values = ints(entries, &[2], base + 2_000_000);
         Arc::new(ColumnPlan::dict(codes, values).unwrap())
     };
-    let pages = vec![chunk(0, [7, 8]), chunk(20, [9, 1])];
+    let pages = vec![chunk(0, [7, 8]), chunk(4_000_000, [9, 1])];
     let col = ColumnPlan::concat(pages[0].dtype().clone(), pages).unwrap();
     let ask = Ask {
         workers: 1,
@@ -208,7 +212,7 @@ fn a_dictionary_in_a_chunk_can_rule_out_its_codes() {
     };
     let (rows, reads) = ask.reads(None).unwrap();
     assert_eq!(rows, vec![vec![Some(1)]; 2]);
-    assert_eq!(reads, [10, 20, 30]);
+    assert_eq!(reads, [2_000_000, 4_000_000, 6_000_000]);
 }
 
 #[test]
@@ -656,4 +660,48 @@ fn one_take_shares_prepared_string_views_across_vectors() {
         let right = pair[1].as_opt::<VarBinView>().unwrap();
         assert_eq!(left.views().as_ptr_range().end, right.views().as_ptr());
     }
+}
+
+#[test]
+fn measured_demand_can_cover_later_footers_with_one_worker() {
+    let root = table(vec![ints([0], &[1], 100)]).dtype().clone();
+    let files = (0..8).map(|i| {
+        let group = table(vec![ints([i as i64], &[1], 1000 + i * 10)]);
+        Cell::read(Span { object: 0, offset: i * 100, len: 10 },
+            move |_| Ok(Step::Ready(group.clone(), 0)))
+    }).collect();
+    let plan = crate::plan::Directory::plan(root.clone(), files);
+    let query = Query {
+        rows: None, filter: None, ordered: false, wanted: Wanted::All,
+        emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let scan = scan::Scan::open(Arc::new(plan), query, Config {
+        workers: 1, reads: 8,
+        link: LinkEstimate { latency_ns: 30_000_000, bytes_per_s: 1000 },
+        ..Config::new(scandal::session::new_scan_session())
+    }).unwrap();
+    let mut worker = scan.worker();
+    let clock = AtomicU64::new(1);
+    let mut drain = || {
+        loop {
+            match worker.step(|| clock.fetch_add(1000, Relaxed)).unwrap() {
+                Progress::Continue | Progress::Output(_) => (),
+                Progress::Idle => break,
+                Progress::Done => panic!("unfinished directory"),
+            }
+        }
+        std::iter::from_fn(|| scan.next_read(clock.load(Relaxed))).collect::<Vec<_>>()
+    };
+    // The first footer gives both a wait and a CPU sample.
+    let mut first = drain();
+    assert_eq!(first.len(), 1);
+    let read = first.pop().unwrap();
+    assert_eq!(read.span().offset, 0);
+    let now = clock.fetch_add(40_000_000, Relaxed) + 40_000_000;
+    read.complete(now, Ok(vec![0; 10].into()));
+    let mut next: Vec<_> = drain().iter().map(|read| read.span().offset).collect();
+    next.sort_unstable();
+    // 40 ms covers four transfers at 10 ms each, plus one turn
+    // for the waiting worker. CPU alone would admit all eight.
+    assert_eq!(next, [100, 200, 300, 400, 1000]);
 }

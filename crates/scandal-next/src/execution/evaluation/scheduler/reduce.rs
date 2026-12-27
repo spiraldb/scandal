@@ -223,12 +223,12 @@ impl File {
             }
         }
         seat.2
-            .push((Goal::Groups, rows.len(), saved, now().saturating_sub(begin)));
+            .push((Goal::Groups, rows.len(), saved, rows.len(), now().saturating_sub(begin)));
         if program.fetch.is_some() {
             let mut state = self.strip(index).state.lock();
             state.0 = state.0.difference(&rows);
             *self.strip(index).ahead.lock() = None;
-            seat.2.push((Goal::Emit(0), rows.len(), 0, 0));
+            seat.2.push((Goal::Emit(0), rows.len(), 0, rows.len(), 0));
         }
         d.records.handoff(now().saturating_sub(begin));
         Ok(true)

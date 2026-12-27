@@ -448,7 +448,7 @@ pub(crate) trait Driver: Sized {
         self.reads().blocked.store(false, Release);
         drop(urgent);
         let physical = seed == first;
-        let seed = seed.clone();
+        let mut seed = seed.clone();
         let mut run = seed.span.offset..seed.span.offset + u64::from(seed.span.len);
         let mut pieces = vec![];
         let (mut bytes, mut bridged) = (0, 0);
@@ -498,6 +498,28 @@ pub(crate) trait Driver: Sized {
             pieces.push((address, first));
         }
 
+        // If priority chose a continuation in the middle, an earlier
+        // hint can ride on that same allocation. Preserve its credit.
+        while !physical && !pieces.is_empty() {
+            let Some((key, slots)) = queue.pending.range(..&seed).next_back() else { break };
+            let span = key.span;
+            let end = span.offset + u64::from(span.len);
+            if key.source != seed.source || end > run.end
+                || run.end - span.offset > cap
+                || run.start.saturating_sub(end) > gap(&seed)
+                || slots.iter().all(|p| p.strong_count() == 0)
+                || live.contains(key)
+                || !credit.extend((run.start - span.offset) as usize)
+            {
+                break;
+            }
+            bridged += run.start.saturating_sub(end);
+            run.start = span.offset;
+            seed = key.clone();
+            let slots = queue.pending.remove(&seed).unwrap();
+            bytes += slots.len() as u64 * u64::from(span.len);
+            pieces.extend(slots.into_iter().map(|piece| (seed.clone(), piece)));
+        }
         drop(live);
         // Under way before it is no longer wanted.
         let len = run.end - run.start;

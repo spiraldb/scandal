@@ -1,303 +1,315 @@
-//! Compare the work left after one legal step. With the same exact
-//! obligations as the baseline, maximize nanoseconds saved minus spent.
+//! Price only the first input of each stream. The already installed
+//! recipe gives the sample, including its shared domains.
 use super::*;
-use crate::plan::Need;
+use super::finish::{Bill, Finish, Proof, Term};
+use scandal_next_core::link::{Estimate, Remaining};
 use smallvec::SmallVec;
 
 enum Next {
-    Exact(usize),
     Values(Args),
     Map(usize, Option<usize>),
 }
 
+struct Offer {
+    k: usize,
+    next: Next,
+    proof: Proof,
+    key: (ConditionId, usize, Kind),
+    buy: Purchase,
+    joined: bool,
+}
+
+// The input stream shares transfer and CPU over its visits. A wave
+// that depends on evidence can serve at most the visits it covers.
+fn per_visit(work: Remaining, link: Estimate, queued: u64, visits: f64, wave: f64) -> f64 {
+    let trips = f64::from(work.bytes > 0.) / wave;
+    link.cost_ns((work.bytes + work.later) / visits, trips, queued, work.cpu_ns / visits)
+}
+
 impl File {
-    /// A settled stretch only admits new advice on resident columns.
     pub(super) fn pick(
-        &self,
-        d: &Scheduler,
-        i: usize,
-        state: &Facts,
-        fields: Option<&mut Fields>,
+        &self, d: &Scheduler, i: usize, state: &mut Facts, fields: Option<&mut Fields>,
     ) -> Option<usize> {
         let program = &d.program;
         let book = program.rates.load();
         let link = d.io.link.estimate();
-        let queued = d.io.bytes.load(Relaxed);
-        let cost = |bytes, trips, cpu| link.cost_ns(bytes, trips, queued, cpu);
+        let queued = d.outstanding();
         let tests = &program.query.conditions;
-        let proofs = self.proofs.load();
-        let facts = &proofs.as_ref().unwrap().1;
+        // A stream pays one exposed wait across its unvisited stretches.
+        // A prefix or an explicit selection promises no subsequent visit.
+        let stream = !d.prefix && self.selected.is_none();
+        let visits = 1. + if stream { self.unvisited.load(Relaxed) as f64 } else { 0. };
         let span = &self.strips[i].0;
-        let mut work = SmallVec::<[_; 4]>::new();
-        let (mut transfer, mut compute) = (0., 0.);
-        for &id in &state.1 {
-            let rows = state.0.difference(&facts[id.0 as usize].1);
-            let cpu = |goal| {
-                let (fixed, unit) = book.recipe(goal).unwrap_or_default();
-                fixed + unit * rows.len() as f64
-            };
-            let mut ns = cpu(Goal::Test(id));
-            let mut unread = vec![];
-            for &col in &tests.get(id).input.columns {
-                let column = &self.cols[col];
-                for j in covering(column, span) {
-                    let page = &column.2[j];
-                    if page.get().is_some() || !rows.overlaps_range(page.rows.clone()) {
-                        continue;
-                    }
-                    ns += cpu(Goal::Open(column.0));
-                    if let Some(input) = self.inputs[col][j].lock().as_ref() {
-                        extend(&mut unread, &input.args);
-                    }
-                }
-            }
-            let bytes = Inputs::unread(&unread);
-            transfer += bytes;
-            compute += ns;
-            work.push((rows, bytes, ns));
-        }
-
-        let mut best = None;
+        let width = (span.end - span.start) as f64;
+        let first = state.1.iter().map(|c| c.0).min().unwrap();
+        let required = state.1.iter().any(|&id| {
+            let t = tests.get(id);
+            !t.is_advice() && !t.must_follow().contains(&first)
+        });
+        let bounds = state.0.bounds().unwrap();
+        let cpu = |goal| {
+            let (setup, each) = book.recipe(goal).unwrap_or_default();
+            setup + each * state.0.len() as f64
+        };
+        let mut terms = SmallVec::<[Term; 8]>::new();
+        let mut offers = vec![];
+        let mut bills = SmallVec::<[Bill; 8]>::new();
+        let mut slots = rustc_hash::FxHashSet::default();
+        let mut shared = false;
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
-            let earlier = test.must_follow();
-            if state.1.iter().any(|other| earlier.contains(&other.0)) {
-                continue;
-            }
-            let (rows, bytes, cpu) = &work[k];
-            let own = cost(*bytes, 0., *cpu);
-            let read = cost((transfer - bytes).max(0.), 0., 0.);
-            let evaluate = (compute - cpu).max(0.);
-            let rest = read + evaluate;
             let goal = Goal::Test(id);
-            let (_, cut, empty) = book.filter(goal, 0);
-            // A rejected row spares evaluation. A page is saved only
-            // when nothing still needs it.
-            let saved = cut * evaluate + empty.unwrap_or(cut) * read;
-            let mut offer = |action, gain: f64| {
-                if best.as_ref().is_none_or(|&(_, _, score)| gain > score) {
-                    best = Some((k, action, gain));
+            let guarded = test.must_follow().contains(&first);
+            let mut work = Remaining { cpu_ns: cpu(goal), ..Default::default() };
+            let mut owned = Bill::new();
+            for &col in &test.input.columns {
+                let column = &self.cols[col];
+                let j = page_at(column, bounds.start);
+                if column.2[j].get().is_some() { continue }
+                let n = page_at(column, bounds.end - 1) + 1 - j;
+                work.cpu_ns += cpu(Goal::Open(column.0));
+                if let Some(input) = self.inputs[col][j].lock().as_ref() {
+                    for (s, (a, slot)) in input.args.iter().enumerate() {
+                        let key = Arc::as_ptr(slot) as usize;
+                        if slot.get().is_none() && !slot.any_waiter(|_| true) && !owned.iter().any(|v| v.0 == key) {
+                            let count = if s < input.direct { n } else { 1 };
+                            let bytes = f64::from(a.span.len) * count as f64;
+                            work.bytes += bytes;
+                            let share = if s < input.direct {
+                                work.later += bytes * (visits - 1.);
+                                bytes
+                            } else {
+                                bytes / visits
+                            };
+                            owned.push((key, link.cost_ns(share, 0., 0, 0.)));
+                        }
+                    }
                 }
-            };
-            // An optional exact hint cannot force the projected keys
-            // ahead of a required predicate that could spare them.
-            if *bytes == 0.
-                || !test.is_advice()
-                || state.1.iter().all(|&t| tests.get(t).is_advice())
-            {
-                offer(Next::Exact(k), saved);
             }
-            if fields.is_none() || test.can_fail() || *bytes == 0. {
+            let (cut, empty) = book.rejection(goal);
+            let hint = test.is_advice() && required && work.bytes > 0.;
+            work.cpu_ns *= visits;
+            let exact = per_visit(work, link, queued, visits, visits);
+            let seen = &state.2[id.0 as usize];
+            let reject = seen.residual.unwrap_or(if work.bytes > 0. { empty } else { cut });
+            let term = Term { cost: exact, guarded, reject, omitted: hint };
+            if !hint {
+                for &(key, _) in &owned { shared |= !slots.insert(key) }
+            }
+            bills.push(owned);
+            terms.push(term);
+            if fields.is_none() || test.can_fail() || work.bytes == 0. {
                 continue;
             }
-            let generation = test.generation();
-            let rate = |col: usize, kind| {
-                book.return_on(goal, generation, &program.query.columns[col].path, kind)
-                    .unwrap_or(1.)
-            };
-            if let [col] = test.input.columns[..]
-                && !test.is_advice()
-                && !program.query.columns[col].dtype.is_struct()
-                && test.decided_by() == Some(&program.query.columns[col].path)
-                && let p = rate(col, Kind::Dictionary)
-                && p > 0.
-                && let Some((entries, codes)) = self.entries(d, col, span, rows)
-            {
-                // Both paths need the entries. Only a miss exposes a
-                // subsequent wave for the codes.
-                offer(
-                    Next::Values(entries),
-                    p * (cost(codes, 0., *cpu) + rest) - cost(0., 1. - p, 0.),
-                );
-            }
-            for (index, table) in self.cold.iter().enumerate() {
-                let Table {
-                    col,
-                    kind,
-                    range,
-                    args,
-                    installed,
-                    ..
-                } = table;
-                if installed.load(Acquire)
-                    || !test.input.columns.contains(col)
-                    || *kind == Kind::Membership && test.membership().is_none()
-                    || !rows.overlaps_range(range.clone())
-                {
-                    continue;
-                }
-                // Join the same decision even before its bytes go out.
-                if table.buyer.get().is_some() {
-                    offer(Next::Map(index, None), f64::INFINITY);
-                    continue;
-                }
-                let p = rate(*col, *kind);
-                if p == 0. {
-                    continue;
-                }
-                let column = &self.cols[*col];
-                let Some(j) = covering(column, span).find(|&j| {
-                    let page = &column.2[j];
-                    page.get().is_none()
-                        && rows.overlaps_range(page.rows.clone())
-                        && range.start < page.rows.end
-                        && page.rows.start < range.end
-                }) else {
-                    continue;
-                };
-                let slot = self.inputs[*col][j].lock();
+            for &col in &test.input.columns {
+                let column = &self.cols[col];
+                let j = page_at(column, bounds.start);
+                let slot = self.inputs[col][j].lock();
                 let Some(input) = slot.as_ref() else { continue };
-                let first = Inputs::unread(&input.args);
-                let shared = args
-                    .iter()
-                    .all(|(a, _)| input.args.iter().any(|(b, _)| a == b));
-                let map = Inputs::unread(args);
-                let later = if d.prefix || range.end <= span.end && range.start >= span.start {
-                    0.
-                } else {
-                    let live = self.undecided(range, facts, id);
-                    let count = covering(column, range)
-                        .filter(|&k| {
-                            let page = &column.2[k];
-                            page.get().is_none()
-                                && live.overlaps_range(page.rows.clone())
-                                && self
-                                    .users(page)
-                                    .next()
-                                    .is_some_and(|s| self.position(s) > self.position(i))
-                        })
-                        .count();
-                    // Sample only the page's own stream. A shared
-                    // vocabulary is paid once by the first page.
-                    let direct = match input.plan.shape() {
-                        Shape::Dict { codes, .. }
-                            if matches!(codes.shape(), Shape::Concat { .. })
-                                && matches!(column.1.shape(), Shape::Dict { .. }) =>
-                        {
-                            codes.get(j).ok().and_then(|part| part.coarse_bytes())
+                let mut offer = |next, kind, args: &[(Address, Input<VortexResult<Bytes>, Op>)], left: usize, joined: bool| {
+                    let key = (id, col, kind);
+                    let version = test.generation();
+                    let history = d.learning[&key].get(version);
+                    let p = history.p();
+                    let mut step = Remaining::default();
+                    let mut bought = 0.;
+                    if !joined {
+                        step.cpu_ns = history.cpu;
+                        for (addr, cell) in args {
+                            if cell.get().is_some() || cell.any_waiter(|_| true) { continue }
+                            let bytes = f64::from(addr.span.len);
+                            step.bytes += bytes;
+                            if input.args.iter().any(|(_, s)| Arc::ptr_eq(s, cell)) {
+                                bought += bytes;
+                            }
                         }
-                        _ => input.plan.coarse_bytes(),
+                    }
+                    let count = 1. + if stream { left as f64 } else { 0. };
+                    if matches!(next, Next::Map(_, Some(_))) {
+                        let extra = (Inputs::unread(&input.args) - bought).max(0.);
+                        step.bytes += extra;
+                        bought += extra;
+                    }
+                    // Overlap buys the first page even on a hit.
+                    let (left, wave) = if step.bytes > 0. {
+                        (d.after_wave(link), visits.min(count))
+                    } else {
+                        (queued, visits)
                     };
-                    count as f64 * first.min(direct.unwrap_or(0) as f64)
+                    let proof = Proof {
+                        step: step.cost(link, queued) / count,
+                        p, reject: history.reject(),
+                        residual: per_visit(work.after(bought), link, left, visits, wave),
+                    };
+                    let buy = Purchase {
+                        id, version, weight: state.0.len() as f64 / width,
+                        cost: (proof.step + proof.residual - exact).max(0.),
+                        gain: proof.residual, retry: false, miss: proof.miss(reject),
+                    };
+                    offers.push(Offer { k, next, proof, key, buy, joined });
                 };
-                let other = if test.is_advice() || *kind == Kind::Membership {
-                    rest
-                } else {
-                    saved
-                };
-                let credit = own + other + cost(later, 0., 0.);
-                let paid = if shared { p * map } else { map };
-                let trips = if map == 0. {
-                    0.
-                } else if shared {
-                    1. - p
-                } else {
-                    1.
-                };
-                offer(Next::Map(index, None), p * credit - cost(paid, trips, 0.));
-                if later > 0.
-                    && first > 0.
-                    && !shared
-                    && input.finer.is_none()
-                    && !d.prefix
-                    && d.reads > 1
-                    && d.workers > 1
+                if test.decided_by() == Some(&program.query.columns[col].path)
+                    && !test.is_advice() && !program.query.columns[col].dtype.is_struct()
+                    && let Some(entries) = input.entries(d)
                 {
-                    offer(
-                        Next::Map(index, Some(j)),
-                        p * (credit - cost(first, 0., 0.)) - cost(map, 0., 0.),
-                    );
+                    offer(Next::Values(entries.to_vec()), Kind::Dictionary, entries, 0, false);
+                }
+                for (index, table) in self.cold.iter().enumerate() {
+                    if table.col != col || table.installed.load(Acquire)
+                        || table.kind == Kind::Membership && test.membership().is_none()
+                        || !state.0.overlaps_range(table.range.clone())
+                    {
+                        continue;
+                    }
+                    let joined = table.buyer.get().is_some();
+                    let left = table.left.load(Relaxed);
+                    offer(Next::Map(index, None), table.kind, &table.args, left, joined);
+                    if !hint && !joined && left > 0 && input.finer.is_none() && !d.prefix
+                        && d.reads > 1 && self.selected.is_none()
+                    {
+                        offer(Next::Map(index, Some(j)), table.kind, &table.args, left, false);
+                    }
                 }
             }
         }
-        let (k, next, _) = best.expect("a legal exact test");
-        match next {
-            Next::Exact(index) => return Some(index),
-            Next::Values(args) => fields.unwrap().push(Want::Values(i, args)),
+        let wait = link.cost_ns(0., 1., queued, 0.) / visits;
+        let plan = Finish::new(&terms, if shared { &bills } else { &[] }, wait);
+        let (head, best) = choose(&plan, &bills, &mut offers, &mut state.2, &d.learning);
+        let Some(index) = best else { return Some(head) };
+        let Offer { next, key, buy, .. } = offers.swap_remove(index);
+        let fields = fields.unwrap();
+        let trial = match next {
+            Next::Values(args) => {
+                fields.push(Want::Values(i, args));
+                Trial::Entries(buy)
+            }
             Next::Map(index, overlap) => {
-                let fields = fields.unwrap();
                 let table = &self.cold[index];
-                table.buyer.get_or_init(|| state.1[k]);
-                *self.strip(i).trial.lock() = Some(index);
+                if table.buyer.set(buy).is_err() && buy.retry {
+                    d.learning[&key].withdraw(buy);
+                }
                 fields.push(Want::Proof(i, index));
                 if let Some(j) = overlap {
                     fields.push(Want::Page(table.col, j, false));
                 }
+                Trial::Map(index)
             }
-        }
+        };
+        *self.strip(i).trial.lock() = Some(trial);
         None
-    }
-
-    /// Expose only independently readable entries. Never split a read
-    /// the device would join or bypass an unresolved refinement.
-    fn entries(
-        &self,
-        d: &Scheduler,
-        col: usize,
-        span: &Range<u64>,
-        rows: &RowSet,
-    ) -> Option<(Args, f64)> {
-        let mut pending = vec![];
-        let mut all = vec![];
-        for j in covering(&self.cols[col], span) {
-            if !rows.overlaps_range(self.cols[col].2[j].rows.clone()) {
-                continue;
-            }
-            let slot = self.inputs[col][j].lock();
-            let Some(input) = slot.as_ref().filter(|p| p.finer.is_none()) else {
-                continue;
-            };
-            let Shape::Dict { values, .. } = input.plan.shape() else {
-                continue;
-            };
-            let mut spans = vec![];
-            crate::decode::needs(
-                &[Need::Value(values.entries().erase())],
-                &self.scope,
-                &mut spans,
-                &mut vec![],
-            );
-            let entries = self.scope.keyed(spans).0;
-            if Inputs::unread(&entries) == 0.
-                || !entries
-                    .iter()
-                    .all(|(a, _)| input.args.iter().any(|(b, _)| a == b))
-            {
-                continue;
-            }
-            let split = || {
-                let gap = d.gap();
-                input.args.iter().any(|(a, cell)| {
-                    cell.get().is_none()
-                        && !entries.iter().any(|(b, _)| a == b)
-                        && entries.iter().any(|(b, _)| {
-                            if a.source != b.source {
-                                return false;
-                            }
-                            let (x, y) = if a < b {
-                                (a.span, b.span)
-                            } else {
-                                (b.span, a.span)
-                            };
-                            y.offset.saturating_sub(x.offset + u64::from(x.len))
-                                <= gap.min(y.len.into())
-                        })
-                })
-            };
-            if !split() {
-                extend(&mut pending, &entries);
-                extend(&mut all, &input.args);
-            }
-        }
-        let codes = Inputs::unread(&all) - Inputs::unread(&pending);
-        (codes > 0.).then_some((pending, codes))
     }
 }
 
-fn extend(out: &mut Args, args: &Args) {
-    for (addr, slot) in args {
-        if slot.get().is_none() && !out.iter().any(|(a, _)| a == addr) {
-            out.push((addr.clone(), slot.clone()));
+fn choose(
+    plan: &Finish, bills: &[Bill], offers: &mut [Offer],
+    seen: &mut [Seen], learning: &FxHashMap<(ConditionId, usize, Kind), Learn>,
+) -> (usize, Option<usize>) {
+    let (head, base) = plan.base();
+    let mut best = None;
+    let mut price = base;
+    for (index, o) in offers.iter_mut().enumerate() {
+        let q = if plan.terms[o.k].omitted {
+            o.buy.gain = base;
+            o.proof.step + (1. - o.proof.reject) * base
+        } else {
+            if o.k != head {
+                o.buy.gain = base - o.proof.step + o.buy.cost;
+            }
+            o.proof.after(plan, o.k)
+        } + plan.exposed(o.joined && bills[head].is_empty());
+        if q < price {
+            best = Some(index);
+            price = q;
+        }
+    }
+
+    // At perfect rejection only the step remains. Credit once per
+    // stretch, even across repeated picks and alternate placements.
+    let winner = best.map(|j| offers[j].key);
+    for (index, o) in offers.iter_mut().enumerate() {
+        if o.joined || Some(o.key) == winner || o.proof.step >= price { continue }
+        let (id, col, kind) = o.key;
+        let history = &mut seen[id.0 as usize].credited;
+        if history.contains(&(col, kind)) { continue }
+        history.push((col, kind));
+        let net = (o.buy.gain - o.buy.cost).min(price - o.proof.step);
+        let trial = Purchase { gain: net + o.buy.cost, ..o.buy };
+        if learning[&o.key].decline(trial) {
+            o.buy.retry = true;
+            return (head, Some(index));
+        }
+    }
+    (head, best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_streams_and_a_map_share_the_same_horizon() {
+        let link = Estimate { latency_ns: 30_000_000, bytes_per_s: 1_000_000_000 };
+        let stream = |bytes| Remaining { bytes, later: bytes * 99., ..Default::default() };
+        let a = stream(1e6);
+        let cost = |w: Remaining| per_visit(w, link, 0, 100., 100.);
+        let terms = [
+            Term { cost: cost(a), reject: 0.5, ..Default::default() },
+            Term { cost: cost(stream(10e6)), reject: 0.99, ..Default::default() },
+        ];
+        let plan = Finish::new(&terms, &[], 300_000.);
+        assert_eq!(plan.base(), (0, 6_450_000.));
+        // A page-local index exposes an entire additional trip on a miss.
+        assert_eq!(per_visit(a, link, 0, 100., 1.), 31_000_000.);
+        for (bought, expected) in [(0., 5_456_660.), (1e6, 5_465_110.)] {
+            let map = Remaining { bytes: 16_000. + bought, ..Default::default() };
+            let proof = Proof {
+                step: cost(map), p: 0.5, reject: 0.5, residual: cost(a.after(bought)),
+            };
+            assert!((proof.after(&plan, 0) - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn even_an_omitted_or_later_condition_can_return_to_regular_use() {
+        for (kind, advice, behind) in [
+            (Kind::TreeZones, false, false), (Kind::ColumnZones, true, false),
+            (Kind::ColumnZones, false, true), (Kind::Membership, false, true),
+            (Kind::Dictionary, false, false),
+        ] {
+            let id = ConditionId(0);
+            let key = (id, 0, kind);
+            let mut learning = FxHashMap::default();
+            learning.insert(key, Learn::default());
+            let h = &learning[&key];
+            let terms = [
+                Term { cost: if advice { 0.3 } else { 130. }, reject: 0.5, omitted: advice, guarded: false },
+                Term { cost: if behind { 40. } else { 100. }, reject: f64::from(behind), ..Default::default() },
+            ];
+            let plan = Finish::new(&terms, &[], 30.);
+            let buy = Purchase {
+                id, version: 0, weight: 1., cost: 30.016, gain: terms[0].cost, retry: false, miss: 0.,
+            };
+            for _ in 0..3 { h.observe(buy, 0., 0., 0); }
+            let (mut retries, mut regular) = (0, false);
+            for _ in 0..32 {
+                let p = h.get(0).p();
+                let mut offers = [Offer {
+                    k: 0, next: Next::Map(0, None), key, buy, joined: false,
+                    proof: Proof { p, reject: p, step: buy.cost, residual: buy.gain },
+                }];
+                let mut seen = [Seen::default(), Seen::default()];
+                let (_, choice) = choose(&plan, &[], &mut offers, &mut seen, &learning);
+                if choice.is_none() { continue }
+                let b = offers[0].buy;
+                if advice { assert_eq!(b.gain, 100.) }
+                if !b.retry {
+                    regular = true;
+                    break;
+                }
+                retries += 1;
+                h.observe(b, 1., 1., 0);
+            }
+            assert!(retries > 0 && regular, "{kind:?} advice={advice} behind={behind}");
         }
     }
 }

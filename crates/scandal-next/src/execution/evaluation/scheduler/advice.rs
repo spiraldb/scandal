@@ -95,6 +95,7 @@ impl Program {
             Goal::Test(id),
             under.len(),
             under.len() - hits.len(),
+            span.end - span.start,
             now().saturating_sub(start),
         ));
         Ok(hits)
@@ -120,7 +121,7 @@ impl File {
         for c in d.program.query.conditions.iter().filter(|c| c.is_advice()) {
             let seen = &mut facts.2[c.id().0 as usize];
             let version = c.generation();
-            if version <= *seen || !c.is_usable() {
+            if version <= seen.generation || !c.is_usable() {
                 continue;
             }
             if c.input
@@ -128,7 +129,7 @@ impl File {
                 .iter()
                 .all(|&i| covering(&cols[i], rows).all(|j| cols[i].2[j].get().is_some()))
             {
-                *seen = version;
+                *seen = Seen { generation: version, ..Default::default() };
                 facts.1.push(c.id());
             }
         }
@@ -136,7 +137,7 @@ impl File {
             return Ok(facts.0.clone());
         }
         while !facts.1.is_empty() && !facts.0.is_empty() {
-            let best = self.pick(d, i, &facts, None).expect("only resident tests");
+            let best = self.pick(d, i, &mut facts, None).expect("only resident tests");
             let id = facts.1.remove(best);
             facts.0 = d.program.test_rows(
                 (id, d.program.query.conditions.get(id).search().as_ref()),

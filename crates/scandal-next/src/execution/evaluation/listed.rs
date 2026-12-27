@@ -1,6 +1,9 @@
 //! What a list in a page reads.
 use super::scheduler::tests::{Ask, ints, table};
 use super::*;
+use crate::condition::Advice;
+use vortex_array::scalar::NumericOperator;
+use vortex_expr::{binary, root};
 use crate::plan::{Children, Plan};
 use crate::scan::Wanted;
 use scandal::plan::{Emit, FieldPath, UnnestSpec};
@@ -193,4 +196,25 @@ fn adjacent_lists_share_a_whole_element_decode_even_if_the_first_offset_is_late(
         (rows.len(), reads, count.load(Ordering::Relaxed)),
         (6, vec![0, 6, 100], 1)
     );
+}
+
+#[test]
+fn cold_advice_before_a_fallible_expansion() {
+    let plan = plan();
+    let path = FieldPath::from_name("a");
+    let row = UnnestSpec::virtual_row_dtype(plan.dtype(), &path, Default::default()).unwrap();
+    let elem = UnnestSpec::elem_dtype(plan.dtype(), &path).unwrap();
+    let test = gt(binary(NumericOperator::Div, lit(12i64), root()), lit(1i64));
+    let spec = UnnestSpec::new(path, pack([("a", col("a"))], NonNullable).bind(&row).unwrap())
+        .with_element_filter(test.bind(&elem).unwrap());
+    let advice = Advice::new(gt(col("b"), lit(1i64)).bind(plan.dtype()).unwrap()).unwrap();
+    let rows = Ask {
+        workers: 1,
+        plan,
+        filter: None,
+        rows: None,
+        wanted: Wanted::Candidates(vec![advice]),
+        emit: Some(Emit::unnest(spec)),
+    }.output().unwrap();
+    assert_eq!(rows, (3..=6).map(|v| vec![Some(v)]).collect::<Vec<_>>());
 }

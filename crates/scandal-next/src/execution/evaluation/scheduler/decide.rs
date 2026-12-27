@@ -57,11 +57,13 @@ impl File {
             state.0 = state.0.intersect(&hits);
         }
         if !state.0.is_empty() && !state.1.is_empty() {
-            let Some(best) = self.pick(d, i, &state, Some(fields)) else {
+            let Some(best) = self.pick(d, i, &mut state, Some(fields)) else {
                 return Ok(());
             };
             let id = state.1[best];
-            self.dictionary(d, i, id, &mut state.0)?;
+            if !state.2[id.0 as usize].entries {
+                self.dictionary(d, i, id, &mut state.0)?;
+            }
             let book = program.rates.load();
             if matches!(goal, Goal::Visible(_))
                 && self.cold.is_empty()
