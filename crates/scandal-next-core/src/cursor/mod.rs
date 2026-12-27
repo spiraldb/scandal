@@ -1,6 +1,7 @@
 //! Prefix work. A take may publish immediately or subscribe to a landing.
 //! Both the last finisher and the landing stay counted as they publish.
 use std::ops::Range;
+use std::collections::VecDeque;
 use crate::seam::{Failure, Kinds};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,7 +40,7 @@ impl<T,S,K:Kinds> Drop for Worker<T,S,K> {
             // nudge for unqueued work (admission or output).
             if old&bit==0 || self.scan.available() { self.scan.nudge() }
         }
-        self.scan.free.lock().unwrap().push(self.id);
+        self.scan.free.lock().unwrap().push_back(self.id);
     }
 }
 
@@ -52,7 +53,9 @@ pub struct Cursor<T,S,K: Kinds> {
     live: AtomicUsize,
     end: AtomicUsize,
     armed: Vec<AtomicUsize>,
-    free: Mutex<Vec<usize>>,
+    // Issue every new seat before reusing a departed one. Hosts can start
+    // the initial workers while earlier ones are already returning.
+    free: Mutex<VecDeque<usize>>,
     partition: Partition,
     cause: OnceLock<Failure<K>>,
     ring: Box<dyn Fn(usize) + Send + Sync>,
@@ -65,7 +68,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
         let scan = Self {
             ready: Default::default(),
             armed: (0..seats.len().div_ceil(usize::BITS as usize)).map(|_| AtomicUsize::new(0)).collect(),
-            free: Mutex::new((0..seats.len()).rev().collect()),
+            free: Mutex::new((0..seats.len()).collect()),
             seats: seats.into_iter().map(Mutex::new).collect(),
             drivers: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
@@ -165,7 +168,7 @@ impl<T,S,K:Kinds> Cursor<T,S,K> {
     pub fn partition(&self) -> &Partition { &self.partition }
 
     pub fn seat(self:&Arc<Self>) -> Option<Worker<T,S,K>> {
-        let id = self.free.lock().unwrap().pop()?;
+        let id = self.free.lock().unwrap().pop_front()?;
         Some(Worker { id, scan:self.clone(), parked:false })
     }
 
