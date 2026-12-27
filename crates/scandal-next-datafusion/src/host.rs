@@ -187,12 +187,16 @@ impl Host {
         let Some(mut file) = self.readers.checked.borrow() else {
             return Ok(false);
         };
-        let Some(read) = self.scan.next_read(now()) else { return Ok(false) };
-        let result = read.span_in(&self.files.0.objects)
+        let Some(read) = self.scan.next_read(now()) else {
+            return Ok(false);
+        };
+        let result = read
+            .span_in(&self.files.0.objects)
             .and_then(|span| self.files.try_local(span, &mut file, false));
         match result {
             Ok(None) => {
-                let runtime = Handle::try_current().map_err(|_| vortex_err!("a scan needs a Tokio runtime"))?;
+                let runtime = Handle::try_current()
+                    .map_err(|_| vortex_err!("a scan needs a Tokio runtime"))?;
                 let reader = Reader::new(self, read);
                 let mut tasks = self.readers.tasks.lock();
                 while tasks.try_join_next().is_some() {}
@@ -228,11 +232,14 @@ impl Host {
         for queued in batch {
             let reader = Reader::new(self, queued);
             if self.local {
-                tasks.spawn_blocking_on(move || {
-                    if let Some(reader) = reader.start() {
-                        reader.run_local(LocalReader::default());
-                    }
-                }, &runtime);
+                tasks.spawn_blocking_on(
+                    move || {
+                        if let Some(reader) = reader.start() {
+                            reader.run_local(LocalReader::default());
+                        }
+                    },
+                    &runtime,
+                );
             } else {
                 tasks.spawn_on(
                     async move {
@@ -286,12 +293,18 @@ impl Reader<QueuedReader> {
 
 impl Reader<Read> {
     fn run_local(self, mut file: LocalReader) {
-        let Reader { work: mut read, mut guard } = self;
+        let Reader {
+            work: mut read,
+            mut guard,
+        } = self;
         let host = &guard.host;
         loop {
-            let bytes = read.span_in(&host.files.0.objects)
+            let bytes = read
+                .span_in(&host.files.0.objects)
                 .and_then(|span| host.files.read_local(span, &mut file));
-            if bytes.is_ok() && let Some(checked) = file.lend() {
+            if bytes.is_ok()
+                && let Some(checked) = file.lend()
+            {
                 host.readers.checked.offer(checked);
             }
             read.complete(now(), bytes);
@@ -337,7 +350,8 @@ impl Drop for OnCancel {
             return;
         }
         if std::thread::panicking() {
-            self.host.abort(DataFusionError::Execution("a read panicked".into()));
+            self.host
+                .abort(DataFusionError::Execution("a read panicked".into()));
         }
         self.host.progress.notify_waiters();
     }
@@ -365,7 +379,10 @@ impl Partition {
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
             let done = worker.step(now)?;
-            if *left > 0 && matches!(done, Progress::Continue | Progress::Idle) && host.try_local()? {
+            if *left > 0
+                && matches!(done, Progress::Continue | Progress::Idle)
+                && host.try_local()?
+            {
                 *left -= 1;
             }
             host.keep_reading()?;
@@ -404,7 +421,10 @@ impl Partition {
     /// after the last scan step, invalidates the result for every partition.
     pub async fn next<T>(&mut self, export: impl FnOnce(Batch) -> Result<T>) -> Result<Option<T>> {
         self.check()?;
-        let batch = self.take().await.map_err(|e| self.host.abort(crate::to_df(e)))?;
+        let batch = self
+            .take()
+            .await
+            .map_err(|e| self.host.abort(crate::to_df(e)))?;
         self.export(|| batch.map(export).transpose())
     }
 
@@ -428,7 +448,9 @@ impl Drop for Partition {
         let host = &self.host;
         let is_last = host.partitions.fetch_sub(1, SeqCst) == 1;
         if std::thread::panicking() {
-            host.abort(DataFusionError::Execution("another partition panicked".into()));
+            host.abort(DataFusionError::Execution(
+                "another partition panicked".into(),
+            ));
             return;
         }
         if !is_last {
@@ -486,13 +508,25 @@ fn queued_directory_readers_leave_demand_in_the_scan() {
             // The future is parked, still alive. A late offer must close
             // immediately, even before the next poll or cancellation.
             let mut reader = LocalReader::default();
-            host.files.read_local(scandal_next::plan::Span { object: 0, offset: 0, len: 0 }, &mut reader).unwrap();
+            host.files
+                .read_local(
+                    scandal_next::plan::Span {
+                        object: 0,
+                        offset: 0,
+                        len: 0,
+                    },
+                    &mut reader,
+                )
+                .unwrap();
             host.readers.checked.offer(reader);
             assert_eq!(host.readers.checked.0.lock().active, 0);
             #[cfg(target_os = "linux")]
-            assert!(!std::fs::read_dir("/proc/self/fd").unwrap()
-                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-                .any(|p| p.starts_with(dir.path())));
+            assert!(
+                !std::fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                    .any(|p| p.starts_with(dir.path()))
+            );
         }
         drop(partition);
         release.send(()).unwrap();
@@ -524,7 +558,8 @@ async fn directory(dir: &tempfile::TempDir, workers: usize) -> Arc<Host> {
         emit: scandal_next::fields::Path::project(
             table.plan.dtype(),
             vec![scandal::FieldOrdinal(0).into()],
-        ).unwrap(),
+        )
+        .unwrap(),
         ordered: false,
         wanted: scandal_next::scan::Wanted::All,
     };
@@ -537,7 +572,8 @@ async fn directory(dir: &tempfile::TempDir, workers: usize) -> Arc<Host> {
             config.batch_rows = 256;
             Scan::open(Arc::clone(&table.plan), query, config)
         },
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -548,7 +584,9 @@ async fn a_failed_export_aborts_reads_while_peers_are_alive() {
     let first = host.partition();
     let _peer = host.partition();
     let (send, wait) = tokio::sync::oneshot::channel::<()>();
-    host.readers.tasks.lock().spawn(async move { let _ = wait.await; });
+    host.readers.tasks.lock().spawn(async move {
+        let _ = wait.await;
+    });
     let error: Result<()> = first.export(|| datafusion::common::internal_err!("bad export"));
     assert!(error.is_err());
     let mut tasks = std::mem::take(&mut *host.readers.tasks.lock());
@@ -589,7 +627,9 @@ async fn a_departing_partition_cannot_abort_a_late_read() {
             std::thread::yield_now();
         }
         let late = host.partition();
-        tasks.spawn(async move { let _ = wait.await; });
+        tasks.spawn(async move {
+            let _ = wait.await;
+        });
         late
     });
     let mut tasks = std::mem::take(&mut *host.readers.tasks.lock());
@@ -611,7 +651,11 @@ fn two_scans_share_one_blocking_thread_when_one_stops_polling() {
         let other = directory(&b, 1).await;
         let mut paused = first.partition();
         let mut active = other.partition();
-        let mut rows = paused.next(|batch| Ok(batch.array.len())).await.unwrap().unwrap();
+        let mut rows = paused
+            .next(|batch| Ok(batch.array.len()))
+            .await
+            .unwrap()
+            .unwrap();
         // No further demand from the first consumer until the second has
         // finished validation, reads and the final check on that same pool.
         let mut other_rows = 0;
@@ -633,13 +677,25 @@ async fn parked_and_finished_consumers_release_descriptors_even_on_late_completi
     let host = directory(&dir, 1).await;
     let mut partition = host.partition();
     let slot = &host.readers.checked;
-    let count = || std::fs::read_dir("/proc/self/fd").unwrap()
-        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-        .filter(|p| p.starts_with(dir.path()))
-        .count();
+    let count = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .filter(|p| p.starts_with(dir.path()))
+            .count()
+    };
     let offer = || {
         let mut reader = LocalReader::default();
-        host.files.read_local(scandal_next::plan::Span { object: 0, offset: 0, len: 0 }, &mut reader).unwrap();
+        host.files
+            .read_local(
+                scandal_next::plan::Span {
+                    object: 0,
+                    offset: 0,
+                    len: 0,
+                },
+                &mut reader,
+            )
+            .unwrap();
         slot.offer(reader);
     };
     let active = slot.enter();
@@ -668,16 +724,28 @@ async fn a_failed_or_abandoned_partition_cannot_leave_a_lent_file() {
         let active = slot.enter();
         let offer = || {
             let mut reader = LocalReader::default();
-            host.files.read_local(scandal_next::plan::Span { object: 0, offset: 0, len: 0 }, &mut reader).unwrap();
+            host.files
+                .read_local(
+                    scandal_next::plan::Span {
+                        object: 0,
+                        offset: 0,
+                        len: 0,
+                    },
+                    &mut reader,
+                )
+                .unwrap();
             slot.offer(reader);
         };
         offer();
         match cause {
             "export" => {
-                let failure: Result<()> = partition.export(|| datafusion::common::internal_err!("failed"));
+                let failure: Result<()> =
+                    partition.export(|| datafusion::common::internal_err!("failed"));
                 assert!(failure.is_err());
             }
-            "interrupt" => { host.abort(DataFusionError::Execution("interrupted".into())); }
+            "interrupt" => {
+                host.abort(DataFusionError::Execution("interrupted".into()));
+            }
             "panic" => {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let _partition = partition;
@@ -688,9 +756,13 @@ async fn a_failed_or_abandoned_partition_cannot_leave_a_lent_file() {
             _ => drop(partition),
         }
         offer();
-        assert!(!std::fs::read_dir("/proc/self/fd").unwrap()
-            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-            .any(|p| p.starts_with(dir.path())), "{cause}");
+        assert!(
+            !std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .any(|p| p.starts_with(dir.path())),
+            "{cause}"
+        );
         drop(active);
     }
 }

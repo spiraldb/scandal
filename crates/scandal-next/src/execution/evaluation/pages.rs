@@ -520,10 +520,7 @@ impl Program {
                             let rows = RowSet::from_range(page.rows.clone());
                             let array =
                                 ConstantArray::new(value.clone(), rows.len() as usize).into_array();
-                            page.land(
-                                decoded(rows, array),
-                                |_| unreachable!(),
-                            );
+                            page.land(decoded(rows, array), |_| unreachable!());
                         }
                     }
                 }
@@ -637,11 +634,14 @@ impl Program {
         // used to describe the page still states every possible input.
         // With every address wanted, the original recipe can request all
         // contributing pages together and share the result across stretches.
-        let all = self.query.conditions.len() == 1 && self.query.rows.is_none()
-            && self.limit == u64::MAX && self.fetch.is_none();
+        let all = self.query.conditions.len() == 1
+            && self.query.rows.is_none()
+            && self.limit == u64::MAX
+            && self.fetch.is_none();
         let flags = (self.query.deletes && !all && index + 1 == self.query.columns.len())
             .then(|| plan.for_selection(&selected.shifted_back(base)))
-            .flatten().map(Arc::new);
+            .flatten()
+            .map(Arc::new);
         let plan = flags.as_ref().unwrap_or(plan);
         let mut array = at.chunk(plan, base, &selected, &wanted, &mut ctx)?;
         if let Some(test) = membership

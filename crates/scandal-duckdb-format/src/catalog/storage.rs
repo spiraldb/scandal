@@ -70,7 +70,10 @@ impl DuckDbRowGroupMeta {
     /// Where the committed deletes start, if the `RowGroup` has any.
     #[must_use]
     pub fn delete_root(&self) -> Option<MetaBlockPointer> {
-        self.delete_pointers.first().copied().filter(MetaBlockPointer::is_valid)
+        self.delete_pointers
+            .first()
+            .copied()
+            .filter(MetaBlockPointer::is_valid)
     }
 
     /// Committed deletes, as rows of this `RowGroup`.
@@ -319,7 +322,9 @@ mod tests {
             raw.resize(4088 * 64, 0);
             let store = MetadataBlockStore::new(4088);
             store.insert(5, Bytes::from(raw));
-            parse_row_version_deletes(&store, MetaBlockPointer::new(5, 0), GROUP).unwrap().to_runs_vec()
+            parse_row_version_deletes(&store, MetaBlockPointer::new(5, 0), GROUP)
+                .unwrap()
+                .to_runs_vec()
         };
         let want = vec![2048..4096, 6151..6152, 6153..6154];
         assert_eq!(deleted(0), want);

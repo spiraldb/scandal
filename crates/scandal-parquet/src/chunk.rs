@@ -80,9 +80,7 @@ pub fn is_all_dictionary_encoded(col_meta: &ColumnChunkMetaData) -> bool {
 }
 
 /// Only data pages count. A PLAIN dictionary page says nothing about fallback.
-pub fn data_page_encodings(
-    meta: &ColumnChunkMetaData,
-) -> impl Iterator<Item = Encoding> + '_ {
+pub fn data_page_encodings(meta: &ColumnChunkMetaData) -> impl Iterator<Item = Encoding> + '_ {
     let mask = meta
         .page_encoding_stats_mask()
         .into_iter()

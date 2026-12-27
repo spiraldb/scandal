@@ -115,7 +115,11 @@ impl HashedKey {
         let extension = temporal.then(|| arr.as_opt::<Extension>()).flatten();
         let storage = extension.as_ref().map_or(arr, |ext| ext.storage_array());
         if let Some(runs) = storage.as_opt::<RunEnd>() {
-            return Self::try_from_array(&TypedArrayRef::to_owned(&runs).to_dict(ctx)?.into_array(), slots, ctx);
+            return Self::try_from_array(
+                &TypedArrayRef::to_owned(&runs).to_dict(ctx)?.into_array(),
+                slots,
+                ctx,
+            );
         }
         if let Some(dict) = storage.as_opt::<Dict>() {
             let raw_values = dict.values();

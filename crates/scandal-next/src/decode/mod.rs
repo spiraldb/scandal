@@ -1,8 +1,8 @@
 //! Synchronous resolution and decoding within one pinned description.
 pub(crate) mod backing;
+pub(crate) mod lists;
 pub(crate) mod prepare;
 pub(crate) mod scope;
-pub(crate) mod lists;
 use crate::condition::Dictionary;
 use crate::plan::{ColumnPlan, Shape, Span};
 use crate::seam::Bytes;
@@ -67,7 +67,12 @@ impl<'a, W> Arrived<'a, W> {
         self.held.borrow_mut().extend(plan.held().iter().cloned())
     }
 
-    fn inputs(&self, scope: &Scope<W>, needs: &[Need], args: &mut Vec<Input>) -> VortexResult<bool> {
+    fn inputs(
+        &self,
+        scope: &Scope<W>,
+        needs: &[Need],
+        args: &mut Vec<Input>,
+    ) -> VortexResult<bool> {
         let mut all = true;
         for need in needs {
             let input = match need {
@@ -114,11 +119,15 @@ impl<'a, W> Arrived<'a, W> {
         while self.inputs(scope, &more, &mut args)? {
             match parse(&Inputs(&args))? {
                 Step::Ready(value, weight) => {
-                    if let Some(bill) = self.storage && weight != 0 {
+                    if let Some(bill) = self.storage
+                        && weight != 0
+                    {
                         // A codec can simply open a paid byte slice.
                         let borrowed = value.downcast_ref::<bytes::Bytes>().is_some_and(|b| {
-                            args.iter().any(|a| matches!(a, Input::Bytes(src)
-                                if src.as_ptr() == b.as_ptr() && b.len() <= src.len()))
+                            args.iter().any(|a| {
+                                matches!(a, Input::Bytes(src)
+                                if src.as_ptr() == b.as_ptr() && b.len() <= src.len())
+                            })
                         });
                         if !borrowed {
                             self.opened.borrow_mut().push(bill(weight)?);
@@ -139,7 +148,11 @@ impl<'a, W> Arrived<'a, W> {
         self.resolve(self.scope, cell)
     }
 
-    fn resolve(&self, scope: &Scope<W>, cell: &Arc<dyn AnyCell>) -> VortexResult<Option<plan::Value>> {
+    fn resolve(
+        &self,
+        scope: &Scope<W>,
+        cell: &Arc<dyn AnyCell>,
+    ) -> VortexResult<Option<plan::Value>> {
         if let Some(value) = cell.ready() {
             return Ok(Some(value));
         }
@@ -170,7 +183,10 @@ impl<'a, W> Arrived<'a, W> {
             while self.inputs(owner, &needs, &mut args)? {
                 let value = shared.1.try_make(|| {
                     match cell.parse_in(&Inputs(&args), Some(self.ctx.session()))? {
-                        Step::Ready(value, weight) => Ok(Some((value, self.storage.map(|bill| bill(weight)).transpose()?))),
+                        Step::Ready(value, weight) => Ok(Some((
+                            value,
+                            self.storage.map(|bill| bill(weight)).transpose()?,
+                        ))),
                         Step::More(next) => {
                             vortex_ensure!(
                                 !next.is_empty(),
@@ -185,8 +201,12 @@ impl<'a, W> Arrived<'a, W> {
                     return Ok(Some(value.clone()));
                 }
                 if cell.indexed() {
-                    let Need::Value(index) = &cell.inputs()[0] else { unreachable!() };
-                    let Input::Value(file) = &args[1] else { unreachable!() };
+                    let Need::Value(index) = &cell.inputs()[0] else {
+                        unreachable!()
+                    };
+                    let Input::Value(file) = &args[1] else {
+                        unreachable!()
+                    };
                     self.hold(file.downcast_ref::<Arc<Plan>>().expect("index file"));
                     let scope = owner.find(index).map_or(owner, |(scope, _)| scope);
                     for need in &needs {
@@ -489,7 +509,9 @@ fn selected_children<'a>(
         if !rows.overlaps_range(start..end) {
             let next = rows.first_at_or_after(end)?;
             i += ends[i..].partition_point(|&e| base + e <= next);
-            if i == ends.len() { return None }
+            if i == ends.len() {
+                return None;
+            }
             start = base + ends[i - 1];
         }
         let child = (i, start);
@@ -566,7 +588,8 @@ pub(crate) fn page_inputs<W>(
                 let local = if row_ends[i] - start == 1 {
                     RowSet::from_range(0..1)
                 } else {
-                    rows.intersect(&RowSet::from_range(start..row_ends[i])).shifted_back(start)
+                    rows.intersect(&RowSet::from_range(start..row_ends[i]))
+                        .shifted_back(start)
                 };
                 let child = page_inputs(&plan.get(i)?, &local, scope, spans, shared, cells)?;
                 parts.push((i, child));
@@ -635,11 +658,21 @@ fn sparse_children_match_a_linear_walk() {
     let base = 3;
     for bits in 0..1_u64 << 13 {
         let selected: Vec<_> = (0..13).filter(|i| bits & (1 << i) != 0).collect();
-        let expected: Vec<_> = ends.iter().enumerate().filter_map(|(i, &end)| {
-            let start = base + if i == 0 { 0 } else { ends[i - 1] };
-            selected.iter().any(|row| (start..base + end).contains(row)).then_some((i, start))
-        }).collect();
+        let expected: Vec<_> = ends
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &end)| {
+                let start = base + if i == 0 { 0 } else { ends[i - 1] };
+                selected
+                    .iter()
+                    .any(|row| (start..base + end).contains(row))
+                    .then_some((i, start))
+            })
+            .collect();
         let rows = RowSet::from_indices(selected).unwrap();
-        assert_eq!(selected_children(&ends, base, &rows).collect::<Vec<_>>(), expected);
+        assert_eq!(
+            selected_children(&ends, base, &rows).collect::<Vec<_>>(),
+            expected
+        );
     }
 }

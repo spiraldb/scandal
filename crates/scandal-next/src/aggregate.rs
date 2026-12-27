@@ -21,7 +21,10 @@ pub(crate) fn uses_stats(req: &AggRequest) -> bool {
             || func.is::<Max>()
             || func.is::<TotalOrderFloatExtremum>()
             || func.is::<IntegerSum>()
-            || ((func.is::<Sum>() || func.is::<SumV2>() || func.is::<scandal::plan::NullableSum>()) && !req.is_floating_sum()))
+            || ((func.is::<Sum>()
+                || func.is::<SumV2>()
+                || func.is::<scandal::plan::NullableSum>())
+                && !req.is_floating_sum()))
 }
 
 impl Zone {

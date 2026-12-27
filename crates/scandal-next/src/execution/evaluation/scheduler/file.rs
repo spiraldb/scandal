@@ -13,10 +13,10 @@ mod reduce;
 
 #[path = "evidence.rs"]
 mod evidence;
-#[path = "price.rs"]
-mod price;
 #[path = "finish.rs"]
 mod finish;
+#[path = "price.rs"]
+mod price;
 pub(super) use evidence::Inputs;
 
 #[path = "order.rs"]
@@ -279,7 +279,7 @@ impl Scheduler {
                 Table {
                     left: AtomicUsize::new(
                         strips.partition_point(|s| s.start < range.end)
-                            - strips.partition_point(|s| s.end <= range.start)
+                            - strips.partition_point(|s| s.end <= range.start),
                     ),
                     range,
                     col: i,
@@ -331,7 +331,12 @@ impl Scheduler {
             strips,
             proofs,
             selected: selected_rows,
-            domains: program.query.conditions.iter().map(|_| OnceLock::new()).collect(),
+            domains: program
+                .query
+                .conditions
+                .iter()
+                .map(|_| OnceLock::new())
+                .collect(),
             conditions: program.query.conditions.iter().count(),
             scope,
         });
@@ -745,7 +750,8 @@ impl File {
                         }
                         hits => hits?,
                     };
-                    let before = std::mem::replace(&mut state.lock().2[id.0 as usize].generation, version);
+                    let before =
+                        std::mem::replace(&mut state.lock().2[id.0 as usize].generation, version);
                     if c.is_advice()
                         && version > before
                         && hits.is_empty()

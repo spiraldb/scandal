@@ -42,11 +42,11 @@ pub(crate) mod partitions;
 pub(crate) mod prefix;
 pub mod probe;
 pub mod project;
-pub mod unnest;
 #[cfg(any(feature = "probe", feature = "merge"))]
 pub mod row_key;
 pub mod row_set;
 mod sorted_array;
+pub mod unnest;
 pub use sorted_array::{ParsedProbeKeys, ProbeAccess, ProbeBounds, SegmentProbe};
 pub(crate) mod split_advice;
 pub(crate) mod zone_set;

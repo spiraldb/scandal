@@ -21,11 +21,12 @@ pub(crate) fn apply(
 }
 
 pub(crate) fn apply_with(
-    rows: &ArrayRef, expr: &Expr, ctx: &mut ExecutionCtx,
+    rows: &ArrayRef,
+    expr: &Expr,
+    ctx: &mut ExecutionCtx,
     values: &mut dyn FnMut(&ArrayRef, &mut ExecutionCtx) -> VortexResult<Evaluated>,
 ) -> VortexResult<ArrayRef> {
-    let whole =
-        apply_bound_rebound(rows.clone(), expr).and_then(|a| execute_with(a, ctx, values));
+    let whole = apply_bound_rebound(rows.clone(), expr).and_then(|a| execute_with(a, ctx, values));
     if whole.is_ok() || !(expr.contains::<Boolean>()? || expr.contains::<CaseWhen>()?) {
         return whole;
     }

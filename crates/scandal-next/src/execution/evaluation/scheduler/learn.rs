@@ -47,7 +47,10 @@ impl History {
                 // Keep consecutive profitable samples. At a break-even
                 // above 3/4 one hit alone cannot justify regular use.
                 if self.misses > 0. || self.failed > 0 {
-                    *self = Self { version: self.version, ..Default::default() };
+                    *self = Self {
+                        version: self.version,
+                        ..Default::default()
+                    };
                 }
             } else {
                 self.failed += 1;
@@ -97,8 +100,13 @@ pub(super) struct Learn(ArcSwapOption<History>);
 
 impl Learn {
     fn at(old: &Option<Arc<History>>, version: u64) -> History {
-        old.as_deref().filter(|h| h.version == version).copied()
-            .unwrap_or(History { version, ..Default::default() })
+        old.as_deref()
+            .filter(|h| h.version == version)
+            .copied()
+            .unwrap_or(History {
+                version,
+                ..Default::default()
+            })
     }
     pub fn get(&self, version: u64) -> History {
         Self::at(&self.0.load(), version)
@@ -108,9 +116,13 @@ impl Learn {
     fn update(&self, version: u64, mut change: impl FnMut(&mut History) -> Option<bool>) -> bool {
         loop {
             let old = self.0.load();
-            if old.as_ref().is_some_and(|h| h.version > version) { return false }
+            if old.as_ref().is_some_and(|h| h.version > version) {
+                return false;
+            }
             let mut h = Self::at(&old, version);
-            let Some(result) = change(&mut h) else { return false };
+            let Some(result) = change(&mut h) else {
+                return false;
+            };
             let previous = self.0.compare_and_swap(&old, Some(Arc::new(h)));
             if previous.as_ref().map(Arc::as_ptr) == old.as_ref().map(Arc::as_ptr) {
                 return result;
@@ -142,7 +154,15 @@ mod tests {
     use super::*;
 
     fn purchase() -> Purchase {
-        Purchase { id: ConditionId(0), version: 0, weight: 1., cost: 1., gain: 3., retry: false, miss: 0. }
+        Purchase {
+            id: ConditionId(0),
+            version: 0,
+            weight: 1.,
+            cost: 1.,
+            gain: 3.,
+            retry: false,
+            miss: 0.,
+        }
     }
 
     #[test]
@@ -155,10 +175,14 @@ mod tests {
         assert_eq!(s.get(0).cpu, 2300.);
         b.retry = true;
         for k in 0..10 {
-            for _ in 0..2*k { assert!(!s.decline(b)); }
+            for _ in 0..2 * k {
+                assert!(!s.decline(b));
+            }
             assert!(s.decline(b));
             let pending = s.0.load_full().unwrap();
-            for _ in 0..127 { assert!(!s.decline(b)); }
+            for _ in 0..127 {
+                assert!(!s.decline(b));
+            }
             assert!(Arc::ptr_eq(&pending, &s.0.load_full().unwrap()));
             let hit = f64::from(k == 9);
             s.observe(b, hit, hit, 1000);
@@ -172,7 +196,9 @@ mod tests {
         let s = Learn::default();
         let mut b = purchase();
         b.gain = 1.25;
-        for _ in 0..3 { assert!(!s.decline(b)) }
+        for _ in 0..3 {
+            assert!(!s.decline(b))
+        }
         assert!(s.decline(b));
         assert!(!s.decline(b));
         s.withdraw(b);
@@ -186,7 +212,11 @@ mod tests {
 
     #[test]
     fn partial_hits_below_break_even_back_off_and_reverse() {
-        let mut b = Purchase { cost: 3., gain: 10., ..purchase() };
+        let mut b = Purchase {
+            cost: 3.,
+            gain: 10.,
+            ..purchase()
+        };
         let mut h = History::default();
         h.sample(b, 0.01, 0.01, 0);
         assert_eq!(h.p(), 0.255);
@@ -199,8 +229,12 @@ mod tests {
         assert_eq!(h.failed, 31);
         b.retry = false;
         let mut h = History::default();
-        for _ in 0..500 { h.sample(b, 1., 1., 0); }
-        for _ in 0..4 { h.sample(b, 0.01, 0.01, 0); }
+        for _ in 0..500 {
+            h.sample(b, 1., 1., 0);
+        }
+        for _ in 0..4 {
+            h.sample(b, 0.01, 0.01, 0);
+        }
         assert!(h.p() < 0.30);
     }
 
@@ -212,8 +246,12 @@ mod tests {
         h.sample(b, 1., 1., 0);
         assert!((0.5..0.501).contains(&h.p()));
         b.weight = 1.;
-        for _ in 0..500 { h.sample(b, 1., 1., 0); }
-        for _ in 0..3 { h.sample(b, 0., 0., 0); }
+        for _ in 0..500 {
+            h.sample(b, 1., 1., 0);
+        }
+        for _ in 0..3 {
+            h.sample(b, 0., 0., 0);
+        }
         assert_eq!(h.p(), 0.125);
     }
 }

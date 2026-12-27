@@ -151,9 +151,15 @@ impl Table {
     }
 
     pub fn positions(&mut self, part: i32, target: Option<usize>, rows: &[(usize, u64)]) -> usize {
-        self.position_groups(part,target,rows,7)
+        self.position_groups(part, target, rows, 7)
     }
-    pub fn position_groups(&mut self, part:i32,target:Option<usize>,rows:&[(usize,u64)], group:usize)->usize {
+    pub fn position_groups(
+        &mut self,
+        part: i32,
+        target: Option<usize>,
+        rows: &[(usize, u64)],
+        group: usize,
+    ) -> usize {
         let names = StringArray::from_iter_values(rows.iter().map(|r| r.0.to_string()));
         let pos = Int64Array::from_iter_values(rows.iter().map(|r| r.1 as i64));
         let bytes = parquet(

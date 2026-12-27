@@ -48,7 +48,11 @@ impl<B, T> Slot<B, Resume<T>> {
             if user.from < end {
                 live = true
             } else if let Some(cancel) = user.action.take() {
-                cancelled.push(Resume { action: Some(cancel), waiting: None, from: 0 })
+                cancelled.push(Resume {
+                    action: Some(cancel),
+                    waiting: None,
+                    from: 0,
+                })
             }
         }
         if !live && !flying {

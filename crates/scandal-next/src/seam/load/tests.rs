@@ -168,7 +168,10 @@ fn more_can_use_another_revision_but_cannot_read_an_unknown_source() -> VortexRe
     });
     let session = new_scan_session();
     let read = |s: Span| Ok(ByteBuffer::from(vec![s.object as u8]));
-    assert_eq!(*Load::new(&root, &session, &files).run(read, || unreachable!())?, (0, 1));
+    assert_eq!(
+        *Load::new(&root, &session, &files).run(read, || unreachable!())?,
+        (0, 1)
+    );
     let error = Load::new(&root, &session, &files[..1])
         .run(read, || unreachable!())
         .unwrap_err()
@@ -203,7 +206,10 @@ fn bind_pays_for_joined_bytes_through_the_last_view() -> VortexResult<()> {
     assert_eq!(bank.debt(), 4);
     drop(read);
     assert_eq!(bank.drawn(), 0);
-    let view = load.run(|s| Ok(ByteBuffer::zeroed(s.len as usize)), || unreachable!())?;
+    let view = load.run(
+        |s| Ok(ByteBuffer::zeroed(s.len as usize)),
+        || unreachable!(),
+    )?;
     assert_eq!((view.len(), bank.drawn()), (3, 5));
     drop(view);
     assert_eq!(bank.drawn(), 0);
@@ -238,7 +244,9 @@ fn a_synchronous_bind_waits_for_the_other_borrower() -> VortexResult<()> {
 
 #[test]
 fn only_cache_admission_transfers_the_footer_charge() -> VortexResult<()> {
-    let root = Cell::read(part(0, 0, 10), |bytes| Ok(Step::Ready(bytes.slice_unaligned(2..3), 0)));
+    let root = Cell::read(part(0, 0, 10), |bytes| {
+        Ok(Step::Ready(bytes.slice_unaligned(2..3), 0))
+    });
     for accepted in [true, false] {
         let bank = Memory::new(8);
         let mut resident = None;

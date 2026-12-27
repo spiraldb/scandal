@@ -10,18 +10,21 @@ use crate::plan::{Plan, Shape, Span};
 use crate::reads::{Driver, Reads};
 use crate::scan::Config;
 pub use crate::scan::Read;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use block::{Block, Hit};
 use crossbeam_queue::SegQueue;
-pub use output::Delivery;
 use output::Batch;
+pub use output::Delivery;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use scandal_next_core::work::Charge;
 use std::collections::VecDeque;
-use std::sync::{Arc, Weak, atomic::{AtomicBool, AtomicU64, Ordering::*}};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering::*},
+};
 use std::task::Poll;
-use vortex_array::{dtype::DType, ExecutionCtx};
+use vortex_array::{ExecutionCtx, dtype::DType};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_ensure};
 
@@ -87,39 +90,78 @@ impl Gather {
         let (memory, link) = config.resources();
         let workers = config.workers.max(1);
         let notify = match config.ring {
-            Some(ring) => Arc::new(move || { for seat in 0..workers { ring(seat) } }) as Arc<dyn Fn()+Send+Sync>,
+            Some(ring) => Arc::new(move || {
+                for seat in 0..workers {
+                    ring(seat)
+                }
+            }) as Arc<dyn Fn() + Send + Sync>,
             None => config.notify,
         };
-        vortex_ensure!(!columns.is_empty() && plan.dtype().is_struct(), "expected projected fields");
+        vortex_ensure!(
+            !columns.is_empty() && plan.dtype().is_struct(),
+            "expected projected fields"
+        );
         let fields = plan.dtype().as_struct_fields();
-        vortex_ensure!(columns.iter().all(|&i| i < fields.names().len()), "unknown field");
+        vortex_ensure!(
+            columns.iter().all(|&i| i < fields.names().len()),
+            "unknown field"
+        );
         let mut scope = Scope::default();
         scope.resident = config.resident;
-        scope.names.add(config.objects.into_iter().enumerate().map(|(i, o)| (i as u32, o)));
+        scope.names.add(
+            config
+                .objects
+                .into_iter()
+                .enumerate()
+                .map(|(i, o)| (i as u32, o)),
+        );
         scope.list(plan.objects());
         scope.hold(plan.held().to_vec());
         Ok(Arc::new_cyclic(|weak: &Weak<Self>| {
             let weak = weak.clone();
             let wake = Arc::new(move || {
                 if let Some(g) = weak.upgrade() {
-                    g.guarded(|| { g.retry(); g.changed(); (g.notify)(); });
+                    g.guarded(|| {
+                        g.retry();
+                        g.changed();
+                        (g.notify)();
+                    });
                 }
             });
             let io = Reads::new(memory, wake, link, config.reader, Arc::default());
             scope.resident = Some(io.loans(scope.names.clone(), scope.resident.take()));
             Self {
-                plan, columns, active: false.into(), head: Default::default(),
-                recent: Default::default(), incoming: Default::default(), scope: Arc::new(scope),
+                plan,
+                columns,
+                active: false.into(),
+                head: Default::default(),
+                recent: Default::default(),
+                incoming: Default::default(),
+                scope: Arc::new(scope),
                 ctx: ExecutionCtx::new(config.session),
                 io,
-                depth: config.reads.max(1), workers: config.workers.max(1), expansion: 0.into(),
-                notify, batch_rows: config.batch_rows.max(1),
+                depth: config.reads.max(1),
+                workers: config.workers.max(1),
+                expansion: 0.into(),
+                notify,
+                batch_rows: config.batch_rows.max(1),
                 order: Default::default(),
-                ready: Default::default(), parked: Default::default(), epoch: 0.into(), cached: 0.into(),
+                ready: Default::default(),
+                parked: Default::default(),
+                epoch: 0.into(),
+                cached: 0.into(),
                 ended: false.into(),
                 failure: Default::default(),
-                future: Default::default(), prefix: 0.into(), waves: 0.into(), covered: 0.into(), output_bytes: 0.into(), delivered: 0.into(),
-                decoded: 0.into(), packed: 0.into(), inputs: 0.into(), records: 0.into(),
+                future: Default::default(),
+                prefix: 0.into(),
+                waves: 0.into(),
+                covered: 0.into(),
+                output_bytes: 0.into(),
+                delivered: 0.into(),
+                decoded: 0.into(),
+                packed: 0.into(),
+                inputs: 0.into(),
+                records: 0.into(),
             }
         }))
     }
@@ -131,21 +173,33 @@ impl Gather {
     }
 
     fn enqueue(&self, id: u64, positions: Arc<[u64]>) -> VortexResult<()> {
-        vortex_ensure!(positions.iter().all(|&r| r < self.plan.rows()), "position outside file");
-        vortex_ensure!(positions.len() <= self.batch_rows.min(u32::MAX as usize), "batch too large");
+        vortex_ensure!(
+            positions.iter().all(|&r| r < self.plan.rows()),
+            "position outside file"
+        );
+        vortex_ensure!(
+            positions.len() <= self.batch_rows.min(u32::MAX as usize),
+            "batch too large"
+        );
         let batch = Arc::new(Batch::new(id, positions, self));
         let mut order = self.order.lock();
-        if let Some(e) = self.failure.get().cloned() { return Err(e) }
+        if let Some(e) = self.failure.get().cloned() {
+            return Err(e);
+        }
         vortex_ensure!(!self.ended.load(Acquire), "input closed");
         vortex_ensure!(!order.iter().any(|b| b.id == id), "duplicate batch id");
-        if order.is_empty() { self.head.store(Arc::as_ptr(&batch).cast_mut(), Release); }
+        if order.is_empty() {
+            self.head.store(Arc::as_ptr(&batch).cast_mut(), Release);
+        }
         order.push_back(batch);
         drop(order);
         (self.notify)();
         Ok(())
     }
 
-    pub fn end(&self) { self.guarded(|| self.close()); }
+    pub fn end(&self) {
+        self.guarded(|| self.close());
+    }
 
     fn close(&self) {
         // Serialize the end of input against the last announcement.
@@ -155,19 +209,28 @@ impl Gather {
         (self.notify)();
     }
 
-    pub fn cancel(&self, id: u64) { self.guarded(|| self.remove(id)); }
+    pub fn cancel(&self, id: u64) {
+        self.guarded(|| self.remove(id));
+    }
 
     fn remove(&self, id: u64) {
         let mut q = self.order.lock();
         if let Some(i) = q.iter().position(|b| b.id == id) {
             let batch = q.remove(i).unwrap();
-            if i == 0 { self.advance(&q); }
+            if i == 0 {
+                self.advance(&q);
+            }
             drop(q);
             batch.cancelled.store(true, Release);
             let blocks = std::mem::take(&mut *batch.blocks.lock());
-            for block in blocks { block.withdraw(Arc::as_ptr(&batch)) }
+            for block in blocks {
+                block.withdraw(Arc::as_ptr(&batch))
+            }
             drop(batch);
-            if i == 0 { self.io.memory.handoff(&self.io.wake); self.retry(); }
+            if i == 0 {
+                self.io.memory.handoff(&self.io.wake);
+                self.retry();
+            }
             self.io.blocked.store(false, Release);
             self.changed();
             (self.notify)();
@@ -175,14 +238,23 @@ impl Gather {
     }
 
     fn advance(&self, q: &VecDeque<Arc<Batch>>) {
-        self.head.store(q.front().map_or(std::ptr::null_mut(), |b| Arc::as_ptr(b).cast_mut()), Release);
-        self.active.store(q.front().is_some_and(|b| b.admitted.load(Acquire)), Release);
+        self.head.store(
+            q.front()
+                .map_or(std::ptr::null_mut(), |b| Arc::as_ptr(b).cast_mut()),
+            Release,
+        );
+        self.active
+            .store(q.front().is_some_and(|b| b.admitted.load(Acquire)), Release);
     }
 
     fn admit(self: &Arc<Self>) -> VortexResult<bool> {
         let q = self.order.lock();
-        let Some(head) = q.front() else { return Ok(false) };
-        if head.admitted.load(Acquire) { return Ok(false) }
+        let Some(head) = q.front() else {
+            return Ok(false);
+        };
+        if head.admitted.load(Acquire) {
+            return Ok(false);
+        }
         let mut users = vec![];
         let mut groups = FxHashMap::<usize, Vec<Hit>>::default();
         let fields = self.plan.dtype().as_struct_fields();
@@ -190,7 +262,10 @@ impl Gather {
         // output (including duplicates) separately from packed sources.
         let done = self.delivered.load(Relaxed) as usize;
         let width = if done == 0 {
-            self.columns.iter().filter_map(|&i| fields.field_by_index(i)?.element_size()).sum()
+            self.columns
+                .iter()
+                .filter_map(|&i| fields.field_by_index(i)?.element_size())
+                .sum()
         } else {
             (self.output_bytes.load(Relaxed) as usize).div_ceil(done)
         };
@@ -207,15 +282,22 @@ impl Gather {
         let wire = issued[1].load(Relaxed) as usize;
         let setup = (issued[0].load(Relaxed) as usize)
             .saturating_mul(self.io.link.scatter_gap(self.depth) as usize);
-        let excess = (self.decoded() as usize).saturating_sub(packed)
-            .saturating_add(wire.saturating_sub(packed)).saturating_add(setup) / waves;
+        let excess = (self.decoded() as usize)
+            .saturating_sub(packed)
+            .saturating_add(wire.saturating_sub(packed))
+            .saturating_add(setup)
+            / waves;
         let covered = self.covered.load(Relaxed) as usize / waves;
-        let file = (self.plan.rows() as usize).saturating_mul(self.columns.len()).max(1);
+        let file = (self.plan.rows() as usize)
+            .saturating_mul(self.columns.len())
+            .max(1);
         let shared = excess.saturating_mul(covered.min(file)) / file;
         // Indices and packed sources coexist with the output. Input
         // slots for shared pages are a cost per pass, not per row.
         let slots = inputs.saturating_mul(block::PER_INPUT) / waves;
-        let estimate = marks + values + self.columns.len() * size_of::<Hit>()
+        let estimate = marks
+            + values
+            + self.columns.len() * size_of::<Hit>()
             + (self.records.load(Relaxed) as usize).div_ceil(done.max(1));
         let backlog = q.iter().map(|b| b.positions.len()).sum::<usize>();
         let capacity = self.io.memory.capacity().max(1);
@@ -223,31 +305,47 @@ impl Gather {
         // Stop extending the lead when the first delivery would have
         // to wait for more bytes than the prefix saves.
         let extra = (shared / values.max(1)).min(backlog.saturating_mul(shared) / capacity);
-        let mut lead = head.positions.len().saturating_add(self.depth.max((self.prefix.load(Relaxed) as usize).saturating_add(extra)));
+        let mut lead = head.positions.len().saturating_add(
+            self.depth
+                .max((self.prefix.load(Relaxed) as usize).saturating_add(extra)),
+        );
         // Prefer sharing a decode among known subscribers to holding
         // reproducible bytes for an unannounced one.
         let mut rows = 0;
         for batch in q.iter() {
-            if batch.positions.len() > lead - rows { break }
+            if batch.positions.len() > lead - rows {
+                break;
+            }
             rows += batch.positions.len();
         }
         drop(q);
         self.make_room(rows.saturating_mul(estimate));
         let q = self.order.lock();
-        if q.front().is_none_or(|b| b.admitted.load(Acquire)) { return Ok(false) }
-        let mut working = self.io.memory.available().saturating_sub(self.headroom()).saturating_sub(slots);
+        if q.front().is_none_or(|b| b.admitted.load(Acquire)) {
+            return Ok(false);
+        }
+        let mut working = self
+            .io
+            .memory
+            .available()
+            .saturating_sub(self.headroom())
+            .saturating_sub(slots);
         for batch in q.iter() {
             // Reserve indices now. Allow space for both the source and
             // compacted result without billing the read before its pull.
             let rows = batch.positions.len();
             let estimate = rows * estimate;
-            if !users.is_empty() && (rows > lead || estimate > working) { break }
+            if !users.is_empty() && (rows > lead || estimate > working) {
+                break;
+            }
             lead = lead.saturating_sub(rows);
             working = working.saturating_sub(estimate);
             let cost = rows * (marks + size_of::<Hit>()) + batch.unfunded;
             let mut credit = self.io.memory.empty();
             if !credit.extend(cost) {
-                if !users.is_empty() { break }
+                if !users.is_empty() {
+                    break;
+                }
                 credit = match self.io.memory.take(cost, true, &self.io.wake) {
                     Ok(credit) => credit,
                     Err(waiter) => {
@@ -264,15 +362,27 @@ impl Gather {
         if !users.is_empty() {
             self.active.store(true, Release);
             self.waves.fetch_add(1, Relaxed);
-            self.prefix.store(q.iter().take(users.len()).map(|b| b.positions.len() as u64).sum(), Relaxed);
-            self.future.store(Arc::new(q.iter().skip(users.len()).map(Arc::downgrade).collect()));
+            self.prefix.store(
+                q.iter()
+                    .take(users.len())
+                    .map(|b| b.positions.len() as u64)
+                    .sum(),
+                Relaxed,
+            );
+            self.future.store(Arc::new(
+                q.iter().skip(users.len()).map(Arc::downgrade).collect(),
+            ));
         }
         drop(q);
-        if users.is_empty() { return Ok(false) }
+        if users.is_empty() {
+            return Ok(false);
+        }
         self.index_recent(&users);
         let users: Arc<[_]> = users.into();
         for (i, user) in users.iter().enumerate() {
-            let Some(batch) = user.upgrade() else { continue };
+            let Some(batch) = user.upgrade() else {
+                continue;
+            };
             if batch.positions.is_empty() {
                 batch.publish(self)?;
             }
@@ -282,7 +392,9 @@ impl Gather {
                     _ => (0, row),
                 };
                 groups.entry(group).or_default().push(Hit {
-                    batch: i as u32, ordinal: j as u32, lane,
+                    batch: i as u32,
+                    ordinal: j as u32,
+                    lane,
                 });
             }
         }
@@ -301,7 +413,9 @@ impl Gather {
     fn fail(&self, e: VortexError) -> VortexError {
         let abandoned = {
             let mut q = self.order.lock();
-            if let Some(old) = self.failure.get() { return old.clone() }
+            if let Some(old) = self.failure.get() {
+                return old.clone();
+            }
             let _ = self.failure.set(e.clone());
             self.ended.store(true, Release);
             std::mem::take(&mut *q)
@@ -313,9 +427,11 @@ impl Gather {
         e
     }
 
-    pub fn abort(&self, error: VortexError) { self.guarded(|| self.fail(error)); }
+    pub fn abort(&self, error: VortexError) {
+        self.guarded(|| self.fail(error));
+    }
 
-    fn guard<T>(&self, f: impl FnOnce()->VortexResult<T>) -> VortexResult<T> {
+    fn guard<T>(&self, f: impl FnOnce() -> VortexResult<T>) -> VortexResult<T> {
         catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
             let e = VortexError::external("panic in gather host call");
             let _ = catch_unwind(AssertUnwindSafe(|| self.fail(e.clone())));
@@ -323,7 +439,7 @@ impl Gather {
         })
     }
 
-    pub(crate) fn guarded<T>(&self, f: impl FnOnce()->T) -> Option<T> {
+    pub(crate) fn guarded<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
         self.guard(|| Ok(f())).ok()
     }
 
@@ -332,17 +448,23 @@ impl Gather {
     }
 
     fn step(self: &Arc<Self>) -> VortexResult<bool> {
-        if let Some(e) = self.failure.get().cloned() { return Err(e) }
+        if let Some(e) = self.failure.get().cloned() {
+            return Err(e);
+        }
         let result = loop {
             match self.ready.pop() {
                 None if self.active.load(Acquire) => break Ok(false),
                 None => break self.admit(),
-                Some(Ready::Batch(w)) => if let Some(batch) = w.upgrade() {
-                    break batch.publish(self).map(|()| true)
-                },
-                Some(Ready::Block(w)) => if let Some(block) = w.upgrade() {
-                    break block.run(self).map(|()| true)
-                },
+                Some(Ready::Batch(w)) => {
+                    if let Some(batch) = w.upgrade() {
+                        break batch.publish(self).map(|()| true);
+                    }
+                }
+                Some(Ready::Block(w)) => {
+                    if let Some(block) = w.upgrade() {
+                        break block.run(self).map(|()| true);
+                    }
+                }
             }
         };
         let result = result.map_err(|e| self.fail(e))?;
@@ -355,7 +477,9 @@ impl Gather {
     }
 
     fn deliver(&self) -> VortexResult<Poll<Option<Delivery>>> {
-        if let Some(e) = self.failure.get().cloned() { return Err(e) }
+        if let Some(e) = self.failure.get().cloned() {
+            return Err(e);
+        }
         let mut q = self.order.lock();
         let Some(head) = q.front() else {
             if self.ended.load(Acquire) {
@@ -365,9 +489,13 @@ impl Gather {
             }
             return Ok(Poll::Pending);
         };
-        let Some(result) = head.output.lock().take() else { return Ok(Poll::Pending) };
-        self.output_bytes.fetch_add(result.array.nbytes() as u64, Relaxed);
-        self.delivered.fetch_add(head.positions.len() as u64, Relaxed);
+        let Some(result) = head.output.lock().take() else {
+            return Ok(Poll::Pending);
+        };
+        self.output_bytes
+            .fetch_add(result.array.nbytes() as u64, Relaxed);
+        self.delivered
+            .fetch_add(head.positions.len() as u64, Relaxed);
         let retired = q.pop_front();
         self.advance(&q);
         drop(q);
@@ -386,7 +514,9 @@ impl Gather {
     fn retry(&self) {
         self.epoch.fetch_add(1, AcqRel);
         self.io.blocked.store(false, Release);
-        while let Some(job) = self.parked.pop() { self.ready.push(job) }
+        while let Some(job) = self.parked.pop() {
+            self.ready.push(job)
+        }
     }
 
     fn park(&self, job: Ready, epoch: u64) {
@@ -399,7 +529,9 @@ impl Gather {
 
     fn keep(&self, bytes: &ByteBuffer, next: usize, rows: Option<std::ops::Range<u64>>) {
         let mut credit = self.io.memory.empty();
-        if !credit.extend(size_of::<(Paid, usize)>()) { return }
+        if !credit.extend(size_of::<(Paid, usize)>()) {
+            return;
+        }
         self.cached.fetch_add(bytes.len() as u64, Relaxed);
         let paid = Arc::new((bytes.clone(), credit, rows));
         self.incoming.push((next, paid));
@@ -411,23 +543,33 @@ impl Gather {
 
     // Weak entries never extend a reservation after eviction.
     fn collect_recent(&self, recent: &mut Recent) {
-        if self.incoming.is_empty() { return }
-        while let Some(entry) = self.incoming.pop() { recent.push(entry) }
+        if self.incoming.is_empty() {
+            return;
+        }
+        while let Some(entry) = self.incoming.pop() {
+            recent.push(entry)
+        }
         recent.sort_unstable_by_key(|e| e.0);
     }
 
     fn index_recent(&self, users: &[Weak<Batch>]) {
-        if !self.ended.load(Acquire) || self.cached.load(Acquire) == 0 { return }
+        if !self.ended.load(Acquire) || self.cached.load(Acquire) == 0 {
+            return;
+        }
         let future = self.future.load();
-        let positions = users.iter().chain(future.iter())
-            .filter_map(|b| Some(b.upgrade()?.positions.clone())).collect::<Vec<_>>();
+        let positions = users
+            .iter()
+            .chain(future.iter())
+            .filter_map(|b| Some(b.upgrade()?.positions.clone()))
+            .collect::<Vec<_>>();
         let mut recent = self.recent.lock();
         self.collect_recent(&mut recent);
         let mut old = std::mem::take(&mut *recent);
         for (rank, entry) in &mut old {
             if let Some(rows) = &entry.2 {
-                let Some(next) = positions.iter().position(|p|
-                    p.iter().any(|r| rows.contains(r)))
+                let Some(next) = positions
+                    .iter()
+                    .position(|p| p.iter().any(|r| rows.contains(r)))
                 else {
                     self.forget(&entry);
                     continue;
@@ -447,7 +589,9 @@ impl Gather {
             self.collect_recent(&mut recent);
             std::mem::take(&mut *recent)
         };
-        for (_, entry) in old { self.forget(&entry); }
+        for (_, entry) in old {
+            self.forget(&entry);
+        }
     }
 
     fn make_room(&self, need: usize) {
@@ -455,7 +599,9 @@ impl Gather {
             let old = {
                 let mut recent = self.recent.lock();
                 self.collect_recent(&mut recent);
-                let Some((_, entry)) = recent.pop() else { break };
+                let Some((_, entry)) = recent.pop() else {
+                    break;
+                };
                 self.forget(&entry);
                 entry
             };
@@ -467,14 +613,22 @@ impl Gather {
     // Others wait for promotion. A competing borrower wakes the head.
     fn storage(&self, bytes: usize, job: &Ready) -> Option<Charge> {
         let mut credit = self.io.memory.empty();
-        if credit.extend(bytes) { return Some(credit) }
+        if credit.extend(bytes) {
+            return Some(credit);
+        }
         let q = self.order.lock();
         let head = q.front()?;
         let needed = match job {
             Ready::Batch(b) => b.ptr_eq(&Arc::downgrade(head)),
-            Ready::Block(w) => head.blocks.lock().iter().any(|b| Arc::as_ptr(b) == w.as_ptr()),
+            Ready::Block(w) => head
+                .blocks
+                .lock()
+                .iter()
+                .any(|b| Arc::as_ptr(b) == w.as_ptr()),
         };
-        if !needed { return None }
+        if !needed {
+            return None;
+        }
         let result = self.io.memory.take(bytes, true, &self.io.wake);
         drop(q);
         result.map_err(|w| w.park()).ok()
@@ -495,7 +649,9 @@ impl Gather {
         }
     }
 
-    pub fn decoded(&self) -> u64 { self.decoded.load(Relaxed) }
+    pub fn decoded(&self) -> u64 {
+        self.decoded.load(Relaxed)
+    }
     pub fn next_read(self: &Arc<Self>, now: u64) -> Option<Read> {
         self.guarded(|| self.pull(now)).flatten()
     }
@@ -507,11 +663,19 @@ impl Gather {
         if pending != 0 {
             let price = self.io.link.scatter_gap(self.depth) as usize;
             let gaps = pending.min(self.depth).saturating_mul(price);
-            self.make_room((self.io.bytes.load(Relaxed) as usize).saturating_add(gaps).saturating_add(self.headroom()).saturating_add(self.io.traffic.flying.load(Relaxed)));
+            self.make_room(
+                (self.io.bytes.load(Relaxed) as usize)
+                    .saturating_add(gaps)
+                    .saturating_add(self.headroom())
+                    .saturating_add(self.io.traffic.flying.load(Relaxed)),
+            );
         }
         Driver::next_read(self, now).map(|f| Read::gather(f, Arc::downgrade(self)))
     }
-    pub fn more_reads(&self) -> usize { self.guarded(|| self.io.ask.arm(|| self.more())).unwrap_or(0) }
+    pub fn more_reads(&self) -> usize {
+        self.guarded(|| self.io.ask.arm(|| self.more()))
+            .unwrap_or(0)
+    }
 }
 
 fn locate(ends: &[u64], row: u64) -> (usize, u64) {
@@ -521,15 +685,23 @@ fn locate(ends: &[u64], row: u64) -> (usize, u64) {
 
 impl Driver for Gather {
     type User = User;
-    fn reads(&self) -> &Reads<User> { &self.io }
+    fn reads(&self) -> &Reads<User> {
+        &self.io
+    }
     fn remember(&self, span: Span, source: &crate::decode::scope::Source, bytes: &ByteBuffer) {
         if !self.ended.load(Acquire) && self.scope.bind(span).source == *source {
             self.keep(bytes, usize::MAX, None)
         }
     }
-    fn landed(user: User) { Block::landed(user) }
-    fn scattered(&self) -> bool { true }
-    fn pack_ranges(&self) -> bool { self.ended.load(Acquire) }
+    fn landed(user: User) {
+        Block::landed(user)
+    }
+    fn scattered(&self) -> bool {
+        true
+    }
+    fn pack_ranges(&self) -> bool {
+        self.ended.load(Acquire)
+    }
     fn decode_room(&self) -> usize {
         // A landing may have to hold the selected records and their
         // coalesced source simultaneously.
@@ -537,18 +709,25 @@ impl Driver for Gather {
         self.headroom().saturating_add(useful)
     }
     fn demand(&self) -> usize {
-        if self.failure.get().is_some() { return 0 }
+        if self.failure.get().is_some() {
+            return 0;
+        }
         let flying = self.io.link.flying();
-        let free = self.io.memory.available().saturating_add(self.cached.load(Relaxed) as usize);
+        let free = self
+            .io
+            .memory
+            .available()
+            .saturating_add(self.cached.load(Relaxed) as usize);
         // Drain ready inputs first under pressure. Leave the reads
         // already flying their own size to expand on landing.
-        if free == 0 || (free <= self.decode_room() && !self.ready.is_empty())
-        {
+        if free == 0 || (free <= self.decode_room() && !self.ready.is_empty()) {
             return usize::from(flying == 0 && self.ready.is_empty());
         }
         let queued = self.io.bytes.load(Relaxed) as usize;
         let mean = queued.div_ceil(self.io.count.load(Relaxed).max(1)).max(1);
-        self.depth.saturating_sub(flying).saturating_sub(self.ready.len().saturating_sub(self.workers))
+        self.depth
+            .saturating_sub(flying)
+            .saturating_sub(self.ready.len().saturating_sub(self.workers))
             .min((free / mean).max(usize::from(flying == 0)))
     }
     fn gap_limit(&self) -> impl Fn(&crate::decode::scope::Address) -> u64 {
@@ -565,6 +744,10 @@ impl Driver for Gather {
 }
 
 impl crate::scan::ReadSource for Arc<Gather> {
-    fn more_reads(&self) -> usize { Gather::more_reads(self) }
-    fn next_read(&self, now: u64) -> Option<Read> { Gather::next_read(self, now) }
+    fn more_reads(&self) -> usize {
+        Gather::more_reads(self)
+    }
+    fn next_read(&self, now: u64) -> Option<Read> {
+        Gather::next_read(self, now)
+    }
 }

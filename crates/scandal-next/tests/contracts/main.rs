@@ -172,13 +172,20 @@ fn file_bloom_can_exclude_all_groups_before_describing_them() {
     .unwrap()
     .with_membership(SevenAbsent);
     let bloom = Cell::ready(table);
-    let plan = Plan::groups(schema, [10, 30].into(), |_| panic!("visited an excluded group"))
-        .unwrap()
-        .with_evidence(Evidence::Membership(Arc::new(move |path| {
-            (path == [FieldOrdinal(1)]).then(|| bloom.clone())
-        })));
+    let plan = Plan::groups(schema, [10, 30].into(), |_| {
+        panic!("visited an excluded group")
+    })
+    .unwrap()
+    .with_evidence(Evidence::Membership(Arc::new(move |path| {
+        (path == [FieldOrdinal(1)]).then(|| bloom.clone())
+    })));
     let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
-    let filter = compare_with_mode(CompareOperator::Eq, CompareMode::TOTAL_ORDER, col("b"), lit(7i64));
+    let filter = compare_with_mode(
+        CompareOperator::Eq,
+        CompareMode::TOTAL_ORDER,
+        col("b"),
+        lit(7i64),
+    );
     let (rows, reads) = run(Arc::new(plan), emit, Some(filter), Wanted::All);
     assert!(rows.is_empty() && reads.is_empty());
 }

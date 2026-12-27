@@ -135,18 +135,34 @@ impl File {
                 }
                 let Some(slot) = page.get() else { continue };
                 let mut value = slot.lock();
-                let Some(PageData { rows: under, array, held, ranks, .. }) = value.as_mut() else {
+                let Some(PageData {
+                    rows: under,
+                    array,
+                    held,
+                    ranks,
+                    ..
+                }) = value.as_mut()
+                else {
                     continue;
                 };
                 let wanted = under.intersect(live);
                 let Some(dense) = crate::decode::prepare::selected(
-                    array, under, &wanted, batch, &mut d.program.ctx.clone(),
-                )? else {
+                    array,
+                    under,
+                    &wanted,
+                    batch,
+                    &mut d.program.ctx.clone(),
+                )?
+                else {
                     continue;
                 };
-                let Some((_, credit)) =
-                    crate::decode::backing::retain::<Resume<Op>>(d.io.memory.empty(), &dense, held, &[], |_| None)
-                else {
+                let Some((_, credit)) = crate::decode::backing::retain::<Resume<Op>>(
+                    d.io.memory.empty(),
+                    &dense,
+                    held,
+                    &[],
+                    |_| None,
+                ) else {
                     continue;
                 };
                 replaced.push((

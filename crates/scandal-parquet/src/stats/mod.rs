@@ -89,7 +89,11 @@ impl ParquetStatsExtractor {
     /// Whether the bounds that `schema`'s file records for a leaf can be trusted, for its order
     /// and for its writer.
     #[must_use]
-    pub fn has_sound_bounds(schema: &ParquetSchemaMap, metadata: &ParquetMetaData, leaf: usize) -> bool {
+    pub fn has_sound_bounds(
+        schema: &ParquetSchemaMap,
+        metadata: &ParquetMetaData,
+        leaf: usize,
+    ) -> bool {
         let column = metadata.file_metadata().schema_descr().column(leaf);
         Self::bounds_sound(metadata, leaf, &column, schema.signed_decimal_bytes)
     }
@@ -252,7 +256,12 @@ impl ParquetStatsExtractor {
             return Ok(None);
         };
         Self::extract_leaf_row_group_stats(
-            metadata, schema_map.signed_decimal_bytes, leaf, arrow_field, session, groups,
+            metadata,
+            schema_map.signed_decimal_bytes,
+            leaf,
+            arrow_field,
+            session,
+            groups,
         )
     }
 

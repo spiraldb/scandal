@@ -3,7 +3,9 @@
 //! the reducer and raise overflow before publishing a partial.
 
 use vortex_array::aggregate_fn::fns::sum_v2::{SumV2, SumV2Partial};
-use vortex_array::aggregate_fn::{AggregateArgs, AggregateFnId, AggregateFnVTable, NumericalAggregateOpts};
+use vortex_array::aggregate_fn::{
+    AggregateArgs, AggregateFnId, AggregateFnVTable, NumericalAggregateOpts,
+};
 use vortex_array::dtype::{DType, Nullability::NonNullable};
 use vortex_array::scalar::Scalar;
 use vortex_array::{ArrayRef, Columnar, ExecutionCtx};
@@ -48,14 +50,33 @@ impl AggregateFnVTable for NullableSum {
         if scalar.is_null() {
             return self.empty_partial(args);
         }
-        let dtype = SumV2.partial_dtype(args.options, args.dtype)
+        let dtype = SumV2
+            .partial_dtype(args.options, args.dtype)
             .ok_or_else(|| vortex_err!("invalid SUM input"))?;
         let value = scalar.cast(&args.return_dtype.as_nonnullable())?;
-        let state = Scalar::struct_(dtype.clone(), vec![value, Scalar::bool(false, NonNullable), Scalar::bool(false, NonNullable)]);
-        SumV2.partial_from_scalar(AggregateArgs { partial_dtype: &dtype, ..args }, &state)
+        let state = Scalar::struct_(
+            dtype.clone(),
+            vec![
+                value,
+                Scalar::bool(false, NonNullable),
+                Scalar::bool(false, NonNullable),
+            ],
+        );
+        SumV2.partial_from_scalar(
+            AggregateArgs {
+                partial_dtype: &dtype,
+                ..args
+            },
+            &state,
+        )
     }
 
-    fn merge_partials(&self, args: Args<'_>, left: Self::Partial, right: Self::Partial) -> VortexResult<Self::Partial> {
+    fn merge_partials(
+        &self,
+        args: Args<'_>,
+        left: Self::Partial,
+        right: Self::Partial,
+    ) -> VortexResult<Self::Partial> {
         SumV2.merge_partials(args, left, right)
     }
 
@@ -73,7 +94,13 @@ impl AggregateFnVTable for NullableSum {
         SumV2.is_saturated(args, partial)
     }
 
-    fn accumulate(&self, args: Args<'_>, partial: &mut Self::Partial, batch: &Columnar, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    fn accumulate(
+        &self,
+        args: Args<'_>,
+        partial: &mut Self::Partial,
+        batch: &Columnar,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
         SumV2.accumulate(args, partial, batch, ctx)
     }
 

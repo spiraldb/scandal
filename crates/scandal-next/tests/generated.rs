@@ -412,11 +412,16 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
     let emit = if aggregate {
         let requests = vec![
             AggRequest::row_count(),
-            AggRequest::top_field(schema, FieldOrdinal(2), if grouped && seed % 2 == 0 {
-                scandal::plan::NullableSum.bind(Default::default())
-            } else {
-                Sum.bind(Default::default())
-            }).unwrap(),
+            AggRequest::top_field(
+                schema,
+                FieldOrdinal(2),
+                if grouped && seed % 2 == 0 {
+                    scandal::plan::NullableSum.bind(Default::default())
+                } else {
+                    Sum.bind(Default::default())
+                },
+            )
+            .unwrap(),
             AggRequest::top_field(schema, FieldOrdinal(0), Min.bind(Default::default())).unwrap(),
             AggRequest::top_field(schema, FieldOrdinal(0), Max.bind(Default::default())).unwrap(),
         ];

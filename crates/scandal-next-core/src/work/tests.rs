@@ -182,9 +182,7 @@ mod models {
             drop(small);
             let other = bank.clone();
             let waiting = owner.clone();
-            let waiter = thread::spawn(move || {
-                park(other.take(3, false, &waiting))
-            });
+            let waiter = thread::spawn(move || park(other.take(3, false, &waiting)));
             taker.join().unwrap();
             let got = waiter.join().unwrap();
             drop(large);

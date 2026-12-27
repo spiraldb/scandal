@@ -1,7 +1,7 @@
 //! Lists in a page. Pages count rows. The offsets are a column like any other, and the elements are
 //! rows of their own, known once the offsets of the selected rows are.
-use crate::execution::evaluation::Membership;
 use super::*;
+use crate::execution::evaluation::Membership;
 use scandal::compile::apply_bound_rebound;
 use scandal_next_list::{Mapping, boundaries};
 use vortex_array::arrays::bool::BoolArrayExt;

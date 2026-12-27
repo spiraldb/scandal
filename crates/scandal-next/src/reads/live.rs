@@ -18,7 +18,10 @@ struct Allocation {
 impl Drop for Allocation {
     fn drop(&mut self) {
         if let Some(index) = self.index.upgrade() {
-            index.lock().ranges.remove(&(self.key.clone(), std::ptr::from_ref(self).addr()));
+            index
+                .lock()
+                .ranges
+                .remove(&(self.key.clone(), std::ptr::from_ref(self).addr()));
         }
         // Only after unlocking can returning credit wake another pull.
     }
@@ -30,9 +33,13 @@ impl Index {
         last.span.len = u32::MAX;
         let end = key.span.offset + u64::from(key.span.len);
         let start = end.saturating_sub(self.longest);
-        self.ranges.range(..=(last, usize::MAX)).rev()
+        self.ranges
+            .range(..=(last, usize::MAX))
+            .rev()
             .take_while(move |((k, _), _)| k.span.offset >= start && k.source == key.source)
-            .filter_map(move |((k, _), v)| (k.span.offset + u64::from(k.span.len) >= end).then_some(v))
+            .filter_map(move |((k, _), v)| {
+                (k.span.offset + u64::from(k.span.len) >= end).then_some(v)
+            })
     }
 
     pub(super) fn contains(&self, key: &Address) -> bool {
@@ -49,10 +56,18 @@ impl Index {
 
 impl<W> Reads<W> {
     #[cfg(feature = "gather")]
-    pub(crate) fn loans(&self, names: scope::Sources, host: Option<crate::scan::Lend>) -> crate::scan::Lend {
+    pub(crate) fn loans(
+        &self,
+        names: scope::Sources,
+        host: Option<crate::scan::Lend>,
+    ) -> crate::scan::Lend {
         let live = self.live.clone();
         Arc::new(move |span| {
-            let key = Address { span, source: names.source(span.object), record: false };
+            let key = Address {
+                span,
+                source: names.source(span.object),
+                record: false,
+            };
             let loan = live.lock().lend(&key);
             loan.map(|bytes| bytes.0).or_else(|| host.as_ref()?(span))
         })
@@ -67,7 +82,9 @@ impl<W> Reads<W> {
         });
         let mut index = self.live.lock();
         index.longest = index.longest.max(data.len() as u64);
-        index.ranges.insert((key, Arc::as_ptr(&owner).addr()), Arc::downgrade(&owner));
+        index
+            .ranges
+            .insert((key, Arc::as_ptr(&owner).addr()), Arc::downgrade(&owner));
         drop(index);
         Bytes(crate::scan::paid(data, owner))
     }

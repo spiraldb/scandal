@@ -25,15 +25,20 @@ use super::prop_parquet_dremel::read_with_scandal;
 use crate::shredded_pack::tests::scan_parquet_bytes;
 use crate::stats::ParquetColumnZoneSource;
 use crate::{
-    ParquetBloomStore, ParquetSchemaMap, ParquetSession, ParquetStatsExtractor,
-    ParquetZoneSource,
+    ParquetBloomStore, ParquetSchemaMap, ParquetSession, ParquetStatsExtractor, ParquetZoneSource,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn decimal_stats(writer: &str, variable: bool, broken: bool) -> Result<()> {
-    let physical = if variable { "BYTE_ARRAY" } else { "FIXED_LEN_BYTE_ARRAY(9)" };
-    let schema = parse_message_type(&format!("message t {{ OPTIONAL {physical} d (DECIMAL(20,2)); }}"))?;
+    let physical = if variable {
+        "BYTE_ARRAY"
+    } else {
+        "FIXED_LEN_BYTE_ARRAY(9)"
+    };
+    let schema = parse_message_type(&format!(
+        "message t {{ OPTIONAL {physical} d (DECIMAL(20,2)); }}"
+    ))?;
     let props = WriterProperties::builder()
         .set_created_by(writer.into())
         .set_dictionary_enabled(false)
@@ -46,10 +51,14 @@ fn decimal_stats(writer: &str, variable: bool, broken: bool) -> Result<()> {
     let values = [1_i128, 128, 256].map(|v| v.to_be_bytes()[7..].to_vec());
     let levels = Some([1, 1, 1, 0].as_slice());
     if variable {
-        column.typed::<ByteArrayType>().write_batch(&values.map(ByteArray::from), levels, None)?;
+        column
+            .typed::<ByteArrayType>()
+            .write_batch(&values.map(ByteArray::from), levels, None)?;
     } else {
         column.typed::<FixedLenByteArrayType>().write_batch(
-            &values.map(FixedLenByteArray::from), levels, None,
+            &values.map(FixedLenByteArray::from),
+            levels,
+            None,
         )?;
     }
     column.close()?;
@@ -77,10 +86,12 @@ fn decimal_stats(writer: &str, variable: bool, broken: bool) -> Result<()> {
     let session = ParquetSession::new();
     let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &session)?;
     let field = FieldOrdinal(0);
-    let groups = ParquetStatsExtractor::extract_row_group_stats(&metadata, &schema, field, &session)?
-        .ok_or("missing group stats")?;
-    let (_, pages) = ParquetStatsExtractor::extract_page_stats(&metadata, &schema, 0, field, &session)?
-        .ok_or("missing page stats")?;
+    let groups =
+        ParquetStatsExtractor::extract_row_group_stats(&metadata, &schema, field, &session)?
+            .ok_or("missing group stats")?;
+    let (_, pages) =
+        ParquetStatsExtractor::extract_page_stats(&metadata, &schema, 0, field, &session)?
+            .ok_or("missing page stats")?;
     let dtype = schema.vortex_dtype();
     let literal = Scalar::decimal(
         DecimalValue::I128(if broken { 1 } else { 0 }),
@@ -174,8 +185,12 @@ fn pyarrow3_scans() -> Result<()> {
         ))
     };
     for bytes in [
-        Bytes::from_static(include_bytes!("../../tests/data/pyarrow3_decimal9_plain.parquet")),
-        Bytes::from_static(include_bytes!("../../tests/data/pyarrow3_decimal9_dict.parquet")),
+        Bytes::from_static(include_bytes!(
+            "../../tests/data/pyarrow3_decimal9_plain.parquet"
+        )),
+        Bytes::from_static(include_bytes!(
+            "../../tests/data/pyarrow3_decimal9_dict.parquet"
+        )),
     ] {
         for (filter, expected) in [
             (eq(col("d"), decimal(1)), vec![0]),
@@ -185,7 +200,11 @@ fn pyarrow3_scans() -> Result<()> {
             (eq(col("d"), decimal(128)), vec![1, 10]),
         ] {
             let batch = read_with_scandal(&bytes, Some(&filter))?.ok_or("no matching rows")?;
-            let ids = batch.column(0).as_any().downcast_ref::<Int64Array>().ok_or("id")?;
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .ok_or("id")?;
             assert_eq!(ids.values().as_ref(), expected);
         }
 
@@ -197,9 +216,16 @@ fn pyarrow3_scans() -> Result<()> {
             measure(Min.bind(NumericalAggregateOpts::default()))?,
             measure(Max.bind(NumericalAggregateOpts::default()))?,
         ]);
-        let (_, extrema, _) = scan_parquet_bytes(&bytes, false, Some(ScanRequest::new(None, emit)))?;
-        assert_eq!(extrema[0].as_decimal().decimal_value(), Some(DecimalValue::I128(-200)));
-        assert_eq!(extrema[1].as_decimal().decimal_value(), Some(DecimalValue::I128(300)));
+        let (_, extrema, _) =
+            scan_parquet_bytes(&bytes, false, Some(ScanRequest::new(None, emit)))?;
+        assert_eq!(
+            extrema[0].as_decimal().decimal_value(),
+            Some(DecimalValue::I128(-200))
+        );
+        assert_eq!(
+            extrema[1].as_decimal().decimal_value(),
+            Some(DecimalValue::I128(300))
+        );
     }
     Ok(())
 }

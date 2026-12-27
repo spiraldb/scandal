@@ -10,8 +10,12 @@ impl RowSet {
     /// Keep packed inputs packed when the gaps also fit in bitmap space.
     pub fn union_all(sets: impl IntoIterator<Item = Self>) -> Self {
         let mut sets = sets.into_iter().filter(|s| !s.is_empty());
-        let Some(first) = sets.next() else { return Self::empty() };
-        let Some(second) = sets.next() else { return first };
+        let Some(first) = sets.next() else {
+            return Self::empty();
+        };
+        let Some(second) = sets.next() else {
+            return first;
+        };
         let parts: SmallVec<[_; 4]> = [first, second].into_iter().chain(sets).collect();
         if let Some(packed) = Self::combine_bitmaps(&parts) {
             return packed;
@@ -29,7 +33,9 @@ impl RowSet {
         let mut end = start;
         for part in parts {
             let rows = part.bounds()?;
-            if rows.start < end { return None }
+            if rows.start < end {
+                return None;
+            }
             if let RowSetRepr::Bitmap { mask, .. } = &part.0 {
                 packed = packed.saturating_add(mask.len() as u64);
             }
@@ -74,8 +80,10 @@ mod tests {
             for i in 0..100_000 {
                 let page = i / 10_011;
                 let row = i % 10_011;
-                assert_eq!(result.contains(base + i),
-                    page < 9 && row < 10_003 && selected(row as usize) || i >= 99_995);
+                assert_eq!(
+                    result.contains(base + i),
+                    page < 9 && row < 10_003 && selected(row as usize) || i >= 99_995
+                );
             }
             if density == 500 {
                 assert!(result.is_bitmap());

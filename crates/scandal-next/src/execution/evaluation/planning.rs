@@ -85,7 +85,13 @@ pub(super) fn select<'a>(
         let slot = page.get().unwrap();
         let (under, array, take) = {
             let mut value = slot.lock();
-            let PageData { rows: under, array, held, ranks, .. } = value.as_mut().unwrap();
+            let PageData {
+                rows: under,
+                array,
+                held,
+                ranks,
+                ..
+            } = value.as_mut().unwrap();
             if wanted == *under {
                 keep(held, None);
                 parts.push(array.clone());

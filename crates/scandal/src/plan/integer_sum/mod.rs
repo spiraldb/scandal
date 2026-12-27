@@ -154,13 +154,18 @@ impl SumWidth {
         let limit = i128::from(i64::MAX) / i128::from(rows);
         match input.dtype() {
             DType::Primitive(p, _) if AggRequest::integer_sum_fits(*p, rows) => return true,
-            DType::Decimal(d, _) if d.precision() <= 18
-                && 10i128.pow(u32::from(d.precision())) - 1 <= limit => return true,
+            DType::Decimal(d, _)
+                if d.precision() <= 18 && 10i128.pow(u32::from(d.precision())) - 1 <= limit =>
+            {
+                return true;
+            }
             _ => {}
         }
         let stats = input.statistics();
         let bound = |stat| {
-            let Precision::Exact(x) = stats.get(stat) else { return None };
+            let Precision::Exact(x) = stats.get(stat) else {
+                return None;
+            };
             if let Some(decimal) = x.as_decimal_opt() {
                 decimal.decimal_value()?.cast::<i128>()
             } else {

@@ -1,12 +1,12 @@
 //! SQL minute keys on unzoned timestamp storage.
 use std::fmt;
-use vortex_array::arrays::{ExtensionArray, PrimitiveArray};
 use vortex_array::arrays::extension::ExtensionArrayExt;
-use vortex_array::dtype::{DType, PType, Nullability};
-use vortex_array::validity::Validity;
-use vortex_array::stats::{Precision, Stat};
+use vortex_array::arrays::{ExtensionArray, PrimitiveArray};
+use vortex_array::dtype::{DType, Nullability, PType};
 use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
+use vortex_array::stats::{Precision, Stat};
+use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::Buffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -30,9 +30,13 @@ impl fmt::Display for MinuteOp {
 }
 
 pub(super) fn ticks(dtype: &DType) -> Option<i64> {
-    let DType::Extension(ext) = dtype else { return None };
+    let DType::Extension(ext) = dtype else {
+        return None;
+    };
     let timestamp = ext.metadata_opt::<Timestamp>()?;
-    if timestamp.tz.is_some() { return None; }
+    if timestamp.tz.is_some() {
+        return None;
+    }
     Some(match timestamp.unit {
         TimeUnit::Seconds => 60,
         TimeUnit::Milliseconds => 60_000,
@@ -54,7 +58,10 @@ impl ScalarFnVTable for Minute {
     }
 
     fn serialize(&self, op: &MinuteOp) -> VortexResult<Option<Vec<u8>>> {
-        Ok(Some(vec![match op { MinuteOp::Extract => 0, MinuteOp::Truncate => 1 }]))
+        Ok(Some(vec![match op {
+            MinuteOp::Extract => 0,
+            MinuteOp::Truncate => 1,
+        }]))
     }
 
     fn deserialize(&self, bytes: &[u8], _: &VortexSession) -> VortexResult<MinuteOp> {
@@ -65,15 +72,25 @@ impl ScalarFnVTable for Minute {
         }
     }
 
-    fn arity(&self, _: &MinuteOp) -> Arity { Arity::Exact(1) }
+    fn arity(&self, _: &MinuteOp) -> Arity {
+        Arity::Exact(1)
+    }
 
-    fn child_name(&self, _: &MinuteOp, _: usize) -> ChildName { ChildName::from("timestamp") }
+    fn child_name(&self, _: &MinuteOp, _: usize) -> ChildName {
+        ChildName::from("timestamp")
+    }
 
-    fn is_infallible(&self, _: &MinuteOp) -> bool { false }
+    fn is_infallible(&self, _: &MinuteOp) -> bool {
+        false
+    }
 
     fn return_dtype(&self, op: &MinuteOp, args: &[DType]) -> VortexResult<DType> {
-        let [dtype] = args else { vortex_bail!("expected one timestamp") };
-        if ticks(dtype).is_none() { vortex_bail!("expected unzoned timestamp") }
+        let [dtype] = args else {
+            vortex_bail!("expected one timestamp")
+        };
+        if ticks(dtype).is_none() {
+            vortex_bail!("expected unzoned timestamp")
+        }
         Ok(match op {
             MinuteOp::Extract => DType::Primitive(PType::I64, Nullability::Nullable),
             MinuteOp::Truncate => dtype.clone(),
@@ -84,7 +101,12 @@ impl ScalarFnVTable for Minute {
         self.return_dtype(op, args).is_ok()
     }
 
-    fn execute(&self, op: &MinuteOp, args: &dyn ExecutionArgs, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn execute(
+        &self,
+        op: &MinuteOp,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         #[cfg(test)]
         CALLS.set(CALLS.get() + 1);
         let input = args.get(0)?;
@@ -96,9 +118,15 @@ impl ScalarFnVTable for Minute {
 impl MinuteOp {
     /// Preserve infinities as sentinel ordinals. No finite quotient can
     /// collide with them. Restore the timestamp scale only after grouping.
-    pub(super) fn ordinals(self, input: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    pub(super) fn ordinals(
+        self,
+        input: ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         let unit = ticks(input.dtype()).ok_or_else(|| vortex_err!("expected timestamp"))?;
-        let Canonical::Extension(ext) = input.execute::<Canonical>(ctx)? else { unreachable!() };
+        let Canonical::Extension(ext) = input.execute::<Canonical>(ctx)? else {
+            unreachable!()
+        };
         let values = ext.storage_array().clone().execute::<PrimitiveArray>(ctx)?;
         let xs = values.as_slice::<i64>();
         let validity = values.validity()?;
@@ -117,14 +145,18 @@ impl MinuteOp {
             },
             Self::Extract => {
                 let mask = validity.execute_mask(xs.len(), ctx)?;
-                Validity::from_iter(xs.iter().enumerate().map(|(i, &v)| {
-                    mask.value(i) && v != i64::MAX && v != -i64::MAX
-                }))
+                Validity::from_iter(
+                    xs.iter()
+                        .enumerate()
+                        .map(|(i, &v)| mask.value(i) && v != i64::MAX && v != -i64::MAX),
+                )
             }
             Self::Truncate => {
                 if !finite {
                     for (&x, value) in xs.iter().zip(&mut result) {
-                        if x == i64::MAX || x == -i64::MAX { *value = x; }
+                        if x == i64::MAX || x == -i64::MAX {
+                            *value = x;
+                        }
                     }
                 }
                 validity
@@ -140,22 +172,42 @@ impl MinuteOp {
 
     fn divide<const UNIT: i64>(self, xs: &[i64]) -> Vec<i64> {
         match self {
-            Self::Extract => xs.iter().map(|&x| x.div_euclid(UNIT).rem_euclid(60)).collect(),
+            Self::Extract => xs
+                .iter()
+                .map(|&x| x.div_euclid(UNIT).rem_euclid(60))
+                .collect(),
             Self::Truncate => xs.iter().map(|&x| x.div_euclid(UNIT)).collect(),
         }
     }
 
-    pub(super) fn restore(self, keys: ArrayRef, dtype: &DType, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        if self == Self::Extract { return Ok(keys); }
-        let DType::Extension(ext) = dtype else { vortex_bail!("expected timestamp") };
+    pub(super) fn restore(
+        self,
+        keys: ArrayRef,
+        dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        if self == Self::Extract {
+            return Ok(keys);
+        }
+        let DType::Extension(ext) = dtype else {
+            vortex_bail!("expected timestamp")
+        };
         let unit = ticks(dtype).ok_or_else(|| vortex_err!("expected timestamp"))?;
         let values = keys.execute::<PrimitiveArray>(ctx)?;
         let validity = values.validity()?;
         let mask = validity.execute_mask(values.len(), ctx)?;
-        let result = values.as_slice::<i64>().iter().enumerate().map(|(i, &v)| {
-            if v == i64::MAX || v == -i64::MAX || !mask.value(i) { return Ok(v); }
-            v.checked_mul(unit).ok_or_else(|| vortex_err!("timestamp overflow"))
-        }).collect::<VortexResult<Buffer<i64>>>()?;
+        let result = values
+            .as_slice::<i64>()
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                if v == i64::MAX || v == -i64::MAX || !mask.value(i) {
+                    return Ok(v);
+                }
+                v.checked_mul(unit)
+                    .ok_or_else(|| vortex_err!("timestamp overflow"))
+            })
+            .collect::<VortexResult<Buffer<i64>>>()?;
         let storage = PrimitiveArray::new(result, validity).into_array();
         Ok(ExtensionArray::try_new(ext.clone(), storage)?.into_array())
     }

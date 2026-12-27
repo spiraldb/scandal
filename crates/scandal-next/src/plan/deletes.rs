@@ -68,13 +68,25 @@ impl Codec for Flags {
 
 impl ColumnPlan {
     /// Like flags, but the recipe may omit deletes outside the requested addresses.
-    pub fn selected_flags(rows: u64, select: impl Fn(&RowSet) -> Cell<RowSet> + Send + Sync + 'static) -> Self {
+    pub fn selected_flags(
+        rows: u64,
+        select: impl Fn(&RowSet) -> Cell<RowSet> + Send + Sync + 'static,
+    ) -> Self {
         let all = select(&RowSet::from_range(0..rows));
-        Self::leaf(rows, Arc::new(Flags { rows, select: Some(Arc::new(select)) }).leaf(0, all))
+        Self::leaf(
+            rows,
+            Arc::new(Flags {
+                rows,
+                select: Some(Arc::new(select)),
+            })
+            .leaf(0, all),
+        )
     }
 
     pub(crate) fn for_selection(&self, rows: &RowSet) -> Option<Self> {
-        let Shape::Leaf(leaf) = self.shape() else {return None};
+        let Shape::Leaf(leaf) = self.shape() else {
+            return None;
+        };
         let flags = (leaf.codec.as_ref() as &dyn Any).downcast_ref::<Flags>()?;
         Some(Self::flags(self.rows(), flags.select.as_ref()?(rows)))
     }

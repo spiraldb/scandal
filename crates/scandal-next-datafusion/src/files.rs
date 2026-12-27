@@ -16,9 +16,9 @@ use {
 
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
-use scandal_next::files::{FileOps, Reader};
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
 use scandal::host::LocalFileDriver;
+use scandal_next::files::{FileOps, Reader};
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::Memory;
 use scandal_next::seam::Load;
@@ -68,7 +68,12 @@ pub(crate) enum Version {
 impl Version {
     fn local(meta: std::fs::Metadata) -> VortexResult<Self> {
         #[cfg(unix)]
-        let id = [meta.dev(), meta.ino(), meta.ctime() as u64, meta.ctime_nsec() as u64];
+        let id = [
+            meta.dev(),
+            meta.ino(),
+            meta.ctime() as u64,
+            meta.ctime_nsec() as u64,
+        ];
         #[cfg(not(unix))]
         let id = [0; 4];
         Ok(Self::Local(meta.len(), meta.modified()?, id))
@@ -117,7 +122,8 @@ impl Location {
             Self::Path(path) => path.as_path(),
             Self::Object(_, url) => Path::new(url.prefix().as_ref()),
         };
-        Format::of(path).ok_or_else(|| vortex_err!("{} is neither .parquet nor .vortex", path.display()))
+        Format::of(path)
+            .ok_or_else(|| vortex_err!("{} is neither .parquet nor .vortex", path.display()))
     }
 }
 
@@ -145,22 +151,27 @@ impl FileOps for Local {
         #[cfg(target_os = "linux")]
         if self.eligible {
             return Some(Self {
-                file: Arc::clone(&self.file), alignment: self.alignment,
-                eligible: true, partial: None,
+                file: Arc::clone(&self.file),
+                alignment: self.alignment,
+                eligible: true,
+                partial: None,
             });
         }
         None
     }
 
     fn open(_: &(), location: &Location) -> VortexResult<(Self, Version)> {
-        let Location::Path(path) = location else { vortex_bail!("not a local file") };
+        let Location::Path(path) = location else {
+            vortex_bail!("not a local file")
+        };
         let file = File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
         let version = Version::local(file.metadata()?)?;
         let handle = Self {
             alignment: location.format()?.alignment(),
             // Only ext4 and XFS can use this inline metadata check.
             #[cfg(target_os = "linux")]
-            eligible: rustix::fs::fstatfs(&file).is_ok_and(|s| matches!(s.f_type, 0xef53 | 0x58465342)),
+            eligible: rustix::fs::fstatfs(&file)
+                .is_ok_and(|s| matches!(s.f_type, 0xef53 | 0x58465342)),
             #[cfg(target_os = "linux")]
             partial: None,
             file: Arc::new(file),
@@ -172,59 +183,110 @@ impl FileOps for Local {
         let len = span.len as usize;
         #[cfg(target_os = "linux")]
         if !wait {
-            if !self.eligible { return Ok(None); }
+            if !self.eligible {
+                return Ok(None);
+            }
             self.partial = None;
             let mut buf = ByteBufferMut::zeroed_aligned(len, self.alignment);
-            let n = preadv2(self.file.as_ref(), &mut [IoSliceMut::new(buf.as_mut_slice())],
-                span.offset, ReadWriteFlags::NOWAIT).unwrap_or(0);
-            if n == len { return Ok(Some(buf.freeze())); }
+            let n = preadv2(
+                self.file.as_ref(),
+                &mut [IoSliceMut::new(buf.as_mut_slice())],
+                span.offset,
+                ReadWriteFlags::NOWAIT,
+            )
+            .unwrap_or(0);
+            if n == len {
+                return Ok(Some(buf.freeze()));
+            }
             self.partial = Some((span, buf, n));
             return Ok(None);
         }
         #[cfg(not(target_os = "linux"))]
-        if !wait { return Ok(None); }
+        if !wait {
+            return Ok(None);
+        }
         #[cfg(target_os = "linux")]
-        if let Some((prefix, mut buf, n)) = self.partial.take() && prefix == span {
-            self.file.read_exact_at(&mut buf.as_mut_slice()[n..], span.offset + n as u64)?;
+        if let Some((prefix, mut buf, n)) = self.partial.take()
+            && prefix == span
+        {
+            self.file
+                .read_exact_at(&mut buf.as_mut_slice()[n..], span.offset + n as u64)?;
             return Ok(Some(buf.freeze()));
         }
-        Ok(Some(LocalFileDriver::read_at(&self.file, span.offset, len, self.alignment)?))
+        Ok(Some(LocalFileDriver::read_at(
+            &self.file,
+            span.offset,
+            len,
+            self.alignment,
+        )?))
     }
 }
 
 pub struct Files(pub(crate) scandal_next::files::Files<Location, Version>);
 
 impl Files {
-    pub(crate) fn len(&self) -> usize { self.0.locations.len() }
-    pub fn io(&self) -> (u64, u64) { self.0.io() }
+    pub(crate) fn len(&self) -> usize {
+        self.0.locations.len()
+    }
+    pub fn io(&self) -> (u64, u64) {
+        self.0.io()
+    }
 
     pub fn bytes_total(&self) -> Option<u64> {
         (0..self.len()).try_fold(0u64, |n, i| n.checked_add(self.0.version(i)?.len()))
     }
 
     pub(crate) async fn open(places: Vec<Location>) -> VortexResult<Arc<Self>> {
-        let files = Arc::new(Self(scandal_next::files::Files::new(places, |location| match location {
-            Location::Path(path) => path.as_os_str().as_encoded_bytes().to_vec(),
-            Location::Object(_, url) => url.to_string().into_bytes(),
-        })));
-        if files.len() == 0 { vortex_bail!("a table needs a file") }
-        files.read(Span { object: 0, offset: 0, len: 0 }).await?;
+        let files = Arc::new(Self(scandal_next::files::Files::new(
+            places,
+            |location| match location {
+                Location::Path(path) => path.as_os_str().as_encoded_bytes().to_vec(),
+                Location::Object(_, url) => url.to_string().into_bytes(),
+            },
+        )));
+        if files.len() == 0 {
+            vortex_bail!("a table needs a file")
+        }
+        files
+            .read(Span {
+                object: 0,
+                offset: 0,
+                len: 0,
+            })
+            .await?;
         Ok(files)
     }
 
     pub(crate) fn footer(&self, i: usize, session: &VortexSession) -> Option<Cell<Arc<Plan>>> {
-        Some(self.0.locations[i].format().ok()?.open(i as u32, self.0.version(i)?.len(), session))
+        Some(
+            self.0.locations[i]
+                .format()
+                .ok()?
+                .open(i as u32, self.0.version(i)?.len(), session),
+        )
     }
 
     pub(crate) fn are_local(&self) -> bool {
-        self.0.locations.iter().all(|entry| matches!(entry, Location::Path(_)))
+        self.0
+            .locations
+            .iter()
+            .all(|entry| matches!(entry, Location::Path(_)))
     }
 
-    pub(crate) fn read_local(&self, span: Span, reader: &mut LocalReader) -> VortexResult<ByteBuffer> {
+    pub(crate) fn read_local(
+        &self,
+        span: Span,
+        reader: &mut LocalReader,
+    ) -> VortexResult<ByteBuffer> {
         Ok(self.try_local(span, reader, true)?.expect("blocking read"))
     }
 
-    pub(crate) fn try_local(&self, span: Span, reader: &mut LocalReader, wait: bool) -> VortexResult<Option<ByteBuffer>> {
+    pub(crate) fn try_local(
+        &self,
+        span: Span,
+        reader: &mut LocalReader,
+        wait: bool,
+    ) -> VortexResult<Option<ByteBuffer>> {
         reader.read(&self.0, &(), span, wait)
     }
 
@@ -233,19 +295,28 @@ impl Files {
         let location = &self.0.locations[i];
         let Location::Object(store, url) = location else {
             let files = Arc::clone(self);
-            return runtime()?.spawn_blocking(move || files.read_local(span, &mut LocalReader::default()))
-                .await.map_err(|e| vortex_err!("{e}"))?;
+            return runtime()?
+                .spawn_blocking(move || files.read_local(span, &mut LocalReader::default()))
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
         };
         let format = location.format()?;
         let pin = match self.0.version(i) {
             Some(pin) => pin,
             None => {
-                let meta = store.head(url.prefix()).await.map_err(|e| vortex_err!("{url}: {e}"))?;
+                let meta = store
+                    .head(url.prefix())
+                    .await
+                    .map_err(|e| vortex_err!("{url}: {e}"))?;
                 self.0.pin(i, Version::Store(meta))?
             }
         };
-        if span.len == 0 { return Ok(ByteBuffer::empty()); }
-        let Version::Store(meta) = pin else { unreachable!() };
+        if span.len == 0 {
+            return Ok(ByteBuffer::empty());
+        }
+        let Version::Store(meta) = pin else {
+            unreachable!()
+        };
         self.0.issue(span);
         let range = span.offset..span.offset + u64::from(span.len);
         let options = GetOptions {
@@ -282,7 +353,8 @@ impl Files {
         let load = Load::with_bank(root, session, &self.0.objects, bank, move || {
             wake.notify_one()
         });
-        load.run_async(|span| self.read(span), || progress.notified()).await
+        load.run_async(|span| self.read(span), || progress.notified())
+            .await
     }
 
     /// Local files may change while they are open. A store says so itself with each read.
@@ -292,24 +364,42 @@ impl Files {
         self: &Arc<Self>,
         slot: Option<Arc<crate::host::Checked>>,
     ) -> VortexResult<()> {
-        if !self.0.locations.iter().any(|entry| matches!(entry, Location::Path(_))) {
+        if !self
+            .0
+            .locations
+            .iter()
+            .any(|entry| matches!(entry, Location::Path(_)))
+        {
             return Ok(());
         }
         loop {
             let files = Arc::clone(self);
             let slot = slot.clone();
-            match runtime()?.spawn_blocking(move || {
-                // Only a single file has an unambiguous first descriptor.
-                if cfg!(target_os = "linux") && files.len() == 1 && let Some(slot) = slot {
-                    let mut reader = LocalReader::default();
-                    files.read_local(Span { object: 0, offset: 0, len: 0 }, &mut reader)?;
-                    if let Some(checked) = reader.lend() {
-                        slot.offer(checked);
+            match runtime()?
+                .spawn_blocking(move || {
+                    // Only a single file has an unambiguous first descriptor.
+                    if cfg!(target_os = "linux")
+                        && files.len() == 1
+                        && let Some(slot) = slot
+                    {
+                        let mut reader = LocalReader::default();
+                        files.read_local(
+                            Span {
+                                object: 0,
+                                offset: 0,
+                                len: 0,
+                            },
+                            &mut reader,
+                        )?;
+                        if let Some(checked) = reader.lend() {
+                            slot.offer(checked);
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
-                }
-                files.check_local()
-            }).await {
+                    files.check_local()
+                })
+                .await
+            {
                 Ok(result) => return result,
                 // A partition can move to another runtime after this one shuts down.
                 Err(e) if e.is_cancelled() => tokio::task::yield_now().await,
@@ -320,8 +410,11 @@ impl Files {
 
     fn check_local(&self) -> VortexResult<()> {
         for (i, entry) in self.0.locations.iter().enumerate() {
-            if let Location::Path(path) = entry && self.0.version(i).is_some() {
-                let meta = std::fs::metadata(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
+            if let Location::Path(path) = entry
+                && self.0.version(i).is_some()
+            {
+                let meta =
+                    std::fs::metadata(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
                 self.0.pin(i, Version::local(meta)?)?;
             }
         }
@@ -340,7 +433,9 @@ fn local_validation_waits_for_the_blocking_pool() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("open.parquet");
         std::fs::write(&path, [1]).unwrap();
-        let files = Files::open(vec![Location::Path(path.clone())]).await.unwrap();
+        let files = Files::open(vec![Location::Path(path.clone())])
+            .await
+            .unwrap();
         let (release, wait) = std::sync::mpsc::channel();
         let (started, ready) = tokio::sync::oneshot::channel();
         let busy = tokio::task::spawn_blocking(move || {
@@ -354,7 +449,13 @@ fn local_validation_waits_for_the_blocking_pool() {
         std::fs::write(path, [1, 2]).unwrap();
         release.send(()).unwrap();
         busy.await.unwrap();
-        assert!(check.await.unwrap_err().to_string().contains("open.parquet"));
+        assert!(
+            check
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("open.parquet")
+        );
     });
 }
 
@@ -364,38 +465,65 @@ async fn reopening_checks_the_identity_before_returning_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file.parquet");
     std::fs::write(&path, b"one").unwrap();
-    let files = Files::open(vec![Location::Path(path.clone())]).await.unwrap();
-    let span = Span { object: 0, offset: 0, len: 3 };
+    let files = Files::open(vec![Location::Path(path.clone())])
+        .await
+        .unwrap();
+    let span = Span {
+        object: 0,
+        offset: 0,
+        len: 3,
+    };
     let mut reader = LocalReader::default();
     files.read_local(span, &mut reader).unwrap();
     std::fs::rename(&path, dir.path().join("old")).unwrap();
     std::fs::write(&path, b"two").unwrap();
     // Equal ordinals in two binds must never share a handle.
-    let fresh = Files::open(vec![Location::Path(path.clone())]).await.unwrap();
-    assert_eq!(fresh.read_local(span, &mut reader).unwrap().as_slice(), b"two");
+    let fresh = Files::open(vec![Location::Path(path.clone())])
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh.read_local(span, &mut reader).unwrap().as_slice(),
+        b"two"
+    );
     let error = files.read(span).await.unwrap_err();
     assert!(error.to_string().contains("file.parquet"), "{error}");
     std::fs::remove_file(path).unwrap();
-    assert!(files.read(span).await.unwrap_err().to_string().contains("file.parquet"));
+    assert!(
+        files
+            .read(span)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("file.parquet")
+    );
 }
 
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
 async fn idle_directory_entries_hold_no_descriptors() {
     let dir = tempfile::tempdir().unwrap();
-    let locations = (0..3000u32).map(|i| {
-        let path = dir.path().join(format!("{i}.parquet"));
-        std::fs::write(&path, i.to_le_bytes()).unwrap();
-        Location::Path(path)
-    }).collect();
+    let locations = (0..3000u32)
+        .map(|i| {
+            let path = dir.path().join(format!("{i}.parquet"));
+            std::fs::write(&path, i.to_le_bytes()).unwrap();
+            Location::Path(path)
+        })
+        .collect();
     let files = Files::open(locations).await.unwrap();
-    let count = || std::fs::read_dir("/proc/self/fd").unwrap()
-        .filter_map(|f| std::fs::read_link(f.ok()?.path()).ok())
-        .filter(|p| p.starts_with(dir.path()))
-        .count();
+    let count = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|f| std::fs::read_link(f.ok()?.path()).ok())
+            .filter(|p| p.starts_with(dir.path()))
+            .count()
+    };
     let mut readers = std::array::from_fn::<_, 4, _>(|_| LocalReader::default());
     for object in 0..3000 {
-        let span = Span { object, offset: 0, len: 4 };
+        let span = Span {
+            object,
+            offset: 0,
+            len: 4,
+        };
         let reader = &mut readers[object as usize % 4];
         let bytes = files.read_local(span, reader).unwrap();
         assert_eq!(bytes.as_slice(), object.to_le_bytes());
@@ -412,8 +540,12 @@ fn local_io_without_a_runtime_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("outside.parquet");
     std::fs::write(&path, b"a").unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    let files = runtime.block_on(Files::open(vec![Location::Path(path)])).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let files = runtime
+        .block_on(Files::open(vec![Location::Path(path)]))
+        .unwrap();
     let error = futures::executor::block_on(files.validate(None)).unwrap_err();
     assert!(error.to_string().contains("Tokio"));
 }
@@ -424,9 +556,15 @@ async fn consecutive_reads_keep_the_descriptor_and_detect_in_place_changes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file.parquet");
     std::fs::write(&path, b"abc").unwrap();
-    let files = Files::open(vec![Location::Path(path.clone())]).await.unwrap();
+    let files = Files::open(vec![Location::Path(path.clone())])
+        .await
+        .unwrap();
     let mut reader = LocalReader::default();
-    let span = Span { object: 0, offset: 0, len: 1 };
+    let span = Span {
+        object: 0,
+        offset: 0,
+        len: 1,
+    };
     files.read_local(span, &mut reader).unwrap();
     files.read_local(span, &mut reader).unwrap();
     std::fs::write(path, b"abcd").unwrap();
@@ -441,9 +579,15 @@ async fn a_short_inline_read_resumes_on_the_same_descriptor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("file.parquet");
     std::fs::write(&path, b"abcd").unwrap();
-    let files = Files::open(vec![Location::Path(path.clone())]).await.unwrap();
+    let files = Files::open(vec![Location::Path(path.clone())])
+        .await
+        .unwrap();
     let mut reader = LocalReader::default();
-    let span = Span { object: 0, offset: 0, len: 4 };
+    let span = Span {
+        object: 0,
+        offset: 0,
+        len: 4,
+    };
     assert!(files.try_local(span, &mut reader, false).unwrap().is_none());
     assert!(reader.lend().is_none());
     files.read_local(span, &mut reader).unwrap();
@@ -452,13 +596,24 @@ async fn a_short_inline_read_resumes_on_the_same_descriptor() {
     buf.as_mut_slice()[..2].copy_from_slice(b"AB");
     let (mut local, _) = Local::open(&(), &files.0.locations[0]).unwrap();
     local.partial = Some((span, buf.clone(), 2));
-    assert_eq!(local.read(&(), span, true).unwrap().unwrap().as_slice(), b"ABcd");
+    assert_eq!(
+        local.read(&(), span, true).unwrap().unwrap().as_slice(),
+        b"ABcd"
+    );
     local.partial = Some((span, buf, 2));
-    let other = Span { offset: 1, len: 3, ..span };
-    assert_eq!(local.read(&(), other, true).unwrap().unwrap().as_slice(), b"bcd");
+    let other = Span {
+        offset: 1,
+        len: 3,
+        ..span
+    };
+    assert_eq!(
+        local.read(&(), other, true).unwrap().unwrap().as_slice(),
+        b"bcd"
+    );
     if let Some(mut inline) = reader.lend() {
         std::fs::write(path, b"abcde").unwrap();
-        let result = files.try_local(span, &mut inline, false)
+        let result = files
+            .try_local(span, &mut inline, false)
             .and_then(|hit| hit.map_or_else(|| files.read_local(span, &mut inline), Ok));
         assert!(result.unwrap_err().to_string().contains("changed"));
     }
@@ -470,8 +625,14 @@ async fn truncation_on_a_held_handle_reports_the_revision_change() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("truncate.parquet");
     std::fs::write(&path, b"1234").unwrap();
-    let files = Files::open(vec![Location::Path(path.clone())]).await.unwrap();
-    let span = Span { object: 0, offset: 0, len: 4 };
+    let files = Files::open(vec![Location::Path(path.clone())])
+        .await
+        .unwrap();
+    let span = Span {
+        object: 0,
+        offset: 0,
+        len: 4,
+    };
     let mut reader = LocalReader::default();
     files.read_local(span, &mut reader).unwrap();
     File::create(path).unwrap();

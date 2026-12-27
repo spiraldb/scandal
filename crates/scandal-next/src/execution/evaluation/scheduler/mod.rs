@@ -89,11 +89,11 @@ impl ScanState {
             .map_or(0, |d| d.io.memory.drawn())
     }
 }
+use crate::decode::scope;
 use crate::plan::Plan;
 #[cfg(test)]
 use crate::scan::Query;
 use crate::scan::{Batch, Config, Progress, Stats};
-use crate::decode::scope;
 use crossbeam_queue::SegQueue;
 use scandal::kernel::group_by::eval_grouped_partials;
 use scandal_next_core::work::{Await, Push};
@@ -104,10 +104,7 @@ mod io;
 use crate::reads::{Driver, Reads};
 pub(crate) type Flight = crate::reads::Flight<Scheduler>;
 use io::Args;
-use scandal_next_core::{
-    Link,
-    work::Memory,
-};
+use scandal_next_core::{Link, work::Memory};
 use std::collections::BTreeMap;
 
 pub(crate) type Op = (usize, Goal);
@@ -119,10 +116,10 @@ type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
 mod catalog;
 
 mod learn;
+use crate::ledger::Kind;
 use learn::{Learn, Purchase};
 use rustc_hash::FxHashMap;
 use scandal_next_core::work::Input;
-use crate::ledger::Kind;
 mod file;
 pub(super) mod plan;
 pub(super) mod records;
@@ -247,8 +244,13 @@ impl Program {
         let mut learning = FxHashMap::default();
         for test in tests.iter() {
             for &col in &test.input.columns {
-                for kind in [Kind::TreeZones, Kind::ColumnZones, Kind::Membership,
-                    Kind::Dictionary, Kind::Refinement] {
+                for kind in [
+                    Kind::TreeZones,
+                    Kind::ColumnZones,
+                    Kind::Membership,
+                    Kind::Dictionary,
+                    Kind::Refinement,
+                ] {
                     learning.insert((test.id(), col, kind), Learn::default());
                 }
             }
@@ -276,14 +278,20 @@ impl Program {
             tail: Default::default(),
             catalog,
             retry: Default::default(),
-            io: Reads::new(bank.clone(), {
-                let weak = weak.clone();
-                Arc::new(move || {
-                    if let Some(d) = weak.upgrade() {
-                        d.retry()
-                    }
-                })
-            }, link.clone(), reader, records.traffic.clone()),
+            io: Reads::new(
+                bank.clone(),
+                {
+                    let weak = weak.clone();
+                    Arc::new(move || {
+                        if let Some(d) = weak.upgrade() {
+                            d.retry()
+                        }
+                    })
+                },
+                link.clone(),
+                reader,
+                records.traffic.clone(),
+            ),
             notify,
             reads: config.reads.max(1),
             grown,

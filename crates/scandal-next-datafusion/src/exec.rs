@@ -4,8 +4,8 @@ mod reduce;
 mod topk;
 
 use std::fmt;
-use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
 use datafusion::common::config::ConfigOptions;
@@ -94,7 +94,8 @@ impl NextExec {
             Partitioning::UnknownPartitioning(partitions),
             EmissionType::Incremental,
             Boundedness::Bounded,
-        ).with_scheduling_type(SchedulingType::Cooperative);
+        )
+        .with_scheduling_type(SchedulingType::Cooperative);
         Ok(Self {
             table,
             projection,
@@ -243,16 +244,24 @@ impl NextExec {
     }
 
     fn execution(&self, open: impl FnOnce() -> Result<Arc<Host>>) -> Result<&Running> {
-        self.running.get_or_init(|| {
-            let host = open().map_err(Arc::new)?;
-            let started = (0..self.partitions()).map(|_| AtomicBool::new(false)).collect();
-            Ok(Running { host, started })
-        }).as_ref().map_err(|e| DataFusionError::Shared(Arc::clone(e)))
+        self.running
+            .get_or_init(|| {
+                let host = open().map_err(Arc::new)?;
+                let started = (0..self.partitions())
+                    .map(|_| AtomicBool::new(false))
+                    .collect();
+                Ok(Running { host, started })
+            })
+            .as_ref()
+            .map_err(|e| DataFusionError::Shared(Arc::clone(e)))
     }
 
     fn join(&self, partition: usize, task: &TaskContext) -> Result<Partition> {
         if partition >= self.partitions() {
-            return internal_err!("partition {partition} is outside NextExec with {} partitions", self.partitions());
+            return internal_err!(
+                "partition {partition} is outside NextExec with {} partitions",
+                self.partitions()
+            );
         }
         let Running { host, started } = self.execution(|| self.start(None, task))?;
         if started[partition].swap(true, Relaxed) {
@@ -709,46 +718,51 @@ impl ExecutionPlan for NextExec {
         let stream = try_unfold(
             (state, options),
             move |((bytes, mut share, mut ctx, export, metrics, output, schema), options)| async move {
-                let Some(batch) = share.next(|batch| {
-                    bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
-                    let batch = match &output {
-                        ScanEmit::GroupBy(group) => export.export_with(
-                            batch.array,
-                            &options,
-                            &mut ctx,
-                            to_df,
-                            Into::into,
-                            |raw, schema, _, _| {
-                                convert_raw_group_by_record_batch(
-                                    &raw,
-                                    group.key_exprs().len(),
-                                    group.aggs(),
-                                    schema,
-                                )
-                            },
-                        )?,
-                        ScanEmit::Aggregate(agg) => {
-                            let states =
-                                extract_row_scalars(batch.array, &mut ctx, agg.aggs().len())?;
-                            output_agg_batch(
+                let Some(batch) = share
+                    .next(|batch| {
+                        bytes.add(usize::try_from(batch.array.nbytes()).unwrap_or(usize::MAX));
+                        let batch = match &output {
+                            ScanEmit::GroupBy(group) => export.export_with(
+                                batch.array,
+                                &options,
                                 &mut ctx,
-                                agg.aggs(),
-                                states.into_iter().map(Some),
-                                &schema,
-                            )?
-                        }
-                        _ => {
-                            let ids = positioned.then(|| batch.positions());
-                            let array = export.export(batch.array, &options, &mut ctx).map_err(to_df)?;
-                            if let Some(ids) = ids {
-                                topk::with_positions(array, &schema, ids)?
-                            } else {
-                                array
+                                to_df,
+                                Into::into,
+                                |raw, schema, _, _| {
+                                    convert_raw_group_by_record_batch(
+                                        &raw,
+                                        group.key_exprs().len(),
+                                        group.aggs(),
+                                        schema,
+                                    )
+                                },
+                            )?,
+                            ScanEmit::Aggregate(agg) => {
+                                let states =
+                                    extract_row_scalars(batch.array, &mut ctx, agg.aggs().len())?;
+                                output_agg_batch(
+                                    &mut ctx,
+                                    agg.aggs(),
+                                    states.into_iter().map(Some),
+                                    &schema,
+                                )?
                             }
-                        }
-                    };
-                    Ok(batch)
-                }).await? else {
+                            _ => {
+                                let ids = positioned.then(|| batch.positions());
+                                let array = export
+                                    .export(batch.array, &options, &mut ctx)
+                                    .map_err(to_df)?;
+                                if let Some(ids) = ids {
+                                    topk::with_positions(array, &schema, ids)?
+                                } else {
+                                    array
+                                }
+                            }
+                        };
+                        Ok(batch)
+                    })
+                    .await?
+                else {
                     return Ok(None);
                 };
                 metrics.record_output(batch.num_rows());
@@ -825,6 +839,7 @@ async fn stats_are_available_during_initialization() {
     exec.execution(|| {
         assert!(exec.stats().is_none());
         exec.start(None, &TaskContext::default())
-    }).unwrap();
+    })
+    .unwrap();
     assert!(exec.stats().is_some());
 }

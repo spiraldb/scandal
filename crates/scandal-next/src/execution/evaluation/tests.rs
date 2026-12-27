@@ -1550,10 +1550,7 @@ fn row_pieces_keep_the_dictionary_and_select_only_codes() -> VortexResult<()> {
         pages,
         Default::default(),
     );
-    column.2[0].land(
-        decoded(RowSet::from_range(0..6), array),
-        |_| unreachable!(),
-    );
+    column.2[0].land(decoded(RowSet::from_range(0..6), array), |_| unreachable!());
     let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
     for rows in [
         RowSet::from_range(1..5),

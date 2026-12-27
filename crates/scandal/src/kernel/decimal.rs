@@ -18,8 +18,13 @@ use vortex_session::registry::CachedId;
 
 /// Use the host's already coerced argument and result types. Decline any
 /// operation requiring rounding.
-pub fn arithmetic(op: NumericOperator, left: DecimalDType, right: DecimalDType,
-                  result: DecimalDType, inputs: [Expression; 2]) -> Option<Expression> {
+pub fn arithmetic(
+    op: NumericOperator,
+    left: DecimalDType,
+    right: DecimalDType,
+    result: DecimalDType,
+    inputs: [Expression; 2],
+) -> Option<Expression> {
     if !compatible(op, left, right, result) {
         return None;
     }
@@ -34,10 +39,14 @@ pub fn arithmetic(op: NumericOperator, left: DecimalDType, right: DecimalDType,
 }
 
 fn compatible(op: NumericOperator, l: DecimalDType, r: DecimalDType, out: DecimalDType) -> bool {
-    [l, r, out].iter().all(|d| d.precision() <= 39 && d.scale() >= 0) &&
-        match op {
+    [l, r, out]
+        .iter()
+        .all(|d| d.precision() <= 39 && d.scale() >= 0)
+        && match op {
             NumericOperator::Mul => l.scale().checked_add(r.scale()) == Some(out.scale()),
-            NumericOperator::Add | NumericOperator::Sub => l.scale() == out.scale() && r.scale() == out.scale(),
+            NumericOperator::Add | NumericOperator::Sub => {
+                l.scale() == out.scale() && r.scale() == out.scale()
+            }
             _ => false,
         }
 }
@@ -76,31 +85,45 @@ impl ScalarFnVTable for DecimalMath {
     }
 
     fn deserialize(&self, bytes: &[u8], _: &VortexSession) -> VortexResult<Output> {
-        let &[op, precision, scale] = bytes else { vortex_bail!("invalid decimal arithmetic") };
+        let &[op, precision, scale] = bytes else {
+            vortex_bail!("invalid decimal arithmetic")
+        };
         let op = match op {
             0 => NumericOperator::Add,
             1 => NumericOperator::Sub,
             2 => NumericOperator::Mul,
             _ => vortex_bail!("unsupported decimal operator"),
         };
-        Ok(Output(op, DecimalDType::try_new(precision, scale.try_into()?)?))
+        Ok(Output(
+            op,
+            DecimalDType::try_new(precision, scale.try_into()?)?,
+        ))
     }
 
-    fn arity(&self, _: &Output) -> Arity { Arity::Exact(2) }
+    fn arity(&self, _: &Output) -> Arity {
+        Arity::Exact(2)
+    }
 
     fn child_name(&self, _: &Output, i: usize) -> ChildName {
         ChildName::from(if i == 0 { "lhs" } else { "rhs" })
     }
 
-    fn is_strict(&self, _: &Output) -> bool { true }
+    fn is_strict(&self, _: &Output) -> bool {
+        true
+    }
 
-    fn is_infallible(&self, _: &Output) -> bool { false }
+    fn is_infallible(&self, _: &Output) -> bool {
+        false
+    }
 
     fn return_dtype(&self, out: &Output, args: &[DType]) -> VortexResult<DType> {
         let [DType::Decimal(l, a), DType::Decimal(r, b)] = args else {
             vortex_bail!("expected decimal operands")
         };
-        vortex_ensure!(compatible(out.0, *l, *r, out.1), "unsupported decimal scales");
+        vortex_ensure!(
+            compatible(out.0, *l, *r, out.1),
+            "unsupported decimal scales"
+        );
         Ok(DType::Decimal(out.1, *a | *b))
     }
 
@@ -108,7 +131,12 @@ impl ScalarFnVTable for DecimalMath {
         self.return_dtype(out, args).is_ok()
     }
 
-    fn execute(&self, out: &Output, args: &dyn ExecutionArgs, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    fn execute(
+        &self,
+        out: &Output,
+        args: &dyn ExecutionArgs,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         #[cfg(test)]
         WIDE_CALLS.set(WIDE_CALLS.get() + 1);
         let left = args.get(0)?.execute::<DecimalArray>(ctx)?;
@@ -126,14 +154,19 @@ impl ScalarFnVTable for DecimalMath {
                 NumericOperator::Mul => a.checked_mul(b),
                 _ => unreachable!(),
             };
-            value.or_else(|| (!mask.value(i)).then_some(0))
+            value
+                .or_else(|| (!mask.value(i)).then_some(0))
                 .ok_or_else(|| vortex_err!("decimal overflow"))
         });
         match_each_decimal_value_type!(out.1.canonical_values_type(), |T| {
-            let buffer = values.enumerate().map(|(i, v)| {
-                <T as BigCast>::from(v?).or_else(|| (!mask.value(i)).then_some(T::default()))
-                    .ok_or_else(|| vortex_err!("decimal overflow"))
-            }).collect::<VortexResult<Buffer<T>>>()?;
+            let buffer = values
+                .enumerate()
+                .map(|(i, v)| {
+                    <T as BigCast>::from(v?)
+                        .or_else(|| (!mask.value(i)).then_some(T::default()))
+                        .ok_or_else(|| vortex_err!("decimal overflow"))
+                })
+                .collect::<VortexResult<Buffer<T>>>()?;
             Ok(DecimalArray::try_new(buffer, out.1, validity, ctx)?.into_array())
         })
     }
@@ -150,9 +183,14 @@ impl Operand {
             DecimalType::I64 => Ok(Self::Narrow(array.buffer())),
             DecimalType::I128 => Ok(Self::Wide(array.buffer())),
             other => match_each_decimal_value_type!(other, |T| {
-                let values = array.buffer::<T>().iter().map(|&v| {
-                    <i128 as BigCast>::from(v).ok_or_else(|| vortex_err!("decimal exceeds i128"))
-                }).collect::<VortexResult<_>>()?;
+                let values = array
+                    .buffer::<T>()
+                    .iter()
+                    .map(|&v| {
+                        <i128 as BigCast>::from(v)
+                            .ok_or_else(|| vortex_err!("decimal exceeds i128"))
+                    })
+                    .collect::<VortexResult<_>>()?;
                 Ok(Self::Wide(values))
             }),
         }
@@ -172,7 +210,10 @@ pub fn i128_sum_input(expr: &Expression) -> Expression {
     match expr.as_opt::<DecimalMath>() {
         Some(Output(op, d)) if d.precision() == 38 => DecimalMath.new_expr(
             Output(*op, DecimalDType::new(39, d.scale())),
-            expr.children().iter().map(i128_sum_input).collect::<Vec<_>>(),
+            expr.children()
+                .iter()
+                .map(i128_sum_input)
+                .collect::<Vec<_>>(),
         ),
         _ => expr.clone(),
     }
@@ -181,7 +222,9 @@ pub fn i128_sum_input(expr: &Expression) -> Expression {
 /// Only exact scale-preserving operations may bypass the host-width array.
 pub(super) fn operator(expr: &vortex_array::expr::BoundExpression) -> Option<NumericOperator> {
     let out = *expr.dtype().as_decimal_opt()?;
-    let op = expr.as_opt::<DecimalMath>().map(|out| out.0)
+    let op = expr
+        .as_opt::<DecimalMath>()
+        .map(|out| out.0)
         .or_else(|| expr.as_opt::<Numeric>().copied())?;
     let l = *expr.child(0).dtype().as_decimal_opt()?;
     let r = *expr.child(1).dtype().as_decimal_opt()?;

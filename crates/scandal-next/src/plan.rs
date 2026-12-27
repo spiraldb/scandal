@@ -85,7 +85,11 @@ impl Cell<ZoneTable> {
 
 enum CellInner<T> {
     Ready(Arc<T>),
-    Read { inputs: Vec<Need>, parse: Parse<T>, share: bool },
+    Read {
+        inputs: Vec<Need>,
+        parse: Parse<T>,
+        share: bool,
+    },
 }
 
 impl<T> Clone for Cell<T> {
@@ -163,10 +167,16 @@ impl<T: Send + Sync + 'static> Cell<T> {
     pub fn indexed<I: Send + Sync + 'static, P: Send + Sync + 'static>(
         index: Cell<I>,
         file: Cell<Arc<Plan>>,
-        parse: impl Fn(Arc<I>, Handles<'_, Cell<P>>) -> VortexResult<Step<T, Vec<Cell<P>>>> + Send + Sync + 'static,
+        parse: impl Fn(Arc<I>, Handles<'_, Cell<P>>) -> VortexResult<Step<T, Vec<Cell<P>>>>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
-        let mut cell = Self::read((index, (file, Vec::<Cell<P>>::new())), move |(index, (_, pages))| parse(index,pages));
-        if let Some(CellInner::Read {share,..}) = Arc::get_mut(&mut cell.0) {
+        let mut cell = Self::read(
+            (index, (file, Vec::<Cell<P>>::new())),
+            move |(index, (_, pages))| parse(index, pages),
+        );
+        if let Some(CellInner::Read { share, .. }) = Arc::get_mut(&mut cell.0) {
             *share = true;
         }
         cell
@@ -212,7 +222,9 @@ pub trait AnyCell: sealed::Sealed + Send + Sync {
 }
 
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
-    fn indexed(&self) -> bool { matches!(self, Self::Read {share:true,..}) }
+    fn indexed(&self) -> bool {
+        matches!(self, Self::Read { share: true, .. })
+    }
     fn inputs(&self) -> &[Need] {
         match self {
             Self::Ready(_) => &[],
@@ -999,10 +1011,7 @@ impl Directory {
 
     /// Reuse the file opened for schema inference. The scan resolves the other
     /// footer cells as it reaches them, checking their type on refinement.
-    pub fn from_first(
-        first: Arc<Plan>,
-        files: Vec<Cell<Arc<Plan>>>,
-    ) -> VortexResult<Arc<Plan>> {
+    pub fn from_first(first: Arc<Plan>, files: Vec<Cell<Arc<Plan>>>) -> VortexResult<Arc<Plan>> {
         Self::discover(first, files.len(), move |i| Some(files[i].clone()))
     }
 

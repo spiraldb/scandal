@@ -53,7 +53,10 @@ fn check_keys(keys: &[ArrayRef], values: ArrayRef, rows: &[&[u32]]) -> VortexRes
     // The SQL host binds BIGINT sums wide. In particular the temporal
     // case below deliberately overflows i64 before cancellation.
     if !matches!(values.dtype(), DType::Primitive(PType::I64, _)) {
-        aggs.push(AggRequest::expr(v.clone(), crate::plan::NullableSum.bind(skip)));
+        aggs.push(AggRequest::expr(
+            v.clone(),
+            crate::plan::NullableSum.bind(skip),
+        ));
     }
     if values.dtype().is_signed_int() {
         aggs.push(AggRequest::expr(v.clone(), IntegerSum.bind(SumWidth::Wide)));
@@ -705,26 +708,41 @@ fn collisions_and_late_repeats_keep_first_occurrence_order() -> VortexResult<()>
             } else {
                 format!("shared prefix: {}", i / 17)
             }
-        })).into_array();
+        }))
+        .into_array();
         let batch = StructArray::try_new(
             group_by_field_names(2, 0),
             [numbers.clone(), strings.clone()],
             n,
             Validity::NonNullable,
-        )?.into_array();
-        let keys = [get_item("k0", root()).bind(batch.dtype())?, get_item("k1", root()).bind(batch.dtype())?];
+        )?
+        .into_array();
+        let keys = [
+            get_item("k0", root()).bind(batch.dtype())?,
+            get_item("k1", root()).bind(batch.dtype())?,
+        ];
         for measures in [&[][..], &[AggRequest::row_count()]] {
             let out = eval_group_by_chunk(&batch, &keys, measures, &mut ctx)?
                 .execute::<StructArray>(&mut ctx)?;
             assert_eq!(out.len(), groups);
             for (i, column) in [numbers.clone(), strings.clone()].iter().enumerate() {
-                let actual = out.unmasked_field(i).clone().execute::<Canonical>(&mut ctx)?.into_array();
+                let actual = out
+                    .unmasked_field(i)
+                    .clone()
+                    .execute::<Canonical>(&mut ctx)?
+                    .into_array();
                 for row in 0..groups {
-                    assert_eq!(actual.execute_scalar(row, &mut ctx)?, column.execute_scalar(row, &mut ctx)?);
+                    assert_eq!(
+                        actual.execute_scalar(row, &mut ctx)?,
+                        column.execute_scalar(row, &mut ctx)?
+                    );
                 }
             }
             if !measures.is_empty() {
-                let counts = out.unmasked_field(2).clone().execute::<PrimitiveArray>(&mut ctx)?;
+                let counts = out
+                    .unmasked_field(2)
+                    .clone()
+                    .execute::<PrimitiveArray>(&mut ctx)?;
                 for (i, &count) in counts.as_slice::<u64>().iter().enumerate() {
                     assert_eq!(count, ((n - i).div_ceil(groups)) as u64);
                 }

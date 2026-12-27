@@ -200,10 +200,14 @@ fn eval_indices<T: Copy + TryInto<usize>>(codes: &[T], mask: &Mask) -> BitBuffer
             // the search to one bitmap word per code for sparse selections.
             let len = mask.len();
             if len.div_ceil(64) <= codes.len() {
-                if mask.true_count() == 1 && let Some(hit) = mask.first() {
+                if mask.true_count() == 1
+                    && let Some(hit) = mask.first()
+                {
                     return compare_codes(codes, |c| index(&c) == hit);
                 }
-                if mask.false_count() == 1 && let Some(miss) = v.bit_buffer().select_unset(0) {
+                if mask.false_count() == 1
+                    && let Some(miss) = v.bit_buffer().select_unset(0)
+                {
                     return compare_codes(codes, |c| {
                         let code = index(&c);
                         (code < len) & (code != miss)
@@ -231,7 +235,8 @@ mod tests {
     fn single_exception_masks_compare_without_gathering() -> VortexResult<()> {
         let mut ctx = ExecutionCtx::new(VortexSession::empty());
         let pattern = [Some(-1i32), Some(0), None, Some(260), Some(261)];
-        let codes = PrimitiveArray::from_option_iter(pattern.into_iter().cycle().take(131)).into_array();
+        let codes =
+            PrimitiveArray::from_option_iter(pattern.into_iter().cycle().take(131)).into_array();
         GATHERED.set(0);
         for hit in [true, false] {
             let bits = BitBuffer::from_iter((0..264).map(|i| (i == 263) == hit));

@@ -1,12 +1,14 @@
 //! Evaluate a projected array for either scan engine, preserving encoded children.
 
 use vortex_array::arrays::scalar_fn::{AnyScalarFn, ScalarFnArrayExt};
-use vortex_array::arrays::{Dict, ListView, RunEnd, ScalarFn, ScalarFnArray, List, Struct, FixedSizeList};
-use vortex_array::matcher::Matcher;
+use vortex_array::arrays::{
+    Dict, FixedSizeList, List, ListView, RunEnd, ScalarFn, ScalarFnArray, Struct,
+};
 use vortex_array::expr::BoundExpression;
-use vortex_expr::ArrayExprExt;
+use vortex_array::matcher::Matcher;
 use vortex_array::{ArrayEq, ArrayRef, ArraySlots, Canonical, EqMode, ExecutionCtx, IntoArray};
 use vortex_error::VortexResult;
+use vortex_expr::ArrayExprExt;
 use vortex_functions::list_transform::ListTransform;
 
 pub(crate) fn contains_scalar_fn(arr: &ArrayRef) -> bool {
@@ -24,10 +26,7 @@ impl Matcher for NonScalarFn {
 }
 
 /// Resolve pending scalar operations while retaining structural encodings.
-pub fn execute_projected_array(
-    arr: ArrayRef,
-    ctx: &mut ExecutionCtx,
-) -> VortexResult<ArrayRef> {
+pub fn execute_projected_array(arr: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     execute_with(arr, ctx, &mut Evaluated::new)
 }
 
@@ -38,12 +37,17 @@ pub struct Evaluated(ArrayRef, ArrayRef);
 
 impl Evaluated {
     pub fn new(expr: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
-        Ok(Self(expr.clone(), execute_projected_array(expr.clone(), ctx)?))
+        Ok(Self(
+            expr.clone(),
+            execute_projected_array(expr.clone(), ctx)?,
+        ))
     }
     pub fn matches(&self, expr: &ArrayRef) -> bool {
         self.0.array_eq(expr, EqMode::Ptr)
     }
-    pub fn result(&self) -> &ArrayRef { &self.1 }
+    pub fn result(&self) -> &ArrayRef {
+        &self.1
+    }
 }
 
 /// Only the values of an encoding can outlive an individual row slice.
@@ -124,4 +128,3 @@ pub(crate) fn apply_bound_with_row_idx(
     }
     decoded.clone().apply_bound(expr)
 }
-

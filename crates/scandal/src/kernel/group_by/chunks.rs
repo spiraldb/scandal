@@ -22,7 +22,10 @@ pub(super) fn prepare(key: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arr
             return Ok(DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array());
         }
     } else if let Some(parts) = key.as_opt::<Chunked>() {
-        let chunks = parts.iter_chunks().map(|c| prepare(c.clone(), ctx)).collect::<VortexResult<Vec<_>>>()?;
+        let chunks = parts
+            .iter_chunks()
+            .map(|c| prepare(c.clone(), ctx))
+            .collect::<VortexResult<Vec<_>>>()?;
         if let [only] = chunks.as_slice() {
             return Ok(only.clone());
         }
@@ -39,7 +42,11 @@ pub(super) fn prepare(key: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arr
 /// Mark changes independently for each key, including unaligned chunk
 /// boundaries. A boundary needs one logical comparison, never a comparison
 /// of codes from different domains.
-pub(super) fn changes(key: &ArrayRef, starts: &mut [bool], ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+pub(super) fn changes(
+    key: &ArrayRef,
+    starts: &mut [bool],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
     if let Some(parts) = key.as_opt::<Chunked>() {
         let mut base = 0;
         for part in parts.iter_chunks().filter(|p| !p.is_empty()) {
@@ -64,8 +71,10 @@ pub(super) fn changes(key: &ArrayRef, starts: &mut [bool], ctx: &mut ExecutionCt
         let resolved = views.resolved_views();
         for (i, start) in starts.iter_mut().enumerate().skip(1) {
             let left = valid.value(i - 1);
-            *start |= left != valid.value(i) || left && views.views()[i - 1] != views.views()[i]
-                && resolved.bytes(i - 1) != resolved.bytes(i);
+            *start |= left != valid.value(i)
+                || left
+                    && views.views()[i - 1] != views.views()[i]
+                    && resolved.bytes(i - 1) != resolved.bytes(i);
         }
         return Ok(true);
     }
@@ -94,16 +103,25 @@ pub(super) fn changes(key: &ArrayRef, starts: &mut [bool], ctx: &mut ExecutionCt
 /// directly appends each selected string to a builder, even if many run
 /// heads share it. Disjoint code ranges let the host decode once per entry.
 pub(super) fn representatives(
-    key: &ArrayRef, first: &[u64], ctx: &mut ExecutionCtx,
+    key: &ArrayRef,
+    first: &[u64],
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
-    let Some(parts) = key.as_opt::<Chunked>() else { return Ok(None) };
+    let Some(parts) = key.as_opt::<Chunked>() else {
+        return Ok(None);
+    };
     let mut values = Vec::new();
     let mut size = 0usize;
     for part in parts.iter_chunks() {
-        let Some(dict) = part.as_opt::<Dict>() else { return Ok(None) };
+        let Some(dict) = part.as_opt::<Dict>() else {
+            return Ok(None);
+        };
         size = size.saturating_add(dict.values().len());
-        if size > first.len() || size > u32::MAX as usize || dict.values().dtype() != key.dtype()
-            || !dict.codes().all_valid(ctx)? {
+        if size > first.len()
+            || size > u32::MAX as usize
+            || dict.values().dtype() != key.dtype()
+            || !dict.codes().all_valid(ctx)?
+        {
             return Ok(None);
         }
         values.push(dict.values().clone());
@@ -112,7 +130,9 @@ pub(super) fn representatives(
     let mut base = 0;
     let mut offset = 0u32;
     for part in parts.iter_chunks() {
-        let Some(dict) = part.as_opt::<Dict>() else { return Ok(None) };
+        let Some(dict) = part.as_opt::<Dict>() else {
+            return Ok(None);
+        };
         let prim = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
         let width = dict.values().len() as u32;
         let end = base + part.len();
@@ -122,7 +142,9 @@ pub(super) fn representatives(
             let input = prim.as_slice::<T>();
             for &row in &rows[..count] {
                 let code = input[row as usize - base] as u64;
-                if code >= u64::from(width) { return Ok(None); }
+                if code >= u64::from(width) {
+                    return Ok(None);
+                }
                 codes.push(offset + code as u32);
             }
         });
@@ -138,8 +160,11 @@ pub(super) fn representatives(
 /// first row for each local code participates in value hashing. The map
 /// back to rows also resolves duplicate values and both forms of null.
 pub(super) fn indexed(
-    batch: &ArrayRef, keys: &[ArrayRef], aggs: &[AggRequest],
-    opts: &mut GroupByExecOpts<'_>, ctx: &mut ExecutionCtx,
+    batch: &ArrayRef,
+    keys: &[ArrayRef],
+    aggs: &[AggRequest],
+    opts: &mut GroupByExecOpts<'_>,
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let n = batch.len();
     if n > u32::MAX as usize || !keys.iter().any(|k| k.is::<Chunked>()) {
@@ -150,11 +175,16 @@ pub(super) fn indexed(
     // hashing any values. Runs need no product of the code domains.
     let mut domain = 1usize;
     for key in keys {
-        let width = |part: &ArrayRef| part.as_opt::<Dict>().map(|d| d.values().len().min(part.len()));
+        let width = |part: &ArrayRef| {
+            part.as_opt::<Dict>()
+                .map(|d| d.values().len().min(part.len()))
+        };
         let entries = if let Some(parts) = key.as_opt::<Chunked>() {
             let mut largest = 0;
             for part in parts.iter_chunks() {
-                let Some(w) = width(part) else { return Ok(None) };
+                let Some(w) = width(part) else {
+                    return Ok(None);
+                };
                 largest = largest.max(w);
             }
             largest
@@ -177,7 +207,9 @@ pub(super) fn indexed(
         local.clear();
         let mut first = Vec::new();
         let mut visit = |part: &ArrayRef| -> VortexResult<()> {
-            let dict = part.as_opt::<Dict>().ok_or_else(|| vortex_error::vortex_err!("expected a dictionary after domain validation"))?;
+            let dict = part.as_opt::<Dict>().ok_or_else(|| {
+                vortex_error::vortex_err!("expected a dictionary after domain validation")
+            })?;
             let slots = dictionary::DictionaryCodes::new(dict, ctx)?;
             let mut insert = |id: &mut u32| {
                 if *id == u32::MAX {
@@ -196,20 +228,34 @@ pub(super) fn indexed(
             Ok(())
         };
         if let Some(parts) = key.as_opt::<Chunked>() {
-            for part in parts.iter_chunks() { visit(part)?; }
+            for part in parts.iter_chunks() {
+                visit(part)?;
+            }
         } else {
             visit(key)?;
         }
         let reps = key.take(PrimitiveArray::from_iter(first).into_array())?;
-        let Some(width) = hashed::unify(&reps, scratch, ctx)? else { return Ok(None) };
+        let Some(width) = hashed::unify(&reps, scratch, ctx)? else {
+            return Ok(None);
+        };
         size = size.saturating_mul(width);
-        if size > n { return Ok(None); }
+        if size > n {
+            return Ok(None);
+        }
         for (code, &id) in scratch.codes.iter_mut().zip(&local) {
             *code = *code * width + scratch.groups.rows[id as usize] as usize;
         }
     }
     let groups = &mut scratch.groups;
-    if groups.indexed(size, scratch.codes.iter().copied(), (batch, aggs), |_, _| true).is_none() {
+    if groups
+        .indexed(
+            size,
+            scratch.codes.iter().copied(),
+            (batch, aggs),
+            |_, _| true,
+        )
+        .is_none()
+    {
         return Ok(None);
     }
     groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)

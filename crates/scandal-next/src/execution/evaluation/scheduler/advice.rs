@@ -72,7 +72,12 @@ impl Program {
                     continue;
                 }
                 let mut value = page.get().unwrap().lock();
-                let PageData { rows, array, advice: cache, .. } = value.as_mut().unwrap();
+                let PageData {
+                    rows,
+                    array,
+                    advice: cache,
+                    ..
+                } = value.as_mut().unwrap();
                 if cache.as_ref().is_none_or(|(key, _)| *key != id) {
                     let mask = unary(&page.rows, array)?;
                     *cache = Some((id, rows.try_intersect_by_rank(&mask)?));
@@ -129,7 +134,10 @@ impl File {
                 .iter()
                 .all(|&i| covering(&cols[i], rows).all(|j| cols[i].2[j].get().is_some()))
             {
-                *seen = Seen { generation: version, ..Default::default() };
+                *seen = Seen {
+                    generation: version,
+                    ..Default::default()
+                };
                 facts.1.push(c.id());
             }
         }
@@ -137,7 +145,9 @@ impl File {
             return Ok(facts.0.clone());
         }
         while !facts.1.is_empty() && !facts.0.is_empty() {
-            let best = self.pick(d, i, &mut facts, None).expect("only resident tests");
+            let best = self
+                .pick(d, i, &mut facts, None)
+                .expect("only resident tests");
             let id = facts.1.remove(best);
             facts.0 = d.program.test_rows(
                 (id, d.program.query.conditions.get(id).search().as_ref()),

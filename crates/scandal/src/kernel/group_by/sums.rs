@@ -8,7 +8,9 @@ use vortex_array::aggregate_fn::fns::mean::Mean;
 use vortex_array::aggregate_fn::fns::sum::Sum;
 use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::arrays::{BoolArray, DecimalArray};
-use vortex_array::dtype::{DecimalDType, DecimalType, NativeDecimalType, NativePType, Nullability, i256};
+use vortex_array::dtype::{
+    DecimalDType, DecimalType, NativeDecimalType, NativePType, Nullability, i256,
+};
 use vortex_array::match_each_decimal_value_type;
 use vortex_buffer::BufferMut;
 use vortex_mask::Mask;
@@ -46,7 +48,9 @@ impl DecimalAdd for i256 {
 }
 
 pub(super) fn decimal_sum_out_dtype(out: &DType) -> VortexResult<DecimalDType> {
-    if let Some(&dt) = out.as_decimal_opt() { return Ok(dt); }
+    if let Some(&dt) = out.as_decimal_opt() {
+        return Ok(dt);
+    }
     out.as_struct_fields_opt()
         .and_then(|sf| sf.field("sum"))
         .and_then(|dt| dt.as_decimal_opt().copied())
@@ -62,7 +66,9 @@ fn decimal_fits_precision<I: NativeDecimalType>(value: I, out_dec: DecimalDType)
 #[derive(Clone, Copy, Debug)]
 pub(super) enum SlotSum {
     CheckedInteger,
-    Nullable { skip_nans: bool },
+    Nullable {
+        skip_nans: bool,
+    },
     Wide,
     SumV2 {
         skip_nans: bool,
@@ -88,7 +94,9 @@ impl SlotSum {
             return None;
         }
         if let Some(opts) = req.func().as_opt::<crate::plan::NullableSum>() {
-            return Some(Self::Nullable { skip_nans: opts.skip_nans });
+            return Some(Self::Nullable {
+                skip_nans: opts.skip_nans,
+            });
         }
         if let Some(opts) = req.func().as_opt::<SumV2>() {
             return Some(Self::SumV2 {
@@ -241,7 +249,11 @@ impl Slots<'_> {
                     if all_refs_valid {
                         // All referenced rows are valid (including when `dict.values()` contains
                         // only unreferenced nulls): preserve the exact 16-lane reduction order.
-                        self.floats_with_valid(kind, code_slice.iter().map(|&c| $conv(vals[c as usize])), &code_valid)
+                        self.floats_with_valid(
+                            kind,
+                            code_slice.iter().map(|&c| $conv(vals[c as usize])),
+                            &code_valid,
+                        )
                     } else {
                         let (skip_sum, skip_count) = Self::float_nan_flags(kind);
                         let mut states = vec![Partial::<f64>::default(); self.counts.len()];
@@ -405,7 +417,9 @@ impl Slots<'_> {
         let mut index = vec![usize::MAX; self.counts.len()];
         let mut lanes = Vec::new();
         for &slot in self.active {
-            if self.counts[slot] >= FLOAT_SUM_LANES as u64 || (masked[slot] && self.counts[slot] > 2) {
+            if self.counts[slot] >= FLOAT_SUM_LANES as u64
+                || (masked[slot] && self.counts[slot] > 2)
+            {
                 index[slot] = lanes.len();
                 lanes.push(([0.0; FLOAT_SUM_LANES], 0usize));
             }
@@ -416,7 +430,11 @@ impl Slots<'_> {
             let nan = x.is_nan();
             let present = valid.value(i);
             state.count += u64::from(present && (!skip_count || !nan));
-            let x = if !present || (nan && skip_sum) { 0.0 } else { x };
+            let x = if !present || (nan && skip_sum) {
+                0.0
+            } else {
+                x
+            };
             if let Some((sums, next)) = lanes.get_mut(index[slot]) {
                 sums[*next] += x;
                 *next = (*next + 1) % FLOAT_SUM_LANES;
@@ -454,7 +472,8 @@ impl Slots<'_> {
                 }
                 return Ok(PrimitiveArray::from_option_iter(
                     active().map(|p| (p.count != 0).then_some(p.sum)),
-                ).into_array());
+                )
+                .into_array());
             }
             SlotSum::SumV2 { .. } => StructArray::try_new(
                 FieldNames::from(["sum", "is_overflow", "is_empty"]),
@@ -499,7 +518,9 @@ impl Slots<'_> {
             let proven = SumWidth::Wide.narrow(input.as_ref());
             let fits = match input.values_type() {
                 DecimalType::I64 => self.try_narrow(input.buffer::<i64>().as_slice(), proven, sums),
-                DecimalType::I128 => self.try_narrow(input.buffer::<i128>().as_slice(), proven, sums),
+                DecimalType::I128 => {
+                    self.try_narrow(input.buffer::<i128>().as_slice(), proven, sums)
+                }
                 _ => false,
             };
             if fits {
@@ -596,8 +617,10 @@ impl Slots<'_> {
                     vortex_bail!("grouped decimal sum overflow");
                 }
                 return Ok(DecimalArray::from_option_iter(
-                    active().map(|p| (p.count != 0).then_some(p.sum)), out_dec,
-                ).into_array());
+                    active().map(|p| (p.count != 0).then_some(p.sum)),
+                    out_dec,
+                )
+                .into_array());
             }
             SlotSum::SumV2 { .. } => {
                 let mut sums = BufferMut::<I>::with_capacity(n);

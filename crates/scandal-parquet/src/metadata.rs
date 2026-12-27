@@ -178,7 +178,8 @@ impl ParquetSchemaMap {
     // independent parquet-cpp version (e.g. 1.5.1-SNAPSHOT for PyArrow 3).
     pub(crate) fn writer_compares_signed_bytes(metadata: &ParquetMetaData) -> bool {
         let Some(version) = metadata.file_metadata().created_by().and_then(|writer| {
-            writer.strip_prefix("parquet-cpp version ")
+            writer
+                .strip_prefix("parquet-cpp version ")
                 .or_else(|| writer.strip_prefix("parquet-cpp-arrow version "))
         }) else {
             return false;

@@ -2,9 +2,9 @@
 mod live;
 use crate::decode::scope::{self, Address, Args};
 use crate::plan::{ColumnPlan, Need, Object, Shape, Span};
-use scandal::kernel::RowSet;
 use crate::seam::Bytes;
 use parking_lot::Mutex;
+use scandal::kernel::RowSet;
 use scandal_next_core::Link;
 use scandal_next_core::seam::Buffer;
 use scandal_next_core::work::{Ask, Charge, Memory, Slot};
@@ -27,7 +27,9 @@ impl Traffic {
     pub(crate) fn snapshot(&self) -> crate::scan::Stats {
         let [reads, bytes_read, bytes_bridged] = self.issued.each_ref().map(|n| n.load(Relaxed));
         crate::scan::Stats {
-            reads, bytes_read, bytes_bridged,
+            reads,
+            bytes_read,
+            bytes_bridged,
             bytes_in_flight: self.flying.load(Relaxed),
             bytes_overlapping: self.overlap.load(Relaxed),
             needs_withdrawn: self.withdrawn.load(Relaxed),
@@ -74,23 +76,35 @@ impl<W> Reads<W> {
         traffic: Arc<Traffic>,
     ) -> Self {
         Self {
-            memory, wake, link, traffic,
+            memory,
+            wake,
+            link,
+            traffic,
             ask: Ask::new(move || reader()),
             count: Default::default(),
             bytes: Default::default(),
             blocked: Default::default(),
             landed: Default::default(),
             live: Arc::default(),
-            queue: Mutex::new(Queue { pending: BTreeMap::new(), subscriptions: vec![] }),
+            queue: Mutex::new(Queue {
+                pending: BTreeMap::new(),
+                subscriptions: vec![],
+            }),
         }
     }
 
     /// Avoid making per-record slots only to join them back together.
     /// The leading and trailing holes count against the same price.
     pub fn whole(&self, stream: &ColumnPlan, base: u64, rows: &RowSet) -> bool {
-        let Shape::Leaf(leaf) = stream.shape() else { return false };
-        let [Need::Bytes(span)] = leaf.inputs() else { return false };
-        let Some(stride) = stream.dtype().element_size() else { return false };
+        let Shape::Leaf(leaf) = stream.shape() else {
+            return false;
+        };
+        let [Need::Bytes(span)] = leaf.inputs() else {
+            return false;
+        };
+        let Some(stride) = stream.dtype().element_size() else {
+            return false;
+        };
         if (stride as u64).checked_mul(stream.rows()) != Some(u64::from(span.len))
             || span.len as usize + rows.len() as usize * stride > self.memory.available()
         {
@@ -118,14 +132,23 @@ impl<W> Reads<W> {
         let pending = self.bytes.load(Relaxed) as usize;
         let (read, made) = growth;
         // Before the first decode, reserve the pending payload itself.
-        let decoded = (pending as u128 * u128::from(made)).checked_div(u128::from(read))
-            .and_then(|b| usize::try_from(b).ok()).unwrap_or(pending);
-        let spare = self.memory.available().saturating_sub(pending.saturating_add(decoded));
+        let decoded = (pending as u128 * u128::from(made))
+            .checked_div(u128::from(read))
+            .and_then(|b| usize::try_from(b).ok())
+            .unwrap_or(pending);
+        let spare = self
+            .memory
+            .available()
+            .saturating_sub(pending.saturating_add(decoded));
         let gap = spare / self.count.load(Relaxed).max(1);
         self.pull_gap().min(gap as u64)
     }
 
-    pub fn retain(&self, mark: impl FnOnce(), mut keep: impl FnMut(&Slot<VortexResult<Bytes>, W>, bool) -> bool) {
+    pub fn retain(
+        &self,
+        mark: impl FnOnce(),
+        mut keep: impl FnMut(&Slot<VortexResult<Bytes>, W>, bool) -> bool,
+    ) {
         let mut queue = self.queue.lock();
         mark();
         for piece in queue.subscriptions.drain(..) {
@@ -146,14 +169,21 @@ impl<W> Reads<W> {
         self.bytes.store(bytes, Release);
         self.count.store(queue.pending.len(), Release);
     }
-
 }
 
 /// Record refinements can have one argument per selected lane. Build
 /// the index once per attempt, including after a second input wave.
-pub(crate) fn indexed<W>(args: &Args<W>) -> impl Fn(&Address) -> Option<VortexResult<ByteBuffer>> + '_ {
+pub(crate) fn indexed<W>(
+    args: &Args<W>,
+) -> impl Fn(&Address) -> Option<VortexResult<ByteBuffer>> + '_ {
     let index: rustc_hash::FxHashMap<_, _> = args.iter().map(|(a, slot)| (a, slot)).collect();
-    move |a| index.get(a)?.get().cloned().map(|result| result.map(|b| b.0))
+    move |a| {
+        index
+            .get(a)?
+            .get()
+            .cloned()
+            .map(|result| result.map(|b| b.0))
+    }
 }
 
 pub(crate) fn bytes<W>(args: &Args<W>, span: &Address) -> Option<VortexResult<ByteBuffer>> {
@@ -212,7 +242,14 @@ impl<D: Driver> Flight<D> {
             }
         });
         let bytes = match result {
-            Ok(b) => d.reads().paid(Address { span, ..pieces[0].0.clone() }, b, credit),
+            Ok(b) => d.reads().paid(
+                Address {
+                    span,
+                    ..pieces[0].0.clone()
+                },
+                b,
+                credit,
+            ),
             Err(e) => {
                 // A transport failure follows the same path as a parse failure.
                 // Each consumer knows whether it can proceed without this input.
@@ -231,7 +268,10 @@ impl<D: Driver> Flight<D> {
         // Copy only when ordinary credit covers both allocations.
         let mut copies = d.reads().memory.empty();
         let pack = d.pack_ranges() && {
-            let useful = pieces.iter().map(|(a, _)| a.span.len as usize).sum::<usize>();
+            let useful = pieces
+                .iter()
+                .map(|(a, _)| a.span.len as usize)
+                .sum::<usize>();
             useful < bytes.0.len() && copies.extend(useful)
         };
         let mut first = true;
@@ -248,7 +288,9 @@ impl<D: Driver> Flight<D> {
             let mut part = bytes.slice(at..at + s.len as usize);
             if pack {
                 let copy = ByteBuffer::copy_from_aligned(part.0.as_slice(), part.0.alignment());
-                part = d.reads().paid(addr, copy, copies.split(s.len as usize).unwrap());
+                part = d
+                    .reads()
+                    .paid(addr, copy, copies.split(s.len as usize).unwrap());
             }
             slot.land(Ok(part), D::landed);
         }
@@ -271,7 +313,6 @@ impl<D: Driver> Flight<D> {
     }
 }
 
-
 /// Delivery order and admission belong to the driver. A subscriber never has
 /// to know the physical read or how many other inputs it covers.
 pub(crate) trait Driver: Sized {
@@ -282,14 +323,28 @@ pub(crate) trait Driver: Sized {
     fn gap_limit(&self) -> impl Fn(&Address) -> u64;
     fn priority(&self) -> impl Fn(&Self::User) -> bool;
     fn scattered(&self) -> bool;
-    fn pack_ranges(&self) -> bool { false }
-    fn decode_room(&self) -> usize { self.reads().traffic.flying.load(Relaxed) }
-    fn constrained(&self) -> bool { false }
+    fn pack_ranges(&self) -> bool {
+        false
+    }
+    fn decode_room(&self) -> usize {
+        self.reads().traffic.flying.load(Relaxed)
+    }
+    fn constrained(&self) -> bool {
+        false
+    }
     fn settled(&self) {}
     fn remember(&self, _span: Span, _source: &scope::Source, _bytes: &ByteBuffer) {}
-    fn track(&self) -> bool { false }
+    fn track(&self) -> bool {
+        false
+    }
     const CONTINUATION: Option<fn(&Self::User) -> bool> = None;
-    fn wanted(&self, _piece: &Piece<Self::User>, _cancelled: &mut Vec<scandal_next_core::work::Resume>) -> bool { true }
+    fn wanted(
+        &self,
+        _piece: &Piece<Self::User>,
+        _cancelled: &mut Vec<scandal_next_core::work::Resume>,
+    ) -> bool {
+        true
+    }
 
     fn add(&self, first: bool, args: impl Iterator<Item = Instance<Self::User>>) {
         let io = self.reads();
@@ -318,7 +373,11 @@ pub(crate) trait Driver: Sized {
     }
 
     fn subscribe(&self, args: Args<Self::User>) {
-        self.add(true, args.into_iter().map(|(addr, slot)| (addr, Arc::downgrade(&slot))));
+        self.add(
+            true,
+            args.into_iter()
+                .map(|(addr, slot)| (addr, Arc::downgrade(&slot))),
+        );
         self.changed()
     }
 
@@ -374,7 +433,8 @@ pub(crate) trait Driver: Sized {
             .is_some_and(|(_, v)| v.iter().all(|p| p.strong_count() == 0))
         {
             let (addr, slots) = queue.pending.pop_first().unwrap();
-            self.reads().bytes
+            self.reads()
+                .bytes
                 .fetch_sub(slots.len() as u64 * u64::from(addr.span.len), AcqRel);
         }
         self.reads().count.store(queue.pending.len(), Release);
@@ -385,11 +445,9 @@ pub(crate) trait Driver: Sized {
         let mut required = false;
         if self.constrained() || self.reads().bytes.load(Acquire) >= room as u64 {
             if let Some((key, _)) = queue.pending.iter().find(|(_, slots)| {
-                slots.iter().any(|p| {
-                    p.upgrade().is_some_and(|s| {
-                        s.any_waiter(&urgent)
-                    })
-                })
+                slots
+                    .iter()
+                    .any(|p| p.upgrade().is_some_and(|s| s.any_waiter(&urgent)))
             }) {
                 seed = key;
                 required = true;
@@ -403,9 +461,10 @@ pub(crate) trait Driver: Sized {
         if !required
             && let Some(continuation) = Self::CONTINUATION
             && let Some((key, _)) = queue.pending.iter().find(|(k, slots)| {
-                k.span.len as usize <= room && slots.iter().any(|p| {
-                    p.upgrade().is_some_and(|s| s.any_waiter(continuation))
-                })
+                k.span.len as usize <= room
+                    && slots
+                        .iter()
+                        .any(|p| p.upgrade().is_some_and(|s| s.any_waiter(continuation)))
             })
         {
             seed = key;
@@ -416,7 +475,9 @@ pub(crate) trait Driver: Sized {
         if let Some(bytes) = live.lend(seed) {
             let key = seed.clone();
             let slots = queue.pending.remove(&key).unwrap();
-            self.reads().bytes.fetch_sub(slots.len() as u64 * u64::from(key.span.len), AcqRel);
+            self.reads()
+                .bytes
+                .fetch_sub(slots.len() as u64 * u64::from(key.span.len), AcqRel);
             self.reads().count.store(queue.pending.len(), Release);
             drop(live);
             drop(urgent);
@@ -486,7 +547,8 @@ pub(crate) trait Driver: Sized {
                 continue;
             }
             if !pieces.is_empty() && from < run.end {
-                self.reads().traffic
+                self.reads()
+                    .traffic
                     .overlap
                     .fetch_add(to.min(run.end) - from, Relaxed);
             }
@@ -501,10 +563,13 @@ pub(crate) trait Driver: Sized {
         // If priority chose a continuation in the middle, an earlier
         // hint can ride on that same allocation. Preserve its credit.
         while !physical && !pieces.is_empty() {
-            let Some((key, slots)) = queue.pending.range(..&seed).next_back() else { break };
+            let Some((key, slots)) = queue.pending.range(..&seed).next_back() else {
+                break;
+            };
             let span = key.span;
             let end = span.offset + u64::from(span.len);
-            if key.source != seed.source || end > run.end
+            if key.source != seed.source
+                || end > run.end
                 || run.end - span.offset > cap
                 || run.start.saturating_sub(end) > gap(&seed)
                 || slots.iter().all(|p| p.strong_count() == 0)

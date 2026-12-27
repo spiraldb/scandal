@@ -79,9 +79,7 @@ fn matches_partition(
     data: &DataFile,
     data_ids: &BTreeMap<i32, String>,
 ) -> bool {
-    if spec != data.partition_spec_id
-        || partition.len() != data.partition.len()
-    {
+    if spec != data.partition_spec_id || partition.len() != data.partition.len() {
         return false;
     }
     if ids.is_empty() && data_ids.is_empty() {
@@ -186,7 +184,10 @@ impl ResolvedSnapshot {
     ) -> VortexResult<Self> {
         let (snapshot, positions) = Self::resolve_with_positions(snapshot, decoded)?;
         if !positions.is_empty() {
-            vortex_bail!("unsupported Iceberg position delete file {}", positions[0].path);
+            vortex_bail!(
+                "unsupported Iceberg position delete file {}",
+                positions[0].path
+            );
         }
         Ok(snapshot)
     }
@@ -263,8 +264,13 @@ impl ResolvedSnapshot {
                         vortex_err!("missing snapshot ID for existing file {}", f.file_path)
                     })?;
                 if f.content == 1 && f.file_format.eq_ignore_ascii_case("parquet") {
-                    let info = (sequence_number, descriptor.partition_spec_id, &manifest.partition_ids);
-                    if f.content_offset.is_some() || f.content_size_in_bytes.is_some()
+                    let info = (
+                        sequence_number,
+                        descriptor.partition_spec_id,
+                        &manifest.partition_ids,
+                    );
+                    if f.content_offset.is_some()
+                        || f.content_size_in_bytes.is_some()
                         || f.referenced_data_file.as_deref() == Some("")
                         || positions.insert(f.file_path.clone(), (f, info)).is_some()
                     {
@@ -336,9 +342,9 @@ impl ResolvedSnapshot {
         for file in &mut files {
             if let Some((dv, ids)) = deletes.remove(&file.path) {
                 if dv.sequence_number < file.sequence_number
-                    || data_ids
-                        .get(&file.path)
-                        .is_none_or(|data| !matches_partition(dv.partition_spec_id, &dv.partition, ids, file, data))
+                    || data_ids.get(&file.path).is_none_or(|data| {
+                        !matches_partition(dv.partition_spec_id, &dv.partition, ids, file, data)
+                    })
                     || dv.row_count > file.row_count
                 {
                     vortex_bail!("invalid deletion vector for {}", file.path);
@@ -354,7 +360,10 @@ impl ResolvedSnapshot {
             let mut targets = Vec::new();
             for (index, file) in files.iter().enumerate() {
                 if file.sequence_number <= seq
-                    && delete.referenced_data_file.as_ref().is_none_or(|p| p == &file.path)
+                    && delete
+                        .referenced_data_file
+                        .as_ref()
+                        .is_none_or(|p| p == &file.path)
                     && matches_partition(spec, &delete.partition, ids, file, data_ids[&file.path])
                 {
                     if file.dv.is_some() {

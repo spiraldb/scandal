@@ -751,10 +751,19 @@ async fn later_files_are_pinned_only_when_requested() {
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(table)).unwrap();
     let sql = "SELECT a FROM t";
-    let plan = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+    let plan = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
     std::fs::rename(&saved, &paths[1]).unwrap();
     let batches = collect(plan, ctx.task_ctx()).await.unwrap();
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 200);
+    assert_eq!(
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        200
+    );
     std::fs::write(&paths[1], []).unwrap();
     let result = ctx.sql(sql).await.unwrap().collect().await.unwrap_err();
     assert!(result.to_string().contains("changed"), "{result}");

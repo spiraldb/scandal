@@ -330,12 +330,9 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
                 // The worker owns this seat until finish. Its callbacks
                 // may release credit and wake another scheduler.
                 let mut state = self.seats[seat].lock().unwrap().take().unwrap();
-                let result = take(
-                    op,
-                    start..start + size,
-                    &mut state,
-                    &|op, units, floor| self.publish(op, units, floor),
-                );
+                let result = take(op, start..start + size, &mut state, &|op, units, floor| {
+                    self.publish(op, units, floor)
+                });
                 *self.seats[seat].lock().unwrap() = Some(state);
                 if let Err(e) = result {
                     self.fail(Failure::Format(e))

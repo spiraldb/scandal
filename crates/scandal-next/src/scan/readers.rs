@@ -15,13 +15,21 @@ pub trait ReadSource {
 }
 
 impl ReadSource for Scan {
-    fn more_reads(&self) -> usize { Scan::more_reads(self) }
-    fn next_read(&self, now: u64) -> Option<Read> { Scan::next_read(self, now) }
+    fn more_reads(&self) -> usize {
+        Scan::more_reads(self)
+    }
+    fn next_read(&self, now: u64) -> Option<Read> {
+        Scan::next_read(self, now)
+    }
 }
 
 impl<T: ReadSource> ReadSource for Arc<T> {
-    fn more_reads(&self) -> usize { (**self).more_reads() }
-    fn next_read(&self, now: u64) -> Option<Read> { (**self).next_read(now) }
+    fn more_reads(&self) -> usize {
+        (**self).more_reads()
+    }
+    fn next_read(&self, now: u64) -> Option<Read> {
+        (**self).next_read(now)
+    }
 }
 
 /// One per scan. The host schedules each returned reader on its own executor.

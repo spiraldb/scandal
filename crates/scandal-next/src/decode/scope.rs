@@ -1,10 +1,10 @@
 //! Resolve local numbers before flattening a recipe. A parser sees its numbered arguments,
 //! while the byte registry and the queue see the revision named by the declaring scope.
 use super::*;
-use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
 use crate::plan::Object;
 use crate::plan::{AnyCell, Evidence, Need, Retained, SortKey};
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use std::sync::{OnceLock, Weak};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -74,8 +74,7 @@ impl Sources {
 }
 
 pub(crate) type Args<W> = Vec<(Address, Arc<Slot<VortexResult<Bytes>, W>>)>;
-type Keys<W> =
-    FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, W>>>;
+type Keys<W> = FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, W>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
 pub(crate) struct Scope<W> {
@@ -190,20 +189,14 @@ impl<W> Scope<W> {
         }
     }
 
-    pub(crate) fn find(
-        &self,
-        cell: &Arc<dyn AnyCell>,
-    ) -> Option<(&Self, Arc<Shared>)> {
+    pub(crate) fn find(&self, cell: &Arc<dyn AnyCell>) -> Option<(&Self, Arc<Shared>)> {
         self.above.as_ref().and_then(|a| a.find(cell)).or_else(|| {
             let key = Arc::as_ptr(cell).cast::<()>() as usize;
             Some((self, self.made.lock().get(&key)?.upgrade()?))
         })
     }
 
-    pub(crate) fn intern(
-        &self,
-        cell: Arc<dyn AnyCell>,
-    ) -> Arc<Shared> {
+    pub(crate) fn intern(&self, cell: Arc<dyn AnyCell>) -> Arc<Shared> {
         if let Some((_, shared)) = self.above.as_ref().and_then(|a| a.find(&cell)) {
             return shared;
         }
@@ -263,11 +256,7 @@ impl<W> Scope<W> {
             .map_or_else(|| addr.clone(), |a| a.short(addr))
     }
 
-    pub(crate) fn extend(
-        &self,
-        addr: &Address,
-        read: &Read<'_>,
-    ) -> Option<VortexResult<Bytes>> {
+    pub(crate) fn extend(&self, addr: &Address, read: &Read<'_>) -> Option<VortexResult<Bytes>> {
         let head = self.short(addr);
         if head == *addr {
             return None;

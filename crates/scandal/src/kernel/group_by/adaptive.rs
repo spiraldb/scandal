@@ -2,10 +2,10 @@
 
 use std::hash::BuildHasher;
 
+use super::stream::SAMPLE;
 use super::*;
 use crate::kernel::cost::{GATHER_NS, host_row_ns};
 use rustc_hash::FxBuildHasher;
-use super::stream::SAMPLE;
 use vortex_array::arrays::{DictArray, Primitive, VarBinViewArray};
 use vortex_buffer::BitBuffer;
 
@@ -18,8 +18,19 @@ pub fn eval_grouped_partials(
     scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
-    let opts = GroupByExecOpts { slots: None, reorderable_floats: false, scratch };
-    let result = eval_group_by_chunk_inner(batch, keys, measures, &mut PolicyHandle::Adaptive, opts, ctx);
+    let opts = GroupByExecOpts {
+        slots: None,
+        reorderable_floats: false,
+        scratch,
+    };
+    let result = eval_group_by_chunk_inner(
+        batch,
+        keys,
+        measures,
+        &mut PolicyHandle::Adaptive,
+        opts,
+        ctx,
+    );
     scratch.release();
     result
 }
@@ -36,11 +47,16 @@ pub(super) fn pays(rows: usize, groups: usize, keys: usize, states: usize) -> bo
 
 /// Resolve lazy gathers before export. Gathering views alone still retains
 /// every outlined string in the source buffers.
-pub(super) fn compact(out: ArrayRef, keys: usize, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+pub(super) fn compact(
+    out: ArrayRef,
+    keys: usize,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
     let groups = out.execute::<StructArray>(ctx)?;
     let mut fields = groups.iter_unmasked_fields().cloned().collect::<Vec<_>>();
     for (i, field) in fields.iter_mut().enumerate() {
-        if i < keys && let Some(dict) = field.as_opt::<Dict>()
+        if i < keys
+            && let Some(dict) = field.as_opt::<Dict>()
             && matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_))
             && dict.values().len() <= groups.len()
         {
@@ -52,12 +68,22 @@ pub(super) fn compact(out: ArrayRef, keys: usize, ctx: &mut ExecutionCtx) -> Vor
         }
         // A singleton MIN or MAX can also alias the entire source buffer.
         if matches!(field.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-            *field = field.clone().execute::<VarBinViewArray>(ctx)?.compact_with_threshold(1.0, ctx)?.into_array();
+            *field = field
+                .clone()
+                .execute::<VarBinViewArray>(ctx)?
+                .compact_with_threshold(1.0, ctx)?
+                .into_array();
         } else if i < keys {
             *field = field.clone().execute::<Canonical>(ctx)?.into_array();
         }
     }
-    Ok(StructArray::try_new(groups.names().clone(), fields, groups.len(), Validity::NonNullable)?.into_array())
+    Ok(StructArray::try_new(
+        groups.names().clone(),
+        fields,
+        groups.len(),
+        Validity::NonNullable,
+    )?
+    .into_array())
 }
 
 /// A run is already a partial group. Compare
@@ -76,7 +102,8 @@ pub(super) fn runs(
     if !counts_only && n > u32::MAX as usize {
         return Ok(None);
     }
-    let single_string = keys.len() == 1 && matches!(keys[0].dtype(), DType::Utf8(_) | DType::Binary(_));
+    let single_string =
+        keys.len() == 1 && matches!(keys[0].dtype(), DType::Utf8(_) | DType::Binary(_));
     // Single strings use the hash kernel for DISTINCT and measures
     // requiring value comparisons. Shared views only carry counts.
     if single_string && (aggs.is_empty() || !counts_only) {
@@ -87,13 +114,18 @@ pub(super) fn runs(
     }
     // A change in the leading key alone ends a tuple run. Check a
     // short prefix before allocating flags or decoding the other keys.
-    if keys.len() > 1 && n >= 2 * SAMPLE && keys[0].dtype().is_int()
+    if keys.len() > 1
+        && n >= 2 * SAMPLE
+        && keys[0].dtype().is_int()
         && let Some(prim) = keys[0].as_opt::<Primitive>()
         && keys[0].all_valid(ctx)?
     {
         let prim = prim.into_owned();
         let changes = match_each_integer_ptype!(prim.ptype(), |T| {
-            prim.as_slice::<T>()[..=SAMPLE].windows(2).filter(|p| p[0] != p[1]).count()
+            prim.as_slice::<T>()[..=SAMPLE]
+                .windows(2)
+                .filter(|p| p[0] != p[1])
+                .count()
         });
         if !pays(SAMPLE, changes, keys.len(), aggs.len()) {
             return singleton_groups(batch, keys.to_vec(), aggs, ctx).map(Some);
@@ -105,16 +137,25 @@ pub(super) fn runs(
     starts[0] = true;
     for key in keys {
         if key.is::<Dict>() || key.dtype().is_int() || key.is::<Chunked>() {
-            if !chunks::changes(key, starts, ctx)? { return Ok(None); }
+            if !chunks::changes(key, starts, ctx)? {
+                return Ok(None);
+            }
         } else if matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-            if !key.all_valid(ctx)? { return Ok(None); }
+            if !key.all_valid(ctx)? {
+                return Ok(None);
+            }
             let views = key.clone().execute::<VarBinViewArray>(ctx)?;
             let pairs = starts[1..].iter_mut().zip(views.views().windows(2));
             if keys.len() == 1 {
                 let buffers = (0..views.data_buffers().len())
-                    .map(|i| views.buffer(i).as_slice()).collect::<Vec<_>>();
-                let referenced = views.views().iter().filter(|v| !v.is_inlined())
-                    .map(|v| u64::from(v.len())).sum::<u64>();
+                    .map(|i| views.buffer(i).as_slice())
+                    .collect::<Vec<_>>();
+                let referenced = views
+                    .views()
+                    .iter()
+                    .filter(|v| !v.is_inlined())
+                    .map(|v| u64::from(v.len()))
+                    .sum::<u64>();
                 let retained = buffers.iter().map(|b| b.len() as u64).sum::<u64>();
                 // Even if every key is unique, compacting views and adding
                 // counts costs less than carrying the unselected payload.
@@ -126,7 +167,8 @@ pub(super) fn runs(
                 }
                 for (start, pair) in pairs {
                     let (a, b) = (&pair[0], &pair[1]);
-                    *start = a != b && (a.head() != b.head() || a.bytes(&buffers) != b.bytes(&buffers));
+                    *start =
+                        a != b && (a.head() != b.head() || a.bytes(&buffers) != b.bytes(&buffers));
                 }
             } else {
                 // Keep tuple comparisons columnar. Distinct locations for equal
@@ -148,21 +190,35 @@ pub(super) fn runs(
 }
 
 pub(super) fn emit_runs(
-    batch: &ArrayRef, keys: &[ArrayRef], aggs: &[AggRequest],
-    scratch: &mut GroupScratch, first: Vec<u64>, ctx: &mut ExecutionCtx,
+    batch: &ArrayRef,
+    keys: &[ArrayRef],
+    aggs: &[AggRequest],
+    scratch: &mut GroupScratch,
+    first: Vec<u64>,
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let n = batch.len();
-    if let Some(sum) = fused::ordered_sum(batch, aggs, Some((&first, &mut scratch.groups.sums)), ctx)? {
+    if let Some(sum) =
+        fused::ordered_sum(batch, aggs, Some((&first, &mut scratch.groups.sums)), ctx)?
+    {
         let len = first.len();
         let mut fields = representatives(keys, first, ctx)?;
         fields.push(sum);
-        let out = StructArray::try_new(group_by_field_names(keys.len(), 1), fields, len, Validity::NonNullable)?;
+        let out = StructArray::try_new(
+            group_by_field_names(keys.len(), 1),
+            fields,
+            len,
+            Validity::NonNullable,
+        )?;
         return compact(out.into_array(), keys.len(), ctx);
     }
     let counts = (!aggs.is_empty()).then(|| {
-        PrimitiveArray::from_iter(first.iter().enumerate().map(|(i, &start)| {
-            first.get(i + 1).copied().unwrap_or(n as u64) - start
-        }))
+        PrimitiveArray::from_iter(
+            first
+                .iter()
+                .enumerate()
+                .map(|(i, &start)| first.get(i + 1).copied().unwrap_or(n as u64) - start),
+        )
     });
     emit_groups(batch, keys, aggs, scratch, first, counts, ctx)
 }
@@ -170,12 +226,19 @@ pub(super) fn emit_runs(
 /// Codes and single-byte views are already dense digits. Equal codes imply
 /// equal keys. Aliases can split a partial, which the host merges.
 pub(super) fn string_slots(
-    batch: &ArrayRef, keys: &[ArrayRef], aggs: &[AggRequest],
-    opts: &mut GroupByExecOpts<'_>, ctx: &mut ExecutionCtx,
+    batch: &ArrayRef,
+    keys: &[ArrayRef],
+    aggs: &[AggRequest],
+    opts: &mut GroupByExecOpts<'_>,
+    ctx: &mut ExecutionCtx,
 ) -> VortexResult<Option<ArrayRef>> {
     let n = batch.len();
-    if n > u32::MAX as usize || keys.len() < 2 || aggs.iter().all(AggRequest::is_row_count)
-        || !keys.iter().all(|k| matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_)))
+    if n > u32::MAX as usize
+        || keys.len() < 2
+        || aggs.iter().all(AggRequest::is_row_count)
+        || !keys
+            .iter()
+            .all(|k| matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_)))
     {
         return Ok(None);
     }
@@ -190,14 +253,20 @@ pub(super) fn string_slots(
             let width = dict.values().len();
             let radix = width + usize::from(!mask.all_true());
             size = size.saturating_mul(radix);
-            if size > n / 2 { return Ok(None); }
+            if size > n / 2 {
+                return Ok(None);
+            }
             match_each_integer_ptype!(digits.ptype(), |T| {
                 for (i, (code, &v)) in codes.iter_mut().zip(digits.as_slice::<T>()).enumerate() {
                     let digit = if !mask.all_true() && !mask.value(i) {
                         width
                     } else {
-                        let Some(d) = usize::try_from(v).ok() else { return Ok(None) };
-                        if d >= width { return Ok(None); }
+                        let Some(d) = usize::try_from(v).ok() else {
+                            return Ok(None);
+                        };
+                        if d >= width {
+                            return Ok(None);
+                        }
                         d
                     };
                     *code = *code * radix + digit;
@@ -205,24 +274,33 @@ pub(super) fn string_slots(
             });
         } else {
             let array = key.clone().execute::<VarBinViewArray>(ctx)?;
-            if !array.all_valid(ctx)? { return Ok(None); }
+            if !array.all_valid(ctx)? {
+                return Ok(None);
+            }
             let (mut lo, mut hi) = (u8::MAX, 0u8);
             for view in array.views() {
-                if view.len() != 1 { return Ok(None); }
+                if view.len() != 1 {
+                    return Ok(None);
+                }
                 let value = view.prefix()[0];
                 lo = lo.min(value);
                 hi = hi.max(value);
             }
             let radix = usize::from(hi - lo) + 1;
             size = size.saturating_mul(radix);
-            if size > n / 2 { return Ok(None); }
+            if size > n / 2 {
+                return Ok(None);
+            }
             for (code, view) in codes.iter_mut().zip(array.views()) {
                 *code = *code * radix + usize::from(view.prefix()[0] - lo);
             }
         }
     }
     let groups = &mut opts.scratch.groups;
-    if groups.indexed(size, codes.iter().copied(), (batch, aggs), |_, _| true).is_none() {
+    if groups
+        .indexed(size, codes.iter().copied(), (batch, aggs), |_, _| true)
+        .is_none()
+    {
         return Ok(None);
     }
     groups.aggregate(batch, keys, aggs, opts.reorderable_floats, ctx)
@@ -262,22 +340,33 @@ fn shared_views(
     emit_groups(batch, keys, aggs, scratch, first, counts, ctx)
 }
 
-fn representatives(keys: &[ArrayRef], first: Vec<u64>, ctx: &mut ExecutionCtx) -> VortexResult<Vec<ArrayRef>> {
+fn representatives(
+    keys: &[ArrayRef],
+    first: Vec<u64>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Vec<ArrayRef>> {
     let len = first.len();
     let take = PrimitiveArray::from_iter(first);
-    keys.iter().map(|k| {
-        if matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_))
-            && let Some(out) = chunks::representatives(k, take.as_slice::<u64>(), ctx)?
-        {
-            return Ok(out);
-        }
-        if let Some(dict) = k.as_opt::<Dict>() && matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_))
-            && dict.values().len() <= len
-        {
-            return Ok(DictArray::try_new(dict.codes().take(take.clone().into_array())?, dict.values().clone())?.into_array());
-        }
-        k.take(take.clone().into_array())
-    }).collect()
+    keys.iter()
+        .map(|k| {
+            if matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_))
+                && let Some(out) = chunks::representatives(k, take.as_slice::<u64>(), ctx)?
+            {
+                return Ok(out);
+            }
+            if let Some(dict) = k.as_opt::<Dict>()
+                && matches!(k.dtype(), DType::Utf8(_) | DType::Binary(_))
+                && dict.values().len() <= len
+            {
+                return Ok(DictArray::try_new(
+                    dict.codes().take(take.clone().into_array())?,
+                    dict.values().clone(),
+                )?
+                .into_array());
+            }
+            k.take(take.clone().into_array())
+        })
+        .collect()
 }
 
 fn emit_groups(
@@ -301,9 +390,14 @@ fn emit_groups(
             groups.active.clear();
             groups.active.extend(0..len);
             let slots = Slots {
-                rows: &[], counts, active: &groups.active, reorderable_floats: false,
+                rows: &[],
+                counts,
+                active: &groups.active,
+                reorderable_floats: false,
             };
-            let out = if let Some(outputs) = slots.fused(fused::Layout::Runs, batch, aggs, &mut groups.sums, ctx)? {
+            let out = if let Some(outputs) =
+                slots.fused(fused::Layout::Runs, batch, aggs, &mut groups.sums, ctx)?
+            {
                 fields.extend(outputs);
                 let names = group_by_field_names(keys.len(), aggs.len());
                 StructArray::try_new(names, fields, len, Validity::NonNullable)?.into_array()
@@ -313,7 +407,13 @@ fn emit_groups(
                 for (slot, &count) in counts.iter().enumerate() {
                     rows.resize(rows.len() + count as usize, u32::try_from(slot)?);
                 }
-                Slots { rows, ..slots }.reduce_separately(batch, fields, aggs, &mut groups.sums, ctx)?
+                Slots { rows, ..slots }.reduce_separately(
+                    batch,
+                    fields,
+                    aggs,
+                    &mut groups.sums,
+                    ctx,
+                )?
             };
             return compact(out, keys.len(), ctx);
         }

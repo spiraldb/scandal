@@ -121,10 +121,7 @@ pub(super) fn empty_canonical(dtype: &DType) -> ArrayRef {
 /// Converts accumulated validity bits into a Vortex [`Validity`] strictly matching `dtype`'s
 /// nullability invariant (rejecting actual nulls in a `NonNullable` column and compacting
 /// all-valid bitmaps).
-pub fn finalize_validity(
-    validity: Option<BitBufferMut>,
-    dtype: &DType,
-) -> VortexResult<Validity> {
+pub fn finalize_validity(validity: Option<BitBufferMut>, dtype: &DType) -> VortexResult<Validity> {
     match validity {
         Some(b) => {
             let bits = b.freeze();
@@ -237,11 +234,7 @@ enum AccumulatorInner {
 }
 
 impl PageAccumulator {
-    pub fn new(
-        layout: PageLayout,
-        expected_count: usize,
-        allocator: &BufferAllocatorRef,
-    ) -> Self {
+    pub fn new(layout: PageLayout, expected_count: usize, allocator: &BufferAllocatorRef) -> Self {
         let inner = match layout {
             PageLayout::NarrowInt32(PType::I8 | PType::U8)
             | PageLayout::NarrowInt64(DecimalType::I8)

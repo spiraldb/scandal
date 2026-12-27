@@ -18,7 +18,8 @@ use crate::plan::ColumnPlan;
 use crate::plan::Span;
 
 use arc_swap::ArcSwapOption;
-pub(crate) type Arrived<'a> = crate::decode::Arrived<'a, scandal_next_core::work::Resume<scheduler::Op>>;
+pub(crate) type Arrived<'a> =
+    crate::decode::Arrived<'a, scandal_next_core::work::Resume<scheduler::Op>>;
 pub(super) use pages::extrema;
 use pages::page_at;
 use parking_lot::Mutex;
@@ -51,7 +52,12 @@ struct PageData {
 
 fn decoded(rows: RowSet, array: ArrayRef) -> Decoded {
     Mutex::new(Some(PageData {
-        rows, array, advice: None, held: vec![], values: vec![], ranks: None,
+        rows,
+        array,
+        advice: None,
+        held: vec![],
+        values: vec![],
+        ranks: None,
     }))
 }
 

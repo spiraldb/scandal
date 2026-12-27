@@ -409,8 +409,16 @@ impl AccumulatorSet {
     }
 
     /// Accumulate one measure on its own selected rows after exact zone answers.
-    pub fn accumulate_slot(&mut self, index: usize, batch: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
-        let slot = self.slots.get_mut(index).ok_or_else(|| vortex_err!("unknown aggregate slot {index}"))?;
+    pub fn accumulate_slot(
+        &mut self,
+        index: usize,
+        batch: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
+        let slot = self
+            .slots
+            .get_mut(index)
+            .ok_or_else(|| vortex_err!("unknown aggregate slot {index}"))?;
         slot.accumulate_array(batch, &mut AggregateExprCse::new(&self.use_counts), ctx)
     }
 
@@ -425,8 +433,7 @@ impl AccumulatorSet {
             };
             columns.push(ConstantArray::new(value, 1).into_array());
         }
-        let row = StructArray::try_new(names, columns, 1, Validity::NonNullable)?
-            .into_array();
+        let row = StructArray::try_new(names, columns, 1, Validity::NonNullable)?.into_array();
         Ok(row)
     }
 
@@ -511,7 +518,9 @@ impl ExprUseCounts {
         unwrap_widened: impl Fn(&'a AggRequest) -> Option<&'a BoundExpression>,
     ) -> Self {
         if let [req] = requests
-            && req.input().is_none_or(|e| e.children().is_empty() || e.pure_field_path().is_some())
+            && req
+                .input()
+                .is_none_or(|e| e.children().is_empty() || e.pure_field_path().is_some())
         {
             return Self::default();
         }

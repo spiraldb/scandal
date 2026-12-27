@@ -92,7 +92,10 @@ pub struct Config {
 
 impl Config {
     pub(crate) fn resources(&self) -> (Arc<super::Memory>, Arc<scandal_next_core::Link>) {
-        let bank = self.bank.clone().unwrap_or_else(|| super::Memory::new(self.memory));
+        let bank = self
+            .bank
+            .clone()
+            .unwrap_or_else(|| super::Memory::new(self.memory));
         (bank, Arc::new(scandal_next_core::Link::new(self.link)))
     }
 
@@ -165,7 +168,10 @@ pub struct Read {
 /// The engine's side of a read that is under way.
 enum Completion {
     #[cfg(feature = "gather")]
-    Gather(crate::reads::Flight<crate::gather::Gather>, Weak<crate::gather::Gather>),
+    Gather(
+        crate::reads::Flight<crate::gather::Gather>,
+        Weak<crate::gather::Gather>,
+    ),
     Scan(scheduler::Flight, Weak<ScanState>),
     Bind(crate::seam::Bind),
 }
@@ -195,8 +201,14 @@ pub(crate) fn paid(data: ByteBuffer, credit: impl Send + Sync + 'static) -> Byte
 
 impl Read {
     #[cfg(feature = "gather")]
-    pub(crate) fn gather(flight: crate::reads::Flight<crate::gather::Gather>, owner: Weak<crate::gather::Gather>) -> Self {
-        Self { span: flight.span(), completion: Some(Completion::Gather(flight, owner)) }
+    pub(crate) fn gather(
+        flight: crate::reads::Flight<crate::gather::Gather>,
+        owner: Weak<crate::gather::Gather>,
+    ) -> Self {
+        Self {
+            span: flight.span(),
+            completion: Some(Completion::Gather(flight, owner)),
+        }
     }
 
     pub(crate) fn bind(span: Span, bind: crate::seam::Bind) -> Self {
@@ -250,7 +262,9 @@ impl Read {
             Some(Completion::Bind(bind)) => bind.finish(self.span, Some(result)),
             #[cfg(feature = "gather")]
             Some(Completion::Gather(read, owner)) => {
-                if let Some(g) = owner.upgrade() { g.guarded(|| read.land(now_ns, result)); }
+                if let Some(g) = owner.upgrade() {
+                    g.guarded(|| read.land(now_ns, result));
+                }
             }
             Some(Completion::Scan(read, owner)) => {
                 if let Some(scan) = owner.upgrade() {
@@ -268,7 +282,9 @@ impl Drop for Read {
             Some(Completion::Bind(bind)) => bind.finish(self.span, None),
             #[cfg(feature = "gather")]
             Some(Completion::Gather(read, owner)) => {
-                if let Some(g) = owner.upgrade() { g.guarded(|| read.back()); }
+                if let Some(g) = owner.upgrade() {
+                    g.guarded(|| read.back());
+                }
             }
             Some(Completion::Scan(read, owner)) => {
                 if let Some(scan) = owner.upgrade() {

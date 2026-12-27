@@ -271,7 +271,12 @@ async fn a_cursor_partition_leaves_remaining_batches_to_others() {
     // The two takes can walk alternating spans. Verify the entire
     // handoff, including the tail, without imposing a partition order.
     let values = |b: &RecordBatch| {
-        b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()
+        b.column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .values()
+            .to_vec()
     };
     let mut rows = values(&batch);
     while let Some(next) = tokio::time::timeout(PATIENCE, peer.next()).await.unwrap() {

@@ -1624,7 +1624,12 @@ impl FastPageDecompressor {
             | ParsedSubHeader::DataV2 { num_values, .. } => Some(num_values),
             ParsedSubHeader::Dict { .. } => None,
         };
-        Some(PageHead { len: header.page_len()?, uncompressed_len: header.uncomp_len, values, encoding: header.encoding() })
+        Some(PageHead {
+            len: header.page_len()?,
+            uncompressed_len: header.uncomp_len,
+            values,
+            encoding: header.encoding(),
+        })
     }
 
     /// Parses only the Thrift header of a single compressed page slice and returns its data-page

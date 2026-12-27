@@ -13,8 +13,8 @@ use vortex_mask::{AllOr, Mask};
 // Enabled by scan tests only. Count sequential work, excluding binary searches.
 #[cfg(feature = "row-set-work")]
 thread_local! {
-    pub static SET_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub static RUN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+pub static SET_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+pub static RUN_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 macro_rules! walked {
     ($n:expr) => {
@@ -737,7 +737,7 @@ impl RowSet {
     #[must_use]
     pub fn intersect(&self, other: &Self) -> Self {
         #[cfg(feature = "row-set-work")]
-        SET_OPS.set(SET_OPS.get()+1);
+        SET_OPS.set(SET_OPS.get() + 1);
         if self.is_empty() || other.is_empty() {
             return Self(RowSetRepr::Empty);
         }
@@ -792,7 +792,7 @@ impl RowSet {
     #[must_use]
     pub fn union(&self, other: &Self) -> Self {
         #[cfg(feature = "row-set-work")]
-        SET_OPS.set(SET_OPS.get()+1);
+        SET_OPS.set(SET_OPS.get() + 1);
         if self.is_empty() {
             return other.clone();
         }
@@ -890,7 +890,7 @@ impl RowSet {
     #[must_use]
     pub fn difference(&self, other: &Self) -> Self {
         #[cfg(feature = "row-set-work")]
-        SET_OPS.set(SET_OPS.get()+1);
+        SET_OPS.set(SET_OPS.get() + 1);
         if self.is_empty() || other.is_empty() {
             return self.clone();
         }

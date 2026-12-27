@@ -156,7 +156,10 @@ impl Memory {
                 .is_some_and(|w| w.strong_count() != 0 && !w.ptr_eq(&id))
         {
             let ready = Arc::new(AtomicBool::new(false));
-            b.waiting.push(Waiter { owner: Weak::clone(&id), ready: Arc::clone(&ready) });
+            b.waiting.push(Waiter {
+                owner: Weak::clone(&id),
+                ready: Arc::clone(&ready),
+            });
             return Err(Waiter { owner: id, ready });
         }
         b.borrower = Some(id);
@@ -266,7 +269,9 @@ fn parking_can_return_the_last_credit() {
         called.fetch_add(1, Relaxed);
     });
     let charge = bank.take(1, false, &owner).unwrap();
-    let Err(waiter) = bank.take(1, false, &owner) else { panic!() };
+    let Err(waiter) = bank.take(1, false, &owner) else {
+        panic!()
+    };
     drop(charge);
     assert_eq!(calls.load(Relaxed), 0);
     waiter.park();
@@ -286,7 +291,9 @@ fn a_live_pool_observes_smaller_and_larger_limits() {
     let charge = bank.take(8, false, &owner).unwrap();
     let next = Memory::shared(pool, 5);
     assert_eq!(next.debt(), 3);
-    let Err(waiter) = next.take(1, false, &owner) else { panic!() };
+    let Err(waiter) = next.take(1, false, &owner) else {
+        panic!()
+    };
     waiter.park();
     let larger = Memory::shared(pool, 12);
     assert_eq!(calls.load(Relaxed), 1);

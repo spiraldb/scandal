@@ -4,9 +4,9 @@
 //! Materialize groups only for functions without a direct slot kernel.
 
 use super::fast::IntegerOp;
-use crate::plan::SumWidth;
 use super::sums::{SlotSum, singleton_sum};
 use super::*;
+use crate::plan::SumWidth;
 use crate::scan::agg::{AggregateExprCse, ExprUseCounts, unwrap_int_to_f64_cast};
 use crate::scan::compute::try_eval_dict_pushdown_canonical;
 use vortex_array::arrays::{FixedSizeListArray, ListViewArray, Primitive};
@@ -71,7 +71,9 @@ fn unwrap_group_by_widened(req: &AggRequest) -> Option<&BoundExpression> {
         Some(
             FastAggKind::CountExpr
             | FastAggKind::NullCount
-            | FastAggKind::Sum(SlotSum::SumV2 { .. } | SlotSum::Nullable { .. } | SlotSum::Mean { .. }),
+            | FastAggKind::Sum(
+                SlotSum::SumV2 { .. } | SlotSum::Nullable { .. } | SlotSum::Mean { .. },
+            ),
         ) => Some(inner),
         _ => None,
     }
@@ -86,7 +88,12 @@ pub(super) struct Integers {
 }
 
 impl Integers {
-    pub(super) fn new(batch: &ArrayRef, aggs: &[AggRequest], size: usize, sums: &mut Vec<i64>) -> Option<Self> {
+    pub(super) fn new(
+        batch: &ArrayRef,
+        aggs: &[AggRequest],
+        size: usize,
+        sums: &mut Vec<i64>,
+    ) -> Option<Self> {
         let expr = aggs.iter().find_map(AggRequest::input)?;
         if !matches!(expr.dtype(), DType::Primitive(PType::I64, _)) {
             return None;
@@ -115,10 +122,17 @@ impl Integers {
             return None;
         }
         let arr = eval_expr_preserving_encoding(batch, expr).ok()?;
-        if !matches!(arr.validity().ok()?, Validity::NonNullable | Validity::AllValid) {
+        if !matches!(
+            arr.validity().ok()?,
+            Validity::NonNullable | Validity::AllValid
+        ) {
             return None;
         }
-        let buffer = arr.as_opt::<Primitive>()?.buffer_handle().as_host_opt()?.clone();
+        let buffer = arr
+            .as_opt::<Primitive>()?
+            .buffer_handle()
+            .as_host_opt()?
+            .clone();
         sums.clear();
         if sum {
             sums.resize(size, 0);
@@ -138,22 +152,37 @@ impl Integers {
         }
         if !sums.is_empty() {
             let sum = &mut sums[slot];
-            *sum = if self.proven { sum.wrapping_add(v) } else { sum.checked_add(v)? };
+            *sum = if self.proven {
+                sum.wrapping_add(v)
+            } else {
+                sum.checked_add(v)?
+            };
         }
         Some(())
     }
 
     pub(super) fn finish(
-        self, slots: &Slots<'_>, aggs: &[AggRequest], mut cols: Vec<ArrayRef>, sums: &[i64],
+        self,
+        slots: &Slots<'_>,
+        aggs: &[AggRequest],
+        mut cols: Vec<ArrayRef>,
+        sums: &[i64],
     ) -> VortexResult<ArrayRef> {
         let names = group_by_field_names(cols.len(), aggs.len());
         let n = slots.active.len();
-        let count = || PrimitiveArray::from_iter(slots.active.iter().map(|&s| slots.counts[s])).into_array();
-        let column = |v: &[i64]| PrimitiveArray::from_iter(slots.active.iter().map(|&s| v[s])).into_array();
+        let count = || {
+            PrimitiveArray::from_iter(slots.active.iter().map(|&s| slots.counts[s])).into_array()
+        };
+        let column =
+            |v: &[i64]| PrimitiveArray::from_iter(slots.active.iter().map(|&s| v[s])).into_array();
         for req in aggs {
             cols.push(match FastAggKind::classify(req, &req.input_dtype()) {
-                Some(FastAggKind::Integer(IntegerOp::Min)) => column(&self.mins).cast(output_dtype(req)?)?,
-                Some(FastAggKind::Integer(IntegerOp::WrappingSum)) => column(sums).cast(output_dtype(req)?)?,
+                Some(FastAggKind::Integer(IntegerOp::Min)) => {
+                    column(&self.mins).cast(output_dtype(req)?)?
+                }
+                Some(FastAggKind::Integer(IntegerOp::WrappingSum)) => {
+                    column(sums).cast(output_dtype(req)?)?
+                }
                 Some(FastAggKind::Sum(kind)) => {
                     slots.finish_narrow(kind, sums, output_dtype(req)?.as_decimal_opt().copied())?
                 }
@@ -188,14 +217,24 @@ impl Slots<'_> {
         if let Some(outputs) = self.fused(fused::Layout::Indexed, batch, aggs, sums, ctx)? {
             cols.extend(outputs);
             let names = group_by_field_names(num_keys, aggs.len());
-            return Ok(StructArray::try_new(names, cols, self.active.len(), Validity::NonNullable)?.into_array());
+            return Ok(StructArray::try_new(
+                names,
+                cols,
+                self.active.len(),
+                Validity::NonNullable,
+            )?
+            .into_array());
         }
         self.reduce_separately(batch, cols, aggs, sums, ctx)
     }
 
     pub(super) fn reduce_separately(
-        &self, batch: &ArrayRef, mut cols: Vec<ArrayRef>, aggs: &[AggRequest],
-        sums: &mut Vec<i64>, ctx: &mut ExecutionCtx,
+        &self,
+        batch: &ArrayRef,
+        mut cols: Vec<ArrayRef>,
+        aggs: &[AggRequest],
+        sums: &mut Vec<i64>,
+        ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let num_keys = cols.len();
         let mut lists = None;
@@ -203,7 +242,11 @@ impl Slots<'_> {
         let mut cse = AggregateExprCse::new(&use_counts);
         cols.reserve(aggs.len());
         if let Some(mut ints) = Integers::new(batch, aggs, self.counts.len(), sums)
-            && self.rows.iter().enumerate().all(|(row, &id)| ints.update(sums, row, id as usize).is_some())
+            && self
+                .rows
+                .iter()
+                .enumerate()
+                .all(|(row, &id)| ints.update(sums, row, id as usize).is_some())
         {
             return ints.finish(self, aggs, cols, sums);
         }
@@ -219,7 +262,9 @@ impl Slots<'_> {
                     .transpose()?
             };
             if let (Some(FastAggKind::Sum(SlotSum::Mean { .. })), Some(arr)) = (&kind, &input)
-                && (arr.dtype().is_float() || widen_to_f64) && arr.is::<Dict>() && !arr.all_valid(ctx)?
+                && (arr.dtype().is_float() || widen_to_f64)
+                && arr.is::<Dict>()
+                && !arr.all_valid(ctx)?
             {
                 input = Some(arr.clone().execute::<PrimitiveArray>(ctx)?.into_array());
             }
@@ -230,10 +275,10 @@ impl Slots<'_> {
                 false
             } else {
                 match (&kind, &input) {
-                    (Some(FastAggKind::Sum(SlotSum::SumV2 { .. } | SlotSum::Nullable { .. })), Some(arr))
-                        if (arr.dtype().is_float() || widen_to_f64)
-                            && arr.dtype().is_nullable() =>
-                    {
+                    (
+                        Some(FastAggKind::Sum(SlotSum::SumV2 { .. } | SlotSum::Nullable { .. })),
+                        Some(arr),
+                    ) if (arr.dtype().is_float() || widen_to_f64) && arr.dtype().is_nullable() => {
                         !arr.validity()?.execute_mask(arr.len(), ctx)?.all_true()
                     }
                     _ => false,
@@ -348,13 +393,23 @@ pub(super) fn singleton_groups(
                         .into_array()
                 }
             }
-            Some(kind @ (FastAggKind::MinF64 { .. } | FastAggKind::MaxF64 { .. })) if n <= u32::MAX as usize => {
+            Some(kind @ (FastAggKind::MinF64 { .. } | FastAggKind::MaxF64 { .. }))
+                if n <= u32::MAX as usize =>
+            {
                 Slots {
                     rows: &(0..n as u32).collect::<Vec<_>>(),
                     counts: &vec![1; n],
                     active: &(0..n).collect::<Vec<_>>(),
                     reorderable_floats: false,
-                }.accumulate(&kind, Some(input), &output_dtype(req)?, false, &mut Vec::new(), ctx)?
+                }
+                .accumulate(
+                    &kind,
+                    Some(input),
+                    &output_dtype(req)?,
+                    false,
+                    &mut Vec::new(),
+                    ctx,
+                )?
             }
             Some(FastAggKind::Sum(sum)) => {
                 singleton_sum(sum, input, &output_dtype(req)?, widen_to_f64, ctx)?
@@ -474,11 +529,23 @@ mod tests {
         };
         for input in [
             PrimitiveArray::from_option_iter([
-                Some(i64::MAX), None, Some(-3), Some(1), None, Some(4), Some(-1),
+                Some(i64::MAX),
+                None,
+                Some(-3),
+                Some(1),
+                None,
+                Some(4),
+                Some(-1),
             ])
             .into_array(),
             PrimitiveArray::from_option_iter([
-                Some(u64::MAX), None, Some(3), Some(1), None, Some(4), Some(0),
+                Some(u64::MAX),
+                None,
+                Some(3),
+                Some(1),
+                None,
+                Some(4),
+                Some(0),
             ])
             .into_array(),
         ] {

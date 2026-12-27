@@ -28,8 +28,10 @@ pub(crate) fn selected(
                 array.dtype(),
                 DType::Utf8(_) | DType::Binary(_) | DType::Decimal(..)
             )
-            || array.is_canonical() || array.is::<Constant>()
-            || array.is::<Dict>() || array.is::<Chunked>()
+            || array.is_canonical()
+            || array.is::<Constant>()
+            || array.is::<Dict>()
+            || array.is::<Chunked>()
         {
             return Ok(None);
         }
@@ -60,14 +62,24 @@ pub(crate) fn selected(
 /// prevents another column from releasing a large page.
 pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     fn held(a: &ArrayRef) -> usize {
-        a.depth_first_traversal().map(|part| {
-            part.buffers().into_iter().map(|b| b.backing_capacity()).sum::<usize>()
-        }).sum()
+        a.depth_first_traversal()
+            .map(|part| {
+                part.buffers()
+                    .into_iter()
+                    .map(|b| b.backing_capacity())
+                    .sum::<usize>()
+            })
+            .sum()
     }
     let mut slots = array.slots().to_vec();
     for field in slots.iter_mut().flatten() {
         let bytes = held(field);
-        if bytes == 0 || field.statistics().compute_uncompressed_size_in_bytes(ctx).is_some_and(|n| n >= bytes) {
+        if bytes == 0
+            || field
+                .statistics()
+                .compute_uncompressed_size_in_bytes(ctx)
+                .is_some_and(|n| n >= bytes)
+        {
             continue;
         }
         let packed = compact(field.clone(), ctx)?;
@@ -83,15 +95,21 @@ pub(crate) fn survivors(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult
 /// the page, and a dictionary or a sliced bitmap may keep its input.
 pub(crate) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
     let mut array = match array.dtype() {
-        DType::Utf8(_) | DType::Binary(_) => array.execute::<VarBinViewArray>(ctx)?
-            .compact_with_threshold(f64::INFINITY, ctx)?.into_array(),
-        DType::List(..) => list_from_list_view(array.execute::<ListViewArray>(ctx)?, ctx)?.into_array(),
+        DType::Utf8(_) | DType::Binary(_) => array
+            .execute::<VarBinViewArray>(ctx)?
+            .compact_with_threshold(f64::INFINITY, ctx)?
+            .into_array(),
+        DType::List(..) => {
+            list_from_list_view(array.execute::<ListViewArray>(ctx)?, ctx)?.into_array()
+        }
         _ => array.execute::<Canonical>(ctx)?.into_array(),
     };
     if !array.slots().is_empty() {
-        let children = array.slots().iter().map(|slot| {
-            slot.clone().map(|a| compact(a, ctx)).transpose()
-        }).collect::<VortexResult<_>>()?;
+        let children = array
+            .slots()
+            .iter()
+            .map(|slot| slot.clone().map(|a| compact(a, ctx)).transpose())
+            .collect::<VortexResult<_>>()?;
         // SAFETY: materialization preserves every child's values, type and length.
         array = unsafe { array.with_slots(children)? };
     }
@@ -100,11 +118,17 @@ pub(crate) fn compact(array: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<A
     for b in &mut buffers {
         let bytes = b.as_host();
         if bytes.backing_capacity() > bytes.len() {
-            *b = vortex_array::buffer::BufferHandle::new_host(
-                ByteBuffer::copy_from_aligned(bytes.as_slice(), bytes.alignment()));
+            *b = vortex_array::buffer::BufferHandle::new_host(ByteBuffer::copy_from_aligned(
+                bytes.as_slice(),
+                bytes.alignment(),
+            ));
             copied = true;
         }
     }
     // SAFETY: the only changed buffers are byte-for-byte copies at the same alignment.
-    if copied { unsafe { array.with_buffers(buffers) } } else { Ok(array) }
+    if copied {
+        unsafe { array.with_buffers(buffers) }
+    } else {
+        Ok(array)
+    }
 }

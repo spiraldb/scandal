@@ -126,8 +126,8 @@ async fn gated_projection(
     projection: &str,
 ) -> (Arc<Gate>, SessionContext, Arc<dyn ExecutionPlan>) {
     let values = Arc::new(Int64Array::from_iter_values(0..ROWS as i64)) as ArrayRef;
-    let batch = RecordBatch::try_from_iter(columns.iter().map(|name| (*name, values.clone())))
-        .unwrap();
+    let batch =
+        RecordBatch::try_from_iter(columns.iter().map(|name| (*name, values.clone()))).unwrap();
     let props = parquet::file::properties::WriterProperties::builder()
         .set_dictionary_enabled(false)
         .set_offset_index_disabled(true)
@@ -218,7 +218,9 @@ fn metadata_fetch_concurrency_does_not_throttle_scan_reads() {
                     }
                     tokio::task::yield_now().await;
                 }
-            }).await.expect("scan reads stayed serialized");
+            })
+            .await
+            .expect("scan reads stayed serialized");
         }
         assert!(gate.live.load(SeqCst) > 1);
         gate.free();
@@ -342,17 +344,41 @@ async fn a_second_object_needs_no_head_until_the_scan_visits_it() {
     .await
     .unwrap();
     assert!(table.files().bytes_total().is_none());
-    ctx.register_table("both_files", Arc::new(table.clone())).unwrap();
-    let bytes = gate.inner.get(&"t.parquet".into()).await.unwrap().bytes().await.unwrap();
-    gate.put(&"later.parquet".into(), bytes.clone().into()).await.unwrap();
-    let plan = ctx.sql("SELECT b FROM both_files").await.unwrap()
-        .create_physical_plan().await.unwrap();
+    ctx.register_table("both_files", Arc::new(table.clone()))
+        .unwrap();
+    let bytes = gate
+        .inner
+        .get(&"t.parquet".into())
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    gate.put(&"later.parquet".into(), bytes.clone().into())
+        .await
+        .unwrap();
+    let plan = ctx
+        .sql("SELECT b FROM both_files")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
     assert!(table.files().bytes_total().is_none());
     let batches = collect(plan, ctx.task_ctx()).await.unwrap();
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2 * ROWS);
+    assert_eq!(
+        batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        2 * ROWS
+    );
     assert_eq!(table.files().bytes_total(), Some(2 * bytes.len() as u64));
     gate.delete(&"later.parquet".into()).await.unwrap();
-    let error = ctx.sql("SELECT b FROM both_files").await.unwrap().collect().await.unwrap_err();
+    let error = ctx
+        .sql("SELECT b FROM both_files")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("later.parquet"), "{error}");
 }
 

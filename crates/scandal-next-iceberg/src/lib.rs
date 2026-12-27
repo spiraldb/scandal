@@ -53,7 +53,12 @@ pub fn plan(
         if delete.targets.is_empty() {
             continue;
         }
-        let cell = deletes::positions(object(&delete.path)?, delete.file_size, delete.row_count, session);
+        let cell = deletes::positions(
+            object(&delete.path)?,
+            delete.file_size,
+            delete.row_count,
+            session,
+        );
         for &index in &delete.targets {
             inputs[index].push(cell.clone());
         }

@@ -6,8 +6,8 @@ mod tests;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef as ArrowArrayRef, Int64Array, ListArray, RecordBatch,
-    RecordBatchOptions, UInt64Array,
+    Array, ArrayRef as ArrowArrayRef, Int64Array, ListArray, RecordBatch, RecordBatchOptions,
+    UInt64Array,
 };
 use arrow_schema::{DataType, SchemaRef};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
@@ -97,7 +97,10 @@ pub fn convert_raw_group_by_record_batch(
                 let col = raw_batch.columns().get(idx).ok_or_else(|| {
                     DataFusionError::Internal("Missing GroupBy SUM partial".to_string())
                 })?;
-                columns.push(sum_array(Arc::clone(col), output_schema.field(target).data_type())?);
+                columns.push(sum_array(
+                    Arc::clone(col),
+                    output_schema.field(target).data_type(),
+                )?);
             }
             ScandalAggExpr::AvgPartial { .. } => {
                 let (Some(cnt_col), Some(sum_col)) = (
@@ -125,7 +128,10 @@ pub fn convert_raw_group_by_record_batch(
                     reconcile_column_array(cnt_col, cnt_field)?
                 };
                 columns.push(cnt_arr);
-                columns.push(sum_array(Arc::clone(sum_col), output_schema.field(target + 1).data_type())?);
+                columns.push(sum_array(
+                    Arc::clone(sum_col),
+                    output_schema.field(target + 1).data_type(),
+                )?);
             }
             ScandalAggExpr::DistinctKey { .. } => {
                 let DataType::List(item) = output_schema.field(target).data_type() else {

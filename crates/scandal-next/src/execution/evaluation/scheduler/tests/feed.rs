@@ -2,9 +2,11 @@ use super::*;
 use crate::condition::ZONE_TRIALS;
 use crate::plan::{Cell, Evidence};
 use crate::scan::LinkEstimate;
-use vortex_array::arrays::{Dict, DictArray, ListView, ListViewArray, RunEnd, Struct, VarBinArray, VarBinView,
-    dict::DictArraySlotsExt, listview::ListViewArraySlotsExt, struct_::StructArrayExt};
 use vortex_array::aggregate_fn::{NumericalAggregateOpts, fns::sum::Sum};
+use vortex_array::arrays::{
+    Dict, DictArray, ListView, ListViewArray, RunEnd, Struct, VarBinArray, VarBinView,
+    dict::DictArraySlotsExt, listview::ListViewArraySlotsExt, struct_::StructArrayExt,
+};
 use vortex_array::validity::Validity;
 use vortex_expr::{Lambda, var};
 use vortex_functions::expr::list_transform;
@@ -191,8 +193,13 @@ fn a_cold_test_leaves_even_adjacent_payload_unread() {
 fn a_dictionary_in_a_chunk_can_rule_out_its_codes() {
     let chunk = |base, entries: [i64; 2]| {
         let codes = Arc::new(ColumnPlan::array(
-            4, DType::Primitive(PType::I64, NonNullable),
-            Span { object: 0, offset: base, len: 1_000_000 },
+            4,
+            DType::Primitive(PType::I64, NonNullable),
+            Span {
+                object: 0,
+                offset: base,
+                len: 1_000_000,
+            },
             |_| Ok(PrimitiveArray::from_iter([0i64, 1, 0, 1]).into_array()),
         ));
         let values = ints(entries, &[2], base + 2_000_000);
@@ -424,14 +431,44 @@ fn a_group_can_only_recheck_advice_on_its_keys() {
 fn a_wide_test_page_can_feed_independent_output_pages() {
     for (workers, strip, page, batch, live, ordered, wanted, pieces, lengths) in [
         (4, 32, 8, 8, 2..32, false, Wanted::All, 4, vec![6, 8, 8, 8]),
-        (8, 64, 8, usize::MAX, 0..64, false, Wanted::All, 8, vec![8; 8]),
+        (
+            8,
+            64,
+            8,
+            usize::MAX,
+            0..64,
+            false,
+            Wanted::All,
+            8,
+            vec![8; 8],
+        ),
         (4, 128, 8, 8, 0..32, false, Wanted::All, 4, vec![8; 4]),
         (2, 128, 8, 8, 0..64, false, Wanted::All, 2, vec![8; 8]),
-        (1, 128, 8, 8, 0..64, true, Wanted::First(19), 1, vec![8, 8, 3]),
+        (
+            1,
+            128,
+            8,
+            8,
+            0..64,
+            true,
+            Wanted::First(19),
+            1,
+            vec![8, 8, 3],
+        ),
         (128, 128, 1, 8, 0..9, false, Wanted::All, 2, vec![8, 1]),
         (8, 16, 2, 8, 0..128, false, Wanted::All, 8, vec![8; 16]),
         (8, 72, 9, 9, 0..72, false, Wanted::All, 8, vec![9; 8]),
-        (128, 128, 1, 8, 0..16384, false, Wanted::All, 128, vec![8; 2048]),
+        (
+            128,
+            128,
+            1,
+            8,
+            0..16384,
+            false,
+            Wanted::All,
+            128,
+            vec![8; 2048],
+        ),
     ] {
         PIECES.set(0);
         let total = u64::max(live.end, strip);
@@ -447,12 +484,19 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
             columns.push(col(total, 4 * total));
         }
         if page == 9 {
-            columns.push(ints(0..72, &[0,8,8,16,24,32,40,48,56,64,72], 4 * total));
+            columns.push(ints(
+                0..72,
+                &[0, 8, 8, 16, 24, 32, 40, 48, 56, 64, 72],
+                4 * total,
+            ));
         }
         let fields = (1..columns.len()).map(|i| FieldOrdinal(i).into()).collect();
         let plan = table(columns);
         let filter = if live.start > 0 {
-            vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit(live.start as i64 - 1))
+            vortex_expr::gt(
+                vortex_expr::col("a"),
+                vortex_expr::lit(live.start as i64 - 1),
+            )
         } else {
             vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(live.end as i64))
         };
@@ -592,7 +636,6 @@ fn a_shared_proof_can_save_later_waves_without_serializing_the_first() {
     }
 }
 
-
 #[test]
 fn projection_shares_encoded_values() {
     let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
@@ -601,31 +644,63 @@ fn projection_shares_encoded_values() {
     let ends = PrimitiveArray::from_iter((1..=256u32).map(|i| i * 16)).into_array();
     let dtype = DType::Primitive(PType::F64, NonNullable);
     let cast = vortex_expr::cast(vortex_expr::col("a"), dtype.clone());
-    let list = list_transform(vortex_expr::col("a"),
-        Lambda::new(["x"], vortex_expr::cast(var("x"), dtype)).unwrap());
+    let list = list_transform(
+        vortex_expr::col("a"),
+        Lambda::new(["x"], vortex_expr::cast(var("x"), dtype)).unwrap(),
+    );
     let sizes = PrimitiveArray::from_iter([1u32; 4096]).into_array();
     for (array, expr) in [
-        (DictArray::try_new(codes.clone(), entries.clone()).unwrap().into_array(), cast.clone()),
-        (RunEnd::try_new(ends, entries.clone(), &mut ctx).unwrap().into_array(), cast),
-        (ListViewArray::try_new(entries, codes, sizes, Validity::NonNullable, &mut ctx).unwrap().into_array(), list),
+        (
+            DictArray::try_new(codes.clone(), entries.clone())
+                .unwrap()
+                .into_array(),
+            cast.clone(),
+        ),
+        (
+            RunEnd::try_new(ends, entries.clone(), &mut ctx)
+                .unwrap()
+                .into_array(),
+            cast,
+        ),
+        (
+            ListViewArray::try_new(entries, codes, sizes, Validity::NonNullable, &mut ctx)
+                .unwrap()
+                .into_array(),
+            list,
+        ),
     ] {
         let plan = table(vec![ColumnPlan::resident(array)]);
         let expr = vortex_expr::pack([("v", expr)], NonNullable);
         let query = Query {
-            rows: None, ordered: false, filter: None, wanted: Wanted::All,
+            rows: None,
+            ordered: false,
+            filter: None,
+            wanted: Wanted::All,
             emit: Emit::Project(expr.bind(plan.dtype()).unwrap()),
         };
         let config = Config {
-            workers: 8, batch_rows: 512,
+            workers: 8,
+            batch_rows: 512,
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(plan, query, config).unwrap();
         let mut worker = scan.worker();
         let mut values = vec![];
         while let Progress::Output(batch) = advance(&mut worker).unwrap() {
-            let field = batch.array.as_opt::<Struct>().unwrap().unmasked_field(0).clone();
-            let child = field.as_opt::<ListView>().map_or(field.clone(), |v| v.elements().clone());
-            values.push(child.as_opt::<Dict>().map_or(child.clone(), |d| d.values().clone()));
+            let field = batch
+                .array
+                .as_opt::<Struct>()
+                .unwrap()
+                .unmasked_field(0)
+                .clone();
+            let child = field
+                .as_opt::<ListView>()
+                .map_or(field.clone(), |v| v.elements().clone());
+            values.push(
+                child
+                    .as_opt::<Dict>()
+                    .map_or(child.clone(), |d| d.values().clone()),
+            );
         }
         assert_eq!(values.len(), 8);
         assert_eq!(values[0].len(), 256);
@@ -653,9 +728,19 @@ fn one_take_shares_prepared_string_views_across_vectors() {
     let mut worker = scan.worker();
     let mut fields = vec![];
     while let Progress::Output(batch) = advance(&mut worker).unwrap() {
-        fields.push(batch.array.as_opt::<Struct>().unwrap().unmasked_field(0).clone());
+        fields.push(
+            batch
+                .array
+                .as_opt::<Struct>()
+                .unwrap()
+                .unmasked_field(0)
+                .clone(),
+        );
     }
-    assert_eq!(fields.iter().map(|a| a.len()).collect::<Vec<_>>(), [2, 2, 1]);
+    assert_eq!(
+        fields.iter().map(|a| a.len()).collect::<Vec<_>>(),
+        [2, 2, 1]
+    );
     for pair in fields.windows(2) {
         let left = pair[0].as_opt::<VarBinView>().unwrap();
         let right = pair[1].as_opt::<VarBinView>().unwrap();
@@ -666,21 +751,41 @@ fn one_take_shares_prepared_string_views_across_vectors() {
 #[test]
 fn measured_demand_can_cover_later_footers_with_one_worker() {
     let root = table(vec![ints([0], &[1], 100)]).dtype().clone();
-    let files = (0..8).map(|i| {
-        let group = table(vec![ints([i as i64], &[1], 1000 + i * 10)]);
-        Cell::read(Span { object: 0, offset: i * 100, len: 10 },
-            move |_| Ok(Step::Ready(group.clone(), 0)))
-    }).collect();
+    let files = (0..8)
+        .map(|i| {
+            let group = table(vec![ints([i as i64], &[1], 1000 + i * 10)]);
+            Cell::read(
+                Span {
+                    object: 0,
+                    offset: i * 100,
+                    len: 10,
+                },
+                move |_| Ok(Step::Ready(group.clone(), 0)),
+            )
+        })
+        .collect();
     let plan = crate::plan::Directory::plan(root.clone(), files);
     let query = Query {
-        rows: None, filter: None, ordered: false, wanted: Wanted::All,
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::All,
         emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
     };
-    let scan = scan::Scan::open(Arc::new(plan), query, Config {
-        workers: 1, reads: 8,
-        link: LinkEstimate { latency_ns: 30_000_000, bytes_per_s: 1000 },
-        ..Config::new(scandal::session::new_scan_session())
-    }).unwrap();
+    let scan = scan::Scan::open(
+        Arc::new(plan),
+        query,
+        Config {
+            workers: 1,
+            reads: 8,
+            link: LinkEstimate {
+                latency_ns: 30_000_000,
+                bytes_per_s: 1000,
+            },
+            ..Config::new(scandal::session::new_scan_session())
+        },
+    )
+    .unwrap();
     let mut worker = scan.worker();
     let clock = AtomicU64::new(1);
     let mut drain = || {
@@ -716,26 +821,52 @@ fn a_contiguous_projection_releases_unused_page_buffers() {
     for array in [
         entries.clone(),
         VarBinArray::from_strs(vec!["an out of line string"; 8192]).into_array(),
-        DictArray::try_new(codes.clone(), entries.clone()).unwrap().into_array(),
-        ListViewArray::try_new(entries, codes, sizes, Validity::NonNullable, &mut ctx).unwrap().into_array(),
+        DictArray::try_new(codes.clone(), entries.clone())
+            .unwrap()
+            .into_array(),
+        ListViewArray::try_new(entries, codes, sizes, Validity::NonNullable, &mut ctx)
+            .unwrap()
+            .into_array(),
     ] {
         let plan = table(vec![ColumnPlan::resident(array.clone())]);
         let query = Query {
-            rows: Some(RowSet::from_range(4000..4002)), ordered: true, filter: None,
+            rows: Some(RowSet::from_range(4000..4002)),
+            ordered: true,
+            filter: None,
             wanted: Wanted::All,
             emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
         };
-        let scan = scan::Scan::open(plan, query, Config::new(scandal::session::new_scan_session())).unwrap();
+        let scan = scan::Scan::open(
+            plan,
+            query,
+            Config::new(scandal::session::new_scan_session()),
+        )
+        .unwrap();
         let mut worker = scan.worker();
-        let Progress::Output(batch) = advance(&mut worker).unwrap() else { panic!() };
-        let field = batch.array.as_opt::<Struct>().unwrap().unmasked_field(0).clone();
+        let Progress::Output(batch) = advance(&mut worker).unwrap() else {
+            panic!()
+        };
+        let field = batch
+            .array
+            .as_opt::<Struct>()
+            .unwrap()
+            .unmasked_field(0)
+            .clone();
         assert_eq!(field.len(), 2);
         for i in 0..2 {
-            assert_eq!(field.execute_scalar(i, &mut ctx).unwrap(), array.execute_scalar(4000+i, &mut ctx).unwrap());
+            assert_eq!(
+                field.execute_scalar(i, &mut ctx).unwrap(),
+                array.execute_scalar(4000 + i, &mut ctx).unwrap()
+            );
         }
         for a in field.depth_first_traversal() {
             for b in a.buffers() {
-                assert!(b.backing_capacity() < 8192, "{} held {}", field.dtype(), b.backing_capacity());
+                assert!(
+                    b.backing_capacity() < 8192,
+                    "{} held {}",
+                    field.dtype(),
+                    b.backing_capacity()
+                );
             }
         }
     }
@@ -747,16 +878,27 @@ fn fragmented_scalar_input_is_reduced_once() {
     let column = ColumnPlan::resident(PrimitiveArray::from_iter(0..4096i64).into_array());
     let plan = table(vec![column]);
     let sum = AggRequest::top_field(
-        plan.dtype(), FieldOrdinal(0), Sum.bind(NumericalAggregateOpts::default()),
-    ).unwrap();
+        plan.dtype(),
+        FieldOrdinal(0),
+        Sum.bind(NumericalAggregateOpts::default()),
+    )
+    .unwrap();
     let query = Query {
         rows: Some(RowSet::from_ranges((0..4096).step_by(2).map(|i| i..i + 1))),
-        filter: None, ordered: false, wanted: Wanted::All,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::All,
         emit: Emit::scalar_aggregate(vec![sum]),
     };
-    let scan = scan::Scan::open(plan, query, Config {
-        workers: 8, ..Config::new(scandal::session::new_scan_session())
-    }).unwrap();
+    let scan = scan::Scan::open(
+        plan,
+        query,
+        Config {
+            workers: 8,
+            ..Config::new(scandal::session::new_scan_session())
+        },
+    )
+    .unwrap();
     let mut worker = scan.worker();
     assert!(matches!(advance(&mut worker).unwrap(), Progress::Output(_)));
     assert_eq!(PIECES.get(), 1);
@@ -767,23 +909,40 @@ fn only_projection_expands_runs_for_host_batches() {
     let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
     let ends = PrimitiveArray::from_iter([2048u32, 4096]).into_array();
     let entries = PrimitiveArray::from_iter([1i64, 2]).into_array();
-    let runs = RunEnd::try_new(ends, entries, &mut ctx).unwrap().into_array();
+    let runs = RunEnd::try_new(ends, entries, &mut ctx)
+        .unwrap()
+        .into_array();
     for aggregate in [false, true] {
         PREPARED.set(0);
         let plan = table(vec![ColumnPlan::resident(runs.clone())]);
         let emit = if aggregate {
             let sum = AggRequest::top_field(
-                plan.dtype(), FieldOrdinal(0), Sum.bind(NumericalAggregateOpts::default()),
-            ).unwrap();
+                plan.dtype(),
+                FieldOrdinal(0),
+                Sum.bind(NumericalAggregateOpts::default()),
+            )
+            .unwrap();
             Emit::scalar_aggregate(vec![sum])
         } else {
             let expr = vortex_expr::pack([("v", vortex_expr::col("a"))], NonNullable);
             Emit::Project(expr.bind(plan.dtype()).unwrap())
         };
-        let query = Query { rows: None, ordered: false, filter: None, wanted: Wanted::All, emit };
-        let scan = scan::Scan::open(plan, query, Config {
-            batch_rows: 512, ..Config::new(scandal::session::new_scan_session())
-        }).unwrap();
+        let query = Query {
+            rows: None,
+            ordered: false,
+            filter: None,
+            wanted: Wanted::All,
+            emit,
+        };
+        let scan = scan::Scan::open(
+            plan,
+            query,
+            Config {
+                batch_rows: 512,
+                ..Config::new(scandal::session::new_scan_session())
+            },
+        )
+        .unwrap();
         let mut worker = scan.worker();
         let mut batches = 0;
         while let Progress::Output(_) = advance(&mut worker).unwrap() {

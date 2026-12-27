@@ -898,22 +898,59 @@ fn a_panicking_clock_ends_the_scan() {
 #[test]
 fn filtered_records_use_the_same_whole_page_price_as_positions() {
     let ty = DType::Primitive(PType::I64, NonNullable);
-    let root = DType::Struct(StructFields::new(["p","v"].into(), vec![ty.clone();2]), NonNullable);
+    let root = DType::Struct(
+        StructFields::new(["p", "v"].into(), vec![ty.clone(); 2]),
+        NonNullable,
+    );
     let p = ColumnPlan::resident(PrimitiveArray::from_iter(0..32i64).into_array());
-    let whole = ColumnPlan::array(32, ty.clone(), Span {object:0,offset:0,len:256},
-        |_| Ok(PrimitiveArray::from_iter(0..32i64).into_array()));
+    let whole = ColumnPlan::array(
+        32,
+        ty.clone(),
+        Span {
+            object: 0,
+            offset: 0,
+            len: 256,
+        },
+        |_| Ok(PrimitiveArray::from_iter(0..32i64).into_array()),
+    );
     let fine = crate::plan::Cell::read(crate::plan::Cell::ready(()), move |_| {
-        let pages = (0..32).map(|i| Arc::new(ColumnPlan::array(1, ty.clone(),
-            Span {object:0,offset:i*8,len:8}, move |_| Ok(PrimitiveArray::from_iter([i as i64]).into_array())))).collect();
-        Ok(Step::Ready(Arc::new(ColumnPlan::concat(ty.clone(),pages)?),0))
+        let pages = (0..32)
+            .map(|i| {
+                Arc::new(ColumnPlan::array(
+                    1,
+                    ty.clone(),
+                    Span {
+                        object: 0,
+                        offset: i * 8,
+                        len: 8,
+                    },
+                    move |_| Ok(PrimitiveArray::from_iter([i as i64]).into_array()),
+                ))
+            })
+            .collect();
+        Ok(Step::Ready(
+            Arc::new(ColumnPlan::concat(ty.clone(), pages)?),
+            0,
+        ))
     });
-    let group = Plan::group(32, root.clone(), Children::resident(vec![p,Arc::new(whole.with_refine(fine).unwrap())])).unwrap();
+    let group = Plan::group(
+        32,
+        root.clone(),
+        Children::resident(vec![p, Arc::new(whole.with_refine(fine).unwrap())]),
+    )
+    .unwrap();
     let q = Query {
-        rows: None, ordered: true, wanted: Wanted::All,
-        filter: Some(vortex_expr::lt(vortex_expr::col("p"),vortex_expr::lit(16i64)).bind(&root).unwrap()),
+        rows: None,
+        ordered: true,
+        wanted: Wanted::All,
+        filter: Some(
+            vortex_expr::lt(vortex_expr::col("p"), vortex_expr::lit(16i64))
+                .bind(&root)
+                .unwrap(),
+        ),
         emit: Path::project(&root, vec![FieldOrdinal(1).into()]).unwrap(),
     };
-    let scan = scan::Scan::open(Arc::new(group),q,config()).unwrap();
+    let scan = scan::Scan::open(Arc::new(group), q, config()).unwrap();
     let mut worker = scan.worker();
     let mut spans = vec![];
     let mut rows = vec![];
@@ -926,7 +963,7 @@ fn filtered_records_use_the_same_whole_page_price_as_positions() {
         while let Some(r) = scan.next_read(0) {
             spans.push(r.span().len);
             let b = bytes(&r);
-            r.complete(1,Ok(b));
+            r.complete(1, Ok(b));
         }
     }
     assert_eq!(rows, (0..16).collect::<Vec<_>>());
@@ -1042,7 +1079,15 @@ fn grouped_pieces_wait_for_another_borrower_before_publishing() {
 
 #[test]
 fn an_extra_worker_can_claim_a_returned_seat_before_stepping() {
-    let scan = paged(1, 1, Wanted::All, Config { workers: 1, ..config() });
+    let scan = paged(
+        1,
+        1,
+        Wanted::All,
+        Config {
+            workers: 1,
+            ..config()
+        },
+    );
     let holder = scan.worker();
     let mut late = scan.worker();
     assert!(late.seat().is_err());
@@ -1054,7 +1099,11 @@ fn an_extra_worker_can_claim_a_returned_seat_before_stepping() {
 #[test]
 fn a_live_trailer_slice_lends_a_bridged_payload_until_its_last_owner_drops() {
     for keep in [false, true] {
-        let byte = |offset| Span { object: 0, offset, len: 1 };
+        let byte = |offset| Span {
+            object: 0,
+            offset,
+            len: 1,
+        };
         let col = ColumnPlan::array(1, DType::from(PType::I64), byte(1), move |b| {
             assert_eq!(b[0], if keep { 42 } else { 0 });
             Ok(PrimitiveArray::from_iter([i64::from(b[0])]).into_array())
@@ -1075,9 +1124,19 @@ fn a_live_trailer_slice_lends_a_bridged_payload_until_its_last_owner_drops() {
         let bank = Memory::new(1 << 20);
         let scan = scan::Scan::open(
             Arc::new(root),
-            Query { emit, rows: Some(RowSet::from_range(0..1)), filter: None, ordered: true, wanted: Wanted::All },
-            Config { bank: Some(bank.clone()), ..config() },
-        ).unwrap();
+            Query {
+                emit,
+                rows: Some(RowSet::from_range(0..1)),
+                filter: None,
+                ordered: true,
+                wanted: Wanted::All,
+            },
+            Config {
+                bank: Some(bank.clone()),
+                ..config()
+            },
+        )
+        .unwrap();
         let mut worker = scan.worker();
         assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
         let read = scan.next_read(0).unwrap();

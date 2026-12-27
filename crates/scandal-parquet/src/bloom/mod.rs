@@ -40,13 +40,23 @@ impl ParquetBloom {
         ParquetBloomStore::leaf(schema, field)
     }
 
-    pub fn decode(bytes: &[u8], descriptor: parquet::schema::types::ColumnDescPtr) -> VortexResult<Self> {
-        Ok(Self { filter: Sbbf::from_bytes(bytes).map_err(pq_err)?, descriptor })
+    pub fn decode(
+        bytes: &[u8],
+        descriptor: parquet::schema::types::ColumnDescPtr,
+    ) -> VortexResult<Self> {
+        Ok(Self {
+            filter: Sbbf::from_bytes(bytes).map_err(pq_err)?,
+            descriptor,
+        })
     }
 
     pub fn excludes(&self, clause: &MembershipClause) -> bool {
-        ParquetBloomStore::encode_literals_bytes(&self.descriptor, &clause.literals, clause.float_order)
-            .is_some_and(|keys| ParquetBloomStore::all_encoded_absent(&self.filter, &keys))
+        ParquetBloomStore::encode_literals_bytes(
+            &self.descriptor,
+            &clause.literals,
+            clause.float_order,
+        )
+        .is_some_and(|keys| ParquetBloomStore::all_encoded_absent(&self.filter, &keys))
     }
 }
 

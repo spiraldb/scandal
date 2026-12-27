@@ -1,12 +1,12 @@
 //! Handoff, grouped pieces and retirement of the last page user.
 use super::*;
 use scandal::kernel::project::Evaluated;
+use vortex_array::{ArrayEq, EqMode, ExecutionCtx};
 use vortex_array::{
     arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt},
     dtype::NativePType,
     match_each_native_ptype,
 };
-use vortex_array::{ArrayEq, EqMode, ExecutionCtx};
 use vortex_mask::Mask;
 
 impl File {
@@ -54,7 +54,10 @@ impl File {
                 if n <= batch {
                     return 1;
                 }
-                let spans = self.strip(index).spans.get_or_init(|| self.spans(live, batch));
+                let spans = self
+                    .strip(index)
+                    .spans
+                    .get_or_init(|| self.spans(live, batch));
                 slots = slots.min(spans.len());
             }
             Output::Aggregate { keys, .. } => {
@@ -91,7 +94,9 @@ impl File {
         let (program, cols, begin) = (&d.program, &self.cols, now());
         let live = self.strip(index).state.lock().0.clone();
         let extent = &self.strip(index).decision.rows;
-        let filtered = live.len() < extent.end - extent.start || program.query.rows.is_some() || program.fetch.is_some();
+        let filtered = live.len() < extent.end - extent.start
+            || program.query.rows.is_some()
+            || program.fetch.is_some();
         let (input, out) = program.query.projection.as_ref().unwrap();
         let rows = if let Some(first) = program.fetch {
             // A heap can be empty or loose. Grow what it gets by what it
@@ -144,8 +149,7 @@ impl File {
             }
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();
-                let array =
-                    eval_grouped_partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
+                let array = eval_grouped_partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
                 let elapsed = now().saturating_sub(started);
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
@@ -162,9 +166,16 @@ impl File {
                     // A slice can remove a chunk wrapper around the same buffer.
                     for page in &shared {
                         let mut slot = page.lock();
-                        let PageData { array: source, held, values: cache, .. } = slot.as_mut().unwrap();
+                        let PageData {
+                            array: source,
+                            held,
+                            values: cache,
+                            ..
+                        } = slot.as_mut().unwrap();
                         if !child.depth_first_traversal().any(|a| {
-                            source.depth_first_traversal().any(|b| a.array_eq(&b, EqMode::Ptr))
+                            source
+                                .depth_first_traversal()
+                                .any(|b| a.array_eq(&b, EqMode::Ptr))
                         }) {
                             continue;
                         }
@@ -174,7 +185,8 @@ impl File {
                         }
                         let v = Evaluated::new(child, ctx)?;
                         if resume.is_some()
-                            && let Some(paid) = d.output_credit(op, v.result(), held, || resume.take().unwrap()())
+                            && let Some(paid) =
+                                d.output_credit(op, v.result(), held, || resume.take().unwrap()())
                         {
                             inputs.extend_from_slice(&paid);
                             held.extend(paid);
@@ -203,17 +215,13 @@ impl File {
             }
             // The last row before a limit may put out more than is left of it.
             Output::Unnest(expansion) => {
-                if let Some(mut array) = expansion.unnest_decoded(
-                    batch,
-                    &RowSet::from_range(0..rows.len()),
-                    &mut ctx,
-                )? {
+                if let Some(mut array) =
+                    expansion.unnest_decoded(batch, &RowSet::from_range(0..rows.len()), &mut ctx)?
+                {
                     if d.prefix
-                        && self.base + self.strip(index).decision.rows.end
-                            == d.until.load(Acquire)
+                        && self.base + self.strip(index).decision.rows.end == d.until.load(Acquire)
                     {
-                        array =
-                            array.slice(0..array.len().min(d.tail.load(Acquire) as usize))?;
+                        array = array.slice(0..array.len().min(d.tail.load(Acquire) as usize))?;
                     }
                     let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                         return Ok(false);
@@ -237,8 +245,13 @@ impl File {
                 }
             }
         }
-        seat.2
-            .push((Goal::Groups, rows.len(), saved, rows.len(), now().saturating_sub(begin)));
+        seat.2.push((
+            Goal::Groups,
+            rows.len(),
+            saved,
+            rows.len(),
+            now().saturating_sub(begin),
+        ));
         if program.fetch.is_some() {
             let mut state = self.strip(index).state.lock();
             state.0 = state.0.difference(&rows);

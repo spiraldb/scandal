@@ -18,23 +18,23 @@ mod chunks;
 mod stream;
 pub use adaptive::eval_grouped_partials;
 mod boolean;
+mod dense;
 mod dictionary;
 mod fast;
 mod groups;
 mod hashed;
-mod dense;
 mod partials;
 pub use partials::PartialMerger;
-mod sums;
-mod narrow;
 mod fused;
+mod narrow;
 mod scratch;
+mod sums;
 pub use scratch::GroupScratch;
 
+use dense::try_integer_groups;
 use dictionary::try_eval_dict_key_group_by;
 use fast::FastAggKind;
 use groups::{Slots, singleton_groups};
-use dense::try_integer_groups;
 
 pub use crate::kernel::cardinality::AtomicGroupByCardinalityPolicy;
 #[cfg(test)]
@@ -174,7 +174,13 @@ pub(super) struct GroupByExecOpts<'a> {
 
 impl AtomicGroupByCardinalityPolicy {
     /// Group one batch into partial states and retain feedback across batches.
-    pub fn group(&self, batch: &ArrayRef, keys: &[BoundExpression], measures: &[AggRequest], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    pub fn group(
+        &self,
+        batch: &ArrayRef,
+        keys: &[BoundExpression],
+        measures: &[AggRequest],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
         eval_group_by_chunk_with_scan_state(batch, keys, measures, self, None, false, ctx)
     }
 }
@@ -239,7 +245,11 @@ pub fn eval_group_by_chunk_with_policy(
         keys,
         aggs,
         &mut PolicyHandle::Local(policy),
-        GroupByExecOpts { slots: None, reorderable_floats: false, scratch: &mut GroupScratch::default() },
+        GroupByExecOpts {
+            slots: None,
+            reorderable_floats: false,
+            scratch: &mut GroupScratch::default(),
+        },
         ctx,
     )
 }
@@ -287,20 +297,32 @@ fn eval_group_by_chunk_inner(
 
     // A minute ordinal is a lossless key. Use its small integer domain
     // directly and restore timestamp scale on the representative rows.
-    if let [key] = keys && let Some(op) = key.as_opt::<Minute>() {
+    if let [key] = keys
+        && let Some(op) = key.as_opt::<Minute>()
+    {
         let input = eval_expr_preserving_encoding(batch, key.child(0))?;
         let ordinals = op.ordinals(input, ctx)?;
         let mut opts = opts;
-        let result = if let Some(out) = try_integer_groups(batch, std::slice::from_ref(&ordinals), aggs, &mut opts, ctx)? {
+        let result = if let Some(out) =
+            try_integer_groups(batch, std::slice::from_ref(&ordinals), aggs, &mut opts, ctx)?
+        {
             out
         } else {
             eval_group_by_key_arrays(batch, vec![ordinals], aggs, policy, opts, ctx)?
         };
-        if *op == MinuteOp::Extract { return Ok(result); }
+        if *op == MinuteOp::Extract {
+            return Ok(result);
+        }
         let groups = result.execute::<StructArray>(ctx)?;
         let mut fields = groups.iter_unmasked_fields().cloned().collect::<Vec<_>>();
         fields[0] = op.restore(fields[0].clone(), key.dtype(), ctx)?;
-        return Ok(StructArray::try_new(groups.names().clone(), fields, groups.len(), Validity::NonNullable)?.into_array());
+        return Ok(StructArray::try_new(
+            groups.names().clone(),
+            fields,
+            groups.len(),
+            Validity::NonNullable,
+        )?
+        .into_array());
     }
 
     // Evaluate key expressions while preserving compressed `DictArray` / `ConstantArray` encodings.
@@ -311,14 +333,22 @@ fn eval_group_by_chunk_inner(
             // Run detection, direct indexing, hashing and representative
             // gathers can otherwise each execute the same lazy key.
             let key = if matches!(policy, PolicyHandle::Adaptive)
-                && (key.dtype().is_int() || matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_))) {
+                && (key.dtype().is_int()
+                    || matches!(key.dtype(), DType::Utf8(_) | DType::Binary(_)))
+            {
                 chunks::prepare(key, ctx)?
-            } else { key };
+            } else {
+                key
+            };
             let integer = key.dtype().is_int() && !key.is::<Chunked>();
             let timestamp = crate::kernel::minute::ticks(k.dtype()).is_some()
-                && !k.is_root() && k.pure_field_path().is_none();
-            if matches!(policy, PolicyHandle::Adaptive) && (integer || timestamp)
-                && !key.is_canonical() && !key.is::<Dict>() && !key.is::<Constant>()
+                && !k.is_root()
+                && k.pure_field_path().is_none();
+            if matches!(policy, PolicyHandle::Adaptive)
+                && (integer || timestamp)
+                && !key.is_canonical()
+                && !key.is::<Dict>()
+                && !key.is::<Constant>()
             {
                 Ok(key.execute::<Canonical>(ctx)?.into_array())
             } else {
@@ -432,15 +462,24 @@ fn eval_group_by_key_arrays(
                 // A sparse code map costs O(rows), and releases the entire
                 // dictionary when only a small fraction can be referenced.
                 let entries = dict_key.values().len();
-                if entries > n / 2 && n <= u32::MAX as usize
-                    && key_arr.is::<Dict>() && dict_key.codes().is_canonical()
+                if entries > n / 2
+                    && n <= u32::MAX as usize
+                    && key_arr.is::<Dict>()
+                    && dict_key.codes().is_canonical()
                     && let Some(out) = stream::integer(batch, key_arr, aggs, opts.scratch, ctx)?
                 {
                     return Ok(out);
                 }
                 let sparse = key_arr.is::<Dict>() && aggs.iter().all(AggRequest::is_row_count);
                 if (entries <= n || sparse)
-                    && let Some(out) = try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, &mut opts, ctx)?
+                    && let Some(out) = try_eval_dict_key_group_by(
+                        batch,
+                        dict_key,
+                        key_arr.dtype(),
+                        aggs,
+                        &mut opts,
+                        ctx,
+                    )?
                 {
                     return adaptive::compact(out, 1, ctx);
                 }
@@ -448,8 +487,14 @@ fn eval_group_by_key_arrays(
             }
             let small_dict = dict_key.values().len().saturating_mul(4) <= n;
             if (aggs.is_empty() || policy.should_group() || small_dict)
-                && let Some(out) =
-                    try_eval_dict_key_group_by(batch, dict_key, key_arr.dtype(), aggs, &mut opts, ctx)?
+                && let Some(out) = try_eval_dict_key_group_by(
+                    batch,
+                    dict_key,
+                    key_arr.dtype(),
+                    aggs,
+                    &mut opts,
+                    ctx,
+                )?
             {
                 policy.observe_morsel(n as u64, out.len() as u64);
                 return Ok(out);

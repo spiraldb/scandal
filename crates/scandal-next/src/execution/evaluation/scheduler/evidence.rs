@@ -32,7 +32,8 @@ impl Inputs {
     ) -> VortexResult<Self> {
         let (mut spans, mut cells) = (vec![], vec![]);
         let mut shared = vec![];
-        let plan = crate::decode::page_inputs(&node, rows, scope, &mut spans, &mut shared, &mut cells)?;
+        let plan =
+            crate::decode::page_inputs(&node, rows, scope, &mut spans, &mut shared, &mut cells)?;
         if !shared.is_empty() {
             spans.retain(|a| !shared.contains(a));
         }
@@ -96,10 +97,13 @@ impl Inputs {
             });
         }
         let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
-        if records
-            && d.io.whole(stream, self.base, rows)
-        {
-            *self = Self::new(self.plan.clone(), self.base, &rows.shifted_back(self.base), at.scope)?;
+        if records && d.io.whole(stream, self.base, rows) {
+            *self = Self::new(
+                self.plan.clone(),
+                self.base,
+                &rows.shifted_back(self.base),
+                at.scope,
+            )?;
             self.finer = None;
             return Ok(());
         }
@@ -231,14 +235,10 @@ impl File {
                 let bytes = Inputs::unread(&index);
                 let width = d.program.rates.load().width(col).unwrap_or(1);
                 let covered = Self::coverage(&page.rows, &live, width);
-                let saved = Inputs::unread(&input.args[..input.direct]) * ((n - covered) as f64 / n as f64);
+                let saved =
+                    Inputs::unread(&input.args[..input.direct]) * ((n - covered) as f64 / n as f64);
                 let link = d.io.link.estimate();
-                let price = link.cost_ns(
-                    bytes,
-                    f64::from(bytes > 0.),
-                    d.after_wave(link),
-                    0.,
-                );
+                let price = link.cost_ns(bytes, f64::from(bytes > 0.), d.after_wave(link), 0.);
                 if link.cost_ns(saved, 0., 0, 0.) > price {
                     input.direct = 0;
                     input.args = index;
@@ -290,7 +290,9 @@ impl File {
         let shared = matches!(column.1.shape(), Shape::Dict { .. });
         let domain = &self.domains[id.0 as usize];
         if shared && let Some(&reject) = domain.get() {
-            if reject { *live = RowSet::empty() }
+            if reject {
+                *live = RowSet::empty()
+            }
             return Ok(f64::from(reject));
         }
         let (mut tried, mut saved) = (0, 0);
@@ -317,7 +319,11 @@ impl File {
                 let dict = entries.downcast::<Dictionary>().unwrap();
                 let proof =
                     test.prove_values(page.clone(), &dict.array, &mut d.program.ctx.clone())?;
-                if shared && domain.set(proof.reject.len() == page.end - page.start).is_err() {
+                if shared
+                    && domain
+                        .set(proof.reject.len() == page.end - page.start)
+                        .is_err()
+                {
                     *live = live.difference(&proof.reject);
                     continue;
                 }
@@ -361,8 +367,12 @@ impl File {
                 seen.entries = true;
                 seen.residual = Some(buy.miss);
                 drop(state);
-                d.learning[&(buy.id, col, Kind::Dictionary)]
-                    .observe(buy, hit, hit, now().saturating_sub(start));
+                d.learning[&(buy.id, col, Kind::Dictionary)].observe(
+                    buy,
+                    hit,
+                    hit,
+                    now().saturating_sub(start),
+                );
                 return self.choose(d, push, fields, Goal::Entries, i, None);
             }
         };
@@ -373,7 +383,8 @@ impl File {
             cell,
             args,
             buyer,
-            installed, ..
+            installed,
+            ..
         } = &self.cold[index];
         let buy = *buyer.get().unwrap();
         let id = buy.id;
@@ -414,7 +425,9 @@ impl File {
         }
         let mut state = strip.state.lock();
         let seen = &mut state.2[id.0 as usize];
-        if seen.generation == buy.version { seen.residual = Some(buy.miss) }
+        if seen.generation == buy.version {
+            seen.residual = Some(buy.miss)
+        }
         let facts = self.proofs.load();
         let tests = &facts.as_ref().unwrap().1;
         for (_, _, reject) in tests {
@@ -430,18 +443,26 @@ impl File {
 
 impl Inputs {
     /// Entries packed together with the codes are not a separate choice.
-    pub(super) fn entries(&self, d: &Scheduler) -> Option<&[(Address, Input<VortexResult<Bytes>, Op>)]> {
+    pub(super) fn entries(
+        &self,
+        d: &Scheduler,
+    ) -> Option<&[(Address, Input<VortexResult<Bytes>, Op>)]> {
         let entries = &self.args[self.direct..];
-        if self.finer.is_some() || !matches!(self.plan.shape(), Shape::Dict { .. })
+        if self.finer.is_some()
+            || !matches!(self.plan.shape(), Shape::Dict { .. })
             || Self::unread(entries) == 0.
         {
             return None;
         }
         let gap = d.gap_limit();
         for (a, cell) in &self.args[..self.direct] {
-            if cell.get().is_some() { continue }
+            if cell.get().is_some() {
+                continue;
+            }
             for (b, _) in entries {
-                if a.source != b.source { continue }
+                if a.source != b.source {
+                    continue;
+                }
                 let (x, y) = if a < b { (a.span, b) } else { (b.span, a) };
                 if y.span.offset.saturating_sub(x.offset + u64::from(x.len)) <= gap(y) {
                     return None;

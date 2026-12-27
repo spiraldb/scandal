@@ -47,9 +47,7 @@ impl AggRequest {
     ) -> bool {
         // Mean combines Sum and Count, dividing only after both have merged.
         // SumV2 additionally tracks emptiness and overflow.
-        if !(self.is_checked_sum()
-            || self.func().is::<Combined<Mean>>())
-        {
+        if !(self.is_checked_sum() || self.func().is::<Combined<Mean>>()) {
             return false;
         }
         let Some(input) = self.input() else {

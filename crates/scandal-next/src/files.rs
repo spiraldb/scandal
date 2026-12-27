@@ -19,13 +19,24 @@ pub struct Files<L, V> {
 
 impl<L, V: Eq> Files<L, V> {
     pub fn new(locations: Vec<L>, name: impl Fn(&L) -> Vec<u8>) -> Self {
-        let objects: Vec<_> = locations.iter().enumerate().map(|(i, l)| Object {
-            name: name(l), revision: i.to_le_bytes().to_vec(),
-        }).collect();
+        let objects: Vec<_> = locations
+            .iter()
+            .enumerate()
+            .map(|(i, l)| Object {
+                name: name(l),
+                revision: i.to_le_bytes().to_vec(),
+            })
+            .collect();
         let mut pins = HashMap::new();
-        let versions = objects.iter().map(|o| {
-            Arc::clone(pins.entry(&o.name).or_insert_with(|| Arc::new(OnceBox::new())))
-        }).collect();
+        let versions = objects
+            .iter()
+            .map(|o| {
+                Arc::clone(
+                    pins.entry(&o.name)
+                        .or_insert_with(|| Arc::new(OnceBox::new())),
+                )
+            })
+            .collect();
         Self {
             objects,
             bind: Arc::new(()),
@@ -54,7 +65,10 @@ impl<L, V: Eq> Files<L, V> {
         };
         let version = slot.get().unwrap();
         if *version != observed {
-            vortex_bail!("file changed since bind: {}", String::from_utf8_lossy(&self.objects[index].name))
+            vortex_bail!(
+                "file changed since bind: {}",
+                String::from_utf8_lossy(&self.objects[index].name)
+            )
         }
         Ok(version)
     }
@@ -75,16 +89,28 @@ pub trait FileOps: Sized {
     type Location;
     type Version: Eq;
     type Context;
-    fn open(context: &Self::Context, location: &Self::Location) -> VortexResult<(Self, Self::Version)>;
-    fn read(&mut self, context: &Self::Context, span: Span, wait: bool) -> VortexResult<Option<ByteBuffer>>;
+    fn open(
+        context: &Self::Context,
+        location: &Self::Location,
+    ) -> VortexResult<(Self, Self::Version)>;
+    fn read(
+        &mut self,
+        context: &Self::Context,
+        span: Span,
+        wait: bool,
+    ) -> VortexResult<Option<ByteBuffer>>;
     fn version(&self, location: &Self::Location) -> VortexResult<Self::Version>;
-    fn lend(&self) -> Option<Self> { None }
+    fn lend(&self) -> Option<Self> {
+        None
+    }
 }
 
 pub struct Reader<H>(Option<(Arc<()>, u32, H)>);
 
 impl<H> Default for Reader<H> {
-    fn default() -> Self { Self(None) }
+    fn default() -> Self {
+        Self(None)
+    }
 }
 
 impl<H: FileOps> Reader<H> {
@@ -94,16 +120,21 @@ impl<H: FileOps> Reader<H> {
     }
 
     pub fn read(
-        &mut self, files: &Files<H::Location, H::Version>, context: &H::Context,
-        span: Span, wait: bool,
+        &mut self,
+        files: &Files<H::Location, H::Version>,
+        context: &H::Context,
+        span: Span,
+        wait: bool,
     ) -> VortexResult<Option<ByteBuffer>> {
         let i = span.object as usize;
         let prior = self.0.take();
-        let Some(location) = files.locations.get(i) else { vortex_bail!("unknown file {i}") };
+        let Some(location) = files.locations.get(i) else {
+            vortex_bail!("unknown file {i}")
+        };
         // Only a successful read or a nonblocking miss can retain the handle.
-        let mut active = match prior.filter(|(bind, id, _)| {
-            *id == span.object && Arc::ptr_eq(bind, &files.bind)
-        }) {
+        let mut active = match prior
+            .filter(|(bind, id, _)| *id == span.object && Arc::ptr_eq(bind, &files.bind))
+        {
             Some(active) => active,
             None if !wait => return Ok(None),
             None => {
@@ -123,7 +154,9 @@ impl<H: FileOps> Reader<H> {
             active.2.read(context, span, wait)
         };
         if !matches!(result, Ok(None)) {
-            if span.len != 0 { files.issue(span); }
+            if span.len != 0 {
+                files.issue(span);
+            }
             files.pin(i, active.2.version(location)?)?;
         }
         let bytes = result?;
@@ -158,12 +191,21 @@ mod tests {
             Ok((Self(opens.clone()), ()))
         }
 
-        fn read(&mut self, _: &Self::Context, span: Span, _: bool) -> VortexResult<Option<ByteBuffer>> {
-            if span.offset != 0 { vortex_bail!("read failed") }
+        fn read(
+            &mut self,
+            _: &Self::Context,
+            span: Span,
+            _: bool,
+        ) -> VortexResult<Option<ByteBuffer>> {
+            if span.offset != 0 {
+                vortex_bail!("read failed")
+            }
             Ok(Some(vec![self.0.load(Relaxed) as u8].into()))
         }
 
-        fn version(&self, _: &u8) -> VortexResult<()> { Ok(()) }
+        fn version(&self, _: &u8) -> VortexResult<()> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -171,7 +213,18 @@ mod tests {
         let files = Files::new(vec![0, 1], |id| vec![*id]);
         let opens = Arc::new(AtomicU64::new(0));
         let mut reader = Reader::<Handle>::default();
-        let mut read = |object, offset| reader.read(&files, &opens, Span { object, offset, len: 1 }, true);
+        let mut read = |object, offset| {
+            reader.read(
+                &files,
+                &opens,
+                Span {
+                    object,
+                    offset,
+                    len: 1,
+                },
+                true,
+            )
+        };
         for (i, n) in [(0, 1), (0, 1), (1, 2)] {
             assert_eq!(read(i, 0).unwrap().unwrap().as_slice(), [n]);
         }

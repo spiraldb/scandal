@@ -3,10 +3,10 @@
 //! here waits or runs on its own.
 
 use crate::scan::{Memory, Read, paid};
+use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
 use scandal_next_core::work::Charge;
 use std::marker::PhantomData;
-use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Weak};
@@ -275,7 +275,10 @@ impl<T: Send + Sync + 'static> Load<T> {
     pub fn next_read(&mut self) -> Option<Read> {
         let mut io = self.io.lock();
         let span = *io.wanted.last()?;
-        let credit = match self.bank.take(span.len as usize, io.flying.is_empty(), &self.wake) {
+        let credit = match self
+            .bank
+            .take(span.len as usize, io.flying.is_empty(), &self.wake)
+        {
             Ok(credit) => credit,
             Err(waiter) => {
                 drop(io);
@@ -335,10 +338,14 @@ impl<T: Send + Sync + 'static> Load<T> {
                 let result = read(request.span());
                 let failed = result.is_err();
                 request.complete(0, result);
-                if failed { break; }
+                if failed {
+                    break;
+                }
             }
             if progress { Ok(()) } else { wait() }
-        }).now_or_never().expect("synchronous load")
+        })
+        .now_or_never()
+        .expect("synchronous load")
     }
 
     pub async fn run_async<R, W>(
@@ -356,14 +363,22 @@ impl<T: Send + Sync + 'static> Load<T> {
                 let future = read(request.span());
                 reads.push(async move { request.complete(0, future.await) });
             }
-            if reads.next().await.is_none() { wait().await; }
+            if reads.next().await.is_none() {
+                wait().await;
+            }
             Ok(())
-        }).await
+        })
+        .await
     }
 
-    async fn drive(&mut self, mut advance: impl AsyncFnMut(&mut Self) -> VortexResult<()>) -> VortexResult<Arc<T>> {
+    async fn drive(
+        &mut self,
+        mut advance: impl AsyncFnMut(&mut Self) -> VortexResult<()>,
+    ) -> VortexResult<Arc<T>> {
         loop {
-            if let Some(value) = self.step()? { return Ok(value); }
+            if let Some(value) = self.step()? {
+                return Ok(value);
+            }
             advance(self).await?;
         }
     }

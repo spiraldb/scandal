@@ -19,7 +19,8 @@ fn shape<T: Copy + Ord>(values: &[T], states: usize) -> Shape {
     // same position in every repeated sequence.
     for (i, point) in sample[..len].iter_mut().enumerate() {
         let offset = (i as u32).wrapping_mul(0x9e37_79b9) >> 16;
-        let row = ((i as u64 * n as u64 + ((u64::from(offset) * n as u64) >> 16)) / len as u64) as usize;
+        let row =
+            ((i as u64 * n as u64 + ((u64::from(offset) * n as u64) >> 16)) / len as u64) as usize;
         *point = values[row];
         equal += usize::from(row > 0 && values[row - 1] == *point);
     }
@@ -52,13 +53,17 @@ pub(super) fn integer(
     // Equal codes imply equal keys. Aliases can only split a partial.
     let dict = key.as_opt::<Dict>();
     let values = dict.as_ref().map_or(key, |d| d.codes());
-    if !values.all_valid(ctx)? { return Ok(None); }
+    if !values.all_valid(ctx)? {
+        return Ok(None);
+    }
     let prim = values.clone().execute::<PrimitiveArray>(ctx)?;
     let first = match_each_integer_ptype!(prim.ptype(), |T| {
         let values = prim.as_slice::<T>();
         match shape(values, aggs.len()) {
             Shape::Indexed => return Ok(None),
-            Shape::Singles => return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some),
+            Shape::Singles => {
+                return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some);
+            }
             Shape::Runs => {
                 let mut first = Vec::with_capacity(values.len() / 4);
                 first.push(0);
@@ -71,7 +76,9 @@ pub(super) fn integer(
             }
         }
     });
-    if aggs.iter().all(AggRequest::is_row_count) && !adaptive::pays(batch.len(), first.len(), 1, aggs.len()) {
+    if aggs.iter().all(AggRequest::is_row_count)
+        && !adaptive::pays(batch.len(), first.len(), 1, aggs.len())
+    {
         return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some);
     }
     let keys = std::slice::from_ref(key);
