@@ -26,11 +26,11 @@ impl File {
         // still decide when decoding may start.
         let book = lattice.ledger.rates.load();
         if matches!(goal,Goal::Visible(_)) && !state.0.is_empty() && !state.1.is_empty() {
-            let whole = !d.speculative && state.1.iter().all(|&id|book.filter(Goal::Test(id),0).2==Some(0.));
+            let whole = self.cold.is_empty() && !d.speculative && state.1.iter().all(|&id|book.filter(Goal::Test(id),0).2==Some(0.));
             for (col,c) in cols.iter().enumerate() {
                 if !whole && !d.advice.get(col).is_some_and(Option::is_some) { continue }
                 for j in covering(c,&strip.rows) {
-                    if state.0.overlaps_range(c.2[j].rows.clone()) { fields.push((col,j,false)) }
+                    if state.0.overlaps_range(c.2[j].rows.clone()) { fields.push(Want::Page(col,j,false)) }
                 }
             }
         }
@@ -44,6 +44,20 @@ impl File {
             let id = state.1.remove(best);
             let needed = state.0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
             drop(state);
+            if let Some(index) = self.proof(d,id,&needed) {
+                *self.strip(i).trial.lock() = Some((id,index));
+                fields.push(Want::Proof(i,index));
+            } else {
+                self.require(d,push,fields,i,id,needed);
+            }
+            return
+        }
+        if d.prefix && goal!=Goal::Rank { self.signal(d,push,i,Goal::Rank); return }
+        self.settle(d,push,fields,i,state)
+    }
+
+    pub(super) fn require(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize,id:ConditionId,needed:RowSet) {
+            let (lattice,cols,strip) = (&d.lattice,&self.cols,&self.strip(i).decision);
             let mut need = vec![];
             for &col in &lattice.query.conditions.get(id).input.columns {
                 for j in covering(&cols[col],&strip.rows) {
@@ -53,12 +67,8 @@ impl File {
             self.strip(i).missing.store(need.len(),Release);
             if need.is_empty() { self.send(push,Goal::Test(id),i..i+1) }
             for (col,j) in need {
-                cols[col].2[j].require((Some(id),i),|| fields.push((col,j,true)),|u| self.resume(push,u,col));
+                cols[col].2[j].require((Some(id),i),|| fields.push(Want::Page(col,j,true)),|u| self.resume(push,u,col));
             }
-            return
-        }
-        if d.prefix && goal!=Goal::Rank { self.signal(d,push,i,Goal::Rank); return }
-        self.settle(d,push,fields,i,state)
     }
 
     fn settle(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize,mut state:parking_lot::MutexGuard<'_,Facts>) {
@@ -96,7 +106,7 @@ impl File {
                 if first.is_some() && d.advice[col].is_none() { continue }
                 for j in covering(c,&strip.rows) {
                     if c.2[j].rows.end>strip.rows.end && state.0.overlaps_range(c.2[j].rows.clone()) {
-                        fields.push((col,j,false));
+                        fields.push(Want::Page(col,j,false));
                     }
                 }
             }
@@ -121,7 +131,7 @@ impl File {
         }
     }
     pub(super) fn payload(&self,push:&SendWork<'_>,fields:&mut Fields,col:usize,j:usize,used:bool) {
-        if used { self.cols[col].2[j].require((None,j),||fields.push((col,j,true)),|u|self.resume(push,u,col)) }
+        if used { self.cols[col].2[j].require((None,j),||fields.push(Want::Page(col,j,true)),|u|self.resume(push,u,col)) }
         else { self.send(push,Goal::Emit(col),j..j+1) }
     }
 }

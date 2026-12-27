@@ -43,7 +43,11 @@ type Grant = Arc<dyn Send+Sync>;
 type Path = VecDeque<(u64,Arc<AtomicU64>)>;
 type Expose<'a> = dyn Fn(usize,Goal,usize,u64)+'a;
 type SendWork<'a> = Push<'a,Op>;
-type Fields = Vec<(usize,usize,bool)>;
+enum Want {
+    Page(usize,usize,bool),
+    Proof(usize,usize),
+}
+type Fields = Vec<Want>;
 
 struct Device {
     lattice:Lattice, scan:Arc<Scan>, workers:usize, ordered:bool, prefix:bool, speculative:bool,

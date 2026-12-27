@@ -59,7 +59,14 @@ impl Device {
 impl File {
     pub(in crate::lattice::cursor::device) fn offer(&self,d:&Device,fields:Fields,after:&Await<'_,Op,Bytes>) -> (Args,u64) {
         let mut pending = (vec![],0);
-        for (col,i,open) in fields {
+        for want in fields {
+            let (col,i,open) = match want {
+                Want::Page(col,i,open) => (col,i,open),
+                Want::Proof(i,index) => {
+                    io::fetch(after,&mut pending,Some((self.g,Goal::Entries)),i,&self.cold[index].4);
+                    continue
+                }
+            };
             let key = self.cols[col].0;
             let slot = &self.inputs[col][i];
             let mut guard = slot.lock();
@@ -102,5 +109,83 @@ impl File {
             io::fetch(after,&mut pending,Some((self.g,goal)),i,&input.args);
         }
         pending
+    }
+}
+
+impl File {
+    /// Compare the evidence for the chosen test with the inputs it could spare.
+    /// Only one stretch buys the first observation of a kind on this column.
+    pub(super) fn proof(&self,d:&Device,id:ConditionId,needed:&RowSet) -> Option<usize> {
+        if self.cold.is_empty() || needed.is_empty() { return None }
+        let lattice = &d.lattice;
+        let test = lattice.query.conditions.get(id);
+        let book = lattice.ledger.rates.load();
+        let wait = d.wait_bytes() as f64;
+        let price = |args:&Args|args.iter().filter(|(_,s)|s.value.get().is_none())
+            .map(|(s,_)|u64::from(s.len)).sum::<u64>() as f64;
+        let goal = Goal::Test(id);
+        let generation = test.generation();
+        let (index,_,trial) = self.cold.iter().enumerate().filter_map(|(index,(range,col,kind,_,args))| {
+            if !test.input.columns.contains(col) || *kind==Kind::Membership && test.membership().is_none()
+                || !needed.overlaps_range(range.clone()) { return None }
+            let path = &lattice.query.columns[*col].path;
+            let rate = book.return_on(goal,generation,path,*kind);
+            let cost = price(args);
+            let coarse:f64 = covering(&self.cols[*col],range)
+                .filter(|&j|needed.overlaps_range(self.cols[*col].2[j].rows.clone()))
+                .filter_map(|j|Some(price(&self.inputs[*col][j].lock().as_ref()?.args))).sum();
+            // For an untried source use the upper bound on avoidable work once.
+            let saved = rate.unwrap_or(1.)*(coarse+wait);
+            let cost = if cost==0. { 0. } else { cost+wait };
+            (coarse>0. && saved>cost).then_some((index,saved/cost,rate.is_none()))
+        }).max_by(|a,b|a.1.total_cmp(&b.1))?;
+        if trial {
+            let (_,col,kind,..) = &self.cold[index];
+            let path = &lattice.query.columns[*col].path;
+            let mut won = false;
+            lattice.ledger.rates.rcu(|old| {
+                let mut book = Book::clone(old);
+                won = book.trial(goal,generation,path,*kind);
+                Arc::new(book)
+            });
+            if !won { return None }
+        }
+        Some(index)
+    }
+
+    pub(super) fn apply_proof(&self,d:&Device,push:&SendWork<'_>,fields:&mut Fields,i:usize) -> VortexResult<()> {
+        let strip = self.strip(i);
+        let (id,index) = strip.trial.lock().take().unwrap();
+        let (range,col,kind,cell,args) = &self.cold[index];
+        let lattice = &d.lattice;
+        let test = lattice.query.conditions.get(id);
+        let path = &lattice.query.columns[*col].path;
+        let generation = test.generation();
+        let read = |s|io::bytes(args,s);
+        let at = Arrived::new(&read,&lattice.ctx,&self.scope);
+        let mut state = strip.state.lock();
+        let live = state.0.intersect(&RowSet::from_range(range.clone()));
+        let mut accepted = self.proofs.load().as_ref().unwrap().1[id.0 as usize].1.clone();
+        if let Some(table) = lattice.table(cell,&at) {
+            let proof = test.prove(range.clone(),&[(path,&table)],&mut lattice.ctx.clone())?;
+            state.0 = state.0.difference(&proof.reject);
+            accepted = accepted.union(&proof.accept);
+        }
+        let left = state.0.difference(&accepted);
+        let decided = live.len()-live.intersect(&left).len();
+        drop(state);
+        lattice.ledger.rates.rcu(|old| {
+            let mut book = Book::clone(old);
+            book.observed((Goal::Test(id),generation),path,*kind,live.len(),decided);
+            Arc::new(book)
+        });
+        if left.is_empty() {
+            self.choose(d,push,fields,Goal::Entries,i,None);
+        } else {
+            // A partial acceptance still needs the exact test on a shared page.
+            let needed = strip.state.lock().0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
+            self.require(d,push,fields,i,id,needed);
+        }
+        Ok(())
     }
 }

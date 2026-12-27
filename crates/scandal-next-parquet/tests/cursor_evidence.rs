@@ -19,10 +19,10 @@ use vortex_expr::{col, eq, lit};
 
 const GROUP: usize = 600_000;
 
-fn file(groups:usize) -> (Bytes,ParquetMetaData) {
+fn file(groups:usize,constant:bool) -> (Bytes,ParquetMetaData) {
     let props = WriterProperties::builder()
         .set_dictionary_enabled(false)
-        .set_statistics_enabled(EnabledStatistics::Chunk)
+        .set_statistics_enabled(if constant { EnabledStatistics::None } else { EnabledStatistics::Chunk })
         .set_offset_index_disabled(false)
         .set_data_page_row_count_limit(50_000)
         .set_write_batch_size(50_000)
@@ -30,7 +30,7 @@ fn file(groups:usize) -> (Bytes,ParquetMetaData) {
         .set_bloom_filter_fpp(0.0001)
         .build();
     let mut bytes = vec![];
-    let values = Int64Array::from_iter_values((0..GROUP as i64).map(|i|2*i));
+    let values = Int64Array::from_iter_values((0..GROUP as i64).map(|i|if constant { 102 } else { 2*i }));
     let batch = RecordBatch::try_from_iter([("x",Arc::new(values) as ArrayRef)]).unwrap();
     let mut writer = ArrowWriter::try_new(&mut bytes,batch.schema(),Some(props)).unwrap();
     for _ in 0..groups {
@@ -66,7 +66,7 @@ fn ranges(file:&Bytes,rows:Option<RowSet>,key:Option<i64>,latency:u64,expected:u
 
 #[test]
 fn a_sparse_selection_buys_the_index_and_only_its_page() {
-    let (file,meta) = file(1);
+    let (file,meta) = file(1,false);
     let chunk = meta.row_group(0).column(0);
     let index = chunk.offset_index_range().unwrap();
     let pages = decode_offset_index(&file[index.start as usize..index.end as usize]).unwrap();
@@ -83,9 +83,23 @@ fn a_sparse_selection_buys_the_index_and_only_its_page() {
 
 #[test]
 fn a_missing_key_costs_only_the_filter() {
-    let (file,meta) = file(1);
+    let (file,meta) = file(1,false);
     let chunk = meta.row_group(0).column(0);
     let start = chunk.bloom_filter_offset().unwrap() as u64;
     let len = chunk.bloom_filter_length().unwrap() as u64;
     assert_eq!(ranges(&file,None,Some(101),100_000,0),[start..start+len]);
+}
+
+#[test]
+fn an_unselective_equality_stops_buying_indexes() {
+    let (file,meta) = file(4,true);
+    let chunks:Vec<_> = meta.row_groups().iter().map(|g| {
+        let (start,len) = g.column(0).byte_range();
+        start..start+len
+    }).collect();
+    let filter = meta.row_group(0).column(0);
+    let start = filter.bloom_filter_offset().unwrap() as u64;
+    let mut expected = vec![start..start+filter.bloom_filter_length().unwrap() as u64];
+    expected.extend(chunks);
+    assert_eq!(ranges(&file,None,Some(102),100_000,4*GROUP),expected);
 }

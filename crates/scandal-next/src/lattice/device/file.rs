@@ -13,13 +13,14 @@ pub(super) use evidence::Inputs;
 pub(super) struct File {
     g:usize, base:u64, end:u64, at:u64, rows:u64,
     cols:Vec<Column>, known:Arc<[Arc<[Page]>]>, strips:planning::Layout,
-    tables:Mutex<plan::Tables>, cold:plan::Cold, args:Args, proofs:ArcSwapOption<(u64,Tests)>,
+    tables:Mutex<plan::Tables>, cold:Vec<(Range<u64>,usize,Kind,Arc<dyn crate::plan::AnyCell>,Args)>, proofs:ArcSwapOption<(u64,Tests)>,
     through:AtomicUsize, remaining:AtomicUsize,
     inputs:Vec<Vec<PlanInputs>>, retained:Vec<Vec<(AtomicUsize,Mutex<Option<Grant>>)> >,
     selected:Option<RowSet>, conditions:usize, pub(super) scope:plan::Scope,
 }
 pub(crate) struct Strip {
     decision:Decision, state:Mutex<Facts>,
+    trial:Mutex<Option<(ConditionId,usize)>>,
     missing:AtomicUsize, left:AtomicUsize,
     deferred:Mutex<Vec<(usize,Range<usize>)>>, grant:Mutex<Option<(Grant,Option<bool>)>>,
     mark:Arc<AtomicU64>, gate:AtomicUsize,
@@ -85,21 +86,13 @@ impl Device {
             scope.names = names;
             scope.hold(held);
         }
-        let mut spans = vec![];
-        cold.retain(|(range,i,kind,cell)| {
-            let mut missing = vec![];
-            pages::needs(cell.inputs(),&scope,&mut missing,&mut vec![]);
-            if *kind==Kind::Membership {
-                let mut coarse = vec![];
-                if pages::page_inputs(&cols[*i].1,&RowSet::from_range(range.clone()),&scope,&mut coarse,&mut vec![]).is_err() { return false }
-                let bytes = |s:&[Span]|s.iter().map(|s|u64::from(s.len)).sum::<u64>();
-                let trip = self.link.estimate().round_trip_bytes();
-                if bytes(&missing)+trip >= bytes(&coarse)+trip { return false }
-            }
-            spans.extend(missing);
-            true
-        });
-        args.extend(scope.keyed(spans).0);
+        let cold = cold.into_iter().map(|(range,i,kind,cell)| {
+            let mut spans = vec![];
+            pages::needs(cell.inputs(),&scope,&mut spans,&mut vec![]);
+            let inputs = scope.keyed(spans).0;
+            (range,i,kind,cell,inputs)
+        }).collect();
+        let proofs = ArcSwapOption::from(Some(Arc::new((self.proof_version(),lattice.judge(&tables)?))));
         let strips:planning::Layout = strips.into_iter().map(|r|(r,OnceLock::new())).collect();
         let through = AtomicUsize::new(strips.len());
         let known:Arc<[_]> = cols.iter().take(lattice.query.projected).map(|c| c.2.clone()).collect();
@@ -107,10 +100,10 @@ impl Device {
             .map(|p| (AtomicUsize::new(overlaps(&strips,&p.rows).len()),Mutex::new(None))).collect()).collect();
         let inputs = cols.iter().map(|c| c.2.iter().map(|_|PlanInputs::default()).collect()).collect();
         let file = Arc::new(File { g,base,end,at,rows,cols,known,through,retained:users,inputs,tables:Mutex::new(tables),cold,
-            remaining:AtomicUsize::new(strips.len()),strips,proofs:ArcSwapOption::empty(),
-            selected:selected_rows,conditions:lattice.query.conditions.iter().count(),args,scope });
-        self.active[g].store(Some(file.clone()));
-        request(Goal::Entries,&file.args,&file.scope.names);
+            remaining:AtomicUsize::new(strips.len()),strips,proofs,
+            selected:selected_rows,conditions:lattice.query.conditions.iter().count(),scope });
+        self.active[g].store(Some(file));
+        self.begin_file(g,expose);
         Ok(())
     }
     fn fund(&self,strip:&Strip,start:u64,charge:usize) -> Option<Grant> {
@@ -140,7 +133,7 @@ impl File {
             Strip { decision:Decision::new(range,self.known.clone()),state:Mutex::new((live,vec![],vec![0;self.conditions])),
                 left:AtomicUsize::new(n),
                 grant:Default::default(),deferred:Default::default(),mark:Default::default(),
-                gate:Default::default(),missing:Default::default() }
+                gate:Default::default(),trial:Default::default(),missing:Default::default() }
         })
     }
     fn users(&self,page:&Page) -> Range<usize> {
@@ -242,17 +235,7 @@ impl File {
         let units = range.len();
         for i in range {
             match goal {
-                Goal::Entries => {
-                    let read = |s|io::bytes(&self.args,s);
-                    let at = Arrived::new(&read,&lattice.ctx,&self.scope);
-                    for (range,i,_,cell) in &self.cold {
-                        if let Some(table) = lattice.table(cell,&at) {
-                            self.tables.lock().push((range.clone(),vec![(*i,table)]));
-                        }
-                    }
-                    self.proofs.store(Some(Arc::new((d.proof_version(),lattice.judge(&self.tables.lock())?))));
-                    d.begin_file(self.g,expose)
-                }
+                Goal::Entries => self.apply_proof(d,push,fields,i)?,
                 Goal::Rank => if i<self.through.load(Acquire) { self.choose(d,push,fields,goal,i,None) },
                 Goal::Visible(_) => return self.plan(d,i,expose,push,fields),
                 Goal::Field(key) | Goal::Open(key) => {
@@ -274,7 +257,7 @@ impl File {
                     if matches!(goal,Goal::Field(_)) {
                         input.refine(d,col,&rows,&self.scope)?;
                         *self.inputs[col][i].lock() = Some(input);
-                        fields.push((col,i,true));
+                        fields.push(Want::Page(col,i,true));
                         continue
                     }
                     let decoded = lattice.decode_page(input.base,&input.plan,rows,&at)?;
@@ -282,7 +265,7 @@ impl File {
                     let Some(decoded) = decoded else {
                         input.args.extend(self.scope.keyed(missing).0);
                         *self.inputs[col][i].lock() = Some(input);
-                        fields.push((col,i,true));
+                        fields.push(Want::Page(col,i,true));
                         continue
                     };
                     let elapsed = now().saturating_sub(start);
