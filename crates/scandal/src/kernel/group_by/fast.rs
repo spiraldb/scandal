@@ -235,7 +235,7 @@ impl Slots<'_> {
                         return self.sum_decimal_dict(*sum, &codes_prim, &vals_dec, out_dt, ctx);
                     }
                     let vals_prim = dict.values().clone().execute::<PrimitiveArray>(ctx)?;
-                    return self.sum_dict(*sum, &codes_prim, &vals_prim, out_dt, widen_to_f64, ctx);
+                    return self.sum_dict(*sum, &codes_prim, &vals_prim, out_dt, widen_to_f64, sums, ctx);
                 }
                 if arr.dtype().is_decimal() {
                     let dec = arr.execute::<DecimalArray>(ctx)?;
