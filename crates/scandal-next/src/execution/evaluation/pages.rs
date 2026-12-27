@@ -4,7 +4,7 @@ use super::*;
 use crate::condition::{InclusiveUpper, Zone};
 use crate::decode::needs;
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, Cuts, Need, Plan};
+use crate::plan::{AnyCell, Cell, Children, Cuts, Need, Plan, Span, Step};
 use rustc_hash::FxHashMap;
 use scandal::plan::AggRequest;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_count::NullCount};
@@ -312,6 +312,26 @@ impl Program {
             // Columns below one field share the cells of a single visit.
             let mut tops = FxHashMap::<usize, Arc<ColumnPlan>>::default();
             for (i, field) in fields[..data].iter().enumerate() {
+                // A losing group never needs a lazy payload field. Keep its
+                // recipe packed until selection, including its page layout.
+                if self.query.top.is_some() && !tested(i)
+                    && let [top] = &*field.path
+                    && !field.dtype.is_struct()
+                {
+                    if let Shape::Struct { fields: Children::Lazy(_) } = node.shape() {
+                        let parent = node.clone();
+                        let index = top.0;
+                        let contents = Cell::read(None::<Span>, move |_| {
+                            Ok(Step::Ready(parent.field(index)?, 0))
+                        });
+                        parts[i].push(Some(Arc::new(ColumnPlan::packed(
+                            node.rows(), field.column_dtype().clone(), contents,
+                        ))));
+                        continue;
+                    } else if !matches!(node.shape(), Shape::Struct { .. }) {
+                        continue;
+                    }
+                }
                 let mut zones: Vec<_> = node.zone_cells(&field.path, true).collect();
                 if matches!(node.shape(), Shape::Struct { .. }) {
                     let (top, rest) = field.path.split_first().expect("column of the root");
