@@ -59,7 +59,11 @@ impl Device {
         let mut jobs:Vec<(Name<'_>,Range<u64>,Vec<Input<Bytes>>)> = vec![];
         let mut rest = vec![];
         for (span,slot) in all {
-            let object = &self.objects[span.object as usize];
+            let Some(object) = self.objects.get(span.object as usize) else {
+                scan.fail(Failure::Format(vortex_err!("object {} has no name",span.object)));
+                busy.store(false,Release);
+                return true
+            };
             let name = Name { object:&object.name,revision:&object.revision };
             let end = span.offset+u64::from(span.len);
             if let Some((prev,bytes,pieces)) = jobs.last_mut()

@@ -62,6 +62,7 @@ impl Lattice {
         if let Some(reason) = lattice.gap() {
             return Err(vortex_err!("the cursor has no {reason} yet"))
         }
+        lattice.sources = config.objects.clone();
         let groups = lattice.enter(ordered)?;
         if !lattice.plan.is_dense() { lattice.query.drop_deleted()? }
         let bank = config.bank.ok_or_else(|| vortex_err!("a cursor needs a bank"))?;

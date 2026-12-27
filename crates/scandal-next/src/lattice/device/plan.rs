@@ -46,7 +46,9 @@ impl Lattice {
     pub(super) fn enter(&mut self,ordered:bool) -> VortexResult<Vec<Group>> {
         let mut keys = None;
         // A catalog over one file or directory adds no rows of its own.
+        self.listed(&self.plan)?;
         while let Shape::Concat { row_ends,.. } = self.plan.shape() {
+            self.listed(&self.plan)?;
             if let Some((path,_)) = &self.order && keys.is_none() {
                 let at = Arrived::new(&|_|None,&self.ctx,&[]);
                 keys = self.plan.zone_cells(path,false).find_map(|(_,cell)|self.table(&cell,&at));

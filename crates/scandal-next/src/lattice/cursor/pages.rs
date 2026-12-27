@@ -196,6 +196,7 @@ impl Lattice {
         let tested = |i| self.query.conditions.iter().any(|c|c.input.columns.contains(&i));
         let mut nodes = vec![];
         visit(plan,0,&mut nodes)?;
+        for (_,node) in &nodes { self.listed(node)? }
         let mut parts = vec![vec![];fields.len()];
         let mut found:Found = vec![];
         for (start,node) in &nodes {
