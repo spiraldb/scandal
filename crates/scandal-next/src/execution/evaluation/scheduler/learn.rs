@@ -38,9 +38,10 @@ impl History {
 
     fn sample(&mut self, buy: Purchase, hit: f64, rejected: f64, cpu: u64) {
         let w = buy.weight;
+        let net = hit * buy.gain - buy.cost;
         if buy.retry {
             self.pending = false;
-            if hit > 0. {
+            if net > 0. {
                 *self = Self { version: self.version, ..Default::default() };
             } else {
                 self.failed += 1;
@@ -52,12 +53,12 @@ impl History {
         if self.trials > 0. {
             self.cpu += w * (cpu as f64 - self.cpu) / self.trials;
         }
-        if hit > 0. {
+        if net > 0. {
             self.misses = 0.;
             self.loss = 0.;
         } else {
             self.misses += w;
-            self.loss += buy.cost;
+            self.loss -= net;
             if self.loss > self.p() * buy.gain {
                 self.hits = 0.;
                 self.rejects = 0.;
@@ -66,18 +67,18 @@ impl History {
         }
     }
 
-    fn decline(&mut self, cost: f64, gain: f64) -> bool {
+    fn decline(&mut self, cost: f64, gain: f64) -> Option<bool> {
         if self.pending || gain <= cost || cost <= 0. {
-            return false;
+            return None;
         }
         self.credit += ((gain - cost) / cost).min(1.);
         // k consecutive failed retries have consumed k² credits.
         if self.credit < 2. * self.failed as f64 + 1. {
-            return false;
+            return Some(false);
         }
         self.credit = 0.;
         self.pending = true;
-        true
+        Some(true)
     }
 }
 
@@ -92,18 +93,19 @@ impl Learn {
     pub fn get(&self, version: u64) -> History {
         Self::at(&self.0.load(), version)
     }
-    fn update(&self, version: u64, mut change: impl FnMut(&mut History) -> bool) -> bool {
-        let mut result = false;
-        self.0.rcu(|old| {
-            if old.as_ref().is_some_and(|h| h.version > version) {
-                result = false;
-                return old.clone();
+    // None means no change. In particular a worker seeing a pending
+    // retry neither allocates a history nor writes the shared pointer.
+    fn update(&self, version: u64, mut change: impl FnMut(&mut History) -> Option<bool>) -> bool {
+        loop {
+            let old = self.0.load();
+            if old.as_ref().is_some_and(|h| h.version > version) { return false }
+            let mut h = Self::at(&old, version);
+            let Some(result) = change(&mut h) else { return false };
+            let previous = self.0.compare_and_swap(&old, Some(Arc::new(h)));
+            if previous.as_ref().map(Arc::as_ptr) == old.as_ref().map(Arc::as_ptr) {
+                return result;
             }
-            let mut h = Self::at(old, version);
-            result = change(&mut h);
-            Some(Arc::new(h))
-        });
-        result
+        }
     }
     pub fn decline(&self, buy: Purchase) -> bool {
         self.update(buy.version, |h| h.decline(buy.cost, buy.gain))
@@ -114,13 +116,13 @@ impl Learn {
         self.update(buy.version, |h| {
             h.pending = false;
             h.credit = 2. * h.failed as f64 + 1.;
-            true
+            Some(true)
         });
     }
     pub fn observe(&self, buy: Purchase, hit: f64, rejected: f64, cpu: u64) {
         self.update(buy.version, |h| {
             h.sample(buy, hit, rejected, cpu);
-            true
+            Some(true)
         });
     }
 }
@@ -145,7 +147,9 @@ mod tests {
         for k in 0..10 {
             for _ in 0..2*k { assert!(!s.decline(b)); }
             assert!(s.decline(b));
-            assert!(!s.decline(b));
+            let pending = s.0.load_full().unwrap();
+            for _ in 0..127 { assert!(!s.decline(b)); }
+            assert!(Arc::ptr_eq(&pending, &s.0.load_full().unwrap()));
             let hit = f64::from(k == 9);
             s.observe(b, hit, hit, 1000);
         }
@@ -168,6 +172,26 @@ mod tests {
         b.version = 0;
         s.observe(b, 0., 0., 100);
         assert_eq!(s.get(1).cpu, 50_000.);
+    }
+
+    #[test]
+    fn partial_hits_below_break_even_back_off_and_reverse() {
+        let mut b = Purchase { cost: 3., gain: 10., ..purchase() };
+        let mut h = History::default();
+        h.sample(b, 0.01, 0.01, 0);
+        assert_eq!(h.p(), 0.255);
+        b.retry = true;
+        for _ in 1..1000 {
+            if h.decline(b.cost, b.gain) == Some(true) {
+                h.sample(b, 0.01, 0.01, 0);
+            }
+        }
+        assert_eq!(h.failed, 31);
+        b.retry = false;
+        let mut h = History::default();
+        for _ in 0..500 { h.sample(b, 1., 1., 0); }
+        for _ in 0..4 { h.sample(b, 0.01, 0.01, 0); }
+        assert!(h.p() < 0.30);
     }
 
     #[test]
