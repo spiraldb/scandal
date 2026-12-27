@@ -184,7 +184,7 @@ impl Work {
             if let Some(batch) = self.users[hits[0].batch as usize].upgrade() {
                 batch.put(self.column, &value, hits);
                 if batch.left.fetch_sub(hits.len(), AcqRel) == hits.len() {
-                    (g.notify)();
+                    batch.publish(g)?;
                 }
             }
         }

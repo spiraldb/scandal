@@ -18,6 +18,7 @@ struct Column {
 pub(super) struct Batch {
     pub id: u64,
     pub positions: Arc<[u64]>,
+    pub output: Mutex<Option<Delivery>>,
     pub admitted: AtomicBool,
     pub left: AtomicUsize,
     pub blocks: Mutex<Vec<Arc<Block>>>,
@@ -36,7 +37,7 @@ impl Batch {
     pub fn new(id: u64, positions: Arc<[u64]>, columns: usize) -> Self {
         Self {
             id, left: (positions.len() * columns).into(), positions,
-            admitted: false.into(),
+            output: Default::default(), admitted: false.into(),
             blocks: Default::default(), credit: Default::default(),
             columns: (0..columns).map(|_| Mutex::default()).collect(),
         }
@@ -54,7 +55,10 @@ impl Batch {
         dest.parts.push(value.clone());
     }
 
-    pub fn finish(&self, g: &Gather) -> VortexResult<Delivery> {
+    // The last block builds the output. A stalled consumer need only
+    // retain the delivered arrays, never the scatter maps or blocks.
+    pub fn publish(&self, g: &Gather) -> VortexResult<()> {
+        self.blocks.lock().clear();
         let mut inputs = vec![];
         let mut ctx = g.ctx.clone();
         let schema = g.plan.dtype().as_struct_fields();
@@ -82,6 +86,8 @@ impl Batch {
         )?.into_array();
         let credit = self.credit.lock().take().unwrap();
         let (_, backing) = backing::retain::<User>(credit, &array, &inputs, &[]);
-        Ok(Delivery { id: self.id, array, _backing: backing })
+        *self.output.lock() = Some(Delivery { id: self.id, array, _backing: backing });
+        (g.notify)();
+        Ok(())
     }
 }

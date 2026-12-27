@@ -42,6 +42,7 @@ pub struct Gather {
     ready: SegQueue<User>,
     ended: AtomicBool,
     failure: Mutex<Option<VortexError>>,
+    delivered: AtomicU64,
     decoded: AtomicU64,
 }
 
@@ -86,6 +87,7 @@ impl Gather {
                 ready: Default::default(),
                 ended: false.into(),
                 failure: Mutex::default(),
+                delivered: 0.into(),
                 decoded: 0.into(),
             }
         }))
@@ -136,6 +138,9 @@ impl Gather {
             width(&fields.field_by_index(i).unwrap()) + size_of::<Hit>() + size_of::<u64>()
         }).sum::<usize>();
         self.make_room(head.positions.len() * width * 2);
+        // Start with the head and enough individual lanes to fill the
+        // host's read seats. Only consumer progress buys a longer lead.
+        let mut lead = head.positions.len() + self.depth.max(self.delivered.load(Relaxed) as usize);
         let mut working = self.io.memory.available();
         let marks = self.columns.len() * (size_of::<Hit>() + size_of::<u64>());
         for batch in q.iter_mut() {
@@ -143,7 +148,8 @@ impl Gather {
             // compacted result without billing the read before its pull.
             let rows = batch.positions.len();
             let estimate = rows * (width + width - marks);
-            if !users.is_empty() && estimate > working { break }
+            if !users.is_empty() && (rows > lead || estimate > working) { break }
+            lead -= rows;
             working = working.saturating_sub(estimate);
             let Some(credit) = self.io.memory.take(rows * marks, users.is_empty(), &self.io.wake, || {}) else { break };
             *batch.credit.lock() = Some(credit);
@@ -155,6 +161,9 @@ impl Gather {
         let users: Arc<[_]> = users.into();
         for (i, user) in users.iter().enumerate() {
             let Some(batch) = user.upgrade() else { continue };
+            if batch.positions.is_empty() {
+                batch.publish(self)?;
+            }
             for (j, &row) in batch.positions.iter().enumerate() {
                 let (group, lane) = match self.plan.shape() {
                     Shape::Concat { row_ends, .. } => locate(row_ends, row),
@@ -215,12 +224,10 @@ impl Gather {
             }
             return Ok(Poll::Pending);
         };
-        if !head.admitted.load(Acquire) || head.left.load(Acquire) != 0 {
-            return Ok(Poll::Pending);
-        }
-        let batch = q.pop_front().unwrap();
+        let Some(result) = head.output.lock().take() else { return Ok(Poll::Pending) };
+        self.delivered.fetch_add(head.positions.len() as u64, Relaxed);
+        q.pop_front();
         drop(q);
-        let result = batch.finish(self)?;
         self.io.memory.handoff(&self.io.wake);
         (self.notify)();
         Ok(Poll::Ready(Some(result)))
@@ -258,6 +265,11 @@ impl Driver for Gather {
     type User = User;
     fn reads(&self) -> &Reads<User> { &self.io }
     fn remember(&self, span: Span, bytes: &ByteBuffer) {
+        if self.ended.load(Acquire)
+            && self.order.lock().back().is_none_or(|b| b.admitted.load(Acquire))
+        {
+            return;
+        }
         let mut credit = self.io.memory.empty();
         if credit.extend(size_of::<((u32, u64), Retained, Charge)>()) {
             let entry = Retained { object: span.object, offset: span.offset, bytes: bytes.clone() };

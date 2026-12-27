@@ -197,3 +197,27 @@ fn a_late_lane_uses_paid_bytes_until_evicted() {
     assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
     assert_eq!(g.io.memory.drawn(), 0);
 }
+
+#[test]
+fn stall_after_one_delivery_releases_scatter_and_bounds_work() {
+    let (g, _) = fixture(1 << 20);
+    for id in 0..32 {
+        g.announce(id, Arc::from([0; 16])).unwrap();
+    }
+    g.end();
+    for delivered in 0..32 {
+        while g.turn().unwrap() || g.next_read(0).is_some_and(|read| { land(read); true }) {}
+        if delivered == 1 {
+            let order = g.order.lock();
+            assert_eq!(order.iter().filter(|b| b.admitted.load(Acquire)).count(), 2);
+            for b in order.iter().take(2) {
+                assert!(b.output.lock().is_some());
+                assert!(b.blocks.lock().is_empty() && b.credit.lock().is_none());
+            }
+        }
+        let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+        assert_eq!(batch.id, delivered);
+    }
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
+    assert_eq!(g.io.memory.drawn(), 0);
+}
