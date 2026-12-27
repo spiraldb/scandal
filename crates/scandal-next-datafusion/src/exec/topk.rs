@@ -77,10 +77,14 @@ pub(super) fn with_positions(
 
 // A first group above the struct or a first block below it.
 fn sample<const R: bool>(plan: &Arc<Plan<R>>) -> Option<(u128, Arc<Plan<R>>)> {
-    match plan.shape() {
-        Shape::Concat { row_ends, .. } => Some((row_ends.len() as u128, plan.get(0).ok()?)),
-        _ => Some((1, Arc::clone(plan))),
+    // A catalog can wrap a whole file in another concat.
+    let mut node = Arc::clone(plan);
+    let mut blocks = 1u128;
+    while let Shape::Concat { row_ends, .. } = node.shape() {
+        blocks = blocks.checked_mul(row_ends.len() as u128)?;
+        node = node.get(0).ok()?;
     }
+    Some((blocks, node))
 }
 
 #[async_trait]

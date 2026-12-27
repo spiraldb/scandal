@@ -118,12 +118,15 @@ async fn row_fetch_restores_winner_order_across_files() {
     });
     let state = crate::register_rules(SessionStateBuilder::new().with_default_features());
     let ctx = SessionContext::new_with_state(state.build());
+    ctx.register_table("single_file", Arc::new(NextTable::open([paths[0].clone()]).await.unwrap()))
+        .unwrap();
     ctx.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
         .unwrap();
     for (query, hydrate) in [
         ("SELECT k, a FROM t ORDER BY k DESC LIMIT 1", false),
         ("SELECT * FROM t ORDER BY k DESC LIMIT 100", false),
         ("SELECT * FROM t WHERE a > 10 ORDER BY k DESC LIMIT 1", true),
+        ("SELECT * FROM single_file WHERE a > 10 ORDER BY k DESC LIMIT 1", true),
     ] {
         let plan = ctx.sql(query).await.unwrap().create_physical_plan().await.unwrap();
         let text = displayable(plan.as_ref()).indent(false).to_string();
