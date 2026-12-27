@@ -198,6 +198,10 @@ struct Entry {
     pinned: OnceLock<(Opened, Object, u64)>,
 }
 
+/// Owned by one blocking reader, never by a plan or a queued task.
+#[derive(Default)]
+pub(crate) struct LocalReader(Option<(u32, File)>);
+
 pub struct Files {
     files: Vec<Entry>,
     pub(crate) objects: Vec<Object>,
@@ -247,20 +251,35 @@ impl Files {
     /// first readers must all match the version that won publication.
     #[doc(hidden)]
     pub fn read_blocking(&self, span: Span) -> VortexResult<ByteBuffer> {
+        self.read_local(span, &mut LocalReader::default())
+    }
+
+    pub(crate) fn read_local(&self, span: Span, reader: &mut LocalReader) -> VortexResult<ByteBuffer> {
         let entry = &self.files[span.object as usize];
         let Location::Path(path) = &entry.location else {
             vortex_bail!("a file of an object store")
         };
-        let local = File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
-        let meta = local.metadata()?;
+        if reader.0.as_ref().is_none_or(|(id, _)| *id != span.object) {
+            reader.0 = None;
+            let file = File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
+            reader.0 = Some((span.object, file));
+        }
+        let (_, local) = reader.0.as_ref().expect("open local file");
         let (file, object, _) = match entry.pinned.get() {
-            Some(pin) => pin,
+            Some(pin) => {
+                if span.len == 0 {
+                    check(path, &local.metadata()?, &pin.1)?;
+                }
+                pin
+            }
             None => {
+                let meta = local.metadata()?;
                 let opened = Location::local(path, &meta)?;
-                entry.pinned.get_or_init(|| opened)
+                let pin = entry.pinned.get_or_init(|| opened);
+                check(path, &meta, &pin.1)?;
+                pin
             }
         };
-        check(path, &meta, object)?;
         if span.len == 0 {
             return Ok(ByteBuffer::empty());
         }
@@ -268,11 +287,13 @@ impl Files {
         file.reads.fetch_add(1, Relaxed);
         file.bytes_read.fetch_add(len as u64, Relaxed);
         let result = LocalFileDriver::read_at(
-            &local,
+            local,
             span.offset,
             len,
             file.format.alignment(),
         );
+        // The descriptor pins the inode. Check its version after the read
+        // so neither a different reopen nor an in-place edit can escape.
         check(path, &local.metadata()?, object)?;
         Ok(result?)
     }
@@ -446,18 +467,27 @@ async fn reopening_checks_the_identity_before_returning_bytes() {
 #[tokio::test]
 async fn idle_directory_entries_hold_no_descriptors() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("file.parquet");
-    std::fs::write(&path, b"one").unwrap();
-    let files = Files::open(vec![Location::Path(path.clone()); 128]).await.unwrap();
-    for object in 0..128 {
-        files.read(Span { object, offset: 0, len: 1 }).await.unwrap();
-    }
-    let count = std::fs::read_dir("/proc/self/fd").unwrap()
+    let locations = (0..3000u32).map(|i| {
+        let path = dir.path().join(format!("{i}.parquet"));
+        std::fs::write(&path, i.to_le_bytes()).unwrap();
+        Location::Path(path)
+    }).collect();
+    let files = Files::open(locations).await.unwrap();
+    let count = || std::fs::read_dir("/proc/self/fd").unwrap()
         .filter_map(|f| std::fs::read_link(f.ok()?.path()).ok())
-        .filter(|p| *p == path)
+        .filter(|p| p.starts_with(dir.path()))
         .count();
-    assert_eq!(count, 0);
-    assert_eq!(files.io().0, 128);
+    let mut readers = [const { LocalReader(None) }; 4];
+    for object in 0..3000 {
+        let span = Span { object, offset: 0, len: 4 };
+        let reader = &mut readers[object as usize % 4];
+        let bytes = files.read_local(span, reader).unwrap();
+        assert_eq!(bytes.as_slice(), object.to_le_bytes());
+    }
+    assert_eq!(count(), 4);
+    drop(readers);
+    assert_eq!(count(), 0);
+    assert_eq!(files.io().0, 3000);
 }
 
 #[cfg(test)]
@@ -470,4 +500,23 @@ fn local_io_without_a_runtime_is_an_error() {
     let files = runtime.block_on(Files::open(vec![Location::Path(path)])).unwrap();
     let error = futures::executor::block_on(files.validate()).unwrap_err();
     assert!(error.to_string().contains("Tokio"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn consecutive_reads_keep_the_descriptor_and_detect_in_place_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file.parquet");
+    std::fs::write(&path, b"abc").unwrap();
+    let files = Files::open(vec![Location::Path(path.clone())]).await.unwrap();
+    let mut reader = LocalReader::default();
+    let span = Span { object: 0, offset: 0, len: 1 };
+    files.read_local(span, &mut reader).unwrap();
+    // The positional read leaves the cursor alone. A reopen would reset it.
+    std::io::Seek::seek(&mut reader.0.as_mut().unwrap().1, std::io::SeekFrom::Start(2)).unwrap();
+    files.read_local(span, &mut reader).unwrap();
+    assert_eq!(std::io::Seek::stream_position(&mut reader.0.as_mut().unwrap().1).unwrap(), 2);
+    std::fs::write(path, b"abcd").unwrap();
+    let error = files.read_local(span, &mut reader).unwrap_err();
+    assert!(error.to_string().contains("changed"), "{error}");
 }

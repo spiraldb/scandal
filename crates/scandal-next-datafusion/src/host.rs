@@ -19,7 +19,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::files::Files;
+use crate::files::{Files, LocalReader};
 use std::{sync::OnceLock, time::Instant};
 fn now() -> u64 {
     static STARTED: OnceLock<Instant> = OnceLock::new();
@@ -151,18 +151,7 @@ impl Host {
         for queued in batch {
             let reader = Reader::new(self, queued);
             if self.local {
-                tasks.spawn_blocking_on(
-                    move || {
-                        if let Some(reader) = reader.start() {
-                            let bytes = reader
-                                .work
-                                .span_in(&reader.files().objects)
-                                .and_then(|s| reader.files().read_blocking(s));
-                            reader.complete(bytes);
-                        }
-                    },
-                    &runtime,
-                );
+                tasks.spawn_blocking_on(move || reader.run_local(), &runtime);
             } else {
                 tasks.spawn_on(
                     async move {
@@ -202,6 +191,32 @@ impl<T> Reader<T> {
 }
 
 impl Reader<QueuedReader> {
+    fn run_local(self) {
+        let Some(Reader { work: mut read, mut guard }) = self.start() else {
+            return;
+        };
+        let host = &guard.host;
+        let mut file = LocalReader::default();
+        loop {
+            let bytes = read.span_in(&host.files.objects)
+                .and_then(|span| host.files.read_local(span, &mut file));
+            read.complete(now(), bytes);
+            if host.partitions.load(SeqCst) == 0 || host.failure.get().is_some() {
+                break;
+            }
+            // Claim our own next read first. Only outstanding demand
+            // beyond it needs additional blocking workers.
+            let next = host.scan.next_read(now());
+            if let Err(error) = host.keep_reading() {
+                host.abort(crate::to_df(error));
+                break;
+            }
+            let Some(next) = next else { break };
+            read = next;
+        }
+        guard.done = true;
+    }
+
     fn start(mut self) -> Option<Reader<Read>> {
         let Some(work) = self.work.next_read(&self.guard.host.scan, now()) else {
             self.guard.done = true;
