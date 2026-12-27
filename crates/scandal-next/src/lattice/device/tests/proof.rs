@@ -1,6 +1,8 @@
 use super::*;
 use crate::plan::{Cell, Evidence};
 use crate::scan::LinkEstimate;
+use vortex_array::scalar::Scalar;
+use vortex_functions::expr::in_list;
 
 fn zoned(column: ColumnPlan, offset: u64, len: u32, values: impl Iterator<Item = i64>) -> Arc<ColumnPlan> {
     let zones: Vec<_> = values.map(|v| Zone {
@@ -178,4 +180,41 @@ fn a_required_map_includes_its_adjacent_speculative_prefix() {
     let wave = reads(&scan);
     assert_eq!(wave.len(), 1);
     assert_eq!(wave[0].span(), Span { object: 0, offset: 0, len: 2 });
+}
+
+#[test]
+fn a_thousand_keys_charge_the_next_map_for_judging() {
+    let session = scandal::session::new_scan_session();
+    let plan = table(vec![pages(0)]);
+    let keys = Scalar::list(
+        Arc::new(DType::Primitive(PType::I64, NonNullable)),
+        (1000..2000i64).map(Scalar::from).collect(),
+        NonNullable,
+    );
+    let filter = in_list(vortex_expr::col("a"), vortex_expr::lit(keys));
+    let query = Query {
+        rows: None, ordered: false, wanted: Wanted::All,
+        filter: Some(filter.bind(plan.dtype()).unwrap()),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let scan = Lattice::new(plan, query, session.clone()).unwrap().drive(Config {
+        link: LinkEstimate::OBJECT_STORE, workers: 2, reads: 2, ..Config::new(session)
+    }, false).unwrap();
+    let clock = AtomicU64::new(1);
+    let now = || clock.fetch_add(50_000, Relaxed);
+    let mut worker = scan.driver().unwrap();
+    while !matches!(scan.step(&mut worker, &now).unwrap(), Progress::Idle) {}
+    let root = scan.root.load_full().unwrap();
+    let d = root.as_ref().as_ref().unwrap();
+    while let Some(read) = scan.next_read(now()) {
+        read.land(now(), Ok(vec![0].into()));
+    }
+    loop {
+        match scan.step(&mut worker, &now).unwrap() {
+            Progress::Continue => (),
+            Progress::Done => break,
+            _ => panic!("the map excludes every row"),
+        }
+    }
+    assert!(d.learning.values().any(|s| s.get(0).cpu >= 50_000.));
 }

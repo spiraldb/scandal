@@ -120,7 +120,7 @@ impl File {
                     // An overlap buys the first page even on a hit.
                     let (fee, gain) = now.replace(link, queued, step, bought);
                     let gain = gain / count;
-                    let cost = (fee / count + gain).max(0.);
+                    let cost = if hint { step.cost(link, queued) / count } else { (fee / count + gain).max(0.) };
                     let proof = Proof {
                         step: (exact + fee / count).max(0.),
                         p, reject: history.reject(), residual: gain,
@@ -150,7 +150,7 @@ impl File {
                     let joined = table.buyer.get().is_some();
                     let left = table.left.load(Relaxed);
                     offer(Next::Map(index, None), table.kind, &table.args, left, joined);
-                    if !joined && left > 0 && input.finer.is_none() && !d.prefix
+                    if !hint && !joined && left > 0 && input.finer.is_none() && !d.prefix
                         && d.reads > 1 && d.workers > 1 && self.selected.is_none()
                     {
                         offer(Next::Map(index, Some(j)), table.kind, &table.args, left, false);
@@ -158,7 +158,8 @@ impl File {
                 }
             }
         }
-        let plan = Finish::new(&terms, if shared { &bills } else { &[] }, link.cost_ns(0., 1., queued, 0.));
+        let wait = link.cost_ns(0., 1., queued, 0.);
+        let plan = Finish::new(&terms, if shared { &bills } else { &[] }, wait);
         let (head, base) = plan.base();
         let mut best = None;
         let mut price = base;
@@ -169,7 +170,10 @@ impl File {
             } else {
                 o.proof.after(&plan, o.k)
             };
-            if q < price || q == price && head == o.k && o.proof.effective() <= terms[head].cost {
+            let q = q + plan.exposed(o.joined && bills[head].is_empty());
+            let supplies_head = head == o.k && o.proof.effective() <= terms[head].cost
+                && o.buy.cost < o.proof.p * o.buy.gain;
+            if q < price || q == price && supplies_head {
                 best = Some(index);
                 price = q;
             }

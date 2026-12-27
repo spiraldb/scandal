@@ -108,6 +108,12 @@ impl<'a> Finish<'a> {
         (self.order[0], self.cost(&self.order, None))
     }
 
+    /// The read has a buyer. The only extra wait is what we could
+    /// have spent running a ready test before joining it.
+    pub fn exposed(&self, ready: bool) -> f64 {
+        if ready { self.terms[self.order[0]].cost.min(self.wait) } else { 0. }
+    }
+
     fn changed(&self, i: usize, t: Term) -> f64 {
         let change = Some((i, t));
         self.cost(&self.rank(change), change)
@@ -181,6 +187,16 @@ mod tests {
         let (_, base) = Finish::new(&terms, &[], 0.).base();
         assert!(10. + 0.5 * base > base);
         assert!(10. + 0.5 * 100. < 100.);
+    }
+
+    #[test]
+    fn joining_a_paid_map_cannot_save_cpu_hidden_by_the_read() {
+        let paid = Proof { step: 0., p: 0.5, reject: 0.5, residual: 10. };
+        let terms = [term(0.001, 1.), term(paid.effective(), 0.5)];
+        let plan = Finish::new(&terms, &[], 30.);
+        let (head, base) = plan.base();
+        assert_eq!(head, 0);
+        assert!(paid.after(&plan, 1) + plan.exposed(true) > base);
     }
 
     #[test]
