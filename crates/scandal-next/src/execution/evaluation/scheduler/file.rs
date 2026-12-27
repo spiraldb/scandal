@@ -26,7 +26,7 @@ pub(super) mod order;
 
 enum Trial {
     Map(usize),
-    Entries(Purchase),
+    Entries(Purchase, usize),
 }
 
 struct Table {

@@ -304,9 +304,7 @@ impl File {
                         });
                     }
                 };
-                if test.decided_by() == Some(&program.query.columns[col].path)
-                    && !test.is_advice()
-                    && !program.query.columns[col].dtype.is_struct()
+                if program.dictionary_column(id) == Some(col)
                     && let Some(entries) = input.entries(d)
                 {
                     let count = if matches!(column.1.shape(), Shape::Dict { .. }) {
@@ -379,7 +377,7 @@ impl File {
                 };
                 let args = input.args[input.direct..].to_vec();
                 fields.push(Want::Values(i, args));
-                Trial::Entries(buy)
+                Trial::Entries(buy, key.1)
             }
             Next::Map(index, overlap) => {
                 let table = &self.cold[index];

@@ -228,18 +228,9 @@ impl File {
         live: &mut RowSet,
     ) -> VortexResult<f64> {
         let test = d.program.query.conditions.get(id);
-        let [col] = test.input.columns[..] else {
+        let Some(col) = d.program.dictionary_column(id) else {
             return Ok(0.);
         };
-        let Some(path) = test.decided_by().filter(|_| !test.is_advice()) else {
-            return Ok(0.);
-        };
-        // A single physical input can be a validity stream or the only
-        // child of a struct. Neither dictionary describes the parent.
-        let field = &d.program.query.columns[col];
-        if field.dtype.is_struct() || path != &field.path {
-            return Ok(0.);
-        }
         let column = &self.cols[col];
         let shared = matches!(column.1.shape(), Shape::Dict { .. });
         let domain = &self.domains[id.0 as usize];
@@ -312,9 +303,8 @@ impl File {
         let trial = strip.trial.lock().take().unwrap();
         let index = match trial {
             Trial::Map(index) => index,
-            Trial::Entries(buy) => {
+            Trial::Entries(buy, col) => {
                 let start = now();
-                let col = d.program.query.conditions.get(buy.id).input.columns[0];
                 let mut state = strip.state.lock();
                 let hit = self.dictionary(d, i, buy.id, &mut state.0)?;
                 let seen = &mut state.2[buy.id.0 as usize];
@@ -423,5 +413,19 @@ impl Inputs {
             }
         }
         Some(entries)
+    }
+}
+
+impl Program {
+    // A predicate on one logical field may still need multiple physical
+    // inputs. Only price entries that can decide the entire test.
+    pub(super) fn dictionary_column(&self, id: ConditionId) -> Option<usize> {
+        let test = self.query.conditions.get(id);
+        let [col] = test.input.columns[..] else {
+            return None;
+        };
+        let field = &self.query.columns[col];
+        (!test.is_advice() && !field.dtype.is_struct() && test.decided_by() == Some(&field.path))
+            .then_some(col)
     }
 }
