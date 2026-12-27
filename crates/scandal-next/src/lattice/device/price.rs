@@ -1,7 +1,7 @@
 //! Price only the first input of each stream. The already installed
 //! recipe gives the sample, including its shared domains.
 use super::*;
-use super::finish::{finish, Proof, Term};
+use super::finish::{Bill, Finish, Proof, Term};
 use scandal_next_core::link::Remaining;
 use smallvec::SmallVec;
 
@@ -42,13 +42,15 @@ impl File {
         };
         let mut terms = SmallVec::<[Term; 8]>::new();
         let mut offers = vec![];
-        let mut paid = rustc_hash::FxHashSet::default();
+        let mut bills = SmallVec::<[Bill; 8]>::new();
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut shared = false;
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
             let goal = Goal::Test(id);
             let guarded = test.must_follow().contains(&first);
             let mut work = Remaining { cpu_ns: cpu(goal), ..Default::default() };
-            let mut owned = SmallVec::<[usize; 2]>::new();
+            let mut owned = Bill::new();
             for &col in &test.input.columns {
                 let column = &self.cols[col];
                 let j = page_at(column, bounds.start);
@@ -58,10 +60,11 @@ impl File {
                 if let Some(input) = self.inputs[col][j].lock().as_ref() {
                     for (s, (a, slot)) in input.args.iter().enumerate() {
                         let key = Arc::as_ptr(slot) as usize;
-                        if slot.get().is_none() && !slot.any_waiter(|_| true) && !owned.contains(&key) {
+                        if slot.get().is_none() && !slot.any_waiter(|_| true) && !owned.iter().any(|v| v.0 == key) {
                             let count = if s < input.direct { n } else { 1 };
-                            work.bytes += f64::from(a.span.len) * count as f64;
-                            owned.push(key);
+                            let bytes = f64::from(a.span.len) * count as f64;
+                            work.bytes += bytes;
+                            owned.push((key, link.cost_ns(bytes, 0., 0, 0.)));
                         }
                     }
                 }
@@ -72,16 +75,14 @@ impl File {
             let mut term = Term {
                 cost: exact, guarded, reject: if work.bytes > 0. { empty } else { cut },
             };
-            // Price first users at full cost for rank. Shared bytes
-            // belong to just one term of the continuation.
-            let shared = owned.iter().any(|s| paid.contains(s));
-            if !hint { paid.extend(owned) }
-            if shared {
-                term.cost = work.cpu_ns;
+            if hint {
+                term = Term::default();
+            } else {
+                for &(key, _) in &owned { shared |= !seen.insert(key) }
             }
-            if hint { term = Term::default() }
+            bills.push(owned);
             terms.push(term);
-            if fields.is_none() || test.can_fail() || work.bytes == 0. || shared {
+            if fields.is_none() || test.can_fail() || work.bytes == 0. {
                 continue;
             }
             for &col in &test.input.columns {
@@ -122,9 +123,9 @@ impl File {
                         id, version, weight: state.0.len() as f64 / width, cost, gain, retry: false,
                     };
                     // Amortize only this inspection's change to the term.
-                    let residual = gain.min(exact);
+                    let residual = gain;
                     let proof = Proof {
-                        step: (exact + cost - p * gain - (1. - p) * residual).max(0.),
+                        step: (exact + cost - residual).max(0.),
                         p, reject: history.reject(), residual,
                     };
                     if !hint {
@@ -156,7 +157,8 @@ impl File {
                 }
             }
         }
-        let (head, base) = finish(&terms, None);
+        let plan = Finish::new(&terms, if shared { &bills } else { &[] }, link.cost_ns(0., 1., queued, 0.));
+        let (head, base) = plan.base();
         let mut best = None;
         let mut price = base;
         let mut retry = None;
@@ -165,7 +167,7 @@ impl File {
             let q = if hint {
                 o.buy.cost + (1. - o.proof.reject) * base
             } else {
-                o.proof.after(&terms, o.k)
+                o.proof.after(&plan, o.k)
             };
             if q < price || q == price && head == o.k && o.proof.effective() <= terms[head].cost {
                 best = Some(index);

@@ -24,31 +24,93 @@ impl Term {
     }
 }
 
-/// Return the first legal step and F. An optional inspection changes
-/// just its own obligation. None means the inspection discharged it.
-pub(super) fn finish(terms: &[Term], change: Option<(usize, Option<Term>)>) -> (usize, f64) {
-    let mut blocks = SmallVec::<[(usize, Term); 8]>::new();
-    for (i, &t) in terms.iter().enumerate() {
-        let mut k = i;
-        let mut term = match change {
-            Some((j, None)) if i == j => continue,
-            Some((j, Some(after))) if i == j => after,
-            _ => t,
-        };
-        if term.guarded {
-            while let Some(&(prev, guard)) = blocks.last() && term.before(guard) {
-                blocks.pop();
-                k = prev;
-                term = guard.then(term);
-            }
-            blocks.push((k, term));
-        } else {
-            let pos = blocks.partition_point(|&(_, b)| !term.before(b));
-            blocks.insert(pos, (k, term));
-        }
+type Order = SmallVec<[usize; 8]>;
+pub(super) type Bill = SmallVec<[(usize, f64); 2]>;
+
+/// Price the first use of a physical input in execution order. Keep
+/// standalone prices for sorting, even for repeated tests of one column.
+pub(super) struct Finish<'a> {
+    terms: &'a [Term],
+    order: Order,
+    shared: &'a [Bill],
+    wait: f64,
+    guarded: bool,
+}
+
+impl<'a> Finish<'a> {
+    pub fn new(terms: &'a [Term], shared: &'a [Bill], wait: f64) -> Self {
+        let guarded = terms.iter().any(|t| t.guarded);
+        let mut plan = Self { terms, order: Order::new(), shared, wait, guarded };
+        plan.order = plan.rank(None);
+        plan
     }
-    let first = blocks.first().map_or(0, |b| b.0);
-    (first, blocks.into_iter().fold(Term::default(), |a, (_, b)| a.then(b)).cost)
+
+    fn rank(&self, change: Option<(usize, Term)>) -> Order {
+        // A miss moves a single test. Only a precedence constraint
+        // can change the order of the others.
+        if let Some((i, t)) = change && !self.guarded {
+            let mut order = self.order.clone();
+            order.retain(|&mut j| j != i);
+            if t.cost > 0. || t.reject > 0. {
+                let pos = order.partition_point(|&j| !t.before(self.terms[j]));
+                order.insert(pos, i);
+            }
+            return order;
+        }
+        let mut order = Order::new();
+        let mut blocks = SmallVec::<[(usize, Term); 8]>::new();
+        for (i, &original) in self.terms.iter().enumerate() {
+            let mut t = change.filter(|c| c.0 == i).map_or(original, |c| c.1);
+            if t.cost == 0. && t.reject == 0. { continue }
+            if t.guarded {
+                let mut start = order.len();
+                while let Some(&(pos, guard)) = blocks.last() && t.before(guard) {
+                    blocks.pop();
+                    start = pos;
+                    t = guard.then(t);
+                }
+                blocks.push((start, t));
+                order.push(i);
+            } else if self.guarded {
+                let b = blocks.partition_point(|&(_, a)| !t.before(a));
+                let pos = blocks.get(b).map_or(order.len(), |v| v.0);
+                for (index, _) in &mut blocks[b..] { *index += 1 }
+                blocks.insert(b, (pos, t));
+                order.insert(pos, i);
+            } else {
+                let pos = order.partition_point(|&j| !t.before(self.terms[j]));
+                order.insert(pos, i);
+            }
+        }
+        order
+    }
+
+    fn cost(&self, order: &[usize], change: Option<(usize, Term)>) -> f64 {
+        let mut paid = rustc_hash::FxHashSet::default();
+        let mut sum = Term::default();
+        for &i in order {
+            let mut t = change.filter(|c| c.0 == i).map_or(self.terms[i], |c| c.1);
+            if let Some(inputs) = self.shared.get(i) {
+                let mut all = !inputs.is_empty();
+                for &(slot, ns) in inputs {
+                    if paid.insert(slot) { all = false } else { t.cost -= ns }
+                }
+                if all { t.cost -= self.wait }
+                t.cost = t.cost.max(0.);
+            }
+            sum = sum.then(t);
+        }
+        sum.cost
+    }
+
+    pub fn base(&self) -> (usize, f64) {
+        (self.order[0], self.cost(&self.order, None))
+    }
+
+    fn changed(&self, i: usize, t: Term) -> f64 {
+        let change = Some((i, t));
+        self.cost(&self.rank(change), change)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -64,17 +126,17 @@ impl Proof {
         self.step + (1. - self.p) * self.residual
     }
 
-    pub fn after(self, terms: &[Term], i: usize) -> f64 {
-        let e = terms[i].reject;
+    pub fn after(self, plan: &Finish, i: usize) -> f64 {
+        let e = plan.terms[i].reject;
         let reject = self.reject.min(e);
         let miss = Term {
             cost: self.residual,
             reject: ((e - reject) / (1. - self.p)).clamp(0., 1.),
             guarded: false,
         };
-        let mut q = self.step + (1. - self.p) * finish(terms, Some((i, Some(miss)))).1;
+        let mut q = self.step + (1. - self.p) * plan.changed(i, miss);
         if self.p > reject {
-            q += (self.p - reject) * finish(terms, Some((i, None))).1;
+            q += (self.p - reject) * plan.changed(i, Term::default());
         }
         q
     }
@@ -92,17 +154,36 @@ mod tests {
     fn a_miss_moves_the_residual_behind_the_next_filter() {
         let terms = [term(100., 0.5), term(1000., 0.99)];
         let proof = Proof { step: 55., p: 0.5, reject: 0.5, residual: 100. };
-        assert_eq!(finish(&terms, None), (0, 600.));
+        assert_eq!(Finish::new(&terms, &[], 0.).base(), (0, 600.));
         assert_eq!(proof.effective(), 105.);
-        assert_eq!(proof.after(&terms, 0), 555.5);
+        assert_eq!(proof.after(&Finish::new(&terms, &[], 0.), 0), 555.5);
+    }
+
+    #[test]
+    fn the_first_of_three_range_tests_buys_the_column_once() {
+        let terms = [term(10., 0.8), term(10., 0.8), term(10., 0.8), term(1., 0.5)];
+        let bills = [Bill::from_slice(&[(0, 10.)]), Bill::from_slice(&[(0, 10.)]),
+            Bill::from_slice(&[(0, 10.)]), Bill::from_slice(&[(1, 1.)])];
+        let plan = Finish::new(&terms, &bills, 0.);
+        assert_eq!(plan.base(), (3, 6.));
+        assert_eq!(plan.changed(0, Term::default()), 6.);
+    }
+
+    #[test]
+    fn advice_cannot_save_the_full_price_of_a_discounted_test() {
+        let proof = Proof { step: 1., p: 0.9, reject: 0.9, residual: 100. };
+        let terms = [term(proof.effective().min(100.), 0.9)];
+        let (_, base) = Finish::new(&terms, &[], 0.).base();
+        assert!(10. + 0.5 * base > base);
+        assert!(10. + 0.5 * 100. < 100.);
     }
 
     #[test]
     fn a_guard_earns_its_dependents_rejections() {
         let mut terms = [term(1., 0.), term(1., 1.), term(1000., 0.5)];
         terms[1].guarded = true;
-        assert_eq!(finish(&terms, None), (0, 2.));
+        assert_eq!(Finish::new(&terms, &[], 0.).base(), (0, 2.));
         let terms = [term(0.001, 0.5), term(10., 0.6), term(100., 0.5)];
-        assert_eq!(finish(&terms, None).0, 0);
+        assert_eq!(Finish::new(&terms, &[], 0.).base().0, 0);
     }
 }
