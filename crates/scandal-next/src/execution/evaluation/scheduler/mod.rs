@@ -195,7 +195,10 @@ impl Program {
         // The host's objects, under those that the table lists. A host that starts reads itself
         // knows an object by its number, as the format does.
         let mut scope = Scope::default();
-        scope.values = config.values.map(|v| v.run(Some(link.clone())));
+        scope.store = config.store;
+        scope.link = Some(link.clone());
+        scope.clock = config.clock;
+        scope.names.pinned = config.pinned;
         scope.resident = config.resident;
         scope.names.add((0..).zip(config.objects));
         let mut catalog = catalog::Catalog::default();

@@ -68,7 +68,9 @@ pub struct Config {
     pub reads: usize,
     /// Objects numbered from zero. The scan identifies reads by name and revision.
     pub objects: Vec<Object>,
-    pub values: Option<crate::values::Binding>,
+    pub store: Option<Arc<crate::values::Store>>,
+    pub pinned: crate::files::Pins,
+    pub clock: fn() -> u64,
     /// Private byte limit when the host supplies no shared bank.
     pub memory: usize,
     /// Scans sharing a host pool use its bank in place of the private limit.
@@ -107,7 +109,7 @@ impl Config {
             batch_rows: usize::MAX,
             reads: 8,
             objects: vec![],
-            values: None,
+            store: None, pinned: Default::default(), clock: || 0,
             memory: Self::DEFAULT_MEMORY,
             bank: None,
             link: LinkEstimate::LOCAL_DISK,

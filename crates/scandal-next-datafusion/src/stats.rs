@@ -62,8 +62,8 @@ impl NextTable {
                 let Some(dtype) = dtype.as_struct_fields().field_by_index(field.0) else {
                     return Default::default();
                 };
-                let Some((_, table)) = self.0.plan.resident_zones_in(
-                    field, &self.0.session, Some(&self.0.files.values()),
+                let Some((_, table)) = self.0.plan.resident_zones(
+                    field, &self.0.session,
                 )
                 else {
                     return Default::default();
@@ -98,8 +98,8 @@ impl NextTable {
         field: &Field,
         ctx: &mut ExecutionCtx,
     ) -> ColumnStatistics {
-        if let Some((_, table)) = plan.resident_zones_in(
-            FieldOrdinal(index), &self.0.session, Some(&self.0.files.values()),
+        if let Some((_, table)) = plan.resident_zones(
+            FieldOrdinal(index), &self.0.session,
         ) {
             return Self::summarize(&table, field, ctx);
         }
@@ -216,7 +216,7 @@ mod tests {
             table
                 .0
                 .plan
-                .resident_zones_in(FieldOrdinal(0), &table.0.session, Some(&table.0.files.values()))
+                .resident_zones(FieldOrdinal(0), &table.0.session)
                 .unwrap()
                 .1
         };

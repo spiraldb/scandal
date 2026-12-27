@@ -20,9 +20,20 @@ use crate::stats;
 /// What every part of a file's plan can use without a read.
 pub(crate) struct File {
     object: u32,
-    pub footer: Footer,
+    parsed: Arc<Parsed>,
     pub session: VortexSession,
     len: u64,
+}
+
+pub(crate) struct Parsed {
+    pub footer: Footer,
+    zones: Vec<OnceLock<Arc<OnceLock<Arc<scandal_next::condition::ZoneTable>>>>>,
+    tail: vortex_buffer::ByteBuffer,
+}
+
+impl std::ops::Deref for File {
+    type Target = Parsed;
+    fn deref(&self) -> &Parsed { &self.parsed }
 }
 
 impl File {
@@ -83,15 +94,16 @@ impl File {
                 ));
             }
         }
-        let (object, len) = (file.object, file.len);
-        let footer = Cell::ready(file);
+
         let zones = vec![OnceLock::new(); root.dtype().as_struct_fields().names().len()];
         let evidence = Evidence::Zones(Arc::new(move |path| {
             let &[field] = path else { return None };
             Some(zones.get(field.0)?.get_or_init(|| {
-                Cell::zones(footer.clone(), move |file| {
-                    stats::file(file, field)?.ok_or_else(|| vortex_err!("missing column statistics"))
-                }).keyed::<File>(object, len, field.0)
+                let slot = file.zones[field.0].get_or_init(Default::default).clone();
+                let file = file.clone();
+                Cell::derived(slot, move || {
+                    stats::file(&file, field)?.ok_or_else(|| vortex_err!("missing column statistics"))
+                })
             }).clone())
         }));
         Ok(plan.with_evidence(evidence))
@@ -101,7 +113,8 @@ impl File {
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     let session = session.clone();
-    Cell::trailer(object, len, move |(tail, prefix)| {
+    let decode = session.clone();
+    let parsed = Cell::read((Span::trailer(object, len), None::<Span>), move |(tail, prefix)| {
         // Starting the deserializer at the postscript makes its first
         // missing offset exact, even when the whole footer is resident.
         let end = tail
@@ -113,7 +126,7 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
             .checked_sub(n)
             .ok_or_else(|| vortex_err!("short Vortex postscript"))?;
         let mut reader =
-            Footer::deserializer(tail.slice_unaligned(at..), session.clone()).with_size(len);
+            Footer::deserializer(vortex_buffer::ByteBuffer::copy_from(&tail[at..]), decode.clone()).with_size(len);
         let footer = match reader.deserialize()? {
             DeserializeStep::Done(footer) => footer,
             DeserializeStep::NeedMoreData { offset, .. } => {
@@ -125,9 +138,9 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
                         len: u32::try_from(start - offset)?,
                     }));
                 }
-                reader.prefix_data(tail.slice_unaligned(..at));
+                reader.prefix_data(vortex_buffer::ByteBuffer::copy_from(&tail[..at]));
                 if let Some(bytes) = prefix {
-                    reader.prefix_data(bytes.clone());
+                    reader.prefix_data(vortex_buffer::ByteBuffer::copy_from(bytes.as_slice()));
                 }
                 let DeserializeStep::Done(footer) = reader.deserialize()? else {
                     vortex_bail!("incomplete Vortex footer")
@@ -138,17 +151,15 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
         };
         let tail = reader.buffer().clone();
         let weight = tail.len() + footer.approx_byte_size().unwrap_or(tail.len());
-        let file = File {
-            object,
-            footer,
-            session: session.clone(),
-            len,
-        };
-        let plan = file
-            .plan()?
-            .holding_bytes(object, len - tail.len() as u64, tail);
-        Ok(Step::Ready(Arc::new(plan), weight))
-    }).keyed::<File>(object, len, 0)
+        let n = footer.dtype().as_struct_fields_opt().map_or(0, |s| s.nfields());
+        Ok(Step::Ready(Parsed { footer, tail, zones: vec![OnceLock::new(); n] }, weight))
+    }).keyed::<Parsed>(object, len, 0);
+    Cell::read(parsed, move |parsed| {
+        let file = File { object, len, session: session.clone(), parsed: parsed.clone() };
+        let tail = &parsed.tail;
+        let plan = file.plan()?.holding_bytes(object, len - tail.len() as u64, tail.clone());
+        Ok(Step::Ready(Arc::new(plan), 0))
+    })
 }
 
 impl File {

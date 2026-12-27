@@ -7,7 +7,7 @@ use vortex_error::{VortexResult, vortex_err};
 
 use crate::plan::{Cell, Span, Step};
 use crate::scan::Memory;
-use crate::values::{Binding, Pin, Store};
+use crate::values::Store;
 use scandal_next_core::Estimate;
 use crate::seam::{Load, Object, load};
 
@@ -248,12 +248,11 @@ fn only_a_pinned_value_crosses_binds_and_leaves_its_read_credit_behind() -> Vort
         (Some(1), 0, 1), (Some(1), 0, 1), (Some(1), 1, 2),
         (Some(2), 0, 3), (None, 0, 4), (None, 0, 5),
     ] {
-        let root = Cell::read(part(0, 0, 10), |b| Ok(Step::Ready(b.slice_unaligned(2..3), 10)))
+        let root = Cell::read(part(0, 0, 10), |b| Ok(Step::Ready(ByteBuffer::copy_from(&b[2..3]), 10)))
             .keyed::<Trailer>(0, 10, part_id);
-        let values = Binding::new(store.clone(), Estimate::LOCAL_DISK,
-            move |_| version.map(|v| Pin::new(vec![1], v)), || 0);
-        let view = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), || {})
-            .with_values(Some(values))
+        let objects = [Object { name: vec![1], revision: version.into_iter().collect() }];
+        let view = Load::with_bank(&root, &new_scan_session(), &objects, bank.clone(), || {})
+            .with_store(Some(store.clone()), Estimate::LOCAL_DISK, || 0, Default::default())
             .run(|_| {
                 reads += 1;
                 Ok(vec![reads; 10].into())
@@ -275,9 +274,9 @@ fn siblings_share_a_decode_but_an_unpolled_bind_cannot_block_another() -> Vortex
         }).keyed::<Header>(0, 1, 0)
     };
     let root = Cell::read((child(), child()), |(a, b)| Ok(Step::Ready(*a + *b, 1)));
-    let binding = Binding::new(Store::new(usize::MAX), Estimate::LOCAL_DISK,
-        |_| Some(Pin::new(vec![1], 1)), || 0);
-    let open = || Load::new(&root, &new_scan_session(), &[]).with_values(Some(binding.clone()));
+    let store = Store::new(usize::MAX);
+    let open = || Load::new(&root, &new_scan_session(), &[Object { name: vec![1], revision: vec![1] }])
+        .with_store(Some(store.clone()), Estimate::LOCAL_DISK, || 0, Default::default());
     let mut parked = open();
     assert!(parked.step()?.is_none());
     let pending = parked.next_read().unwrap();
@@ -285,6 +284,7 @@ fn siblings_share_a_decode_but_an_unpolled_bind_cannot_block_another() -> Vortex
     assert_eq!(*result, 6);
     assert_eq!(parses.load(SeqCst), 1);
     drop(pending);
+    assert_eq!(*parked.step()?.unwrap(), 6);
     assert_eq!(*open().step()?.unwrap(), 6);
     Ok(())
 }

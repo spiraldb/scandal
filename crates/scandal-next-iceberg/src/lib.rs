@@ -30,7 +30,7 @@ pub fn plan(
         let number = object(path)?;
         let named = Object {
             name: path.as_bytes().to_vec(),
-            revision: vec![],
+            revision: b"iceberg-immutable".to_vec(),
         };
         let same = *listed
             .borrow_mut()

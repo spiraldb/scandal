@@ -34,6 +34,7 @@ fn one_plan_per_revision_and_one_scalar_per_file() -> VortexResult<()> {
                 .write(true)
                 .open(&file)?
                 .set_modified(SystemTime::now() - Duration::from_secs(5))?;
+            std::thread::sleep(Duration::from_secs(1));
             for (expr, expected) in [("count(*)", n), ("max(x)", n - 1), ("count(*)", n)] {
                 let reads = IO.file_reads.load(Relaxed);
                 let partials = IO.next_rows.load(Relaxed);
@@ -88,6 +89,7 @@ fn wide_footer(db: &Database) -> VortexResult<()> {
         .write(true)
         .open(&file)?
         .set_modified(SystemTime::now() - Duration::from_secs(5))?;
+    std::thread::sleep(Duration::from_secs(1));
     conn.query(&format!(
         "CREATE VIEW wide AS SELECT * FROM next_parquet('{path}')"
     ))?;
@@ -112,6 +114,7 @@ fn changed_file(query: &str, cache_hit: bool) -> VortexResult<()> {
     File::options().write(true).open(&file)?
         .set_modified(SystemTime::now() - Duration::from_secs(5))?;
     if cache_hit {
+        std::thread::sleep(Duration::from_secs(1));
         conn.query(&format!("SELECT count(*) FROM next_parquet('{path}')"))?;
         scandal_duckdb_adapter::extension::native_io::AFTER_PLAN_HIT.set(Some(|name| {
             File::options().write(true).open(name).unwrap().set_len(0).unwrap();
@@ -162,6 +165,7 @@ fn later_files_share_their_own_versioned_footers() -> VortexResult<()> {
                 File::options().write(true).open(file)?
                     .set_modified(SystemTime::now() - Duration::from_secs(5))?;
             }
+            if pass == 0 { std::thread::sleep(Duration::from_secs(1)); }
             let before = IO.file_reads.load(Relaxed);
             let mut values = vec![];
             for chunk in conn.query(&sql)? {

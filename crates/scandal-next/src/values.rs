@@ -1,69 +1,30 @@
 //! Completed, immutable cell values. A host chooses the store and its byte
 //! budget. Only an individual execution owns waiters and work in progress.
-use std::any::{Any, TypeId};
+use std::any::TypeId;
+use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 #[cfg(all(loom, feature = "loom"))]
 use loom::sync::Mutex;
 #[cfg(not(all(loom, feature = "loom")))]
 use std::sync::Mutex;
 use rustc_hash::FxHashMap;
-use scandal_next_core::{Estimate, Link};
-use scandal_next_core::work::Slot;
+use crate::plan::{Object, Value};
 
-use crate::decode::Shared;
-use crate::plan::{AnyCell, Cell, Value};
-
-/// The coordinates and interpretation of a file. Plans contain numbered
-/// spans, so the object number is part of their interpretation too.
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+/// A format names a physical interpretation. Resolve the local number
+/// in the declaring scope, before comparing keys.
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Ord, PartialOrd)]
 pub struct Recipe {
-    object: u32,
-    offset: u64,
-    len: u64,
+    pub(crate) object: u32,
+    pub(crate) offset: u64,
+    pub(crate) len: u64,
     codec: TypeId,
     result: TypeId,
     part: usize,
 }
 
-/// Compare the host's exact pinned type without serializing it or relying
-/// on a fingerprint. Hash by name, since most names have just one revision.
-#[derive(Clone)]
-pub struct Pin {
-    name: Vec<u8>,
-    version: Arc<dyn Version>,
-}
-
-trait Version: Any + Send + Sync {
-    fn same(&self, other: &dyn Any) -> bool;
-}
-
-impl<V: Eq + Send + Sync + 'static> Version for V {
-    fn same(&self, other: &dyn Any) -> bool {
-        other.downcast_ref::<V>() == Some(self)
-    }
-}
-
-impl Pin {
-    pub fn new<V: Eq + Send + Sync + 'static>(name: Vec<u8>, version: V) -> Self {
-        Self {
-            name,
-            version: Arc::new(version),
-        }
-    }
-}
-impl PartialEq for Pin {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.version.as_ref().same(other.version.as_ref())
-    }
-}
-impl Eq for Pin {}
-impl Hash for Pin {
-    fn hash<H: Hasher>(&self, h: &mut H) { self.name.hash(h) }
-}
-
-type Key = (Pin, Recipe);
+pub(crate) type Key = (Arc<Object>, Recipe);
 
 struct Entry {
     value: Value,
@@ -76,6 +37,7 @@ struct Entry {
 #[derive(Default)]
 struct State {
     values: FxHashMap<Key, Entry>,
+    rank: BTreeSet<(u64, Key)>,
     used: usize,
     floor: f64,
 }
@@ -84,122 +46,67 @@ struct State {
 /// consumers can finish with their own Arc, even across a replacement.
 pub struct Store {
     capacity: usize,
-    state: Mutex<State>,
+    shards: Box<[Mutex<State>]>,
 }
 
 impl Store {
-    pub fn new(capacity: usize) -> Arc<Self> {
-        Arc::new(Self { capacity, state: Mutex::default() })
+    /// For a serial host.
+    pub fn new(bytes: usize) -> Arc<Self> { Self::with_workers(bytes, 1) }
+
+    pub fn with_workers(bytes: usize, workers: usize) -> Arc<Self> {
+        let workers = workers.max(1);
+        Arc::new(Self {
+            capacity: bytes / workers,
+            shards: (0..workers).map(|_| Mutex::default()).collect(),
+        })
     }
 
-    fn get(&self, key: &Key) -> Option<Value> {
-        let mut state = self.state.lock().unwrap();
-        let floor = state.floor;
-        let entry = state.values.get_mut(key)?;
+    fn shard(&self, key: &Key) -> &Mutex<State> {
+        let mut hash = rustc_hash::FxHasher::default();
+        key.hash(&mut hash);
+        &self.shards[hash.finish() as usize % self.shards.len()]
+    }
+
+    pub(crate) fn get(&self, key: &Key) -> Option<Value> {
+        let mut state = self.shard(key).lock().unwrap_or_else(|e| e.into_inner());
+        let State { values, floor, rank, .. } = &mut *state;
+        let entry = values.get_mut(key)?;
+        rank.remove(&(entry.priority.to_bits(), key.clone()));
         entry.hits = entry.hits.saturating_add(1);
-        entry.priority = floor + entry.density * entry.hits as f64;
+        entry.priority = *floor + entry.density * entry.hits as f64;
+        rank.insert((entry.priority.to_bits(), key.clone()));
         Some(entry.value.clone())
     }
 
-    fn insert(&self, key: Key, value: Value, weight: usize, cost: f64) {
-        let bytes = weight.saturating_add(size_of::<(Key, Entry)>()).saturating_add(key.0.name.len());
+    pub(crate) fn insert(&self, key: Key, value: Value, weight: usize, cost: f64) {
+        let bytes = weight.saturating_add(size_of::<(Key, Entry)>())
+            .saturating_add(key.0.name.len() + key.0.revision.len());
         if bytes > self.capacity { return }
-        let density = cost / bytes as f64;
+        let density = cost.max(1.) / bytes as f64;
         let mut dropped = Vec::new();
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.shard(&key).lock().unwrap_or_else(|e| e.into_inner());
         if state.values.contains_key(&key) { return }
         let priority = state.floor + density;
-        state.values.insert(key, Entry { value, bytes, density, hits: 1, priority });
-        let mut used = state.used as u128 + bytes as u128;
-        while used > self.capacity as u128 {
-            let victim = state.values.iter()
-                .min_by(|(_, a), (_, b)| a.priority.total_cmp(&b.priority))
-                .map(|(k, _)| k.clone()).expect("at least the candidate");
-            let entry = state.values.remove_entry(&victim).unwrap();
-            state.floor = entry.1.priority;
-            used -= entry.1.bytes as u128;
+        // Nonnegative priorities sort in bit order. Check all the victims
+        // we would need before changing the floor or evicting even one.
+        let mut free = self.capacity - state.used;
+        for (score, victim) in &state.rank {
+            if free >= bytes { break }
+            if *score > priority.to_bits() { return }
+            free += state.values[victim].bytes;
+        }
+        while self.capacity - state.used < bytes {
+            let (_, victim) = state.rank.pop_first().unwrap();
+            let entry = state.values.remove(&victim).unwrap();
+            state.floor = entry.priority;
+            state.used -= entry.bytes;
             dropped.push(entry);
         }
-        state.used = used as usize;
+        state.used += bytes;
+        state.rank.insert((priority.to_bits(), key.clone()));
+        state.values.insert(key, Entry { value, bytes, density, hits: 1, priority });
         drop(state);
         drop(dropped);
-    }
-}
-
-/// A store in one bind's file namespace. The callback observes an existing
-/// pin only. It must never open a file or request a version.
-#[derive(Clone)]
-pub struct Binding {
-    store: Arc<Store>,
-    pin: Arc<dyn Fn(u32) -> Option<Pin> + Send + Sync>,
-    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
-    estimate: Estimate,
-}
-
-impl Binding {
-    pub fn new(
-        store: Arc<Store>,
-        estimate: Estimate,
-        pin: impl Fn(u32) -> Option<Pin> + Send + Sync + 'static,
-        clock: impl Fn() -> u64 + Send + Sync + 'static,
-    ) -> Self {
-        Self { store, pin: Arc::new(pin), clock: Arc::new(clock), estimate }
-    }
-
-    fn key(&self, recipe: Recipe) -> Option<Key> {
-        Some(((self.pin)(recipe.object)?, recipe))
-    }
-
-    pub fn get<T: Any + Send + Sync>(&self, cell: &Cell<T>) -> Option<Arc<T>> {
-        self.store.get(&self.key(cell.erase().recipe()?)?)?.downcast().ok()
-    }
-
-    pub(crate) fn run(self, link: Option<Arc<Link>>) -> Arc<Run> {
-        Arc::new(Run { binding: self, link, slots: Mutex::default() })
-    }
-}
-
-pub(crate) struct Run {
-    pub(crate) binding: Binding,
-    link: Option<Arc<Link>>,
-    slots: Mutex<FxHashMap<Recipe, Weak<Shared>>>,
-}
-
-impl Run {
-    pub(crate) fn slot(&self, recipe: Recipe, cell: &Arc<dyn AnyCell>) -> Arc<Shared> {
-        if let Some(slot) = self.active(recipe) { return slot }
-        // Resolve the validator outside either lock. Check again before
-        // looking in the store, in case the previous maker just retired.
-        let key = self.binding.key(recipe);
-        let mut slots = self.slots.lock().unwrap();
-        let entry = slots.entry(recipe).or_default();
-        if let Some(slot) = entry.upgrade() { return slot }
-        let slot = Arc::new((cell.clone(), Slot::new(0..0)));
-        if let Some(value) = key.and_then(|k| self.binding.store.get(&k)) {
-            slot.1.land((value, None), |_| unreachable!());
-        }
-        *entry = Arc::downgrade(&slot);
-        slot
-    }
-
-    pub(crate) fn active(&self, recipe: Recipe) -> Option<Arc<Shared>> {
-        self.slots.lock().unwrap().get(&recipe)?.upgrade()
-    }
-
-    pub(crate) fn available(&self, recipe: Recipe) -> Option<Value> {
-        if let Some(slot) = self.active(recipe) {
-            return Some(slot.1.get()?.0.clone());
-        }
-        self.binding.store.get(&self.binding.key(recipe)?)
-    }
-
-    pub(crate) fn now(&self) -> u64 { (self.binding.clock)() }
-
-    pub(crate) fn publish(&self, recipe: Recipe, value: &Value, weight: usize, bytes: usize, trips: usize, cpu: u64) {
-        let Some(key) = self.binding.key(recipe) else { return };
-        let estimate = self.link.as_ref().map_or(self.binding.estimate, |l| l.estimate());
-        let cost = estimate.cost_ns(bytes as f64, trips as f64, 0, cpu as f64);
-        self.binding.store.insert(key, value.clone(), weight, cost);
     }
 }
 
@@ -218,13 +125,17 @@ mod models {
     #[test]
     fn wanted_by_two() {
         loom::model(|| {
-            let run = Binding::new(Store::new(0), Estimate::LOCAL_DISK, |_| None, || 0).run(None);
+            let mut root = crate::decode::scope::Scope::<()>::default();
+            root.names.add([(0, Object { name: vec![1], revision: vec![1] })]);
+            let root = Arc::new(root);
             let count = Arc::new(AtomicUsize::new(0));
             let want = move || {
-                let slot = run.slot(Recipe::file::<(), u32>(0, 1, 0), &Cell::ready(0_u32).erase());
+                let scope = crate::decode::scope::Scope::below(&root);
+                let cell = crate::plan::Cell::read(None::<crate::plan::Span>, |_| Ok(crate::plan::Step::Ready(42u32, 0))).keyed::<()>(0, 1, 0);
+                let slot = scope.intern(cell.erase());
                 slot.1.try_make(|| {
                     assert_eq!(count.fetch_add(1, SeqCst), 0);
-                    Ok::<_, ()>(Some((Arc::new(42_u32), None)))
+                    Ok::<_, ()>(Some((Arc::new(42_u32), Default::default())))
                 }).unwrap().unwrap();
                 slot
             };
@@ -234,10 +145,30 @@ mod models {
     }
 
     #[test]
+    fn sibling_can_retire_before_the_other_finishes() {
+        loom::model(|| {
+            let root = Arc::new(crate::decode::scope::Scope::<()>::default());
+            let make = || crate::plan::Cell::read(None::<crate::plan::Span>, |_|
+                Ok(crate::plan::Step::Ready(1u32, 0))).keyed::<()>(0, 1, 0).erase();
+            let mut first = crate::decode::scope::Scope::below(&root);
+            let mut second = crate::decode::scope::Scope::below(&root);
+            first.hold(vec![make()]);
+            let weak = Arc::downgrade(&first.intern(make()));
+            second.hold(vec![make()]);
+            let end = thread::spawn(move || drop(first));
+            let held = weak.upgrade().expect("second owns a reference");
+            assert!(Arc::ptr_eq(&held, &second.intern(make())));
+            end.join().unwrap();
+            drop((held, second));
+            assert!(weak.upgrade().is_none());
+        });
+    }
+
+    #[test]
     fn insertion_racing_with_drop() {
         loom::model(|| {
-            let store = Store::new(size_of::<(Key, Entry)>() + 1);
-            let key = |id| (Pin::new(vec![], id), Recipe::file::<(), u32>(0, 1, 0));
+            let store = Store::new(size_of::<(Key, Entry)>() + 2);
+            let key = |id| (Arc::new(Object {name: vec![id], revision: vec![]}), Recipe::file::<(), u32>(0, 1, 0));
             store.insert(key(0), Arc::new(0), 1, 1.);
             let held = store.get(&key(0)).unwrap();
             let retired = Arc::downgrade(&held);
@@ -267,7 +198,7 @@ mod tests {
     fn reuse_and_remake_cost_per_byte_compete_with_new_arrivals() {
         let size = size_of::<(Key, Entry)>();
         let store = Store::new(4 * size);
-        let key = |part| (Pin::new(vec![], 0), Recipe::file::<(), usize>(0, 1, part));
+        let key = |part| (Arc::new(Object {name: vec![], revision: vec![]}), Recipe::file::<(), usize>(0, 1, part));
         let put = |part, cost| store.insert(key(part), Arc::new(part), size, cost);
         put(0, 2.);
         put(1, 3.);
@@ -275,7 +206,9 @@ mod tests {
         put(2, 5.);
         assert!(store.get(&key(1)).is_none());
         // A large, cheap candidate would have to displace both entries.
+        let floor = store.shards[0].lock().unwrap().floor;
         store.insert(key(3), Arc::new(3usize), 3 * size, 1.);
+        assert_eq!(floor, store.shards[0].lock().unwrap().floor);
         assert!(store.get(&key(3)).is_none());
         assert!(store.get(&key(0)).is_some());
         assert!(store.get(&key(2)).is_some());

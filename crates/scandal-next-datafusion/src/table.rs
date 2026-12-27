@@ -46,7 +46,7 @@ impl fmt::Debug for NextTable {
 impl NextTable {
     /// A table over local files. Reads the first footer for the schema. Other files are checked when scanned.
     pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
-        Self::open_with_store(paths, Store::new(scandal_next::scan::Config::DEFAULT_MEMORY)).await
+        Self::open_with_store(paths, Store::with_workers(scandal_next::scan::Config::DEFAULT_MEMORY, std::thread::available_parallelism().map_or(1, usize::from))).await
     }
 
     /// Reuse completed metadata across binds of local tables.
@@ -71,7 +71,7 @@ impl NextTable {
         locations: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Self> {
         let limit = crate::host::memory_limit(state.runtime_env().memory_pool.memory_limit());
-        Self::open_in_with_store(state, locations, Store::new(limit)).await
+        Self::open_in_with_store(state, locations, Store::with_workers(limit, state.config().target_partitions())).await
     }
 
     /// Scope the store to one object namespace and access policy.

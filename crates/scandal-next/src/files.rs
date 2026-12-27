@@ -9,7 +9,10 @@ use vortex_error::{VortexResult, vortex_bail};
 use crate::plan::{Object, Span};
 use crate::scan::Read;
 
+pub type Pins = Arc<[std::sync::OnceLock<Arc<Object>>]>;
+
 pub struct Files<L, V> {
+    pub pinned: Pins,
     pub objects: Vec<Object>,
     pub locations: Vec<L>,
     bind: Arc<()>,
@@ -21,6 +24,7 @@ pub struct Files<L, V> {
 impl<L, V: Eq> Files<L, V> {
     pub fn new(locations: Vec<L>, name: impl Fn(&L) -> Vec<u8>) -> Self {
         Self {
+            pinned: locations.iter().map(|_| Default::default()).collect(),
             objects: locations.iter().enumerate().map(|(i, l)| Object {
                 name: name(l), revision: i.to_le_bytes().to_vec(),
             }).collect(),
@@ -30,6 +34,21 @@ impl<L, V: Eq> Files<L, V> {
             reads: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
         }
+    }
+
+    /// Publish only after opening the handle. Until then the zero-length
+    /// discovery request uses the bind-local name.
+    pub fn publish(&self, i: usize, revision: Vec<u8>) {
+        self.pinned[i].get_or_init(|| Arc::new(Object {
+            name: self.objects[i].name.clone(), revision,
+        }));
+    }
+
+    pub fn span(&self, read: &Read) -> VortexResult<Span> {
+        let span = read.span();
+        if let Some(pin) = self.pinned.get(span.object as usize).and_then(|p| p.get())
+            && read.object() == Some(pin.as_ref()) { return Ok(span) }
+        read.span_in(&self.objects)
     }
 
     pub fn version(&self, index: usize) -> Option<&V> {

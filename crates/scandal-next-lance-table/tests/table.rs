@@ -82,6 +82,13 @@ fn scan(
     project: &[i32],
     filter: Option<(i32, i64)>,
 ) -> Result<Output> {
+    scan_with(root, manifest, project, filter, None)
+}
+
+fn scan_with(
+    root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, i64)>,
+    store: Option<Arc<scandal_next::values::Store>>,
+) -> Result<Output> {
     let session = new_scan_session();
     let (table, paths) = listing(root, manifest, &session)?;
     let predicate = filter
@@ -110,7 +117,7 @@ fn scan(
     let config = Config {
         memory: 1 << 20,
         link: LinkEstimate::OBJECT_STORE,
-
+        store,
         ..Config::new(session.clone())
     };
     let scan = Scan::open(table.plan, query, config)?;
@@ -457,6 +464,11 @@ async fn nullability_changes_without_rewriting_data() -> Result<()> {
         }),
     )
     .await?;
+    fs::create_dir_all(root.join("_deletions"))?;
+    let store = scandal_next::values::Store::new(1 << 20);
+    let ids = [dataset.manifest().schema.fields[0].id, dataset.manifest().schema.fields[1].id];
+    let before = scan_with(&root, dataset.manifest(), &ids, None, Some(store.clone()))?;
+    assert!(before.bytes > 0);
     dataset
         .alter_columns(&[
             ColumnAlteration::new("required".into()).set_nullable(true),
@@ -466,7 +478,9 @@ async fn nullability_changes_without_rewriting_data() -> Result<()> {
     fs::create_dir_all(root.join("_deletions"))?;
     let manifest = dataset.manifest();
     let [required, optional, empty] = std::array::from_fn(|i| manifest.schema.fields[i].id);
-    let result = scan(&root, manifest, &[required, optional], None)?;
+    let result = scan_with(&root, manifest, &[required, optional], None, Some(store))?;
+    assert_eq!(result.bytes, 0);
+    assert_eq!(result.columns, before.columns);
     assert_eq!(result.columns, vec![vec![Some(3), Some(5), Some(8)]; 2]);
 
     // A corrupt manifest must not turn an all-null page into required values.
@@ -504,6 +518,13 @@ async fn exact_renamed_column_after_deletes() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     let manifest = write(root, &[2, 3, 8, 5, 5, 5], 3, 2).await?;
+    scan_with(root, manifest, project, filter, None)
+}
+
+fn scan_with(
+    root: &Path, manifest: &Manifest, project: &[i32], filter: Option<(i32, i64)>,
+    store: Option<Arc<scandal_next::values::Store>>,
+) -> Result<Output> {
     let session = new_scan_session();
     let (table, paths) = listing(root, &manifest, &session)?;
     let files = paths
@@ -552,7 +573,7 @@ async fn shares_match_source() -> Result<()> {
                 Ok((
                     scandal_next::plan::Object {
                         name: path.clone().into_bytes(),
-                        revision: vec![],
+                        revision: b"lance-table-immutable".to_vec(),
                     },
                     fs::read(root.join(path))?,
                 ))
@@ -731,7 +752,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
                 (
                     scandal_next::plan::Object {
                         name: path.clone().into_bytes(),
-                        revision: vec![],
+                        revision: b"lance-table-immutable".to_vec(),
                     },
                     bytes.as_slice(),
                 )

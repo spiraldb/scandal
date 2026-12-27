@@ -159,7 +159,7 @@ impl<T> Slot<T> {
         if let Some(value) = self.value.get() {
             return Ok(Some(value));
         }
-        let _maker = self.users.lock().unwrap();
+        let _maker = self.users.lock().unwrap_or_else(|e| e.into_inner());
         if self.value.get().is_none()
             && let Some(value) = make()?
         {

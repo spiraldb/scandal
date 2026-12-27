@@ -487,10 +487,17 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn cacheable(&self) -> bool {
-        match &self.0 {
-            FooterVersion::Local(id) => cacheable_local_version(*id).is_some(),
-            FooterVersion::Remote(..) => true,
+    pub(crate) fn revision(&self, connection: u64) -> Vec<u8> {
+        match (&self.0, self.1) {
+            (FooterVersion::Local(id), Some((sec, ns))) if cacheable_local_version(*id).is_some()
+                && std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .is_ok_and(|age| age.as_nanos() as i128 >=
+                        (i128::from(sec) + 1) * 1_000_000_000 + i128::from(ns)) =>
+                format!("local:{connection}:{:?}", (id.len, id.dev, id.ino, id.mtime_us, sec, ns)).into_bytes(),
+            (FooterVersion::Remote(version, len), _) => version.validators().map(|v|
+                format!("remote:{connection}:{:?}", (len, v.etag(), v.version())).into_bytes()
+            ).unwrap_or_default(),
+            _ => vec![],
         }
     }
 

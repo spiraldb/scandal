@@ -11,7 +11,7 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Weak};
 
-use rustc_hash::FxHashSet;
+
 use vortex_array::ExecutionCtx;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
@@ -19,7 +19,7 @@ use vortex_session::VortexSession;
 
 use super::Object;
 use crate::execution::evaluation::{Arrived, Scope};
-use crate::plan::{AnyCell, Cell, Need, Span};
+use crate::plan::{AnyCell, Cell, Span};
 
 #[cfg(test)]
 mod tests;
@@ -35,7 +35,7 @@ pub fn load<T: Send + Sync + 'static>(
 
 /// A value on its way, with every cell that it needs.
 pub struct Load<T> {
-    cells: Vec<Arc<dyn AnyCell>>,
+    root: Arc<dyn AnyCell>,
     objects: Vec<Arc<Object>>,
     ctx: ExecutionCtx,
     bank: Arc<Memory>,
@@ -58,10 +58,14 @@ pub(crate) struct Bind {
     io: Weak<Mutex<Requests>>,
     credit: Charge,
     pub object: Option<Arc<Object>>,
+    timing: Option<(Arc<scandal_next_core::Link>, fn() -> u64, u64)>,
 }
 
 impl Bind {
     pub(crate) fn finish(self, span: Span, result: Option<VortexResult<ByteBuffer>>) {
+        if let Some((link, clock, start)) = self.timing && matches!(result, Some(Ok(_))) {
+            link.land(span.len.into(), start, clock());
+        }
         let Some(io) = self.io.upgrade() else { return };
         let mut io = io.lock();
         io.flying.retain(|s| *s != span);
@@ -165,43 +169,27 @@ impl<T: Send + Sync + 'static> Load<T> {
         bank: Arc<Memory>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        // Children first, so that a failure is the failure of the cell that made it.
-        fn visit(
-            cell: Arc<dyn AnyCell>,
-            seen: &mut FxHashSet<usize>,
-            cells: &mut Vec<Arc<dyn AnyCell>>,
-        ) {
-            if !seen.insert(Arc::as_ptr(&cell).cast::<()>() as usize) {
-                return;
-            }
-            for need in cell.inputs() {
-                if let Need::Value(child) = need {
-                    visit(child.clone(), seen, cells)
-                }
-            }
-            cells.push(cell);
-        }
-        let mut cells = vec![];
-        visit(root.erase(), &mut FxHashSet::default(), &mut cells);
+        let mut scope = Scope::default();
+        scope.names.add((0..).zip(objects.iter().cloned()));
         Self {
-            cells,
+            root: root.erase(),
             objects: objects.iter().cloned().map(Arc::new).collect(),
             ctx: ExecutionCtx::new(session.clone()),
             bank,
             wake: Arc::new(wake),
             landed: Landed::default(),
-            scope: Scope::default(),
+            scope,
             io: Default::default(),
             value: PhantomData,
         }
     }
 
-    pub fn with_values(mut self, values: Option<crate::values::Binding>) -> Self {
-        self.scope.values = values.map(|v| v.run(None));
-        if self.scope.values.is_some() && self.cells.iter().any(|c| c.recipe().is_some()) {
-            // Let resolve check the root before visiting any dependency.
-            self.cells.drain(..self.cells.len()-1);
-        }
+    pub fn with_store(mut self, store: Option<Arc<crate::values::Store>>,
+        link: scandal_next_core::Estimate, clock: fn() -> u64, pinned: crate::files::Pins) -> Self {
+        self.scope.store = store;
+        self.scope.link = Some(Arc::new(scandal_next_core::Link::new(link)));
+        self.scope.clock = clock;
+        self.scope.names.pinned = pinned;
         self
     }
 
@@ -220,22 +208,19 @@ impl<T: Send + Sync + 'static> Load<T> {
                 .map_err(|e| self.named(Some(span.object), &format!(" {span:?}"), e))?;
             self.landed.0.push((span, bytes));
         }
-        let (landed, mut root, mut missing) = (&self.landed, None, vec![]);
-        let read =
-            |address: &crate::execution::evaluation::Address| landed.get(address.span).map(Ok);
+        let read = |address: &crate::execution::evaluation::Address| {
+            let span = address.span;
+            let bytes = self.landed.get(span)?;
+            let trips = self.landed.0.iter().filter(|(s, _)| s.object == span.object && s.len > 0)
+                .map(|(s, _)| end(s).min(end(&span)).saturating_sub(s.offset.max(span.offset)) as f64 / s.len as f64)
+                .sum();
+            Some(Ok(super::Bytes(bytes, trips)))
+        };
         let seen = Arrived::new(&read, &self.ctx, &self.scope);
-        for cell in &self.cells {
-            root = catch_unwind(AssertUnwindSafe(|| seen.value(cell)))
-                .unwrap_or_else(|_| Err(vortex_err!("a parser panicked")))
-                .map_err(|e| {
-                    let object = cell.inputs().iter().find_map(|need| match need {
-                        Need::Bytes(span) => Some(span.object),
-                        Need::Value(_) => None,
-                    });
-                    self.named(object, "", e)
-                })?;
-            missing.extend(seen.missing.take().into_iter().map(|address| address.span));
-        }
+        let root = catch_unwind(AssertUnwindSafe(|| seen.value(&self.root)))
+            .unwrap_or_else(|_| Err(vortex_err!("a parser panicked")))
+            .map_err(|e| self.named(seen.parsing.get(), "", e))?;
+        let missing: Vec<_> = seen.missing.take().into_iter().map(|address| address.span).collect();
         self.scope.keep(seen.cells.take());
         if let Some(value) = root {
             return value
@@ -271,6 +256,7 @@ impl<T: Send + Sync + 'static> Load<T> {
     /// The next read for a host that can start one now. Dropping it returns
     /// the request to this load. Completion errors surface on the next step.
     pub fn next_read(&mut self) -> Option<Read> {
+        let timing = self.scope.link.clone().map(|link| (link, self.scope.clock, (self.scope.clock)()));
         let mut io = self.io.lock();
         let span = *io.wanted.last()?;
         let credit = match self.bank.take(span.len as usize, io.flying.is_empty(), &self.wake) {
@@ -286,6 +272,7 @@ impl<T: Send + Sync + 'static> Load<T> {
         Some(Read::bind(
             span,
             Bind {
+                timing,
                 io: Arc::downgrade(&self.io),
                 credit,
                 object: self.objects.get(span.object as usize).cloned(),

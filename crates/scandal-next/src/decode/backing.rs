@@ -1,3 +1,4 @@
+use vortex_buffer::ByteBuffer;
 use super::*;
 use smallvec::SmallVec;
 

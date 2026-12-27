@@ -9,7 +9,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
 use crate::condition::Zone;
-use crate::values::Binding;
+
 use crate::plan::Plan;
 use crate::query::{BoundQuery, Output};
 use crate::scan::{Query, Wanted};
@@ -140,7 +140,7 @@ impl Zone {
 impl Query {
     /// A complete scalar answer from the bound snapshot. An unopened
     /// directory has gaps, so it cannot qualify just from its schema file.
-    pub fn metadata_partial(&self, plan: &Plan, ctx: &mut ExecutionCtx, values: Option<&Binding>) -> Option<ArrayRef> {
+    pub fn metadata_partial(&self, plan: &Plan, ctx: &mut ExecutionCtx) -> Option<ArrayRef> {
         if !self.emit.is_scalar_aggregate()
             || self.rows.is_some()
             || self.filter.is_some()
@@ -148,7 +148,7 @@ impl Query {
         {
             return None;
         }
-        plan.scalar_partial(self.emit.aggregates(), ctx, values)
+        plan.scalar_partial(self.emit.aggregates(), ctx)
     }
 }
 
@@ -159,7 +159,6 @@ impl Plan {
         &self,
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
-        values: Option<&Binding>,
     ) -> Option<ArrayRef> {
         if !self.is_dense() {
             return None;
@@ -180,7 +179,7 @@ impl Plan {
             let field = req.top_field_ordinal()?;
             let table = fields
                 .entry(field.0)
-                .or_insert_with(|| self.resident_zones_in(field, ctx.session(), values))
+                .or_insert_with(|| self.resident_zones(field, ctx.session()))
                 .as_ref()?
                 .1
                 .as_ref();

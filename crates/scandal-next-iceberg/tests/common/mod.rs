@@ -175,14 +175,21 @@ impl Table {
     }
 
     pub fn plan(&self, session: &VortexSession) -> VortexResult<Arc<Plan>> {
-        let mut selected = TableMetadata::parse(TABLE)?.select(SnapshotSelector::Current)?;
+        self.snapshot(session, 10)
+    }
+
+    pub fn snapshot(&self, session: &VortexSession, id: u64) -> VortexResult<Arc<Plan>> {
+        let mut metadata: Value = serde_json::from_slice(TABLE).unwrap();
+        metadata["current-snapshot-id"] = json!(id);
+        metadata["snapshots"][0]["snapshot-id"] = json!(id);
+        let mut selected = TableMetadata::parse(&serde_json::to_vec(&metadata).unwrap())?.select(SnapshotSelector::Current)?;
         let mut bytes = vec![avro(MANIFEST, self.data.clone())];
         if !self.deletes.is_empty() {
             bytes.push(avro(MANIFEST, self.deletes.clone()));
         }
         let list = avro(LIST, bytes.iter().enumerate().map(|(i, data)| json!({
             "manifest_path":format!("m{i}"),"manifest_length":data.len(),"partition_spec_id":0,
-            "content":i,"sequence_number":3,"added_snapshot_id":10
+            "content":i,"sequence_number":3,"added_snapshot_id":id
         })).collect());
         let manifests = selected
             .manifests(&list)?

@@ -147,10 +147,12 @@ impl File {
         Some(self.zones[field.0].get_or_init(|| {
             let ends = self.row_ends.clone();
             let ordinals = self.groups.clone();
-            Cell::zones(Cell::ready(self.footer.clone()), move |footer| {
-                stats::groups(footer, field, Arc::clone(&ends), &ordinals)?
+            let footer = self.footer.clone();
+            let slot = footer.zones[field.0].get_or_init(Default::default).clone();
+            Cell::derived(slot, move || {
+                stats::groups(&footer, field, Arc::clone(&ends), &ordinals)?
                     .ok_or_else(|| vortex_err!("missing column statistics"))
-            }).keyed::<Footer>(self.footer.object, self.footer.len, field.0)
+            })
         }).clone())
     }
 

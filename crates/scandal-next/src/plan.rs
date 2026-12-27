@@ -84,6 +84,7 @@ impl Cell<ZoneTable> {
 }
 
 enum CellInner<T> {
+    Derived(Arc<std::sync::OnceLock<Arc<T>>>, Box<dyn Fn() -> VortexResult<T> + Send + Sync>),
     Ready(Arc<T>),
     Read { inputs: Vec<Need>, parse: Parse<T>, share: bool, key: Option<Box<crate::values::Recipe>> },
 }
@@ -169,6 +170,12 @@ impl<T: Send + Sync + 'static> Cell<T> {
         self
     }
 
+    /// Lazily convert statistics into the parsed file's own slot. The
+    /// closure belongs to the bind, only its physical answer survives.
+    pub fn derived(slot: Arc<std::sync::OnceLock<Arc<T>>>, make: impl Fn() -> VortexResult<T> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(CellInner::Derived(slot, Box::new(make))))
+    }
+
     /// Request cells discovered in a shared index. Keep each requested result
     /// in the index's scope, so other users of the same index can reuse it.
     pub fn indexed<I: Send + Sync + 'static, P: Send + Sync + 'static>(
@@ -190,6 +197,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
     /// Borrow a value supplied at construction without resolving anything.
     pub fn resident(&self) -> Option<&T> {
         match &*self.0 {
+            CellInner::Derived(slot, _) => slot.get().map(AsRef::as_ref),
             CellInner::Ready(value) => Some(value),
             CellInner::Read { .. } => None,
         }
@@ -233,12 +241,13 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
     fn indexed(&self) -> bool { matches!(self, Self::Read {share:true,..}) }
     fn inputs(&self) -> &[Need] {
         match self {
-            Self::Ready(_) => &[],
+            Self::Ready(_) | Self::Derived(..) => &[],
             Self::Read { inputs, .. } => inputs,
         }
     }
     fn ready(&self) -> Option<Value> {
         match self {
+            Self::Derived(slot, _) => slot.get().map(|v| v.clone() as _),
             Self::Ready(value) => Some(Arc::clone(value) as _),
             Self::Read { .. } => None,
         }
@@ -249,6 +258,10 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
         session: Option<&VortexSession>,
     ) -> VortexResult<Step<Value>> {
         Ok(match self {
+            Self::Derived(slot, make) => {
+                let value = Arc::new(make()?);
+                Step::Ready(slot.get_or_init(|| value).clone() as _, 0)
+            }
             Self::Ready(value) => Step::Ready(Arc::clone(value) as _, 0),
             Self::Read { parse, .. } => match parse(inputs, session)? {
                 Step::More(needs) => Step::More(needs),
@@ -1147,20 +1160,12 @@ impl Plan {
         field: FieldOrdinal,
         session: &VortexSession,
     ) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
-        self.resident_zones_in(field, session, None)
-    }
-
-    pub fn resident_zones_in(
-        &self, field: FieldOrdinal, session: &VortexSession,
-        values: Option<&crate::values::Binding>,
-    ) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
         self.evidence().iter().find_map(|offer| {
             let Evidence::Zones(get) = offer else {
                 return None;
             };
             let cell = get(&[field])?;
             let table = crate::seam::Load::new(&cell, session, &[])
-                .with_values(values.cloned())
                 .run(|_| Err(vortex_err!("nonresident statistics")), || unreachable!())
             .ok()?;
             table.covers(self.rows()).then_some((cell, table))

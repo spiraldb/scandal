@@ -1,4 +1,6 @@
 //! Prepare decoded values before splitting them among consumers.
+#[cfg(feature = "gather")]
+use vortex_buffer::ByteBuffer;
 use super::*;
 use vortex_array::arrays::{Chunked, Constant, Dict, PrimitiveArray, RunEnd};
 #[cfg(feature = "gather")]

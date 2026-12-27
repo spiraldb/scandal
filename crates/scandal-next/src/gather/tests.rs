@@ -1,5 +1,5 @@
 use super::*;
-use crate::values::{Binding, Pin, Store};
+use crate::values::Store;
 use crate::seam::Load;
 use scandal_next_core::Estimate;
 use crate::plan::{Cell, Children, ColumnPlan, Directory, Object, Step};
@@ -151,11 +151,11 @@ fn exercise(seed: usize, with_deletes: bool) {
             let plan = file.clone();
             let footer = Cell::read(Span { object: 0, offset: 4_000_000, len: 3 },
                 move |_| Ok(Step::Ready(plan.clone(), 3))).keyed::<Trailer>(0, 4_000_003, 0);
-            config.values = Some(Binding::new(Store::new(usize::MAX), Estimate::LOCAL_DISK,
-                move |_| Some(Pin::new(vec![0], seed)), || 0));
+            config.store = Some(Store::new(usize::MAX));
+            config.objects = vec![crate::plan::Object { name: vec![0], revision: vec![1] }];
             if seed % 3 == 1 {
-                let bound = Load::new(&footer, g.ctx.session(), &[])
-                    .with_values(config.values.clone())
+                let bound = Load::new(&footer, g.ctx.session(), &config.objects)
+                    .with_store(config.store.clone(), Estimate::LOCAL_DISK, || 0, Default::default())
                     .run(|_| Ok(vec![12, 13, 14].into()), || unreachable!()).unwrap();
                 assert!(Arc::ptr_eq(&file, &bound));
             }

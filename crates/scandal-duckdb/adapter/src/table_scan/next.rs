@@ -4,13 +4,14 @@
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 #[cfg(feature = "_test-harness")]
-use std::thread::{self, ThreadId};
+use std::thread::ThreadId;
+use std::thread;
 use std::task::Wake;
 use std::time::Instant;
 
 use parking_lot::Mutex;
 use scandal::FieldOrdinal;
-use scandal_next::values::{Binding, Pin, Store};
+use scandal_next::values::Store;
 use scandal::io::ByteRead;
 use scandal::kernel::RowSet;
 use scandal::kernel::group_by::PartialMerger;
@@ -50,7 +51,7 @@ pub(super) struct Bound {
     pub(super) estimated_rows: u64,
     files: Arc<Files>,
     pub(super) query: Option<super::files::Query>,
-    pub(super) values: Option<Binding>,
+    store: Option<Arc<Store>>,
     pub(super) facts: Vec<OnceLock<Summary>>,
 }
 
@@ -60,6 +61,11 @@ fn memory(context: cpp::duckdb_client_context) -> (usize, Arc<Memory>) {
     let limit = unsafe { cpp::duckdb_vx_memory_limit(context, &raw mut manager) };
     let bytes = usize::try_from(limit).unwrap_or(usize::MAX);
     (bytes, Memory::shared(manager, bytes))
+}
+
+fn now() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
 impl Bound {
@@ -77,6 +83,7 @@ impl Bound {
         let current = super::files::Query::current(context);
 
         let files = Arc::new(Files {
+            connection: current.map(|q| q.connection),
             list: scandal_next::files::Files::new(input.paths.to_vec(), |p| p.as_bytes().to_vec()),
             footers: input.paths.iter().map(|_| OnceLock::new()).collect(),
             open: Arc::clone(open),
@@ -94,24 +101,10 @@ impl Bound {
         let snapshot = files.list.version(0).unwrap();
         let root = files.footer(&file.context, 0, snapshot.len())?;
         let (limit, bank) = memory(context);
-        let values = cache.zip(current).map(|(store, query)| {
-            let files = files.clone();
-            let start = Instant::now();
-            let link = if files.remote { LinkEstimate::OBJECT_STORE } else { LinkEstimate::LOCAL_DISK };
-            Binding::new(store.get_or_init(|| Store::new(limit)).clone(), link, move |id| {
-                let i = id as usize;
-                let version = files.list.version(i)?;
-                version.cacheable().then(|| Pin::new(files.list.objects[i].name.clone(),
-                    (query.connection, files.args.clone(), version.clone())))
-            }, move || start.elapsed().as_nanos() as u64)
-        });
-        #[cfg(feature = "_test-harness")]
-        if let Some(edit) = crate::native_io::AFTER_PLAN_HIT.get()
-            && values.as_ref().and_then(|v| v.get(&root)).is_some()
-        {
-            crate::native_io::AFTER_PLAN_HIT.take();
-            edit(&input.paths[0]);
-        }
+        let store = cache.zip(current).map(|(store, _)| store.get_or_init(|| {
+            Store::with_workers(limit, thread::available_parallelism().map_or(1, usize::from))
+        }).clone());
+        let link = if files.remote { LinkEstimate::OBJECT_STORE } else { LinkEstimate::LOCAL_DISK };
         let latch = Arc::new(Latch::default());
         let wake = Arc::clone(&latch);
         let load = Load::with_bank(&root, &session, &files.list.objects[..1], bank, move || {
@@ -125,7 +118,11 @@ impl Bound {
             source.fetch(span, &mut reader)
         };
         let wait = || latch.wait_for_bind(|| file.interrupted());
-        let first = load.with_values(values.clone()).run(read, wait)?;
+        let first = load.with_store(store.clone(), link, now, files.list.pinned.clone()).run(read, wait)?;
+        #[cfg(feature = "_test-harness")]
+        if files.list.io().0 == 0 && let Some(edit) = crate::native_io::AFTER_PLAN_HIT.take() {
+            edit(&input.paths[0]);
+        }
         files.check(0, &file.context)?;
         let estimated_rows = first.rows().saturating_mul(input.paths.len() as u64);
         let directory = Arc::clone(&files);
@@ -144,7 +141,7 @@ impl Bound {
             files,
             query,
             facts,
-            values,
+            store,
         })
     }
 
@@ -205,7 +202,7 @@ impl Bound {
                 accepts_parallel(r) || r.func().is::<First>()
             })?;
             let mut ctx = bind.session.create_execution_ctx();
-            if let Some(partial) = query.metadata_partial(&self.plan, &mut ctx, self.values.as_ref()) {
+            if let Some(partial) = query.metadata_partial(&self.plan, &mut ctx) {
                 if cfg!(any(test, feature = "_test-harness")) {
                     NATIVE_IO_STATS.next_rows.fetch_add(1, Relaxed);
                     NATIVE_IO_STATS
@@ -227,7 +224,7 @@ impl Bound {
         let plan = self.plan.clone();
         let mut config = Config {
             workers: input.max_threads(),
-            values: self.values.clone(),
+            store: self.store.clone(), pinned: self.files.list.pinned.clone(), clock: now,
             ..Config::new(bind.session.clone())
         };
         if let Some((name, descending, _, fetch)) = &bind.topk_zone_order
@@ -261,6 +258,7 @@ impl Bound {
 // Copies of the bind (including the two sides of a row-id join) share
 // snapshot positions. A DuckDB execution context never lives in the bind.
 struct Files {
+    connection: Option<u64>,
     list: scandal_next::files::Files<String, Snapshot>,
     footers: Vec<OnceLock<Cell<Arc<Plan>>>>,
     open: Arc<NextOpen>,
@@ -271,7 +269,9 @@ struct Files {
 
 impl Files {
     fn footer(&self, context: &ClientContextPtr, index: u32, len: u64) -> VortexResult<Cell<Arc<Plan>>> {
-        let path = &self.list.locations[index as usize];
+        let i = index as usize;
+        self.list.publish(i, self.connection.map(|c| self.list.version(i).unwrap().revision(c)).unwrap_or_default());
+        let path = &self.list.locations[i];
         let input = BindInput {
             paths: std::slice::from_ref(path),
             args: &self.args,
@@ -313,7 +313,7 @@ impl File {
     }
 
     pub(super) fn fetch_read(&self, read: &scandal_next::scan::Read, reader: &mut Reader<FsFile>) -> VortexResult<ByteBuffer> {
-        let span = read.span_in(&self.files.list.objects)?;
+        let span = self.files.list.span(read)?;
         let result = match &self.remote {
             Some(handles) => handles.serve(read, span, |h| self.fetch(span, h)),
             None => self.fetch(span, reader),

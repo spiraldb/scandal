@@ -99,7 +99,6 @@ impl Scheduler {
                 .plan
                 .scalar_partial(
                     requests, &mut program.ctx.clone(),
-                    self.groups[g].3.values.as_ref().map(|run| &run.binding),
                 )
         {
             if let Some(credit) = self.output_credit(op, &answer, &[], || after.delay(op, 0)) {

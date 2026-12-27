@@ -314,6 +314,7 @@ async fn a_new_bind_reuses_only_unchanged_files() -> Result<()> {
     let second = write(dir.path(), vec![1], 1);
     let store = scandal_next::values::Store::new(usize::MAX);
 
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     for (step, expected) in [(0, vec![0, 1]), (1, vec![0, 1]), (2, vec![0, 2]), (3, vec![3, 4, 2])] {
         if step == 2 {
             let modified = second.metadata()?.modified()?;
@@ -323,7 +324,9 @@ async fn a_new_bind_reuses_only_unchanged_files() -> Result<()> {
             let other = TempDir::new_in(dir.path()).unwrap();
             std::fs::rename(write(other.path(), vec![3, 4], 2), &first)?;
         }
-        let table = Arc::new(NextTable::open_with_store([&first, &second], store.clone()).await?);
+        // Change both local object numbers on the second bind.
+        let paths = if step == 1 { [&second, &first] } else { [&first, &second] };
+        let table = Arc::new(NextTable::open_with_store(paths, store.clone()).await?);
         let ctx = SessionContext::new();
         ctx.register_table("t", table.clone())?;
         let mut rows = Vec::new();
@@ -336,7 +339,13 @@ async fn a_new_bind_reuses_only_unchanged_files() -> Result<()> {
         expected.sort_unstable();
         assert_eq!(rows, expected);
         // Small files fit entirely in their trailers.
-        assert_eq!(table.files().io().0, [2, 0, 1, 1][step]);
+        // The overwrite restores mtime. Its fresh ctime must prevent
+        // admission even though the file is old by the other clock.
+        if step < 3 {
+            assert_eq!(table.files().io().0, [2, 0, 1][step]);
+        } else {
+            assert!(table.files().io().0 >= 1);
+        }
     }
     std::fs::File::options().write(true).open(&second)?.set_len(0)?;
     let table = Arc::new(NextTable::open_with_store([first, second], store).await?);

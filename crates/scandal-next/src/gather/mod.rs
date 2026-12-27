@@ -94,7 +94,10 @@ impl Gather {
         let fields = plan.dtype().as_struct_fields();
         vortex_ensure!(columns.iter().all(|&i| i < fields.names().len()), "unknown field");
         let mut scope = Scope::default();
-        scope.values = config.values.map(|v| v.run(Some(link.clone())));
+        scope.store = config.store;
+        scope.link = Some(link.clone());
+        scope.clock = config.clock;
+        scope.names.pinned = config.pinned;
         scope.resident = config.resident;
         scope.names.add(config.objects.into_iter().enumerate().map(|(i, o)| (i as u32, o)));
         scope.list(plan.objects());

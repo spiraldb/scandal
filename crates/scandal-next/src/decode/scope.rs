@@ -2,6 +2,10 @@
 //! while the byte registry and the queue see the revision named by the declaring scope.
 use super::*;
 use parking_lot::Mutex;
+#[cfg(all(loom, feature = "loom"))]
+use loom::sync::Mutex as MapLock;
+#[cfg(not(all(loom, feature = "loom")))]
+use std::sync::Mutex as MapLock;
 use rustc_hash::FxHashMap;
 use crate::plan::Object;
 use crate::plan::{AnyCell, Evidence, Need, Retained, SortKey};
@@ -17,6 +21,7 @@ pub(crate) enum Source {
 #[derive(Clone, Debug)]
 pub(crate) struct Address {
     /// A pull hint, deliberately outside the idempotency key.
+    pub(crate) shared: bool,
     pub(crate) record: bool,
     pub(crate) span: Span,
     pub(crate) source: Source,
@@ -51,19 +56,29 @@ impl std::hash::Hash for Address {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Sources(Option<Arc<FxHashMap<u32, Arc<Object>>>>);
+pub(crate) struct Sources {
+    names: Option<Arc<FxHashMap<u32, Arc<Object>>>>,
+    pub(crate) pinned: crate::files::Pins,
+}
 
 impl Sources {
     pub(crate) fn add(&mut self, objects: impl IntoIterator<Item = (u32, Object)>) {
         let mut objects = objects.into_iter().peekable();
         if objects.peek().is_some() {
-            Arc::make_mut(self.0.get_or_insert_with(Default::default))
+            Arc::make_mut(self.names.get_or_insert_with(Default::default))
                 .extend(objects.map(|(n, o)| (n, Arc::new(o))));
         }
     }
 
     pub(crate) fn source(&self, id: u32) -> Source {
-        match &self.0 {
+        if let Some(pin) = self.pinned.get(id as usize).and_then(|p| p.get()) {
+            return Source::Named(pin.clone());
+        }
+        self.original(id)
+    }
+
+    fn original(&self, id: u32) -> Source {
+        match &self.names {
             None => Source::Number(id),
             Some(names) => names
                 .get(&id)
@@ -78,13 +93,22 @@ type Keys<W> =
     FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, W>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
+#[derive(PartialEq, Eq, Hash)]
+enum Id {
+    Local(usize),
+    Physical(Box<(Source, crate::values::Recipe)>),
+}
+
 pub(crate) struct Scope<W> {
     pub(crate) resident: Option<crate::scan::Lend>,
     pub(crate) names: Sources,
-    pub(crate) values: Option<Arc<crate::values::Run>>,
+    pub(crate) store: Option<Arc<crate::values::Store>>,
+    pub(crate) link: Option<Arc<scandal_next_core::Link>>,
+    pub(crate) clock: fn() -> u64,
+    declared_ranges: OnceLock<()>,
     keys: Mutex<Keys<W>>,
     orders: Vec<SortKey>,
-    made: Mutex<FxHashMap<usize, Weak<Shared>>>,
+    made: MapLock<FxHashMap<Id, Weak<Shared>>>,
     held: OnceLock<Mutex<Vec<Arc<Shared>>>>,
     lent: Vec<Retained>,
     above: Option<Arc<Scope<W>>>,
@@ -95,10 +119,10 @@ impl<W> Default for Scope<W> {
         Self {
             resident: None,
             names: Sources::default(),
-            values: None,
+            store: None, link: None, clock: || 0, declared_ranges: OnceLock::new(),
             keys: Mutex::default(),
             orders: vec![],
-            made: Mutex::default(),
+            made: MapLock::default(),
             held: OnceLock::new(),
             lent: vec![],
             above: None,
@@ -109,7 +133,7 @@ impl<W> Scope<W> {
     pub(crate) fn below(above: &Arc<Self>) -> Self {
         Self {
             names: above.names.clone(),
-            values: above.values.clone(),
+            store: above.store.clone(), link: above.link.clone(), clock: above.clock,
             above: Some(above.clone()),
             ..Self::default()
         }
@@ -137,16 +161,15 @@ impl<W> Scope<W> {
         if self.held.get().is_some() || !self.lent.is_empty() {
             *self = Self::below(&Arc::new(std::mem::take(self)));
         }
-        // File numbers in a nested object list need their own validators.
-        self.values = None;
+        self.names.pinned = Default::default();
         self.names.add(objects.iter().cloned());
     }
 
     pub(crate) fn bind(&self, span: Span) -> Address {
         Address {
-            record: false,
+            shared: false, record: false,
             span,
-            source: self.names.source(span.object),
+            source: if span.len == 0 { self.names.original(span.object) } else { self.names.source(span.object) },
         }
     }
 
@@ -176,76 +199,83 @@ impl<W> Scope<W> {
             lent.extend(value.downcast_ref::<Retained>().cloned());
             return;
         }
-        if self.find(cell).is_some() {
-            return;
-        }
+        let shared = self.intern(cell.clone());
         let mut held = self.held.get_or_init(Mutex::default).lock();
-        if self.find(cell).is_some() {
-            return;
-        }
-        held.push(self.intern(cell.clone()));
+        if held.iter().any(|s| Arc::ptr_eq(s, &shared)) { return }
+        held.push(shared);
         drop(held);
+        if cell.recipe().is_some() { return }
         for need in cell.inputs() {
             match need {
                 Need::Value(child) => self.declare(child, lent),
                 Need::Bytes(span) => {
+                    self.declared_ranges.get_or_init(|| ());
                     self.keys.lock().entry(self.bind(*span)).or_default();
                 }
             }
         }
     }
 
-    // Only name ranges on a miss. Two siblings can then subscribe to the
-    // same read, including a prefix discovered by parsing a short trailer.
-    pub(super) fn reserve(&self, needs: &[Need]) {
+    fn root(&self) -> &Self {
         let mut root = self;
-        while let Some(parent) = &root.above {
-            if parent.values.is_none() { break }
-            root = parent;
-        }
-        for need in needs {
-            if let Need::Bytes(span) = need {
-                root.held.get_or_init(Mutex::default);
-                root.keys.lock().entry(self.short(&self.bind(*span))).or_default();
-            }
-        }
+        while let Some(parent) = &root.above { root = parent; }
+        root
+    }
+
+    pub(super) fn key(&self, cell: &Arc<dyn AnyCell>) -> Option<crate::values::Key> {
+        self.store.as_ref()?;
+        let mut recipe = cell.recipe()?;
+        if let Some(pin) = self.names.pinned.get(recipe.object as usize) { pin.get()?; }
+        let Source::Named(object) = self.names.source(recipe.object) else { return None };
+        if object.revision.is_empty() { return None }
+        recipe.object = 0;
+        Some((object, recipe))
     }
 
     pub(crate) fn available(&self, cell: &Arc<dyn AnyCell>) -> Option<crate::plan::Value> {
-        cell.ready().or_else(|| self.values.as_ref()?.available(cell.recipe()?))
+        cell.ready().or_else(|| self.find(cell)?.1.1.get().map(|v| v.0.clone()))
+            .or_else(|| self.store.as_ref()?.get(&self.key(cell)?))
     }
 
-    pub(crate) fn find(
-        &self,
-        cell: &Arc<dyn AnyCell>,
-    ) -> Option<(&Self, Arc<Shared>)> {
-        if let Some(key) = cell.recipe() && let Some(run) = &self.values {
-            return Some((self, run.active(key)?));
+    fn id(&self, cell: &Arc<dyn AnyCell>) -> Id {
+        if let Some(mut recipe) = cell.recipe() {
+            let source = self.names.source(recipe.object);
+            recipe.object = 0;
+            Id::Physical(Box::new((source, recipe)))
+        } else {
+            Id::Local(Arc::as_ptr(cell).cast::<()>() as usize)
         }
-        self.by_address(cell)
     }
 
-    fn by_address(&self, cell: &Arc<dyn AnyCell>) -> Option<(&Self, Arc<Shared>)> {
-        self.above.as_ref().and_then(|a| a.by_address(cell)).or_else(|| {
-            let key = Arc::as_ptr(cell).cast::<()>() as usize;
-            Some((self, self.made.lock().get(&key)?.upgrade()?))
+    pub(crate) fn find(&self, cell: &Arc<dyn AnyCell>) -> Option<(&Self, Arc<Shared>)> {
+        let id = self.id(cell);
+        if matches!(id, Id::Physical(..)) {
+            // Always resolve the caller's numbered inputs in its own namespace.
+            return Some((self, self.root().made.lock().unwrap_or_else(|e| e.into_inner()).get(&id)?.upgrade()?));
+        }
+        self.local(&id)
+    }
+
+    fn local(&self, id: &Id) -> Option<(&Self, Arc<Shared>)> {
+        self.above.as_ref().and_then(|a| a.local(id)).or_else(|| {
+            Some((self, self.made.lock().unwrap_or_else(|e| e.into_inner()).get(id)?.upgrade()?))
         })
     }
 
-    pub(crate) fn intern(
-        &self,
-        cell: Arc<dyn AnyCell>,
-    ) -> Arc<Shared> {
-        if let Some(key) = cell.recipe() && let Some(run) = &self.values {
-            return run.slot(key, &cell);
-        }
-        if let Some((_, shared)) = self.above.as_ref().and_then(|a| a.by_address(&cell)) {
-            return shared;
-        }
-        let mut made = self.made.lock();
-        let entry = made
-            .entry(Arc::as_ptr(&cell).cast::<()>() as usize)
-            .or_default();
+    pub(crate) fn intern(&self, cell: Arc<dyn AnyCell>) -> Arc<Shared> {
+        let id = self.id(&cell);
+        let owner = match id {
+            Id::Physical(..) => self.root(),
+            Id::Local(_) => {
+                if let Some((_, slot)) = self.above.as_ref().and_then(|a| a.local(&id)) {
+                    return slot
+                }
+                self
+            }
+        };
+        let mut made = owner.made.lock().unwrap_or_else(|e| e.into_inner());
+        if made.len() == made.capacity() { made.retain(|_, v| v.strong_count() > 0); }
+        let entry = made.entry(id).or_default();
         entry.upgrade().unwrap_or_else(|| {
             let shared = Arc::new((cell, Slot::new(0..0)));
             *entry = Arc::downgrade(&shared);
@@ -261,14 +291,14 @@ impl<W> Scope<W> {
         if self.names.source(addr.span.object) == addr.source
             && let Some(bytes) = self.lent.iter().find_map(|r| r.lend(addr.span))
         {
-            return Some(Bytes(bytes));
+            return Some(Bytes(bytes, 0.));
         }
         if let Some(lend) = &self.resident
             && self.names.source(addr.span.object) == addr.source
         {
             return lend(addr.span)
                 .filter(|b| b.len() == addr.span.len as usize)
-                .map(Bytes);
+                .map(|b| Bytes(b, 0.));
         }
         self.above.as_ref()?.lend(addr)
     }
@@ -285,7 +315,7 @@ impl<W> Scope<W> {
             })
         {
             return Address {
-                record: addr.record,
+                shared: addr.shared, record: addr.record,
                 span: Span {
                     len: (r.offset - span.offset) as u32,
                     ..span
@@ -311,7 +341,7 @@ impl<W> Scope<W> {
         suffix.span.offset += u64::from(head.span.len);
         suffix.span.len -= head.span.len;
         let tail = self.lend(&suffix)?;
-        Some(read(&head)?.map(|head| Bytes([head.as_slice(), tail.0.as_slice()].concat().into())))
+        Some(read(&head)?.map(|head| Bytes([head.0.as_slice(), tail.0.as_slice()].concat().into(), head.1)))
     }
 
     fn declared(&self, key: &Address) -> Option<parking_lot::MutexGuard<'_, Keys<W>>> {
@@ -320,7 +350,7 @@ impl<W> Scope<W> {
         {
             return Some(keys);
         }
-        if self.held.get().is_none() {
+        if self.declared_ranges.get().is_none() {
             return None;
         }
         let keys = self.keys.lock();
@@ -331,17 +361,25 @@ impl<W> Scope<W> {
         let mut new_bytes = 0;
         // One owner for the run unless an enclosing recipe declared
         // some of its keys. Keep the lock local to the column.
+
         let mut local = None;
         let args = spans
             .into_iter()
             .map(|s| {
                 let addr = self.short(&s);
                 let span = addr.span;
-                let mut enclosing = self.above.as_ref().and_then(|a| a.declared(&addr));
+                let mut enclosing = if addr.shared && self.above.is_some() {
+                    Some(self.root().keys.lock())
+                } else {
+                    self.above.as_ref().and_then(|a| a.declared(&addr))
+                };
                 let keys = match enclosing.as_mut() {
                     Some(keys) => keys,
                     None => local.get_or_insert_with(|| self.keys.lock()),
                 };
+                if addr.shared && keys.len() == keys.capacity() {
+                    keys.retain(|key, weak| !key.shared || weak.strong_count() > 0);
+                }
                 let slot = keys.entry(addr.clone()).or_default();
                 let value = slot.upgrade().unwrap_or_else(|| {
                     let cell = Arc::new(Slot::new(span.offset..span.offset + u64::from(span.len)));

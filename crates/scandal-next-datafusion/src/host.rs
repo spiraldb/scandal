@@ -21,7 +21,7 @@ use vortex_session::VortexSession;
 
 use crate::files::{Files, LocalReader};
 use std::{sync::OnceLock, time::Instant};
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     static STARTED: OnceLock<Instant> = OnceLock::new();
     u64::try_from(STARTED.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
@@ -80,7 +80,7 @@ impl Host {
             notify,
             workers,
             objects: files.0.objects.clone(),
-            values: Some(files.values()),
+            store: Some(files.1.clone()), pinned: files.0.pinned.clone(), clock: now,
             ..Config::new(session.clone())
         };
         // Metadata prefetch is a planning option. Neither transport
@@ -144,7 +144,7 @@ impl Host {
             return Ok(false);
         };
         let Some(read) = self.scan.next_read(now()) else { return Ok(false) };
-        let result = read.span_in(&self.files.0.objects)
+        let result = self.files.0.span(&read)
             .and_then(|span| self.files.try_local(span, &mut file, false));
         match result {
             Ok(None) => {
@@ -193,7 +193,7 @@ impl Host {
                 tasks.spawn_on(
                     async move {
                         if let Some(reader) = reader.start() {
-                            let bytes = match reader.work.span_in(&reader.files().0.objects) {
+                            let bytes = match reader.files().0.span(&reader.work) {
                                 Ok(span) => reader.files().read(span).await,
                                 Err(e) => Err(e),
                             };
@@ -245,7 +245,7 @@ impl Reader<Read> {
         let Reader { work: mut read, mut guard } = self;
         let host = &guard.host;
         loop {
-            let bytes = read.span_in(&host.files.0.objects)
+            let bytes = host.files.0.span(&read)
                 .and_then(|span| host.files.read_local(span, &mut file));
             if bytes.is_ok() && let Some(checked) = file.lend(crate::files::Local::lend) {
                 let mut slot = host.readers.checked.lock();

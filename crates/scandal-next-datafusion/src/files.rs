@@ -21,7 +21,7 @@ use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt
 use scandal::host::LocalFileDriver;
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::{LinkEstimate, Memory};
-use scandal_next::values::{Binding, Pin, Store};
+use scandal_next::values::Store;
 use scandal_next::seam::Load;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -184,7 +184,7 @@ impl Local {
     }
 }
 
-pub struct Files(pub(crate) scandal_next::files::Files<Location, Version>, Arc<Store>);
+pub struct Files(pub(crate) scandal_next::files::Files<Location, Version>, pub(crate) Arc<Store>);
 
 impl Files {
     pub(crate) fn len(&self) -> usize { self.0.locations.len() }
@@ -199,20 +199,24 @@ impl Files {
         Self::open_with(places, Store::new(usize::MAX)).await
     }
 
-    pub(crate) fn values(self: &Arc<Self>) -> Binding {
-        let files = self.clone();
-        let start = std::time::Instant::now();
-        let link = if self.are_local() { LinkEstimate::LOCAL_DISK } else { LinkEstimate::OBJECT_STORE };
-        Binding::new(self.1.clone(), link, move |id| {
-            let i = id as usize;
-            let version = files.0.version(i)?;
-            match version {
-                Version::Store(m) if m.e_tag.is_none() && m.version.is_none() => return None,
-                Version::Local(..) if !cfg!(unix) => return None,
-                _ => (),
+    fn publish(&self, index: usize) {
+        let revision = match self.0.version(index).unwrap() {
+            Version::Local(len, modified, id) => {
+                let changed = std::time::UNIX_EPOCH.checked_add(
+                    std::time::Duration::new(id[2], id[3] as u32));
+                let mature = |t: std::time::SystemTime| t.elapsed().is_ok_and(|age| age.as_secs() >= 1);
+                if cfg!(unix) && mature(*modified) && changed.is_some_and(mature) {
+                    format!("local:{len}:{modified:?}:{id:?}").into_bytes()
+                } else { vec![] }
             }
-            Some(Pin::new(files.0.objects[i].name.clone(), version.clone()))
-        }, move || start.elapsed().as_nanos() as u64)
+            Version::Store(m) => scandal::io::ObjectRevision::validated(
+                m.e_tag.as_deref(), m.version.as_deref(),
+            ).and_then(|revision| {
+                let v = revision.validators()?;
+                Some(format!("object:{:?}", (m.size, v.etag(), v.version())).into_bytes())
+            }).unwrap_or_default(),
+        };
+        self.0.publish(index, revision);
     }
 
     pub(crate) async fn open_with(places: Vec<Location>, store: Arc<Store>) -> VortexResult<Arc<Self>> {
@@ -243,8 +247,10 @@ impl Files {
     }
 
     pub(crate) fn try_local(&self, span: Span, reader: &mut LocalReader, wait: bool) -> VortexResult<Option<ByteBuffer>> {
-        reader.read(&self.0, span, wait, Local::open, |h| h.read(span, wait),
-            |h, _| Version::local(h.file.metadata()?))
+        let result = reader.read(&self.0, span, wait, Local::open, |h| h.read(span, wait),
+            |h, _| Version::local(h.file.metadata()?))?;
+        if span.len == 0 && result.is_some() { self.publish(span.object as usize); }
+        Ok(result)
     }
 
     pub(crate) async fn read(self: &Arc<Self>, span: Span) -> VortexResult<ByteBuffer> {
@@ -256,7 +262,7 @@ impl Files {
                 .await.map_err(|e| vortex_err!("{e}"))?;
         };
         let format = location.format()?;
-        self.0.read_async(span, async || {
+        let result = self.0.read_async(span, async || {
             let meta = store.head(url.prefix()).await.map_err(|e| vortex_err!("{url}: {e}"))?;
             Ok(Version::Store(meta))
         }, async |pin| {
@@ -281,7 +287,9 @@ impl Files {
                 .await
                 .map_err(|e| vortex_err!("{}: {e}", meta.location))?;
             Ok((ByteBuffer::from(bytes).aligned(format.alignment()), observed))
-        }).await
+        }).await?;
+        if span.len == 0 { self.publish(i); }
+        Ok(result)
     }
 
     /// A value that the table needs before there is a scan. Its reads run together, as far as it knows them.
@@ -296,7 +304,8 @@ impl Files {
         let load = Load::with_bank(root, session, &self.0.objects, bank, move || {
             wake.notify_one()
         });
-        load.with_values(Some(self.values())).run_async(|span| self.read(span), || progress.notified()).await
+        let link = if self.are_local() { LinkEstimate::LOCAL_DISK } else { LinkEstimate::OBJECT_STORE };
+        load.with_store(Some(self.1.clone()), link, crate::host::now, self.0.pinned.clone()).run_async(|span| self.read(span), || progress.notified()).await
     }
 
     /// Local files may change while they are open. A store says so itself with each read.

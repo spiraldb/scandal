@@ -229,7 +229,7 @@ fn unopened_fragment(
         number,
         Object {
             name: path.into_bytes(),
-            revision: vec![],
+            revision: b"lance-table-immutable".to_vec(),
         },
     )])
 }
@@ -254,7 +254,7 @@ fn fragment(
             number,
             Object {
                 name: path.into_bytes(),
-                revision: vec![],
+                revision: b"lance-table-immutable".to_vec(),
             },
         ));
         Ok((number, len))

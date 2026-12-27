@@ -58,6 +58,12 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
 fn drive(table: &Table,filter:Option<Expression>,project:bool,work:bool)->VortexResult<ResultSet>{
     let session = new_scan_session();
     let plan = table.plan(&session)?;
+    run_plan(table, plan, session, filter, project, work, None)
+}
+
+fn run_plan(table: &Table, plan: Arc<Plan>, session: vortex_session::VortexSession,
+    filter: Option<Expression>, project: bool, work: bool,
+    store: Option<Arc<scandal_next::values::Store>>) -> VortexResult<ResultSet> {
     let schema = session.arrow().to_arrow_schema(plan.dtype())?;
     let target = Field::new("", DataType::Struct(schema.fields().clone()), false);
     let filter = filter.map(|expr| expr.bind(plan.dtype())).transpose()?;
@@ -74,6 +80,7 @@ fn drive(table: &Table,filter:Option<Expression>,project:bool,work:bool)->Vortex
         wanted: Wanted::All,
     };
     let config = Config {
+        store,
         memory: if work {64 << 20} else {1 << 20},
         link: LinkEstimate::OBJECT_STORE,
 
@@ -527,7 +534,7 @@ fn shares_match_source() {
             (
                 scandal_next::plan::Object {
                     name: i.to_string().into_bytes(),
-                    revision: vec![],
+                    revision: b"iceberg-immutable".to_vec(),
                 },
                 bytes,
             )
@@ -994,5 +1001,25 @@ fn position_page_required_only_for_live_addresses() -> VortexResult<()> {
     assert_eq!(gather(&table,vec![119_999,119_998])?.0,[1]);
     assert!(scan(&table, None, false).is_err());
     assert!(gather(&table,vec![0]).is_err());
+    Ok(())
+}
+
+#[test]
+fn new_snapshot_reuses_the_physical_file_but_applies_its_own_deletes() -> VortexResult<()> {
+    let mut table = Table::default();
+    let data = table.data(&[(1,None,13,1), (2,None,13,1)], 2, true, true, false);
+    let store = scandal_next::values::Store::new(1 << 20);
+    let run = |table: &Table, id| {
+        let session = new_scan_session();
+        run_plan(table, table.snapshot(&session, id)?, session, None, true, false, Some(store.clone()))
+    };
+    let first = run(&table, 10)?;
+    assert_eq!(first.rows, [(1,None,13,1), (2,None,13,1)]);
+    assert_eq!(first.reads[data].len(), 1);
+    let pos = table.positions(1, Some(data), &[(data, 0)]);
+    let next = run(&table, 11)?;
+    assert_eq!(next.rows, [(2,None,13,1)]);
+    assert!(next.reads[data].is_empty());
+    assert_eq!(next.reads[pos].len(), 1);
     Ok(())
 }
