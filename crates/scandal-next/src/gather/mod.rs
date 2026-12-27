@@ -31,8 +31,8 @@ type User = Arc<(Weak<Block>, Box<[Weak<Batch>]>)>;
 
 // Only on this pinned plan, whose object numbers never change. The
 // underlying paid allocation owns the credit, even across evictions.
-type Paid = (Retained, Charge);
-type Index = BTreeMap<(u32, u64), Weak<Paid>>;
+type Paid = (Retained, Charge, Option<std::ops::Range<u64>>);
+type Index = BTreeMap<(u32, u64), (u64, Weak<Paid>)>;
 type Recent = Vec<(usize, Arc<Paid>)>;
 
 // Scatter can finish many batches on one landing. Let the same
@@ -99,8 +99,10 @@ impl Gather {
         let host = config.resident;
         scope.resident = Some(Arc::new(move |span| {
             let directory = retained.load();
-            let loan = directory.range(..=(span.object, span.offset)).next_back()
-                .and_then(|(_, w)| w.upgrade()?.0.lend(span));
+            let end = span.offset + u64::from(span.len);
+            let loan = directory.range(..=(span.object, span.offset)).rev()
+                .take_while(|((object,_), (through,_))| *object == span.object && *through >= end)
+                .find_map(|(_, (_, w))| w.upgrade()?.0.lend(span));
             loan.or_else(|| host.as_ref()?(span))
         }));
         scope.names.add(config.objects.into_iter().enumerate().map(|(i, o)| (i as u32, o)));
@@ -224,17 +226,16 @@ impl Gather {
         let shared = excess.saturating_mul(covered.min(file)) / file;
         // Indices and packed sources coexist with the output. Input
         // slots for shared pages are a cost per pass, not per row.
-        let slots = inputs.saturating_mul(block::PER_INPUT) / done.max(1);
+        let slots = inputs.saturating_mul(block::PER_INPUT) / waves;
         let estimate = marks + values + self.columns.len() * size_of::<Hit>()
-            + (self.records.load(Relaxed) as usize).div_ceil(done.max(1))
-            + slots.saturating_mul(file.saturating_sub(covered)) / file;
+            + (self.records.load(Relaxed) as usize).div_ceil(done.max(1));
         let backlog = q.iter().map(|b| b.positions.len()).sum::<usize>();
         let capacity = self.io.memory.capacity().max(1);
         // The packed backlog competes with one pass worth of work.
         // Stop extending the lead when the first delivery would have
         // to wait for more bytes than the prefix saves.
         let extra = (shared / values.max(1)).min(backlog.saturating_mul(shared) / capacity);
-        let mut lead = head.positions.len().saturating_add(self.depth.max(done + extra));
+        let mut lead = head.positions.len().saturating_add(self.depth.max(done.div_ceil(waves).saturating_add(extra)));
         // Prefer sharing a decode among known subscribers to holding
         // reproducible bytes for an unannounced one.
         let mut rows = 0;
@@ -246,7 +247,7 @@ impl Gather {
         self.make_room(rows.saturating_mul(estimate));
         let q = self.order.lock();
         if q.front().is_none_or(|b| b.admitted.load(Acquire)) { return Ok(false) }
-        let mut working = self.io.memory.available().saturating_sub(self.headroom());
+        let mut working = self.io.memory.available().saturating_sub(self.headroom()).saturating_sub(slots);
         for batch in q.iter() {
             // Reserve indices now. Allow space for both the source and
             // compacted result without billing the read before its pull.
@@ -268,7 +269,7 @@ impl Gather {
         }
         drop(q);
         if users.is_empty() { return Ok(false) }
-        self.index_recent();
+        self.index_recent(&users);
         let users: Arc<[_]> = users.into();
         for (i, user) in users.iter().enumerate() {
             let Some(batch) = user.upgrade() else { continue };
@@ -407,12 +408,12 @@ impl Gather {
         }
     }
 
-    fn keep(&self, span: Span, bytes: &ByteBuffer, next: usize) {
+    fn keep(&self, span: Span, bytes: &ByteBuffer, next: usize, rows: Option<std::ops::Range<u64>>) {
         let mut credit = self.io.memory.empty();
-        if !credit.extend(size_of::<((u32, u64), Retained, Charge, usize)>()) { return }
+        if !credit.extend(size_of::<((u32, u64), Paid, usize)>()) { return }
         let entry = Retained { object: span.object, offset: span.offset, bytes: bytes.clone() };
         self.cached.fetch_add(bytes.len() as u64, Relaxed);
-        self.incoming.push((next, Arc::new((entry, credit))));
+        self.incoming.push((next, Arc::new((entry, credit, rows))));
     }
 
     // Workers only append. Publish a read-only directory between
@@ -423,15 +424,45 @@ impl Gather {
         recent.sort_unstable_by_key(|e| e.0);
     }
 
-    fn index_recent(&self) {
+    fn index_recent(&self, users: &[Weak<Batch>]) {
+        if self.cached.load(Acquire) == 0 && self.index.load().is_empty() { return }
+        let future = self.future.load();
+        let positions = users.iter().chain(future.iter())
+            .filter_map(|b| Some(b.upgrade()?.positions.clone())).collect::<Vec<_>>();
         let mut recent = self.recent.lock();
         self.collect_recent(&mut recent);
+        let mut old = std::mem::take(&mut *recent);
         let mut index = Index::new();
-        for (_, entry) in recent.iter().rev() {
+        for (rank, entry) in &mut old {
+            if let Some(rows) = &entry.2 {
+                let Some(next) = positions.iter().position(|p|
+                    p.iter().any(|r| rows.contains(r)))
+                else {
+                    self.cached.fetch_sub(entry.0.bytes.len() as u64, Relaxed);
+                    continue;
+                };
+                *rank = next;
+            }
+            recent.push((*rank, entry.clone()));
             let r = &entry.0;
-            index.insert((r.object, r.offset), Arc::downgrade(entry));
+            let end = r.offset + r.bytes.len() as u64;
+            let key = (r.object, r.offset);
+            if index.get(&key).is_none_or(|(prior, _)| *prior < end) {
+                index.insert(key, (end, Arc::downgrade(entry)));
+            }
+        }
+        recent.sort_unstable_by_key(|e| e.0);
+        // A later, shorter read must not hide an enclosing earlier one.
+        let mut last = None;
+        let mut through = 0;
+        for (&(object,_), (end,_)) in &mut index {
+            if last != Some(object) { last = Some(object); through = 0; }
+            through = through.max(*end);
+            *end = through;
         }
         self.index.store(Arc::new(index));
+        drop(recent);
+        drop(old);
     }
 
     fn clear_recent(&self) {
@@ -514,7 +545,7 @@ impl Driver for Gather {
     type User = User;
     fn reads(&self) -> &Reads<User> { &self.io }
     fn remember(&self, span: Span, bytes: &ByteBuffer) {
-        if !self.ended.load(Acquire) { self.keep(span, bytes, usize::MAX) }
+        if !self.ended.load(Acquire) { self.keep(span, bytes, usize::MAX, None) }
     }
     fn landed(user: User) { Block::landed(user) }
     fn scattered(&self) -> bool { true }

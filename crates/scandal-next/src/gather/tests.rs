@@ -655,3 +655,13 @@ fn closed_wave_releases_bridged_bytes_before_decode() {
     let Poll::Ready(Some(out)) = g.pop().unwrap() else {panic!()};
     assert_eq!(values(&out,&g),[1,0]);
 }
+
+#[test]
+fn later_short_read_does_not_hide_a_wider_cached_range() {
+    let (g, _) = fixture(1 << 20);
+    g.keep(Span{object:0,offset:0,len:6}, &vec![0,1,2,3,4,5].into(), usize::MAX, None);
+    g.keep(Span{object:0,offset:1,len:1}, &vec![1].into(), usize::MAX, None);
+    g.index_recent(&[]);
+    let bytes = g.scope.resident.as_ref().unwrap()(Span{object:0,offset:2,len:3}).unwrap();
+    assert_eq!(bytes.as_slice(), &[2,3,4]);
+}

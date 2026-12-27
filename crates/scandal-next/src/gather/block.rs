@@ -319,22 +319,27 @@ impl Work {
         let array = compact(array, &mut ctx)?;
         let Some((_, backing)) = backing::retain(memory.empty(), &array, &source, &self.args, |n| bill(n).ok()) else { return Ok(()) };
         drop(source);
-        g.covered.fetch_add(self.plan.rows(), Relaxed);
+
         // A sparse result cannot answer a different selection. Retain
         // its paid inputs only when a later subscriber names this block.
-        if g.ended.load(Acquire) && self.args.len() == 1
-            && let Some(start) = self.hits.iter().find_map(|h| {
+        if let Some(start) = self.hits.iter().find_map(|h| {
                 let b = self.users[h.batch as usize].upgrade()?;
                 Some(b.positions[h.ordinal as usize] - h.lane)
             })
         {
             let range = start..start+self.plan.rows();
             let future = g.future.load();
-            if let Some(next) = future.iter().position(|b| b.upgrade().is_some_and(|b|
-                b.positions.iter().any(|r| range.contains(r)))) {
+            let touches = |b: &Weak<Batch>| b.upgrade().is_some_and(|b|
+                b.positions.iter().any(|r| range.contains(r)));
+            if future.first().is_some_and(touches) {
+                g.covered.fetch_add(self.plan.rows(), Relaxed);
+            }
+            if g.ended.load(Acquire) && self.args.len() == 1
+                && let Some(next) = future.iter().position(touches)
+            {
                 for (addr, slot) in &self.args {
                     if let Some(Ok(bytes)) = slot.get() {
-                        g.keep(addr.span, &bytes.0, next);
+                        g.keep(addr.span, &bytes.0, next, Some(range.clone()));
                     }
                 }
             }
