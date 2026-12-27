@@ -92,7 +92,7 @@ fn last_slot_goes_to_the_proof_before_a_speculative_page() {
 }
 
 #[test]
-fn another_file_can_overlap_the_map_that_paid_for_the_first() {
+fn another_file_learns_from_the_single_cold_probe() {
     let f0 = table(vec![pages(0)]);
     let f1 = table(vec![pages(1000)]);
     let plan = Arc::new(Plan::concat(f0.dtype().clone(), vec![f0, f1]).unwrap());
@@ -107,6 +107,7 @@ fn another_file_can_overlap_the_map_that_paid_for_the_first() {
             Progress::Done => break,
             Progress::Idle => {
                 let batch = reads(&scan);
+                if offsets.is_empty() { assert!(batch.iter().all(|r| r.span().offset != 1100)); }
                 assert!(!batch.is_empty());
                 for r in batch {
                     offsets.push(r.span().offset);
@@ -120,7 +121,10 @@ fn another_file_can_overlap_the_map_that_paid_for_the_first() {
     out.sort_unstable();
     offsets.sort_unstable();
     assert_eq!(out, [0, 12]);
-    assert_eq!(offsets, [0, 100, 1000, 1100]);
+    // With the first probe in flight the second file begins exact
+    // work. Once the probe hits its remaining pages can use a map.
+    assert!(offsets.starts_with(&[0, 100, 1000]));
+    assert_eq!(offsets.last(), Some(&1100));
 }
 
 #[test]

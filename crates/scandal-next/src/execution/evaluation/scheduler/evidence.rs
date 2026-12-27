@@ -362,7 +362,7 @@ impl File {
                 seen.entries = true;
                 drop(state);
                 d.learning[&(buy.id, col, Kind::Dictionary)]
-                    .observe(buy, hit, hit, now().saturating_sub(start));
+                    .observe(buy, hit, hit, now().saturating_sub(start), d.program.rates.load().batches(Goal::Test(buy.id)));
                 return self.choose(d, push, fields, Goal::Entries, i, None);
             }
         };
@@ -406,7 +406,7 @@ impl File {
                 let history = &d.learning[&(id, *col, *kind)];
                 if !before.is_empty() {
                     let rows = before.len() as f64;
-                    history.observe(buy, decided as f64 / rows, rejected as f64 / rows, elapsed);
+                    history.observe(buy, decided as f64 / rows, rejected as f64 / rows, elapsed, program.rates.load().batches(Goal::Test(id)));
                 } else {
                     history.withdraw(buy);
                 }

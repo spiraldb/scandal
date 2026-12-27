@@ -56,7 +56,7 @@ impl<K: Eq + Hash + Copy> Rates<K> {
         self.filtered((goal, 0), rows, cut, ns);
         let f = self.filters.get_mut(&goal).unwrap();
         let original = full.max(1) as f64;
-        f.weight += rows as f64 / original;
+        f.weight += if rows == cut { rows as f64 / original } else { 1. };
         if rows == cut { f.cleared += rows as f64 / original }
     }
 
@@ -65,6 +65,10 @@ impl<K: Eq + Hash + Copy> Rates<K> {
     }
     pub(crate) fn record_width(&mut self, col: usize, width: u64) {
         self.pages.insert(col, width.max(1));
+    }
+
+    pub(crate) fn batches(&self, goal: K) -> u64 {
+        self.filters.get(&goal).map_or(0, |f| f.batches)
     }
 
     pub(crate) fn rows(&self, goal: K) -> u64 {
@@ -135,6 +139,8 @@ mod tests {
         let a = book.rejection(0).1;
         let b = book.rejection(1).1;
         assert_eq!(a, 0.25);
+        book.sample(3, 100, 90, 65536, 1);
+        assert_eq!(book.rejection(3).1, a);
         assert!(a > b / 10. && (0.5..0.501).contains(&b));
     }
 }

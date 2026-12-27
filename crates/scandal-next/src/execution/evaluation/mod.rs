@@ -61,7 +61,6 @@ type Page = Slot<Decoded, User>;
 struct Seen {
     generation: u64,
     entries: bool,
-    credited: Vec<(usize, crate::ledger::Kind)>,
 }
 
 /// The rows still live, the tests to come, what they saw of advice, and why the rows end early under a limit.

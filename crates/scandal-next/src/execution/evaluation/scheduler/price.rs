@@ -6,7 +6,7 @@ use scandal_next_core::link::{Estimate, Remaining};
 use smallvec::SmallVec;
 
 enum Next {
-    Values(Args),
+    Values(usize),
     Map(usize, Option<usize>),
 }
 
@@ -15,7 +15,7 @@ struct Offer {
     next: Next,
     proof: Proof,
     key: (ConditionId, usize, Kind),
-    buy: Purchase,
+    history: learn::History,
     joined: bool,
 }
 
@@ -40,8 +40,6 @@ impl File {
         // A prefix or an explicit selection promises no subsequent visit.
         let stream = !d.prefix && self.selected.is_none();
         let visits = 1. + if stream { self.unvisited.load(Relaxed) as f64 } else { 0. };
-        let span = &self.strips[i].0;
-        let width = (span.end - span.start) as f64;
         let first = state.1.iter().map(|c| c.0).min().unwrap();
         let required = state.1.iter().any(|&id| {
             let t = tests.get(id);
@@ -53,7 +51,7 @@ impl File {
             (setup, each * state.0.len() as f64)
         };
         let mut terms = SmallVec::<[Term; 8]>::new();
-        let mut offers = vec![];
+        let mut offers = SmallVec::<[Offer; 4]>::new();
         let mut bills = SmallVec::<[Bill; 8]>::new();
         let mut slots = rustc_hash::FxHashSet::default();
         let mut shared = false;
@@ -117,7 +115,7 @@ impl File {
                     let key = (id, col, kind);
                     let version = test.generation();
                     let history = d.learning[&key].get(version);
-                    let p = history.p();
+                    let (p, reject) = history.rates();
                     let mut step = Remaining::default();
                     let mut bought = 0.;
                     let mut handling = 0.;
@@ -156,27 +154,16 @@ impl File {
                     rest.cpu_ns = (rest.cpu_ns - handling).max(0.);
                     let proof = Proof {
                         step: step.cost(link, queued) / count,
-                        p, reject: history.reject(),
+                        p, reject,
                         residual: per_visit(rest, link, left, visits, wave),
                     };
-                    let buy = Purchase {
-                        id, version,
-                        // A map is judged over its entire undecided domain,
-                        // independent of the residual that first wanted it.
-                        weight: match next {
-                            Next::Map(..) => 1.,
-                            Next::Values(_) => state.0.len() as f64 / width,
-                        },
-                        cost: (proof.step + proof.residual - exact).max(0.),
-                        gain: proof.residual, retry: false,
-                    };
-                    offers.push(Offer { k, next, proof, key, buy, joined });
+                    offers.push(Offer { k, next, proof, key, history, joined });
                 };
                 if test.decided_by() == Some(&program.query.columns[col].path)
                     && !test.is_advice() && !program.query.columns[col].dtype.is_struct()
                     && let Some(entries) = input.entries(d)
                 {
-                    offer(Next::Values(entries.to_vec()), Kind::Dictionary, entries, 0, false);
+                    offer(Next::Values(j), Kind::Dictionary, entries, 0, false);
                 }
                 for (index, table) in self.cold.iter().enumerate() {
                     if table.col != col || table.installed.load(Acquire)
@@ -198,12 +185,19 @@ impl File {
         }
         let wait = link.cost_ns(0., 1., queued, 0.) / visits;
         let plan = Finish::new(&terms, if shared { &bills } else { &[] }, wait);
-        let (head, best) = choose(&plan, &bills, &mut offers, &mut state.2, &d.learning);
+        let (head, best) = choose(&plan, &bills, &offers, &book, &d.learning);
         let Some(index) = best else { return Some(head) };
-        let Offer { next, key, buy, joined, .. } = offers.swap_remove(index);
+        let Offer { next, key, joined, history, .. } = offers.swap_remove(index);
+        let buy = Purchase { id: key.0, version: history.version };
         let fields = fields.unwrap();
         let trial = match next {
-            Next::Values(args) => {
+            Next::Values(j) => {
+                let slot = self.inputs[key.1][j].lock();
+                let Some(input) = slot.as_ref() else {
+                    d.learning[&key].withdraw(buy);
+                    return Some(head);
+                };
+                let args = input.args[input.direct..].to_vec();
                 fields.push(Want::Values(i, args));
                 Trial::Entries(buy)
             }
@@ -225,49 +219,40 @@ impl File {
 }
 
 fn choose(
-    plan: &Finish, bills: &[Bill], offers: &mut [Offer],
-    seen: &mut [Seen], learning: &FxHashMap<(ConditionId, usize, Kind), Learn>,
+    plan: &Finish, bills: &[Bill], offers: &[Offer], book: &Book,
+    learning: &FxHashMap<(ConditionId, usize, Kind), Learn>,
 ) -> (usize, Option<usize>) {
     let (head, base) = plan.base();
     let mut best = None;
     let mut price = base;
-    for (index, o) in offers.iter_mut().enumerate() {
-        let q = if plan.terms[o.k].omitted {
-            o.buy.gain = base;
-            o.proof.step + (1. - o.proof.reject) * base
+    for (index, o) in offers.iter().enumerate() {
+        let step = o.proof.step + plan.exposed(o.joined && bills[head].is_empty());
+        if step > price { continue }
+        let cost = |p: Proof| if plan.terms[o.k].omitted {
+            step + (1. - p.reject) * base
         } else {
-            if o.k != head {
-                o.buy.gain = base - o.proof.step + o.buy.cost;
-            }
-            o.proof.after(plan, o.k)
-        } + plan.exposed(o.joined && bills[head].is_empty());
-        if q < price && (o.joined || learning[&o.key].get(o.buy.version).affordable(o.buy)) {
+            let without = if p.p == 0. { base } else { p.without(plan, o.k) };
+            base + (Proof { step, ..p }.after(plan, o.k) - without)
+        };
+        let q = cost(o.proof);
+        let risk = (cost(Proof { p: 0., reject: 0., ..o.proof }) - base).max(0.);
+        // Rank funded probes at the midpoint between a miss and rejection.
+        let bid = if q < base {
+            q
+        } else if risk == 0. || !o.joined && o.history.probe(book.batches(Goal::Test(o.key.0)), base - step, risk) {
+            cost(Proof { p: 0.5, reject: 0.5, ..o.proof })
+        } else {
+            continue;
+        };
+        if bid < price || (risk == 0. && bid == price && best.is_none()) {
             best = Some(index);
-            price = q;
+            price = bid;
         }
     }
-
-    // At perfect rejection only the step remains. Credit once per
-    // stretch, even across repeated picks and alternate placements.
-    let winner = best.map(|j| offers[j].key);
-    for (index, o) in offers.iter_mut().enumerate() {
-        if o.joined || Some(o.key) == winner || o.proof.step >= price { continue }
-        let (id, col, kind) = o.key;
-        let history = &mut seen[id.0 as usize].credited;
-        if history.contains(&(col, kind)) { continue }
-        history.push((col, kind));
-        let net = (o.buy.gain - o.buy.cost).min(price - o.proof.step);
-        let trial = Purchase { gain: net + o.buy.cost, ..o.buy };
-        if learning[&o.key].decline(trial) {
-            o.buy.retry = true;
-            return (head, Some(index));
-        }
-    }
-    let best = best.filter(|&i| {
+    (head, best.filter(|&i| {
         let o = &offers[i];
-        o.joined || learning[&o.key].reserve(o.buy)
-    });
-    (head, best)
+        o.joined || learning[&o.key].reserve(o.history)
+    }))
 }
 
 #[cfg(test)]
@@ -288,7 +273,7 @@ mod tests {
         assert_eq!(plan.base(), (0, 6_450_000.));
         // A page-local index exposes an entire additional trip on a miss.
         assert_eq!(per_visit(a, link, 0, 100., 1.), 31_000_000.);
-        for (bought, expected) in [(0., 5_456_660.), (1e6, 5_465_110.)] {
+        for (bought, expected) in [(0., 3_525_160.), (1e6, 3_380_160.)] {
             let map = Remaining { bytes: 16_000. + bought, ..Default::default() };
             let proof = Proof {
                 step: cost(map), p: 0.5, reject: 0.5, residual: cost(a.after(bought)),
@@ -298,54 +283,21 @@ mod tests {
     }
 
     #[test]
-    fn even_an_omitted_or_later_condition_can_return_to_regular_use() {
-        for (kind, advice, behind) in [
-            (Kind::TreeZones, false, false), (Kind::ColumnZones, true, false),
-            (Kind::ColumnZones, false, true), (Kind::Membership, false, true),
-            (Kind::Dictionary, false, false),
-        ] {
-            let id = ConditionId(0);
-            let key = (id, 0, kind);
-            let mut learning = FxHashMap::default();
-            learning.insert(key, Learn::default());
-            let h = &learning[&key];
-            let terms = [
-                Term { cost: if advice { 0.3 } else { 130. }, reject: 0.5, omitted: advice, ..Default::default() },
-                Term { cost: if behind { 40. } else { 100. }, reject: f64::from(behind), ..Default::default() },
-            ];
-            let plan = Finish::new(&terms, &[], 30.);
-            let buy = Purchase {
-                id, version: 0, weight: 1., cost: 30.016, gain: terms[0].cost, retry: false,
+    fn a_free_miss_cannot_lock_the_map_out() {
+        let id = ConditionId(0);
+        let key = (id, 0, Kind::ColumnZones);
+        let mut learning = FxHashMap::default();
+        learning.insert(key, Learn::default());
+        let terms = [Term { cost: 10., ..Default::default() }];
+        let plan = Finish::new(&terms, &[], 0.);
+        let h = &learning[&key];
+        for _ in 0..3 {
+            let offer = Offer {
+                k: 0, next: Next::Map(0, None), key, history: h.get(0), joined: false,
+                proof: Proof { p: 0., reject: 0., step: 0., residual: 10. },
             };
-            for _ in 0..3 { h.observe(buy, 0., 0., 0); }
-            let (mut retries, mut regular) = (0, false);
-            // Three misses need seven credits at p = 1/8. Behind
-            // the cheap filter only (40 - 30.016)/30.016 accrues.
-            // One hit gives 3/4, just shy of 30.016/40, so allow
-            // a second retry at that probability.
-            let credit = ((plan.base().1 - buy.cost) / buy.cost).min(1.);
-            let first = (7. * 8. / credit).ceil() as usize;
-            let second = (1. / (0.75 * credit)).ceil() as usize;
-            for turn in 1..=first + second + 1 {
-                let p = h.get(0).p();
-                let mut offers = [Offer {
-                    k: 0, next: Next::Map(0, None), key, buy, joined: false,
-                    proof: Proof { p, reject: p, step: buy.cost, residual: buy.gain },
-                }];
-                let mut seen = [Seen::default(), Seen::default()];
-                let (_, choice) = choose(&plan, &[], &mut offers, &mut seen, &learning);
-                if turn <= first { assert_eq!(choice.is_some(), turn == first); }
-                if choice.is_none() { continue }
-                let b = offers[0].buy;
-                if advice { assert_eq!(b.gain, 100.) }
-                if !b.retry {
-                    regular = true;
-                    break;
-                }
-                retries += 1;
-                h.observe(b, 1., 1., 0);
-            }
-            assert!(retries > 0 && regular, "{kind:?} advice={advice} behind={behind}");
+            assert_eq!(choose(&plan, &[], &[offer], &Book::default(), &learning).1, Some(0));
+            h.observe(Purchase { id, version: 0 }, 0., 0., 0, 0);
         }
     }
 }

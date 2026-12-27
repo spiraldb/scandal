@@ -136,8 +136,16 @@ pub(super) struct Proof {
 }
 
 impl Proof {
-    fn miss(self, e: f64) -> f64 {
-        ((e - self.reject) / (1. - self.p)).clamp(0., 1.)
+    // Both continuations cover the same population. The exact samples
+    // already describe the miss, so mix decisions back only on the side
+    // that skips the proof.
+    pub fn without(self, plan: &Finish, i: usize) -> f64 {
+        let t = plan.terms[i];
+        plan.changed(i, Term {
+            reject: self.reject + (1. - self.p) * t.reject,
+            cut: self.reject + (1. - self.p) * t.cut,
+            ..t
+        })
     }
 
     pub fn after(self, plan: &Finish, i: usize) -> f64 {
@@ -148,9 +156,7 @@ impl Proof {
         let miss = Term {
             cost: (self.residual - t.cpu).max(0.),
             cpu: t.cpu,
-            reject: self.miss(t.reject),
-            cut: self.miss(t.cut),
-            ..Default::default()
+            ..t
         };
         let mut q = self.step + (1. - self.p) * plan.changed(i, miss);
         if self.p > reject {
@@ -180,11 +186,12 @@ mod tests {
     }
 
     #[test]
-    fn a_miss_moves_the_residual_behind_the_next_filter() {
+    fn a_miss_preserves_the_sampled_conditional_rate() {
         let terms = [term(100., 0.5), term(1000., 0.99)];
         let proof = Proof { step: 55., p: 0.5, reject: 0.5, residual: 100. };
         assert_eq!(Finish::new(&terms, &[], 0.).base(), (0, 600.));
-        assert_eq!(proof.after(&Finish::new(&terms, &[], 0.), 0), 555.5);
+        assert_eq!(proof.after(&Finish::new(&terms, &[], 0.), 0), 355.);
+        assert_eq!(proof.without(&Finish::new(&terms, &[], 0.), 0), 350.);
     }
 
     #[test]
@@ -213,7 +220,7 @@ mod tests {
         let plan = Finish::new(&terms, &[], 0.);
         let proof = Proof { step: 1., p: 0.3, reject: 0.3, residual: 10. };
         assert!((plan.base().1 - 310.).abs() < 1e-12);
-        assert!((proof.after(&plan, 0) - 308.).abs() < 1e-12);
+        assert!((proof.after(&plan, 0) - 218.).abs() < 1e-12);
     }
 
     #[test]
