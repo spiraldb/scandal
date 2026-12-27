@@ -23,9 +23,12 @@ pub struct Span {
 }
 
 impl Span {
+    /// A suffix request can obtain the trailer and object size together.
+    pub const TRAILER_BYTES: u64 = 64 << 10;
+
     /// Initial suffix for a trailer pointing to independently readable metadata.
     pub fn trailer(object: u32, size: u64) -> Self {
-        let len = size.min(64 << 10);
+        let len = size.min(Self::TRAILER_BYTES);
         Self {
             object,
             offset: size - len,
