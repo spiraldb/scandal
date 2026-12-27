@@ -66,7 +66,7 @@ fn column(
         move |(plan, zones): (_, Option<Arc<ZoneTable>>)| {
             let mut ctx = ExecutionCtx::new(session.clone());
             let ends = match plan.shape() {
-                Shape::Concat { row_ends, .. } => row_ends.clone(),
+                Shape::Concat { row_ends, .. } => Arc::clone(row_ends),
                 _ => Arc::from([plan.rows()]),
             };
             let zones = zones.filter(|z| {
@@ -77,7 +77,7 @@ fn column(
             for (i, &end) in ends.iter().enumerate() {
                 let page = match plan.shape() {
                     Shape::Concat { .. } => plan.get(i)?,
-                    _ => plan.as_ref().clone(),
+                    _ => Arc::clone(plan.as_ref()),
                 };
                 let zone = match &zones {
                     Some(z) => z.claim(if z.row_ends().len() == 1 { 0 } else { i }, &mut ctx)?,
@@ -231,7 +231,7 @@ impl Page {
 // both grids in order, requesting each surviving page once.
 fn candidates<'a>(index: &'a [Arc<Column>], path: &str, live: &RowSet, rows: u64) -> Vec<&'a Page> {
     let mut wanted = vec![];
-    for pair in index.chunks_exact(2) {
+    for pair in index.as_chunks::<2>().0 {
         let (paths, positions) = (&pair[0].0, &pair[1].0);
         let mut first = 0;
         let mut last = None;
@@ -300,8 +300,8 @@ impl Positions {
                         first += 1;
                     }
                     for range in runs[first..].iter().take_while(|r| r.start < page.end) {
-                        let start = (range.start.max(page.start) - page.start) as usize;
-                        let end = (range.end.min(page.end) - page.start) as usize;
+                        let start = usize::try_from(range.start.max(page.start) - page.start)?;
+                        let end = usize::try_from(range.end.min(page.end) - page.start)?;
                         let mut slice = &array.as_slice::<i64>()[start..end];
                         if *sorted && let Some(bounds) = live.bounds() {
                             vortex_ensure!(
@@ -360,7 +360,7 @@ pub fn for_file(
     let flags = ColumnPlan::selected_flags(rows, move |live| {
         let mut sets = positions
             .iter()
-            .map(|p| p.selected(path.clone(), rows, live.clone()))
+            .map(|p| p.selected(Arc::clone(&path), rows, live.clone()))
             .collect::<Vec<_>>();
         if sets.len() == 1 {
             return sets.remove(0);
