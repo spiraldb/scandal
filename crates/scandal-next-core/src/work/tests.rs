@@ -22,6 +22,7 @@ fn sleeping_seats_and_successors() {
             1,
             0,
         ));
+        assert_eq!(scan.stock(), 8191);
         std::thread::scope(|scope| {
             for seat in 0..workers {
                 let mut worker = scan.seat().unwrap();

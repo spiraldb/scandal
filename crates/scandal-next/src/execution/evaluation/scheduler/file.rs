@@ -735,7 +735,13 @@ impl File {
                 }
                 Goal::Groups => {
                     let live = self.current(d, i, seat, now)?;
-                    let pieces = self.pieces(d, i, &live) as usize;
+                    if live.is_empty() {
+                        if self.retire(d, push, i) {
+                            d.active[self.g].store(None);
+                        }
+                        continue;
+                    }
+                    let pieces = self.pieces(d, i, &live);
                     // A parked piece can outlive its original work range.
                     if pieces > 1 {
                         self.strip(i).left.store(pieces, Release);

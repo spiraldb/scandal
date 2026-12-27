@@ -36,42 +36,47 @@ impl File {
         spans
     }
 
-    pub(super) fn pieces(&self, d: &Scheduler, index: usize, live: &RowSet) -> u64 {
+    pub(super) fn pieces(&self, d: &Scheduler, index: usize, live: &RowSet) -> usize {
         let n = live.len();
-        match d.program.query.projection.as_ref().map(|(_, out)| out) {
-            Some(Output::Aggregate { keys, .. }) if !keys.is_empty() => {
-                // 10. Each extra partial buys a shorter critical path, but also one more
-                // handoff. The first wave measures both with one piece per seat.
-                let seats = (d.workers as u64).min(n).max(1);
-                let (rate, saved, _) = d.program.rates.load().filter(Goal::Groups, 0);
-                let ready = d.scan.stock() as f64 * d.cover().0 as f64 / d.workers as f64;
-                let Some(ns) = rate else {
-                    return seats;
-                };
-                let work = n as f64 * ns;
-                // Splitting a singleton stream adds a turn, but no
-                // host merges. Charge the host only for lost reduction.
-                let handoff = d.movement.load(Relaxed) as f64 + saved * d.host.load(Relaxed) as f64;
-                (2..=seats)
-                    .find(|&k| {
-                        let left = work / (k - 1) as f64;
-                        left <= ready.max(work / k as f64) + handoff
-                    })
-                    .map_or(seats, |k| k - 1)
-            }
-            Some(Output::Project(_)) if d.program.fetch.is_none() && n > d.program.batch => {
-                let spans = self
-                    .strip(index)
-                    .spans
-                    .get_or_init(|| self.spans(live, d.program.batch));
-                if d.ordered || d.prefix {
-                    1
-                } else {
-                    spans.len().min(d.workers) as u64
-                }
-            }
-            _ => 1,
+        let Some((_, out)) = &d.program.query.projection else {
+            return 1;
+        };
+        if n == 0 || d.program.fetch.is_some() || matches!(out, Output::Unnest(_)) {
+            return 1;
         }
+        let waiting = d.scan.stock();
+        let demand = d.workers.div_ceil(waiting + 1);
+        let available = if matches!(out, Output::Project(_)) {
+            let batch = if !d.ordered && !d.prefix && d.program.batch == usize::MAX as u64 {
+                n.div_ceil(demand as u64)
+            } else {
+                d.program.batch
+            };
+            if n <= batch {
+                return 1;
+            }
+            let spans = self
+                .strip(index)
+                .spans
+                .get_or_init(|| self.spans(live, batch));
+            if d.ordered || d.prefix {
+                return 1;
+            }
+            spans.len()
+        } else {
+            n as usize
+        };
+        // Without samples share the seats among waiting units. Afterwards
+        // each handoff must also shorten the uncovered critical path.
+        let slots = demand.min(available);
+        let (rate, saved, _) = d.program.rates.load().filter(Goal::Groups, 0);
+        let Some(ns) = rate else { return slots };
+        let work = n as f64 * ns;
+        let ready = waiting as f64 * d.cover().0 as f64 / d.workers as f64;
+        let handoff = d.movement.load(Relaxed) as f64 + saved * d.host.load(Relaxed) as f64;
+        (1..slots)
+            .find(|&k| work / k as f64 <= ready.max(work / (k + 1) as f64) + handoff)
+            .unwrap_or(slots)
     }
     pub(super) fn reduce(
         &self,
@@ -118,6 +123,7 @@ impl File {
             let op = (self.g, Goal::Reduce(index, count));
             let fund = |array: &ArrayRef| d.output_credit(op, array, &inputs, park);
             let mut ctx = program.ctx.clone();
+            let mut saved = 0;
             match out {
                 Output::Aggregate { keys, requests, .. } if keys.is_empty() => {
                     // Reserve the batch when it first has rows. At the end a zero
@@ -130,6 +136,7 @@ impl File {
                         )),
                     };
                     acc.accumulate_batch(&batch, &mut ctx)?;
+                    saved = rows.len();
                     program.publish_extrema(acc);
                 }
                 Output::Aggregate { keys, requests, .. } => {
@@ -141,8 +148,7 @@ impl File {
                         return Ok(false);
                     };
                     d.records.group(array.len(), elapsed);
-                    let saved = rows.len().saturating_sub(array.len() as u64);
-                    seat.2.push((Goal::Groups, rows.len(), saved, elapsed));
+                    saved = rows.len().saturating_sub(array.len() as u64);
                     d.enqueue(self.base + span.start, RowSet::empty(), array, credit);
                 }
                 Output::Project(expr) => {
@@ -194,6 +200,8 @@ impl File {
                     }
                 }
             }
+            seat.2
+                .push((Goal::Groups, rows.len(), saved, now().saturating_sub(begin)));
             if program.fetch.is_some() {
                 let mut state = self.strip(index).state.lock();
                 state.0 = state.0.difference(&rows);
