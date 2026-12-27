@@ -5,7 +5,10 @@ pub mod aggregate;
 #[path = "../tests/support/audit/mod.rs"]
 pub mod audit;
 pub mod condition;
+mod decode;
 mod execution;
+#[cfg(feature = "gather")]
+pub mod gather;
 pub mod fields;
 mod ledger;
 pub use scandal_next_core::link;
@@ -14,6 +17,7 @@ pub mod counters;
 pub mod plan;
 mod policy;
 mod query;
+mod reads;
 mod recipes;
 pub mod scan;
 pub mod seam;

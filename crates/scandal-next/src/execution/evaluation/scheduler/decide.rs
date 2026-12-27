@@ -1,11 +1,6 @@
 //! A prefix joins decisions in order. Each settled page then waits
 //! only for its inputs. Ordered output has its own independent join.
 use super::*;
-use vortex_array::{
-    Canonical, IntoArray,
-    arrays::{Chunked, Constant, Dict, PrimitiveArray},
-    dtype::DType,
-};
 
 impl File {
     pub(super) fn send(&self, push: &SendWork<'_>, op: Goal, r: Range<usize>) {
@@ -142,41 +137,13 @@ impl File {
                     continue;
                 };
                 let wanted = under.intersect(live);
-                let compact = if let Some(batch) = batch {
-                    // A single take exports several vectors from this page.
-                    // Keep directly exportable encodings and shared domains intact.
-                    if wanted.len() <= batch
-                        || !matches!(
-                            array.dtype(),
-                            DType::Utf8(_) | DType::Binary(_) | DType::Decimal(..)
-                        )
-                        || array.is_canonical() || array.is::<Constant>()
-                        || array.is::<Dict>() || array.is::<Chunked>()
-                    {
-                        continue;
-                    }
-                    if wanted.len() == under.len() {
-                        array.clone()
-                    } else {
-                        array.filter(under.subset_positional_mask(&wanted))?
-                    }
-                } else {
-                    if wanted.len() == under.len() || !array.dtype().is_primitive() {
-                        continue;
-                    }
-                    let mask = under.subset_positional_mask(&wanted);
-                    // A contiguous filter can be a view pinning the entire page.
-                    // Gather that run explicitly. Otherwise pass the bitmap through.
-                    match (mask.first(), mask.last()) {
-                        (Some(a), Some(b)) if b - a + 1 == mask.true_count() => {
-                            array.take(PrimitiveArray::from_iter(a as u64..=b as u64).into_array())?
-                        }
-                        _ => array.filter(mask)?,
-                    }
+                let Some(dense) = crate::decode::prepare::selected(
+                    array, under, &wanted, batch, &mut d.program.ctx.clone(),
+                )? else {
+                    continue;
                 };
-                let dense = compact.execute::<Canonical>(&mut d.program.ctx.clone())?.into_array();
                 let Some((_, credit)) =
-                    memory::retain(d.memory.empty(), &dense, held, &[], |_| None)
+                    crate::decode::backing::retain::<Resume<Op>>(d.io.memory.empty(), &dense, held, &[], |_| None)
                 else {
                     continue;
                 };

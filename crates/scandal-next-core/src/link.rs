@@ -15,6 +15,17 @@ pub struct Estimate {
 }
 
 impl Estimate {
+    /// An NVMe disk in the same machine.
+    pub const LOCAL_DISK: Self = Self {
+        latency_ns: 100_000,
+        bytes_per_s: 3_000_000_000,
+    };
+    /// An object store in the same region.
+    pub const OBJECT_STORE: Self = Self {
+        latency_ns: 30_000_000,
+        bytes_per_s: 1_000_000_000,
+    };
+
     /// Estimated elapsed nanoseconds. Only work already queued can hide
     /// a dependent read. Independent reads share a trip.
     pub fn cost_ns(self, bytes: f64, trips: f64, queued: u64, cpu_ns: f64) -> f64 {
@@ -205,6 +216,22 @@ impl Link {
         (self.told(0) * self.told(5)).min(self.told(2)) as u64
     }
 
+    /// At full depth, removing one request saves a share of a round trip.
+    /// Convert that share to bytes on the shared link. Equal-size samples
+    /// cannot separate setup and transfer, so subtract transfer at the
+    /// supplied rate until the regression has seen different sizes.
+    pub fn scatter_gap(&self, depth: usize) -> u64 {
+        let prior = self.prior.bytes_per_s as f64 / 1e9;
+        let bytes = match self.price() {
+            None => self.prior.round_trip_bytes(),
+            Some((setup, each)) if setup > 0. && each > 0. => {
+                (setup * self.told(3).max(1. / each).min(prior)) as u64
+            }
+            Some(_) => (self.told(4) * prior - self.told(2)).max(0.) as u64,
+        };
+        bytes / depth.max(1) as u64
+    }
+
     /// Average time from issue to landing.
     pub fn mean_ns(&self) -> u64 {
         if self.told(3) > 0. {
@@ -245,6 +272,19 @@ mod tests {
         latency_ns: 30_000_000,
         bytes_per_s: 1_000_000_000,
     };
+
+    #[test]
+    fn scattered_reads_price_the_gap_at_shared_depth() {
+        let link = Link::new(STORE);
+        assert_eq!(link.scatter_gap(100), 300_000);
+        let mut now = 0;
+        for bytes in [10_000, 40_000, 20_000, 30_000] {
+            let end = now + 50_000 + bytes * 2;
+            link.land(bytes, now, end);
+            now = end;
+        }
+        assert!(link.scatter_gap(10).abs_diff(2500) <= 1);
+    }
 
     // One reader at a time, with a delay that varies by 2%.
     fn serial(link: &Link, now: &mut u64, truth: Estimate) {

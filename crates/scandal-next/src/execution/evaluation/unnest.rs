@@ -225,3 +225,50 @@ impl Program {
         test.occurrences(&batch, &mut self.ctx.clone()).map(Some)
     }
 }
+
+impl crate::query::BoundQuery {
+    /// What the tests and the output read of a column. The length of a list and whether it is null
+    /// come without its elements.
+    pub(super) fn wanted(&self, column: usize, cap: u64) -> lists::Wanted<'_> {
+        let field = &self.columns[column];
+        if !field.dtype.is_list() || self.deletes && column + 1 == self.columns.len() {
+            return vec![FieldMask::All].into();
+        }
+        let mut exprs: Vec<_> = self.conditions.iter().map(|c| c.expr()).collect();
+        match &self.projection {
+            Some((_, crate::query::Output::Project(expr))) => exprs.push(expr),
+            Some((_, crate::query::Output::Aggregate { keys, requests })) => {
+                exprs.extend(keys.iter().chain(requests.iter().filter_map(|r| r.input())));
+            }
+            _ => {}
+        }
+        if let Some(unnest) = &self.unnest {
+            if column == unnest.column {
+                let spec = self.spec().unwrap();
+                let limit = (cap != u64::MAX
+                    && self.conditions.len() == 1
+                    && self.rows.is_none()
+                    && spec.null_handling.is_drop()
+                    && spec.post_filter.is_none()
+                    && (spec.element_filter.is_none() || unnest.keep.is_some()))
+                .then_some(cap);
+                return lists::Wanted {
+                    masks: unnest.masks.clone(),
+                    keep: unnest.keep.as_ref(),
+                    limit,
+                    membership: None,
+                };
+            }
+            // The name of the list means the element there.
+            if field.path != self.columns[unnest.column].path {
+                let spec = self.spec().unwrap();
+                exprs.extend(spec.post_filter.iter().chain([&spec.projection]))
+            }
+        }
+        exprs
+            .into_iter()
+            .flat_map(|expr| field.wanted_by(expr))
+            .collect::<Vec<_>>()
+            .into()
+    }
+}

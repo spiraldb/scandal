@@ -8,7 +8,7 @@ pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(in crate::execution::evaluation::scheduler) args: Args,
     pub(super) new_bytes: usize,
     pub(super) retry_bytes: usize,
-    pub(super) held: Vec<Arc<pages::Shared>>,
+    pub(super) held: Vec<Arc<crate::decode::Shared>>,
     pub(super) finer: Option<Cell<Arc<ColumnPlan>>>,
 }
 
@@ -29,7 +29,7 @@ impl Inputs {
         scope: &Scope,
     ) -> VortexResult<Self> {
         let (mut spans, mut cells) = (vec![], vec![]);
-        let plan = pages::page_inputs(&node, rows, scope, &mut spans, &mut cells)?;
+        let plan = crate::decode::page_inputs(&node, rows, scope, &mut spans, &mut cells)?;
         let (args, new_bytes) = scope.keyed(spans);
         // A validity mask has the same coordinates as the stream it guards.
         let stream = match node.shape() {
@@ -83,11 +83,24 @@ impl Inputs {
             book.record_width(col, fine.rows().div_ceil(pages.max(1) as u64));
             Arc::new(book)
         });
+        let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
+        if records
+            && d.io.whole(stream, self.base, rows, d.reads)
+        {
+            *self = Self::new(self.plan.clone(), self.base, &rows.shifted_back(self.base), at.scope)?;
+            self.finer = None;
+            return Ok(());
+        }
         let fine = match mask {
             Some(valid) => Arc::new(ColumnPlan::nullable(fine, valid.clone())?),
             None => fine,
         };
         let mut next = Self::new(fine, self.base, &rows.shifted_back(self.base), at.scope)?;
+        if records {
+            for (addr, _) in &mut next.args {
+                addr.record = true;
+            }
+        }
         next.held.append(&mut self.held);
         *self = next;
         Ok(())
@@ -201,17 +214,17 @@ impl File {
             let mut goal = Goal::Open(key);
             if !live.is_empty() && live.len() < n {
                 let mut spans = vec![];
-                pages::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut vec![]);
+                crate::decode::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut vec![]);
                 let index = self.scope.keyed(spans).0;
                 let bytes = Inputs::unread(&index);
                 let width = d.program.rates.load().width(col).unwrap_or(1);
                 let covered = Self::coverage(&page.rows, &live, width);
                 let saved = Inputs::unread(&input.args) * ((n - covered) as f64 / n as f64);
-                let link = d.link.estimate();
+                let link = d.io.link.estimate();
                 let price = link.cost_ns(
                     bytes,
                     f64::from(bytes > 0.),
-                    d.wants.bytes.load(Relaxed),
+                    d.io.bytes.load(Relaxed),
                     0.,
                 );
                 if link.cost_ns(saved, 0., 0, 0.) > price {

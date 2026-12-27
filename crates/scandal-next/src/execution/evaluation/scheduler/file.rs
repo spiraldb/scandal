@@ -5,8 +5,6 @@ use super::*;
 pub(super) mod memory;
 use crate::ledger::Kind;
 use crate::plan::AnyCell;
-use pages::Arrived;
-use vortex_array::{IntoArray, arrays::RunEnd};
 #[path = "advice.rs"]
 mod advice;
 #[path = "decide.rs"]
@@ -222,7 +220,7 @@ impl Scheduler {
             {
                 let price = |needs: &[_]| {
                     let mut spans = vec![];
-                    pages::needs(needs, &scope, &mut spans, &mut vec![]);
+                    crate::decode::needs(needs, &scope, &mut spans, &mut vec![]);
                     scope.keyed(spans)
                 };
                 let (_, data) = price(leaf.inputs());
@@ -267,7 +265,7 @@ impl Scheduler {
             .into_iter()
             .map(|(range, i, kind, cell)| {
                 let mut spans = vec![];
-                pages::needs(cell.inputs(), &scope, &mut spans, &mut vec![]);
+                crate::decode::needs(cell.inputs(), &scope, &mut spans, &mut vec![]);
                 let inputs = scope.keyed(spans).0;
                 Table {
                     range,
@@ -428,7 +426,7 @@ impl File {
         let tests = &program.query.conditions;
         let more = if d.speculative { 1 } else { d.need().max(1) };
 
-        let mut room = d.memory.available();
+        let mut room = d.io.memory.available();
         for i in start..self.strips.len() {
             let span = &self.strips[i].0;
             if i >= self.through.load(Acquire) {
@@ -606,7 +604,7 @@ impl File {
                     };
                     let mut input = self.inputs[col][i].lock().take().unwrap();
                     let start = now();
-                    let read = |s: &Address| io::bytes(&input.args, s);
+                    let read = crate::reads::indexed(&input.args);
                     let at = Arrived::new(&read, &program.ctx, &self.scope);
                     let decoded = program.decode_page(col, input.base, &input.plan, rows, &at)?;
                     let (missing, edges) = (at.missing.take(), at.edges.take());
@@ -614,26 +612,26 @@ impl File {
                     let Some(mut decoded) = decoded else {
                         input.held.extend(edge_cells);
                         input.held.extend(at.cells.take());
+                        drop(at);
+                        drop(read);
                         input.args.extend(self.scope.keyed(missing).0);
                         *self.inputs[col][i].lock() = Some(input);
                         fields.push(Want::Page(col, i, true));
                         continue;
                     };
                     let elapsed = now().saturating_sub(start);
+                    drop(read);
                     let args = std::mem::take(&mut input.args);
                     let made = {
                         let value = decoded.get_mut();
                         let PageData { array, held, .. } = value.as_mut().unwrap();
-                        // Slicing runs can evaluate the same boundary value twice.
-                        // Share the values and cut only the piecewise run indices.
-                        if let Some(runs) = array.as_opt::<RunEnd>()
-                            && col < self.known.len()
+                        if col < self.known.len()
                             && (n > program.batch || self.retained[col][i].load(Relaxed) > 1)
                         {
-                            *array = runs.into_owned().to_dict(&mut program.ctx.clone())?.into_array();
+                            crate::decode::prepare::split_runs(array, &mut program.ctx.clone())?;
                         }
                         let Some((made, buffers)) =
-                            memory::retain(credit, array, &[], &args, |n| {
+                            crate::decode::backing::retain(credit, array, &[], &args, |n| {
                                 d.decode(op, i, n, || {
                                     // Retry with the measured size and the same landed reads.
                                     input.retry_bytes = n;

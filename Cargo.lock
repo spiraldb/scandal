@@ -6590,6 +6590,7 @@ dependencies = [
  "arc-swap",
  "bytes",
  "crossbeam-queue",
+ "crossbeam-skiplist",
  "loom",
  "parking_lot 0.12.5",
  "rustc-hash",

@@ -21,8 +21,8 @@ impl File {
     ) -> Option<usize> {
         let program = &d.program;
         let book = program.rates.load();
-        let link = d.link.estimate();
-        let queued = d.wants.bytes.load(Relaxed);
+        let link = d.io.link.estimate();
+        let queued = d.io.bytes.load(Relaxed);
         let cost = |bytes, trips, cpu| link.cost_ns(bytes, trips, queued, cpu);
         let tests = &program.query.conditions;
         let proofs = self.proofs.load();
@@ -251,7 +251,7 @@ impl File {
                 continue;
             };
             let mut spans = vec![];
-            pages::needs(
+            crate::decode::needs(
                 &[Need::Value(values.entries().erase())],
                 &self.scope,
                 &mut spans,

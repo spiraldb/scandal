@@ -3,7 +3,7 @@ use super::file::order;
 use super::*;
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Children, SortKey};
-use pages::{Arrived, Found};
+use pages::Found;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::{
     IntoArray,
@@ -192,7 +192,7 @@ impl Program {
             let mut warm = vec![];
             for (i, kind, cell) in cells {
                 let mut spans = vec![];
-                pages::needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
+                crate::decode::needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
                 // The parts of a file repeat what its own table says
                 // unless they came with a layout.
                 if !whole && kind != Kind::Membership && cell.ready().is_none() && spans.is_empty()
