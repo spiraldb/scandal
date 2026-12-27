@@ -4,7 +4,8 @@
 References use paths under `crates/scandal-next/src` unless prefixed. C = `crates/scandal-next-core/src/cursor`,
 D = `lattice/device`, P = `lattice/cursor`, H = `scan/host.rs`, F = `crates/scandal-next-datafusion/src`,
 U = `crates/scandal-duckdb/adapter/src/table_scan`. O and J are `/mnt/nvme/scandal-next/docs/next/{owner,duel-joint}.md`
-respectively. Other Markdown paths start at `docs/next`. X and A are `/mnt/nvme/sn/share/docs/next/rounds/c23-bytes.md`
+respectively. K = `crates/scandal-next-core/src/link.rs`. Other Markdown paths start at `docs/next`.
+T = rounds/joined10.md, R = rounds/feed.md, N = rounds/numbers-built.md. X and A are `/mnt/nvme/sn/share/docs/next/rounds/c23-bytes.md`
 and `/mnt/nvme/sn/spike/docs/next/rounds/async.md`, incoming work, credited separately. M = **must change before
 merging to trunk**, S = **should change**, L = **leave**. Questions refer to the owner's lines (O3).
 
@@ -19,6 +20,15 @@ Holding seeds a weak key even with no user. A matching numeric span picks that k
 routes it upstairs (D/plan.rs:28–35,53–60,81–98). Bind each need to (object with revision, range) before
 flattening, including held cell dependencies. Keep the local ordinal only for parser arguments. Checking
 the child's name alone would break the genuinely inherited delete blob (deletes.rs:319–331, P/pages.rs:497–507).
+
+**M · One iterator must define a page intersection.** Project two columns of four rows. A is one
+array at offset 0, B a concat of resident arrays of lengths [2,2]. Got four rows in one read.
+Insert a typed empty array between B's halves and the scan fails with `Lost(0..4)`. Concat permits
+equal ends (plan.rs:519–535). A sets the single stretch (P/planning.rs:9–16). B keeps its repeated
+end (P/pages.rs:254–265,402–414). The join expects four emits by index, coverage skips the empty one,
+only three can arrive (P/planning.rs:71–73, D/file.rs:162–170,372–380, C/coverage.rs:33–50, C/mod.rs:139–144).
+Enumerate positive overlaps once for registration and completion, including advice (D/decide.rs:102–106).
+Preserve the physical child index for input lookup (D/file.rs:179–188). Simply deduplicating ends loses it.
 
 **M · Make a parked seat own its registration.** Two seats, one page, targeted ring. Step 0 to Idle,
 pull, step 1 to Idle, drop 0, complete the read. Only bit 0 rang. Polling 1 manually returned Continue.
@@ -85,6 +95,12 @@ bound to its origin. Internally `after(None,…, |_| {})` on a fresh slot with n
 core Pending forever (C/reads.rs:15–32,56–63). Make registering the first waiter enqueue its maker
 in the same operation or cancel on unwind. Hide Slot.value and route every completion through land
 (C/coverage.rs:55–59,68–87). This misuse is possible below Scan, not observed in the adapters.
+
+**M · Key subdecodes too.** Two lists, offsets [0,1,2] at 0, two elements at 100, project both.
+Two reads, two rows, **two calls** to the offsets array decoder promised once (plan.rs:502–512).
+The element miss restarts offsets. Only cells are carried across that retry (P/lists.rs:87–124,
+P/pages.rs:196–218, D/file.rs:303–316). Give a whole leaf its own result slot in scope. For a selective
+decoder include the selection or prove a superset before slicing. A byte key cannot distinguish the two.
 
 **M · Count distinct obligations.** In the public core I settled and delivered two new stretches
 both 0..4 against one page 0..8. It published once and ended successfully, missing 4..8.
