@@ -232,7 +232,15 @@ impl Scheduler {
         if count == 0 || self.blocked.load(Acquire) || self.scan.ended() {
             return 0;
         }
-        count.min(self.need())
+        // Until a first landing gives CPU per read, need() limits the
+        // number of turns we plan. Independent inputs of those turns
+        // can already travel together, even for one worker.
+        let room = if self.landed.load(Relaxed) == 0 && self.scan.stock() < self.workers {
+            self.reads.saturating_sub(self.link.flying())
+        } else {
+            self.need()
+        };
+        count.min(room)
     }
 
     /// After anything that `more` looks at.

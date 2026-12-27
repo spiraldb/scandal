@@ -80,8 +80,7 @@ fn first_wave(scan: scan::Scan) -> Vec<u64> {
 fn one_worker_can_overlap_a_proof_and_a_page() {
     let scan = remote_with_workers(table(vec![pages(0)]), small_keys(), 2, 1);
     let first = first_wave(scan);
-    // Before the first landing only one read may be issued.
-    assert_eq!(first[0], 100, "{first:?}");
+    assert_eq!(first, [100, 0]);
 }
 
 #[test]
