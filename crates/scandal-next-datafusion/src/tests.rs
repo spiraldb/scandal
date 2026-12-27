@@ -1,5 +1,6 @@
 use scandal::kernel::RowSet;
 use scandal_next::plan::{Cell, Plan};
+use scandal_next::scan::Engine;
 use datafusion::common::{ScalarValue, config::ConfigOptions};
 use datafusion::functions_aggregate::min_max::max_udaf;
 use datafusion::logical_expr::Operator;
@@ -96,6 +97,45 @@ async fn row_fetch_restores_winner_order_across_files() {
     for column in result[0].columns() {
         let ids = column.as_any().downcast_ref::<Int64Array>().unwrap();
         assert_eq!(ids.values().as_ref(), (129990..130000).rev().collect::<Vec<i64>>());
+    }
+}
+
+#[tokio::test]
+async fn equal_heap_keys_leave_the_tie_break_to_the_host() {
+    let dir = TempDir::new().unwrap();
+    let paths = [0,1,2].map(|file| {
+        let path = dir.path().join(format!("{file}.parquet"));
+        let batch = |key,start| RecordBatch::try_from_iter([
+            ("k",Arc::new(Int64Array::from(vec![key;4])) as ArrayRef),
+            ("id",Arc::new(Int64Array::from_iter_values(start..start+4)) as ArrayRef),
+        ]).unwrap();
+        let late = batch(9,file*8);
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path).unwrap(),late.schema(),None).unwrap();
+        writer.write(&late).unwrap();
+        writer.flush().unwrap();
+        writer.write(&batch(1,file*8+4)).unwrap();
+        writer.close().unwrap();
+        path
+    });
+    let table = NextTable::open(paths).await.unwrap();
+    for engine in [Engine::Present,Engine::Cursor] {
+        let state = crate::register_rules(SessionStateBuilder::new().with_default_features());
+        let ctx = SessionContext::new_with_state(state.build());
+        ctx.register_table("t",Arc::new(table.clone().with_engine(engine))).unwrap();
+        for order in ["k","k, id DESC"] {
+            let sql = format!("SELECT id FROM t ORDER BY {order} LIMIT 5");
+            let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+            let mut ids:Vec<_> = batches.iter().flat_map(|b|
+                b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied()).collect();
+            if order=="k" {
+                ids.sort_unstable();
+                ids.dedup();
+                assert_eq!(ids.len(),5);
+                assert!(ids.iter().all(|id|id%8>=4));
+            } else {
+                assert_eq!(ids,[23,22,21,20,15]);
+            }
+        }
     }
 }
 

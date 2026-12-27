@@ -107,3 +107,79 @@ fn a_cold_test_leaves_even_adjacent_payload_unread() {
         assert_eq!(scan.stats().reads,1);
     }
 }
+
+#[test]
+fn a_dictionary_in_a_chunk_can_rule_out_its_codes() {
+    let chunk = |base,entries:[i64;2]| {
+        let codes = ints([0,1,0,1],&[4],base);
+        let values = ints(entries,&[2],base+10);
+        Arc::new(ColumnPlan::dict(codes,values).unwrap())
+    };
+    let pages = vec![chunk(0,[7,8]),chunk(20,[9,1])];
+    let col = ColumnPlan::concat(pages[0].dtype().clone(),pages).unwrap();
+    let ask = Ask { engine:scan::Engine::Cursor,workers:1,plan:table(vec![Arc::new(col)]),
+        filter:Some(vortex_expr::lt(vortex_expr::col("a"),vortex_expr::lit(2i64))),
+        wanted:Wanted::All,rows:None,emit:None };
+    let (rows,reads) = ask.reads(None).unwrap();
+    assert_eq!(rows,vec![vec![Some(1)];2]);
+    assert_eq!(reads,[10,20,30]);
+}
+
+/// All descriptions except the first have landed. There is only enough
+/// memory for the head. Reordering must keep its grant and root addresses.
+#[test]
+fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
+    let dtype = DType::Primitive(PType::I64,NonNullable);
+    let root = DType::Struct(StructFields::new(["x"].into(),vec![dtype.clone()]),NonNullable);
+    let session = scandal::session::new_scan_session();
+    for separate in [None,Some(false),Some(true)] {
+        let files = [30i64,20,10].into_iter().enumerate().map(|(i,key)| {
+            let span = move |offset| Span { object:0,offset:offset+i as u64*10,len:1 };
+            let high = if separate==Some(true) { key+1 } else { 40 };
+            let col = ColumnPlan::array(2,dtype.clone(),span(100),
+                move |_|Ok(PrimitiveArray::from_iter([key,high]).into_array()));
+            let mut group = Plan::group(2,root.clone(),Children::resident(vec![Arc::new(col)])).unwrap();
+            if separate.is_some() {
+                let zone = Zone { min:Some(key.into()),upper:Some(InclusiveUpper(high.into())),..Default::default() };
+                let table = ZoneTable::from_zones(dtype.clone(),[2].into(),&[zone],&mut ExecutionCtx::new(session.clone())).unwrap();
+                group = group.with_evidence(crate::plan::Evidence::Zones(Arc::new(move |_|Some(crate::plan::Cell::ready(table.clone())))));
+            }
+            let group = Arc::new(group);
+            crate::plan::Cell::read(span(0),move |_|Ok(Step::Ready(group.clone(),0)))
+        }).collect();
+        let plan = crate::plan::Directory::plan(root.clone(),files);
+        let expr = dynamic(CompareOperator::Lte,||None,dtype.clone(),true,vortex_expr::col("x"));
+        let query = Query { rows:None,filter:None,ordered:false,
+            wanted:Wanted::Candidates(vec![Advice::new(expr.bind(&root).unwrap()).unwrap()]),
+            emit:Path::project(&root,vec![FieldOrdinal(0).into()]).unwrap() };
+        let config = Config { engine:scan::Engine::Cursor,workers:4,reads:4,memory:1,
+            top_k:Some(scan::TopK { field:FieldOrdinal(0),descending:false,fetch:1 }),
+            objects:vec![Object { name:vec![1],revision:vec![] }],..Config::new(session.clone()) };
+        let scan = scan::Scan::open(Arc::new(plan),query,config).unwrap();
+        let mut worker = scan.worker();
+        assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+        let mut footers = reads(&scan);
+        assert_eq!(footers.len(),3);
+        let first = footers.remove(0);
+        for job in footers { job.complete(3,Ok(vec![0].into())) }
+        assert!(matches!(advance(&mut worker),Ok(Progress::Idle)));
+        first.complete(3,Ok(vec![0].into()));
+        let (mut visits,mut rows) = (vec![],vec![]);
+        loop {
+            match advance(&mut worker).unwrap() {
+                Progress::Output(batch) => rows.extend(batch.positions()),
+                Progress::Done => break,
+                Progress::Idle => {
+                    let job = scan.next_read(4).unwrap();
+                    visits.push(job.span().offset);
+                    job.complete(5,Ok(vec![0].into()));
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(visits,if separate==Some(true) { [120,110,100] } else { [100,110,120] });
+        rows.sort_unstable();
+        let stride = crate::plan::Directory::STRIDE;
+        assert_eq!(rows,[0,1,stride,stride+1,2*stride,2*stride+1]);
+    }
+}

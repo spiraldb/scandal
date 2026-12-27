@@ -250,6 +250,8 @@ pub(crate) struct Facts {
 }
 
 impl Facts {
+    pub(crate) fn is_empty(&self) -> bool { self.fields.is_empty() }
+
     pub fn meet(&mut self, span: Range<u64>, incoming: &Runs, slot: Option<&Request>) -> bool {
         let same = |r: &&Runs| r.path == incoming.path;
         let fields = Arc::make_mut(&mut self.fields);

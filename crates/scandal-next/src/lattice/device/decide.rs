@@ -48,6 +48,8 @@ impl File {
                 fields.push(Want::Proof(i,index));
                 return Ok(())
             }
+            let id = state.1[best];
+            if self.dictionary(d,i,id,&mut state.0,fields)? { return Ok(()) }
             let book = lattice.rates.load();
             if matches!(goal,Goal::Visible(_)) && self.cold.is_empty() && !d.speculative
                 && state.1.iter().all(|&id|book.filter(Goal::Test(id),0).2==Some(0.)) {
@@ -59,7 +61,7 @@ impl File {
                     }
                 }
             }
-            let id = state.1.remove(best);
+            state.1.remove(best);
             let needed = state.0.difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
             drop(state);
             let mut need = vec![];
@@ -110,7 +112,7 @@ impl File {
         strip.claim.get().unwrap().settle(state.0.clone(), |col,run| ready.push((col,run)));
         let required = cols[..projected].iter().filter_map(|c| c.2.get(page_at(c,strip.rows.end-1)))
             .map(|p|p.rows.end).max().unwrap_or(strip.rows.end);
-        self.strip(i).mark.store(self.at+required,Release);
+        self.strip(i).mark.store(self.position(i)+(required-strip.rows.start),Release);
         if !state.0.is_empty() {
             for (col,c) in cols[..projected].iter().enumerate() {
                 if first.is_some() && d.advice[col].is_none() { continue }

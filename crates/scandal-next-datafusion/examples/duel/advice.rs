@@ -1,7 +1,8 @@
 //! What a join or a top N tells the scan while it runs: caught once from the whole query, replayed by rows handed over.
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use parking_lot::Mutex;
 use std::time::Duration;
 
 use datafusion::arrow::datatypes::DataType;
@@ -66,7 +67,7 @@ pub fn pin(tips: Vec<Tip>, case: &str) -> Result<Vec<Tip>> {
     Ok(tips)
 }
 
-pub struct Replay { pub filters: Vec<Arc<dyn PhysicalExpr>>, tips: Vec<Tip>, next: AtomicUsize, rows: AtomicU64 }
+pub struct Replay { pub filters: Vec<Arc<dyn PhysicalExpr>>, tips: Vec<Tip>, progress: Mutex<(usize,u64)> }
 
 impl Replay {
     pub fn new(tips: &[Tip]) -> Self {
@@ -76,16 +77,19 @@ impl Replay {
             Arc::new(DynamicFilterPhysicalExpr::new(columns.into_iter().map(|(_, c)| Arc::new(c) as _).collect(), lit(true))) as Arc<dyn PhysicalExpr>
         }).collect();
         let tips = tips.iter().map(|tip| Tip { filter: wanted.iter().position(|f| *f == tip.filter).unwrap(), ..tip.clone() }).collect();
-        Self { filters, tips, next: AtomicUsize::new(0), rows: AtomicU64::new(0) }
+        Self { filters, tips, progress: Mutex::default() }
     }
 
     /// So many rows more were handed over.
     pub fn handed(&self, rows: u64) {
-        let rows = self.rows.fetch_add(rows, SeqCst) + rows;
-        loop {
-            let next = self.next.load(SeqCst);
-            let Some(tip) = self.tips.get(next).filter(|tip| tip.after <= rows) else { return };
-            if self.next.compare_exchange(next, next + 1, SeqCst, SeqCst).is_err() { continue }
+        if self.tips.is_empty() { return }
+        // Count and publish in one order. A delayed publisher must never
+        // overwrite a newer bound claimed by another partition.
+        let mut progress = self.progress.lock();
+        let (next,total) = &mut *progress;
+        *total += rows;
+        while let Some(tip) = self.tips.get(*next).filter(|tip| tip.after <= *total) {
+            *next += 1;
             let filter = self.filters[tip.filter].as_ref() as &dyn std::any::Any;
             filter.downcast_ref::<DynamicFilterPhysicalExpr>().expect("a dynamic filter").update(Arc::clone(&tip.expr)).expect("a tighter filter");
         }
