@@ -23,8 +23,8 @@ pub(super) fn prepare(key: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Arr
         }
     } else if let Some(parts) = key.as_opt::<Chunked>() {
         let chunks = parts.iter_chunks().map(|c| prepare(c.clone(), ctx)).collect::<VortexResult<Vec<_>>>()?;
-        if chunks.len() == 1 {
-            return Ok(chunks.into_iter().next().unwrap());
+        if let [only] = chunks.as_slice() {
+            return Ok(only.clone());
         }
         if chunks.iter().any(|c| c.is::<Dict>() || c.is::<Chunked>()) {
             return Ok(ChunkedArray::try_new(chunks, key.dtype().clone())?.into_array());
@@ -112,7 +112,7 @@ pub(super) fn representatives(
     let mut base = 0;
     let mut offset = 0u32;
     for part in parts.iter_chunks() {
-        let dict = part.as_opt::<Dict>().unwrap();
+        let Some(dict) = part.as_opt::<Dict>() else { return Ok(None) };
         let prim = dict.codes().clone().execute::<PrimitiveArray>(ctx)?;
         let width = dict.values().len() as u32;
         let end = base + part.len();
@@ -177,7 +177,7 @@ pub(super) fn indexed(
         local.clear();
         let mut first = Vec::new();
         let mut visit = |part: &ArrayRef| -> VortexResult<()> {
-            let dict = part.as_opt::<Dict>().unwrap();
+            let dict = part.as_opt::<Dict>().ok_or_else(|| vortex_error::vortex_err!("expected a dictionary after domain validation"))?;
             let slots = dictionary::DictionaryCodes::new(dict, ctx)?;
             let mut insert = |id: &mut u32| {
                 if *id == u32::MAX {

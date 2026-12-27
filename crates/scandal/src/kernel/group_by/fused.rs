@@ -77,7 +77,8 @@ impl<W: Word> Column<W> {
             match a.ptype() {
                 PType::I64 => W::integers(a.to_buffer::<i64>()),
                 _ => match_each_integer_ptype!(a.ptype(), |T| {
-                    a.as_slice::<T>().iter().map(|&x| W::try_from(x as i128).ok().unwrap()).collect()
+                    let Some(values) = a.as_slice::<T>().iter().map(|&x| W::try_from(x as i128).ok()).collect() else { return Ok(None) };
+                    values
                 }),
             }
         } else {
@@ -167,7 +168,8 @@ impl<W: Word> Inputs<W> {
         let result = if let Some(op) = decimal::operator(expr) {
             let Some(a) = self.bind(batch, expr.child(0), ctx)? else { return Ok(None) };
             let Some(b) = self.bind(batch, expr.child(1), ctx)? else { return Ok(None) };
-            let precision = expr.dtype().as_decimal_opt().unwrap().precision();
+            let Some(dtype) = expr.dtype().as_decimal_opt() else { return Ok(None) };
+            let precision = dtype.precision();
             self.columns[a].binary(op, &self.columns[b], precision, a, b)
         } else if let Some(lit) = expr.as_opt::<Literal>() && expr.dtype().is_decimal() {
             lit.as_decimal().decimal_value().and_then(|v| v.cast::<W>())
@@ -207,8 +209,7 @@ impl<W: Word> Inputs<W> {
         Ok(true)
     }
 
-    fn scatter<const N: usize>(rows: &[u32], inputs: &[&[W; BLOCK]], sums: &mut [W]) {
-        let inputs: &[&[W; BLOCK]; N] = inputs.try_into().unwrap();
+    fn scatter<const N: usize>(rows: &[u32], inputs: &[&[W; BLOCK]; N], sums: &mut [W]) {
         let slots = sums.as_chunks_mut::<N>().0;
         for (i, &id) in rows.iter().enumerate() {
             let slot = &mut slots[id as usize];
@@ -251,15 +252,15 @@ impl<W: Word> Inputs<W> {
             }
             let rows = &slots.rows[start..start + size];
             // Fixed widths keep the input pointers in registers.
-            match width {
-                1 => Self::scatter::<1>(rows, &inputs, sums),
-                2 => Self::scatter::<2>(rows, &inputs, sums),
-                3 => Self::scatter::<3>(rows, &inputs, sums),
-                4 => Self::scatter::<4>(rows, &inputs, sums),
-                5 => Self::scatter::<5>(rows, &inputs, sums),
-                6 => Self::scatter::<6>(rows, &inputs, sums),
-                7 => Self::scatter::<7>(rows, &inputs, sums),
-                8 => Self::scatter::<8>(rows, &inputs, sums),
+            match inputs.as_slice() {
+                a @ [_] => Self::scatter(rows, a, sums),
+                a @ [_, _] => Self::scatter(rows, a, sums),
+                a @ [_, _, _] => Self::scatter(rows, a, sums),
+                a @ [_, _, _, _] => Self::scatter(rows, a, sums),
+                a @ [_, _, _, _, _] => Self::scatter(rows, a, sums),
+                a @ [_, _, _, _, _, _] => Self::scatter(rows, a, sums),
+                a @ [_, _, _, _, _, _, _] => Self::scatter(rows, a, sums),
+                a @ [_, _, _, _, _, _, _, _] => Self::scatter(rows, a, sums),
                 _ => for (i, &id) in rows.iter().enumerate() {
                     let start = id as usize * width;
                     for (sum, values) in sums[start..start + width].iter_mut().zip(&inputs) {
