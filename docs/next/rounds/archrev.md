@@ -112,3 +112,56 @@ instead of counting again at layout, strip construction, Emit and retirement (D/
 D/reduce.rs:135–143). Give each test or advice join its own one-shot completion, replacing the reused
 `missing` and sentinel (D/decide.rs:14–17,68–72,102–126). The two gate arrivals should have different
 consuming methods. Two identical signals now also open the gate (D/decide.rs:6–12, D/mod.rs:280–284).
+
+**M · Readers.** DuckDB can refill forever to one stale sample if tasks run inside submit. Both adapters
+can spend the sole demand notification on a task already returning None (U/readers.rs:105–119,145–157,
+F/host.rs:115–121,151–156). Take A:3–7 and update host-io.md:47–49. Reserve one finite batch, remove
+each queued call **before** asking, release on abandonment. Only the core counts issued reads (K:85–94,
+D/io.rs:76–85,134–143). A reversed each ordering to fail a test and reports 45/45 repaired HTTP runs.
+L · Keep DuckDB local on workers. Tasks cost 33–74% warm CPU for <1% byte change (A:9–16).
+
+**M · Can “how many” be an invitation to try up to N times (J66–67, H:352–359, host-io.md:12–14)?**
+65→1 above needs no race. D/io.rs:81–99 counts spans before cancellation and joining. Ask remembers
+unspent calls (C/ask.rs:9–28) while hosts independently remember coming calls. Offer one shared helper
+for the finite batch. Replace the watermark with arm, recheck the level, wake on change. Count only
+fundable candidates or return armed None on refusal. Retrying while a denied span counts would spin.
+
+**L · Preserve two real distinctions.** Core work ending can precede drained output (C/mod.rs:139–145,
+D/mod.rs:7–32,334–351). Keep Outside as sole public result. DuckDB merging can outlive both. S · Put
+its active count in a guard carried across Blocked, replacing paired edits of local.reducing and active
+(U/next.rs:338–361). Keep a test maker independent of output coverage. It takes undecided neighbours
+conservatively (J83, D/decide.rs:62–72, D/file.rs:283–289, D/advice.rs:51–55). Restrict coverage waits
+to output makers. Otherwise a predicate waits on the page it must decide. Similarly make delay enqueue
+the gate itself so a forgotten push cannot strand a live wait (C/reads.rs:54–63, D/mod.rs:304–308).
+
+## The feed rule worth keeping (R60–69, as amended by T7–18)
+
+**M · Fix choice before feed.** Exact test wins first, only then may its map compete. Advice keys
+can already be offered (D/decide.rs:25–34,49–60, D/evidence.rs:149–183, P/planning.rs:25–53).
+T47,54 shows V-C23 at 672/667 MB vs base 372/439. In X20–38 LIKE left six and the bound left zero.
+Take X's cross-test comparison including recipes for pending bounds. Learn once over the selected map
+range. X52–60 gives C23 867→392 MB, C24 150→77 with equal hashes **against 705b388d8**, no combined
+result. Still 183 vs 130 URL pages and 12.4 MB gaps in winning files (X40–50). Price distinct avoidable
+bytes after likely joins, plus decode saved, less proof cost and exposed wait. An issued read has delay
+but no savable bytes. Currently unlanded counts again, even for refinement (D/evidence.rs:15–19,126–142).
+
+**M · R1–4 need a drain estimate.** D/mod.rs:213–245,315–319 adds a missing turn per vacant seat to
+uncovered worker time divided by work per landing, clips by slots and subtracts flights. But W is configured,
+stock counts runs, one run can feed several seats, a taken run disappears, planning is excluded, and the
+same deficit then counts spans and stretches (C/mod.rs:80–85,205–215, D/file.rs:212–218,248–252).
+A single worker drove the 128-seat example. Poll takes output, tries planning then takes FIFO, with
+no persistent role (D/mod.rs:285–331, P/mod.rs:45). Where are J35–38,58–62's claims and host backlog?
+Keep one rule per stage. Refill if its usable work will drain before replenishment. Include already
+claimed production once at expected arrival. Reserve the next turn for each active consumer, only
+surplus hides delay. Follow output demand back through runnable work to reads to planning. Keep roles
+until idle or the saving pays for moving. Reading stays a host pull. T7–9 supports ready and reserve
+(165→212 and 114→168 reads without them). The first-hint brake (55→72 MB without it) repairs blind
+speculation. Fold it into one regret window, since any first generation currently lifts it (D/mod.rs:179,231–235).
+
+**S · R5–8.** Publish a refill together, stop at cancellable boundaries. Pull one as above. Bridge
+only while the next setup saved pays for extra bytes and no earlier need goes late. Physical order
+alone runs to u32 length (D/io.rs:103–132, K:123–135, J69–70). One stretch or zero gap cost V-C20
+2,512 or 4,700 vs 1,588 reads. Leave separate reach, age and planning surcharges out pending a
+straggler test (T10–12,72–74). Measure refill delay directly. **S · R9–10.** Allow speculative bytes
+only against imminent starvation when exposed wait saved beats expected waste. Decode output on
+coverage. Split only for net critical path savings including export and merge (J48,70, T13–18,65–68).
