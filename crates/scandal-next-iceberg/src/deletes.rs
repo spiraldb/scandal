@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use roaring::RoaringTreemap;
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal_iceberg::PuffinDv;
@@ -70,8 +71,18 @@ fn column(
                 Some(z) => z.claim(if z.row_ends().len() == 1 { 0 } else { i }, &mut ctx)?,
                 None => Zone::default(),
             };
-            let values = values(&page, base, names, session.clone())?;
-            pages.push(Page { rows: base..start + end, zone, values });
+            let rows = base..start + end;
+            // Equal inclusive bounds with no nulls determine every path.
+            let values = if names && zone.null_count == Some(0)
+                && let (Some(lo), Some(hi)) = (&zone.min, &zone.upper)
+                && lo == &hi.0
+                && let Some(name) = lo.as_utf8().value()
+            {
+                Cell::ready(Values::Paths(vec![(rows.clone(), name.to_string())]))
+            } else {
+                values(&page, base, names, session.clone())?
+            };
+            pages.push(Page { rows, zone, values });
             base = start+end;
         }
         Ok(Step::Ready(Column(pages),ends.len()*size_of::<Page>()))
@@ -205,7 +216,7 @@ impl Positions {
                     Values::Positions { .. } => positions.push((page.rows.clone(), value)),
                 }
             }
-            let mut gone = vec![];
+            let mut gone = RoaringTreemap::new();
             let mut first = 0;
             for (page, value) in positions {
                 let Values::Positions { array, sorted } = value.as_ref() else { unreachable!() };
@@ -223,16 +234,20 @@ impl Positions {
                         let hi = slice.partition_point(|&i| (i as u64) < bounds.end);
                         slice = &slice[lo..hi];
                     }
-                    for &i in slice {
-                        vortex_ensure!(i >= 0 && (i as u64) < rows, "delete outside {path}");
-                        if live.contains(i as u64) {
-                            gone.push(i as u64);
+                    if *sorted && live.len() == rows {
+                        gone.extend(slice.iter().map(|&i| i as u64));
+                    } else {
+                        for &i in slice {
+                            vortex_ensure!(i >= 0 && (i as u64) < rows, "delete outside {path}");
+                            if live.contains(i as u64) {
+                                gone.insert(i as u64);
+                            }
                         }
                     }
                 }
             }
-            let weight=gone.len()*size_of::<u64>();
-            Ok(Step::Ready(RowSet::from_indices(gone)?,weight))
+            let weight = gone.serialized_size();
+            Ok(Step::Ready(RowSet::from_roaring(gone)?, weight))
         })
     }
 }
