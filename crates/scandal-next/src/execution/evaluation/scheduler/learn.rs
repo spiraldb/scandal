@@ -41,10 +41,14 @@ impl History {
     }
 
     // A run of losses, including the cost already committed by other
-    // buyers, must fit in the expected saving of a hit. With observed
-    // wins, only the fraction at risk on a miss needs underwriting.
+    // buyers, must fit in the expected saving of a hit.
     pub fn affordable(self, buy: Purchase) -> bool {
-        !self.pending && self.loss + self.outstanding * (1. - self.p()) < self.p() * buy.gain
+        // A prior can fund discovery, never repeated ordinary purchases
+        // on a history containing only misses. Until the buyers answer,
+        // check that even a run of misses would leave another bet funded.
+        let p = (self.hits + 0.5 * (1. - self.trials).max(0.))
+            / (self.trials.max(1.) + self.buyers as f64);
+        !self.pending && self.loss + self.outstanding < p * buy.gain
     }
 
     fn release(&mut self, buy: Purchase) {
@@ -60,16 +64,10 @@ impl History {
         let w = buy.weight;
         let net = hit * buy.gain - buy.cost;
         self.release(buy);
-        if buy.retry {
-            if net > 0. {
-                // Keep consecutive profitable samples. At a break-even
-                // above 3/4 one hit alone cannot justify regular use.
-                if self.misses > 0. || self.failed > 0 {
-                    *self = Self { version: self.version, ..Default::default() };
-                }
-            } else {
-                self.failed += 1;
-            }
+        // Consecutive wins must accumulate, even if one win by itself
+        // is not enough to clear the break-even price.
+        if buy.retry && net > 0. && self.failed > 0 {
+            *self = Self { version: self.version, ..Default::default() };
         }
         self.hits += w * hit;
         self.rejects += w * rejected;
@@ -78,11 +76,13 @@ impl History {
             self.cpu += w * (cpu as f64 - self.cpu) / self.trials;
         }
         if net > 0. {
+            self.failed = 0;
             self.misses = 0.;
             self.partial = 0.;
             self.partial_rejects = 0.;
             self.loss = 0.;
         } else {
+            self.failed += 1;
             self.misses += w;
             self.partial += w * hit;
             self.partial_rejects += w * rejected;
@@ -100,7 +100,7 @@ impl History {
             return None;
         }
         self.credit += ((gain - cost) / cost).min(1.);
-        // k consecutive failed retries have consumed k² credits.
+        // k consecutive failed purchases have consumed k² credits.
         if self.credit < 2. * self.failed as f64 + 1. {
             return Some(false);
         }
@@ -180,13 +180,13 @@ mod tests {
         assert_eq!(s.get(0).p(), 0.25);
         assert_eq!(s.get(0).cpu, 2300.);
         b.retry = true;
-        for k in 0..10 {
+        for k in 1..=10 {
             for _ in 0..2*k { assert!(!s.decline(b)); }
             assert!(s.decline(b));
             let pending = s.0.load_full().unwrap();
             for _ in 0..127 { assert!(!s.decline(b)); }
             assert!(Arc::ptr_eq(&pending, &s.0.load_full().unwrap()));
-            let hit = f64::from(k == 9);
+            let hit = f64::from(k == 10);
             s.observe(b, hit, hit, 1000);
         }
         assert_eq!(s.get(0).p(), 0.75);
@@ -235,13 +235,13 @@ mod tests {
     fn outstanding_buys_and_completed_misses_draw_on_one_saving() {
         let s = Learn::default();
         let b = purchase();
-        for _ in 0..3 { assert!(s.reserve(b)); }
+        assert!(s.reserve(b));
         assert!(!s.reserve(b));
         assert!(!s.decline(b));
         s.withdraw(b);
         assert!(s.reserve(b));
         s.observe(b, 0., 0., 25);
-        assert!(!s.reserve(b));
+        assert!(!s.reserve(Purchase { gain: 1e9, ..b }));
         assert!(s.reserve(Purchase { version: 1, ..b }));
     }
 
