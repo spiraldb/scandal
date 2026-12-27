@@ -558,6 +558,7 @@ async fn shares_match_source() -> Result<()> {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        assert_eq!(table.plan.rows(), 9000);
         shares::check(
             || Arc::clone(&table.plan),
             &files,
@@ -568,16 +569,187 @@ async fn shares_match_source() -> Result<()> {
                 .enumerate()
                 .filter(|(_, k)| **k % modulus != 0)
                 .map(|(i, &k)| {
-                    let at = (i / 3000) as u64 * scandal_next::plan::Directory::STRIDE
-                        + (i % 3000) as u64;
                     (
-                        at,
+                        i as u64,
                         vec![
                             k.into(),
                             (k + 7).into(),
                             (i >= 3000).then_some(k * 3).into(),
                         ],
                     )
+                }),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn count_extent_and_absent_physical_rows() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("counts.lance");
+    let keys: Vec<i64> = (0..90).map(|i| i + 1).collect();
+    let with_deletes = write(&root, &keys, 30, 3).await?;
+    assert_eq!(with_deletes.fragments.len(), 3);
+    let expected_live: Vec<i64> = keys.iter().copied().filter(|x| x % 3 != 0).collect();
+
+    let session = new_scan_session();
+    let read_files = |paths: &[String]| {
+        paths
+            .iter()
+            .map(|p| fs::read(root.join(p)))
+            .collect::<std::io::Result<Vec<_>>>()
+    };
+
+    // Without deletes: exact extent and COUNT(*) read zero files (no fragment footers).
+    let mut no_deletes = with_deletes.clone();
+    for f in Arc::make_mut(&mut no_deletes.fragments) {
+        f.deletion_file = None;
+    }
+    let (table, paths) = listing(&root, &no_deletes, &session)?;
+    assert_eq!(table.plan.rows(), keys.len() as u64);
+    let files = read_files(&paths)?;
+    let (states, reads) = image::reduce(
+        Arc::clone(&table.plan),
+        &session,
+        &files,
+        |i| paths[i].as_bytes().to_vec(),
+        vec![AggRequest::row_count()],
+        None,
+    );
+    assert_eq!(states, vec![(keys.len() as u64).into()]);
+    assert!(reads.iter().all(|&n| n == 0), "{reads:?}");
+    let projected = scan(&root, &no_deletes, &[], None)?;
+    assert_eq!(projected.count, keys.len());
+    assert!(projected.reads.is_empty());
+
+    // With deletes across three fragments: exact extent, zero fragment footer reads,
+    // and one deletion-file read per fragment with partial deletes.
+    let (table, paths) = listing(&root, &with_deletes, &session)?;
+    assert_eq!(table.plan.rows(), keys.len() as u64);
+    let files = read_files(&paths)?;
+    let (states, reads) = image::reduce(
+        Arc::clone(&table.plan),
+        &session,
+        &files,
+        |i| paths[i].as_bytes().to_vec(),
+        vec![AggRequest::row_count()],
+        None,
+    );
+    assert_eq!(states, vec![(expected_live.len() as u64).into()]);
+    for (path, &count) in paths.iter().zip(&reads) {
+        if path.starts_with("data/") {
+            assert_eq!(count, 0, "unexpected footer read on {path}");
+        } else {
+            assert_eq!(count, 1, "expected single delete read on {path}");
+        }
+    }
+
+    // When num_deleted_rows equals physical_rows on a fragment, even its deletion file is skipped.
+    let mut all_deleted_first = with_deletes.clone();
+    Arc::make_mut(&mut all_deleted_first.fragments)[0]
+        .deletion_file
+        .as_mut()
+        .unwrap()
+        .num_deleted_rows = Some(30);
+    let first_del = relative_deletion_file_path(
+        all_deleted_first.fragments[0].id,
+        all_deleted_first.fragments[0]
+            .deletion_file
+            .as_ref()
+            .unwrap(),
+    );
+    let (table, paths) = listing(&root, &all_deleted_first, &session)?;
+    let files = read_files(&paths)?;
+    let (states, reads) = image::reduce(
+        Arc::clone(&table.plan),
+        &session,
+        &files,
+        |i| paths[i].as_bytes().to_vec(),
+        vec![AggRequest::row_count()],
+        None,
+    );
+    let remaining_live = keys[30..].iter().filter(|&&x| x % 3 != 0).count() as u64;
+    assert_eq!(states, vec![remaining_live.into()]);
+    for (path, &count) in paths.iter().zip(&reads) {
+        if path.starts_with("data/") || path == &first_del {
+            assert_eq!(count, 0, "unexpected read on {path}");
+        } else {
+            assert_eq!(count, 1, "expected single delete read on {path}");
+        }
+    }
+
+    // Absent physical_rows (None or Some(0)) falls back to the 2^40 lazy directory stride,
+    // reads a footer for each fragment missing its count, and still returns exact rows and positions.
+    let [key, other, derived] = std::array::from_fn(|i| with_deletes.schema.fields[i].id);
+    for absent in [None, Some(0)] {
+        let mut legacy = with_deletes.clone();
+        Arc::make_mut(&mut legacy.fragments)[1].physical_rows = absent;
+        let (table, paths) = listing(&root, &legacy, &session)?;
+        assert_eq!(table.plan.rows(), 3 * scandal_next::plan::Directory::STRIDE);
+        let files = read_files(&paths)?;
+        let (states, reads) = image::reduce(
+            Arc::clone(&table.plan),
+            &session,
+            &files,
+            |i| paths[i].as_bytes().to_vec(),
+            vec![AggRequest::row_count()],
+            None,
+        );
+        assert_eq!(states, vec![(expected_live.len() as u64).into()]);
+        let probed = format!("data/{}", legacy.fragments[1].files[0].path);
+        for (path, &count) in paths.iter().zip(&reads) {
+            if path == &probed || path.starts_with("_deletions/") {
+                assert_eq!(count, 1, "expected one read on {path}");
+            } else {
+                assert_eq!(count, 0, "unexpected read on {path}");
+            }
+        }
+        let full = scan(&root, &legacy, &[key, other, derived], None)?;
+        assert_eq!(full.count, expected_live.len());
+        assert_eq!(
+            full.columns[0],
+            expected_live.iter().copied().map(Some).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            full.columns[1],
+            expected_live
+                .iter()
+                .map(|&x| Some(x + 7))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            full.columns[2],
+            expected_live
+                .iter()
+                .map(|&x| Some(x * 3))
+                .collect::<Vec<_>>()
+        );
+        let share_files = paths
+            .iter()
+            .zip(&files)
+            .map(|(path, bytes)| {
+                (
+                    scandal_next::plan::Object {
+                        name: path.clone().into_bytes(),
+                        revision: vec![],
+                    },
+                    bytes.as_slice(),
+                )
+            })
+            .collect::<Vec<_>>();
+        shares::check(
+            || Arc::clone(&table.plan),
+            &share_files,
+            &session,
+            "key_id",
+            &[0, 1, 2],
+            keys.iter()
+                .enumerate()
+                .filter(|(_, k)| **k % 3 != 0)
+                .map(|(i, &k)| {
+                    let at =
+                        (i / 30) as u64 * scandal_next::plan::Directory::STRIDE + (i % 30) as u64;
+                    (at, vec![k.into(), (k + 7).into(), (k * 3).into()])
                 }),
         );
     }
