@@ -323,15 +323,27 @@ impl Drop for Partition {
         let is_last = host.partitions.fetch_sub(1, SeqCst) == 1;
         if std::thread::panicking() {
             host.abort(DataFusionError::Execution("another partition panicked".into()));
-        } else if is_last && host.delivered.load(SeqCst) && host.after.peek().is_none() {
+            return;
+        }
+        if !is_last {
+            return;
+        }
+        // Another partition can join while we wait for a submission.
+        // Detach only the abandoned tasks and abort them after unlocking.
+        let (abandoned, reset) = {
+            let mut tasks = host.readers.tasks.lock();
+            let reset = host.delivered.load(SeqCst) && host.after.peek().is_none();
+            if host.partitions.load(SeqCst) != 0 {
+                return;
+            }
+            (std::mem::take(&mut *tasks), reset)
+        };
+        if reset {
             host.abort(DataFusionError::Execution(
                 "every partition of this execution stopped before its end, and reset_state is needed for another".into(),
             ));
         }
-        // Dropped reader tokens can be issued again when a partition joins.
-        if is_last {
-            host.readers.tasks.lock().abort_all()
-        }
+        drop(abandoned);
     }
 }
 
@@ -444,4 +456,27 @@ async fn ready_batches_share_one_poll_budget() {
         }
     }
     panic!("a single poll exhausted its budget without yielding");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_departing_partition_cannot_abort_a_late_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = directory(&dir, 2).await;
+    let first = host.partition();
+    let (send, wait) = tokio::sync::oneshot::channel::<()>();
+    let _late = std::thread::scope(|s| {
+        // Pause cleanup between the last departure and reader cancellation.
+        let mut tasks = host.readers.tasks.lock();
+        s.spawn(move || drop(first));
+        while host.partitions.load(SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+        let late = host.partition();
+        tasks.spawn(async move { let _ = wait.await; });
+        late
+    });
+    let mut tasks = std::mem::take(&mut *host.readers.tasks.lock());
+    drop(send);
+    tasks.join_next().await.unwrap().unwrap();
 }
