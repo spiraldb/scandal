@@ -239,3 +239,43 @@ fn one_scan_reuses_key_pages_and_only_requests_surviving_payload() {
     assert_eq!(rows, [vec![Some(1), Some(40)]]);
     assert_eq!(reads, [0, 2, 4, 6, 106]);
 }
+
+#[test]
+fn concurrent_seats_merge_once_after_the_last_stretch() {
+    let value = |i: i64| (i * 997) % 1024;
+    let groups: Vec<_> = (0..32).map(|i| table(vec![
+        ColumnPlan::resident(PrimitiveArray::from_iter((32*i..32*i+32).map(value)).into_array()),
+    ])).collect();
+    let dtype = groups[0].dtype().clone();
+    let plan = Arc::new(Plan::concat(dtype.clone(), groups).unwrap());
+    let query = Query {
+        rows: None, filter: None, ordered: false,
+        wanted: Wanted::TopN(TopN {
+            keys: vec![OrderKey { expr: col("a").bind(&dtype).unwrap(), descending: false, nulls_first: false }],
+            limit: 10, offset: 0, complete: true, float_order: FloatOrder::TotalOrder,
+        }),
+        emit: Path::project(&dtype, vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let scan = scan::Scan::open(plan, query, Config {
+        workers: 8, ..Config::new(scandal::session::new_scan_session())
+    }).unwrap();
+    let start = std::sync::Barrier::new(8);
+    let mut positions = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+            let mut worker = scan.worker();
+            let mut positions = vec![];
+            start.wait();
+            loop {
+                match worker.step(|| 0).unwrap() {
+                    Progress::Done => return positions,
+                    Progress::Output(batch) => positions.extend(batch.positions()),
+                    Progress::Idle => std::thread::yield_now(),
+                    _ => {}
+                }
+            }
+        })).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect::<Vec<_>>()
+    });
+    positions.sort_unstable();
+    assert_eq!(positions, (0..1024).filter(|&i| value(i as i64) < 10).collect::<Vec<_>>());
+}

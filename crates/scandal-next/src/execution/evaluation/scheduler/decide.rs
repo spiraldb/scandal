@@ -91,8 +91,8 @@ impl File {
             let columns = &program.query.conditions.get(id).input.columns;
             return self.require(d, push, fields, i, Goal::Test(id), columns, &needed);
         }
-        if d.top.is_some() {
-            if state.0.is_empty() || program.query.top.as_ref().unwrap().k() == 0 {
+        if program.query.top.is_some() {
+            if state.0.is_empty() {
                 drop(state);
                 self.send(push, Goal::Rank, i..i + 1);
                 return Ok(());

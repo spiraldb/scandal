@@ -1,9 +1,13 @@
 //! A seat and the inclusive predicate sent to the lattice use the same
 //! lexicographic order. A predicate always sees one complete tuple.
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use arc_swap::ArcSwapOption;
-use vortex_row::{RowEncoder, RowSortField};
+use rustc_hash::FxHashMap;
+use scandal::kernel::RowSet;
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_float_ptype};
+use vortex_array::arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt};
 use vortex_array::arrays::listview::{ListViewArrayExt, ListViewArraySlotsExt};
 use vortex_array::dtype::DType;
 use vortex_array::expr::BoundExpression;
@@ -13,6 +17,7 @@ use vortex_error::{VortexResult, vortex_ensure};
 use vortex_expr::{and, col, compare_with_mode, is_not_null, lit, or};
 use vortex_functions::dynamic_expression::{DynamicExpressionSource, input_field_name};
 use vortex_functions::expr::{bound_dynamic_expression, is_null};
+use vortex_row::{RowEncoder, RowSortField};
 
 use crate::condition::Advice;
 use crate::plan::FloatOrder;
@@ -28,12 +33,13 @@ struct Cut {
 #[derive(Debug)]
 pub(crate) struct Order {
     pub request: TopN,
-    pub spec: RowEncoder,
+    spec: RowEncoder,
+    prune: bool,
     bound: ArcSwapOption<Cut>,
 }
 
 impl Order {
-    pub fn bind(request: TopN, root: &DType) -> VortexResult<(Arc<Self>, Advice)> {
+    pub fn bind(request: TopN, root: &DType, prune: bool) -> VortexResult<(Arc<Self>, Advice)> {
         vortex_ensure!(!request.keys.is_empty(), "Top-N needs a leading order key");
         vortex_ensure!(matches!(request.float_order, FloatOrder::TotalOrder
             | FloatOrder::ZerosEqual | FloatOrder::Canonical), "unordered float comparison");
@@ -45,7 +51,7 @@ impl Order {
                 "unsupported order key {ty}");
         }
         let spec = RowEncoder::new(request.keys.iter().map(|k| RowSortField::new(k.descending, k.nulls_first)));
-        let result = Arc::new(Self { request, spec, bound: Default::default() });
+        let result = Arc::new(Self { request, spec, prune, bound: Default::default() });
         let expr = bound_dynamic_expression(result.clone(),
             result.request.keys.iter().map(|k| k.expr.clone()));
         Ok((result, Advice::new(expr)?))
@@ -56,7 +62,8 @@ impl Order {
         else { self.request.offset.saturating_add(self.request.limit) }
     }
 
-    pub fn publish(&self, key: &[u8], values: &[Scalar]) {
+    fn publish(&self, key: &[u8], values: &[Scalar]) {
+        if !self.prune { return }
         let mut old = self.bound.load();
         loop {
             if old.as_ref().is_some_and(|c| c.key.as_slice() <= key) { return }
@@ -105,12 +112,6 @@ impl DynamicExpressionSource for Order {
         tail.unwrap().bind(scope)
     }
 }
-
-use std::collections::{BTreeMap, BTreeSet};
-use rustc_hash::FxHashMap;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_float_ptype};
-use vortex_array::arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt};
-use scandal::kernel::RowSet;
 
 // The encoder uses total-order bits. Fold just the equivalence classes
 // specified by the caller before encoding. Keep the original output arrays.
