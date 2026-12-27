@@ -4,11 +4,11 @@ use super::*;
 use crate::decode::{backing::{self, Backing}, lists};
 use scandal_next_core::work::Charge;
 use std::sync::atomic::AtomicUsize;
-use vortex_array::{ArrayRef, IntoArray, builtins::ArrayBuiltins, arrays::{ChunkedArray, PrimitiveArray, StructArray, VarBinViewArray}, builders::{ArrayBuilder, VarBinViewBuilder}, validity::Validity};
+use vortex_array::{ArrayRef, IntoArray, match_each_native_ptype, builtins::ArrayBuiltins, arrays::{ChunkedArray, Primitive, PrimitiveArray, StructArray, VarBinViewArray}, builders::{ArrayBuilder, VarBinViewBuilder}, validity::Validity};
 
 type Value = (ArrayRef, Arc<Vec<Backing>>);
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct Column {
     parts: Vec<Value>,
     sources: Vec<u32>,
@@ -95,7 +95,12 @@ impl Batch {
         for (&i, col) in g.columns.iter().zip(&self.columns) {
             let dtype = schema.field_by_index(i).unwrap();
             names.push(schema.names()[i].clone());
-            let Column { parts, mut indices, mut sources } = col.lock().clone();
+            // The last subscriber owns this column. Borrow the block
+            // owners once and leave them intact for a possible retry.
+            let column = std::mem::take(&mut *col.lock());
+            let parts = &column.parts;
+            let mut indices = column.indices.clone();
+            let mut sources = column.sources.clone();
             let array = if parts.is_empty() {
                 lists::empty(&dtype)
             } else {
@@ -112,16 +117,12 @@ impl Batch {
                     indices.truncate(out);
                     sources.truncate(out);
                 }
-                let parts = parts.into_iter().map(|(a, b)| {
-                    inputs.extend(b.iter().cloned());
-                    a
-                }).collect::<Vec<_>>();
                 // The destination already knows its source and lane. A
                 // chunked take would sort them back into source order.
                 if matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
                     let mut out = VarBinViewBuilder::with_capacity_in(
                         dtype.clone(), indices.len(), ctx.allocator().clone());
-                    let values = parts.into_iter().map(|p| p.execute::<VarBinViewArray>(&mut ctx))
+                    let values = parts.iter().map(|p| p.0.clone().execute::<VarBinViewArray>(&mut ctx))
                         .collect::<VortexResult<Vec<_>>>()?;
                     let views = values.iter().map(|a| a.resolved_views()).collect::<Vec<_>>();
                     for (source, lane) in sources.into_iter().zip(indices) {
@@ -133,7 +134,19 @@ impl Batch {
                         }
                     }
                     out.finish_into_varbinview().into_array()
+                } else if let DType::Primitive(ptype, vortex_array::dtype::Nullability::NonNullable) = dtype {
+                    match_each_native_ptype!(ptype, |T| {
+                        let owners = parts.iter().map(|p| p.0.as_opt::<Primitive>().unwrap()).collect::<Vec<_>>();
+                        let slices = owners.iter().map(|a| a.as_slice::<T>())
+                            .collect::<Vec<_>>();
+                        PrimitiveArray::from_iter(sources.into_iter().zip(indices)
+                            .map(|(s, i)| slices[s as usize][i as usize])).into_array()
+                    })
                 } else {
+                    let parts = parts.iter().map(|(a, b)| {
+                        inputs.extend(b.iter().cloned());
+                        a.clone()
+                    }).collect::<Vec<_>>();
                     let taken = if parts.len() == 1 {
                         parts[0].clone().take(PrimitiveArray::from_iter(indices).into_array())?
                     } else if dtype.is_primitive() || dtype.is_boolean() || dtype.is_decimal() {
@@ -155,6 +168,7 @@ impl Batch {
                     block::compact(taken, &mut ctx)?
                 }
             };
+            *col.lock() = column;
             arrays.push(array);
         }
         let array = StructArray::try_new(
