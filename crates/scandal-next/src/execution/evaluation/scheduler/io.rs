@@ -253,6 +253,19 @@ impl Scheduler {
         if count == 0 || self.blocked.load(Acquire) || self.scan.ended() {
             return 0;
         }
+        // With an exact selection and no remaining way to drop rows,
+        // every queued read is demand. Waiting for samples before filling
+        // the link costs an extra round trip even for a single request.
+        if self.program.query.rows.is_some()
+            && self.program.query.conditions.is_empty()
+            && !self.speculative
+        {
+            let flying = self.link.flying();
+            if flying != 0 && self.records.flying.load(Relaxed) >= self.memory.available() {
+                return 0;
+            }
+            return count.min(self.reads.saturating_sub(flying));
+        }
         count.min(self.need())
     }
 
@@ -341,6 +354,13 @@ impl Scheduler {
             }
         }
         let size = seed.span.len as usize;
+        // Keep room to decode what is flying. Never split a declared input.
+        let cap = if scatter {
+            let spare = room.saturating_sub(self.records.flying.load(Relaxed));
+            (spare / 2).max(size).min(u32::MAX as usize) as u64
+        } else {
+            u32::MAX as u64
+        };
         let Some(mut credit) = self.memory.take(size, required, &self.wake, || {
             self.blocked.store(true, Release)
         }) else {
@@ -378,7 +398,7 @@ impl Scheduler {
             let useful = next.get().iter().any(|p| p.strong_count() != 0);
             if useful
                 && (next.key().source != seed.source
-                    || to - run.start > u32::MAX as u64
+                    || to - run.start > cap
                     || from.saturating_sub(run.end) > if scatter { gap } else { gap.min(span.len.into()) }
                     || !credit.extend(to.saturating_sub(run.end) as usize))
             {

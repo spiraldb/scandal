@@ -1,6 +1,6 @@
 //! Until a slot is required, the coarse spans are a price, not a subscription.
 use super::*;
-use crate::plan::Cell;
+use crate::plan::{Cell, Need};
 
 pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) plan: Arc<ColumnPlan>,
@@ -81,6 +81,32 @@ impl Inputs {
             book.record_width(col, fine.rows().div_ceil(pages.max(1) as u64));
             Arc::new(book)
         });
+        // If every hole in a fixed-width page costs less than a request,
+        // use the original leaf with the same selection. Otherwise we
+        // would create a slot per row only to join their spans again.
+        if d.program.query.rows.is_some() && pages as u64 == stream.rows()
+            && let Shape::Leaf(leaf) = stream.shape()
+            && let [Need::Bytes(span)] = leaf.inputs()
+            && let Some(stride) = stream.dtype().element_size()
+            && (stride as u64).checked_mul(stream.rows()) == Some(u64::from(span.len))
+            // A whole input and its output must fit beside a window.
+            // Other flights may temporarily hold the available bytes.
+            && span.len as usize + rows.len() as usize * stride <= d.memory.capacity() / 2
+        {
+            let mut end = self.base;
+            let mut gap = 0;
+            rows.visit_runs(|run| {
+                gap = gap.max(run.start.saturating_sub(end));
+                end = run.end;
+            });
+            gap = gap.max((self.base + stream.rows()).saturating_sub(end));
+            if gap * stride as u64 <= d.link.scatter_gap(d.reads) {
+                let local = rows.shifted_back(self.base);
+                *self = Self::new(self.plan.clone(), self.base, &local, at.scope)?;
+                self.finer = None;
+                return Ok(());
+            }
+        }
         let fine = match mask {
             Some(valid) => Arc::new(ColumnPlan::nullable(fine, valid.clone())?),
             None => fine,
