@@ -556,7 +556,7 @@ fn one_data_page_is_the_decoded_shape_of_the_chunk() {
 mod shares;
 
 #[test]
-fn shares_match_the_first_engine() {
+fn shares_match_source() {
     let session = scandal::session::new_scan_session();
     let batch = RecordBatch::try_from_iter([
         ("k", Arc::new(Int64Array::from_iter_values((0..9000).map(|x| x * 7919 % 9001))) as ArrayRef),
@@ -570,6 +570,7 @@ fn shares_match_the_first_engine() {
         writer.write(&batch).unwrap();
         let file = Bytes::from(writer.into_inner().unwrap());
         let plan = common::load(&mut Rng(0), open, &file, &session).unwrap();
-        shares::check(|| Arc::clone(&plan), &shares::file(&file), &session, "k", &[0, 1, 2]);
+        shares::check(|| Arc::clone(&plan), &shares::file(&file), &session, "k", &[0, 1, 2],
+        shares::triples());
     }
 }

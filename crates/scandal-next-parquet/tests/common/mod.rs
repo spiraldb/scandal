@@ -234,7 +234,7 @@ pub fn run(
     let query = Query { rows: None, filter: filter.map(|filter| filter.bind(plan.dtype())).transpose()?, emit: scandal_next::fields::Path::project(plan.dtype(), projection)?, ordered: true, wanted };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
     let objects = (0..files.len()).map(|i| Object { name: i.to_le_bytes().to_vec(), revision: vec![] }).collect();
-    let scan = Scan::open(plan, query, Config { memory: 1 << 24, lookahead, objects, ..Config::new(session.clone()) })?;
+    let scan = Scan::open(plan, query, Config { memory: 1 << 24, lookahead, objects, engine: scandal_next::scan::Engine::Cursor, ..Config::new(session.clone()) })?;
     let batches = drive(observe, rng, &scan, files)?;
     Ok((batches, scan.stats()))
 }

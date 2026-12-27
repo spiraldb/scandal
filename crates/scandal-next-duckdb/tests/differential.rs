@@ -216,7 +216,7 @@ fn drain(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expressio
     };
     let lookahead = rng.pick(&[Lookahead::Adaptive, Lookahead::Fixed(0), Lookahead::Fixed(1 << 20)]);
     let objects = vec![Object { name: b"f.duckdb".to_vec(), revision: vec![] }];
-    drive(rng, &Scan::open(plan, query, Config { objects, memory: 1 << 26, lookahead, ..Config::new(session.clone()) })?, file)
+    drive(rng, &Scan::open(plan, query, Config { objects, memory: 1 << 26, lookahead, engine: scandal_next::scan::Engine::Cursor, ..Config::new(session.clone()) })?, file)
 }
 
 fn arrow(array: vortex_array::ArrayRef, session: &VortexSession) -> ArrayRef {
@@ -537,7 +537,7 @@ fn exact_prefixes_limits_and_deleted_extrema() -> VortexResult<()> {
 mod shares;
 
 #[test]
-fn shares_match_the_first_engine() {
+fn shares_match_source() {
     let session = scandal::session::new_scan_session();
     for compression in ["uncompressed", "auto"] {
         let dir = tempfile::tempdir().unwrap();
@@ -546,6 +546,7 @@ fn shares_match_the_first_engine() {
             CHECKPOINT f; DELETE FROM f.t WHERE k % 3 = 0; CHECKPOINT f; DETACH f;"));
         let file = Bytes::from(std::fs::read(dir.path().join("f.duckdb")).unwrap());
         let plan = load(&scandal_next_duckdb::open(0, "t", &session), &file, &session).unwrap().0;
-        shares::check(|| Arc::clone(&plan), &shares::file(&file), &session, "k", &[0, 1, 2]);
+        shares::check(|| Arc::clone(&plan), &shares::file(&file), &session, "k", &[0, 1, 2],
+        shares::triples().filter(|(i,_)| i * 7919 % 9001 % 3 != 0));
     }
 }

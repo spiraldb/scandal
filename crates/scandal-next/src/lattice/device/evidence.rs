@@ -157,6 +157,10 @@ impl File {
         let test = d.lattice.query.conditions.get(id);
         let [col] = test.input.columns[..] else { return Ok(false) };
         let Some(path) = test.decided_by().filter(|_|!test.is_advice()) else { return Ok(false) };
+        // A single physical input can be a validity stream or the only
+        // child of a struct. Neither dictionary describes the parent.
+        let field = &d.lattice.query.columns[col];
+        if field.dtype.is_struct() || path!=&field.path { return Ok(false) }
         let goal = Goal::Test(id);
         let generation = test.generation();
         let rate = d.lattice.rates.load().return_on(goal,generation,path,Kind::Dictionary);

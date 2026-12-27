@@ -286,7 +286,7 @@ fn nested_multiple_blocks() {
 mod shares;
 
 #[test]
-fn shares_match_the_first_engine() {
+fn shares_match_source() {
     let session = scandal::session::new_scan_session();
     let batch = RecordBatch::try_from_iter([
         ("k", Arc::new(Int64Array::from_iter_values((0..9000).map(|x| x * 7919 % 9001))) as ArrayRef),
@@ -296,6 +296,7 @@ fn shares_match_the_first_engine() {
     for version in [ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2] {
         let file = write(&batch, &Options { version, rows: 1000, page: 16384, settings: Default::default() });
         let plan = common::load(&mut Rng(0), open, &file, &session).unwrap();
-        shares::check(|| Arc::clone(&plan), &shares::file(&file), &session, "k", &[0, 1, 2]);
+        shares::check(|| Arc::clone(&plan), &shares::file(&file), &session, "k", &[0, 1, 2],
+        shares::triples());
     }
 }

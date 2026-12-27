@@ -1,4 +1,4 @@
-//! Check each reader on the cursor with one and more workers, against the first engine.
+//! Check each reader on the cursor with one and more workers.
 
 #[path = "../../../scandal-next/tests/support/image.rs"]
 pub(super) mod image;
@@ -7,18 +7,17 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use scandal::plan::FieldOrdinal;
-use scandal::kernel::RowSet;
 use scandal_next::fields::Path;
-use scandal_next::plan::{Directory, Plan, Shape, ColumnPlan, Need};
+use scandal_next::plan::{Directory, Plan};
 use scandal_next::counters;
-use scandal_next::scan::{Query, Scan, Wanted};
+use scandal_next::scan::{Query, Wanted};
 use vortex_array::ArrayRef;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_expr::Expression;
 use vortex_session::VortexSession;
 
-use crate::common::{Open, Rng, resolve, run};
+use crate::common::{Open, Rng, resolve};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counts { pub reads: u64, pub bytes: u64, pub decodes: u64 }
@@ -27,65 +26,6 @@ impl std::ops::AddAssign for Counts {
     fn add_assign(&mut self, other: Self) {
         (self.reads, self.bytes, self.decodes) = (self.reads + other.reads, self.bytes + other.bytes, self.decodes + other.decodes);
     }
-}
-
-#[derive(Debug, Default)]
-pub struct Present {
-    reads: u64,
-    bytes: u64,
-    recipes: Option<u64>,
-    extra_reads: usize,
-    extra_bytes: usize,
-}
-
-/// Compare the same directory and query, including the cost of the footer.
-pub fn compare(
-    total: &mut Present, seed: u64, rng: &mut Rng, open: Open, file: &Bytes,
-    filter: Option<&Expression>, projection: &[usize], session: &VortexSession,
-) -> VortexResult<(Vec<ArrayRef>,Vec<ArrayRef>,Counts)> {
-    compare_reads(total,seed,rng,open,file,filter,projection,session,|_,_| {})
-}
-
-pub fn compare_reads(
-    total: &mut Present, seed: u64, rng: &mut Rng, open: Open, file: &Bytes,
-    filter: Option<&Expression>, projection: &[usize], session: &VortexSession,
-    observe: impl FnOnce(&[std::ops::Range<u64>], &[std::ops::Range<u64>]),
-) -> VortexResult<(Vec<ArrayRef>,Vec<ArrayRef>,Counts)> {
-    let dtype = resolve(&open(0,file.len() as u64,session),file,rng,session)?.dtype().clone();
-    let plan = Arc::new(Directory::plan(dtype,vec![open(0,file.len() as u64,session)]));
-    let mut reads = vec![];
-    let columns = projection.iter().map(|&i| FieldOrdinal(i).into()).collect();
-    Scan::take_recipe_calls();
-    let (baseline,stats) = run(|s| reads.push(s.offset..s.offset + u64::from(s.len)),rng,plan,
-        std::slice::from_ref(file),filter,columns,Wanted::All,session)?;
-    if let Some(n) = Scan::take_recipe_calls() {
-        assert!(n >= stats.leaves_opened);
-        *total.recipes.get_or_insert(0) += n;
-    }
-    total.reads += stats.reads;
-    total.bytes += stats.bytes_read;
-    let mut fetched = vec![];
-    let (batches,counts) = measured(&mut fetched,None,rng,open,file,filter,projection,session)?;
-    observe(&reads,&fetched);
-    if counts.reads > stats.reads || counts.bytes > stats.bytes_read {
-        total.extra_reads += usize::from(counts.reads > stats.reads);
-        total.extra_bytes += usize::from(counts.bytes > stats.bytes_read);
-        let added = RowSet::from_ranges(fetched).difference(&RowSet::from_ranges(reads));
-        if !added.is_empty() {
-            let file_plan = resolve(&open(0,file.len() as u64,session),file,&mut Rng(1),session)?;
-            if matches!(file_plan.shape(), Shape::Struct { .. }) {
-                for i in 0..file_plan.dtype().as_struct_fields().nfields() {
-                    let mut ranges = vec![];
-                    leaves(file_plan.field(i)?.as_ref(),&mut ranges)?;
-                    let set = RowSet::from_ranges(ranges);
-                    println!("field {i} {:?} added {}",set.bounds(),added.intersect(&set).len());
-                }
-            }
-        }
-        println!("extra {seed} {projection:?} {}/{} -> {}/{} outside {} {:?} {:?}",
-            stats.reads,stats.bytes_read,counts.reads,counts.bytes,added.len(),added.bounds(),filter.map(ToString::to_string));
-    }
-    Ok((baseline.into_iter().map(|b| b.array).collect(),batches,counts))
 }
 
 /// The batches in the order of their rows, and what the run did. Reads land one at a time, in an
@@ -105,7 +45,7 @@ pub fn ordered(
     measured(&mut vec![],Some(at_once),rng,open,file,filter,projection,session)
 }
 
-fn measured(
+pub fn measured(
     fetched: &mut Vec<std::ops::Range<u64>>, at_once: Option<bool>,
     rng: &mut Rng, open: Open, file: &Bytes, filter: Option<&Expression>, projection: &[usize], session: &VortexSession,
 ) -> VortexResult<(Vec<ArrayRef>, Counts)> {
@@ -167,16 +107,4 @@ fn run_plan(rng: &mut Rng, plan: Arc<Plan>, file: &Bytes, filter: Option<&Expres
     }
     let (batches, counts, ..) = first.unwrap();
     Ok((batches, counts))
-}
-
-fn leaves(plan: &ColumnPlan, ranges: &mut Vec<std::ops::Range<u64>>) -> VortexResult<()> {
-    match plan.shape() {
-        Shape::Concat { row_ends,.. } => for i in 0..row_ends.len() { leaves(plan.get(i)?.as_ref(),ranges)?; },
-        Shape::Leaf(l) => for need in l.inputs() {
-            if let Need::Bytes(b) = need { ranges.push(b.offset..b.offset+u64::from(b.len)); }
-        },
-        Shape::Dict { codes,values } => { leaves(codes,ranges)?; leaves(values,ranges)?; }
-        _ => {}
-    }
-    Ok(())
 }

@@ -237,6 +237,63 @@ mod models {
         });
     }
 
+    // The last subscription of a turn makes a queued read urgent. A
+    // concurrent pull either sees it under history or registers refusal
+    // before the single end-of-turn promotion crosses the same lock.
+    #[test]
+    fn loom_subscription_before_retry() {
+        check(|| {
+            let history = Arc::new(loom::sync::Mutex::new(()));
+            let urgent = Arc::new(AtomicUsize::new(0));
+            let blocked = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let bell = calls.clone();
+            let ask = Arc::new(Ask::new(move || { bell.fetch_add(1,Relaxed); }));
+            let pull = {
+                let (h,u,b,a) = (history.clone(),urgent.clone(),blocked.clone(),ask.clone());
+                thread::spawn(move || {
+                    {
+                        let _lock = h.lock().unwrap();
+                        if u.load(Acquire)==1 { return true }
+                        b.store(1,std::sync::atomic::Ordering::Release);
+                    }
+                    a.arm(||1-b.load(Acquire))>0
+                })
+            };
+            urgent.store(1,std::sync::atomic::Ordering::Release);
+            drop(history.lock().unwrap());
+            if blocked.swap(0,AcqRel)==1 { ask.changed(||1-blocked.load(Acquire)) }
+            assert!(pull.join().unwrap() || calls.load(Acquire)>0);
+        });
+    }
+
+    // A poll already armed its seat. While checking admission it hides
+    // the only gate from the retiring worker. Neither may assume the
+    // other will drive the scan again after this turn.
+    #[test]
+    fn loom_retire_during_admission() {
+        check(|| {
+            let gate = Arc::new(loom::sync::Mutex::new(true));
+            let eligible = Arc::new(loom::sync::Mutex::new(false));
+            let rung = Arc::new(AtomicUsize::new(0));
+            let retire = {
+                let (g,e,r) = (gate.clone(),eligible.clone(),rung.clone());
+                thread::spawn(move || {
+                    *e.lock().unwrap() = true;
+                    if *g.lock().unwrap() { r.fetch_add(1,Relaxed); }
+                })
+            };
+            *gate.lock().unwrap() = false;
+            let took = *eligible.lock().unwrap();
+            if !took {
+                *gate.lock().unwrap() = true;
+                if *eligible.lock().unwrap() { rung.fetch_add(1,Relaxed); }
+            }
+            retire.join().unwrap();
+            assert!(took || rung.load(Acquire)>0);
+        });
+    }
+
     /// A previous count is stale. Between finding no read and going to sleep
     /// we must either see the new want or have a wake pending.
     #[test]
@@ -318,6 +375,33 @@ mod models {
                 assert!(heard.load(Acquire)>0);
             }
         });
+    }
+
+    // Delivery and admission can become possible without a FIFO push.
+    // A producer leaving after a nudge must either reach the armed
+    // peer or publish the change to its final check before sleeping.
+    #[test]
+    fn loom_nudge_without_a_run() {
+        for shared in [false,true] {
+            check(move || {
+                let bell = Arc::new(AtomicUsize::new(0));
+                let b = bell.clone();
+                let scan = Cursor::<_,_,Toy>::new(vec![(),()],move |_| { b.store(1,Relaxed); },(),0..1,1,0);
+                let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
+                let _parent = scan.pop().unwrap();
+                let ready = Arc::new(AtomicUsize::new(0));
+                let (producer,output) = (scan.clone(),ready.clone());
+                let t = thread::spawn(move || {
+                    output.store(1,std::sync::atomic::Ordering::Release);
+                    producer.nudge();
+                });
+                let sleep = ready.load(Acquire)==0
+                    && scan.run(1,|_,_,_,_| Ok(()),|_,_| {}).is_pending()
+                    && ready.load(Acquire)==0;
+                t.join().unwrap();
+                assert!(!sleep || bell.load(Acquire)==1);
+            });
+        }
     }
 
     #[test]

@@ -113,5 +113,6 @@ pub(super) fn select(column:&Column,span:&Range<u64>,rows:&RowSet,mut keep:impl 
     }
     if parts.len()==1 { return Ok(parts.pop().unwrap()) }
     device::records::add(&column.3,5,1);
-    Ok(ChunkedArray::try_new(parts,column.1.dtype().clone())?.into_array())
+    let dtype = parts.first().map_or(column.1.dtype(),|a|a.dtype()).clone();
+    Ok(ChunkedArray::try_new(parts,dtype)?.into_array())
 }

@@ -229,6 +229,9 @@ impl Device {
         let row_file = self.planning.load(Acquire);
         let lead = file.unwrap_or_default().saturating_sub(row_file);
         if start>=self.until.load(Acquire) || head && lead==0 { return true }
+        // A refund can lift a read refusal while the head still owes memory.
+        // Only grow its dependency chain until there is room for other work.
+        if self.memory.available()==0 { return false }
         // Without catalog evidence a heap still needs the descriptions
         // after a bound arrives. They occupy reader capacity, no row bets.
         if lead>0 && self.heap() && self.catalog.is_empty() {
@@ -307,6 +310,9 @@ impl Device {
             let Some((start,file,gate)) = self.front.pop() else { break };
             if self.admit(start,file) { gate.landed(); return true }
             self.front.push((start,file,gate));
+            // Retirement may have found the queue empty while this gate
+            // was in our hands. Publish before checking admission again.
+            if self.admit(start,file) { self.scan.nudge() }
         }
         false
     }
@@ -327,7 +333,10 @@ impl Device {
     fn enqueue(&self,start:u64,rows:RowSet,array:ArrayRef,inputs:&[Backing]) {
         let (_,credit) = memory::retain(self.memory.empty(),&array,inputs,&[]);
         let sequence = self.sequence.fetch_add(1,Relaxed);
-        self.output.push((Batch {start,rows,array,sequence},credit))
+        self.output.push((Batch {start,rows,array,sequence},credit));
+        // The producer can leave after this turn. A parked peer must be
+        // able to take the batch and return its memory grant.
+        self.scan.nudge()
     }
     fn resize_window(&self,lost:bool) {
         if !self.speculative { return }
@@ -377,7 +386,7 @@ impl Device {
             let Some(file) = self.active[g].load_full() else { return Ok(()) };
             let mut fields = vec![];
             file.run(self,goal,range,after,push,&expose,&mut fields,seat,now)?;
-            self.offer(file.offer(self,fields,after));
+            if !fields.is_empty() { self.offer(file.offer(self,fields,after)) }
             let took = now().saturating_sub(begin);
             if !matches!(goal,Goal::Visible(_) | Goal::Entries) {
                 self.spent[0].fetch_add(took,Relaxed);
@@ -390,6 +399,9 @@ impl Device {
         });
         if self.scan.failure().is_some() { return Ok(Progress::Done) }
         match result {
+            // A producer may have nudged us between the first output
+            // check and arming the bell. Recheck both queues after arming.
+            Poll::Pending if !self.output.is_empty() => Ok(Progress::Continue),
             Poll::Pending if self.schedule(true,None) => {
                 *last = Some(Role::Frontier);
                 Ok(Progress::Continue)

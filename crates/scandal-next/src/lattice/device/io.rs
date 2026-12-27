@@ -22,8 +22,6 @@ type Piece = Weak<Slot<Bytes,Resume<Op>>>;
 pub(super) fn fetch(d:&Device,from:u64,after:&scandal_next_core::cursor::Await<'_,Op,Seat,Engine>, wants:&mut Args, op:Option<Op>, i:usize, args:&Args) {
     if from>=d.until.load(Acquire) { return }
     after.after(op,i,from,args,wants);
-    // A new subscriber can promote an existing maker without adding a want.
-    if op.is_some() && d.blocked.load(Acquire) { d.promoted(); }
     // Rank may have passed while we joined an existing maker.
     let end = d.until.load(Acquire);
     if from>=end { for (_,slot) in args { slot.prune(end,true); } }
@@ -126,7 +124,12 @@ impl Device {
     }
 
     pub(super) fn offer(&self,args:Args) {
-        if args.is_empty() { return }
+        // Joining an existing maker can make its read urgent. Recheck
+        // once after the whole turn. New wants already do this in add.
+        if args.is_empty() {
+            if self.wants.count.load(Acquire)>0 { self.promoted() }
+            return
+        }
         if let Some((addr,..)) = args.iter().find(|(s,..)|matches!(s.source,scope::Source::Missing(_))) {
             self.scan.fail(Failure::Format(vortex_err!("object {} is listed by no node",addr.span.object)));
             return
@@ -137,6 +140,8 @@ impl Device {
 
     fn settle(&self) {
         self.link.settle();
+        // A landing can admit queued work even if no slot completes a turn.
+        if !self.front.is_empty() && self.need()>self.wants.count.load(Acquire) { self.scan.nudge() }
         self.changed()
     }
 

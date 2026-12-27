@@ -57,7 +57,10 @@ impl Device {
             set.intersect(&RowSet::from_range(base..end)).shifted_back(base));
         let skip = selected_rows.as_ref().is_some_and(RowSet::is_empty) || {
             let mut ctx = lattice.ctx.clone();
-            lattice.query.conditions.iter().map(|c| Ok(c.judge(&self.catalog,base..end,false,&mut ctx)?.reject.len()==end-base))
+            // Catalog paths describe data columns only. The synthetic delete flag
+            // has its own schema, whose ordinal zero aliases the first data field.
+            lattice.query.conditions.iter().skip(usize::from(lattice.query.deletes))
+                .map(|c| Ok(c.judge(&self.catalog,base..end,false,&mut ctx)?.reject.len()==end-base))
                 .collect::<VortexResult<Vec<_>>>()?.contains(&true)
         };
         let (mut root,mut args,mut scope) = match self.opening[g].lock().take() {

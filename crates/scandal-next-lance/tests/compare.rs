@@ -69,7 +69,7 @@ fn drive(scan: &Scan, disk: &Disk, link: LinkEstimate) -> VortexResult<Batches> 
 }
 
 fn new(disk: &Disk, filter: Option<&Expression>, projection: &[usize], link: LinkEstimate, session: &VortexSession) -> VortexResult<Batches> {
-    let config = || Config { link, objects: vec![Object { name: b"file".to_vec(), revision: vec![] }], ..Config::new(session.clone()) };
+    let config = || Config { link, objects: vec![Object { name: b"file".to_vec(), revision: vec![] }], engine: scandal_next::scan::Engine::Cursor, ..Config::new(session.clone()) };
     let root = scandal_next_lance::open(0, disk.file.len() as u64, session);
     let plan = Arc::clone(&*scandal_next::seam::load(&root, session, |s| Ok(disk.read(s.offset, s.len as usize)))?);
     let query = Query {

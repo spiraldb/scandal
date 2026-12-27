@@ -290,23 +290,52 @@ fn visit(plan:&Arc<Plan>,start:u64,nodes:&mut Vec<(u64,Arc<Plan>)>) -> VortexRes
     Ok(())
 }
 
+pub(in crate::lattice) fn extrema(query:&crate::query::BoundQuery,limit:u64) -> Vec<ArcSwapOption<Scalar>> {
+    let Some(Output::Aggregate { keys,requests }) = query.aggregate() else { return vec![] };
+    if !keys.is_empty() || !query.conditions.is_empty() || query.rows.is_some() || limit!=u64::MAX
+        || !requests.iter().any(|r|r.top_field_ordinal().is_some() && r.input_dtype().is_int()
+            && (r.func().is::<Max>() || r.func().is::<Min>())) { return vec![] }
+    requests.iter().map(|_|ArcSwapOption::empty()).collect()
+}
+
 impl Lattice {
+    /// Only share a partial that came from rows already in the final reduction.
+    /// The choice of seat and the order of publication can only affect pruning.
+    pub(super) fn publish_extrema(&self,acc:&AccumulatorSet) {
+        if self.extrema.is_empty() { return }
+        let Some(Output::Aggregate { requests,.. }) = self.query.aggregate() else { return };
+        let Ok(partials) = acc.export_partials() else { return };
+        for ((slot,req),partial) in self.extrema.iter().zip(requests).zip(partials) {
+            let Some(value) = partial.filter(|v|v.dtype().is_int() && !v.is_null()) else { continue };
+            let max = req.func().is::<Max>();
+            if !max && !req.func().is::<Min>() { continue }
+            let value = Arc::new(value);
+            slot.rcu(|old|match old {
+                Some(v) if if max { v>=&value } else { v<=&value } => old.clone(),
+                _ => Some(value.clone()),
+            });
+        }
+    }
+
     /// If only MIN or only MAX consumes a column, repeating the winning value
     /// leaves the state unchanged. All rows must contribute. An attained bound
     /// wins even against inexact bounds that cannot improve it.
     fn extremum(&self,col:usize,plan:&ColumnPlan) -> Option<Arc<ColumnPlan>> {
         let Some(Output::Aggregate { keys,requests }) = self.query.aggregate() else { return None };
-        if !keys.is_empty() || !self.query.conditions.is_empty() || self.query.rows.is_some()
+        if !keys.is_empty() || !self.query.conditions.is_empty() || self.query.rows.is_some() || self.limit!=u64::MAX
             || !plan.dtype().is_int() || self.query.measures.len()!=requests.len() { return None }
-        let mut uses = self.query.measures.iter().zip(requests).filter(|(input,_)|input.columns.contains(&col));
-        let (_,req) = uses.next()?;
+        let mut uses = self.query.measures.iter().zip(requests).enumerate().filter(|(_, (input,_))|input.columns.contains(&col));
+        let (index,(_,req)) = uses.next()?;
         if uses.next().is_some() || req.top_field_ordinal().is_none() { return None }
         let max = req.func().is::<Max>();
         if !max && !req.func().is::<Min>() { return None }
         let mut ctx = self.ctx.clone();
         let table = plan.zone_cells(&[],false).find_map(|(_,c)|c.ready()?.downcast::<ZoneTable>().ok())?;
         if !table.covers(plan.rows()) || !table.dtype().eq_ignore_nullability(plan.dtype()) { return None }
-        let mut best = None;
+        let mut best = self.extrema.get(index).and_then(|slot|slot.load_full()).and_then(|value| {
+            let rank = crate::lattice::rank::encode(&value)?;
+            Some(((if max { rank } else { !rank },true),(*value).clone()))
+        });
         for i in 0..table.row_ends().len() {
             let zone = table.claim(i,&mut ctx).ok()?;
             if table.zone_len(i)==0 || zone.null_count==Some(table.zone_len(i)) { continue }
@@ -498,7 +527,14 @@ impl Lattice {
     }
 
     pub(super) fn decode_page(&self,index:usize,base:u64,plan:&Arc<ColumnPlan>,selected:RowSet,at:&Arrived<'_>) -> VortexResult<Option<Decoded>> {
-        let array = at.chunk(plan,base,&selected,&self.query.wanted(index),&mut self.ctx.clone())?;
+        let mut ctx = self.ctx.clone();
+        let mut wanted = self.query.wanted(index,self.limit);
+        let membership = self.membership.as_ref().filter(|_|index==0);
+        wanted.membership = membership.filter(|_|matches!(plan.shape(),Shape::List { .. }));
+        let mut array = at.chunk(plan,base,&selected,&wanted,&mut ctx)?;
+        if let Some(test) = membership && wanted.membership.is_none() {
+            array = array.map(|a|test.whole(&self.query,a,&mut ctx)).transpose()?;
+        }
         Ok(array.map(|array|Mutex::new(Some((selected,array,None,vec![])))))
     }
 }

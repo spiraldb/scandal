@@ -132,6 +132,8 @@ pub fn run(engine: &dyn Engine, setup: Setup) -> Outcome {
     let most = 1 + rng.below(4);
     let host = Host { engine, setup: Mutex::new(setup), out: Mutex::default(), cancelled: AtomicBool::new(false), steps: AtomicU64::new(0), ended: Default::default() };
     // Handles that nobody uses, or uses any more, must not hold up the others.
+    // Reserve the advertised seats before making surplus, unused handles.
+    let active: Vec<_> = (0..workers).map(|_| engine.worker()).collect();
     let kept = Mutex::new((0..rng.below(2)).map(|_| engine.worker()).collect::<Vec<_>>());
     let (send, queue) = mpsc::channel::<Issued>();
     let queue = Mutex::new(queue);
@@ -140,10 +142,10 @@ pub fn run(engine: &dyn Engine, setup: Setup) -> Outcome {
             let (mut rng, host, queue) = (Rng::new(rng.next()), &host, &queue);
             scope.spawn(move || while let Ok(read) = { let next = queue.lock().recv(); next } { host.answer(read, &mut rng) });
         }
-        for id in 0..workers {
+        for (id, mut worker) in active.into_iter().enumerate() {
             let mut rng = Rng::new(rng.next());
             let leaves = (id > 0 && rng.one_in(4)).then(|| rng.next() % 40);
-            let (host, kept, send, mut worker) = (&host, &kept, send.clone(), engine.worker());
+            let (host, kept, send) = (&host, &kept, send.clone());
             scope.spawn(move || {
                 host.work(&mut *worker, most, (readers > 0).then_some(&send), leaves, &mut rng);
                 if leaves.is_some() && rng.one_in(2) {

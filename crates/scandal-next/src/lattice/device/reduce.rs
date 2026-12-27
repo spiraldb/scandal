@@ -58,6 +58,7 @@ impl File {
                         slot => slot.insert((d.sequence.fetch_add(1,Relaxed),AccumulatorSet::try_new(requests)?)),
                     };
                     acc.accumulate_batch(&batch,&mut ctx)?;
+                    lattice.publish_extrema(acc);
                 }
                 Output::Aggregate { keys,requests,.. } => {
                     let started = now();
@@ -68,6 +69,7 @@ impl File {
                     emit(self.base+span.start,RowSet::empty(),array);
                 }
                 Output::Project(expr) => {
+                    let expr = lattice.membership.as_ref().map_or(expr,|m|&m.residual);
                     let array = crate::recipes::apply(&batch,expr,&mut ctx)?;
                     let rows = rows.shifted_forward(self.base)?;
                     for start in (0..array.len()).step_by(lattice.batch as usize) {
@@ -151,6 +153,8 @@ impl File {
         if d.ordered && (i+1<self.through.load(Acquire) || i+1==self.strips.len() && self.g+1<d.groups.len()) {
             self.signal(d,push,i+1,Goal::Groups)
         }
+        // Even an empty reduction can let the next stretch enter the window.
+        if !d.front.is_empty() { d.scan.nudge() }
         self.remaining.fetch_sub(1,AcqRel)==1
     }
 }

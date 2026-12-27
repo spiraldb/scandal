@@ -76,7 +76,7 @@ fn drive(file: &[u8], schema: &Schema, projection: Vec<Path>, filter: Option<Exp
     let config = Config {
         memory: 1 << 24, lookahead: Lookahead::Adaptive,
         link: LinkEstimate { latency_ns: tick, ..LinkEstimate::LOCAL_DISK },
-        ..Config::new(session.clone())
+        engine: scandal_next::scan::Engine::Cursor, objects: (0..8u8).map(|i| scandal_next::plan::Object { name: vec![i], revision: vec![] }).collect(), ..Config::new(session.clone())
     };
     let cell = open(7, file.len() as u64, session.clone()).unwrap();
     let plan = Directory::plan(dtype, vec![cell]);
@@ -443,7 +443,7 @@ fn exact_dictionary_and_parent_nulls() -> VortexResult<()> {
 mod shares;
 
 #[test]
-fn shares_match_the_first_engine() {
+fn shares_match_source() {
     let session = scandal::session::new_scan_session();
     let groups: Vec<_> = (0..3).map(|g| batch(vec![
         ("k", Arc::new(arrow_array::Int64Array::from_iter_values((g * 3000..(g + 1) * 3000).map(|x| x * 7919 % 9001))) as ArrayRef),
@@ -453,6 +453,8 @@ fn shares_match_the_first_engine() {
         let file = write(&groups, compression);
         let dtype = session.arrow().from_arrow_schema(&groups[0].schema()).unwrap();
         let plan = || Arc::new(Directory::plan(dtype.clone(), vec![open(0, file.len() as u64, session.clone()).unwrap()]));
-        shares::check(plan, &shares::file(&file), &session, "k", &[0, 1]);
+        shares::check(plan, &shares::file(&file), &session, "k", &[0, 1],
+        (0..9000i64).map(|i| (i as u64, vec![(i * 7919 % 9001).into(),
+            (i % 5 != 0).then(|| format!("text {}", i % 3000 % 700)).into()])));
     }
 }

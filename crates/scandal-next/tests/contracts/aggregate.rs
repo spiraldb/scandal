@@ -79,7 +79,6 @@ fn each_measure_uses_only_its_unanswered_pages() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: extrema across groups"]
 fn a_row_extremum_can_rule_out_a_later_group() {
     for max in [false,true] {
         let base = if max { -10 } else { 10 };
@@ -88,7 +87,8 @@ fn a_row_extremum_can_rule_out_a_later_group() {
         let p = Arc::new(Plan::concat(a.dtype().clone(),vec![a,b]).unwrap());
         let f = if max { Max.bind(Default::default()) } else { Min.bind(Default::default()) };
         let req = AggRequest::top_field(p.dtype(),FieldOrdinal(0),f).unwrap();
-        let (_,reads) = run(p,Emit::scalar_aggregate(vec![req]),None,Wanted::All);
+        let (rows,reads) = run(p,Emit::scalar_aggregate(vec![req]),None,Wanted::All);
+        assert_eq!(rows[0][0].as_primitive().as_::<i64>(),Some(if max { 4 } else { 1 }));
         assert_eq!(reads,[0]);
     }
 }

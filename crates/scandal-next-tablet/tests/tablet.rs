@@ -143,15 +143,19 @@ fn count_uses_only_the_footer() {
 mod shares;
 
 #[test]
-fn shares_match_the_first_engine() {
+fn shares_match_source() {
     let gone = |n: usize| Some((0..n).map(|i| i % 3 == 0).collect());
     let data = write(&sample(), &[None, gone(2500), gone(5000)]);
     let plan = || std::sync::Arc::new(scandal_next_tablet::plan(scandal_next_format::File { object: 0, len: data.len() as u64 }).unwrap());
-    shares::check(plan, &shares::file(&data), &scandal::session::new_scan_session(), "id", &[0, 1, 2]);
+    shares::check(plan, &shares::file(&data), &scandal::session::new_scan_session(), "id", &[0, 1, 2],
+        sample().into_iter().flatten().enumerate().filter_map(|(i,r)| {
+        let local = if i < 6500 { i.saturating_sub(4000) } else { i - 6500 };
+        (i < 4000 || local % 3 != 0).then(|| (i as u64, vec![r.id.into(),r.city.into(),r.price.into()]))
+    }));
 }
 
 #[test]
-fn lists_match_the_first_engine() {
+fn lists_match_source() {
     let groups = sample_of(&[13, 7]);
     let data = write(&groups, &[]);
     let session = scandal::session::new_scan_session();

@@ -64,6 +64,7 @@ struct Case {
 enum Host {
     /// The simulator, and [`Naive`] in place of the scan.
     Naive,
+    Cursor,
     Simulator,
     Threads,
 }
@@ -343,6 +344,12 @@ fn run_window(seed: u64, host: Host, window: Option<Lookahead>) -> Report {
         };
         let (device, lent) = (Arc::clone(&toy), case.lent);
         let config = Config {
+            engine: if matches!(host, Host::Cursor | Host::Threads) { scandal_next::scan::Engine::Cursor } else { scandal_next::scan::Engine::Present },
+            reader: notify.clone(),
+            workers: case.workers,
+            objects: (0..toy.objects.len()).map(|i| scandal_next::plan::Object {
+                name:i.to_le_bytes().to_vec(), revision:vec![],
+            }).collect(),
             memory: case.memory,
             lookahead: case.lookahead,
             link: case.link,
@@ -354,7 +361,7 @@ fn run_window(seed: u64, host: Host, window: Option<Lookahead>) -> Report {
         };
         if let Some(expr) = expr.filter(|_| rng.one_in(4)) {
             let wrong = expr.bind(&reordered(&mut rng)).unwrap();
-            assert!(Scan::open(plan.clone(), query(Some(wrong)), Config::new(session.clone())).is_err(), "accepted reordered schema");
+            assert!(Scan::open(plan.clone(), query(Some(wrong)), Config { engine:config.engine, ..Config::new(session.clone()) }).is_err(), "accepted reordered schema");
         }
         Box::new(Scan::open(plan, query(filter), config).unwrap())
     } else {
@@ -395,33 +402,38 @@ fn check(case: &Case, host: Host, table: &Table, toy: &Toy, probe: &Probe, out: 
     }
     let eligible = case.eligible(table, toy);
     let all: Vec<_> = (0..table.rows).filter(|&r| eligible[r]).collect();
-    // The leaves of one node that stands for two fields are those of two columns.
-    let places = 1 + u32::from(toy.options.twins);
-    if let Some(((file, field, part), n)) = probe.opens.lock().iter().find(|(_, n)| **n > places) {
-        panic!("leaf opened {n} times: file {file} field {field} group {} page {}", part >> 16, part & 0xFFFF);
-    }
     assert_eq!(out.reads_after_cancel, 0, "reads issued after cancel");
-    let stats = &out.engine;
-    let arrived = (out.reads - out.reads_failed, out.bytes - out.bytes_failed);
-    assert_eq!((stats.reads, stats.bytes_read), arrived, "read counters");
-    assert!(toy.options.twins || stats.bytes_overlapping == 0, "the toy names every byte once");
-    // The head task must progress even with one byte of memory. Its file-wide prerequisites
-    // (unopened footer, external group zones and deletes) can scale with the number of groups.
-    // Allow these once, and once more for the file before, whose metadata makes way only when the
-    // next has arrived. Then allow one group of inputs and one of opened values. The toy charges
-    // pages at their encoded lengths, and file metadata is outside each group's byte range.
-    let files = toy.options.file_rows.len().min(2) as u64;
-    let extra = files * toy.largest_file_metadata + 2 * toy.largest_group;
-    let allowed = case.memory.saturating_add(extra as usize);
-    assert!(stats.peak_bytes <= allowed, "peak {} over memory {} (+ {files} times file metadata {}, twice group {})",
-        stats.peak_bytes, case.memory, toy.largest_file_metadata, toy.largest_group);
-    assert!(case.lent < 4 || out.reads == 0, "read what the host has in memory");
-    // A scan that ends early drops all of it, while other threads may still be in a step.
-    let ends_early = out.cancelled || out.error.is_some() || case.limit.is_some();
-    if case.memory == 1 << 30 && !(host == Host::Threads && ends_early) {
-        // Below such a node each of the two columns describes itself.
-        let most = probe.parses.lock().values().copied().max().unwrap_or(0);
-        assert!(most <= places, "metadata was dropped although there was room");
+    if matches!(host, Host::Cursor | Host::Threads) {
+        // Cursor counters record issues, including late and failed reads.
+        assert_eq!((out.engine.reads,out.engine.bytes_read),(out.reads,out.bytes));
+    } else {
+        // The leaves of one node that stands for two fields are those of two columns.
+        let places = 1 + u32::from(toy.options.twins);
+        if let Some(((file, field, part), n)) = probe.opens.lock().iter().find(|(_, n)| **n > places) {
+            panic!("leaf opened {n} times: file {file} field {field} group {} page {}", part >> 16, part & 0xFFFF);
+        }
+        let stats = &out.engine;
+        let arrived = (out.reads - out.reads_failed, out.bytes - out.bytes_failed);
+        assert_eq!((stats.reads, stats.bytes_read), arrived, "read counters");
+        assert!(toy.options.twins || stats.bytes_overlapping == 0, "the toy names every byte once");
+        // The head task must progress even with one byte of memory. Its file-wide prerequisites
+        // (unopened footer, external group zones and deletes) can scale with the number of groups.
+        // Allow these once, and once more for the file before, whose metadata makes way only when the
+        // next has arrived. Then allow one group of inputs and one of opened values. The toy charges
+        // pages at their encoded lengths, and file metadata is outside each group's byte range.
+        let files = toy.options.file_rows.len().min(2) as u64;
+        let extra = files * toy.largest_file_metadata + 2 * toy.largest_group;
+        let allowed = case.memory.saturating_add(extra as usize);
+        assert!(stats.peak_bytes <= allowed, "peak {} over memory {} (+ {files} times file metadata {}, twice group {})",
+            stats.peak_bytes, case.memory, toy.largest_file_metadata, toy.largest_group);
+        assert!(case.lent < 4 || out.reads == 0, "read what the host has in memory");
+        // A scan that ends early drops all of it, while other threads may still be in a step.
+        let ends_early = out.cancelled || out.error.is_some() || case.limit.is_some();
+        if case.memory == 1 << 30 && !(host == Host::Threads && ends_early) {
+            // Below such a node each of the two columns describes itself.
+            let most = probe.parses.lock().values().copied().max().unwrap_or(0);
+            assert!(most <= places, "metadata was dropped although there was room");
+        }
     }
     if let Some(error) = &out.error {
         assert!(out.reads_failed > 0, "unexpected error: {error}");
@@ -620,6 +632,11 @@ fn naive_reader_matches() {
 
 #[test]
 fn oracle() {
+    run_cases(Host::Cursor, 300);
+}
+
+#[test]
+fn control_accounting() {
     run_cases(Host::Simulator, 300);
 }
 
@@ -674,4 +691,15 @@ fn same_seed_same_run() {
         // Seeds that expect an error or cancel are as repeatable as the rest.
         assert_eq!(run(seed), run(seed), "seed {seed}");
     }
+}
+
+/// Small budgets, with subscriptions joining a blocked maker or a
+/// retirement racing the return of the only frontier item.
+#[test]
+fn credit_pressure_does_not_strand_the_frontier() {
+    for seed in [408, 567, 866, 1123, 1931] {
+        run_case(seed, Host::Threads);
+    }
+    // A partial refund still leaves the head in debt.
+    run_case(1992, Host::Cursor);
 }

@@ -9,7 +9,7 @@ use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Evidence, Plan};
 use scandal_next::scan::{Query, Wanted};
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{PrimitiveArray, StructArray};
+use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::scalar::{NumericOperator, Scalar};
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
@@ -74,4 +74,23 @@ fn run(plan: Arc<Plan>, emit: Emit, filter: Option<Expression>, wanted: Wanted) 
         }
     }
     (rows, reads)
+}
+
+/// DuckDB differential seed 94. Column zero and the delete flag are
+/// both Boolean and have ordinal zero in their respective schemas.
+#[test]
+fn catalog_facts_do_not_describe_the_delete_flag() {
+    let flags = ColumnPlan::resident(BoolArray::from_iter([true,true]).into_array());
+    let file = group(vec![flags.clone(),ints([10,11])]);
+    let file = Arc::new(Plan::deleting(file, Cell::ready(RowSet::from_range(1..2))).unwrap());
+    let zones = ZoneTable::from_zones(flags.dtype().clone(),vec![2,4].into(),&[
+        Zone { min:Some(true.into()),null_count:Some(0),..Default::default() },
+        Zone { min:Some(true.into()),null_count:Some(0),..Default::default() },
+    ],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
+    let table = Cell::ready(zones);
+    let plan = Plan::concat(file.dtype().clone(),vec![file.clone(),file]).unwrap()
+        .with_evidence(Evidence::Zones(Arc::new(move |path| (path==[FieldOrdinal(0)]).then(||table.clone()))));
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap();
+    let (rows,_) = run(Arc::new(plan),emit,Some(col("a")),Wanted::All);
+    assert_eq!(rows,vec![vec![10i64.into()],vec![10i64.into()]]);
 }

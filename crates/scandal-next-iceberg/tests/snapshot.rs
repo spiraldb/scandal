@@ -36,7 +36,7 @@ fn scan(table: &Table, filter: Option<Expression>, project: bool) -> VortexResul
         ordered: true, wanted: Wanted::All,
     };
     let config = Config {
-        memory: 1 << 20, link: LinkEstimate::OBJECT_STORE, ..Config::new(session.clone())
+        memory: 1 << 20, link: LinkEstimate::OBJECT_STORE, engine: scandal_next::scan::Engine::Cursor, ..Config::new(session.clone())
     };
     let scan = Scan::open(plan, query, config)?;
     let (mut worker, _other) = (scan.worker(), scan.worker());
@@ -334,7 +334,7 @@ fn exact_uses_logical_fields_and_live_rows() -> VortexResult<()> {
 mod shares;
 
 #[test]
-fn shares_match_the_first_engine() {
+fn shares_match_source() {
     let session = new_scan_session();
     let mut table = Table::default();
     for part in [1, 2, 3] {
@@ -346,5 +346,12 @@ fn shares_match_the_first_engine() {
     let files: Vec<_> = table.objects.iter().enumerate()
         .map(|(i, bytes)| (scandal_next::plan::Object { name: i.to_string().into_bytes(), revision: vec![] }, bytes)).collect();
     let key = table.plan(&session).unwrap().dtype().as_struct_fields().names()[0].to_string();
-    shares::check(|| table.plan(&session).unwrap(), &files, &session, &key, &[0, 1, 2, 3]);
+    shares::check(|| table.plan(&session).unwrap(), &files, &session, &key, &[0, 1, 2, 3],
+        (1..=3i32).flat_map(|part| (0..3000i64).filter(move |&x|
+        !(part == 1 && x < 2700 && x % 3 == 0 || part == 2 && (1000..2000).contains(&x))
+    ).map(move |x| {
+        let at = (part-1) as u64 * scandal_next::plan::Directory::STRIDE + x as u64;
+        (at, vec![((x * 7919 + i64::from(part)) % 9001).into(),
+            None::<i32>.into(),13i32.into(),part.into()])
+    })));
 }
