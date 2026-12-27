@@ -258,16 +258,19 @@ impl<W> Scope<W> {
 
     pub(crate) fn keyed(&self, spans: Vec<Address>) -> (Args<W>, usize) {
         let mut new_bytes = 0;
+        // One owner for the run unless an enclosing recipe declared
+        // some of its keys. Keep the lock local to the column.
+        let mut local = None;
         let args = spans
             .into_iter()
             .map(|s| {
                 let addr = self.short(&s);
                 let span = addr.span;
-                let mut keys = self
-                    .above
-                    .as_ref()
-                    .and_then(|a| a.declared(&addr))
-                    .unwrap_or_else(|| self.keys.lock());
+                let mut enclosing = self.above.as_ref().and_then(|a| a.declared(&addr));
+                let keys = match enclosing.as_mut() {
+                    Some(keys) => keys,
+                    None => local.get_or_insert_with(|| self.keys.lock()),
+                };
                 let slot = keys.entry(addr.clone()).or_default();
                 let value = slot.upgrade().unwrap_or_else(|| {
                     let cell = Arc::new(Slot::new(span.offset..span.offset + u64::from(span.len)));

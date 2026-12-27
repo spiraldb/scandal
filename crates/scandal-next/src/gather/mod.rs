@@ -29,7 +29,9 @@ type User = Weak<Block>;
 
 // Only on this pinned plan, whose object numbers never change. The
 // underlying paid allocation owns the credit, even across evictions.
-type Recent = BTreeMap<(u32, u64), (Retained, Charge, usize)>;
+type Paid = (Retained, Charge);
+type Index = BTreeMap<(u32, u64), Weak<Paid>>;
+type Recent = Vec<(usize, Arc<Paid>)>;
 
 // Scatter can finish many batches on one landing. Let the same
 // workers compact them independently before the consumer polls.
@@ -39,7 +41,10 @@ enum Ready {
 }
 
 pub struct Gather {
-    recent: Arc<Mutex<Recent>>,
+    recent: Mutex<Recent>,
+    incoming: SegQueue<(usize, Arc<Paid>)>,
+    index: Arc<arc_swap::ArcSwap<Index>>,
+    active: AtomicBool,
     plan: Arc<Plan>,
     columns: Vec<usize>,
     ctx: ExecutionCtx,
@@ -56,7 +61,7 @@ pub struct Gather {
     epoch: AtomicU64,
     cached: AtomicU64,
     ended: AtomicBool,
-    failure: Mutex<Option<VortexError>>,
+    failure: std::sync::OnceLock<VortexError>,
     future: arc_swap::ArcSwap<Vec<Weak<Batch>>>,
     waves: AtomicU64,
     covered: AtomicU64,
@@ -84,12 +89,13 @@ impl Gather {
         let fields = plan.dtype().as_struct_fields();
         vortex_ensure!(columns.iter().all(|&i| i < fields.names().len()), "unknown field");
         let mut scope = Scope::default();
-        let recent = Arc::new(Mutex::new(Recent::new()));
-        let retained = recent.clone();
+        let index = Arc::new(arc_swap::ArcSwap::from_pointee(Index::new()));
+        let retained = index.clone();
         let host = config.resident;
         scope.resident = Some(Arc::new(move |span| {
-            let loan = retained.lock().range(..=(span.object, span.offset)).next_back()
-                .and_then(|(_, (r, ..))| r.lend(span));
+            let directory = retained.load();
+            let loan = directory.range(..=(span.object, span.offset)).next_back()
+                .and_then(|(_, w)| w.upgrade()?.0.lend(span));
             loan.or_else(|| host.as_ref()?(span))
         }));
         scope.names.add(config.objects.into_iter().enumerate().map(|(i, o)| (i as u32, o)));
@@ -108,7 +114,8 @@ impl Gather {
                 }
             });
             Self {
-                plan, columns, recent, scope: Arc::new(scope),
+                plan, columns, index, active: false.into(),
+                recent: Default::default(), incoming: Default::default(), scope: Arc::new(scope),
                 ctx: ExecutionCtx::new(config.session),
                 io: Reads::new(memory, wake, link, config.reader, Arc::default()),
                 depth: config.reads.max(1), workers: config.workers.max(1), expansion: 0.into(),
@@ -116,7 +123,7 @@ impl Gather {
                 order: Default::default(),
                 ready: Default::default(), parked: Default::default(), epoch: 0.into(), cached: 0.into(),
                 ended: false.into(),
-                failure: Mutex::default(),
+                failure: Default::default(),
                 future: Default::default(), waves: 0.into(), covered: 0.into(), delivered: 0.into(),
                 decoded: 0.into(), packed: 0.into(), inputs: 0.into(),
             }
@@ -133,7 +140,7 @@ impl Gather {
         vortex_ensure!(positions.len() <= self.batch_rows.min(u32::MAX as usize), "batch too large");
         let batch = Arc::new(Batch::new(id, positions, self));
         let mut order = self.order.lock();
-        if let Some(e) = self.failure.lock().clone() { return Err(e) }
+        if let Some(e) = self.failure.get().cloned() { return Err(e) }
         vortex_ensure!(!self.ended.load(Acquire), "input closed");
         vortex_ensure!(!order.iter().any(|b| b.id == id), "duplicate batch id");
         order.push_back(batch);
@@ -158,6 +165,7 @@ impl Gather {
         let mut q = self.order.lock();
         if let Some(i) = q.iter().position(|b| b.id == id) {
             let batch = q.remove(i).unwrap();
+            if i == 0 { self.active.store(q.front().is_some_and(|b| b.admitted.load(Acquire)), Release); }
             drop(q);
             batch.cancelled.store(true, Release);
             let blocks = std::mem::take(&mut *batch.blocks.lock());
@@ -241,11 +249,13 @@ impl Gather {
             users.push(Arc::downgrade(batch));
         }
         if !users.is_empty() {
+            self.active.store(true, Release);
             self.waves.fetch_add(1, Relaxed);
             self.future.store(Arc::new(q.iter().skip(users.len()).map(Arc::downgrade).collect()));
         }
         drop(q);
         if users.is_empty() { return Ok(false) }
+        self.index_recent();
         let users: Arc<[_]> = users.into();
         for (i, user) in users.iter().enumerate() {
             let Some(batch) = user.upgrade() else { continue };
@@ -277,6 +287,7 @@ impl Gather {
                 Arc::new(child)
             };
             for (col, &field) in self.columns.iter().enumerate() {
+                let scope = Arc::new(Scope::below(&scope));
                 Block::schedule(self, &users, &scope, col, group.field(field)?, None, hits.clone());
             }
         }
@@ -287,9 +298,8 @@ impl Gather {
     fn fail(&self, e: VortexError) -> VortexError {
         let abandoned = {
             let mut q = self.order.lock();
-            let mut failure = self.failure.lock();
-            if let Some(old) = &*failure { return old.clone() }
-            *failure = Some(e.clone());
+            if let Some(old) = self.failure.get() { return old.clone() }
+            let _ = self.failure.set(e.clone());
             self.ended.store(true, Release);
             std::mem::take(&mut *q)
         };
@@ -319,9 +329,10 @@ impl Gather {
     }
 
     fn step(self: &Arc<Self>) -> VortexResult<bool> {
-        if let Some(e) = self.failure.lock().clone() { return Err(e) }
+        if let Some(e) = self.failure.get().cloned() { return Err(e) }
         let result = loop {
             match self.ready.pop() {
+                None if self.active.load(Acquire) => break Ok(false),
                 None => break self.admit(),
                 Some(Ready::Batch(w)) => if let Some(batch) = w.upgrade() {
                     break batch.publish(self).map(|()| true)
@@ -341,7 +352,7 @@ impl Gather {
     }
 
     fn deliver(&self) -> VortexResult<Poll<Option<Delivery>>> {
-        if let Some(e) = self.failure.lock().clone() { return Err(e) }
+        if let Some(e) = self.failure.get().cloned() { return Err(e) }
         let mut q = self.order.lock();
         let Some(head) = q.front() else {
             if self.ended.load(Acquire) {
@@ -354,6 +365,7 @@ impl Gather {
         let Some(result) = head.output.lock().take() else { return Ok(Poll::Pending) };
         self.delivered.fetch_add(head.positions.len() as u64, Relaxed);
         let retired = q.pop_front();
+        self.active.store(q.front().is_some_and(|b| b.admitted.load(Acquire)), Release);
         drop(q);
         drop(retired);
         self.io.memory.handoff(&self.io.wake);
@@ -385,38 +397,44 @@ impl Gather {
         let mut credit = self.io.memory.empty();
         if !credit.extend(size_of::<((u32, u64), Retained, Charge, usize)>()) { return }
         let entry = Retained { object: span.object, offset: span.offset, bytes: bytes.clone() };
-        let old = {
-            let mut recent = self.recent.lock();
-            let key = (span.object, span.offset);
-            if let Some((existing, _, priority)) = recent.get_mut(&key)
-                && existing.bytes.len() >= bytes.len()
-            {
-                *priority = next;
-                return;
-            }
-            let old = recent.insert(key, (entry, credit, next));
-            self.cached.fetch_add(bytes.len() as u64, Relaxed);
-            if let Some((r, ..)) = &old { self.cached.fetch_sub(r.bytes.len() as u64, Relaxed); }
-            old
-        };
-        drop(old);
+        self.cached.fetch_add(bytes.len() as u64, Relaxed);
+        self.incoming.push((next, Arc::new((entry, credit))));
+    }
+
+    // Workers only append. Publish a read-only directory between
+    // admissions. Weak entries never extend a reservation after eviction.
+    fn collect_recent(&self, recent: &mut Recent) {
+        if self.incoming.is_empty() { return }
+        while let Some(entry) = self.incoming.pop() { recent.push(entry) }
+        recent.sort_unstable_by_key(|e| e.0);
+    }
+
+    fn index_recent(&self) {
+        let mut recent = self.recent.lock();
+        self.collect_recent(&mut recent);
+        let mut index = Index::new();
+        for (_, entry) in recent.iter().rev() {
+            let r = &entry.0;
+            index.insert((r.object, r.offset), Arc::downgrade(entry));
+        }
+        self.index.store(Arc::new(index));
     }
 
     fn clear_recent(&self) {
         let old = {
             let mut recent = self.recent.lock();
-            self.cached.store(0, Release);
+            self.collect_recent(&mut recent);
             std::mem::take(&mut *recent)
         };
-        drop(old);
+        for (_, entry) in old { self.cached.fetch_sub(entry.0.bytes.len() as u64, Relaxed); }
     }
 
     fn make_room(&self, need: usize) {
-        while self.io.memory.available() < need {
+        while self.cached.load(Relaxed) != 0 && self.io.memory.available() < need {
             let old = {
                 let mut recent = self.recent.lock();
-                let Some(key) = recent.iter().max_by_key(|(_, v)| v.2).map(|(k, _)| *k) else { break };
-                let entry = recent.remove(&key).unwrap();
+                self.collect_recent(&mut recent);
+                let Some((_, entry)) = recent.pop() else { break };
                 self.cached.fetch_sub(entry.0.bytes.len() as u64, Relaxed);
                 entry
             };
@@ -495,7 +513,7 @@ impl Driver for Gather {
     fn landed(user: User) { Block::landed(user) }
     fn scattered(&self) -> bool { true }
     fn demand(&self) -> usize {
-        if self.failure.lock().is_some() { return 0 }
+        if self.failure.get().is_some() { return 0 }
         let flying = self.io.link.flying();
         let free = self.io.memory.available().saturating_add(self.cached.load(Relaxed) as usize);
         // Drain ready inputs first under pressure. Leave the reads
