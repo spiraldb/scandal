@@ -206,7 +206,10 @@ impl Partition {
             let done = worker.step(now, usize::from(pull))?;
             note(match &done { Progress::Output(_) => Did::Output, Progress::Idle | Progress::Done => Did::Look, _ => Did::Work }, from, "");
             #[cfg(target_os = "linux")]
-            if host.engine!=Engine::Cursor && left>0 && host.local
+            // Use the rest of this turn for a new local request before
+            // keep_reading sends it to a blocking task. A reader that
+            // already pulled above keeps its role on the next turn.
+            if left>0 && host.local
                 && matches!(done, Progress::Continue | Progress::Idle) && host.scan.more_reads()>0
                 && let Some(read) = host.scan.next_read(now()) {
                 left -= 1;
