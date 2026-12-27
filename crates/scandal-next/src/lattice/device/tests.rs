@@ -12,6 +12,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_functions::expr::dynamic;
+mod proof;
 mod pull;
 use vortex_array::{
     IntoArray,
