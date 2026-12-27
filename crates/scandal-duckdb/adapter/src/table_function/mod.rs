@@ -108,7 +108,7 @@ pub struct BindState {
     pub extension_mode: Option<u32>,
     // Non-None iff `TryPushdownUnnest` (`v3+opt`) rewrote a `LOGICAL_UNNEST` into this scan.
     pub unnest: Option<UnnestPushdown>,
-    // Advisory `(column, descending, nulls_first, fetch)` hint from a `LOGICAL_TOP_N` above the scan.
+    pub(crate) top_n: Option<scandal_next::scan::TopN>,
     pub topk_zone_order: Option<(String, bool, bool, u64)>,
 }
 assert_impl_all!(BindState: Send, Clone);
@@ -134,6 +134,7 @@ impl BindState {
             extension_mode: None,
             unnest: None,
             topk_zone_order: None,
+            top_n: None,
         }
     }
 
@@ -162,6 +163,7 @@ impl BindState {
             extension_mode: None,
             unnest: None,
             topk_zone_order: None,
+            top_n: None,
         })
     }
 }
@@ -319,6 +321,9 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
         return;
     }
 
+    if let Some(top) = &bind_data.top_n {
+        map.push("Top N", &format!("{} + {}, {} keys", top.limit, top.offset, top.keys.len()));
+    }
     if let Some((col, descending, nulls_first, _)) = &bind_data.topk_zone_order {
         let dir = if *descending { "DESC" } else { "ASC" };
         let nulls = if *nulls_first {

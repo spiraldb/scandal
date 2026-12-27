@@ -7,6 +7,8 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::ptr;
 
+use scandal_next::scan::{OrderKey, TopN};
+use scandal_next::plan::FloatOrder;
 use crate::convert::can_push_expression;
 use crate::cpp;
 use crate::duckdb::AggregatePushdownInput;
@@ -199,6 +201,37 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_expression(
     expr: cpp::duckdb_vx_expr,
 ) -> bool {
     can_push_expression(unsafe { Expression::borrow(expr) })
+}
+
+/// # Safety
+/// The optimizer holds a live table scan bind throughout this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_next_rows(bind: *const c_void) -> bool {
+    let Some(bind) = (unsafe { bind.cast::<BindState>().as_ref() }) else { return false };
+    bind.pinned_reader && bind.unnest.is_none() && !bind.has_reduction()
+}
+
+/// Append a leading key. A short prefix retains the whole boundary bucket.
+///
+/// # Safety
+/// The optimizer has exclusive access to the table scan bind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_vx_topn_key(
+    bind: *mut c_void, index: usize, descending: bool, nulls_first: bool,
+    limit: u64, offset: u64, ordinal: usize, count: usize,
+) -> bool {
+    let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
+    if ordinal == 0 { bind.top_n = None; }
+    let Some(field) = bind.columns.get(index) else { return false };
+    let Ok(expr) = field.expression().bind(&bind.dtype) else { return false };
+    let key = OrderKey { expr, descending, nulls_first };
+    if !key.supported() { return false }
+    let top = bind.top_n.get_or_insert_with(|| TopN {
+        keys: vec![], limit, offset, float_order: FloatOrder::Canonical, complete: false,
+    });
+    top.keys.push(key);
+    top.complete = top.keys.len() == count;
+    true
 }
 
 /// Records an advisory Top-N [`ZoneRankingHint`](scandal::format::ZoneRankingHint) on a scan.

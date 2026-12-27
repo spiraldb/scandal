@@ -44,7 +44,9 @@ fn topn_reuses_planner_zones_after_the_first_batch() -> VortexResult<()> {
         Ok(ids)
     };
     let before = IO.file_bytes.load(Relaxed);
+    let rows = IO.next_rows.load(Relaxed);
     let ids = scan("id, category LIMIT 10")?;
+    assert_eq!(IO.next_rows.load(Relaxed) - rows, 10);
     let bytes = IO.file_bytes.load(Relaxed) - before;
     assert_eq!(ids, [1, 2, 3, 4, 5, 6, 8, 9, 10, 11]);
     // Allow the footer and several groups of lookahead (256 KiB each).
@@ -58,5 +60,13 @@ fn topn_reuses_planner_zones_after_the_first_batch() -> VortexResult<()> {
     let before = IO.next_rows.load(Relaxed);
     assert_eq!(scan("id LIMIT 3 OFFSET 7")?, [9, 10, 11]);
     assert_eq!(IO.next_rows.load(Relaxed) - before, 10);
+    // An expression the host must finish leaves ties to the host.
+    let before = IO.next_rows.load(Relaxed);
+    let ids = scan("category DESC, id % 10000000 LIMIT 3 OFFSET 1")?;
+    assert_eq!(ids, [13, 20, 27]);
+    assert_eq!(IO.next_rows.load(Relaxed) - before, 1048576 / 7);
+    let before = IO.next_rows.load(Relaxed);
+    assert_eq!(scan("id DESC LIMIT 1025")?.len(), 1025);
+    assert_eq!(IO.next_rows.load(Relaxed) - before, 1025);
     Ok(())
 }
