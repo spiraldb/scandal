@@ -362,7 +362,7 @@ impl Driver for Gather {
         }
         self.depth.saturating_sub(flying)
     }
-    fn gap_limit(&self) -> impl Fn(u32) -> u64 {
+    fn gap_limit(&self) -> impl Fn(&crate::decode::scope::Address) -> u64 {
         // Blocks release their inputs independently. Price gaps against
         // concurrent pulls. The pull also limits the entire allocation.
         let limit = self.io.link.scatter_gap(self.depth);

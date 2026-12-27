@@ -83,8 +83,7 @@ impl Block {
         // A fixed record can be a legal leaf. Resolve a sparse run by
         // address, without a linear search in its inputs for each record.
         let _lookup = g.storage(work.args.len() * size_of::<(&Address, &Arc<Input>)>());
-        let args: FxHashMap<_, _> = work.args.iter().map(|(a, s)| (a, s)).collect();
-        let read = |a: &_| args.get(a)?.get().cloned().map(|result| result.map(|b| b.0));
+        let read = crate::reads::indexed(&work.args);
         let bill = |n| {
             g.expansion.fetch_max(n as u64, Relaxed);
             g.storage(n)
@@ -95,6 +94,7 @@ impl Block {
         let missing = at.missing.take();
         work.cells.extend(at.cells.take());
         drop(at);
+        drop(read);
         match result {
             Ok(Some((array, selected))) => return work.scatter(g, array, &selected),
             Err(e) => {

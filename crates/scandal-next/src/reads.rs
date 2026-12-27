@@ -125,6 +125,13 @@ impl<W> Reads<W> {
 
 }
 
+/// Record refinements can have one argument per selected lane. Build
+/// the index once per attempt, including after a second input wave.
+pub(crate) fn indexed<W>(args: &Args<W>) -> impl Fn(&Address) -> Option<VortexResult<ByteBuffer>> + '_ {
+    let index: rustc_hash::FxHashMap<_, _> = args.iter().map(|(a, slot)| (a, slot)).collect();
+    move |a| index.get(a)?.get().cloned().map(|result| result.map(|b| b.0))
+}
+
 pub(crate) fn bytes<W>(args: &Args<W>, span: &Address) -> Option<VortexResult<ByteBuffer>> {
     args.iter()
         .find(|(s, ..)| s == span)?
@@ -255,7 +262,7 @@ pub(crate) trait Driver: Sized {
     fn reads(&self) -> &Reads<Self::User>;
     fn landed(user: Self::User);
     fn demand(&self) -> usize;
-    fn gap_limit(&self) -> impl Fn(u32) -> u64;
+    fn gap_limit(&self) -> impl Fn(&Address) -> u64;
     fn priority(&self) -> impl Fn(&Self::User) -> bool;
     fn scattered(&self) -> bool;
     fn constrained(&self) -> bool { false }
@@ -417,7 +424,7 @@ pub(crate) trait Driver: Sized {
             if useful
                 && (next.key().source != seed.source
                     || to - run.start > cap
-                    || from.saturating_sub(run.end) > gap(span.len)
+                    || from.saturating_sub(run.end) > gap(next.key())
                     || !credit.extend(to.saturating_sub(run.end) as usize))
             {
                 break;

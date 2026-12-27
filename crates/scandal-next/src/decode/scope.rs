@@ -16,6 +16,8 @@ pub(crate) enum Source {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Address {
+    /// A pull hint, deliberately outside the idempotency key.
+    pub(crate) record: bool,
     pub(crate) span: Span,
     pub(crate) source: Source,
 }
@@ -120,6 +122,7 @@ impl<W> Scope<W> {
 
     pub(crate) fn bind(&self, span: Span) -> Address {
         Address {
+            record: false,
             span,
             source: self.names.source(span.object),
         }
@@ -211,6 +214,7 @@ impl<W> Scope<W> {
             })
         {
             return Address {
+                record: addr.record,
                 span: Span {
                     len: (r.offset - span.offset) as u32,
                     ..span

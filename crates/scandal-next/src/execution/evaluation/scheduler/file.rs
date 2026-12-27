@@ -591,7 +591,7 @@ impl File {
                     let mut input = slot.take().unwrap();
                     drop(slot);
                     let start = now();
-                    let read = |s: &Address| io::bytes(&input.args, s);
+                    let read = crate::reads::indexed(&input.args);
                     let at = Arrived::new(&read, &program.ctx, &self.scope);
                     let decoded = program.decode_page(col, input.base, &input.plan, rows, &at)?;
                     let (missing, edges) = (at.missing.take(), at.edges.take());
@@ -599,6 +599,8 @@ impl File {
                     let Some(decoded) = decoded else {
                         input.held.extend(edge_cells);
                         input.held.extend(at.cells.take());
+                        drop(at);
+                        drop(read);
                         input.args.extend(self.scope.keyed(missing).0);
                         *self.inputs[col][i].lock() = Some(input);
                         fields.push(Want::Page(col, i, true));

@@ -76,10 +76,11 @@ impl Driver for Scheduler {
         }
         self.need()
     }
-    fn gap_limit(&self) -> impl Fn(u32) -> u64 {
+    fn gap_limit(&self) -> impl Fn(&scope::Address) -> u64 {
         let scatter = self.scattered();
         let gap = if scatter { self.io.scatter_gap(self.reads) } else { self.gap() };
-        move |len| if scatter { gap } else { gap.min(len.into()) }
+        let record = self.io.link.scatter_gap(self.reads);
+        move |a| if a.record { record } else if scatter { gap } else { gap.min(a.span.len.into()) }
     }
     fn priority(&self) -> impl Fn(&Self::User) -> bool {
         let path = self.history.lock();

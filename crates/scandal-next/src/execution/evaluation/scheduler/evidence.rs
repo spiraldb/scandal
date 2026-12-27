@@ -81,7 +81,8 @@ impl Inputs {
             book.record_width(col, fine.rows().div_ceil(pages.max(1) as u64));
             Arc::new(book)
         });
-        if d.program.query.rows.is_some() && pages as u64 == stream.rows()
+        let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
+        if records
             && d.io.whole(stream, self.base, rows, d.reads)
         {
             *self = Self::new(self.plan.clone(), self.base, &rows.shifted_back(self.base), at.scope)?;
@@ -93,6 +94,11 @@ impl Inputs {
             None => fine,
         };
         let mut next = Self::new(fine, self.base, &rows.shifted_back(self.base), at.scope)?;
+        if records {
+            for (addr, _) in &mut next.args {
+                addr.record = true;
+            }
+        }
         next.held.append(&mut self.held);
         *self = next;
         Ok(())
