@@ -281,7 +281,7 @@ fn projection_keeps_only_the_leading_sort_keys() {
 #[test]
 fn second_sparse_scan_reads_only_the_selected_page() {
     let (file, meta) = file(1, false);
-    let store = scandal_next::values::Store::new(1 << 20);
+    let store = scandal_next::values::Store::new(1 << 24);
     let run = || ranges_with(&file, Some(RowSet::from_range(50_001..50_002)), None,
         100_000, 1, Some(store.clone()));
     let cold = run();
@@ -293,7 +293,7 @@ fn second_sparse_scan_reads_only_the_selected_page() {
 #[test]
 fn cached_filter_proves_absence_without_a_read() {
     let (file, meta) = file(1, false);
-    let store = scandal_next::values::Store::new(1 << 20);
+    let store = scandal_next::values::Store::new(1 << 24);
     let run = || ranges_with(&file, None, Some(101), 100_000, 0, Some(store.clone()));
     let column = meta.row_group(0).column(0);
     let start = column.bloom_filter_offset().unwrap() as u64;
@@ -304,12 +304,15 @@ fn cached_filter_proves_absence_without_a_read() {
 #[test]
 fn cached_dictionary_skips_the_dictionary_range() {
     let (file, meta) = fixture(1, false, true);
-    let store = scandal_next::values::Store::new(1 << 20);
-    let run = || ranges_with(&file, None, None, 100_000, GROUP, Some(store.clone()));
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || ranges_with(&file, Some(RowSet::from_range(50_001..50_002)), None, 10_000, 1, Some(store.clone()));
     let column = meta.row_group(0).column(0);
     let start = column.dictionary_page_offset().unwrap() as u64;
     let data = column.data_page_offset() as u64;
-    let bytes = |reads: Vec<Range<u64>>| reads.iter().map(|r| r.end - r.start).sum::<u64>();
-    let cold = bytes(run());
-    assert_eq!(cold - bytes(run()), data - start);
+    let cold = run();
+    let hot = run();
+    eprintln!("dictionary {cold:?} {hot:?}, range {start}..{data}");
+    assert!(cold.contains(&(start..data)));
+    assert!(!hot.iter().any(|r| r.start < data && start < r.end));
+    assert_eq!(hot.len(), 1);
 }
