@@ -51,3 +51,8 @@ URL leaves 102 deferred columns. Local 449 → 212 MB and 3.75 → 1.94 CPU s,
 in one pass, 864 → 865 MB local and 873 → 873 remote (old rule 985 local).
 RegionID alone stays early at 150/152 MB. The catalog wrapper around
 a single file counts no extra blocks.
+
+Checks passed with 2,000 cases per simulator oracle and generator (accounting
+rerun separately after timeouts). Cursor/device 58, Parquet/Vortex 97,
+DataFusion 46, DuckDB host 383. Six format and three host tests stayed
+ignored. The two 32-key answers match before and after on both formats.
