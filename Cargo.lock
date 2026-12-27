@@ -6737,6 +6737,7 @@ dependencies = [
  "vortex-error",
  "vortex-expr",
  "vortex-session",
+ "zstd 0.14.5",
 ]
 
 [[package]]
