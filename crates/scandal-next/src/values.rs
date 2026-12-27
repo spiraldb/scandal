@@ -239,12 +239,20 @@ mod models {
             let store = Store::new(size_of::<(Key, Entry)>() + 1);
             let key = |id| (Pin::new(vec![], id), Recipe::file::<(), u32>(0, 1, 0));
             store.insert(key(0), Arc::new(0), 1, 1.);
+            let held = store.get(&key(0)).unwrap();
+            let retired = Arc::downgrade(&held);
             let other = store.clone();
-            let read = thread::spawn(move || other.get(&key(0)));
-            store.insert(key(1), Arc::new(1), 1, 3.);
-            if let Some(old) = read.join().unwrap() {
-                assert_eq!(old.downcast_ref::<i32>(), Some(&0));
-            }
+            let read = thread::spawn(move || {
+                if let Some(value) = other.get(&key(0)) {
+                    assert!(Arc::ptr_eq(&value, &held));
+                }
+                assert_eq!(held.downcast_ref::<i32>(), Some(&0));
+                drop(held);
+            });
+            // More expensive than the first value even if the read won.
+            store.insert(key(1), Arc::new(1), 1, 4.);
+            read.join().unwrap();
+            assert!(retired.upgrade().is_none());
             assert!(store.get(&key(0)).is_none());
             assert!(store.get(&key(1)).is_some());
         });
