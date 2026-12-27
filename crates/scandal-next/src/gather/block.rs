@@ -81,7 +81,11 @@ impl Block {
             let mut slot = self.work.lock();
             let Some(w) = slot.as_ref() else { return };
             // A single indivisible leaf input remains shared by every surviving lane.
-            if w.args.len() == 1 && matches!(w.plan.shape(), Shape::Leaf(_)) && w.validity.is_none() { return }
+            if w.args.len() == 1 && matches!(w.plan.shape(), Shape::Leaf(_))
+                && w.plan.refinement().is_none() && w.validity.is_none()
+            {
+                return;
+            }
             if !w.hits.iter().any(|h| w.users[h.batch as usize].as_ptr() == gone) { return }
             slot.take().unwrap()
         };
@@ -105,13 +109,7 @@ impl Block {
 
     pub(super) fn run(self: Arc<Self>, g: &Arc<Gather>) -> VortexResult<()> {
         let Some(mut work) = self.work.lock().take() else { return Ok(()) };
-        let mut last = None;
-        work.hits.retain(|h| {
-            if let Some((batch, alive)) = last && batch == h.batch { return alive }
-            let alive = live(&work.users[h.batch as usize]);
-            last = Some((h.batch, alive));
-            alive
-        });
+        work.retain_live();
         if work.hits.is_empty() { return Ok(()) }
         let epoch = g.epoch.load(Acquire);
         let job = Ready::Block(Arc::downgrade(&self));
@@ -150,6 +148,18 @@ impl Block {
 type Bill<'a> = dyn Fn(usize) -> VortexResult<Charge> + 'a;
 
 impl Work {
+    fn retain_live(&mut self) -> bool {
+        let before = self.hits.len();
+        let mut last = None;
+        self.hits.retain(|h| {
+            if let Some((batch, alive)) = last && batch == h.batch { return alive }
+            let alive = live(&self.users[h.batch as usize]);
+            last = Some((h.batch, alive));
+            alive
+        });
+        before != self.hits.len()
+    }
+
     fn attempt(&mut self, g: &Arc<Gather>, bill: &Bill<'_>, short: &Cell<bool>) -> VortexResult<Option<Args<User>>> {
         if self.storage.is_empty() {
             self.storage.push(bill(size_of::<Block>() + self.hits.capacity() * size_of::<Hit>())?);
@@ -172,9 +182,13 @@ impl Work {
         match result {
             Ok(Some((array, selected))) => return self.scatter(g, array, &selected, bill).map(|()| None),
             Err(e) => {
-                // The last interested batch can depart during a turn.
-                if self.hits.iter().any(|h| live(&self.users[h.batch as usize])) {
-                    return Err(e);
+                // Cancellation can cross the codec itself. Re-evaluate
+                // only the surviving lanes before attributing the error.
+                if short.get() || !self.retain_live() { return Err(e) }
+                if !self.hits.is_empty() {
+                    Block::schedule(g, &self.users, &self.scope, self.column,
+                        self.plan.clone(), self.validity.clone(), std::mem::take(&mut self.hits));
+                    (g.notify)();
                 }
                 return Ok(None);
             }

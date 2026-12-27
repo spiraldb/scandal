@@ -566,3 +566,27 @@ fn a_panicking_landing_callback_aborts_all_workers() {
     assert!(g.turn().is_err());
     assert_eq!(g.io.memory.drawn(),0);
 }
+
+#[test]
+fn cancellation_during_a_private_decode_does_not_fail_a_shared_block() {
+    let target = Arc::new(std::sync::OnceLock::<Weak<Gather>>::new());
+    let inside = target.clone();
+    let ty = DType::Primitive(PType::I64, NonNullable);
+    let bad = Arc::new(ColumnPlan::array(1, ty.clone(), Span {object:0,offset:0,len:1}, move |_| {
+        inside.get().unwrap().upgrade().unwrap().cancel(0);
+        Err(VortexError::external("cancelled lane"))
+    }));
+    let good = ColumnPlan::resident(PrimitiveArray::from_iter([39i64]).into_array());
+    let col = ColumnPlan::concat(ty,vec![bad,good]).unwrap();
+    let g = one_column(Arc::new(col),Config::new(scandal::session::new_scan_session()));
+    target.set(Arc::downgrade(&g)).unwrap();
+    g.announce(0,Arc::from([0])).unwrap();
+    g.announce(1,Arc::from([1])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    g.next_read(0).unwrap().complete(1,Ok(vec![0].into()));
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else {panic!()};
+    assert_eq!(out.id,1);
+    assert_eq!(values(&out,&g),[39]);
+}
