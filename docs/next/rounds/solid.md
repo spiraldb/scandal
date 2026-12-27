@@ -25,3 +25,9 @@ Five alternating pairs per query, eight DataFusion workers on the cursor, Ohm re
 | V-C20 | 2520.22 → 2527.38 | +0.28% | 1504 → 1509 | 1,829,225,117 → 1,829,225,089 |
 
 No regression over 3%. The first two deltas varied substantially across builds. Treat them as noise. The comparison includes recipe slot locking, list edge retention and prefix subscriptions. Seat checkout and bind state are outside the batch loop.
+
+## Verification
+
+Ohm passed the library (348), cursor integrations including addresses (72), cursor unit suite (48, all four generators at 2,000 each), core and list (24), cursor formats and tables with Vortex join-counts (189), DataFusion (45), serial DuckDB workspace (383), and all 36 Loom models with the three CI log checks. Counts overlap. The sleeping-seat test passed 100 repeats. The separate generated_execution check passed 2,000 cases with Ohm defaults disabled for custom-labels.
+
+Existing ignores stayed in place (1 library, 9 integration, 8 format/table, 3 DuckDB). These include cross-group extrema, element pruning and stopping, ordered empty projections, external indexes, fixed lists, opt-in fixtures and the mixed 20k run.
