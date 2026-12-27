@@ -26,6 +26,9 @@ pub(crate) enum Goal {
 pub struct Lattice {
     plan: Arc<Plan>,
     query: BoundQuery,
+    membership: Option<cursor::Membership>,
+    // An attained integer bound from a seat, in scalar request order.
+    extrema: Vec<arc_swap::ArcSwapOption<vortex_array::scalar::Scalar>>,
     limit: u64,
     order: Option<(crate::fields::Path, bool)>,
     fetch: Option<u64>,
@@ -40,7 +43,9 @@ pub struct Lattice {
 impl Lattice {
     pub fn new(plan: Arc<Plan>, scan: scan::Query, session: VortexSession) -> VortexResult<Self> {
         let (query, limit) = BoundQuery::bind(plan.dtype(), scan, &session)?;
-        Ok(Self { plan, query, limit, order: None, fetch: None, ctx: ExecutionCtx::new(session),
+        let membership = cursor::Membership::bind(&query,&session);
+        let extrema = cursor::extrema(&query,limit);
+        Ok(Self { plan, query, membership, extrema, limit, order: None, fetch: None, ctx: ExecutionCtx::new(session),
             rates: Default::default(), batch: u64::MAX, sources: vec![] })
     }
 

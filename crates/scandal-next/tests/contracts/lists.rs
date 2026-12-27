@@ -83,7 +83,6 @@ fn quantifier(any:bool) -> Expression {
 }
 
 #[test]
-#[ignore = "gap of the cursor: a witness cannot retire later element pages"]
 fn a_witness_retires_the_remaining_pages_of_a_parent() {
     let elements = Arc::new(Plan::concat(ints([1]).dtype().clone(),vec![page(0,1),page(8192,5)]).unwrap());
     let p = lists(elements,&[0,8,8]);
@@ -97,7 +96,6 @@ fn a_witness_retires_the_remaining_pages_of_a_parent() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: proofs over element ranges"]
 fn element_zones_only_cover_their_elements() {
     let zone = |n:i64| Zone { min:Some(n.into()),upper:Some(InclusiveUpper((n+3).into())),null_count:Some(0),..Default::default() };
     let dt = ints([0]).dtype().clone();
@@ -121,7 +119,6 @@ fn transform_selects_one_field() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: a limit reads the whole list page"]
 fn unnest_applies_the_cap_in_passing_element_order() {
     let elements = Arc::new(Plan::concat(ints([1]).dtype().clone(),vec![page(0,1),page(8192,5)]).unwrap());
     let p = lists(elements,&[0,2,4,8]);
@@ -135,7 +132,6 @@ fn unnest_applies_the_cap_in_passing_element_order() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: proofs over element ranges"]
 fn failed_element_zone_is_only_lost_evidence() {
     let stats = Cell::<ZoneTable>::read(Span { object:0,offset:20_000,len:32 },
         |_| Err(vortex_err!("invalid optional map")));
@@ -147,7 +143,6 @@ fn failed_element_zone_is_only_lost_evidence() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: proofs over element ranges"]
 fn element_field_proof_uses_its_own_path() {
     let dt = ints([1]).dtype().clone();
     let zone = Zone { min:Some(1i64.into()),upper:Some(InclusiveUpper(4i64.into())),null_count:Some(0),..Default::default() };
@@ -164,7 +159,6 @@ fn element_field_proof_uses_its_own_path() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: proofs over element ranges"]
 fn a_resident_element_proof_wins_before_a_cold_map() {
     let zone = Zone { min:Some(5i64.into()),null_count:Some(0),..Default::default() };
     let table = ZoneTable::from_zones(ints([0]).dtype().clone(),vec![4].into(),&[zone],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
@@ -201,7 +195,6 @@ fn unnest_describes_only_the_passing_output_page() {
 }
 
 #[test]
-#[ignore = "gap of the cursor: proofs over element ranges"]
 fn a_fetched_element_proof_applies_only_to_elements() {
     let zone = Zone { min:Some(5i64.into()),null_count:Some(0),..Default::default() };
     let table = ZoneTable::from_zones(ints([0]).dtype().clone(),vec![4].into(),&[zone],&mut ExecutionCtx::new(SESSION.clone())).unwrap();
@@ -213,4 +206,32 @@ fn a_fetched_element_proof_applies_only_to_elements() {
     let (rows,reads) = run(p.clone(),project(&p,quantifier(true)),None,Wanted::All);
     assert_eq!(rows,[vec![true.into()],vec![true.into()]]);
     assert_eq!(reads,[20_000]);
+}
+
+#[test]
+fn a_witness_only_retires_its_own_parent() {
+    let elements = Arc::new(Plan::concat(ints([1]).dtype().clone(),
+        vec![page(0,1),page(8192,5),page(16384,9)]).unwrap());
+    let p = lists(elements,&[0,8,12]);
+    let test = list_contains(col("a"),lit(2i64));
+    let (rows,reads) = run(p.clone(),project(&p,test.clone()),None,Wanted::All);
+    assert_eq!(rows,[vec![true.into()],vec![false.into()]]);
+    assert_eq!(reads,[0,16384]);
+
+    // The sibling observes every element, even those past the witness.
+    let emit = Emit::Project(pack([("hit",test),("list",col("a"))],Nullability::NonNullable).bind(p.dtype()).unwrap());
+    let (rows,_) = run(p,emit,None,Wanted::All);
+    assert_eq!(rows[0][1].as_list().elements().unwrap(),(1i64..=8).map(Scalar::from).collect::<Vec<_>>());
+}
+
+#[test]
+fn post_filter_can_reject_the_entire_first_element_page() {
+    let elements = Arc::new(Plan::concat(ints([1]).dtype().clone(),vec![page(0,1),page(8192,5)]).unwrap());
+    let p = lists(elements,&[0,8]);
+    let path = FieldPath::from_name("a");
+    let row = UnnestSpec::virtual_row_dtype(p.dtype(),&path,UnnestNullHandling::Drop).unwrap();
+    let emit = Emit::unnest(UnnestSpec::new(path,pack([("x",col("a"))],Nullability::NonNullable).bind(&row).unwrap())
+        .with_post_filter(gt(col("a"),lit(4i64)).bind(&row).unwrap()));
+    let (rows,_) = run(p,emit,None,Wanted::First(2));
+    assert_eq!(rows,vec![vec![5i64.into()],vec![6i64.into()]]);
 }
