@@ -72,10 +72,10 @@ impl File {
             let evaluate = (compute - cpu).max(0.);
             let rest = read + evaluate;
             let goal = Goal::Test(id);
-            let (_, cut, empty) = book.filter(goal, 0);
+            let (cut, empty) = book.rejection(goal, span.end - span.start);
             // A rejected row spares evaluation. A page is saved only
             // when nothing still needs it.
-            let saved = cut * evaluate + empty.unwrap_or(cut) * read;
+            let saved = cut * evaluate + empty * read;
             let mut offer = |action, gain: f64| {
                 if best.as_ref().is_none_or(|&(_, _, score)| gain > score) {
                     best = Some((k, action, gain));
@@ -91,14 +91,13 @@ impl File {
             }
             let generation = test.generation();
             let rate = |col: usize, kind| {
-                book.return_on(goal, generation, &lattice.query.columns[col].path, kind)
-                    .unwrap_or(1.)
+                book.evidence_price(goal, generation, &lattice.query.columns[col].path, kind)
             };
             if let [col] = test.input.columns[..]
                 && !test.is_advice()
                 && !lattice.query.columns[col].dtype.is_struct()
                 && test.decided_by() == Some(&lattice.query.columns[col].path)
-                && let p = rate(col, Kind::Dictionary)
+                && let (p, _, _) = rate(col, Kind::Dictionary)
                 && p > 0.
                 && let Some((entries, codes)) = self.entries(d, col, span, rows)
             {
@@ -120,7 +119,7 @@ impl File {
                     offer(Next::Map(index, None), f64::INFINITY);
                     continue;
                 }
-                let p = rate(*col, *kind);
+                let (p, ns, _) = rate(*col, *kind);
                 if p == 0. {
                     continue;
                 }
@@ -152,12 +151,12 @@ impl File {
                 let credit = own + other + cost(later, 0., 0.);
                 let paid = if shared { p * map } else { map };
                 let trips = if map == 0. { 0. } else if shared { 1. - p } else { 1. };
-                offer(Next::Map(index, None), p * credit - cost(paid, trips, 0.));
+                offer(Next::Map(index, None), p * credit - cost(paid, trips, ns));
                 if later > 0. && first > 0. && !shared && input.finer.is_none()
                     && !d.prefix && d.reads > 1 && d.workers > 1
                 {
                     offer(Next::Map(index, Some(j)),
-                        p * (credit - cost(first, 0., 0.)) - cost(map, 0., 0.));
+                        p * (credit - cost(first, 0., 0.)) - cost(map, 0., ns));
                 }
             }
         }

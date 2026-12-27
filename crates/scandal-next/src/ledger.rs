@@ -56,6 +56,7 @@ struct Filter {
     rows: u64,
     rejected: u64,
     empty: u64,
+    emptied_rows: u64,
     batches: u64,
     rate: Option<f64>,
     work: scandal_next_core::Work,
@@ -71,16 +72,10 @@ struct Experience {
     saved: f64,
     settled: f64,
     attempts: u32,
+    nanos: f64,
 }
 
 impl Experience {
-    fn update(&mut self, fraction: f64) {
-        self.observations = self.observations.saturating_add(1);
-        let weight = 1.0 / f64::from(self.observations.min(8));
-        self.saved += weight * (fraction - self.saved);
-        self.settled += weight * (f64::from(fraction == 1.) - self.settled);
-    }
-
     fn estimate(&self) -> (f64, f64) {
         if self.observations >= 2 && self.saved == 0. {
             return (0., 0.);
@@ -317,7 +312,7 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
         tested: u64,
         decided: u64,
     ) {
-        self.0.lock().observed(key, path, kind, tested, decided);
+        self.0.lock().observed(key, path, kind, tested, decided, 0);
     }
 
     pub fn filtered(&self, key: (K, Generation), rows: u64, rejected: u64, nanos: u64) {
@@ -331,18 +326,23 @@ impl<K: Eq + Hash + Copy> Ledger<K> {
 }
 
 impl<K: Eq + Hash + Copy> Rates<K> {
-    /// Before any observation, only the upper bound is known.
-    pub(crate) fn return_on(
-        &self,
-        goal: K,
-        generation: Generation,
-        path: &Path,
-        kind: Kind,
-    ) -> Option<f64> {
-        self.evidence
-            .get(&(goal, path.clone(), kind))
-            .filter(|e| e.generation == generation)
-            .map(|e| e.saved)
+    /// Half a success and half a miss before the first observation.
+    pub(crate) fn evidence_price(
+        &self, goal: K, generation: Generation, path: &Path, kind: Kind,
+    ) -> (f64, f64, bool) {
+        let Some(e) = self.evidence.get(&(goal, path.clone(), kind))
+            .filter(|e| e.generation == generation) else { return (0.5, 0., false) };
+        let n = f64::from(e.observations);
+        ((e.saved * n + 0.5) / (n + 1.), e.nanos, true)
+    }
+
+    /// A one-row residual contributes one row of evidence about empty
+    /// stretches. Start with one stretch at the observed rejection rate.
+    pub(crate) fn rejection(&self, goal: K, rows: u64) -> (f64, f64) {
+        let Some(f) = self.filters.get(&goal) else { return (0.5, 0.5) };
+        let cut = (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.);
+        let weight = rows.max(1) as f64;
+        (cut, (f.emptied_rows as f64 + weight * cut) / (f.rows as f64 + weight))
     }
 
     pub(crate) fn width(&self, col: usize) -> Option<u64> {
@@ -382,6 +382,7 @@ impl<K: Eq + Hash + Copy> Rates<K> {
         kind: Kind,
         tested: u64,
         decided: u64,
+        nanos: u64,
     ) {
         if tested == 0 {
             return;
@@ -400,7 +401,14 @@ impl<K: Eq + Hash + Copy> Rates<K> {
                 ..Default::default()
             }
         }
-        entry.update(decided as f64 / tested as f64);
+        entry.observations = entry.observations.saturating_add(1);
+        // Keep adapting after a change of distribution without
+        // fixing the history length in advance.
+        let weight = 1. / f64::from(entry.observations).sqrt();
+        let fraction = decided as f64 / tested as f64;
+        entry.saved += weight * (fraction - entry.saved);
+        entry.settled += weight * (f64::from(tested == decided) - entry.settled);
+        entry.nanos += weight * (nanos as f64 - entry.nanos);
     }
 
     #[cfg(test)]
@@ -434,6 +442,7 @@ impl<K: Eq + Hash + Copy> Rates<K> {
         entry.rejected += rejected;
         entry.batches += 1;
         entry.empty += u64::from(rows == rejected);
+        entry.emptied_rows += rows * u64::from(rows == rejected);
         if rows > 0 && nanos > 0 {
             entry.work.add(rows, nanos);
             let rate = nanos as f64 / rows as f64;
@@ -632,6 +641,23 @@ mod tests {
         offers.push(map(b));
         assert_eq!(with_map(&offers), 105.);
         assert_eq!(Offer::choose(&offers), Some(Action::Evidence(0)));
+    }
+
+    #[test]
+    fn a_miss_can_recover_and_a_residual_is_not_a_full_stretch() {
+        let mut book = Rates::default();
+        let path = Path::from(scandal::FieldOrdinal(0));
+        let price = |book: &Rates<usize>| book.evidence_price(0, 0, &path, Kind::Membership);
+        book.observed((0, 0), &path, Kind::Membership, 10, 0, 2300);
+        let (p, cpu, _) = price(&book);
+        assert!(p > 0. && p < 0.5 && cpu == 2300.);
+        book.observed((0, 0), &path, Kind::Membership, 10, 10, 1100);
+        assert!(price(&book).0 > p);
+        book.filtered((0, 0), 65536, 65535, 1);
+        book.filtered((1, 0), 1, 1, 1);
+        let a = book.rejection(0, 65536).1;
+        let b = book.rejection(1, 65536).1;
+        assert!(a / 1. > b / 10. && b < 1.);
     }
 
     #[test]

@@ -269,7 +269,10 @@ impl File {
         let goal = Goal::Test(id);
         let generation = test.generation();
         let column = &self.cols[col];
-        if d.lattice.rates.load().return_on(goal, generation, path, Kind::Dictionary) == Some(0.) {
+        let shared = matches!(column.1.shape(), Shape::Dict { .. });
+        let domain = &self.domains[id.0 as usize];
+        if shared && let Some(&reject) = domain.get() {
+            if reject { *live = RowSet::empty() }
             return Ok(());
         }
         let (mut tried, mut saved) = (0, 0);
@@ -296,6 +299,10 @@ impl File {
                 let dict = entries.downcast::<Dictionary>().unwrap();
                 let proof =
                     test.prove_values(page.clone(), &dict.array, &mut d.lattice.ctx.clone())?;
+                if shared && domain.set(proof.reject.len() == page.end - page.start).is_err() {
+                    *live = live.difference(&proof.reject);
+                    continue;
+                }
                 tried += page.end - page.start;
                 saved += proof.reject.len();
                 *live = live.difference(&proof.reject);
@@ -304,7 +311,7 @@ impl File {
         if tried > 0 {
             d.lattice.rates.rcu(|old| {
                 let mut book = Book::clone(old);
-                book.observed((goal, generation), path, Kind::Dictionary, tried, saved);
+                book.observed((goal, generation), path, Kind::Dictionary, tried, saved, 0);
                 Arc::new(book)
             });
         }
@@ -328,6 +335,7 @@ impl File {
         push: &SendWork<'_>,
         fields: &mut Fields,
         i: usize,
+        now: &dyn Fn() -> u64,
     ) -> VortexResult<()> {
         let strip = self.strip(i);
         let trial = strip.trial.lock().take();
@@ -354,6 +362,7 @@ impl File {
             if !installed.load(Relaxed) {
                 // Learn once over the scope the map answers. Its buyer's
                 // stretch alone may see none of the pages it rules out.
+                let started = now();
                 let previous = self.proofs.load();
                 let tests = &previous.as_ref().unwrap().1;
                 let before = self.undecided(range, tests, id);
@@ -363,13 +372,25 @@ impl File {
                 if let Some(table) = lattice.table(cell, &at) {
                     tables.push((range.clone(), vec![(*col, table)]));
                     let version = d.proof_version();
-                    let next = lattice.judge(&tables)?;
+                    // Each table is a separate meet. Revisit earlier
+                    // facts only when the bound itself has changed.
+                    let next = if version == previous.as_ref().unwrap().0 {
+                        let mut added = lattice.judge(&tables[tables.len() - 1..])?;
+                        for ((_, yes, no), (_, accept, reject)) in added.iter_mut().zip(tests) {
+                            *yes = accept.union(yes);
+                            *no = reject.union(no);
+                        }
+                        added
+                    } else {
+                        lattice.judge(&tables)?
+                    };
                     let (_, accept, reject) = &next[id.0 as usize];
                     decided = before.len() - before.difference(reject).difference(accept).len();
                     self.proofs.store(Some(Arc::new((version, next))));
                 }
                 installed.store(true, Release);
                 drop(tables);
+                let elapsed = now().saturating_sub(started);
                 lattice.rates.rcu(|old| {
                     let mut book = Book::clone(old);
                     book.observed(
@@ -378,6 +399,7 @@ impl File {
                         *kind,
                         before.len(),
                         decided,
+                        elapsed,
                     );
                     Arc::new(book)
                 });

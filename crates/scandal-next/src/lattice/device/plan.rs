@@ -17,7 +17,8 @@ pub(super) type Group = (usize, Range<u64>, u64, Arc<Scope>);
 
 pub(super) type Cold = Vec<(Range<u64>, usize, Kind, Arc<dyn AnyCell>)>;
 
-pub(super) type Tables = Vec<(Range<u64>, Vec<(usize, Arc<ZoneTable>)>)>;
+type Region = (Range<u64>, Vec<(usize, Arc<ZoneTable>)>);
+pub(super) type Tables = Vec<Region>;
 
 impl Lattice {
     /// The files, or the groups of the only one, with their addresses and where they stand in the
@@ -364,7 +365,7 @@ impl Lattice {
         ))
     }
 
-    pub(super) fn judge(&self, tables: &Tables) -> VortexResult<Tests> {
+    pub(super) fn judge(&self, tables: &[Region]) -> VortexResult<Tests> {
         let mut ctx = self.ctx.clone();
         self.query
             .conditions

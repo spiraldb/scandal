@@ -52,6 +52,7 @@ pub(super) struct File {
     retained: Vec<Vec<AtomicUsize>>,
     selected: Option<RowSet>,
     conditions: usize,
+    domains: Vec<OnceLock<bool>>,
     pub(super) scope: Scope,
 }
 pub(crate) struct Strip {
@@ -277,6 +278,7 @@ impl Device {
             strips,
             proofs,
             selected: selected_rows,
+            domains: lattice.query.conditions.iter().map(|_| OnceLock::new()).collect(),
             conditions: lattice.query.conditions.iter().count(),
             scope,
         });
@@ -498,7 +500,7 @@ impl File {
 
         for i in range {
             match goal {
-                Goal::Entries => self.apply_proof(d, push, fields, i)?,
+                Goal::Entries => self.apply_proof(d, push, fields, i, now)?,
                 Goal::Rank => {
                     if i < self.through.load(Acquire) {
                         self.choose(d, push, fields, goal, i, None)?
