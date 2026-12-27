@@ -541,9 +541,10 @@ impl<C: Codec> ErasedCodec for C {
 }
 
 impl Leaf {
-    /// Number of equal-size records to group when refining a byte span.
-    pub fn fixed_rows(stride: u64) -> u64 {
-        crate::policy::RUN_BYTES.div_ceil(stride)
+    /// Every fixed record is independently addressable. Joining across
+    /// missing rows is a decision for the read pull, after selection.
+    pub fn fixed_rows(_stride: u64) -> u64 {
+        1
     }
 
     /// Joins neighbours, whose ends in rows and bytes are given, until they are worth a read.

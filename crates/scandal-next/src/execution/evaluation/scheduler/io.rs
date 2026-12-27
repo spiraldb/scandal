@@ -284,8 +284,14 @@ impl Scheduler {
         if self.more() == 0 {
             return None;
         }
-        // 8. Never pay more gap bytes than the fragment, or than a setup or one turn buys.
-        let gap = self.gap();
+        // A scattered request can name many individual records. Price
+        // the missing bytes against a request at the host's read depth.
+        let scatter = self.program.query.rows.is_some();
+        let gap = if scatter {
+            self.link.scatter_gap(self.reads)
+        } else {
+            self.gap()
+        };
         let mut queue = self.wants.queue.lock();
         // Others may have taken what was left, or the last flight.
         if self.more() == 0 {
@@ -367,7 +373,7 @@ impl Scheduler {
             if useful
                 && (next.key().source != seed.source
                     || to - run.start > u32::MAX as u64
-                    || from.saturating_sub(run.end) > gap.min(span.len.into())
+                    || from.saturating_sub(run.end) > if scatter { gap } else { gap.min(span.len.into()) }
                     || !credit.extend(to.saturating_sub(run.end) as usize))
             {
                 break;
