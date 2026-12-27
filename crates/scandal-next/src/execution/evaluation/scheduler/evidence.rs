@@ -446,7 +446,7 @@ impl Inputs {
     pub(super) fn entries(
         &self,
         d: &Scheduler,
-    ) -> Option<&[(Address, Input<VortexResult<Bytes>, Op>)]> {
+    ) -> Option<&[crate::decode::scope::Arg<Op>]> {
         let entries = &self.args[self.direct..];
         if self.finer.is_some()
             || !matches!(self.plan.shape(), Shape::Dict { .. })

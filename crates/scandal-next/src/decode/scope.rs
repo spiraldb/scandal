@@ -73,7 +73,8 @@ impl Sources {
     }
 }
 
-pub(crate) type Args<W> = Vec<(Address, Arc<Slot<VortexResult<Bytes>, W>>)>;
+pub(crate) type Arg<W> = (Address, Arc<Slot<VortexResult<Bytes>, W>>);
+pub(crate) type Args<W> = Vec<Arg<W>>;
 type Keys<W> = FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, W>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
@@ -274,9 +275,7 @@ impl<W> Scope<W> {
         {
             return Some(keys);
         }
-        if self.held.get().is_none() {
-            return None;
-        }
+        self.held.get()?;
         let keys = self.keys.lock();
         keys.contains_key(key).then_some(keys)
     }

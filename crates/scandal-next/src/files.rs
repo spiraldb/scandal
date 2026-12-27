@@ -1,6 +1,6 @@
 //! A bind and its executions share pins. Only readers own open files.
 use once_cell::race::OnceBox;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use vortex_buffer::ByteBuffer;
@@ -27,7 +27,7 @@ impl<L, V: Eq> Files<L, V> {
                 revision: i.to_le_bytes().to_vec(),
             })
             .collect();
-        let mut pins = HashMap::new();
+        let mut pins = FxHashMap::default();
         let versions = objects
             .iter()
             .map(|o| {

@@ -500,9 +500,9 @@ impl Work {
         let Target::Field(column, plan, _) = &self.target else {
             unreachable!()
         };
-        g.decoded.fetch_add(array.nbytes() as u64, Relaxed);
+        g.decoded.fetch_add(array.nbytes(), Relaxed);
         // A sparse take can still reference the entire page.
-        g.expansion.fetch_max(array.nbytes() as u64, Relaxed);
+        g.expansion.fetch_max(array.nbytes(), Relaxed);
         g.make_room(g.headroom());
         let memory = &g.io.memory;
         let Some((_, source)) =
@@ -551,7 +551,7 @@ impl Work {
         self.args.clear();
         self.cells.clear();
         self.storage.clear();
-        g.packed.fetch_add(array.nbytes() as u64, Relaxed);
+        g.packed.fetch_add(array.nbytes(), Relaxed);
         let value = (array, Arc::new(backing));
         vortex_ensure!(
             value.0.len() as u64 == selected.len(),
