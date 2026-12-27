@@ -156,7 +156,13 @@ impl File {
                         residual: per_visit(rest, link, left, visits, wave),
                     };
                     let buy = Purchase {
-                        id, version, weight: state.0.len() as f64 / width,
+                        id, version,
+                        // A map is judged over its entire undecided domain,
+                        // independent of the residual that first wanted it.
+                        weight: match next {
+                            Next::Map(..) => 1.,
+                            Next::Values(_) => state.0.len() as f64 / width,
+                        },
                         cost: (proof.step + proof.residual - exact).max(0.),
                         gain: proof.residual, retry: false, miss: proof.miss(reject),
                     };
@@ -190,7 +196,7 @@ impl File {
         let plan = Finish::new(&terms, if shared { &bills } else { &[] }, wait);
         let (head, best) = choose(&plan, &bills, &mut offers, &mut state.2, &d.learning);
         let Some(index) = best else { return Some(head) };
-        let Offer { next, key, buy, .. } = offers.swap_remove(index);
+        let Offer { next, key, buy, joined, .. } = offers.swap_remove(index);
         let fields = fields.unwrap();
         let trial = match next {
             Next::Values(args) => {
@@ -199,7 +205,7 @@ impl File {
             }
             Next::Map(index, overlap) => {
                 let table = &self.cold[index];
-                if table.buyer.set(buy).is_err() && buy.retry {
+                if !joined && table.buyer.set(buy).is_err() {
                     d.learning[&key].withdraw(buy);
                 }
                 fields.push(Want::Proof(i, index));
@@ -231,7 +237,7 @@ fn choose(
             }
             o.proof.after(plan, o.k)
         } + plan.exposed(o.joined && bills[head].is_empty());
-        if q < price {
+        if q < price && (o.joined || learning[&o.key].get(o.buy.version).affordable(o.buy)) {
             best = Some(index);
             price = q;
         }
@@ -253,6 +259,10 @@ fn choose(
             return (head, Some(index));
         }
     }
+    let best = best.filter(|&i| {
+        let o = &offers[i];
+        o.joined || learning[&o.key].reserve(o.buy)
+    });
     (head, best)
 }
 

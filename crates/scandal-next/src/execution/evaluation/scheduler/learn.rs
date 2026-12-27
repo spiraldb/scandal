@@ -1,5 +1,5 @@
 //! One independent history per condition, physical input and evidence kind.
-//! A retry is the only purchase that reserves a turn across files.
+//! All files draw on the same expected saving before a result arrives.
 use super::*;
 
 #[derive(Clone, Copy, Default)]
@@ -15,6 +15,8 @@ pub(super) struct History {
     failed: u64,
     credit: f64,
     pending: bool,
+    outstanding: f64,
+    buyers: usize,
     pub cpu: f64,
 }
 
@@ -38,11 +40,27 @@ impl History {
         (self.rejects + 0.5) / (self.trials + 1.)
     }
 
+    // A run of losses, including the cost already committed by other
+    // buyers, must fit in the expected saving of a hit. With observed
+    // wins, only the fraction at risk on a miss needs underwriting.
+    pub fn affordable(self, buy: Purchase) -> bool {
+        !self.pending && self.loss + self.outstanding * (1. - self.p()) < self.p() * buy.gain
+    }
+
+    fn release(&mut self, buy: Purchase) {
+        if buy.retry {
+            self.pending = false;
+        } else {
+            self.buyers = self.buyers.saturating_sub(1);
+            self.outstanding = if self.buyers == 0 { 0. } else { (self.outstanding - buy.cost).max(0.) };
+        }
+    }
+
     fn sample(&mut self, buy: Purchase, hit: f64, rejected: f64, cpu: u64) {
         let w = buy.weight;
         let net = hit * buy.gain - buy.cost;
+        self.release(buy);
         if buy.retry {
-            self.pending = false;
             if net > 0. {
                 // Keep consecutive profitable samples. At a break-even
                 // above 3/4 one hit alone cannot justify regular use.
@@ -78,7 +96,7 @@ impl History {
     }
 
     fn decline(&mut self, cost: f64, gain: f64) -> Option<bool> {
-        if self.pending || gain <= cost || cost <= 0. {
+        if self.pending || self.buyers != 0 || gain <= cost || cost <= 0. {
             return None;
         }
         self.credit += ((gain - cost) / cost).min(1.);
@@ -117,6 +135,14 @@ impl Learn {
             }
         }
     }
+    pub fn reserve(&self, buy: Purchase) -> bool {
+        self.update(buy.version, |h| {
+            if !h.affordable(buy) { return None }
+            h.buyers += 1;
+            h.outstanding += buy.cost;
+            Some(true)
+        })
+    }
     pub fn decline(&self, buy: Purchase) -> bool {
         self.update(buy.version, |h| h.decline(buy.cost, buy.gain))
     }
@@ -124,8 +150,8 @@ impl Learn {
     /// It will report against its own condition, so release our turn.
     pub fn withdraw(&self, buy: Purchase) {
         self.update(buy.version, |h| {
-            h.pending = false;
-            h.credit = 2. * h.failed as f64 + 1.;
+            h.release(buy);
+            if buy.retry { h.credit = 2. * h.failed as f64 + 1.; }
             Some(true)
         });
     }
@@ -172,6 +198,7 @@ mod tests {
         let s = Learn::default();
         let mut b = purchase();
         b.gain = 1.25;
+        b.retry = true;
         for _ in 0..3 { assert!(!s.decline(b)) }
         assert!(s.decline(b));
         assert!(!s.decline(b));
@@ -202,6 +229,20 @@ mod tests {
         for _ in 0..500 { h.sample(b, 1., 1., 0); }
         for _ in 0..4 { h.sample(b, 0.01, 0.01, 0); }
         assert!(h.p() < 0.30);
+    }
+
+    #[test]
+    fn outstanding_buys_and_completed_misses_draw_on_one_saving() {
+        let s = Learn::default();
+        let b = purchase();
+        for _ in 0..3 { assert!(s.reserve(b)); }
+        assert!(!s.reserve(b));
+        assert!(!s.decline(b));
+        s.withdraw(b);
+        assert!(s.reserve(b));
+        s.observe(b, 0., 0., 25);
+        assert!(!s.reserve(b));
+        assert!(s.reserve(Purchase { version: 1, ..b }));
     }
 
     #[test]

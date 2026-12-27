@@ -408,7 +408,7 @@ impl File {
                 if !before.is_empty() {
                     let rows = before.len() as f64;
                     history.observe(buy, decided as f64 / rows, rejected as f64 / rows, elapsed);
-                } else if buy.retry {
+                } else {
                     history.withdraw(buy);
                 }
             }
