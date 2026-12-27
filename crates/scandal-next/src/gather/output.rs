@@ -4,14 +4,14 @@ use super::*;
 use crate::decode::{backing::{self, Backing}, lists};
 use scandal_next_core::work::Charge;
 use std::sync::atomic::AtomicUsize;
-use vortex_array::{ArrayRef, IntoArray, arrays::{ChunkedArray, PrimitiveArray, StructArray}, validity::Validity};
+use vortex_array::{ArrayRef, IntoArray, builtins::ArrayBuiltins, arrays::{PrimitiveArray, StructArray}, validity::Validity};
 
 type Value = (ArrayRef, Arc<Vec<Backing>>);
 
 #[derive(Default, Clone)]
 struct Column {
     parts: Vec<Value>,
-    len: u64,
+    sources: Vec<u32>,
     indices: Vec<u64>,
 }
 
@@ -53,12 +53,13 @@ impl Batch {
     pub(super) fn put(&self, col: usize, value: &Value, hits: &[Hit]) {
         let mut dest = self.columns[col].lock();
         if dest.indices.is_empty() {
+            dest.sources.resize(self.positions.len(), 0);
             dest.indices.resize(self.positions.len(), 0);
         }
         for hit in hits {
-            dest.indices[hit.ordinal as usize] = dest.len + hit.lane;
+            dest.sources[hit.ordinal as usize] = dest.parts.len() as u32;
+            dest.indices[hit.ordinal as usize] = hit.lane;
         }
-        dest.len += value.0.len() as u64;
         dest.parts.push(value.clone());
     }
 
@@ -76,7 +77,7 @@ impl Batch {
         for (&i, col) in g.columns.iter().zip(&self.columns) {
             let dtype = schema.field_by_index(i).unwrap();
             names.push(schema.names()[i].clone());
-            let Column { parts, indices, .. } = col.lock().clone();
+            let Column { parts, indices, sources } = col.lock().clone();
             let array = if parts.is_empty() {
                 lists::empty(&dtype)
             } else {
@@ -84,8 +85,14 @@ impl Batch {
                     inputs.extend(b.iter().cloned());
                     a
                 }).collect::<Vec<_>>();
-                let taken = ChunkedArray::try_new(parts, dtype)?.into_array()
-                    .take(PrimitiveArray::from_iter(indices).into_array())?;
+                // The destination already knows its source and lane. A
+                // chunked take would sort them back into source order.
+                let lanes = PrimitiveArray::from_iter(indices).into_array();
+                let taken = if parts.len() == 1 {
+                    parts[0].clone().take(lanes)?
+                } else {
+                    PrimitiveArray::from_iter(sources).into_array().interleave(parts, lanes)?
+                };
                 // A take can create new indirections, including constant children.
                 block::compact(taken, &mut ctx)?
             };
