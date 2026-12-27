@@ -97,6 +97,39 @@ fn byte_order_proof_must_cross_pages_and_resolve_prefixes() -> VortexResult<()> 
     Ok(())
 }
 
+#[test]
+fn byte_order_checks_each_length_and_utf8() -> VortexResult<()> {
+    let append = |values: &[&[u8]]| {
+        let mut out = PageAccumulator::new(
+            PageLayout::ByteArray { utf8: true },
+            values.len(),
+            BufferAllocatorRef::static_ref(),
+        );
+        out.append_page(
+            &plain_byte_array_bytes(values),
+            Encoding::PLAIN,
+            values.len(),
+            &PageValidity::NonNullable(values.len()),
+            None,
+            0,
+            values.len(),
+            None,
+        )?;
+        out.finish(&DType::Utf8(Nullability::NonNullable), None)
+    };
+    // The first record has the mean length, but the next two differ.
+    let array = append(&[&[b'a'; 16], &[b'b'; 15], &[b'c'; 17]])?;
+    assert_eq!(
+        array
+            .execute::<VarBinViewArray>(&mut test_session().create_execution_ctx())?
+            .bytes_at(2)
+            .as_slice(),
+        &[b'c'; 17]
+    );
+    assert!(append(&[&[b'a'; 16], &[0xff; 16]]).is_err());
+    Ok(())
+}
+
 fn rle_single_run(bit_width: u8, value: u32, count: usize) -> Bytes {
     let mut out = vec![bit_width];
     let mut header = (count as u64) << 1;
