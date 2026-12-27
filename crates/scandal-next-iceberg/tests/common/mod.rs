@@ -151,6 +151,9 @@ impl Table {
     }
 
     pub fn positions(&mut self, part: i32, target: Option<usize>, rows: &[(usize, u64)]) -> usize {
+        self.position_groups(part,target,rows,7)
+    }
+    pub fn position_groups(&mut self, part:i32,target:Option<usize>,rows:&[(usize,u64)], group:usize)->usize {
         let names = StringArray::from_iter_values(rows.iter().map(|r| r.0.to_string()));
         let pos = Int64Array::from_iter_values(rows.iter().map(|r| r.1 as i64));
         let bytes = parquet(
@@ -158,7 +161,7 @@ impl Table {
                 ("file_path", Some(2147483546), Arc::new(names)),
                 ("pos", Some(2147483545), Arc::new(pos)),
             ],
-            7,
+            group,
             false,
         );
         let id = self.objects.len();

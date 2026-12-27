@@ -18,6 +18,7 @@ vortex-error.workspace = true
 vortex-session.workspace = true
 
 [dev-dependencies]
+scandal-next = { path = "../scandal-next", features = ["gather"] }
 apache-avro = "0.22"
 arrow-schema.workspace = true
 roaring.workspace = true
