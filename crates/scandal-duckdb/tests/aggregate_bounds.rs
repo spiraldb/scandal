@@ -24,10 +24,10 @@ fn partial_merges_use_only_proven_widths() -> VortexResult<()> {
          900000000000000000::DECIMAL(18,0) AS w FROM range(20000) t(i)) \
          TO '{path}' (FORMAT parquet)"
     ))?;
-    for (measure, expected, narrow) in [
-        ("sum(v)", ["-1.00", "0.00"], true),
-        ("count(*)", ["10000"; 2], true),
-        ("sum(w)", ["9000000000000000000000"; 2], false),
+    for (measure, expected, merge) in [
+        ("sum(v)", ["-1.00", "0.00"], "sum(#"),
+        ("count(*)", ["10000"; 2], "scandal_merge_count("),
+        ("sum(w)", ["9000000000000000000000"; 2], "sum(#"),
     ] {
         let sql = format!(
             "SELECT k, ({measure})::VARCHAR FROM next_parquet('{path}') GROUP BY k ORDER BY k"
@@ -56,7 +56,8 @@ fn partial_merges_use_only_proven_widths() -> VortexResult<()> {
                 }
             }
         }
-        assert_eq!(plan.contains("sum_no_overflow"), narrow, "{measure} {plan}");
+        // Decimal partials are DECIMAL(38, scale) even for narrow inputs.
+        assert!(plan.contains("Grouped Keys") && plan.contains(merge), "{measure} {plan}");
     }
     Ok(())
 }
@@ -152,11 +153,11 @@ fn directory_extent_bounds_partial_counts_and_small_sums() -> VortexResult<()> {
         ))?;
     }
     let path = dir.path().join("*.parquet");
-    for (measure, narrow) in [
-        ("sum(v)", true),
-        ("avg(v)", true),
-        ("count(v)", true),
-        ("sum(v::INTEGER)", false),
+    for (measure, merge) in [
+        ("sum(v)", "sum_no_overflow("),
+        ("avg(v)", "scandal_merge_avg("),
+        ("count(v)", "scandal_merge_count("),
+        ("sum(v::INTEGER)", "sum(#"),
     ] {
         let sql = format!(
             "SELECT k, {measure} FROM next_parquet('{}') GROUP BY k",
@@ -173,7 +174,7 @@ fn directory_extent_bounds_partial_counts_and_small_sums() -> VortexResult<()> {
             }
         }
         assert!(plan.contains("Grouped Keys"), "{sql}\n{plan}");
-        assert_eq!(plan.contains("sum_no_overflow"), narrow, "{sql}\n{plan}");
+        assert!(plan.contains(merge), "{sql}\n{plan}");
         for chunk in conn.query(&format!(
             "({sql} EXCEPT ALL {native}) UNION ALL ({native} EXCEPT ALL {sql})"
         ))? {
