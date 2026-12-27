@@ -119,51 +119,71 @@ fn cancelled_flight_does_not_feed_a_later_batch() {
 fn generated_cases() {
     let count = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |v| v.parse().unwrap());
     for seed in 0..count {
-        let mut state = seed as u64 + 1;
-        let mut pick = |n: u64| {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (state >> 32) % n
-        };
-        let (g, _) = fixture([1, 128, 4096][pick(3) as usize]);
-        let mut reads = vec![];
-        let mut expected = VecDeque::new();
-        let mut left = 1 + pick(8);
-        let mut ended = false;
-        for _ in 0..1000 {
-            if left != 0 && pick(3) == 0 {
-                left -= 1;
-                let rows: Vec<u64> = (0..pick(12)).map(|_| pick(12)).collect();
-                g.announce(left, rows.clone().into()).unwrap();
-                expected.push_back((left, rows));
-            }
-            if left == 0 && !ended {
-                g.end();
-                ended = true;
-            }
-            if !expected.is_empty() && pick(23) == 0 {
-                let i = pick(expected.len() as u64) as usize;
-                g.cancel(expected.remove(i).unwrap().0);
-            }
-            g.turn().unwrap();
-            if let Some(read) = g.next_read(0) { reads.push(read) }
-            if !reads.is_empty() && pick(3) != 0 {
-                let read = reads.swap_remove(pick(reads.len() as u64) as usize);
-                if pick(7) != 0 { land(read) }
-            }
-            if pick(2) == 0 && let Poll::Ready(batch) = g.pop().unwrap() {
-                let Some(batch) = batch else {
-                    assert!(expected.is_empty() && ended, "seed {seed}");
-                    break
-                };
-                let (id, rows) = expected.pop_front().unwrap();
-                assert_eq!(batch.id, id, "seed {seed}");
-                assert_eq!(values(&batch, &g), rows.iter().map(|&r| r as i64).collect::<Vec<_>>(), "seed {seed}");
-            }
+        for with_deletes in [false, true] {
+            exercise(seed, with_deletes);
         }
-        assert!(ended && expected.is_empty(), "seed {seed}");
-        drop(reads);
-        assert_eq!(g.io.memory.drawn(), 0, "seed {seed}");
     }
+}
+
+fn exercise(seed: usize, with_deletes: bool) {
+    let mut state = seed as u64 + 1;
+    let mut pick = |n: u64| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 32) % n
+    };
+    let limit = [1, 128, 4096][pick(3) as usize];
+    let (g, _) = fixture(limit);
+    let deleted = |row: u64| with_deletes && seed as u64 & (1 << row) != 0;
+    let g = if with_deletes {
+        let rows = (0..12).filter(|&r| deleted(r)).collect();
+        let flags = Cell::ready(scandal::kernel::RowSet::from_indices(rows).unwrap());
+        let file = Plan::deleting(g.plan.clone(), flags).unwrap();
+        let dir = Directory::plan(file.dtype().clone(), vec![Cell::ready(Arc::new(file))]);
+        let mut config = Config::new(g.ctx.session().clone());
+        config.memory = limit;
+        Gather::open(Arc::new(dir), vec![0], config).unwrap()
+    } else { g };
+    let mut reads = vec![];
+    let mut expected = VecDeque::new();
+    let mut left = 1 + pick(8);
+    let mut ended = false;
+    for _ in 0..1000 {
+        if left != 0 && pick(3) == 0 {
+            left -= 1;
+            let rows: Vec<u64> = (0..pick(12)).map(|_| pick(12)).collect();
+            g.announce(left, rows.clone().into()).unwrap();
+            expected.push_back((left, rows));
+        }
+        if left == 0 && !ended {
+            g.end();
+            ended = true;
+        }
+        if !expected.is_empty() && pick(23) == 0 {
+            let i = pick(expected.len() as u64) as usize;
+            g.cancel(expected.remove(i).unwrap().0);
+        }
+        g.turn().unwrap();
+        if let Some(read) = g.next_read(0) { reads.push(read) }
+        if !reads.is_empty() && pick(3) != 0 {
+            let read = reads.swap_remove(pick(reads.len() as u64) as usize);
+            if pick(7) != 0 { land(read) }
+        }
+        if pick(2) == 0 && let Poll::Ready(batch) = g.pop().unwrap() {
+            let Some(batch) = batch else {
+                assert!(expected.is_empty() && ended, "seed {seed}");
+                break
+            };
+            let (id, rows) = expected.pop_front().unwrap();
+            assert_eq!(batch.id, id, "seed {seed}");
+            let gone = rows.iter().enumerate().filter_map(|(i, &r)| deleted(r).then_some(i as u32));
+            assert_eq!(batch.missing(), gone.collect::<Vec<_>>(), "seed {seed}");
+            let kept = rows.into_iter().filter(|&r| !deleted(r)).map(|r| r as i64);
+            assert_eq!(values(&batch, &g), kept.collect::<Vec<_>>(), "seed {seed}");
+        }
+    }
+    assert!(ended && expected.is_empty(), "seed {seed}");
+    drop(reads);
+    assert_eq!(g.io.memory.drawn(), 0, "seed {seed}");
 }
 
 #[test]
