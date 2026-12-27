@@ -206,6 +206,10 @@ fn main() -> VortexResult<()> {
         scandal_duckdb::initialize(&db)?;
         let conn = db.connect()?;
         conn.query(&format!("SET threads={threads}"))?;
+        if path.starts_with("http://") {
+            conn.query("LOAD httpfs")?;
+            conn.query("SET GLOBAL enable_external_file_cache=false")?;
+        }
         if engine == "cursor" || phase.is_some() && arm == 2 {
             conn.query("SET scandal_next_cursor=true")?;
         }
