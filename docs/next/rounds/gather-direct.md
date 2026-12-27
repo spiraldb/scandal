@@ -13,6 +13,18 @@ Batches own output slots. Blocks carry (batch, ordinal, lane) subscribers. Last 
 
 50 targeted gather, worker, pull and reader tests including both generators at 2,000 cases, 10 core work tests and the default build passed. No whole suites.
 
+## Filtered Lance scan
+
+7b10960e7 / reviewed 6cf586308 / repaired 92478efdb. Ohm release, three alternating rounds in one quiet session. One worker, simulated 100 µs + bytes at 3 GB/s, eight read seats. A seeded resident predicate selected 653, 32,995 and 64,892 of 65,536 vectors of 256 floats. No position hint. Median process CPU includes copies and checking row IDs in the vectors. Every position matched.
+
+| Eight pinned full-zip pages | Reads | Bytes | CPU ms |
+|---|---:|---:|---:|
+| 1% | 444 / 646 / 452 | 11,370,496 / 668,672 / 4,403,200 | 6.95 / 3.95 / 4.60 |
+| 50% | 8 / 8,164 / 8 | 67,108,864 / 42,255,360 / 67,108,864 | 67.6 / 316.1 / 70.5 |
+| 99% | 8 / 17 / 8 | 67,108,864 / 67,092,480 / 67,108,864 | 107.4 / 1,026.7 / 106.6 |
+
+Pricing gaps spends more bytes than single records at 1%. With column metadata unopened, all three versions read the full payload in two reads totaling 67,109,595 bytes at every selectivity. CPU was 59.4 / 57.4 / 59.8, 114.4 / 114.1 / 114.1 and 156.7 / 156.5 / 156.9 ms. The review overstates how often the scan reaches record refinement. Harness and output in /mnt/nvme/sn/bench/gdf/{filter.rs,triple.log}.
+
 ## Open
 
 The bank limits charged work with a borrowing exception for the head. Header charges that do not fit at announcement wait for admission. Layouts and decoded allocations have known size only after the codec returns. Checked splits prevent creating credit. Codec scratch, allocator overhead and queued headers still preclude a hard bound. An idle cache can retain credit on a shared bank.
