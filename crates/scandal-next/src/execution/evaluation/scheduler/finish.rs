@@ -60,17 +60,16 @@ impl<'a> Finish<'a> {
                 prefix = original;
             } else if best.0 == usize::MAX || !t.guarded {
                 // A move may change the first buyer of an input.
-                let mut paid = SmallVec::<[usize; 16]>::new();
                 let mut sum = Term::default();
                 for j in std::iter::once(i).chain((0..self.terms.len()).filter(|&j| j != i)) {
                     let mut item = term(j);
                     if item.omitted { continue }
                     let mut all = !self.shared[j].is_empty();
                     for &(key, ns) in &self.shared[j] {
-                        if paid.contains(&key) {
+                        let bought = |k: usize| !term(k).omitted && self.shared[k].iter().any(|b| b.0 == key);
+                        if j != i && (bought(i) || (0..j).any(bought)) {
                             item.cost -= ns;
                         } else {
-                            paid.push(key);
                             all = false;
                         }
                     }

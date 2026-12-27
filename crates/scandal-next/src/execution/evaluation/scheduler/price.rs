@@ -296,11 +296,10 @@ impl Proof {
         let q = cost(self);
         if q < base { return Some(q) }
         let risk = if self.p == 0. { q } else { cost(Proof { p: 0., reject: 0., ..self }) } - base;
-        if risk <= 0. || !joined && history.probe(batches, base - step, risk) {
-            let bid = cost(Proof { p: 0.5, reject: 0.5, ..self });
-            return (bid < base || risk <= 0.).then_some(bid.min(base));
-        }
-        None
+        if joined && risk > 0. { return None }
+        let p = history.probe(batches, base - step, risk)?;
+        let bid = cost(Proof { p, reject: p, ..self });
+        (bid < base || risk <= 0.).then_some(bid.min(base))
     }
 }
 
@@ -329,6 +328,20 @@ mod tests {
             };
             assert!((proof.after(&plan, 0) - expected).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn even_an_expensive_probe_can_return() {
+        let h = Learn::default();
+        let buy = Purchase { id: ConditionId(0), version: 0 };
+        let terms = [Term { cost: 10., ..Default::default() }];
+        let plan = Finish::new(&terms, &[], 0.);
+        let offer = Proof { p: 0., reject: 0., step: 9., residual: 10. };
+        assert!(h.reserve(h.get(0)));
+        h.observe(buy, 0., 0., 0, 0);
+        let quote = |n| offer.bid(&plan, 0, h.get(0), n, false, false);
+        assert!(quote(1).is_none());
+        assert!(quote(1000).is_some());
     }
 
     #[test]

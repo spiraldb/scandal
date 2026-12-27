@@ -30,11 +30,15 @@ impl History {
     // Express each as the share of a perfect hit left after paying the step.
     // Space probes quadratically in trials, discounted by observed hits.
     // The initial unit of credit buys probe zero. No write on a decline.
-    pub fn probe(self, batches: u64, saving: f64, risk: f64) -> bool {
+    pub fn probe(self, batches: u64, saving: f64, risk: f64) -> Option<f64> {
+        if risk <= 0. { return Some(0.5) }
+        if self.buyers != 0 || saving <= 0. { return None }
         let age = batches.saturating_sub(self.last) as f64;
-        self.buyers == 0 && saving > 0. &&
-            (1. + age * saving / (saving + risk)) * (self.hits + 1.)
-                >= (self.trials as f64 + 1.).powi(2)
+        let credit = 1. + age * saving / (saving + risk);
+        let debt = (self.trials as f64 + 1.).powi(2) / (self.hits + 1.);
+        // A marginally funded probe ranks midway between hit and miss.
+        // More opportunities can eventually fund even a costly miss.
+        (credit >= debt).then_some(credit / (credit + debt))
     }
 }
 
@@ -98,17 +102,17 @@ mod tests {
         let s = Learn::default();
         let b = Purchase { id: ConditionId(0), version: 0 };
         let initial = s.get(0);
-        assert!(initial.probe(0, 1., 10.));
+        assert!(initial.probe(0, 1., 10.).is_some());
         assert!(s.reserve(initial));
         assert!(!s.reserve(initial));
-        assert!(!s.get(0).probe(500, 1., 1.));
+        assert!(s.get(0).probe(500, 1., 1.).is_none());
         s.withdraw(b);
         assert!(s.reserve(initial));
         s.observe(b, 0., 0., 100, 1);
         let miss = s.get(0);
         assert_eq!(miss.rates(), (0., 0.));
-        assert!(!miss.probe(2, 1e9, 1.));
-        assert!(miss.probe(7, 1., 1.));
+        assert!(miss.probe(2, 1e9, 1.).is_none());
+        assert!(miss.probe(7, 1., 1.).is_some());
         assert!(s.reserve(miss));
         s.observe(b, 1., 0.5, 200, 7);
         assert_eq!(s.get(0).rates(), (0.5, 0.25));
