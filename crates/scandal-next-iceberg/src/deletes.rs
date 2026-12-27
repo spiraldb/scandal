@@ -173,34 +173,48 @@ impl Page {
     }
 }
 
-impl Positions {
-    fn selected(&self, path:Arc<str>, rows:u64, live:RowSet) -> Cell<RowSet> {
-        Cell::indexed(self.index.clone(),self.file.clone(),move |index,values| {
-            // The columns need not start their pages at the same delete row.
-            // Walk both grids in order, requesting each surviving page once.
-            let mut wanted = vec![];
-            for pair in index.chunks_exact(2) {
-                let (paths,positions) = (&pair[0].0,&pair[1].0);
-                let mut first = 0;
-                let mut last = None;
-                for names in paths.iter().filter(|p|p.may_name(&path)) {
-                    while first<positions.len() && positions[first].rows.end<=names.rows.start {first+=1}
-                    let mut take_names = true;
-                    for page in positions[first..].iter().take_while(|p|p.rows.start<names.rows.end) {
-                        if !page.may_hit(&live,rows) {continue}
-                        if take_names {
-                            wanted.push(names);
-                            take_names=false;
-                        }
-                        if last!=Some(page.rows.start) {
-                            wanted.push(page);
-                            last=Some(page.rows.start);
-                        }
-                    }
+// The columns need not start their pages at the same delete row. Walk
+// both grids in order, requesting each surviving page once.
+fn candidates<'a>(
+    index: &'a [Arc<Column>],
+    path: &str,
+    live: &RowSet,
+    rows: u64,
+) -> Vec<&'a Page> {
+    let mut wanted = vec![];
+    for pair in index.chunks_exact(2) {
+        let (paths, positions) = (&pair[0].0, &pair[1].0);
+        let mut first = 0;
+        let mut last = None;
+        for names in paths.iter().filter(|p| p.may_name(path)) {
+            while first < positions.len() && positions[first].rows.end <= names.rows.start {
+                first += 1;
+            }
+            let mut take_names = true;
+            for page in positions[first..].iter().take_while(|p| p.rows.start < names.rows.end) {
+                if !page.may_hit(live, rows) {
+                    continue;
+                }
+                if take_names {
+                    wanted.push(names);
+                    take_names = false;
+                }
+                if last != Some(page.rows.start) {
+                    wanted.push(page);
+                    last = Some(page.rows.start);
                 }
             }
-            if values.len()==0 && !wanted.is_empty() {
-                return Ok(Step::More(wanted.iter().map(|p|p.values.clone()).collect()))
+        }
+    }
+    wanted
+}
+
+impl Positions {
+    fn selected(&self, path: Arc<str>, rows: u64, live: RowSet) -> Cell<RowSet> {
+        Cell::indexed(self.index.clone(), self.file.clone(), move |index, values| {
+            let wanted = candidates(&index, &path, &live, rows);
+            if values.len() == 0 && !wanted.is_empty() {
+                return Ok(Step::More(wanted.iter().map(|p| p.values.clone()).collect()));
             }
             // Match actual path runs to the independently paged positions.
             let mut runs = vec![];
@@ -259,23 +273,34 @@ pub fn for_file(
 ) -> VortexResult<Option<Arc<ColumnPlan>>> {
     let rows = data.row_count;
     if let Some(dv) = &data.dv {
-        let span = Span { object:object(&dv.path)?,offset:dv.offset,len:u32::try_from(dv.length)? };
-        let cardinality=dv.row_count;
-        let set=Cell::read(span,move |bytes| {
-            let set=PuffinDv::parse_for_file(bytes,rows,Some(cardinality))?;
-            Ok(Step::Ready(set,span.len as usize))
+        let span = Span {
+            object: object(&dv.path)?,
+            offset: dv.offset,
+            len: u32::try_from(dv.length)?,
+        };
+        let cardinality = dv.row_count;
+        let set = Cell::read(span, move |bytes| {
+            let set = PuffinDv::parse_for_file(bytes, rows, Some(cardinality))?;
+            Ok(Step::Ready(set, span.len as usize))
         });
-        return Ok(Some(Arc::new(ColumnPlan::flags(rows,set))));
+        return Ok(Some(Arc::new(ColumnPlan::flags(rows, set))));
     }
-    if positions.is_empty() {return Ok(None)}
-    let path:Arc<str>=data.path.clone().into();
-    Ok(Some(Arc::new(ColumnPlan::selected_flags(rows,move |live| {
-        let mut sets=positions.iter().map(|p|p.selected(path.clone(),rows,live.clone())).collect::<Vec<_>>();
-        if sets.len()==1 {return sets.remove(0)}
-        Cell::read(sets,|sets| {
-            let set=RowSet::union_all(sets.map(|s|s.as_ref().clone()));
-            let weight=usize::try_from(set.len())?*size_of::<u64>();
-            Ok(Step::Ready(set,weight))
+    if positions.is_empty() {
+        return Ok(None);
+    }
+    let path: Arc<str> = data.path.clone().into();
+    let flags = ColumnPlan::selected_flags(rows, move |live| {
+        let mut sets = positions.iter()
+            .map(|p| p.selected(path.clone(), rows, live.clone()))
+            .collect::<Vec<_>>();
+        if sets.len() == 1 {
+            return sets.remove(0);
+        }
+        Cell::read(sets, |sets| {
+            let set = RowSet::union_all(sets.map(|s| s.as_ref().clone()));
+            let weight = usize::try_from(set.len())? * size_of::<u64>();
+            Ok(Step::Ready(set, weight))
         })
-    }))))
+    });
+    Ok(Some(Arc::new(flags)))
 }
