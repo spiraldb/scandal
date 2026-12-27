@@ -453,7 +453,11 @@ fn snapshots_outlive_handle_eviction() -> VortexResult<()> {
         check_rows(&[vec![HugeInt(21000)]], &rows(&conn, &sql)?, prefix);
         Ok(())
     };
+    let before = IO.open_files.load(Ordering::Relaxed);
+    IO.peak_open_files.store(before, Ordering::Relaxed);
     check(&base.to_string())?;
+    let peak = IO.peak_open_files.load(Ordering::Relaxed) - before;
+    assert!(peak <= 4, "four workers held {peak} local files");
     if let Err(e) = conn.query("LOAD httpfs") {
         eprintln!("httpfs unavailable: {e}");
         return Ok(());

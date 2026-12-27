@@ -8,7 +8,7 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
 
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex};
 use scandal::sync::WaitQueue;
 use scandal_next::scan::{QueuedReader, ReaderQueue, Scan};
 use vortex::error::{VortexResult, vortex_err};
@@ -18,10 +18,58 @@ use crate::cpp;
 use crate::duckdb::check_vx_error;
 use crate::native_io::{NATIVE_IO_STATS, panic_message};
 
+/// Drain must wait for ScheduleTask to return, even on unwind. A call
+/// into DuckDB can itself run a task, so it cannot hold the drain lock.
+#[derive(Default)]
+struct Submissions {
+    queue: ReaderQueue,
+    state: Mutex<Submitting>,
+    idle: Condvar,
+}
+
+#[derive(Default)]
+struct Submitting {
+    active: usize,
+    closed: bool,
+}
+
+struct Submission<'a>(&'a Submissions);
+
+impl Drop for Submission<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.active -= 1;
+        if state.active == 0 && state.closed {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+impl Submissions {
+    fn submit(&self, schedule: impl FnOnce(&ReaderQueue)) {
+        let mut state = self.state.lock();
+        if state.closed {
+            return;
+        }
+        state.active += 1;
+        drop(state);
+        let _submission = Submission(self);
+        schedule(&self.queue);
+    }
+
+    fn drain(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        while state.active != 0 {
+            self.idle.wait(&mut state);
+        }
+    }
+}
+
 /// DuckDB's executor for the async tasks of one scan.
 pub(super) struct AsyncPool {
     executor: NonNull<cpp::duckdb_vx_readers_>,
-    queue: RwLock<ReaderQueue>,
+    queue: Submissions,
 }
 
 // SAFETY: DuckDB schedules tasks from any thread.
@@ -41,7 +89,7 @@ impl AsyncPool {
         Some((
             Self {
                 executor: NonNull::new(pool)?,
-                queue: RwLock::default(),
+                queue: Submissions::default(),
             },
             usize::try_from(threads).unwrap_or(usize::MAX),
         ))
@@ -125,19 +173,20 @@ impl Reading {
     /// After a pipeline step or async completion. Only queued calls count against demand.
     pub fn keep_reading(self: &Arc<Self>) {
         let Some(pool) = &self.pool else { return };
-        let queue = pool.queue.read();
-        for queued in queue.fill(&self.scan) {
-            let task = Box::into_raw(Box::new(Reader(Arc::downgrade(self), queued)));
-            let mut error = ptr::null_mut();
-            // SAFETY: the pool is live, and DuckDB frees the task.
-            let _ = unsafe {
-                cpp::duckdb_vx_readers_schedule(pool.executor.as_ptr(), task.cast(), &raw mut error)
-            };
-            // SAFETY: DuckDB made the error, or none.
-            if let Err(error) = unsafe { check_vx_error(error) } {
-                return self.scan.cancel(error);
+        pool.queue.submit(|queue| {
+            for queued in queue.fill(&self.scan) {
+                let task = Box::into_raw(Box::new(Reader(Arc::downgrade(self), queued)));
+                let mut error = ptr::null_mut();
+                // SAFETY: the pool is live, and DuckDB frees the task.
+                let _ = unsafe {
+                    cpp::duckdb_vx_readers_schedule(pool.executor.as_ptr(), task.cast(), &raw mut error)
+                };
+                // SAFETY: DuckDB made the error, or none.
+                if let Err(error) = unsafe { check_vx_error(error) } {
+                    return self.scan.cancel(error);
+                }
             }
-        }
+        });
     }
 
     /// No task runs or will run after it.
@@ -146,7 +195,7 @@ impl Reading {
             // Close demand, then wait for submissions that already took a
             // batch. A landing inside CancelAndDrain must see an empty queue.
             self.scan.cancel(vortex_err!("DuckDB stopped reading"));
-            drop(pool.queue.write());
+            pool.queue.drain();
             // SAFETY: the pool is live. This is not one of its threads.
             unsafe { cpp::duckdb_vx_readers_end(pool.executor.as_ptr()) }
         }
@@ -202,4 +251,16 @@ impl Drop for Readers {
     fn drop(&mut self) {
         self.0.end()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scheduling_does_not_hold_the_drain_lock() {
+    let queue = Submissions::default();
+    queue.submit(|_| {
+        assert_eq!(queue.state.try_lock().unwrap().active, 1);
+        queue.submit(|_| assert_eq!(queue.state.try_lock().unwrap().active, 2));
+    });
+    queue.drain();
+    queue.submit(|_| panic!("scheduled after drain"));
 }

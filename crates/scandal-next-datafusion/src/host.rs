@@ -26,7 +26,7 @@ fn now() -> u64 {
     u64::try_from(STARTED.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Steps without a batch before other Tokio tasks get their turn.
+/// Steps per turn, even when every step produces a batch.
 const STEPS: usize = 8;
 
 /// One scan and its reads. Only partitions that are polled make it advance.
@@ -39,7 +39,7 @@ pub(crate) struct Host {
     readers: Readers,
     /// Partitions that exist now.
     partitions: AtomicUsize,
-    export_error: OnceLock<Arc<DataFusionError>>,
+    failure: OnceLock<Arc<DataFusionError>>,
     delivered: AtomicBool,
     before: Shared<BoxFuture<'static, VortexResult<()>>>,
     after: Shared<BoxFuture<'static, VortexResult<()>>>,
@@ -106,38 +106,26 @@ impl Host {
             progress,
             readers,
             partitions: AtomicUsize::new(0),
-            export_error: OnceLock::new(),
+            failure: OnceLock::new(),
             delivered: AtomicBool::new(false),
         }))
+    }
+
+    // The scan may already be done when conversion or final validation fails.
+    fn abort(&self, error: DataFusionError) -> DataFusionError {
+        let error = self.failure.get_or_init(|| Arc::new(error));
+        self.scan.cancel(vortex_err!("{error}"));
+        self.readers.tasks.lock().abort_all();
+        self.progress.notify_waiters();
+        DataFusionError::Shared(Arc::clone(error))
     }
 
     pub fn partition(self: &Arc<Self>) -> Partition {
         self.partitions.fetch_add(1, SeqCst);
         Partition {
             worker: self.scan.worker(),
+            left: STEPS,
             host: Arc::clone(self),
-        }
-    }
-
-    /// Spend this turn on a local read. Only a cache miss goes to a blocking task.
-    #[cfg(target_os = "linux")]
-    fn local_read(self: &Arc<Self>, read: Read) {
-        let span = match read.span_in(&self.files.objects) {
-            Ok(span) => span,
-            Err(e) => {
-                read.complete(now(), Err(e));
-                return;
-            }
-        };
-        let (bytes, done) = self.files.cached(span);
-        if done == bytes.len() {
-            read.complete(now(), Ok(bytes.freeze()));
-        } else {
-            let reader = Reader::new(self, read);
-            self.readers.tasks.lock().spawn_blocking(move || {
-                let bytes = reader.files().finish(span, bytes, done);
-                reader.complete(bytes);
-            });
         }
     }
 
@@ -152,7 +140,7 @@ impl Host {
         let mut tasks = self.readers.tasks.lock();
         // A blocking call may finish after the last partition aborted
         // the tasks. Check under the same lock as abort_all.
-        if self.partitions.load(SeqCst) == 0 {
+        if self.partitions.load(SeqCst) == 0 || self.failure.get().is_some() {
             drop(tasks);
             drop(batch);
             // A new partition may have seen these reserved calls.
@@ -195,7 +183,7 @@ impl Host {
 }
 
 /// Drop order matters on cancellation. Return the queued call or the read (including a
-/// partial local read) before waking a partition that can schedule its replacement.
+/// local read) before waking a partition that can schedule its replacement.
 struct Reader<T> {
     work: T,
     guard: OnCancel,
@@ -235,7 +223,7 @@ impl Reader<Read> {
         self.work.complete(now(), bytes);
         let host = &self.guard.host;
         if let Err(error) = host.keep_reading() {
-            host.scan.cancel(error)
+            host.abort(crate::to_df(error));
         }
         self.guard.done = true;
     }
@@ -253,7 +241,7 @@ impl Drop for OnCancel {
             return;
         }
         if std::thread::panicking() {
-            self.host.scan.cancel(vortex_err!("a read panicked"))
+            self.host.abort(DataFusionError::Execution("a read panicked".into()));
         }
         self.host.progress.notify_waiters();
     }
@@ -262,40 +250,24 @@ impl Drop for OnCancel {
 /// A later partition can still consume the whole scan if none took a batch.
 pub(crate) struct Partition {
     worker: Worker,
-    pub host: Arc<Host>,
+    left: usize,
+    host: Arc<Host>,
 }
 
 impl Partition {
     /// The next batch, stepped on the thread that polls. It waits without blocking that thread.
     async fn take(&mut self) -> VortexResult<Option<Batch>> {
-        let Self { worker, host } = self;
-        host.before
-            .clone()
-            .await
-            .inspect_err(|e| host.scan.cancel(e.clone()))?;
-        let mut left = STEPS;
+        let Self { worker, host, left } = self;
+        host.before.clone().await?;
         loop {
-            if left == 0 {
+            if *left == 0 {
                 tokio::task::yield_now().await;
-                left = STEPS;
+                *left = STEPS;
             }
-            left -= 1;
+            *left -= 1;
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
             let done = worker.step(now)?;
-            #[cfg(target_os = "linux")]
-            // Only a single local file is guaranteed open. A directory
-            // reader must be ready to open a file when it takes a read.
-            if left > 0
-                && host.local
-                && host.files.len() == 1
-                && matches!(done, Progress::Continue | Progress::Idle)
-                && host.scan.more_reads() > 0
-                && let Some(read) = host.scan.next_read(now())
-            {
-                left -= 1;
-                host.local_read(read);
-            }
             host.keep_reading()?;
             match done {
                 Progress::Output(batch) => {
@@ -313,7 +285,7 @@ impl Partition {
             // A decode can wake another partition on this runtime. Let it run
             // before starting another turn. Keep the existing poll ceiling.
             if host.partitions.load(SeqCst) > 1 {
-                left = 0;
+                *left = 0;
             }
         }
         // A completed scan can no longer record a failure. Keep the
@@ -326,12 +298,12 @@ impl Partition {
     /// after the last scan step, invalidates the result for every partition.
     pub async fn next<T>(&mut self, export: impl FnOnce(Batch) -> Result<T>) -> Result<Option<T>> {
         self.check()?;
-        let batch = self.take().await.map_err(crate::to_df)?;
+        let batch = self.take().await.map_err(|e| self.host.abort(crate::to_df(e)))?;
         self.export(|| batch.map(export).transpose())
     }
 
-    pub fn check(&self) -> Result<()> {
-        if let Some(error) = self.host.export_error.get() {
+    fn check(&self) -> Result<()> {
+        if let Some(error) = self.host.failure.get() {
             return Err(DataFusionError::Shared(Arc::clone(error)));
         }
         Ok(())
@@ -339,11 +311,9 @@ impl Partition {
 
     pub fn export<T>(&self, convert: impl FnOnce() -> Result<T>) -> Result<T> {
         self.check()?;
-        convert().map_err(|error| {
-            let error = self.host.export_error.get_or_init(|| Arc::new(error));
-            self.host.scan.cancel(vortex_err!("{error}"));
-            DataFusionError::Shared(Arc::clone(error))
-        })
+        let value = convert().map_err(|e| self.host.abort(e))?;
+        self.check()?;
+        Ok(value)
     }
 }
 
@@ -352,14 +322,28 @@ impl Drop for Partition {
         let host = &self.host;
         let is_last = host.partitions.fetch_sub(1, SeqCst) == 1;
         if std::thread::panicking() {
-            host.scan.cancel(vortex_err!("another partition panicked"));
-        } else if is_last && host.delivered.load(SeqCst) && host.after.peek().is_none() {
-            host.scan.cancel(vortex_err!("every partition of this execution stopped before its end, and reset_state is needed for another"));
+            host.abort(DataFusionError::Execution("another partition panicked".into()));
+            return;
         }
-        // Dropped reader tokens can be issued again when a partition joins.
-        if is_last {
-            host.readers.tasks.lock().abort_all()
+        if !is_last {
+            return;
         }
+        // Another partition can join while we wait for a submission.
+        // Detach only the abandoned tasks and abort them after unlocking.
+        let (abandoned, reset) = {
+            let mut tasks = host.readers.tasks.lock();
+            let reset = host.delivered.load(SeqCst) && host.after.peek().is_none();
+            if host.partitions.load(SeqCst) != 0 {
+                return;
+            }
+            (std::mem::take(&mut *tasks), reset)
+        };
+        if reset {
+            host.abort(DataFusionError::Execution(
+                "every partition of this execution stopped before its end, and reset_state is needed for another".into(),
+            ));
+        }
+        drop(abandoned);
     }
 }
 
@@ -372,27 +356,7 @@ fn queued_directory_readers_leave_demand_in_the_scan() {
         .unwrap();
     runtime.block_on(async {
         let dir = tempfile::tempdir().unwrap();
-        let _first = crate::tests::export_table(&dir).await;
-        let path = dir.path().join("t.parquet");
-        let table = crate::NextTable::open([&path, &path]).await.unwrap();
-        let table = &table.0;
-        let query = scandal_next::scan::Query {
-            rows: None,
-            filter: None,
-            emit: scandal_next::fields::Path::project(
-                table.plan.dtype(),
-                vec![scandal::FieldOrdinal(0).into()],
-            ).unwrap(),
-            ordered: false,
-            wanted: scandal_next::scan::Wanted::All,
-        };
-        let host = Host::start(
-            Arc::clone(&table.files),
-            &table.session,
-            &TaskContext::default(),
-            1,
-            |config| Scan::open(Arc::clone(&table.plan), query, config),
-        ).unwrap();
+        let host = directory(&dir, 1).await;
         let mut partition = host.partition();
         host.before.clone().await.unwrap();
         let (release, wait) = std::sync::mpsc::channel();
@@ -430,4 +394,89 @@ fn queued_directory_readers_leave_demand_in_the_scan() {
         }
         assert_eq!(rows, 140_000);
     });
+}
+
+#[cfg(test)]
+async fn directory(dir: &tempfile::TempDir, workers: usize) -> Arc<Host> {
+    let _first = crate::tests::export_table(dir).await;
+    let path = dir.path().join("t.parquet");
+    let table = crate::NextTable::open([&path, &path]).await.unwrap();
+    let table = &table.0;
+    let query = scandal_next::scan::Query {
+        rows: None,
+        filter: None,
+        emit: scandal_next::fields::Path::project(
+            table.plan.dtype(),
+            vec![scandal::FieldOrdinal(0).into()],
+        ).unwrap(),
+        ordered: false,
+        wanted: scandal_next::scan::Wanted::All,
+    };
+    Host::start(
+        Arc::clone(&table.files),
+        &table.session,
+        &TaskContext::default(),
+        workers,
+        |mut config| {
+            config.batch_rows = 256;
+            Scan::open(Arc::clone(&table.plan), query, config)
+        },
+    ).unwrap()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_failed_export_aborts_reads_while_peers_are_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = directory(&dir, 2).await;
+    let first = host.partition();
+    let _peer = host.partition();
+    let (send, wait) = tokio::sync::oneshot::channel::<()>();
+    host.readers.tasks.lock().spawn(async move { let _ = wait.await; });
+    let error: Result<()> = first.export(|| datafusion::common::internal_err!("bad export"));
+    assert!(error.is_err());
+    let mut tasks = std::mem::take(&mut *host.readers.tasks.lock());
+    drop(send);
+    assert!(tasks.join_next().await.unwrap().unwrap_err().is_cancelled());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ready_batches_share_one_poll_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = directory(&dir, 1).await;
+    let mut partition = host.partition();
+    // Drive the first read to completion. One decoded page now spans many batches.
+    assert!(partition.next(|_| Ok(())).await.unwrap().is_some());
+    for _ in 0..STEPS {
+        let mut next = std::pin::pin!(partition.next(|_| Ok(())));
+        match futures::poll!(&mut next) {
+            std::task::Poll::Pending => return,
+            std::task::Poll::Ready(batch) => assert!(batch.unwrap().is_some()),
+        }
+    }
+    panic!("a single poll exhausted its budget without yielding");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_departing_partition_cannot_abort_a_late_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = directory(&dir, 2).await;
+    let first = host.partition();
+    let (send, wait) = tokio::sync::oneshot::channel::<()>();
+    let _late = std::thread::scope(|s| {
+        // Pause cleanup between the last departure and reader cancellation.
+        let mut tasks = host.readers.tasks.lock();
+        s.spawn(move || drop(first));
+        while host.partitions.load(SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+        let late = host.partition();
+        tasks.spawn(async move { let _ = wait.await; });
+        late
+    });
+    let mut tasks = std::mem::take(&mut *host.readers.tasks.lock());
+    drop(send);
+    tasks.join_next().await.unwrap().unwrap();
 }

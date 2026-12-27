@@ -4,18 +4,20 @@ mod reduce;
 mod topk;
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use arrow_schema::SchemaRef;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::{Result, Statistics, internal_err};
+use datafusion::common::{DataFusionError, Result, Statistics, internal_err};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, split_conjunction,
 };
+use datafusion::physical_plan::coop::cooperative;
 use datafusion::physical_plan::execution_plan::{
-    Boundedness, EmissionType, ReplaceChildrenOptions, apply_expression_roots,
+    Boundedness, EmissionType, ReplaceChildrenOptions, SchedulingType, apply_expression_roots,
 };
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
@@ -28,7 +30,6 @@ use datafusion::physical_plan::statistics::StatisticsArgs;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::stream::try_unfold;
-use parking_lot::Mutex;
 use scandal::kernel::RowSet;
 use scandal::kernel::group_by::PartialMerger;
 use scandal::plan::{Emit, FieldOrdinal};
@@ -66,15 +67,14 @@ pub struct NextExec {
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
-    running: Mutex<Running>,
+    running: OnceLock<Result<Running, Arc<DataFusionError>>>,
 }
 
 /// One execution. Partitions may start at different times, and one that starts after the end gets nothing.
-#[derive(Default)]
 struct Running {
-    host: Option<Arc<Host>>,
+    host: Arc<Host>,
     /// Partitions that have been started.
-    started: Vec<bool>,
+    started: Vec<AtomicBool>,
 }
 
 impl NextExec {
@@ -91,7 +91,7 @@ impl NextExec {
             Partitioning::UnknownPartitioning(partitions),
             EmissionType::Incremental,
             Boundedness::Bounded,
-        );
+        ).with_scheduling_type(SchedulingType::Cooperative);
         Ok(Self {
             table,
             projection,
@@ -104,7 +104,7 @@ impl NextExec {
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
-            running: Mutex::default(),
+            running: OnceLock::new(),
         })
     }
 
@@ -122,7 +122,7 @@ impl NextExec {
             schema: Arc::clone(&self.schema),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
-            running: Mutex::default(),
+            running: OnceLock::new(),
         }
     }
 
@@ -148,11 +148,7 @@ impl NextExec {
 
     /// Of the execution, if it has begun.
     pub fn stats(&self) -> Option<Stats> {
-        self.running
-            .lock()
-            .host
-            .as_ref()
-            .map(|host| host.scan.stats())
+        Some(self.running.get()?.as_ref().ok()?.host.scan.stats())
     }
 
     fn bind_output(&self) -> Result<Emit> {
@@ -245,17 +241,20 @@ impl NextExec {
         .map_err(to_df)
     }
 
+    fn execution(&self, open: impl FnOnce() -> Result<Arc<Host>>) -> Result<&Running> {
+        self.running.get_or_init(|| {
+            let host = open().map_err(Arc::new)?;
+            let started = (0..self.partitions()).map(|_| AtomicBool::new(false)).collect();
+            Ok(Running { host, started })
+        }).as_ref().map_err(|e| DataFusionError::Shared(Arc::clone(e)))
+    }
+
     fn join(&self, partition: usize, task: &TaskContext) -> Result<Partition> {
-        let mut running = self.running.lock();
-        let Running { host, started } = &mut *running;
-        let host = match host {
-            Some(host) => host,
-            None => {
-                *started = vec![false; self.partitions()];
-                host.insert(self.start(None, task)?)
-            }
-        };
-        if std::mem::replace(&mut started[partition], true) {
+        if partition >= self.partitions() {
+            return internal_err!("partition {partition} is outside NextExec with {} partitions", self.partitions());
+        }
+        let Running { host, started } = self.execution(|| self.start(None, task))?;
+        if started[partition].swap(true, Relaxed) {
             return internal_err!(
                 "partition {partition} of NextExec has been executed, and reset_state is needed for another execution"
             );
@@ -655,10 +654,10 @@ impl ExecutionPlan for NextExec {
                 metrics.record_output(1);
                 Ok(row)
             });
-            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+            return Ok(Box::pin(cooperative(RecordBatchStreamAdapter::new(
                 Arc::clone(&self.schema),
-                stream,
-            )));
+                Box::pin(stream),
+            ))));
         }
         let state = (
             bytes,
@@ -725,10 +724,10 @@ impl ExecutionPlan for NextExec {
                 )))
             },
         );
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        Ok(Box::pin(cooperative(RecordBatchStreamAdapter::new(
             self.schema(),
-            stream,
-        )))
+            Box::pin(stream),
+        ))))
     }
 }
 
@@ -746,4 +745,49 @@ async fn a_final_conversion_error_reaches_a_late_partition() {
     let mut late = exec.join(1, &task).unwrap();
     let error = late.next(|_| Ok(())).await.unwrap_err();
     assert!(error.to_string().contains("bad final state"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_peer_can_drain_everything_while_the_first_export_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = crate::tests::export_table(&dir).await;
+    let exec = NextExec::try_new(table, vec![0], vec![], None, 2).unwrap();
+    let config = datafusion::prelude::SessionConfig::new().with_batch_size(256);
+    let task = datafusion::prelude::SessionContext::new_with_config(config).task_ctx();
+    let mut first = exec.join(0, &task).unwrap();
+    let mut peer = exec.join(1, &task).unwrap();
+    // Stop between taking the batch and handing one batch to DataFusion.
+    let held = first.next(Ok).await.unwrap().unwrap();
+    let mut rows = 0;
+    while let Some(n) = peer.next(|b| Ok(b.array.len())).await.unwrap() {
+        rows += n;
+    }
+    assert_eq!(rows, 70_000 - 256);
+    assert_eq!(held.array.len(), 256);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn invalid_partition_does_not_start_an_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = crate::tests::export_table(&dir).await;
+    let exec = NextExec::try_new(table, vec![0], vec![], None, 1).unwrap();
+    let task = Arc::new(TaskContext::default());
+    assert!(exec.execute(1, Arc::clone(&task)).is_err());
+    assert!(exec.stats().is_none());
+    assert!(exec.execute(0, task).is_ok());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stats_are_available_during_initialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = crate::tests::export_table(&dir).await;
+    let exec = NextExec::try_new(table, vec![0], vec![], None, 1).unwrap();
+    exec.execution(|| {
+        assert!(exec.stats().is_none());
+        exec.start(None, &TaskContext::default())
+    }).unwrap();
+    assert!(exec.stats().is_some());
 }

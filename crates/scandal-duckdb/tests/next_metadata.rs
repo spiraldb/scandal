@@ -96,3 +96,48 @@ fn wide_footer(db: &Database) -> VortexResult<()> {
     assert_eq!(IO.file_reads.load(Relaxed), reads, "wide footer reread");
     Ok(())
 }
+
+fn changed_file(query: &str, cache_hit: bool) -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=1")?;
+    let file = dir.path().join("snapshot.parquet");
+    let path = file.display();
+    conn.query(&format!(
+        "COPY (SELECT i AS x FROM range(200000) t(i)) TO '{path}' (FORMAT parquet)"
+    ))?;
+    File::options().write(true).open(&file)?
+        .set_modified(SystemTime::now() - Duration::from_secs(5))?;
+    if cache_hit {
+        conn.query(&format!("SELECT count(*) FROM next_parquet('{path}')"))?;
+        scandal_duckdb_adapter::extension::native_io::AFTER_PLAN_HIT.set(Some(|name| {
+            File::options().write(true).open(name).unwrap().set_len(0).unwrap();
+        }));
+    } else {
+        scandal_duckdb_adapter::extension::native_io::BEFORE_SCAN.set(Some(|name| {
+            std::fs::rename(name, format!("{name}.old")).unwrap();
+            std::fs::write(name, b"replacement").unwrap();
+        }));
+    }
+    let sql = query.replace('@', &format!("next_parquet('{path}')"));
+    let error = conn.query(&sql).err().expect("answered from a stale snapshot");
+    assert!(error.to_string().contains("changed"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn replacement_before_metadata() -> VortexResult<()> {
+    changed_file("SELECT count(*) FROM @", false)
+}
+
+#[test]
+fn replacement_before_early_stop() -> VortexResult<()> {
+    changed_file("SELECT x FROM @ LIMIT 1", false)
+}
+
+#[test]
+fn change_after_cache_hit() -> VortexResult<()> {
+    changed_file("SELECT count(*) FROM @", true)
+}

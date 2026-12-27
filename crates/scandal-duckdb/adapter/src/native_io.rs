@@ -64,7 +64,7 @@ use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
 pub(crate) use self::file_system::{
-    ClientContextPtr, DuckDbFileSystem, LocalFileIdentity, SnapshotReader,
+    ClientContextPtr, DuckDbFileSystem, LocalFileIdentity, Snapshot, SnapshotReader,
 };
 use crate::cpp;
 use crate::scan_v3::is_remote_path;
@@ -1002,4 +1002,10 @@ mod tests {
         assert_eq!(first_ptr, third_ptr);
         assert_eq!(reschedules.load(Ordering::Acquire), 2);
     }
+}
+
+#[cfg(feature = "_test-harness")]
+thread_local! {
+    pub static AFTER_PLAN_HIT: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
+    pub static BEFORE_SCAN: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
 }

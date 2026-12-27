@@ -5,7 +5,7 @@ use hashbrown::HashMap;
 use std::sync::Arc;
 use vortex_error::VortexExpect;
 
-use super::{FieldOrdinal, NextExec, Running, TopK};
+use super::{FieldOrdinal, NextExec, TopK};
 use crate::to_df;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
 use async_trait::async_trait;
@@ -172,11 +172,8 @@ impl TopKSource for NextExec {
         )?;
         scan.add_positions();
         let selected = RowSet::from_indices(rows.clone()).map_err(to_df)?;
-        let host = scan.start(Some(selected), &task)?;
-        *scan.running.lock() = Running {
-            host: Some(Arc::clone(&host)),
-            started: vec![false; scan.partitions()],
-        };
+        let running = scan.execution(|| scan.start(Some(selected), &task))?;
+        let host = Arc::clone(&running.host);
         let schema = Arc::clone(&scan.schema);
         let parts = collect_partitioned(Arc::new(scan), task).await?;
         let mut batches = Vec::new();

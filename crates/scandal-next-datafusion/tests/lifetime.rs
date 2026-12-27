@@ -245,7 +245,7 @@ async fn a_partition_that_starts_after_the_end_is_empty() {
 }
 
 #[tokio::test]
-async fn a_cursor_partition_leaves_its_arrow_slices_to_others() {
+async fn a_cursor_partition_leaves_remaining_batches_to_others() {
     let dir = TempDir::new().unwrap();
     let path = write(dir.path(), (0..70_000).collect(), 70_000);
     let ctx = SessionContext::new_with_config(
@@ -279,7 +279,7 @@ async fn a_cursor_partition_leaves_its_arrow_slices_to_others() {
         256
     );
     assert_eq!(drain(&mut peer).await.unwrap(), 70_000 - 512);
-    // Also slices that nobody took go when the last partition leaves.
+    // Also batches that nobody took go when the last partition leaves.
     let plan = reset_plan_states(plan).unwrap();
     plan.execute(0, ctx.task_ctx())
         .unwrap()

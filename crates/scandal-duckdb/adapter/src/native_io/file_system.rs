@@ -6,6 +6,8 @@
 use crate::scan_v3::is_remote_path;
 use crate::table_scan::{FooterBinding, FooterVersion, cacheable_local_version};
 use std::collections::VecDeque;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -18,7 +20,7 @@ use scandal::io::{ObjectId, ObjectIdentity, ObjectRevision};
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::BufferAllocatorRef;
 use vortex::error::VortexResult;
-use vortex::error::vortex_bail;
+use vortex::error::{vortex_bail, vortex_err};
 use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
@@ -154,47 +156,24 @@ impl DuckDbFileSystem {
         drop(removed);
     }
 
-    /// Size and footer reads must refer to the same open object.
-    pub(crate) fn open_file(&self, id: ObjectId, path: &str) -> VortexResult<u64> {
-        let file = FsFile::open(self.client_context.0, path)?;
-        let len = file.size()?;
-        match SharedLocalFsFile::try_from_fs_file(file) {
-            Ok(shared) => drop(self.insert_local_shared(id, shared)),
-            Err(file) => self.give_back_exclusive(id, file),
-        }
-        Ok(len)
-    }
-
-    /// Pin the same handle that supplied the length. A concurrent opener
-    /// can evict any idle handle between two lookups in the pool.
     pub(crate) fn open_snapshot(
         &self,
         id: ObjectId,
         identity: &ObjectIdentity,
-    ) -> VortexResult<(u64, SnapshotReader)> {
-        let file = FsFile::open(self.client_context.0, &identity.location)?;
-        let len = file.size()?;
-        let snapshot = match SharedLocalFsFile::try_from_fs_file(file) {
-            Ok(file) => {
-                let stats = file.local_stats()?;
-                SnapshotReader::Pinned(
-                    Arc::new(HandleReader {
-                        file: Arc::new(file),
-                        allocator: self.local_allocator.clone(),
-                        identity: identity.clone(),
-                    }),
-                    stats,
-                )
-            }
+    ) -> VortexResult<Snapshot> {
+        let path = &identity.location;
+        let file = FsFile::open(self.client_context.0, path)?;
+        match SharedLocalFsFile::try_from_fs_file(file) {
+            Ok(file) => Snapshot::local(&file, path),
             Err(file) => {
                 let Some(version) = file.version()? else {
-                    vortex_bail!("no stable version for {}", identity.location)
+                    vortex_bail!("no stable version for {path}")
                 };
+                let len = file.size()?;
                 self.give_back_exclusive(id, file);
-                SnapshotReader::Version(self.session.clone(), identity.clone(), version, len)
+                Ok(Snapshot(FooterVersion::Remote(version, len), None))
             }
-        };
-        Ok((len, snapshot))
+        }
     }
 
     pub(crate) fn sidecar_size(&self, path: &str) -> VortexResult<u64> {
@@ -300,14 +279,12 @@ impl DuckDbFileSystem {
             .find(|(object, _)| *object == id)
             .map(|(_, f)| Arc::clone(f));
         if let Some(file) = local {
-            let revision = file.local_stats()?;
             return Ok(Some(SnapshotReader::Pinned(
                 Arc::new(HandleReader {
                     file,
                     allocator: self.local_allocator.clone(),
                     identity: identity.clone(),
                 }),
-                revision,
             )));
         }
         if let Some(file) = self.take_idle_exclusive(id) {
@@ -422,12 +399,18 @@ impl DuckDbFileSystem {
         object: ObjectId,
         identity: &ObjectIdentity,
         read: ByteRead,
-        snapshot: &SnapshotReader,
+        snapshot: &Snapshot,
     ) -> VortexResult<PhysicalReadResult> {
-        match snapshot {
-            SnapshotReader::Pinned(reader, _) => reader.read(object, identity, read),
-            SnapshotReader::Version(_, id, version, size) => {
-                self.read_checked(object, identity, read, Some((id, version, *size)))
+        match &snapshot.0 {
+            FooterVersion::Local(_) => {
+                let path = &identity.location;
+                let file = snapshot.reopen(&self.client_context, path)?;
+                let result = file.read_at(&self.local_allocator, read);
+                snapshot.check(&file, path)?;
+                result
+            }
+            FooterVersion::Remote(version, size) => {
+                self.read_checked(object, identity, read, Some((identity, version, *size)))
             }
         }
     }
@@ -495,24 +478,79 @@ unsafe impl Sync for ClientContextPtr {}
 /// stateless and safe to invoke concurrently across threads.
 struct SharedLocalFsFile(FsFile);
 
-pub(crate) enum SnapshotReader {
-    /// The handle of the bind, and its file as a device knows it.
-    Pinned(Arc<HandleReader>, Option<LocalFileIdentity>),
-    Version(VortexSession, ObjectIdentity, ObjectRevision, u64),
-}
+/// The cache, footer recipe and reads all use this same observation.
+/// No descriptor is kept for an idle local file.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Snapshot(FooterVersion, Option<(i64, i64)>);
 
-impl SnapshotReader {
-    // Check the same authorized handle that supplied the footer, even
-    // for metadata-only answers. A renamed path can name another inode.
-    pub(crate) fn validate(&self) -> VortexResult<()> {
-        if let Self::Pinned(reader, Some(revision)) = self
-            && reader.file.local_stats()? != Some(*revision)
+impl Snapshot {
+    fn local(file: &SharedLocalFsFile, path: &str) -> VortexResult<Self> {
+        let Some(id) = file.local_stats()? else {
+            vortex_bail!("no stable local identity for {path}")
+        };
+        #[cfg(unix)]
         {
-            vortex_bail!("object changed since bind: {}", reader.identity.location)
+            // DuckDB authorizes and identifies the handle but omits ctime.
+            // Take all version fields together from the named inode.
+            let meta = std::fs::metadata(path).map_err(|e| vortex_err!("{path}: {e}"))?;
+            if (meta.dev(), meta.ino()) != (id.dev, id.ino) {
+                vortex_bail!("file changed while opening {path}")
+            }
+            let version = LocalFileIdentity {
+                len: meta.len(),
+                mtime_us: meta.mtime().saturating_mul(1_000_000).saturating_add(meta.mtime_nsec() / 1000),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            };
+            Ok(Self(FooterVersion::Local(version), Some((meta.ctime(), meta.ctime_nsec()))))
+        }
+        #[cfg(not(unix))]
+        Ok(Self(FooterVersion::Local(id), None))
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        match &self.0 {
+            FooterVersion::Local(id) => id.len,
+            FooterVersion::Remote(_, len) => *len,
+        }
+    }
+
+    pub(crate) fn cacheable(&self) -> bool {
+        match &self.0 {
+            FooterVersion::Local(id) => cacheable_local_version(*id).is_some(),
+            FooterVersion::Remote(..) => true,
+        }
+    }
+
+    fn check(&self, file: &SharedLocalFsFile, path: &str) -> VortexResult<()> {
+        if Self::local(file, path)? != *self {
+            vortex_bail!("file changed since bind: {path}")
         }
         Ok(())
     }
 
+    fn reopen(&self, context: &ClientContextPtr, path: &str) -> VortexResult<SharedLocalFsFile> {
+        let file = FsFile::open(context.0, path)?;
+        let file = SharedLocalFsFile::try_from_fs_file(file)
+            .map_err(|_| vortex_err!("file changed since bind: {path}"))?;
+        self.check(&file, path)?;
+        Ok(file)
+    }
+
+    pub(crate) fn validate(&self, context: &ClientContextPtr, path: &str) -> VortexResult<()> {
+        if matches!(self.0, FooterVersion::Local(_)) {
+            self.reopen(context, path)?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum SnapshotReader {
+    Pinned(Arc<HandleReader>),
+    Version(VortexSession, ObjectIdentity, ObjectRevision, u64),
+}
+
+impl SnapshotReader {
     /// # Safety
     /// The execution's client context must outlive the returned reader.
     pub(crate) unsafe fn for_execution(
@@ -520,7 +558,7 @@ impl SnapshotReader {
         context: cpp::duckdb_client_context,
     ) -> Arc<dyn ObjectReader> {
         match self {
-            Self::Pinned(reader, _) => Arc::<HandleReader>::clone(reader),
+            Self::Pinned(reader) => Arc::<HandleReader>::clone(reader),
             Self::Version(session, identity, revision, size) => {
                 // SAFETY: the caller guarantees the execution context lifetime.
                 let mut reader = unsafe { DuckDbFileSystem::new(context, session.clone()) };

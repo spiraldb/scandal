@@ -6,13 +6,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-#[cfg(target_os = "linux")]
-use {
-    rustix::io::{ReadWriteFlags, preadv2},
-    std::io::IoSliceMut,
-    std::os::unix::fs::FileExt,
-    vortex_buffer::ByteBufferMut,
-};
 
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
@@ -22,6 +15,7 @@ use scandal::host::LocalFileDriver;
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::Memory;
 use scandal_next::seam::{Load, Object};
+use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
@@ -61,7 +55,7 @@ impl Format {
 /// Where the bytes of a file are.
 enum Place {
     /// Read with calls that block, on the threads that Tokio keeps for them.
-    Local(File),
+    Local,
     /// Read with futures of the store that the session has for the URL.
     Store {
         store: Arc<dyn ObjectStore>,
@@ -124,6 +118,17 @@ pub(crate) enum Location {
     Object(Arc<dyn ObjectStore>, ListingTableUrl),
 }
 
+fn runtime() -> VortexResult<Handle> {
+    Handle::try_current().map_err(|_| vortex_err!("a scan needs a Tokio runtime"))
+}
+
+fn check(path: &Path, meta: &std::fs::Metadata, object: &Object) -> VortexResult<()> {
+    if revision(meta)? != object.revision {
+        vortex_bail!("file changed during scan: {}", path.display())
+    }
+    Ok(())
+}
+
 impl Location {
     /// As DataFusion resolves the locations of its own tables.
     pub fn parse(state: &dyn Session, location: &str) -> datafusion::common::Result<Self> {
@@ -139,21 +144,22 @@ impl Location {
         ))
     }
 
-    fn open_local(path: &Path) -> VortexResult<(Opened, Object, u64)> {
+    fn local(path: &Path, metadata: &std::fs::Metadata) -> VortexResult<(Opened, Object, u64)> {
         let format = Format::of(path)
             .ok_or_else(|| vortex_err!("{} is neither .parquet nor .vortex", path.display()))?;
-        let file = File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
-        let metadata = file.metadata()?;
         let object = Object {
             name: path.as_os_str().as_encoded_bytes().to_vec(),
-            revision: revision(&metadata)?,
+            revision: revision(metadata)?,
         };
-        Ok((Opened::new(Place::Local(file), format), object, metadata.len()))
+        Ok((Opened::new(Place::Local, format), object, metadata.len()))
     }
 
     async fn open(self) -> VortexResult<(Opened, Object, u64)> {
         match self {
-            Self::Path(path) => tokio::task::spawn_blocking(move || Self::open_local(&path))
+            Self::Path(path) => runtime()?.spawn_blocking(move || {
+                let meta = std::fs::metadata(&path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
+                Self::local(&path, &meta)
+            })
                 .await
                 .map_err(|e| vortex_err!("{e}"))?,
             Self::Object(store, url) => {
@@ -237,82 +243,49 @@ impl Files {
         self.files.iter().all(|entry| matches!(entry.location, Location::Path(_)))
     }
 
-    #[cfg(target_os = "linux")]
-    fn opened(&self, span: Span) -> Option<&Opened> {
-        Some(&self.files[span.object as usize].pinned.get()?.0)
-    }
-
-    /// One attempt on the polling thread. A short read, including zero on a
-    /// cache miss, leaves just the suffix for a blocking thread. Kernels and
-    /// filesystems without NOWAIT retry the whole span there.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn cached(&self, span: Span) -> (ByteBufferMut, usize) {
-        let file = self.opened(span).expect("already open");
-        let Place::Local(local) = &file.place else {
-            unreachable!("local scan")
-        };
-        let len = span.len as usize;
-        let mut bytes = ByteBufferMut::zeroed_aligned(len, file.format.alignment());
-        file.reads.fetch_add(1, Relaxed);
-        file.bytes_read.fetch_add(len as u64, Relaxed);
-        let read = preadv2(
-            local,
-            &mut [IoSliceMut::new(bytes.as_mut_slice())],
-            span.offset,
-            ReadWriteFlags::NOWAIT,
-        );
-        (bytes, read.unwrap_or(0))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn finish(
-        &self,
-        span: Span,
-        mut bytes: ByteBufferMut,
-        done: usize,
-    ) -> VortexResult<ByteBuffer> {
-        let Place::Local(local) = &self.opened(span).expect("already open").place else {
-            unreachable!("local scan")
-        };
-        local.read_exact_at(&mut bytes.as_mut_slice()[done..], span.offset + done as u64)?;
-        Ok(bytes.freeze())
-    }
-
-    /// For the threads that may block.
+    /// Open only on the blocking thread performing the read. Concurrent
+    /// first readers must all match the version that won publication.
     #[doc(hidden)]
     pub fn read_blocking(&self, span: Span) -> VortexResult<ByteBuffer> {
         let entry = &self.files[span.object as usize];
-        let (file, _, _) = match entry.pinned.get() {
+        let Location::Path(path) = &entry.location else {
+            vortex_bail!("a file of an object store")
+        };
+        let local = File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
+        let meta = local.metadata()?;
+        let (file, object, _) = match entry.pinned.get() {
             Some(pin) => pin,
             None => {
-                let Location::Path(path) = &entry.location else {
-                    vortex_bail!("a file of an object store")
-                };
-                // Concurrent scans must use whichever handle was published first.
-                let opened = Location::open_local(path)?;
+                let opened = Location::local(path, &meta)?;
                 entry.pinned.get_or_init(|| opened)
             }
         };
+        check(path, &meta, object)?;
         if span.len == 0 {
             return Ok(ByteBuffer::empty());
         }
         let len = span.len as usize;
-        let Place::Local(local) = &file.place else {
-            vortex_bail!("a file of an object store")
-        };
         file.reads.fetch_add(1, Relaxed);
         file.bytes_read.fetch_add(len as u64, Relaxed);
-        Ok(LocalFileDriver::read_at(
-            local,
+        let result = LocalFileDriver::read_at(
+            &local,
             span.offset,
             len,
             file.format.alignment(),
-        )?)
+        );
+        check(path, &local.metadata()?, object)?;
+        Ok(result?)
     }
 
     /// For the threads of the runtime.
     pub(crate) async fn read(self: &Arc<Self>, span: Span) -> VortexResult<ByteBuffer> {
         let entry = &self.files[span.object as usize];
+        if matches!(entry.location, Location::Path(_)) {
+            let files = Arc::clone(self);
+            return runtime()?.spawn_blocking(move || files.read_blocking(span))
+                .await
+                .map_err(|e| vortex_err!("{e}"))?;
+        }
         let (file, _, _) = match entry.pinned.get() {
             Some(pin) => pin,
             None => {
@@ -325,10 +298,7 @@ impl Files {
             return Ok(ByteBuffer::empty());
         }
         let Place::Store { store, meta } = &file.place else {
-            let files = Arc::clone(self);
-            return tokio::task::spawn_blocking(move || files.read_blocking(span))
-                .await
-                .map_err(|e| vortex_err!("{e}"))?;
+            unreachable!("local reads run on the blocking pool")
         };
         file.reads.fetch_add(1, Relaxed);
         file.bytes_read.fetch_add(len as u64, Relaxed);
@@ -395,7 +365,7 @@ impl Files {
         }
         loop {
             let files = Arc::clone(self);
-            match tokio::task::spawn_blocking(move || files.check_local()).await {
+            match runtime()?.spawn_blocking(move || files.check_local()).await {
                 Ok(result) => return result,
                 // A partition can move to another runtime after this one shuts down.
                 Err(e) if e.is_cancelled() => tokio::task::yield_now().await,
@@ -405,14 +375,12 @@ impl Files {
     }
 
     fn check_local(&self) -> VortexResult<()> {
-        for (opened, object, _) in self.files.iter().filter_map(|entry| entry.pinned.get()) {
-            if let Place::Local(file) = &opened.place
-                && revision(&file.metadata()?)? != object.revision
+        for entry in &self.files {
+            if let Location::Path(path) = &entry.location
+                && let Some((_, object, _)) = entry.pinned.get()
             {
-                vortex_bail!(
-                    "file changed during scan: {}",
-                    String::from_utf8_lossy(&object.name)
-                );
+                let meta = std::fs::metadata(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
+                check(path, &meta, object)?;
             }
         }
         Ok(())
@@ -427,35 +395,6 @@ impl Files {
             )
         })
     }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-#[test]
-fn a_partial_cache_hit_keeps_its_prefix_and_counts_one_read() {
-    let file = tempfile::tempfile().unwrap();
-    file.write_all_at(b"012345", 0).unwrap();
-    let files = Files {
-        files: vec![Entry {
-            location: Location::Path(PathBuf::new()),
-            pinned: OnceLock::from((
-                Opened::new(Place::Local(file), Format::Vortex),
-                Object { name: vec![], revision: vec![] },
-                6,
-            )),
-        }],
-        objects: vec![],
-    };
-    let span = Span {
-        object: 0,
-        offset: 1,
-        len: 4,
-    };
-    let (mut bytes, _) = files.cached(span);
-    // A deterministic two-byte prefix, independent of the filesystem's NOWAIT support.
-    bytes.as_mut_slice()[..2].copy_from_slice(b"ab");
-    let result = files.finish(span, bytes, 2).unwrap();
-    assert_eq!(result.as_slice(), b"ab34");
-    assert_eq!(files.io(), (1, 4));
 }
 
 #[cfg(test)]
@@ -485,4 +424,50 @@ fn local_validation_waits_for_the_blocking_pool() {
         busy.await.unwrap();
         assert!(check.await.unwrap_err().to_string().contains("open.parquet"));
     });
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn reopening_checks_the_identity_before_returning_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file.parquet");
+    std::fs::write(&path, b"one").unwrap();
+    let files = Files::open(vec![Location::Path(path.clone())]).await.unwrap();
+    std::fs::rename(&path, dir.path().join("old")).unwrap();
+    std::fs::write(&path, b"two").unwrap();
+    let span = Span { object: 0, offset: 0, len: 3 };
+    let error = files.read(span).await.unwrap_err();
+    assert!(error.to_string().contains("file.parquet"), "{error}");
+    std::fs::remove_file(path).unwrap();
+    assert!(files.read(span).await.unwrap_err().to_string().contains("file.parquet"));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn idle_directory_entries_hold_no_descriptors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file.parquet");
+    std::fs::write(&path, b"one").unwrap();
+    let files = Files::open(vec![Location::Path(path.clone()); 128]).await.unwrap();
+    for object in 0..128 {
+        files.read(Span { object, offset: 0, len: 1 }).await.unwrap();
+    }
+    let count = std::fs::read_dir("/proc/self/fd").unwrap()
+        .filter_map(|f| std::fs::read_link(f.ok()?.path()).ok())
+        .filter(|p| *p == path)
+        .count();
+    assert_eq!(count, 0);
+    assert_eq!(files.io().0, 128);
+}
+
+#[cfg(test)]
+#[test]
+fn local_io_without_a_runtime_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outside.parquet");
+    std::fs::write(&path, b"a").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let files = runtime.block_on(Files::open(vec![Location::Path(path)])).unwrap();
+    let error = futures::executor::block_on(files.validate()).unwrap_err();
+    assert!(error.to_string().contains("Tokio"));
 }
