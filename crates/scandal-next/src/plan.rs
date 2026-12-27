@@ -970,7 +970,9 @@ impl ColumnPlan {
         Self::new(rows, dtype, Shape::Packed(contents))
     }
 
-    pub(crate) fn coarse_bytes(&self) -> Option<usize> {
+    /// Direct bytes declared for this block before optional refinement.
+    /// Excludes shared inputs such as dictionary values.
+    pub fn coarse_bytes(&self) -> Option<usize> {
         match self.shape() {
             Shape::Packed(cell) => Some(
                 cell.erase()
