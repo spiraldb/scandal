@@ -205,3 +205,41 @@ one, yielding each loop with several cursor partitions (F/host.rs:22,181–196,2
 - **S · 10,000 files.** One schema footer still means all opens or HEADs via try_join_all and retained handles. Even are_local walks every local file per reader. DuckDB snapshots all too (F/table.rs:54–59, F/files.rs:99–115,131–146, F/host.rs:93,123, U/next.rs:92–127). Cache locality, page the directory, bound opens independently, preserve revisions. Group arrays are eager, footer lead capped at workers, planning advances in order (D/plan.rs:163–181, D/mod.rs:136–139,211, D/file.rs:71,232).
 - **M · Object storage.** Revision includes last_modified but GET checks tag, version and size. With neither validator a same-size rewrite can pass. Require pinned versions or an immutable-source contract (F/files.rs:111–114,191–202). S · Equal-sized samples imply zero fitted setup even remotely (K:48–55,139–142,215–222). Keep uncertainty until size varies. P-top ×1 still reads 85 vs 62 MB at added latency (T72–74).
 - **M · 128 workers.** Shared history, want queue and landing sums serialize per scan. A broadcast can issue one notify_waiters per armed bit (D/mod.rs:198, D/io.rs:108–143, K:96–99, C/mod.rs:107–119,228–229, H:326, F/host.rs:55). Shard wants by object, fold seat samples, broadcast once. Compare wakes, lock waits, CPU and reads with real 128-way polling. Sequentially stepping 128 seats and the discarded model establish no scaling result (D/tests.rs:213–234, J98, duel-log.md beside J:39–48).
+
+## Owner check against the cursor at this revision
+
+|O line|Status|Evidence and questions for the owner|
+|---|---|---|
+|1–6|held L|O3 governs this review. O1–2,4–6 are heading, blanks and table furniture.|
+|7|broken M|Should a key cover every nested materialization and include the resolved revision, even across retries (P/lists.rs:93–114, D/plan.rs:81–98)?|
+|8|partly M|Formats can hold cells (plan.rs:562–563). Can the engine reject scopes below files or reinterpret inherited ordinals (P/pages.rs:340,514, D/plan.rs:53–60)?|
+|9|held L|Typed synchronous dependencies, codecs and evidence. Engine chooses refinements (plan.rs:112–138,335–344,463–472, D/evidence.rs:126–142).|
+|10|partly M|Can spare seats justify offering keys before elimination or reading beyond a settled LIMIT (X20–29, D/io.rs:71–72,120)?|
+|11|partly M|Is a ready run an adequate unit when its pieces, current takers and host output backlog differ (C/mod.rs:80–85,205–215, D/mod.rs:221–245,292–297)?|
+|12|partly S|Hosts drive I/O (host-io.md:24–31,41–53). Is DuckDB's Unix change-time lookup via std::fs after checking identity allowed (U/next.rs:50–62)?|
+|13|broken M|Should the pull rule include binding and mixed local reads (seam/load.rs:116–125, F/files.rs:181–185,206–213)? May we correct J49 and host-io.md:19–20 to charge on pull?|
+|14|partly M|Slots are enforced (D/mod.rs:235, D/io.rs:108–138). Can one exemption fund every neighbour or each scan claim the whole host budget (D/mod.rs:181–204, F/host.rs:62–69)?|
+|15|partly S|Depth adapts. Are implicit eight slots, one winner seat and worker-limited footer lead legitimate host limits (H:126–130, F/exec/topk.rs:83, D/mod.rs:211)?|
+|16|broken M|Can fixed poll priority and transient askers satisfy steady roles, or should a seat remember its role and hosts receive I/O demand separately (J61–69, D/mod.rs:285–331, P/mod.rs:45, A7)?|
+|17|partly M|Do refinement, map, exact and aggregate purchases have to compete together before any avoidable byte (D/evidence.rs:126–142,149–183, D/file.rs:97–115, X31–38)?|
+|18|partly M|Coverage fires, but can an unpriced advice dependency withhold covered payload entirely (J16, C/coverage.rs:33–50, D/decide.rs:122–134, D/file.rs:257–269)?|
+|19|partly S|Can survival history alone authorize early payload without checking dryness? Speculative wants skip decode (D/decide.rs:25–34, D/evidence.rs:108–117).|
+|20|held L|Dict owns codes and values plans (plan.rs:237–238).|
+|21|held L|Deletes owns child and deletion plans (plan.rs:244–246).|
+|22|held L|Validity owns child and flags plans (plan.rs:241–243).|
+|23|partly S|Zone partials work (D/plan.rs:222–278). Must even residual-filter aggregates be visible as non-executable intent (F/exec.rs:253–258, `crates/scandal-next/tests/contracts/aggregate.rs`:82)?|
+|24|partly M|Do masks suffice while nested dictionaries need both inputs, element proofs are missing and projection runs on the assembled batch (P/pages.rs:535–549, P/lists.rs:137–156, D/reduce.rs:49–72, rounds/joined8.md:9)?|
+|25|held L|Both hosts pass supported project, aggregate and unnest programs (F/exec.rs:161–169, U/next.rs:145, U/../table_function/init.rs:259–278).|
+|26|partly S|Goals and polling are explicit and synchronous. Should blocked transitions also be visible instead of boxed resumes and bit protocols (lattice.rs:20–24, C/reads.rs:9–31, D/decide.rs:6–12)?|
+|27|broken M|May correctness rely on callers pairing leave, minting disjoint stretches and returning the right bind span (H:400–403, C/coverage.rs:18–41, seam/load.rs:123–136)?|
+|28|partly S|Does removing terms on mean results suffice while delayed P-top regresses and C23 still reads extra early pages (T10–12,72–74, X40–50)?|
+|29|held L|Paired SQL and replays on Parquet and Vortex, answer checks (T33–54).|
+|30|broken M|Are per-scan serialization points acceptable without a 128-worker contention result (D/io.rs:108–143, D/mod.rs:198, K:98, J98)?|
+|31|partly S|Do shrinking unclaimed prefixes count when stretches follow the fewest pages and an expensive single decode stays whole (J4–5,79, P/planning.rs:9–16, P/pages.rs:203–216, C/mod.rs:207–215)?|
+|32|held L|Adversarial proposals and small real replay after rejecting model fit (J3–5,78–85, duel-log.md beside J:39–48).|
+|33|held L|No new on-disk prerequisite. Unindexed Parquet and ordinary Vortex layouts exercised (`crates/scandal-next-parquet/tests/differential/serial.rs`:19–45, `crates/scandal-next-vortex/tests/differential.rs`:64–79).|
+|34|broken M|Should authors have to predict which scope shares a parse, and which delayed description admits an optional alternative (P/pages.rs:74–85,118–125, plan.rs:551–560,621–625)?|
+
+**Checks.** Ohm, locked, SCANDAL_CASE_COUNT=2000. Local scratch under `/mnt/nvme/sn/tmp/archrev-e4c96b3bd/`.
+Lattice 44 passed including four generators, contracts 54 passed / 8 ignored, core 8 passed (lattice.log:84–89, contracts.log:106, core.log:55).
+Nine diagnostic probes, inspect their outputs (check.rs:141–296, results.log:3–28). No new SQL, timing, live store, Loom, 128-thread or combined X+A runs.
