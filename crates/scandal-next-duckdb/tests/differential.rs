@@ -359,7 +359,7 @@ fn drain(
             plan,
             query,
             Config {
-                objects,
+                objects: objects.into(),
                 memory: 1 << 26,
 
                 ..Config::new(session.clone())
