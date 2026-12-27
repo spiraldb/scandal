@@ -458,3 +458,67 @@ async fn local_fetch_must_not_become_a_shared_limit_or_widen_an_existing_one()
     assert_eq!(rows, 5);
     Ok(())
 }
+
+#[tokio::test]
+async fn dynamic_filters_are_not_duplicated_or_kept_with_topn() -> datafusion::common::Result<()> {
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
+    use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+
+    let dir = TempDir::new()?;
+    let table = export_table(&dir).await;
+    let state = crate::register_rules(SessionStateBuilder::new().with_default_features()).build();
+    let config = ConfigOptions::default();
+
+    let scan: Arc<dyn ExecutionPlan> =
+        Arc::new(NextExec::try_new(table, vec![0], vec![], None, 1)?);
+    let schema = scan.schema();
+    let b = col("b", &schema)?;
+    let dyn_expr: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&b)],
+        binary(Arc::clone(&b), Operator::Gt, lit(10i64), &schema)?,
+    ));
+
+    // 1. Pre-phase FilterPushdown must not attach dynamic filters to NextExec before later
+    // rules (such as PushTopN) have finalized the plan tree.
+    let filter_plan: Arc<dyn ExecutionPlan> =
+        Arc::new(FilterExecBuilder::new(dyn_expr, Arc::clone(&scan)).build()?);
+    let after_pre = FilterPushdown::new().optimize(filter_plan, &config)?;
+    let pre_text = displayable(after_pre.as_ref()).indent(false).to_string();
+    assert!(
+        !pre_text.contains("dynamic=["),
+        "Pre-phase FilterPushdown must not attach dynamic filters:\n{pre_text}"
+    );
+
+    // 2. Repeated Post-phase FilterPushdown passes (e.g. from SortExec's TopK dynamic filter or
+    // AggregateExec's dynamic filter) must not duplicate an already attached dynamic filter,
+    // and PushTopN must not keep both top_n and dynamic on NextExec.
+    let sort_plan: Arc<dyn ExecutionPlan> = Arc::new(
+        SortExec::new(
+            [datafusion::physical_expr::PhysicalSortExpr::new_default(b)].into(),
+            scan,
+        )
+        .with_fetch(Some(5)),
+    );
+    let after_post1 = FilterPushdown::new_post_optimization().optimize(sort_plan, &config)?;
+    let after_post2 = FilterPushdown::new_post_optimization().optimize(after_post1, &config)?;
+    let post_text = displayable(after_post2.as_ref()).indent(false).to_string();
+    assert!(
+        post_text.contains("dynamic=[") && !post_text.contains(", DynamicFilter"),
+        "Repeated Post-phase FilterPushdown must attach dynamic filter once without duplication:\n{post_text}"
+    );
+
+    let mut replanned = after_post2;
+    for rule in state.physical_optimizers() {
+        if rule.name() == "scandal_next_topn" {
+            replanned = rule.optimize(replanned, &config)?;
+        }
+    }
+    let sort_text = displayable(replanned.as_ref()).indent(false).to_string();
+    assert!(
+        !(sort_text.contains("top_n=") && sort_text.contains("dynamic=[")),
+        "NextExec kept both top_n and dynamic filter:\n{sort_text}"
+    );
+    Ok(())
+}
