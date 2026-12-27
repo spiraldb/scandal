@@ -5,7 +5,9 @@
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc,Weak};
+use parking_lot::Mutex;
+use crate::scan::Read;
 
 use rustc_hash::FxHashSet;
 use vortex_array::ExecutionCtx;
@@ -29,9 +31,33 @@ pub fn load<T: Send + Sync + 'static>(
 
 /// A value on its way, with every cell that it needs.
 pub struct Load<T> {
-    cells: Vec<Arc<dyn AnyCell>>, objects: Vec<Object>, ctx: ExecutionCtx, landed: Landed, scope: Scope,
+    cells: Vec<Arc<dyn AnyCell>>, objects: Vec<Arc<Object>>, ctx: ExecutionCtx, landed: Landed, scope: Scope,
     /// What the last step lacked, and what the host reads now.
-    wanted: Vec<Span>, flying: Vec<Span>, value: PhantomData<fn() -> T>,
+    io: Arc<Mutex<Requests>>, value: PhantomData<fn() -> T>,
+}
+
+#[derive(Default)]
+struct Requests {
+    wanted: Vec<Span>,
+    flying: Vec<Span>,
+    completed: Vec<(Span,VortexResult<ByteBuffer>)>,
+}
+
+pub(crate) struct Bind {
+    io: Weak<Mutex<Requests>>,
+    pub object: Option<Arc<Object>>,
+}
+
+impl Bind {
+    pub(crate) fn finish(self,span:Span,result:Option<VortexResult<ByteBuffer>>) {
+        let Some(io) = self.io.upgrade() else { return };
+        let mut io = io.lock();
+        io.flying.retain(|s| *s!=span);
+        match result {
+            Some(bytes) => io.completed.push((span,bytes)),
+            None => io.wanted.push(span),
+        }
+    }
 }
 
 /// What has landed, without overlaps.
@@ -89,13 +115,20 @@ impl<T: Send + Sync + 'static> Load<T> {
         let mut cells = vec![];
         visit(root.erase(), &mut FxHashSet::default(), &mut cells);
         Self {
-            cells, objects: objects.to_vec(), ctx: ExecutionCtx::new(session.clone()), landed: Landed::default(), scope: Scope::default(),
-            wanted: vec![], flying: vec![], value: PhantomData,
+            cells, objects: objects.iter().cloned().map(Arc::new).collect(), ctx: ExecutionCtx::new(session.clone()), landed: Landed::default(), scope: Scope::default(),
+            io: Default::default(), value: PhantomData,
         }
     }
 
     /// Parses what has landed. Without a value there is a read to ask for or one to wait for.
     pub fn step(&mut self) -> VortexResult<Option<Arc<T>>> {
+        let completed = std::mem::take(&mut self.io.lock().completed);
+        for (span,result) in completed {
+            let bytes = result.and_then(|bytes| {
+                if bytes.len() == span.len as usize { Ok(bytes) } else { Err(vortex_err!("short read of {} bytes", bytes.len())) }
+            }).map_err(|e| self.named(Some(span.object), &format!(" {span:?}"), e))?;
+            self.landed.0.push((span,bytes));
+        }
         let (landed, mut root, mut missing) = (&self.landed, None, vec![]);
         let read = |address: &crate::lattice::cursor::Address| landed.get(address.span);
         let seen = Arrived::new(&read, &self.ctx, &self.scope);
@@ -111,34 +144,34 @@ impl<T: Send + Sync + 'static> Load<T> {
         if !self.objects.is_empty() && let Some(span) = missing.iter().find(|span| span.object as usize >= self.objects.len()) {
             vortex_bail!("unknown object {}", span.object)
         }
-        let known: Vec<_> = self.landed.0.iter().map(|(span, _)| *span).chain(self.flying.iter().copied()).collect();
-        self.wanted = union(missing, &known);
-        self.wanted.reverse();
+        // A read can finish during parsing. Its result belongs to the next step.
+        let mut io = self.io.lock();
+        let known: Vec<_> = self.landed.0.iter().map(|(span, _)| *span)
+            .chain(io.flying.iter().copied()).chain(io.completed.iter().map(|(s,_)|*s)).collect();
+        io.wanted = union(missing, &known);
+        io.wanted.reverse();
         Ok(None)
     }
 
-    /// The next read, for a host that can start one now.
-    pub fn next_read(&mut self) -> Option<Span> {
-        let span = self.wanted.pop()?;
-        self.flying.push(span);
-        Some(span)
-    }
-
-    /// The host has done a read that it was given.
-    pub fn land(&mut self, span: Span, result: VortexResult<ByteBuffer>) -> VortexResult<()> {
-        self.flying.retain(|s| *s != span);
-        let bytes = result.and_then(|bytes| {
-            if bytes.len() == span.len as usize { Ok(bytes) } else { Err(vortex_err!("short read of {} bytes", bytes.len())) }
-        }).map_err(|e| self.named(Some(span.object), &format!(" {span:?}"), e))?;
-        self.landed.0.push((span, bytes));
-        Ok(())
+    /// The next read for a host that can start one now. Dropping it returns
+    /// the request to this load. Completion errors surface on the next step.
+    pub fn next_read(&mut self) -> Option<Read> {
+        let mut io = self.io.lock();
+        let span = io.wanted.pop()?;
+        io.flying.push(span);
+        Some(Read::bind(span,Bind { io:Arc::downgrade(&self.io),object:self.objects.get(span.object as usize).cloned() }))
     }
 
     /// To the end on this thread, for a host that reads where it stands.
     pub fn run(mut self, mut read: impl FnMut(Span) -> VortexResult<ByteBuffer>) -> VortexResult<Arc<T>> {
         loop {
             if let Some(value) = self.step()? { return Ok(value) }
-            while let Some(span) = self.next_read() { self.land(span, read(span))? }
+            while let Some(request) = self.next_read() {
+                let result = read(request.span());
+                let failed = result.is_err();
+                request.complete(0,result);
+                if failed { break }
+            }
         }
     }
 

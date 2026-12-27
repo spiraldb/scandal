@@ -208,9 +208,11 @@ impl Files {
         let mut reads = FuturesUnordered::new();
         loop {
             if let Some(value) = load.step()? { return Ok(value) }
-            reads.extend(std::iter::from_fn(|| load.next_read()).map(|span| async move { (span, self.read(span).await) }));
-            let Some((span, result)) = reads.next().await else { vortex_bail!("a footer waits for nothing") };
-            load.land(span, result)?;
+            reads.extend(std::iter::from_fn(|| load.next_read()).map(|read| async move {
+                let result = self.read(read.span()).await;
+                read.complete(0,result);
+            }));
+            if reads.next().await.is_none() { vortex_bail!("a footer waits for nothing") }
         }
     }
 

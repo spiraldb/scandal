@@ -204,15 +204,17 @@ pub struct Read {
 enum Of {
     Present(Flight, WeakHandle),
     Cursor(device::Flight),
+    Bind(crate::seam::Bind),
 }
 
 impl Read {
+    pub(crate) fn bind(span:Span,bind:crate::seam::Bind) -> Self { Self { span,of:Some(Of::Bind(bind)) } }
     pub(super) fn present(flight: Flight, scan: WeakHandle) -> Self { Self { span: flight.span, of: Some(Of::Present(flight, scan)) } }
     fn cursor(flight: device::Flight) -> Self { Self { span: flight.span(), of: Some(Of::Cursor(flight)) } }
 
     /// The object a cursor plan or its host named for this span.
     pub fn object(&self) -> Option<&Object> {
-        match self.of.as_ref()? { Of::Cursor(read) => read.object.as_deref(), _ => None }
+        match self.of.as_ref()? { Of::Cursor(read) => read.object.as_deref(), Of::Bind(read) => read.object.as_deref(), _ => None }
     }
 
     pub fn span(&self) -> Span { self.span }
@@ -238,6 +240,7 @@ impl Read {
     pub fn complete(mut self, now_ns: u64, result: VortexResult<ByteBuffer>) {
         match self.of.take() {
             Some(Of::Present(flight, scan)) => { scan.enter(|shared| shared.complete(flight, now_ns, result)); }
+            Some(Of::Bind(bind)) => bind.finish(self.span,Some(result)),
             Some(Of::Cursor(read)) => read.land(now_ns, result),
             None => {}
         }
@@ -248,6 +251,7 @@ impl Drop for Read {
     fn drop(&mut self) {
         match self.of.take() {
             Some(Of::Present(flight, scan)) => { scan.enter(|shared| shared.back(flight)); }
+            Some(Of::Bind(bind)) => bind.finish(self.span,None),
             Some(Of::Cursor(read)) => read.back(),
             None => {}
         }

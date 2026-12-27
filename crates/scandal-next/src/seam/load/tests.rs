@@ -68,12 +68,14 @@ fn a_slow_read_holds_up_neither_the_others_nor_the_order() -> VortexResult<()> {
     loop {
         // What is under way is not asked for again.
         assert!(bind.step()?.is_none());
-        let Some(span) = bind.next_read() else { break };
-        assert_ne!(span, slow);
+        let Some(read) = bind.next_read() else { break };
+        let span = read.span();
+        assert_ne!(span, slow.span());
         calls += 1;
-        bind.land(span, Ok(ByteBuffer::from(vec![span.object as u8])))?;
+        read.complete(0, Ok(ByteBuffer::from(vec![span.object as u8])));
     }
-    bind.land(slow, Ok(ByteBuffer::from(vec![slow.object as u8])))?;
+    let span = slow.span();
+    slow.complete(0, Ok(ByteBuffer::from(vec![span.object as u8])));
     assert_eq!(calls, 9);
     assert_eq!(*bind.step()?.unwrap(), (0..9).collect::<Vec<_>>());
     Ok(())
@@ -120,5 +122,18 @@ fn more_can_use_another_revision_but_cannot_read_an_unknown_source() -> VortexRe
     assert_eq!(*Load::new(&root, &session, &files).run(read)?, (0, 1));
     let error = Load::new(&root, &session, &files[..1]).run(read).unwrap_err().to_string();
     assert!(error.contains("unknown object 1"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn dropping_a_bind_read_returns_it_to_its_load() -> VortexResult<()> {
+    let cell = Cell::read(part(0,1,1),|bytes|Ok(Step::Ready(bytes[0],1)));
+    let mut bind = Load::new(&cell,&new_scan_session(),&objects(1));
+    assert!(bind.step()?.is_none());
+    drop(bind.next_read().unwrap());
+    let retry = bind.next_read().unwrap();
+    assert_eq!(retry.span(),part(0,1,1));
+    retry.complete(0,Ok(vec![42].into()));
+    assert_eq!(*bind.step()?.unwrap(),42);
     Ok(())
 }
