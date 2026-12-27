@@ -78,7 +78,9 @@ fn a_map_for_the_second_test_saves_both_inputs() {
     };
     let setup = image::Setup {
         sources: image::one(b"pages"),
-        link: Some(LinkEstimate { latency_ns: 0, ..LinkEstimate::LOCAL_DISK }),
+        // The map and the trip cost more than either page in
+        // isolation, less than the two pages they can spare.
+        link: Some(LinkEstimate { latency_ns: 3, bytes_per_s: 1_000_000_000 }),
         ..Default::default()
     };
     let answer = image::scan(plan, query, &SESSION, setup, |_, r| {

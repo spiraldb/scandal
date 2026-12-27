@@ -158,6 +158,16 @@ impl File {
             let test = lattice.query.conditions.get(id);
             if test.can_fail() { return None }
             let needed = state.0.difference(&tests[id.0 as usize].1);
+            // Advice can only reject. Each row it decides also leaves
+            // every other test. Count a shared column just once.
+            let mut columns = test.input.columns.clone();
+            if test.is_advice() {
+                for &other in &state.1 {
+                    for &col in &lattice.query.conditions.get(other).input.columns {
+                        if !columns.contains(&col) { columns.push(col) }
+                    }
+                }
+            }
             let goal = Goal::Test(id);
             let generation = test.generation();
             self.cold.iter().enumerate().filter_map(|(index,table)| {
@@ -174,14 +184,16 @@ impl File {
                 let rate = book.return_on(goal,generation,path,*kind);
                 let cost = Inputs::unread(args);
                 let mut shared = false;
-                let coarse:f64 = test.input.columns.iter().map(|&c| covering(&self.cols[c],range)
-                    .filter(|&j|needed.overlaps_range(self.cols[c].2[j].rows.clone()))
-                    .filter_map(|j| {
+                let mut coarse = 0.;
+                for &c in &columns {
+                    for j in covering(&self.cols[c],range) {
+                        if !needed.overlaps_range(self.cols[c].2[j].rows.clone()) { continue }
                         let page = self.inputs[c][j].lock();
-                        let inputs = &page.as_ref()?.args;
-                        shared |= args.iter().all(|(_,a)|inputs.iter().any(|(_,b)|Arc::ptr_eq(a,b)));
-                        Some(Inputs::unread(inputs))
-                    }).sum::<f64>()).sum();
+                        let Some(input) = page.as_ref() else { continue };
+                        shared |= args.iter().all(|(_,a)|input.args.iter().any(|(_,b)|Arc::ptr_eq(a,b)));
+                        coarse += Inputs::unread(&input.args);
+                    }
+                }
                 // A vocabulary that the page itself needs is already a required
                 // read. Let it rule out the codes before asking for them.
                 if shared && coarse>cost { return Some((id,index,f64::INFINITY,false)) }
