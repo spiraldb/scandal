@@ -26,7 +26,7 @@ fn now() -> u64 {
     u64::try_from(STARTED.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Steps without a batch before other Tokio tasks get their turn.
+/// Steps per turn, even when every step produces a batch.
 const STEPS: usize = 8;
 
 /// One scan and its reads. Only partitions that are polled make it advance.
@@ -124,6 +124,7 @@ impl Host {
         self.partitions.fetch_add(1, SeqCst);
         Partition {
             worker: self.scan.worker(),
+            left: STEPS,
             host: Arc::clone(self),
         }
     }
@@ -249,21 +250,21 @@ impl Drop for OnCancel {
 /// A later partition can still consume the whole scan if none took a batch.
 pub(crate) struct Partition {
     worker: Worker,
+    left: usize,
     host: Arc<Host>,
 }
 
 impl Partition {
     /// The next batch, stepped on the thread that polls. It waits without blocking that thread.
     async fn take(&mut self) -> VortexResult<Option<Batch>> {
-        let Self { worker, host } = self;
+        let Self { worker, host, left } = self;
         host.before.clone().await?;
-        let mut left = STEPS;
         loop {
-            if left == 0 {
+            if *left == 0 {
                 tokio::task::yield_now().await;
-                left = STEPS;
+                *left = STEPS;
             }
-            left -= 1;
+            *left -= 1;
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
             let done = worker.step(now)?;
@@ -284,7 +285,7 @@ impl Partition {
             // A decode can wake another partition on this runtime. Let it run
             // before starting another turn. Keep the existing poll ceiling.
             if host.partitions.load(SeqCst) > 1 {
-                left = 0;
+                *left = 0;
             }
         }
         // A completed scan can no longer record a failure. Keep the
@@ -404,7 +405,10 @@ async fn directory(dir: &tempfile::TempDir, workers: usize) -> Arc<Host> {
         &table.session,
         &TaskContext::default(),
         workers,
-        |config| Scan::open(Arc::clone(&table.plan), query, config),
+        |mut config| {
+            config.batch_rows = 256;
+            Scan::open(Arc::clone(&table.plan), query, config)
+        },
     ).unwrap()
 }
 
@@ -422,4 +426,22 @@ async fn a_failed_export_aborts_reads_while_peers_are_alive() {
     let mut tasks = std::mem::take(&mut *host.readers.tasks.lock());
     drop(send);
     assert!(tasks.join_next().await.unwrap().unwrap_err().is_cancelled());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn ready_batches_share_one_poll_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = directory(&dir, 1).await;
+    let mut partition = host.partition();
+    // Drive the first read to completion. One decoded page now spans many batches.
+    assert!(partition.next(|_| Ok(())).await.unwrap().is_some());
+    for _ in 0..STEPS {
+        let mut next = std::pin::pin!(partition.next(|_| Ok(())));
+        match futures::poll!(&mut next) {
+            std::task::Poll::Pending => return,
+            std::task::Poll::Ready(batch) => assert!(batch.unwrap().is_some()),
+        }
+    }
+    panic!("a single poll exhausted its budget without yielding");
 }

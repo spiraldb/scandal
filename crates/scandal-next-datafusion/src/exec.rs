@@ -14,8 +14,9 @@ use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, split_conjunction,
 };
+use datafusion::physical_plan::coop::cooperative;
 use datafusion::physical_plan::execution_plan::{
-    Boundedness, EmissionType, ReplaceChildrenOptions, apply_expression_roots,
+    Boundedness, EmissionType, ReplaceChildrenOptions, SchedulingType, apply_expression_roots,
 };
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
@@ -91,7 +92,7 @@ impl NextExec {
             Partitioning::UnknownPartitioning(partitions),
             EmissionType::Incremental,
             Boundedness::Bounded,
-        );
+        ).with_scheduling_type(SchedulingType::Cooperative);
         Ok(Self {
             table,
             projection,
@@ -655,10 +656,10 @@ impl ExecutionPlan for NextExec {
                 metrics.record_output(1);
                 Ok(row)
             });
-            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+            return Ok(Box::pin(cooperative(RecordBatchStreamAdapter::new(
                 Arc::clone(&self.schema),
-                stream,
-            )));
+                Box::pin(stream),
+            ))));
         }
         let state = (
             bytes,
@@ -725,10 +726,10 @@ impl ExecutionPlan for NextExec {
                 )))
             },
         );
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
+        Ok(Box::pin(cooperative(RecordBatchStreamAdapter::new(
             self.schema(),
-            stream,
-        )))
+            Box::pin(stream),
+        ))))
     }
 }
 
