@@ -257,7 +257,7 @@ impl Gather {
                 w.turns.fetch_or(CLOSED, AcqRel);
                 Ok(false)
             }
-            Ok(Progress::Output(batch)) => Part::new(batch, &self.config.session).map(|part| {
+            Ok(Progress::Output(batch)) => Part::new(batch, &self.config.session, &w.credit).map(|part| {
                 w.parts.lock().push(part);
                 true
             }),
@@ -269,11 +269,11 @@ impl Gather {
             return Ok(true);
         }
         if w.turns.fetch_sub(TURN, AcqRel) == TURN + CLOSED && self.live(&w) {
-            let ready = Ready::new(&w, &self.bank)?;
+            let ready = Ready::new(&w)?;
             let mut q = self.queue.lock();
             if self.live(&w) {
                 self.decoded.fetch_add(w.scan.stats().column_work.iter().map(|c| c[2]).sum(), Relaxed);
-                q.measured = Some(ready.width);
+                q.measured = Some(ready.width.max(self.width));
                 q.ready = Some(ready);
                 self.current.store(None);
             }
@@ -294,9 +294,26 @@ impl Gather {
         if let Some(e) = &q.failure {
             return Err(e.clone());
         }
-        while q.ready.is_some() {
+        while let Some(ready) = q.ready.as_ref() {
+            let req = q.requests.front().unwrap();
+            let n = req.rows.len();
+            let result = if req.cancelled {
+                q.ready.as_mut().unwrap().skip(n);
+                None
+            } else {
+                let bytes = n.saturating_mul(ready.width.max(self.width));
+                if bytes > self.bank.available() {
+                    self.resident.lock().clear();
+                    let held = ready.reserved + q.requests.len() * size_of::<Request>();
+                    vortex_ensure!(bytes <= self.config.memory.saturating_sub(held),
+                        "gather output and permutation exceed budget");
+                }
+                let Some(credit) = self.bank.take(bytes, false, &self.config.notify, || {}) else {
+                    return Ok(Delivery::Pending);
+                };
+                Some(q.ready.as_mut().unwrap().next(n, credit)?)
+            };
             let req = q.requests.pop_front().unwrap();
-            let result = q.ready.as_mut().unwrap().next(req.rows.len(), req.cancelled)?;
             q.sealed -= 1;
             if q.sealed == 0 {
                 q.ready = None;
