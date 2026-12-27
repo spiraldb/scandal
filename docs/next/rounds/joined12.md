@@ -1,6 +1,6 @@
 # Joined 12
 
-The baseline merges f889dc894 into 6139106aa. A reordered Top-N walk
+The baseline bed6b2a8b merges f889dc894 into 6139106aa. A reordered Top-N walk
 claims its physical stretches in partition order before visiting them by
 bound. Dictionary inputs use the same object and revision as page inputs.
 
@@ -28,15 +28,20 @@ the charge to the read backing. A delayed decode uses the same Resume
 as other deferred work. A page or queued batch keeps references to its
 buffers, adding a lookup and storage for those references.
 
-
 ## Checks
 
 128 seats and one byte, staggered columns. First pulls were 2, 1, 2
 bytes, formerly one read of 128. One seat with a crossing payload,
 a later decision and another crossing advice page finished on one byte.
 
+Ohm passed the library (354), cursor integrations (72 including the
+20,000-file test), core and list (24), formats and tables (189),
+DataFusion (46), serial DuckDB workspace (383) and Loom (37 with all
+three log checks). Four cursor generators and generated_execution
+passed 2,000 cases each. Counts overlap and exclude ignored tests.
+
 Eight workers, Ohm release both sides, LTO off, 16 codegen units.
-bed6b2a8b → joined12. Five alternating pairs per query in one quiet
+bed6b2a8b → 3f1ce0a5b. Five alternating pairs per query in one quiet
 session. Medians, peak process RSS from GNU time. All answer hashes matched.
 
 | Host | Case | CPU ms | Wall ms | Reads | Peak MB |
