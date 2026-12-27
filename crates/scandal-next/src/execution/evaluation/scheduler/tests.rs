@@ -933,6 +933,8 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         vortex_expr::col("x"),
     );
     let advice = Advice::new(expr.bind(&root).unwrap()).unwrap();
+    // Leave a gap larger than a fragment so turns land independently.
+    let stride = 3;
     let pages = (0..8)
         .map(|i| {
             Arc::new(Plan::array(
@@ -940,7 +942,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
                 dtype.clone(),
                 Span {
                     object: 0,
-                    offset: 2 * i,
+                    offset: stride * i,
                     len: 1,
                 },
                 move |_| Ok(PrimitiveArray::from_iter([i as i64]).into_array()),
@@ -980,7 +982,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         if let Some(page) = turn {
             let i = pending
                 .iter()
-                .position(|r: &scan::Read| r.span().offset == 2 * page)
+                .position(|r: &scan::Read| r.span().offset == stride * page)
                 .unwrap();
             pending.remove(i).complete(
                 clock.fetch_add(1_000_000, Relaxed) + 1_000_000,
@@ -998,7 +1000,7 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         pending.extend(reads(&scan));
         let mut actual = pending
             .iter()
-            .map(|r| r.span().offset / 2)
+            .map(|r| r.span().offset / stride)
             .collect::<Vec<_>>();
         actual.sort_unstable();
         assert_eq!(actual, expected);

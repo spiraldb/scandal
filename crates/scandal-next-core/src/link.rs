@@ -424,16 +424,14 @@ impl Remaining {
         link.cost_ns(self.bytes + self.later, f64::from(self.bytes > 0.), queued, self.cpu_ns)
     }
 
-    /// Change in cost on success, and what remains to pay on failure.
-    /// Any inputs the step buys stay bought in both outcomes.
-    pub fn replace(self, link: Estimate, queued: u64, step: Self, bought: f64) -> (f64, f64) {
-        let after = Self { bytes: (self.bytes - bought).max(0.), ..self };
-        (step.cost(link, queued) - self.cost(link, queued), after.cost(link, queued))
+    /// Inputs bought by a decision stay bought on either outcome.
+    pub fn after(self, bought: f64) -> Self {
+        Self { bytes: (self.bytes - bought).max(0.), ..self }
     }
 
     pub fn saving(self, link: Estimate, queued: u64, step: Self, bought: f64, resolved: f64) -> f64 {
-        let (change, residual) = self.replace(link, queued, step, bought);
-        -change - (1. - resolved) * residual
+        self.cost(link, queued) - step.cost(link, queued)
+            - (1. - resolved) * self.after(bought).cost(link, queued)
     }
 }
 
@@ -465,6 +463,11 @@ mod finish_tests {
         let link = Link::new(Estimate { latency_ns: 30_000_000, bytes_per_s: 1_000_000_000 });
         link.land(16_384, 1, 30_016_001);
         let measured = link.estimate();
+        assert!(measured.latency_ns > 0);
+        assert!(measured.cost_ns(100., 0., 0, 0.) < 100_000.);
+        let entries = Remaining { bytes: 100_000., ..Default::default() };
+        let dict = Remaining { bytes: entries.bytes + 1., ..entries };
+        assert!(dict.saving(measured, 0, entries, entries.bytes, 0.5) < 0.);
         let data = Remaining { bytes: 10_000_000., ..Default::default() };
         let index = Remaining { bytes: 16_384., ..Default::default() };
         assert!(data.saving(measured, 0, index, 0., 1.) > 0.);
