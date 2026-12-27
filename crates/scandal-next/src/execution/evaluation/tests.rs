@@ -1218,20 +1218,10 @@ fn idle_seat_waits_for_the_chosen_test() {
         "projection read its test page twice"
     );
     let mut ctx = ExecutionCtx::new(session);
-    let out = finish();
-    assert_eq!(out.len(), 1);
-    let batch = out[0].clone().execute::<StructArray>(&mut ctx).unwrap();
-    assert_eq!(batch.len(), 2);
-    let x = batch.unmasked_field(0);
-    assert_eq!(
-        [0, 1].map(|i| x
-            .execute_scalar(i, &mut ctx)
-            .unwrap()
-            .as_primitive()
-            .as_::<i64>()
-            .unwrap()),
-        [2, 3]
-    );
+    // The scan is unordered and can cut between any two survivors.
+    let mut rows: Vec<_> = finish().iter().flat_map(|a| values(a, &mut ctx)).collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [vec![Some(2)], vec![Some(3)]]);
 }
 
 #[test]
