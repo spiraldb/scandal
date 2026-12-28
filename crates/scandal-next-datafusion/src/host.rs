@@ -39,9 +39,16 @@ pub(crate) struct Host {
     partitions: AtomicUsize,
     failure: OnceLock<Arc<DataFusionError>>,
     delivered: AtomicBool,
-    remaining: Option<AtomicUsize>,
+    limit: Option<Limit>,
     before: Shared<BoxFuture<'static, VortexResult<()>>>,
     after: Shared<BoxFuture<'static, VortexResult<()>>>,
+}
+
+/// A partition may disappear while waiting for final validation. Keep
+/// the last batch with the scan until a validated consumer takes it.
+struct Limit {
+    remaining: AtomicUsize,
+    last: Mutex<Option<Batch>>,
 }
 
 /// The tasks that read for one execution, on the runtime of whoever asked for them.
@@ -163,7 +170,10 @@ impl Host {
             partitions: AtomicUsize::new(0),
             failure: OnceLock::new(),
             delivered: AtomicBool::new(false),
-            remaining: limit.map(AtomicUsize::new),
+            limit: limit.map(|rows| Limit {
+                remaining: AtomicUsize::new(rows),
+                last: Mutex::new(None),
+            }),
         }))
     }
 
@@ -406,10 +416,11 @@ impl Partition {
                     // LocalLimitExec drops its input immediately after the
                     // last requested row. Finish validation before handing
                     // it over, even if no partition polls for Done.
-                    if let Some(remaining) = &host.remaining
-                        && remaining.fetch_sub(batch.array.len(), SeqCst) == batch.array.len()
+                    if let Some(limit) = &host.limit
+                        && limit.remaining.fetch_sub(batch.array.len(), SeqCst) == batch.array.len()
                     {
-                        host.after.clone().await?;
+                        *limit.last.lock() = Some(batch);
+                        break;
                     }
                     return Ok(Some(batch));
                 }
@@ -429,7 +440,10 @@ impl Partition {
         // final validation result for partitions that arrive after it.
         host.readers.checked.close();
         host.after.clone().await?;
-        Ok(None)
+        Ok(host
+            .limit
+            .as_ref()
+            .and_then(|limit| limit.last.lock().take()))
     }
 
     /// Conversion is part of taking a batch. A conversion failure, even
@@ -551,11 +565,11 @@ async fn directory(dir: &tempfile::TempDir, workers: usize) -> Arc<Host> {
     let _first = crate::tests::export_table(dir).await;
     let path = dir.path().join("t.parquet");
     let table = crate::NextTable::open([&path, &path]).await.unwrap();
-    test_host(table, workers)
+    test_host(table, workers, None)
 }
 
 #[cfg(test)]
-fn test_host(table: crate::NextTable, workers: usize) -> Arc<Host> {
+fn test_host(table: crate::NextTable, workers: usize, limit: Option<usize>) -> Arc<Host> {
     let table = &table.0;
     let query = scandal_next::scan::Query {
         rows: None,
@@ -566,20 +580,52 @@ fn test_host(table: crate::NextTable, workers: usize) -> Arc<Host> {
         )
         .unwrap(),
         ordered: false,
-        wanted: scandal_next::scan::Wanted::All,
+        wanted: limit.map_or(scandal_next::scan::Wanted::All, |n| {
+            scandal_next::scan::Wanted::First(n as u64)
+        }),
     };
     Host::start(
         Arc::clone(&table.files),
         &table.session,
         &TaskContext::default(),
         workers,
-        None,
+        limit,
         |mut config| {
             config.batch_rows = 256;
             Scan::open(Arc::clone(&table.plan), query, config)
         },
     )
     .unwrap()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_peer_can_finish_the_limited_batch_during_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = test_host(crate::tests::export_table(&dir).await, 2, Some(31));
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    Arc::get_mut(&mut host).unwrap().after = async move {
+        started.send(()).unwrap();
+        wait.await.unwrap();
+        Ok(())
+    }
+    .boxed()
+    .shared();
+    let mut peer = host.partition();
+    {
+        let mut first = host.partition();
+        tokio::select! {
+            result = first.next(|_| Ok(())) => panic!("unexpected result {result:?}"),
+            _ = ready => {}
+        }
+    }
+    release.send(()).unwrap();
+    assert_eq!(
+        peer.next(|batch| Ok(batch.array.len())).await.unwrap(),
+        Some(31)
+    );
+    assert!(peer.next(|_| Ok(())).await.unwrap().is_none());
 }
 
 #[cfg(test)]
@@ -785,7 +831,7 @@ fn a_parked_partition_cannot_keep_the_only_wake() {
         .unwrap()
         .block_on(async {
             let dir = tempfile::tempdir().unwrap();
-            let host = test_host(crate::tests::export_table(&dir).await, 2);
+            let host = test_host(crate::tests::export_table(&dir).await, 2, None);
             host.before.clone().await.unwrap();
             let (release, wait) = std::sync::mpsc::channel();
             let (started, ready) = tokio::sync::oneshot::channel();
