@@ -783,3 +783,21 @@ fn one_landing_followed_by_one_successor() {
         assert_eq!(calls.load(Relaxed), usize::from(seats > 1));
     }
 }
+
+#[cfg(not(all(loom, feature = "loom")))]
+#[test]
+fn cancellation_during_suffix_publication_drains_the_tail() {
+    struct Stop(Arc<OnceLock<std::sync::Weak<Cursor<Stop, (), String>>>>);
+    impl Clone for Stop {
+        fn clone(&self) -> Self {
+            self.0.get().unwrap().upgrade().unwrap().cancel();
+            Self(self.0.clone())
+        }
+    }
+    let slot = Arc::new(OnceLock::new());
+    let scan = Arc::new(Cursor::new(vec![()], |_| {}, Stop(slot.clone()), 0..2, 0));
+    slot.set(Arc::downgrade(&scan)).unwrap();
+    let _ = scan.run(0, |_, _, _, _| unreachable!());
+    assert!(!scan.available());
+    assert_eq!(scan.stock(), 0);
+}

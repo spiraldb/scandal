@@ -123,6 +123,12 @@ impl<T, S, E> Cursor<T, S, E> {
         queue.lock().unwrap().push_back(run);
         #[cfg(not(all(loom, feature = "loom")))]
         queue.push(run);
+        // Both this wake and close exchange the first armed word. Either
+        // cancellation sees this run or this publisher sees cancellation.
+        self.nudge();
+        if self.ended() {
+            self.discard();
+        }
     }
 
     fn pop(&self) -> Option<Run<T>> {
@@ -153,8 +159,6 @@ impl<T, S, E> Cursor<T, S, E> {
         self.live.fetch_add(units.len(), Relaxed);
         self.waiting.fetch_add(units.len(), Relaxed);
         self.push((op, units));
-        // The taker republishes any suffix and rings the next seat.
-        self.nudge();
     }
 
     // Even an empty mask needs an RMW. An arm after it must see the push.
@@ -202,7 +206,14 @@ impl<T, S, E> Cursor<T, S, E> {
         }
         let _ = self.cause.set(cause);
         self.close(CANCELLED);
-        while self.pop().is_some() {}
+        self.discard();
+    }
+
+    fn discard(&self) {
+        while let Some((_, units)) = self.pop() {
+            self.waiting.fetch_sub(units.len(), Relaxed);
+            self.live.fetch_sub(units.len(), Relaxed);
+        }
     }
 
     fn retire(&self) {
@@ -302,7 +313,6 @@ impl<T, S, E> Cursor<T, S, E> {
             // The taker owns the suffix. Publish it before executing this unit.
             if !units.is_empty() {
                 self.push((op.clone(), units));
-                self.nudge()
             }
             if self.end.load(Acquire) == 0 {
                 // The worker owns this seat until finish. Its callbacks
