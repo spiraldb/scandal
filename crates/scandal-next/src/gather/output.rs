@@ -2,6 +2,7 @@
 //! single reference to a decoded array per batch using it.
 use super::*;
 use crate::decode::{backing, lists};
+use crate::plan::Directory;
 use scandal_next_core::work::Charge;
 use std::sync::atomic::AtomicUsize;
 use vortex_array::{
@@ -335,12 +336,23 @@ impl Batch {
             return false;
         }
         let mut lanes = Vec::with_capacity(self.positions.len());
+        // File-sized blocks already have a source index in each address.
+        let direct = ranges.iter().enumerate().all(|(i, &(start, end))| {
+            Directory::locate(start) == (i, 0) && end - start <= Directory::STRIDE
+        });
         for &row in self.positions.iter() {
-            let i = ranges.partition_point(|r| r.1 <= row);
-            if i == ranges.len() || row < ranges[i].0 {
+            let i = if direct {
+                Directory::locate(row).0
+            } else {
+                ranges.partition_point(|r| r.1 <= row)
+            };
+            let Some(&(start, end)) = ranges.get(i) else {
+                return false;
+            };
+            if !(start..end).contains(&row) {
                 return false;
             }
-            lanes.push((i as u32, row - ranges[i].0));
+            lanes.push((i as u32, row - start));
         }
         let lanes = Arc::new(lanes);
         for (col, source) in self.columns.iter().zip(parts) {
@@ -370,6 +382,6 @@ fn primitive<T: vortex_array::dtype::NativePType>(
     let data = lanes
         .iter()
         .map(|&(s, i)| slices[s as usize][i as usize])
-        .collect::<Vec<_>>();
+        .collect::<vortex_buffer::Buffer<T>>();
     PrimitiveArray::new(data, validity).into_array()
 }
