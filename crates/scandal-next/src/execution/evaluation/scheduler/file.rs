@@ -103,15 +103,20 @@ impl Scheduler {
         // assembling a batch. Until a batch has been made use the current
         // setup time. Until the host returns use the same estimate for it.
         let turn = self.cover().0 as f64;
-        let assembly = groups.mean_ns().unwrap_or(setup as f64);
+        let movement = match self.movement.load(Relaxed) {
+            0 => 1_000.,
+            ns => ns as f64,
+        };
+        // A coarse clock can give every step within a turn the same
+        // timestamp. Use one dispatch for unresolved setup too.
+        let assembly = groups
+            .mean_ns()
+            .unwrap_or(if setup == 0 { movement } else { setup as f64 });
         let host = match self.host.load(Relaxed) {
             0 => assembly,
             ns => ns as f64,
         };
-        let dispatch = match self.movement.load(Relaxed) {
-            0 => 1_000.,
-            ns => ns as f64,
-        } * turns as f64;
+        let dispatch = movement * turns as f64;
         let ready = self.scan.stock() as f64 * turn + self.output.len() as f64 * host;
         let workers = self.workers as f64;
         let output = if before_tests {
