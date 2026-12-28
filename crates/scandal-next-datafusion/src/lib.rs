@@ -65,6 +65,7 @@ pub fn register_rules_with_aggregates(
             rule.name(),
             "scandal_unnest_pushdown"
                 | "scandal_next_topn"
+                | "scandal_defer_probe"
                 | "scandal_restore_fetch"
                 | "scandal_aggregate_pushdown"
                 | "scandal_scalar_inputs"
@@ -97,4 +98,5 @@ pub fn register_rules_with_aggregates(
             .with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<NextExec>::default()));
     }
     builder.with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<NextExec>())))
+        .with_physical_optimizer_rule(Arc::new(exec::probe::DeferProbe))
 }
