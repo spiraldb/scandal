@@ -133,10 +133,7 @@ impl Gather {
             }) as Arc<dyn Fn() + Send + Sync>,
             None => config.notify,
         };
-        vortex_ensure!(
-            !columns.is_empty() && plan.dtype().is_struct(),
-            "expected projected fields"
-        );
+        vortex_ensure!(plan.dtype().is_struct(), "expected projected fields");
         let fields = plan.dtype().as_struct_fields();
         vortex_ensure!(
             columns.iter().all(|&i| i < fields.names().len()),

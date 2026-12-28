@@ -55,3 +55,102 @@ async fn independent_epochs() -> Result<()> {
     futures::try_join!(epoch(0), epoch(4))?;
     Ok(())
 }
+
+#[tokio::test]
+async fn sql_positions() -> Result<()> {
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::prelude::SessionContext;
+    use scandal_next_datafusion::register_rules;
+    let ctx = SessionContext::new_with_state(
+        register_rules(SessionStateBuilder::new().with_default_features()).build(),
+    );
+    let dir = tempfile::tempdir()?;
+    let paths = [0, 1].map(|i| dir.path().join(format!("{i}.parquet")));
+    for (i, p) in paths.iter().enumerate() {
+        let x = Int64Array::from_iter_values((0..4).map(|v| v + i as i64 * 4));
+        let b = RecordBatch::try_from_iter([("x", Arc::new(x) as arrow_array::ArrayRef)])?;
+        let mut w = ArrowWriter::try_new(File::create(p)?, b.schema(), None)?;
+        w.write(&b)?;
+        w.close()?;
+    }
+    let table = NextTable::open(paths.clone())
+        .await?
+        .with_position("p")
+        .await?;
+    ctx.register_table("t", Arc::new(table))?;
+    let high = Directory::STRIDE + 2;
+    let positions = arrow_array::UInt64Array::from(vec![
+        Some(high),
+        Some(1),
+        Some(high),
+        None,
+        Some(4),
+        Some(u64::MAX),
+    ]);
+    ctx.register_batch(
+        "scores",
+        RecordBatch::try_from_iter([
+            ("addr", Arc::new(positions) as arrow_array::ArrayRef),
+            (
+                "score",
+                Arc::new(Int64Array::from_iter_values(0..6)) as arrow_array::ArrayRef,
+            ),
+        ])?,
+    )?;
+    for (sql, expected) in [
+        (
+            format!("select x from t where p in (1,1,99,{high}) order by x"),
+            vec![1, 6],
+        ),
+        (
+            format!("select cast(p as bigint) from t where x=6"),
+            vec![high as i64],
+        ),
+        ("select x from t where p=2".into(), vec![2]),
+        (
+            "select x*10+score from scores join t on p=addr order by score".into(),
+            vec![60, 11, 62],
+        ),
+        (
+            "select score from t join scores on p=addr order by score".into(),
+            vec![0, 1, 2],
+        ),
+        (
+            "select score from scores left join t on p=addr order by score".into(),
+            vec![0, 1, 2, 3, 4, 5],
+        ),
+    ] {
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let display = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert_eq!(
+            display.contains("PositionGather"),
+            sql.contains(" join ") && !sql.contains("left"),
+            "{sql}"
+        );
+        let out = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+        let got: Vec<_> = out
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(got, expected, "{sql}");
+    }
+    std::fs::write(&paths[1], b"replaced")?;
+    assert!(
+        ctx.sql("select * from t where p=1")
+            .await?
+            .collect()
+            .await
+            .is_err()
+    );
+    Ok(())
+}

@@ -36,7 +36,7 @@ impl NextTable {
     /// Announce up to the task batch size per call. No work starts on another runtime.
     pub async fn take(&self, columns: Vec<usize>, task: &TaskContext) -> Result<Take> {
         let t = &self.0;
-        t.files.validate(None).await.map_err(to_df)?;
+        t.files.pin_positions().await.map_err(to_df)?;
         let wake = Arc::new(AtomicWaker::new());
         let signal = Arc::clone(&wake);
         let mut config = Host::config(

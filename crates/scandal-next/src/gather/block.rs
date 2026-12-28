@@ -87,6 +87,13 @@ impl Block {
                 Self::schedule(g, users, &scope, target, hits);
             }
             Shape::Struct { .. } => {
+                if g.columns.is_empty() {
+                    for hits in hits.chunk_by(|a, b| a.batch == b.batch) {
+                        if let Some(batch) = users[hits[0].batch as usize].upgrade() {
+                            batch.complete(g, hits.len());
+                        }
+                    }
+                }
                 for (col, &field) in g.columns.iter().enumerate() {
                     if Work::reuse(g, users, &hits, col, plan.rows())? {
                         continue;

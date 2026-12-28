@@ -63,7 +63,7 @@ impl Batch {
             _receipt: receipt,
             unfunded,
             id,
-            left: (positions.len() * columns).into(),
+            left: (positions.len() * columns.max(1)).into(),
             positions,
             output: Default::default(),
             admitted: false.into(),
@@ -77,7 +77,11 @@ impl Batch {
 
     pub(super) fn exclude(self: &Arc<Self>, g: &Gather, ordinal: u32) {
         self.missing.lock().push(ordinal);
-        if self.left.fetch_sub(g.columns.len(), AcqRel) == g.columns.len() {
+        self.complete(g, g.columns.len().max(1));
+    }
+
+    pub(super) fn complete(self: &Arc<Self>, g: &Gather, n: usize) {
+        if self.left.fetch_sub(n, AcqRel) == n {
             g.ready.push(Ready::Batch(Arc::downgrade(self)));
         }
     }

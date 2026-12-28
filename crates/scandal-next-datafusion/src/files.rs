@@ -376,6 +376,20 @@ impl Files {
         reader.read(&self.0, &(), span, wait)
     }
 
+    pub(crate) async fn pin_positions(self: &Arc<Self>) -> VortexResult<()> {
+        for i in 0..self.len() {
+            if self.0.version(i).is_none() {
+                self.read(Span {
+                    object: i as u32,
+                    offset: 0,
+                    len: 0,
+                })
+                .await?;
+            }
+        }
+        self.validate(None).await
+    }
+
     pub(crate) async fn read(self: &Arc<Self>, span: Span) -> VortexResult<ByteBuffer> {
         let i = span.object as usize;
         let location = &self.0.locations[i];

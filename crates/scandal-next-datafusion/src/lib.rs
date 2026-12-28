@@ -22,6 +22,7 @@ use scandal_datafusion::rules::fetch::RestoreFetch;
 use scandal_datafusion::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnnestRule};
 
 mod exec;
+pub use exec::position::{PositionExec, PositionJoin};
 mod files;
 mod host;
 mod iceberg;
@@ -71,11 +72,13 @@ pub fn register_rules_with_aggregates(
             "scandal_unnest_pushdown"
                 | "scandal_next_topn"
                 | "scandal_defer_probe"
+                | "scandal_position_join"
                 | "scandal_restore_fetch"
                 | "scandal_aggregate_pushdown"
                 | "scandal_scalar_inputs"
         )
     });
+    rules.insert(0, Arc::new(PositionJoin));
     let before = rules
         .iter()
         .position(|rule| matches!(rule.name(), "PushdownSort" | "FilterPushdown(Post)"))
