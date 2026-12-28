@@ -88,6 +88,9 @@ impl Block {
             }
             Shape::Struct { .. } => {
                 for (col, &field) in g.columns.iter().enumerate() {
+                    if Work::reuse(g, users, &hits, col, plan.rows())? {
+                        continue;
+                    }
                     let local = Arc::new(Scope::below(&scope));
                     let target = Target::Field(col, plan.field(field)?, None);
                     Self::schedule(g, users, &local, target, hits.clone());
@@ -248,13 +251,28 @@ impl Work {
         before != self.hits.len()
     }
 
-    // The pinned plan and output ordinal fix the field, including
-    // any parent validity. Lanes are relative to the current block.
-    fn start(&self) -> Option<u64> {
-        self.hits.iter().find_map(|h| {
-            let b = self.users[h.batch as usize].upgrade()?;
+    fn start(users: &[Weak<Batch>], hits: &[Hit]) -> Option<u64> {
+        hits.iter().find_map(|h| {
+            let b = users[h.batch as usize].upgrade()?;
             Some(b.positions[h.ordinal as usize] - h.lane)
         })
+    }
+
+    // The field and physical coordinates already identify the decoded
+    // result. A hit needs neither a lazy child nor a scheduled worker.
+    fn reuse(g: &Gather, users: &[Weak<Batch>], hits: &[Hit], col: usize, rows: u64) -> VortexResult<bool> {
+        if g.cached.load(Relaxed) == 0 {
+            return Ok(false);
+        }
+        let Some(start) = Self::start(users, hits) else { return Ok(false) };
+        let key = (g.columns[col], start, start + rows);
+        let value = {
+            let recent = g.recent.lock();
+            let Some(((Held::Column(a), _), _)) = recent.get(&key) else { return Ok(false) };
+            a.clone()
+        };
+        Self::distribute(users, hits, g, col, &value)?;
+        Ok(true)
     }
 
     fn attempt(
@@ -263,22 +281,6 @@ impl Work {
         bill: &Bill<'_>,
         short: &Cell<bool>,
     ) -> VortexResult<Option<Args<User>>> {
-        if let Target::Field(col, plan, _) = &self.target
-            && g.cached.load(Relaxed) != 0
-            && let Some(start) = self.start()
-        {
-            let key = (g.columns[*col], start, start + plan.rows());
-            let cached = {
-                let recent = g.recent.lock();
-                match recent.get(&key) {
-                    Some(((Held::Column(a), _), _)) => Some(a.clone()),
-                    _ => None,
-                }
-            };
-            if let Some(array) = cached {
-                return self.distribute(g, *col, &array).map(|()| None);
-            }
-        }
         // A fixed record can be a legal leaf. Resolve a sparse run by
         // address, without a linear search in its inputs for each record.
         let read = crate::reads::indexed(&self.args);
@@ -448,6 +450,9 @@ impl Work {
             };
             for (i, hits) in parts {
                 let start = i.checked_sub(1).map_or(0, |j| row_ends[j]);
+                if Work::reuse(g, &self.users, &hits, column, row_ends[i] - start)? {
+                    continue;
+                }
                 let flags = validity
                     .as_ref()
                     .map(|(valid, base)| (valid.clone(), base + start));
@@ -507,7 +512,7 @@ impl Work {
         if selected.len() == rows || future.is_empty() && !self.shared(g) {
             return false;
         }
-        let Some(start) = self.start() else { return false };
+        let Some(start) = Self::start(&self.users, &self.hits) else { return false };
         let estimate = plan.dtype().element_size().map_or_else(
             || g.expansion.load(Relaxed).max(self.args.iter().map(|(a, _)| u64::from(a.span.len)).sum()),
             |width| rows.saturating_mul(width as u64),
@@ -552,7 +557,7 @@ impl Work {
         };
         g.pages.fetch_add(1, Relaxed);
         g.make_room(g.headroom());
-        if let Some(start) = self.start() {
+        if let Some(start) = Self::start(&self.users, &self.hits) {
             let range = start..start + plan.rows();
             let future = g.future.load();
             let touches = |b: &Weak<Batch>| {
@@ -588,15 +593,15 @@ impl Work {
         for hit in &mut self.hits {
             hit.lane = ranks.before(hit.lane);
         }
-        self.distribute(g, *column, &value)
+        Self::distribute(&self.users, &self.hits, g, *column, &value)
     }
 
-    fn distribute(&self, g: &Gather, column: usize, value: &ArrayRef) -> VortexResult<()> {
-        for hits in self.hits.chunk_by(|a, b| a.batch == b.batch) {
-            if let Some(batch) = self.users[hits[0].batch as usize].upgrade() {
+    fn distribute(users: &[Weak<Batch>], hits: &[Hit], g: &Gather, column: usize, value: &ArrayRef) -> VortexResult<()> {
+        for hits in hits.chunk_by(|a, b| a.batch == b.batch) {
+            if let Some(batch) = users[hits[0].batch as usize].upgrade() {
                 batch.put(column, value, hits);
                 if batch.left.fetch_sub(hits.len(), AcqRel) == hits.len() {
-                    if self.users.len() == 1 {
+                    if users.len() == 1 {
                         batch.publish(g)?;
                     } else {
                         g.ready.push(Ready::Batch(Arc::downgrade(&batch)));
