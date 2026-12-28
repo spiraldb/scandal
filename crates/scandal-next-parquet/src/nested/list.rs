@@ -15,9 +15,9 @@ use scandal_next::plan::{Buffer, Cell, Children, ColumnPlan as Plan, Step};
 use scandal_parquet::pages::decompress::FastPageDecompressor as Fast;
 use scandal_parquet::pages::{PageValidity, SparseChunkReader};
 use scandal_parquet::shredded_pack::nested_pages;
+use vortex_array::IntoArray;
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
-use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use super::{
@@ -167,9 +167,7 @@ impl Window {
             });
             let child = Plan::packed(rows, dtype.as_nonnullable(), values);
             let plan = if dtype.is_nullable() {
-                let valid = Plan::array(rows, DType::Bool(NonNullable), anchor.clone(), |column| {
-                    Ok(column.valid())
-                });
+                let valid = Column::flags(anchor.clone(), pack.ancestors.len(), rows);
                 Plan::nullable(Arc::new(child), Arc::new(valid))
                     .vortex_expect("matching level stream")
             } else {
@@ -236,6 +234,7 @@ impl Window {
         let values = Arc::new(values);
         // Keep the general reader for headers the fast parser cannot locate.
         let mut pages = Vec::new();
+        let mut raw_pages = Vec::new();
         let mut complete = true;
         for (range, bytes) in slices {
             let mut at = 0;
@@ -249,29 +248,94 @@ impl Window {
                 let raw = bytes.slice(at..at + head.len);
                 let offset = range.start + at as u64;
                 at += head.len;
-                if let Some(page) = Fast::v2_levels(&raw)? {
-                    let prefix = page.buffer().len();
-                    let footer = pack.footer.clone();
-                    let group = pack.group;
-                    let inflate: Arc<dyn Fn() -> VortexResult<Bytes> + Send + Sync> =
-                        Arc::new(move || {
-                            let meta = footer.metadata.row_group(group).column(leaf);
-                            let page = Fast::try_decode_page(&raw, offset, meta)?
-                                .ok_or_else(|| vortex_err!("invalid V2 page"))?;
-                            Ok(page.buffer().slice(prefix..))
-                        });
-                    pages.push((page, Some(inflate)));
+                if let Some(count) = head.values {
+                    raw_pages.push((offset, raw, count));
                 } else {
                     let meta = pack.footer.metadata.row_group(pack.group).column(leaf);
-                    let Some(page) = Fast::try_decode_page(&raw, offset, meta)? else {
-                        complete = false;
-                        break;
-                    };
-                    pages.push((page, None));
+                    let owner = meta.clone();
+                    let page = Cell::read(Vec::<scandal_next::plan::Span>::new(), move |_| {
+                        let page = Dictionary::page(&raw, offset, &owner)?;
+                        let weight = page.buffer().len();
+                        Ok(Step::Ready(page, weight))
+                    });
+                    dictionary = Some(Dictionary::from_page(
+                        page,
+                        meta,
+                        &values.dtype,
+                        &values.dtype,
+                    ));
                 }
             }
-            if !complete {
-                break;
+        }
+        // Without repetition each header gives a complete parent interval.
+        // Expose these cuts even when there is no offset index.
+        if complete && !pack.dtype.is_list() && raw_pages.len() > 1 {
+            let mut start = self.rows.start;
+            let mut parts = vec![];
+            let flags = pack.ancestors.len() + usize::from(pack.dtype.is_nullable());
+            let mut validity = vec![vec![]; flags];
+            let dtype = values.dtype.clone();
+            for (offset, raw, count) in raw_pages {
+                let rows = u64::from(count);
+                let window = Window {
+                    pack: pack.clone(),
+                    rows: start..start + rows,
+                    indexes: Arc::from([]),
+                };
+                let dict = dictionary.clone();
+                start += rows;
+                let path = Cell::read(Vec::<scandal_next::plan::Span>::new(), move |_| {
+                    let (c, w) = window.column(
+                        i,
+                        &[(offset..offset + raw.len() as u64, raw.clone())],
+                        dict.clone(),
+                    )?;
+                    Ok(Step::Ready(c, w))
+                });
+                for (depth, columns) in validity.iter_mut().enumerate() {
+                    columns.push(Arc::new(Column::flags(path.clone(), depth, rows)));
+                }
+                let page = Cell::read(path, |p| Ok(Step::Ready(p.values.clone(), 0)));
+                parts.push(Arc::new(Plan::packed(rows, dtype.clone(), page)));
+            }
+            vortex_ensure!(start == self.rows.end, "inconsistent scalar page lengths");
+            let parents = validity
+                .into_iter()
+                .map(|cols| Plan::concat(DType::Bool(NonNullable), cols).map(Arc::new))
+                .collect::<VortexResult<_>>()?;
+            return Ok((
+                Column {
+                    parents,
+                    lists: Layer {
+                        valid: vec![],
+                        offsets: vec![],
+                    },
+                    struct_valid: None,
+                    values: Arc::new(Plan::concat(dtype, parts)?),
+                },
+                0,
+            ));
+        }
+        for (offset, raw, _) in raw_pages {
+            if let Some(page) = Fast::v2_levels(&raw)? {
+                let prefix = page.buffer().len();
+                let footer = pack.footer.clone();
+                let group = pack.group;
+                let inflate: Arc<dyn Fn() -> VortexResult<Bytes> + Send + Sync> =
+                    Arc::new(move || {
+                        let meta = footer.metadata.row_group(group).column(leaf);
+                        let page = Fast::try_decode_page(&raw, offset, meta)?
+                            .ok_or_else(|| vortex_err!("invalid V2 page"))?;
+                        Ok(page.buffer().slice(prefix..))
+                    });
+                pages.push((page, Some(inflate)));
+            } else {
+                let meta = pack.footer.metadata.row_group(pack.group).column(leaf);
+                let Some(page) = Fast::try_decode_page(&raw, offset, meta)? else {
+                    complete = false;
+                    break;
+                };
+                pages.push((page, None));
             }
         }
         if !complete {
@@ -302,7 +366,11 @@ impl Window {
             valid: vec![],
             offsets: vec![0],
         };
-        let mut parents = vec![Vec::new(); pack.ancestors.len()];
+        let mut parents = vec![
+            Vec::new();
+            pack.ancestors.len()
+                + usize::from(!pack.dtype.is_list() && pack.dtype.is_nullable())
+        ];
         let mut flags = None::<Vec<bool>>;
         let mut parts = Vec::new();
         let mut weight = 0;
@@ -340,7 +408,7 @@ impl Window {
                 flags.get_or_insert_default().extend(layer.valid)
             }
             if !pack.dtype.is_list() && pack.dtype.is_nullable() {
-                lists.valid.extend_from_slice(&present);
+                parents[pack.ancestors.len()].extend_from_slice(&present);
             }
             if !present.is_empty() {
                 let data = if inflate.is_some() {
@@ -379,10 +447,7 @@ impl Window {
         let valid = |bits| Plan::resident(BoolArray::from_iter(bits).into_array());
         weight += parents.iter().map(Vec::len).sum::<usize>();
         let column = Column {
-            parents: parents
-                .into_iter()
-                .map(|bits| BoolArray::from_iter(bits).into_array())
-                .collect(),
+            parents: parents.into_iter().map(valid).collect(),
             lists,
             struct_valid: flags.map(valid),
             values,
@@ -392,13 +457,23 @@ impl Window {
 }
 
 pub(super) struct Column {
-    pub(super) parents: Vec<ArrayRef>,
+    parents: Vec<Arc<Plan>>,
     lists: Layer,
     struct_valid: Option<Arc<Plan>>,
     values: Arc<Plan>,
 }
 
 impl Column {
+    pub(super) fn flags(path: Cell<Self>, depth: usize, rows: u64) -> Plan {
+        Plan::packed(
+            rows,
+            DType::Bool(NonNullable),
+            Cell::read(path, move |path| {
+                Ok(Step::Ready(path.parents[depth].clone(), 0))
+            }),
+        )
+    }
+
     fn valid(&self) -> vortex_array::ArrayRef {
         BoolArray::from_iter(self.lists.valid.iter().copied()).into_array()
     }
