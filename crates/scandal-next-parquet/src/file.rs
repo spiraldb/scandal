@@ -138,7 +138,9 @@ impl File {
         let children = move |group| groups.group(group);
         let plan = Plan::groups(self.dtype.clone(), Arc::clone(&self.row_ends), children)?;
         Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
-            if self.groups.is_empty() { return None; }
+            if self.groups.is_empty() {
+                return None;
+            }
             if let [field] = path {
                 return self.zones(*field);
             }
@@ -178,8 +180,13 @@ impl File {
             };
             let column = stats::Column::at(&self.footer, field, dtype, leaf).ok()?;
             Some(Cell::ready(
-                stats::group_table(&self.footer, column, Arc::clone(&self.row_ends), &self.groups)
-                    .ok()?,
+                stats::group_table(
+                    &self.footer,
+                    column,
+                    Arc::clone(&self.row_ends),
+                    &self.groups,
+                )
+                .ok()?,
             ))
         }))))
     }

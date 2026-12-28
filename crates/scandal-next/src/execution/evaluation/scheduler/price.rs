@@ -400,7 +400,7 @@ impl File {
         }
         let mut offers = Vec::new();
         let mut winner = None;
-        let mut pages = SmallVec::<[_; 4]>::new();
+        let mut pages = SmallVec::<[(usize, usize, usize, Trip); 4]>::new();
         for (k, &work) in streams.iter().enumerate() {
             let id = state.1[k];
             let test = tests.get(id);
@@ -417,7 +417,9 @@ impl File {
                 } else {
                     Trip::default()
                 };
-                if page.slots > 0 {
+                // Distinct predicates bid for proofs, but their common
+                // page needs a seat only on its first use.
+                if page.slots > 0 && !pages.iter().any(|&(_, c, ..)| c == col) {
                     pages.push((k, col, j, page));
                 }
                 let mut offer = |map: Option<usize>, kind, args: &[Piece], count: f64| {
@@ -650,7 +652,9 @@ impl File {
                 let mut survive = live;
                 let mut next = 0;
                 for (k, col, j, mut page) in pages {
-                    if room == 0 || chosen.is_none() && k == head {
+                    if room == 0
+                        || chosen.is_none() && tests.get(state.1[head]).input.columns.contains(&col)
+                    {
                         continue;
                     }
                     while next < k {
@@ -659,7 +663,7 @@ impl File {
                         }
                         next += 1;
                     }
-                    let dict = chosen.filter(|a| a.map.is_none() && a.k == k && a.key.1 == col);
+                    let dict = chosen.filter(|a| a.map.is_none() && a.key.1 == col);
                     if let Some(a) = dict {
                         page.exclude(a.trip);
                     }

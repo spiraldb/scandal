@@ -97,7 +97,11 @@ impl File {
         let count = root.dtype().as_struct_fields().nfields();
         let evidence = Evidence::Zones(Arc::new(move |path| {
             let &[field] = path else {
-                let (values, dtype) = file.parsed.columns.as_ref()?.nested(path, file.footer.dtype(), &file.session)?;
+                let (values, dtype) = file.parsed.columns.as_ref()?.nested(
+                    path,
+                    file.footer.dtype(),
+                    &file.session,
+                )?;
                 return stats::file(&file, &values, &dtype).ok().map(Cell::ready);
             };
             let dtype = file
