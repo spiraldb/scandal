@@ -305,7 +305,7 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
     keys.reserve(agg.groups.size() + 1);
     for (const auto &g : agg.groups) {
         auto cloned = g->Copy();
-        if (!InlineProjectionRefs(cloned, proj, *get)) {
+        if (!InlineProjectionRefs(cloned, proj, *get, true)) {
             return false;
         }
         keys.push_back(std::move(cloned));
@@ -358,13 +358,13 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         unique_ptr<Expression> child;
         if (star) child = make_uniq<BoundConstantExpression>(Value::BOOLEAN(true));
         else child = a.GetChildren()[0]->Copy();
-        if (!InlineProjectionRefs(child, proj, *get)) return false;
+        if (!InlineProjectionRefs(child, proj, *get, true)) return false;
         const auto input_type = child->GetReturnType();
         if (a.GetFilter()) {
             // A rejected row contributes NULL, including to DISTINCT. The
             // adapter only accepts CASE branches safe to evaluate eagerly.
             auto predicate = a.GetFilter()->Copy();
-            if (!InlineProjectionRefs(predicate, proj, *get) || child->CanThrow()) return false;
+            if (!InlineProjectionRefs(predicate, proj, *get, true) || child->CanThrow()) return false;
             child = make_uniq<BoundCaseExpression>(std::move(predicate), std::move(child),
                                                   make_uniq<BoundConstantExpression>(Value(input_type)));
         }

@@ -777,6 +777,8 @@ fn separate_slots_for_struct_extracts() -> VortexResult<()> {
         "SELECT ev.x, ev.nested.x FROM @ ORDER BY ALL",
         "SELECT ev.nested.x FROM @ WHERE ev.x>5 ORDER BY ALL",
         "SELECT count(ev.nested.x), sum(ev.x) FROM @",
+        "SELECT ev.x, count(ev.nested.x) FROM @ GROUP BY ev.x ORDER BY ALL",
+        "SELECT count(ev.nested.x) FROM @",
         "SELECT ev.x::INT FROM @ WHERE ev.nested.x IS NULL ORDER BY ALL",
     ] {
         let native = query.replace('@', &format!("read_parquet('{path}')"));
