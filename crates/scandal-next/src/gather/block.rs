@@ -456,6 +456,7 @@ impl Work {
         let Target::Field(column, plan, _) = &self.target else {
             unreachable!()
         };
+        g.pages.fetch_add(1, Relaxed);
         g.decoded.fetch_add(array.nbytes(), Relaxed);
         // A sparse take can still reference the entire page.
         g.expansion.fetch_max(array.nbytes(), Relaxed);
