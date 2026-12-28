@@ -1,14 +1,12 @@
 # Position lookups with one price
 
-Take uses Scan's physical positions, Gather's scatter and the same pinned files.
-SQL exposes an address only on request. Keys use equality or IN on Scan.
+SQL exposes physical positions on request. Keys use equality or IN on Scan. Take uses Gather on the pinned files.
 DataFusion hands a bare inner address equality to PositionGather. DuckDB
 Take keeps the previous input while it announces the next. A missing ordinal
 is a gap or delete. Each client can borrow for its own delivery head.
 Each live Gather block counts once toward the shared wait even when parked.
 Epochs reuse complete aligned columns. Refinement goes through finish.rs.
-The earlier lookups2 run found unchanged remote key bytes and waits,
-including one wait for unsorted Parquet and Vortex. Raw runs in bench/take4.
+Remote key bytes and waits matched in lookups2, including one wait for unsorted Parquet and Vortex.
 
 ## Review of cecf697e5
 
@@ -45,15 +43,18 @@ Ohm, up to twelve build jobs. Workspace 2,628, no-default 1,060, DuckDB 335 para
 parking and paused client ×50,000 passed. After sharing revision encoding, 339 Scan,
 Gather and DataFusion tests and seven DuckDB tests passed again on the changed paths.
 
-Open plans, 512 shuffled batches of 1,024, eight announced. Three alternating runs.
-Medians below are joined37 / take4. Local rounds count completions. Remote is 30 ms, 100 MiB/s.
+Joined37 / take4 medians of three runs. Open plans, 512 shuffled batches of 1,024, eight announced. Remote 30 ms, 100 MiB/s.
 
 | Epoch | Local ms | MB | Reads | Remote ms | MB | Reads | Waits |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Parquet | 273/199 | 1.10 | 64 | 286/223 | 1.10 | 64 | 2 |
 | Vortex | 261/194 | 3.90 | 96 | 291/225 | 3.90 | 96 | 1 |
 | Lance | 4155/3422 | 11.06/11.11 | 1138/1250 | 4730/4080 | 12.90/12.85 | 508/623 | 11 |
+
 Lance used more requests. One remote run took 17 waits. All 36 epoch outputs matched in order.
 
-Oneall, eight workers. All 260 hashes match joined37 and the stored answers.
+Oneall, eight workers. All 260 hashes match joined37 and stored answers. Logs in bench/takegate.
 Geometric means vs joined37 are CPU 1.010, wall 1.012, reads 1.006 and bytes 0.9995.
+Six pairs each for all 64 over 1.10 CPU or wall. CPU 0.997 and wall 0.999, controls 0.998 and 0.997.
+Largest medians on DataFusion were 1.032 CPU on Vortex C20 and 1.041 wall on Parquet C38.
+Both fit their control ranges (0.936–1.059 and 0.906–1.064). No repeat exceeded 1.10.
