@@ -3,12 +3,70 @@
 
 //! Pure synchronous zero-I/O bitset gather kernel for dictionary-encoded filter codes.
 
-use vortex_array::arrays::{Primitive, PrimitiveArray};
+use crate::plan::BoundFieldExt;
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::extension::ExtensionArrayExt;
+use vortex_array::arrays::struct_::StructArrayExt;
+use vortex_array::arrays::{Dict, Extension, Primitive, PrimitiveArray, Struct};
 use vortex_array::dtype::PType;
+use vortex_array::expr::BoundExpression;
+use vortex_array::match_each_integer_ptype;
+use vortex_array::scalar_fn::builtin::{compare::Compare, operators::CompareOperator};
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_buffer::{BitBuffer, BufferMut, collect_bool_word};
 use vortex_error::VortexResult;
 use vortex_mask::Mask;
+use vortex_temporal::datetime::AnyTemporal;
+
+/// Compare two independent dictionary domains without materializing either
+/// expanded column. Other encodings and null semantics stay with the executor.
+pub fn compare_columns(rows: &ArrayRef, expr: &BoundExpression) -> Option<Mask> {
+    let op = expr.as_opt::<Compare>()?.operator();
+    let fields = rows.as_opt::<Struct>()?;
+    let column = |i| {
+        let key = expr.child(i);
+        let field = fields.unmasked_field(key.physical_field(rows.dtype())?.0);
+        let dict = field.as_opt::<Dict>()?;
+        let codes = dict.codes().as_opt::<Primitive>()?;
+        let mut values = dict.values().clone();
+        if let Some(ext) = values.dtype().as_extension_opt() {
+            ext.metadata_opt::<AnyTemporal>()?;
+            values = values.as_opt::<Extension>()?.storage_array().clone();
+        }
+        if codes.ptype() != PType::U32 || !values.dtype().is_int() {
+            return None;
+        }
+        Some((
+            codes.into_owned(),
+            values.as_opt::<Primitive>()?.into_owned(),
+        ))
+    };
+    if expr.child(0).dtype() != expr.child(1).dtype() || expr.child(0).dtype().is_nullable() {
+        return None;
+    }
+    let (a, x) = column(0)?;
+    let (b, y) = column(1)?;
+    let (a, b) = (a.as_slice::<u32>(), b.as_slice::<u32>());
+    let mut valid = true;
+    let bits = match_each_integer_ptype!(x.ptype(), |T| {
+        let (x, y) = (x.as_slice::<T>(), y.as_slice::<T>());
+        BitBuffer::collect_bool(rows.len(), |i| {
+            let (Some(u), Some(v)) = (x.get(a[i] as usize), y.get(b[i] as usize)) else {
+                valid = false;
+                return false;
+            };
+            match op {
+                CompareOperator::Eq => u == v,
+                CompareOperator::NotEq => u != v,
+                CompareOperator::Lt => u < v,
+                CompareOperator::Lte => u <= v,
+                CompareOperator::Gt => u > v,
+                CompareOperator::Gte => u >= v,
+            }
+        })
+    });
+    valid.then(|| Mask::from(bits))
+}
 
 /// Evaluates a dictionary `val_mask` against `codes`, returning a `Mask` of length `codes.len()`
 /// where null or out-of-bounds codes evaluate to `false`.
@@ -221,15 +279,46 @@ fn eval_indices<T: Copy + TryInto<usize>>(codes: &[T], mask: &Mask) -> BitBuffer
 
 #[cfg(test)]
 mod tests {
-    use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::{DictArray, PrimitiveArray, StructArray};
+    use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator};
     use vortex_array::validity::Validity;
     use vortex_array::{ExecutionCtx, IntoArray};
     use vortex_buffer::{BitBuffer, Buffer};
     use vortex_error::VortexResult;
+    use vortex_expr::{col, compare_with_mode};
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use super::{GATHERED, eval_codes_mask};
+
+    #[test]
+    fn independent_domains_compare_values_instead_of_code_order() -> VortexResult<()> {
+        let dict = |values: [i32; 3], stride: usize| {
+            let codes = PrimitiveArray::from_iter((0..133).map(|i| ((i / stride) % 3) as u32));
+            DictArray::try_new(
+                codes.into_array(),
+                PrimitiveArray::from_iter(values).into_array(),
+            )
+        };
+        let x = [7, -3, 7];
+        let y = [-3, 7, 10];
+        let rows = StructArray::from_fields(&[
+            ("x", dict(x, 1)?.into_array()),
+            ("y", dict(y, 3)?.into_array()),
+        ])?
+        .into_array();
+        let expr = compare_with_mode(
+            CompareOperator::Lt,
+            CompareMode::TOTAL_ORDER,
+            col("x"),
+            col("y"),
+        )
+        .bind(rows.dtype())?;
+        let got = super::compare_columns(&rows, &expr).unwrap();
+        let want: Mask = (0..133).map(|i| x[i % 3] < y[i / 3 % 3]).collect();
+        assert_eq!(got, want);
+        Ok(())
+    }
 
     #[test]
     fn single_exception_masks_compare_without_gathering() -> VortexResult<()> {
