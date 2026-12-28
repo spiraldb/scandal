@@ -1247,3 +1247,37 @@ fn dictionary_test_distinguishes_null_codes_and_unreferenced_values() -> VortexR
     }
     Ok(())
 }
+
+#[test]
+fn sliced_runs_of_dictionary_codes_match_flat_rows() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let dtype = root_dtype(Nullability::NonNullable);
+    let entries = PrimitiveArray::from_option_iter([Some(7i32), None]).into_array();
+    let dict = Dictionary::from_array(&entries);
+    let codes = RunEnd::try_new_offset_length(
+        PrimitiveArray::from_iter([64u32, 78, 147, 300]).into_array(),
+        PrimitiveArray::from_option_iter([Some(0u16), None, Some(1), Some(0)]).into_array(),
+        57,
+        146,
+        &mut ctx,
+    )?
+    .into_array();
+    let checked = dict.checked(codes, &mut ctx)?;
+    assert!(checked.is::<RunEnd>());
+    let array = dict.select(checked)?;
+    for expr in [is_null(col("a")), not(is_null(col("a")))] {
+        let filter = expr.bind(&dtype)?;
+        let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+        let c = conditions.get(ConditionId(0));
+        let flat = array
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .into_array();
+        assert_eq!(
+            c.filter_column(&array, &mut ctx)?,
+            c.filter_column(&flat, &mut ctx)?
+        );
+    }
+    Ok(())
+}

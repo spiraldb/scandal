@@ -27,6 +27,10 @@ use scandal::{DynamicExprUpdates, FieldOrdinal};
 use smallvec::SmallVec;
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, Dict, dict::DictArraySlotsExt};
+use vortex_array::arrays::{
+    PrimitiveArray, RunEnd,
+    runend::{RunEndArrayExt, RunEndArraySlotsExt, decompress_bool::runend_decode_bools},
+};
 use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
@@ -538,7 +542,20 @@ impl Condition {
             let p = self.proofs();
             let entries = p.filter(&batch(dict.values())?, ctx)?;
             let codes = dict.codes();
-            let hits = eval_codes_mask(codes, &entries, ctx)?;
+            let hits = if let Some(runs) = codes.as_opt::<RunEnd>() {
+                let keep = eval_codes_mask(runs.values(), &entries, ctx)?;
+                runend_decode_bools(
+                    runs.ends().clone().execute::<PrimitiveArray>(ctx)?,
+                    BoolArray::from(keep.to_bit_buffer()),
+                    runs.offset(),
+                    codes.len(),
+                    ctx,
+                )?
+                .execute::<BoolArray>(ctx)?
+                .to_mask_fill_null_false(ctx)?
+            } else {
+                eval_codes_mask(codes, &entries, ctx)?
+            };
             // Null codes have no entry. Test one under the same snapshot.
             if codes.dtype().is_nullable() {
                 let null = ConstantArray::new(Scalar::null(array.dtype().clone()), 1).into_array();

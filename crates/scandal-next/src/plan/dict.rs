@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use vortex_array::arrays::scalar_fn::ScalarFnArrayExt;
 use vortex_array::arrays::{ChunkedArray, ConstantArray, DictArray, PrimitiveArray, ScalarFn};
+use vortex_array::arrays::{RunEnd, runend::RunEndArraySlotsExt};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::cast::Cast;
@@ -304,6 +305,14 @@ fn checked_codes(codes: ArrayRef, len: usize, ctx: &mut ExecutionCtx) -> VortexR
         codes.dtype().is_int(),
         "expected integer dictionary indices"
     );
+    // Checking one index per run proves every repetition. A slice may
+    // retain unused entries, so only a successful check is conclusive.
+    if let Some(runs) = codes.as_opt::<RunEnd>()
+        && runs.values().len() < codes.len()
+        && checked_codes(runs.values().clone(), len, ctx).is_ok()
+    {
+        return Ok(codes);
+    }
     let codes = codes.execute::<PrimitiveArray>(ctx)?;
     let in_range = match_each_integer_ptype!(codes.ptype(), |I| {
         let slice = codes.as_slice::<I>();
