@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
+use datafusion::arrow::array::{RecordBatch, UInt64Array};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, Statistics, internal_err};
@@ -700,12 +701,25 @@ impl ExecutionPlan for NextExec {
         partition: usize,
         task: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        self.execute_at(partition, task, self.schema(), None)
+    }
+}
+
+impl NextExec {
+    // Keep virtual addresses out of the physical projection used by expression rules.
+    fn execute_at(
+        &self,
+        partition: usize,
+        task: Arc<TaskContext>,
+        schema: SchemaRef,
+        position: Option<usize>,
+    ) -> Result<SendableRecordBatchStream> {
         let share = self.join(partition, &task)?;
         let session = &self.table.0.session;
         let export = ArrowBatchExport::identity(Arc::clone(&self.schema), session);
         let metrics = BaselineMetrics::new(&self.metrics, partition);
         let bytes = MetricBuilder::new(&self.metrics).counter("encoded_bytes", partition);
-        let schema = self.schema();
+        let stream_schema = Arc::clone(&schema);
         let output = self.emit.clone();
         if let ScanEmit::Aggregate(agg) = &output
             && !agg.streams_partials()
@@ -781,9 +795,20 @@ impl ExecutionPlan for NextExec {
                                     &schema,
                                 )?
                             }
-                            _ => export
-                                .export(batch.array, &options, &mut ctx)
-                                .map_err(to_df)?,
+                            _ => {
+                                let ids =
+                                    position.map(|i| (i, UInt64Array::from(batch.positions())));
+                                let result = export
+                                    .export(batch.array, &options, &mut ctx)
+                                    .map_err(to_df)?;
+                                if let Some((i, ids)) = ids {
+                                    let mut columns = result.columns().to_vec();
+                                    columns.insert(i, Arc::new(ids));
+                                    RecordBatch::try_new(Arc::clone(&schema), columns)?
+                                } else {
+                                    result
+                                }
+                            }
                         };
                         Ok(batch)
                     })
@@ -802,7 +827,7 @@ impl ExecutionPlan for NextExec {
             },
         );
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
+            stream_schema,
             Box::pin(stream),
         )))
     }

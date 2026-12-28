@@ -105,12 +105,17 @@ impl PositionExec {
             || base.partitions(),
             |(p, _, _)| p.output_partitioning().partition_count(),
         );
-        let properties = Arc::new(PlanProperties::new(
+        let properties = PlanProperties::new(
             EquivalenceProperties::new(schema),
             Partitioning::UnknownPartitioning(partitions),
             EmissionType::Incremental,
             Boundedness::Bounded,
-        ));
+        );
+        let properties = Arc::new(if input.is_none() {
+            properties.with_scheduling_type(SchedulingType::Cooperative)
+        } else {
+            properties
+        });
         Arc::new(Self {
             base,
             slot,
@@ -258,36 +263,21 @@ impl ExecutionPlan for PositionExec {
         if let Some((input, key, left)) = &self.input {
             return self.gather(partition, task, input, *key, *left);
         }
-        let Some(slot) = self.slot else {
-            return self.base.execute(partition, task);
-        };
-        let share = self.base.join(partition, &task)?;
-        let session = &self.base.table.0.session;
-        let export = ArrowBatchExport::identity(self.base.schema(), session);
-        let state = (share, session.create_execution_ctx(), export, self.schema());
-        let stream = try_unfold(
-            state,
-            move |(mut share, mut ctx, export, schema)| async move {
-                let next = share
-                    .next(|batch| {
-                        let ids = UInt64Array::from(batch.positions());
-                        let options = ArrowExportOptions::default().with(CompactBuffers(false));
-                        let mut cols = export
-                            .export(batch.array, &options, &mut ctx)
-                            .map_err(to_df)?
-                            .columns()
-                            .to_vec();
-                        cols.insert(slot, Arc::new(ids));
-                        Ok(RecordBatch::try_new(Arc::clone(&schema), cols)?)
-                    })
-                    .await?;
-                Ok(next.map(|batch| (batch, (share, ctx, export, schema))))
-            },
-        );
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
-            stream,
-        )))
+        self.base
+            .execute_at(partition, task, self.schema(), self.slot)
+    }
+    fn metrics(&self) -> Option<MetricsSet> {
+        self.input.is_none().then(|| self.base.metrics()).flatten()
+    }
+    fn repartitioned(&self, target: usize, config: &ConfigOptions) -> Result<Option<Plan>> {
+        if self.input.is_some() {
+            return Ok(None);
+        }
+        Ok(self.base.repartitioned(target, config)?.map(|plan| {
+            let mut base = self.base.fresh();
+            base.properties = Arc::clone(plan.properties());
+            Self::build(base, self.slot, None, self.schema())
+        }))
     }
 }
 
