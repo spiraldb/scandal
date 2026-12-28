@@ -1299,20 +1299,38 @@ fn repeated_delete_files_do_not_read_the_pages_or_bitmap_again() -> VortexResult
 #[test]
 fn address_prunes_before_manifest_reads() -> VortexResult<()> {
     let session = new_scan_session();
-    let metadata = include_bytes!("data/address/metadata/v2.metadata.json");
+    let metadata = include_str!("data/address/metadata/v2.metadata.json");
     let list = include_bytes!("data/address/metadata/list");
-    let root = scandal_next_iceberg::open::metadata("v2.metadata.json", metadata.len() as u64, Default::default(), &session)?;
-    let table = scandal_next::seam::Load::new(&root,&session,&[]).run(
-        |_| Ok(ByteBuffer::copy_from(metadata)), || unreachable!())?;
-    for (part, expected) in [(8,0),(7,2)] {
-        let filter = eq(col("part"), lit(part)).bind(&table.dtype)?;
-        let cell = table.manifests(list.len() as u64, Some(&filter), &session)?;
-        let manifests = scandal_next::seam::Load::new(&cell,&session,&[]).run(
-            |_| Ok(ByteBuffer::copy_from(list)), || unreachable!())?;
-        let mut load = scandal_next::seam::Load::new(&manifests.directory,&session,&[]);
-        let _ = load.step()?;
-        let reads = std::iter::from_fn(|| load.next_read()).collect::<Vec<_>>();
-        assert_eq!(reads.len(),expected);
+    // The manifest summary is [7, 7]. For the bucket case, the Iceberg
+    // reference hash of int 34 is 2017239379, or 7 modulo 36.
+    for (transform, inside, outside) in [
+        ("identity", 7, 8),
+        ("truncate[7]", 13, 14),
+        ("bucket[36]", 34, 0),
+    ] {
+        let json = metadata.replace("identity", transform);
+        let root = scandal_next_iceberg::open::metadata(
+            "v2.metadata.json",
+            json.len() as u64,
+            Default::default(),
+            &session,
+        )?;
+        let table = scandal_next::seam::Load::new(&root, &session, &[]).run(
+            |_| Ok(ByteBuffer::copy_from(json.as_bytes())),
+            || unreachable!(),
+        )?;
+        for (part, expected) in [(outside, 0), (inside, 2)] {
+            let filter = eq(col("part"), lit(part)).bind(&table.dtype)?;
+            let cell = table.manifests(list.len() as u64, Some(&filter), &session)?;
+            let manifests = scandal_next::seam::Load::new(&cell, &session, &[]).run(
+                |_| Ok(ByteBuffer::copy_from(list)),
+                || unreachable!(),
+            )?;
+            let mut load = scandal_next::seam::Load::new(&manifests.directory, &session, &[]);
+            let _ = load.step()?;
+            let reads = std::iter::from_fn(|| load.next_read()).collect::<Vec<_>>();
+            assert_eq!(reads.len(), expected, "{transform} {part}");
+        }
     }
     Ok(())
 }
