@@ -19,6 +19,62 @@ sample. Above 1.05, pair directly with the cursor executable from the
 69539eb09 results directory. The joined26 report identifies the actual
 builds as 459dea175 for DataFusion and 45d324bfe for DuckDB.
 
+## Results at eight workers
+
+**260/260 cursor answers matched** the stored hashes. The 520 reused
+baseline answers also matched. Of 520 comparisons, 310 triggered pairs,
+231 on wall alone. **25 remained above 1.10×**, down from 32 in joined26.
+That covers 24 distinct query, host and format combinations. There were
+18 losses against current Scandal and 7 against the host reader. CPU
+exceeded the threshold in 20, wall in 12 and both in 7.
+
+These tables describe f2ef05c54 before the repairs below. Each mean
+is geometric over 65 queries, substituting paired medians where measured.
+The rest use single runs at different times. The screen selects losses,
+so these means can overstate gains. Wall includes ab.py process pauses
+and is particularly noisy on short queries.
+
+|Host|Format|Scandal CPU / wall|Reader CPU / wall|CPU losses|Wall losses|Either|
+|---|---|---:|---:|---:|---:|---:|
+|DataFusion|Parquet|0.829 / 0.650|0.805 / 0.808|1|0|1|
+|DataFusion|Vortex|0.807 / 0.719|0.713 / 0.717|1|1|2|
+|DuckDB|Parquet|0.921 / 0.930|0.830 / 0.846|13|6|15|
+|DuckDB|Vortex|0.794 / 0.762|0.823 / 0.763|5|5|7|
+
+### Losses sorted by paired CPU
+
+The first ten rows are the ten worst. Reads and byte changes are from
+the initial pass. ¹ marks a single-run joined26 ratio where there was
+no pair. All other ratios are paired.
+
+|Host|Format|Query|Against|CPU ×|Wall ×|Joined26 CPU / wall ×|Reads candidate/base|Bytes Δ %|
+|---|---|---|---|---:|---:|---:|---:|---:|
+|DuckDB|Vortex|C6|current Scandal|1.359|0.986|1.056 / 0.685¹|109/109|-9.1|
+|DuckDB|Parquet|C42|current Scandal|1.331|0.953|1.432 / 0.999|230/229|-30.1|
+|DuckDB|Vortex|C0|current Scandal|1.325|1.186|1.135 / 0.549|109/109|-9.1|
+|DuckDB|Parquet|C6|current Scandal|1.237|0.935|1.485 / 2.281|220/198|-38.4|
+|DuckDB|Parquet|C37|current Scandal|1.219|2.196|1.324 / 1.099|229/229|-31.1|
+|DuckDB|Parquet|T12|reader|1.218|1.576|1.223 / 1.141|329/144|-9.3|
+|DuckDB|Parquet|C41|current Scandal|1.202|1.002|1.365 / 1.169|238/238|-30.0|
+|DuckDB|Parquet|C20|reader|1.198|1.109|0.999 / 1.038|1098/1002|-0.6|
+|DuckDB|Vortex|C39|reader|1.178|1.153|1.359 / 1.228|145/179|-24.3|
+|DuckDB|Parquet|C38|current Scandal|1.173|1.043|1.117 / 0.869|236/229|-14.5|
+|DuckDB|Vortex|T9|reader|1.171|1.057|1.113 / 0.887|263/42|-0.6|
+|DuckDB|Parquet|C40|current Scandal|1.158|1.091|1.154 / 0.879|236/246|-28.5|
+|DuckDB|Parquet|C22|current Scandal|1.152|1.066|1.041 / 0.903¹|3187/3148|+1.8|
+|DuckDB|Parquet|C21|current Scandal|1.145|1.111|0.970 / 0.959|1998/1954|-0.1|
+|DuckDB|Parquet|C36|current Scandal|1.141|0.986|1.091 / 0.977|229/229|-14.6|
+|DuckDB|Parquet|C25|current Scandal|1.135|1.065|1.077 / 1.027|1098/1098|-1.8|
+|DataFusion|Vortex|T5|current Scandal|1.121|0.992|1.100 / 1.007|220/225|+0.0|
+|DuckDB|Vortex|C42|current Scandal|1.116|2.305|1.192 / 1.079|134/135|-5.7|
+|DuckDB|Parquet|C20|current Scandal|1.112|1.097|1.000 / 0.998¹|1098/1098|-0.3|
+|DataFusion|Parquet|C5|current Scandal|1.107|0.895|1.000 / 0.751¹|1129/1024|-15.3|
+|DuckDB|Parquet|C0|current Scandal|1.078|1.858|1.195 / 0.992|198/198|-44.9|
+|DuckDB|Parquet|T16|reader|1.053|1.123|1.061 / 0.983|24/16|-3.1|
+|DuckDB|Vortex|C40|reader|0.980|2.421|0.891 / 0.736¹|137/132|-4.0|
+|DuckDB|Vortex|T14|reader|0.894|1.234|0.969 / 1.060¹|55/44|-4.3|
+|DataFusion|Vortex|T12|current Scandal|0.872|1.108|0.927 / 1.079|115/146|+0.0|
+
 ## Direct CPU comparisons with joined26
 
 104 cases crossed the initial 5% CPU threshold. Fourteen remained above
@@ -107,3 +163,12 @@ Commands in moves include direct.py, isolate.py, profiles.py,
 profiles2.py, allocations.py, large.py, embedded.py and tail.py.
 The first two record direct.jsonl and isolate.jsonl. The repair
 results are in tail.jsonl and the temporary control in embedded.log.
+
+As a cross-check, extra.py directly paired four further cases where the
+two paired CPU ratios suggested a regression above 5%. DataFusion Vortex
+T11 was 1.042, DuckDB Vortex T9 0.884 and DuckDB Parquet C38 0.971.
+DuckDB Vortex C0 was 1.202 across three rounds but 1.041 over nine,
+1.002 against joined28. Both read 6,545,632 bytes in 109 requests.
+C6 on the same path gave 1.064 and 1.029 over nine rounds. Both
+queries use metadata only. The C6 allocation counts were 478,542 and
+479,066. Neither shows a reproducible picker loss in short.log.
