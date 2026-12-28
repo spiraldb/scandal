@@ -74,6 +74,39 @@ pub(crate) struct Strip {
 }
 
 impl Scheduler {
+    // Price a further handoff by the work still divisible among the
+    // available seats. At delivery the tests are paid and the size is exact.
+    fn shares(&self, lanes: usize, before_tests: bool) -> impl Fn(u64) -> usize {
+        let program = &self.program;
+        let row = |goal, version| {
+            program.rates[&Work(goal)]
+                .get(version)
+                .filter()
+                .0
+                .unwrap_or(1.)
+        };
+        let mut cpu = row(Goal::Groups, 0);
+        let mut turns = 2; // assembly and delivery
+        if before_tests {
+            for c in program.query.conditions.iter() {
+                cpu += row(Goal::Test(c.id()), c.generation());
+                turns += 1;
+            }
+        }
+        // Start at one ns per row operation and one microsecond per
+        // dispatch until the worker supplies timings for each.
+        let dispatch = match self.movement.load(Relaxed) {
+            0 => 1_000.,
+            ns => ns as f64,
+        } * turns as f64;
+        move |rows| {
+            let work = rows as f64 * cpu;
+            (1..lanes)
+                .find(|&k| work / k as f64 <= work / (k + 1) as f64 + dispatch)
+                .unwrap_or(lanes)
+        }
+    }
+
     #[expect(
         clippy::single_range_in_vec_init,
         reason = "One interval, including its boundaries, is the input."
@@ -320,21 +353,7 @@ impl Scheduler {
         // stretches (including those expected in unopened files) share the workers.
         let lanes = self.workers.div_ceil(self.spans(strips.len()).max(1));
         if lanes > 1 && rows > 0 {
-            let rates = &program.rates;
-            let row = |goal, version| rates[&Work(goal)].get(version).filter().0.unwrap_or(1.);
-            let cpu = row(Goal::Groups, 0)
-                + program
-                    .query
-                    .conditions
-                    .iter()
-                    .map(|c| row(Goal::Test(c.id()), c.generation()))
-                    .sum::<f64>();
-            // Start at one ns per row operation and one microsecond per
-            // dispatch until the worker supplies timings for each.
-            let dispatch = match self.movement.load(Relaxed) {
-                0 => 1_000.,
-                ns => ns as f64,
-            } * (program.query.conditions.iter().count() + 2) as f64;
+            let share = self.shares(lanes, true);
             strips = strips
                 .into_iter()
                 .flat_map(|r| {
@@ -342,11 +361,7 @@ impl Scheduler {
                     let live = selected_rows
                         .as_ref()
                         .map_or(n, |set| set.intersect(&RowSet::from_range(r.clone())).len());
-                    let work = live as f64 * cpu;
-                    let pieces = (1..lanes)
-                        .find(|&k| work / k as f64 <= work / (k + 1) as f64 + dispatch)
-                        .unwrap_or(lanes);
-                    let width = n.div_ceil(pieces as u64).max(1);
+                    let width = n.div_ceil(share(live) as u64).max(1);
                     let end = r.end;
                     r.step_by(width as usize)
                         .map(move |start| start..end.min(start.saturating_add(width)))
@@ -1007,29 +1022,50 @@ impl File {
                         }
                         continue;
                     }
-                    if live.len() > program.batch
-                        && matches!(
-                            program.query.projection.as_ref().unwrap().1,
-                            Output::Project(_)
-                        )
+                    let strip = self.strip(i);
+                    let out = &program.query.projection.as_ref().unwrap().1;
+                    let mut lanes = if d.prefix
+                        || d.ordered
+                        || !matches!(out, Output::Project(_) | Output::Aggregate { .. })
                     {
-                        self.strip(i)
-                            .spans
-                            .get_or_init(|| self.spans(&live, program.batch));
-                        self.compact(d, i, &live, Some(program.batch), &mut vec![])?;
+                        1
+                    } else {
+                        d.workers.div_ceil(d.scan.stock() + 1)
+                    };
+                    if lanes > 1 {
+                        lanes = d.shares(lanes, false)(live.len());
                     }
-                    self.send(push, Goal::Reduce(i), 0..1);
+                    // Hand off complete host batches when they exist. Otherwise
+                    // cut once by surviving rank and share those boundaries.
+                    let batch = if matches!(out, Output::Project(_)) && live.len() > program.batch {
+                        program.batch
+                    } else {
+                        live.len().div_ceil(lanes as u64)
+                    };
+                    if live.len() > batch {
+                        let spans = strip.spans.get_or_init(|| self.spans(&live, batch));
+                        lanes = lanes.min(spans.len());
+                        if matches!(out, Output::Project(_)) {
+                            self.compact(d, i, &live, Some(batch), &mut vec![])?;
+                        }
+                    }
+                    if lanes > 1 {
+                        strip.left.store(lanes, Release);
+                    }
+                    self.send(push, Goal::Reduce(i, lanes), 0..lanes);
                 }
-                Goal::Reduce(index) => {
+                Goal::Reduce(index, lanes) => {
                     let strip = self.strip(index);
-                    for j in i..strip.spans.get().map_or(1, Vec::len) {
+                    for j in (i..strip.spans.get().map_or(1, Vec::len)).step_by(lanes) {
                         let park = || after.delay(((self.g, goal), None), j);
-                        if !self.reduce(d, seat, now, index, j, park)? {
+                        if !self.reduce(d, seat, now, index, (j, lanes), park)? {
                             continue 'units;
                         }
                     }
                     program.publish_samples(&mut seat.2);
-                    if self.retire(d, push, index) {
+                    if (lanes == 1 || strip.left.fetch_sub(1, AcqRel) == 1)
+                        && self.retire(d, push, index)
+                    {
                         d.active[self.g].store(None);
                     }
                 }

@@ -38,7 +38,7 @@ impl File {
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
         index: usize,
-        i: usize,
+        (i, lanes): (usize, usize),
         park: impl FnOnce() -> Resume,
     ) -> VortexResult<bool> {
         let (program, cols, begin) = (&d.program, &self.cols, now());
@@ -69,7 +69,7 @@ impl File {
         })?;
         // Fund the result once. No prefix may be visible if we have
         // to discard this attempt and repeat the piece.
-        let op = (self.g, Goal::Reduce(index));
+        let op = (self.g, Goal::Reduce(index, lanes));
         let mut ctx = program.ctx.clone();
         let mut saved = 0;
         match out {

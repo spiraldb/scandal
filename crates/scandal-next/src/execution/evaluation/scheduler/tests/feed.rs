@@ -1112,3 +1112,52 @@ fn a_cut_pays_for_dispatch_and_shares_the_read() {
         assert_eq!(rows, (1..n as u64).step_by(2).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn eight_workers_can_drain_one_surviving_stretch() {
+    let n = 65536;
+    let ends = (1..=8).map(|i| i * n).collect::<Vec<_>>();
+    let plan = table(vec![ints(0..(8 * n) as i64, &ends, 0)]);
+    let filter = vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit((7 * n - 1) as i64));
+    let query = Query {
+        rows: None,
+        ordered: false,
+        wanted: Wanted::All,
+        filter: Some(filter.bind(plan.dtype()).unwrap()),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let scan = scan::Scan::open(
+        plan,
+        query,
+        Config {
+            workers: 8,
+            ..Config::new(scandal::session::new_scan_session())
+        },
+    )
+    .unwrap();
+    let mut workers = (0..8).map(|_| scan.worker()).collect::<Vec<_>>();
+    let mut rows = vec![];
+    let clock = AtomicU64::new(1);
+    for worker in &mut workers {
+        loop {
+            match worker.step(|| clock.fetch_add(1, Relaxed)).unwrap() {
+                Progress::Continue => (),
+                Progress::Output(batch) => {
+                    rows.extend(batch.positions());
+                    break;
+                }
+                Progress::Idle => {
+                    let read = scan.next_read(clock.load(Relaxed)).expect("pending page");
+                    let len = read.span().len;
+                    read.complete(
+                        clock.fetch_add(1, Relaxed),
+                        Ok(vec![0; len as usize].into()),
+                    );
+                }
+                _ => panic!("no work for a worker"),
+            }
+        }
+    }
+    rows.sort_unstable();
+    assert_eq!(rows, (7 * n..8 * n).collect::<Vec<_>>());
+}
