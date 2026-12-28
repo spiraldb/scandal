@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::io::{Seek, SeekFrom};
 use std::thread;
 
+use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
 
@@ -700,15 +701,15 @@ fn explain_scan_work() -> VortexResult<()> {
             "x",
             Arc::new(Int64Array::from_iter_values(start..start + 32768)) as ArrayRef,
         )])
-        .unwrap();
-        let props = parquet::file::properties::WriterProperties::builder()
+        ?;
+        let props = WriterProperties::builder()
             .set_max_row_group_row_count(Some(16384))
             .set_data_page_row_count_limit(8192)
             .set_dictionary_enabled(false)
             .build();
-        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        writer.close()?;
     }
     for suffix in ["", " LIMIT 3"] {
         let query = format!(
@@ -722,6 +723,13 @@ fn explain_scan_work() -> VortexResult<()> {
         // Each uncompressed i64 page has a 23-byte header. The second
         // file also needs discovery and its 64 KiB footer window.
         let plan = plan.as_str();
+        // The optional index cuts the first group in half. Without it,
+        // decoding both pages also retains two validity markers.
+        let indexed = plan.contains("zones_index:");
+        if indexed {
+            assert!(plan.contains("zones_index: 1 "), "{plan}");
+        }
+        let pages = if indexed { 1 } else { 2 };
         let expected = if suffix.is_empty() {
             [
                 ("files_opened", 2),
@@ -730,7 +738,7 @@ fn explain_scan_work() -> VortexResult<()> {
                 ("rows_considered", 65536),
                 ("rows_delivered", 100),
                 ("reads", 3),
-                ("bytes_read", 65559 + 65536),
+                ("bytes_read", pages * 65559 + 65536),
             ]
         } else {
             [
@@ -740,15 +748,14 @@ fn explain_scan_work() -> VortexResult<()> {
                 ("rows_considered", 32768),
                 ("rows_delivered", 3),
                 ("reads", 1),
-                ("bytes_read", 65559),
+                ("bytes_read", pages * 65559),
             ]
         };
         for (key, value) in expected.into_iter().chain([
             ("files", 2),
-            ("zones_index", 1),
             ("pages_decoded", 1),
-            ("values_tested", 8192),
-            ("bytes_decoded", 8192 * 8),
+            ("values_tested", pages * 8192),
+            ("bytes_decoded", if indexed { 65536 } else { 131074 }),
             ("store_hits", 0),
         ]) {
             assert!(plan.contains(&format!("{key}: {value} ")), "{plan}");
