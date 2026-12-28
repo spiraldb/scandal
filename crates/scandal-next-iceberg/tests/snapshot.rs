@@ -255,9 +255,28 @@ fn shared_positions_and_empty_projection() -> VortexResult<()> {
     let session = new_scan_session();
     let plan = table.plan(&session)?;
     // Three files of twelve rows, with holes and both kinds of deletes.
-    assert_eq!(plan.row_bound(), 36);
-    assert!(plan.rows() > plan.row_bound());
+    assert_eq!(plan.count(&session).physical, 36);
+    assert!(plan.rows() > plan.count(&session).physical);
     assert!(!plan.is_dense());
+    let counts = plan.count(&session);
+    assert_eq!((counts.lower, counts.upper), (28, 34));
+    let (states, reads) = image::reduce(
+        plan.clone(),
+        &session,
+        &table.objects,
+        object,
+        vec![AggRequest::row_count()],
+        None,
+    );
+    assert_eq!(states[0], 31u64.into());
+    assert_eq!(reads[shared], 1);
+    assert!(
+        reads
+            .iter()
+            .enumerate()
+            .all(|(i, &n)| i == shared || n == 0),
+        "{reads:?}"
+    );
     let (states, reads) = image::reduce(
         plan,
         &session,
@@ -443,7 +462,7 @@ fn random_snapshots() {
         }
         let session = new_scan_session();
         let plan = table.plan(&session).unwrap();
-        assert_eq!(plan.resident_rows(&session), live, "case {case}");
+        assert_eq!(plan.count(&session).exact(), live, "case {case}");
         let x = plan.resident_zones(FieldOrdinal(0), &session).unwrap();
         let part = plan.resident_zones(FieldOrdinal(3), &session).unwrap();
         let mut ctx = session.create_execution_ctx();
@@ -461,7 +480,7 @@ fn random_snapshots() {
             assert_eq!(range.min, Some(base.into()));
             assert!(range.upper.is_none());
         }
-        assert_eq!(plan.row_bound(), end);
+        assert_eq!(plan.count(&session).physical, end);
         let out =
             scan(&table, Some(filter.clone()), true).unwrap_or_else(|e| panic!("case {case}: {e}"));
         assert_eq!(out.rows, naive, "case {case}");

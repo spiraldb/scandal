@@ -13,7 +13,7 @@ use scandal::plan::FieldOrdinal;
 pub use scandal_iceberg::metadata;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::format::Formats;
-use scandal_next::plan::{Cell, Directory, Evidence, Object, Plan, Span};
+use scandal_next::plan::{Cell, Count, Directory, Evidence, Object, Plan, Span};
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
@@ -103,17 +103,7 @@ fn plan_at(
         }
         shared.push(cell.index);
     }
-    // Vectors are unique and validated by the resolver. Position files
-    // can overlap and one file can target many paths. A sparse format
-    // hides rows that the manifest counts.
-    let records =
-        Directory::records(snapshot.files.iter().zip(&inputs).map(|(data, positions)| {
-            let rows = data.row_count;
-            let dense = formats.named(&data.file_format).is_ok_and(|f| f.dense);
-            let live = (dense && positions.is_empty())
-                .then(|| rows - data.dv.as_ref().map_or(0, |dv| dv.row_count));
-            (rows, live)
-        }))?;
+    let mut counts = Vec::with_capacity(count);
     for (data, positions) in snapshot.files.iter().zip(inputs) {
         let format = formats
             .named(&data.file_format)
@@ -128,7 +118,15 @@ fn plan_at(
                 || data.null_counts.contains_key(&id)
                 || data.nan_counts.contains_key(&id);
         }
-        let deletes = deletes::for_file(data, format.dense, positions, &object, session)?;
+        let mut records = Count::new(data.row_count).file(format);
+        if let Some(dv) = &data.dv {
+            records = records.deleting(dv.row_count, dv.row_count);
+        }
+        for file in &positions {
+            records = records.deleting(0, file.rows);
+        }
+        counts.push(records);
+        let deletes = deletes::for_file(data, positions, &object, session)?;
         files.push((
             object(&data.path)?,
             data.file_size,
@@ -171,12 +169,12 @@ fn plan_at(
         });
         let schema = table_dtype.clone();
         Cell::read(Vec::<Span>::new(), move |_| {
-            let unopened = Plan::unopened(rows, schema.clone(), footer.clone());
+            let unopened = Plan::file(rows, schema.clone(), footer.clone(), format);
             let plan = Plan::deletes_over_exact(Arc::new(unopened), Arc::clone(&deletes))?;
             Ok(scandal_next::plan::Step::Ready(Arc::new(plan), 0))
         })
     });
-    directory = directory.with_evidence(records);
+    directory = directory.with_counts(counts)?;
     for cell in shared {
         directory = directory.holding(&cell);
     }

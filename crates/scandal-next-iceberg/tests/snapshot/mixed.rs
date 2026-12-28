@@ -276,7 +276,7 @@ fn nested_snapshots_prune_locally_and_addresses_round_trip() -> VortexResult<()>
     let dense = join(vec![extra(&dtype, false)?, extra(&dtype, true)?])?;
     let pair = join(vec![snapshot.clone(), snapshot.clone()])?;
     let root = join(vec![dense.clone(), pair, dense])?;
-    assert_eq!(root.row_bound(), 14);
+    assert_eq!(root.count(&session).physical, 14);
     let fetch = |o: &scandal_next::plan::Object, span: std::ops::Range<u64>| {
         let id = std::str::from_utf8(&o.name)
             .unwrap()
@@ -421,7 +421,7 @@ fn embedded_and_table_deletes_share_physical_positions() -> VortexResult<()> {
     for expected in [vec![2, 3, 4], vec![4]] {
         let plan = table.with_metadata(&session, 10, meta.clone())?;
         // The manifest counts records that the file itself hides.
-        assert_eq!(plan.resident_rows(&session), None);
+        assert_eq!(plan.count(&session).exact(), None);
         let result = run_plan(
             &table,
             plan.clone(),
