@@ -1082,3 +1082,49 @@ fn a_dense_dictionary_slice_sheds_the_read_without_expanding_the_strings() {
         );
     }
 }
+
+#[test]
+fn one_join_page_shares_testing_before_projection() {
+    let plan = table(vec![ints((0..4096).map(|i| i % 2), &[4096], 0)]);
+    let test = vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit(0i64));
+    let advice = Advice::new(test.bind(plan.dtype()).unwrap()).unwrap();
+    let query = Query {
+        rows: None,
+        ordered: false,
+        wanted: Wanted::Candidates(vec![advice]),
+        filter: None,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let session = scandal::session::new_scan_session();
+    let scan = Program::new(plan, query, session.clone())
+        .unwrap()
+        .drive(
+            Config {
+                workers: 8,
+                ..Config::new(session)
+            },
+            false,
+        )
+        .unwrap();
+    let mut worker = scan.driver().unwrap();
+    let mut rows = vec![];
+    let mut reads = 0;
+    loop {
+        match scan.step(&mut worker, &|| 1).unwrap() {
+            Progress::Continue => (),
+            Progress::Output(batch) => rows.extend(batch.positions()),
+            Progress::Done => break,
+            Progress::Idle => {
+                let root = scan.root.load_full().unwrap();
+                let scheduler = root.as_ref().as_ref().unwrap();
+                assert_eq!(scheduler.open_spans.load(Relaxed), 8);
+                let read = scan.next_read(1).unwrap();
+                reads += 1;
+                read.land(2, Ok(vec![0].into()));
+            }
+        }
+    }
+    rows.sort_unstable();
+    assert_eq!(reads, 1);
+    assert_eq!(rows, (1..4096).step_by(2).collect::<Vec<_>>());
+}

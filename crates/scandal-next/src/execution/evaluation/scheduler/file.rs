@@ -316,6 +316,24 @@ impl Scheduler {
         if program.query.conditions.is_empty() {
             cold.clear()
         }
+        // A join filter runs on the live rows of a stretch. Share that
+        // work before the filter fragments them, keeping the page (and
+        // its read and decode) common to all the resulting stretches.
+        if rows != 0 && self.advice.contains(&true) {
+            let lanes = self.workers.div_ceil(self.spans(strips.len()).max(1));
+            if lanes > 1 {
+                strips = strips
+                    .into_iter()
+                    .flat_map(|range| {
+                        let width = (range.end - range.start).div_ceil(lanes as u64);
+                        range
+                            .clone()
+                            .step_by(width as usize)
+                            .map(move |start| start..range.end.min(start.saturating_add(width)))
+                    })
+                    .collect();
+            }
+        }
         let mut indexes = Vec::new();
         for (range, index) in std::mem::take(&mut tables.indexes) {
             if let Some(test) = program.query.conditions.iter().find(|c| index.matches(c))
