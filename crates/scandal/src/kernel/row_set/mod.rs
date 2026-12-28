@@ -112,6 +112,18 @@ impl PartialEq for RowSet {
 impl Eq for RowSet {}
 
 impl RowSet {
+    /// Approximate retained bytes, including shared backing storage once.
+    pub fn memory_bytes(&self) -> usize {
+        size_of::<Self>() + match &self.0 {
+            RowSetRepr::Empty | RowSetRepr::Range(_) => 0,
+            RowSetRepr::Runs(runs) => size_of_val(&runs.ranges[..]),
+            RowSetRepr::Bitmap { mask, .. } => mask.len().div_ceil(8),
+            RowSetRepr::Roaring(bitmap) => bitmap.serialized_size(),
+            RowSetRepr::Indices(indices) => size_of_val(&indices[..]),
+        }
+    }
+
+
     pub(crate) fn repr(&self) -> &RowSetRepr {
         &self.0
     }

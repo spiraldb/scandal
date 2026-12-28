@@ -1,5 +1,8 @@
 //! Position files have their own row domain. Intersect the two page grids
 //! there, then return positions in the data file's coordinates.
+#[path = "../../delete_flags.rs"]
+mod delete_flags;
+
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -8,11 +11,11 @@ use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal_iceberg::PuffinDv;
 use scandal_iceberg::metadata::DataFile;
-use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
+use scandal_next::condition::{Zone, ZoneTable};
 use scandal_next::plan::{Cell, ColumnPlan, Evidence, Need, Plan, Shape, Span, Step};
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
-use vortex_array::dtype::{DType, Nullability, PType};
-use vortex_array::{ExecutionCtx, VortexSessionExecute};
+use vortex_array::dtype::{DType, PType};
+use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
@@ -352,8 +355,9 @@ impl Positions {
                         }
                     }
                 }
-                let weight = gone.serialized_size();
-                Ok(Step::Ready(RowSet::from_roaring(gone)?, weight))
+                let set = RowSet::from_roaring(gone)?;
+                let weight = set.memory_bytes();
+                Ok(Step::Ready(set, weight))
             },
         )
     }
@@ -373,9 +377,10 @@ pub fn for_file(
             len: u32::try_from(dv.length)?,
         };
         let deleted = dv.row_count;
-        vortex_ensure!(deleted <= rows, "invalid Iceberg deletion count");
         let parsed = Cell::read(span, move |bytes| {
-            Ok(Step::Ready(PuffinDv::parse(bytes)?, span.len as usize))
+            let set = PuffinDv::parse(bytes)?;
+            let weight = set.memory_bytes();
+            Ok(Step::Ready(set, weight))
         })
         .keyed_range::<PuffinDv>(span, 0);
         let set = Cell::read(parsed, move |set| {
@@ -385,50 +390,11 @@ pub fn for_file(
             );
             Ok(Step::Ready(set.as_ref().clone(), 0))
         });
-        let mut flags = ColumnPlan::flags(rows, set);
-        if rows > 0 {
-            let min = deleted == rows;
-            let max = deleted > 0;
-            let zone = Zone {
-                min: Some(min.into()),
-                upper: Some(InclusiveUpper(max.into())),
-                min_exact: true,
-                max_exact: true,
-                null_count: Some(0),
-                sum: Some(deleted.into()),
-                ..Zone::default()
-            };
-            let table = ZoneTable::from_zones(
-                DType::Bool(Nullability::NonNullable),
-                [rows].into(),
-                &[zone],
-                &mut session.create_execution_ctx(),
-            )?;
-            flags = flags.with_evidence(Evidence::zones(Cell::ready(table)));
-        }
-        return Ok(Arc::new(flags));
+        return delete_flags::flags(rows, set, Some(deleted), session).map(Arc::new);
     }
     if positions.is_empty() {
-        let mut flags = ColumnPlan::flags(rows, Cell::ready(RowSet::empty()));
-        if rows > 0 {
-            let zone = Zone {
-                min: Some(false.into()),
-                upper: Some(InclusiveUpper(false.into())),
-                min_exact: true,
-                max_exact: true,
-                null_count: Some(0),
-                sum: Some(0u64.into()),
-                ..Zone::default()
-            };
-            let table = ZoneTable::from_zones(
-                DType::Bool(Nullability::NonNullable),
-                [rows].into(),
-                &[zone],
-                &mut session.create_execution_ctx(),
-            )?;
-            flags = flags.with_evidence(Evidence::zones(Cell::ready(table)));
-        }
-        return Ok(Arc::new(flags));
+        return delete_flags::flags(rows, Cell::ready(RowSet::empty()), Some(0), session)
+            .map(Arc::new);
     }
     let path: Arc<str> = data.path.clone().into();
     let flags = ColumnPlan::selected_flags(rows, move |live| {
@@ -441,7 +407,7 @@ pub fn for_file(
         }
         Cell::read(sets, |sets| {
             let set = RowSet::union_all(sets.map(|s| s.as_ref().clone()));
-            let weight = usize::try_from(set.len())? * size_of::<u64>();
+            let weight = set.memory_bytes();
             Ok(Step::Ready(set, weight))
         })
     });
@@ -481,7 +447,7 @@ mod tests {
         };
         let source = Positions {
             file: Cell::ready(Arc::new(Plan::concat(
-                DType::Struct(Default::default(), Nullability::NonNullable),
+                DType::Struct(Default::default(), vortex_array::dtype::Nullability::NonNullable),
                 vec![],
             )?)),
             index: Cell::ready(vec![

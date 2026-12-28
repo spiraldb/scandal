@@ -1,6 +1,8 @@
 //! A pinned Lance manifest as a lazy concatenation of fragments.
 //!
 //! The host pins paths and lengths. Looking one up must never open a file.
+#[path = "../../delete_flags.rs"]
+mod delete_flags;
 mod deletes;
 
 use hashbrown::{HashMap, HashSet};
@@ -13,14 +15,12 @@ use lance_table::io::deletion::relative_deletion_file_path;
 use prost::Message;
 use scandal::plan::FieldOrdinal;
 use scandal_lance_file::schema_dtype;
-use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::fields::Path;
 use scandal_next::plan::{
-    Cell, Children, ColumnPlan, Directory, Evidence, Object, Plan, Span, Step,
+    Cell, Children, ColumnPlan, Directory, Object, Plan, Span, Step,
 };
 use scandal_next_lance::{Columns, open_columns};
-use vortex_array::VortexSessionExecute;
-use vortex_array::dtype::{DType, Nullability};
+use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_expr::{Expression, col};
@@ -296,32 +296,7 @@ fn fragment(
                     len: u32::try_from(len)?,
                 },
             );
-            let mut flags = ColumnPlan::flags(rows, set);
-            if rows > 0
-                && let Some(deleted) = file.num_deleted_rows
-            {
-                let deleted = deleted as u64;
-                vortex_ensure!(deleted <= rows, "invalid Lance deletion count");
-                let min = deleted == rows;
-                let max = deleted > 0;
-                let zone = Zone {
-                    min: Some(min.into()),
-                    upper: Some(InclusiveUpper(max.into())),
-                    min_exact: true,
-                    max_exact: true,
-                    null_count: Some(0),
-                    sum: Some(deleted.into()),
-                    ..Zone::default()
-                };
-                let table = ZoneTable::from_zones(
-                    DType::Bool(Nullability::NonNullable),
-                    [rows].into(),
-                    &[zone],
-                    &mut session.create_execution_ctx(),
-                )?;
-                flags = flags.with_evidence(Evidence::zones(Cell::ready(table)));
-            }
-            Ok(flags)
+            delete_flags::flags(rows, set, file.num_deleted_rows.map(|n| n as u64), session)
         })
         .transpose()?;
     let schema = dtype.clone();
