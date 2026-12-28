@@ -16,7 +16,7 @@ use crate::query::{BoundQuery, Output};
 use crate::scan;
 #[cfg(test)]
 use crate::seam::Object;
-use crate::seam::{Bytes, ScanTypes};
+use crate::seam::Bytes;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Question {

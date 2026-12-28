@@ -41,7 +41,7 @@ type OpeningSlot = Mutex<Option<(Arc<Plan>, Args, Scope, Box<plan::Tables>)>>;
 
 pub(crate) struct WorkerState {
     last: Option<Role>,
-    worker: Worker<Op, Seat, ScanTypes>,
+    worker: Worker<Op, Seat, vortex_error::VortexError>,
     left: Option<(u64, f64)>,
 }
 
@@ -155,7 +155,7 @@ use scandal_next_core::{Link, work::Memory};
 use std::collections::BTreeMap;
 
 pub(crate) type Op = (usize, Goal);
-type WorkCursor = Cursor<Op, Seat, ScanTypes>;
+type WorkCursor = Cursor<Op, Seat, vortex_error::VortexError>;
 type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 
@@ -305,7 +305,6 @@ impl Program {
             move |seat| ring(seat),
             (0, Goal::Describe),
             0..1,
-            1,
             program.plan.rows(),
         );
         let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
@@ -794,7 +793,6 @@ impl Scheduler {
                 }
                 Ok(())
             },
-            |_, _| {},
         );
         if self.scan.failure().is_some() {
             return Ok(Progress::Done);

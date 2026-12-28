@@ -6,7 +6,6 @@ use super::Bytes;
 use crate::scan::{Memory, Read};
 use futures::{StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
-use scandal_next_core::seam::Buffer;
 use scandal_next_core::work::Charge;
 use std::marker::PhantomData;
 use std::ops::Range;

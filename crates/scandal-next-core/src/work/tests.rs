@@ -1,12 +1,5 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug)]
-struct Toy;
-impl Kinds for Toy {
-    type Error = String;
-    type Bytes = Arc<[u8]>;
-}
-
 #[cfg(not(all(loom, feature = "loom")))]
 #[test]
 fn sleeping_seats_and_successors() {
@@ -14,12 +7,11 @@ fn sleeping_seats_and_successors() {
         let threads: Arc<Vec<OnceLock<std::thread::Thread>>> =
             Arc::new((0..workers).map(|_| OnceLock::new()).collect());
         let wake = threads.clone();
-        let scan = Arc::new(Cursor::<_, _, Toy>::new(
+        let scan = Arc::new(Cursor::<_, _, String>::new(
             vec![vec![]; workers],
             move |i| wake[i].get().unwrap().unpark(),
             0,
             0..8191,
-            1,
             0,
         ));
         assert_eq!(scan.stock(), 8191);
@@ -32,18 +24,16 @@ fn sleeping_seats_and_successors() {
                     let mut seed = seat + 1;
                     loop {
                         match worker.run_io(
-                            |op, r, s, _, _| {
+                            |op, r, s, push, _| {
+                                if *op == 0 && r.start == 0 {
+                                    push(1, 0..257);
+                                }
                                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                                 if seed % 3 == 0 {
                                     std::thread::yield_now()
                                 }
                                 s.extend(r.map(|i| i + op * 8191));
                                 Ok(())
-                            },
-                            |op, push| {
-                                if *op == 0 {
-                                    push(1, 0..257, 3)
-                                }
                             },
                         ) {
                             Poll::Pending => std::thread::park(),
@@ -65,10 +55,10 @@ fn sleeping_seats_and_successors() {
 #[cfg(not(all(loom, feature = "loom")))]
 #[test]
 fn panic_ends_before_last() {
-    let scan = Cursor::<_, _, Toy>::new(vec![()], |_| {}, (), 0..1, 1, 0);
+    let scan = Cursor::<_, _, String>::new(vec![()], |_| {}, (), 0..1, 0);
     assert!(
         catch_unwind(AssertUnwindSafe(|| {
-            let _ = scan.run(0, |_, _, _, _| panic!(), |_, _| unreachable!());
+            let _ = scan.run(0, |_, _, _, _| panic!());
         }))
         .is_err()
     );
@@ -234,7 +224,7 @@ mod models {
     #[test]
     fn loom_landing_holds_end() {
         check(|| {
-            let scan = Arc::new(Cursor::<_, _, Toy>::new(vec![()], |_| {}, 0, 0..1, 1, 1));
+            let scan = Arc::new(Cursor::<_, _, String>::new(vec![()], |_| {}, 0, 0..1, 1));
             let mut worker = scan.seat().unwrap();
             let input: Input<Arc<[u8]>, i32> = Arc::new(Slot::new(0..1));
             let target = input.clone();
@@ -249,7 +239,6 @@ mod models {
                     after.after(Some(1), 0, 0, &[((), input)], &mut vec![]);
                     Ok(())
                 },
-                |_, _| {},
             );
             assert!(matches!(first, Poll::Ready(Ok(true))));
             let mut run = || {
@@ -262,7 +251,6 @@ mod models {
                         strip.deliver();
                         Ok(())
                     },
-                    |_, _| {},
                 )
             };
             let second = run();
@@ -281,10 +269,10 @@ mod models {
     #[test]
     fn loom_cancel_finish() {
         check(|| {
-            let scan = Arc::new(Cursor::<_, _, Toy>::new(vec![()], |_| {}, (), 0..1, 1, 0));
+            let scan = Arc::new(Cursor::<_, _, String>::new(vec![()], |_| {}, (), 0..1, 0));
             let s = scan.clone();
             let t = thread::spawn(move || s.cancel());
-            let _ = scan.run(0, |_, _, _, _| Ok(()), |_, _| {});
+            let _ = scan.run(0, |_, _, _, _| Ok(()));
             t.join().unwrap();
             let end = scan.end.load(Acquire);
             assert!(matches!(end, DONE | CANCELLED));
@@ -297,16 +285,15 @@ mod models {
     #[test]
     fn loom_two_takers() {
         check(|| {
-            let scan = Arc::new(Cursor::<_, _, Toy>::new(vec![0, 0], |_| {}, (), 0..2, 1, 0));
+            let scan = Arc::new(Cursor::<_, _, String>::new(vec![0, 0], |_| {}, (), 0..2, 0));
             let seen = Arc::new(AtomicUsize::new(0));
-            let run = |s: Arc<Cursor<(), i32, Toy>>, bits: Arc<AtomicUsize>, seat| {
+            let run = |s: Arc<Cursor<(), i32, String>>, bits: Arc<AtomicUsize>, seat| {
                 let _ = s.run(
                     seat,
                     |_, r, _, _| {
                         assert_eq!(bits.fetch_or(1 << r.start, Relaxed) & (1 << r.start), 0);
                         Ok(())
                     },
-                    |_, _| assert_eq!(bits.swap(7, Relaxed), 3),
                 );
             };
             let (s, b) = (scan.clone(), seen.clone());
@@ -316,7 +303,8 @@ mod models {
             if scan.end.load(Acquire) == 0 {
                 run(scan.clone(), seen.clone(), 0)
             }
-            assert_eq!(seen.load(Acquire), 7);
+            assert_eq!(seen.load(Acquire), 3);
+            assert_eq!(scan.end.load(Acquire), DONE);
         });
     }
 
@@ -325,24 +313,23 @@ mod models {
         check(|| {
             let rung = Arc::new(AtomicUsize::new(0));
             let bells = rung.clone();
-            let scan = Arc::new(Cursor::<_, _, Toy>::new(
+            let scan = Arc::new(Cursor::<_, _, String>::new(
                 vec![(), ()],
                 move |seat| {
                     bells.fetch_or(1 << seat, Relaxed);
                 },
                 (),
                 0..1,
-                1,
                 0,
             ));
             let mut leaver = scan.seat().unwrap();
             let mut stayer = scan.seat().unwrap();
-            let parent = scan.pop().unwrap();
+            let _parent = scan.pop().unwrap();
             for w in [&mut leaver, &mut stayer] {
-                assert!(w.run_io(|_, _, _, _, _| Ok(()), |_, _| {}).is_pending())
+                assert!(w.run_io(|_, _, _, _, _| Ok(())).is_pending())
             }
             let s = scan.clone();
-            let t = thread::spawn(move || s.finish(&parent, 1, |_, push| push((), 0..1, 1)));
+            let t = thread::spawn(move || {s.publish((), 0..1); s.retire()});
             drop(leaver);
             t.join().unwrap();
             assert!(scan.available());
@@ -432,21 +419,20 @@ mod models {
         check(|| {
             let rings = Arc::new(AtomicUsize::new(0));
             let seen = rings.clone();
-            let scan = Arc::new(Cursor::<_, _, Toy>::new(
+            let scan = Arc::new(Cursor::<_, _, String>::new(
                 vec![(), ()],
                 move |i| {
                     seen.fetch_or(1 << i, Relaxed);
                 },
                 (),
                 0..1,
-                1,
                 0,
             ));
             let _parent = scan.pop().unwrap();
             let mut leaver = scan.seat().unwrap();
             let mut waiter = scan.seat().unwrap();
             for seat in [&mut leaver, &mut waiter] {
-                assert!(seat.run_io(|_, _, _, _, _| Ok(()), |_, _| {}).is_pending());
+                assert!(seat.run_io(|_, _, _, _, _| Ok(())).is_pending());
             }
             let gate = Arc::new(loom::sync::Mutex::new(true));
             let eligible = Arc::new(AtomicUsize::new(0));
@@ -530,19 +516,18 @@ mod models {
         check(|| {
             let heard = Arc::new(AtomicUsize::new(0));
             let bell = heard.clone();
-            let scan = Arc::new(Cursor::<_, _, Toy>::new(
+            let scan = Arc::new(Cursor::<_, _, String>::new(
                 vec![(), ()],
                 move |i| {
                     bell.fetch_or(1 << i, Relaxed);
                 },
                 (),
                 0..2,
-                1,
                 0,
             ));
             let peer = scan.clone();
-            let t = thread::spawn(move || peer.run(1, |_, _, _, _| Ok(()), |_, _| {}).is_pending());
-            let _ = scan.run(0, |_, _, _, _| Ok(()), |_, _| {});
+            let t = thread::spawn(move || peer.run(1, |_, _, _, _| Ok(())).is_pending());
+            let _ = scan.run(0, |_, _, _, _| Ok(()));
             if t.join().unwrap() {
                 assert!(scan.available());
                 assert_ne!(heard.load(Acquire) & 2, 0);
@@ -558,23 +543,23 @@ mod models {
             let heard = Arc::new(AtomicUsize::new(0));
             let bell = heard.clone();
             let scan = Arc::new(
-                Cursor::<_, _, Toy>::new(
+                Cursor::<_, _, String>::new(
                     vec![(), ()],
                     move |_| {
                         bell.fetch_add(1, Relaxed);
                     },
                     (),
                     0..1,
-                    1,
                     0,
                 )
                 .shared_bell(),
             );
-            let run = scan.pop().unwrap();
+            let _run = scan.pop().unwrap();
             let peer = scan.clone();
-            let t = thread::spawn(move || peer.run(1, |_, _, _, _| Ok(()), |_, _| {}).is_pending());
-            scan.finish(&run, 1, |_, push| push((), 0..1, 1));
-            let _ = scan.run(0, |_, _, _, _| Ok(()), |_, push| push((), 0..1, 1));
+            let t = thread::spawn(move || peer.run(1, |_, _, _, _| Ok(())).is_pending());
+            scan.publish((), 0..1);
+            scan.retire();
+            let _ = scan.run(0, |_, _, _, push| { push((), 0..1); Ok(()) });
             if t.join().unwrap() {
                 assert!(heard.load(Acquire) > 0);
             }
@@ -590,14 +575,13 @@ mod models {
             check(move || {
                 let bell = Arc::new(AtomicUsize::new(0));
                 let b = bell.clone();
-                let scan = Cursor::<_, _, Toy>::new(
+                let scan = Cursor::<_, _, String>::new(
                     vec![(), ()],
                     move |_| {
                         b.store(1, Relaxed);
                     },
                     (),
                     0..1,
-                    1,
                     0,
                 );
                 let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
@@ -609,7 +593,7 @@ mod models {
                     producer.nudge();
                 });
                 let sleep = ready.load(Acquire) == 0
-                    && scan.run(1, |_, _, _, _| Ok(()), |_, _| {}).is_pending()
+                    && scan.run(1, |_, _, _, _| Ok(())).is_pending()
                     && ready.load(Acquire) == 0;
                 t.join().unwrap();
                 assert!(!sleep || bell.load(Acquire) == 1);
@@ -622,20 +606,19 @@ mod models {
         check(|| {
             let bell = Arc::new(AtomicUsize::new(0));
             let b = bell.clone();
-            let scan = Arc::new(Cursor::<_, _, Toy>::new(
+            let scan = Arc::new(Cursor::<_, _, String>::new(
                 vec![()],
                 move |_| {
                     b.store(1, Relaxed);
                 },
                 (),
                 0..1,
-                1,
                 0,
             ));
-            let parent = scan.pop().unwrap();
+            let _parent = scan.pop().unwrap();
             let s = scan.clone();
-            let t = thread::spawn(move || s.finish(&parent, 1, |_, push| push((), 0..1, 1)));
-            let poll = scan.run(0, |_, _, _, _| Ok(()), |_, _| {});
+            let t = thread::spawn(move || {s.publish((), 0..1); s.retire()});
+            let poll = scan.run(0, |_, _, _, _| Ok(()));
             t.join().unwrap();
             assert!(poll.is_ready() || bell.load(Acquire) == 1);
         });
@@ -646,22 +629,20 @@ mod models {
 #[test]
 fn missing_rows_and_failed_take_are_terminal() {
     for fail in [false, true] {
-        let scan = Arc::new(Cursor::<_, _, Toy>::new(
+        let scan = Arc::new(Cursor::<_, _, String>::new(
             vec![(); 129],
             |_| {},
             (),
             0..1,
-            1,
             43,
         ));
         let mut workers: Vec<_> = (0..129).map(|_| scan.seat().unwrap()).collect();
         assert!(scan.seat().is_none());
         let _ = workers[128].run_io(
             |_, _, _, _, _| if fail { Err("bad page".into()) } else { Ok(()) },
-            |_, _| {},
         );
         for w in &mut workers {
-            match w.run_io(|_, _, _, _, _| unreachable!(), |_, _| {}) {
+            match w.run_io(|_, _, _, _, _| unreachable!()) {
                 Poll::Ready(Err(Failure::Lost(r))) if !fail => assert_eq!(r, 0..43),
                 Poll::Ready(Err(Failure::Format(s))) if fail => assert_eq!(s, "bad page"),
                 _ => panic!("lost terminal cause"),
@@ -691,7 +672,7 @@ fn abandoned_delivery_refunds_the_memory() {
 #[cfg(not(all(loom, feature = "loom")))]
 #[test]
 fn a_prefetch_cannot_swallow_the_only_maker() {
-    let scan = Arc::new(Cursor::<_, _, Toy>::new(vec![()], |_| {}, 0, 0..1, 1, 0));
+    let scan = Arc::new(Cursor::<_, _, String>::new(vec![()], |_| {}, 0, 0..1, 0));
     let mut worker = scan.seat().unwrap();
     let input = Arc::new(Slot::new(0..1));
     let mut makers = vec![];
@@ -702,7 +683,6 @@ fn a_prefetch_cannot_swallow_the_only_maker() {
             after.after(Some(1), 0, 0, &args, &mut makers);
             Ok(())
         },
-        |_, _| {},
     );
     assert!(matches!(result, Poll::Ready(Ok(true))));
     assert_eq!(makers.len(), 1);
@@ -716,7 +696,6 @@ fn a_prefetch_cannot_swallow_the_only_maker() {
             assert_eq!(*op, 1);
             Ok(())
         },
-        |_, _| {},
     );
     assert!(matches!(resumed, Poll::Ready(Ok(true))));
 }
@@ -740,7 +719,7 @@ fn sampling_a_joinable_batch_cannot_consume_a_miss_wake() {
 #[cfg(not(all(loom, feature = "loom")))]
 #[test]
 fn replaying_the_first_half_cannot_credit_the_second() {
-    let scan = Arc::new(Cursor::<_, _, Toy>::new(vec![()], |_| {}, 0, 0..1, 1, 8));
+    let scan = Arc::new(Cursor::<_, _, String>::new(vec![()], |_| {}, 0, 0..1, 8));
     let mut worker = scan.seat().unwrap();
     let pages: Arc<[_]> = Arc::from([Arc::from([Slot::<()>::new(0..8)])]);
     let turn = worker.run_io(
@@ -756,7 +735,6 @@ fn replaying_the_first_half_cannot_credit_the_second() {
             );
             Ok(())
         },
-        |_, _| {},
     );
     assert!(matches!(turn,Poll::Ready(Err(Failure::Lost(rows))) if rows==(0..4)));
 }
@@ -767,14 +745,13 @@ fn one_landing_followed_by_one_successor() {
     for seats in [1, 8, 32, 64, 128] {
         let calls = Arc::new(AtomicUsize::new(0));
         let bells = calls.clone();
-        let scan = Arc::new(Cursor::<_, _, Toy>::new(
+        let scan = Arc::new(Cursor::<_, _, String>::new(
             vec![(); seats],
             move |_| {
                 bells.fetch_add(1, Relaxed);
             },
             0,
             0..1,
-            1,
             0,
         ));
         let mut workers: Vec<_> = (0..seats).map(|_| scan.seat().unwrap()).collect();
@@ -786,14 +763,13 @@ fn one_landing_followed_by_one_successor() {
                         after.after(Some(1), 0, 0, &[((), input.clone())], &mut vec![]);
                         Ok(())
                     },
-                    |_, _| {}
                 )
                 .is_ready()
         );
         for worker in &mut workers {
             assert!(
                 worker
-                    .run_io(|_, _, _, _, _| unreachable!(), |_, _| {})
+                    .run_io(|_, _, _, _, _| unreachable!())
                     .is_pending()
             );
         }
@@ -801,7 +777,7 @@ fn one_landing_followed_by_one_successor() {
         assert_eq!(calls.swap(0, Relaxed), 1);
         assert!(
             workers[0]
-                .run_io(|_, _, _, _, _| Ok(()), |_, push| push(2, 0..1, 1))
+                .run_io(|_, _, _, push, _| { push(2, 0..1); Ok(()) })
                 .is_ready()
         );
         assert_eq!(calls.load(Relaxed), usize::from(seats > 1));

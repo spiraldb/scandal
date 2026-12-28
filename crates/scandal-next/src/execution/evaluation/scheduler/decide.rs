@@ -4,7 +4,7 @@ use super::*;
 
 impl File {
     pub(super) fn send(&self, push: &SendWork<'_>, op: Goal, r: Range<usize>) {
-        push((self.g, op), r, 1)
+        push((self.g, op), r)
     }
     pub(super) fn signal(&self, d: &Scheduler, push: &SendWork<'_>, i: usize, op: Goal) {
         let (bit, chain) = if op == Goal::Rank {
@@ -26,7 +26,7 @@ impl File {
             )
         };
         if !chain || self.g == 0 && i == 0 || gate.fetch_or(bit, AcqRel) & bit != 0 {
-            push((file, op), index..index + 1, 1)
+            push((file, op), index..index + 1)
         }
     }
     pub(super) fn resume(&self, push: &SendWork<'_>, (id, i): User, col: usize) {

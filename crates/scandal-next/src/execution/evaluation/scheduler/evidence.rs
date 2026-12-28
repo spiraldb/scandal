@@ -133,7 +133,7 @@ impl File {
         &self,
         d: &Scheduler,
         fields: Fields,
-        after: &Await<'_, Op, Seat, ScanTypes>,
+        after: &Await<'_, Op, Seat, vortex_error::VortexError>,
     ) -> Args {
         let mut pending = vec![];
         for want in fields.wants {

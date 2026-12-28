@@ -1,23 +1,13 @@
 //! The engine's types on the seam of the core, and what a host opens a scan with.
 use std::ops::Range;
 
-use scandal_next_core::seam::{Buffer, Kinds};
 use vortex_buffer::{Alignment, ByteBuffer};
-use vortex_error::VortexError;
 
 mod load;
 pub use crate::plan::Object;
 pub(crate) use load::Bind;
 pub use load::{Load, load};
 pub use scandal_next_core::seam as core;
-
-#[derive(Clone, Copy, Debug)]
-pub struct ScanTypes;
-
-impl Kinds for ScanTypes {
-    type Error = VortexError;
-    type Bytes = Bytes;
-}
 
 #[derive(Clone)]
 pub struct Bytes(pub ByteBuffer, pub f64, Option<ByteBuffer>);
@@ -44,14 +34,12 @@ impl Bytes {
         };
         crate::plan::Input::Bytes(data.aligned(Alignment::none()))
     }
-}
 
-impl Buffer for Bytes {
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
 
-    fn slice(&self, range: Range<usize>) -> Self {
+    pub(crate) fn slice(&self, range: Range<usize>) -> Self {
         Self(
             self.0.slice_unaligned(range.clone()),
             self.1,
@@ -59,7 +47,7 @@ impl Buffer for Bytes {
         )
     }
 
-    fn concat(parts: &[Self]) -> Self {
+    pub(crate) fn concat(parts: &[Self]) -> Self {
         if let [one] = parts {
             return one.clone();
         }

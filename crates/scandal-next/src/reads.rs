@@ -6,7 +6,6 @@ use crate::seam::Bytes;
 use parking_lot::Mutex;
 use scandal::kernel::RowSet;
 use scandal_next_core::Link;
-use scandal_next_core::seam::Buffer;
 use scandal_next_core::work::{Ask, Charge, Memory, Slot};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};

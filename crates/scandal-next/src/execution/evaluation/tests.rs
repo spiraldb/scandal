@@ -1,6 +1,5 @@
 use super::*;
 use crate::condition::{Advice, InclusiveUpper, Zone};
-use crate::execution::ScanTypes;
 use crate::plan::{
     Cell, Children, Codec, Cuts, Evidence, FloatOrder, NullsOrder, Opening, Plan, Run,
     SortDirection, SortKey, Span, Step,
@@ -1380,7 +1379,7 @@ impl Fixture {
         ring: impl Fn(usize) + Send + Sync + 'static,
         read: impl Fn(Span) -> ByteBuffer + Sync + Send + 'static,
     ) -> (
-        Vec<impl FnMut(&dyn Fn() -> u64) -> Poll<Result<bool, Failure<ScanTypes>>> + Send>,
+        Vec<impl FnMut(&dyn Fn() -> u64) -> Poll<Result<bool, Failure<vortex_error::VortexError>>> + Send>,
         impl FnOnce() -> Vec<ArrayRef>,
     ) {
         let out = Arc::new(SegQueue::new());

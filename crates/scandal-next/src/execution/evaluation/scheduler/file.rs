@@ -82,7 +82,7 @@ impl Scheduler {
         &self,
         g: usize,
         expose: &Expose<'_>,
-        after: &Await<'_, Op, Seat, ScanTypes>,
+        after: &Await<'_, Op, Seat, vortex_error::VortexError>,
     ) -> VortexResult<()> {
         let program = &self.program;
         let op = (g, Goal::Describe);
@@ -641,7 +641,7 @@ impl File {
         d: &Scheduler,
         goal: Goal,
         range: Range<usize>,
-        after: &Await<'_, Op, Seat, ScanTypes>,
+        after: &Await<'_, Op, Seat, vortex_error::VortexError>,
         push: &SendWork<'_>,
         expose: &Expose<'_>,
         fields: &mut Fields,

@@ -1188,7 +1188,6 @@ fn parked_gate<R>(change: impl FnOnce(&Arc<Scheduler>) -> R) {
                 d.front.push((1, None, after.delay(*op, 0)));
                 Ok(())
             },
-            |_, _| {}
         ),
         Poll::Ready(Ok(true))
     ));

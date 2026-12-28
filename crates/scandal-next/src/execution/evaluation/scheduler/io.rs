@@ -7,7 +7,7 @@ pub(super) type Args = scope::Args<Resume<Op>>;
 pub(super) fn fetch(
     d: &Scheduler,
     from: u64,
-    after: &scandal_next_core::work::Await<'_, Op, Seat, ScanTypes>,
+    after: &scandal_next_core::work::Await<'_, Op, Seat, vortex_error::VortexError>,
     wants: &mut Args,
     op: Option<Op>,
     i: usize,
