@@ -3,8 +3,8 @@
     clippy::unwrap_used,
     reason = "Preserve poisoning of the memory ledger and pool registry on panic."
 )]
-//! A bank shared by host scans. Only one head can borrow until it
-//! hands off, repays the debt or leaves. Returns wake outside the lock.
+//! Each client identifies one delivery head and the work it needs.
+//! That path can always borrow. Only speculative work waits for room.
 #[cfg(all(loom, feature = "loom"))]
 use loom::sync::{
     Mutex,
@@ -19,18 +19,12 @@ use std::sync::{
 };
 
 type Wake = dyn Fn() + Send + Sync;
-#[derive(Default)]
-struct Book {
-    borrower: Option<Weak<Wake>>,
-    waiting: Vec<Waiter>,
-}
-
 pub struct Memory {
     total: AtomicUsize,
     drawn: AtomicUsize,
     peak: AtomicUsize,
     slow: AtomicBool,
-    book: Mutex<Book>,
+    waiting: Mutex<Vec<Waiter>>,
 }
 
 pub struct Charge {
@@ -49,6 +43,22 @@ pub struct Waiter {
 }
 
 impl Waiter {
+    // A paused client can keep the bank overdrawn indefinitely. One wake
+    // covers all published work of an owner. Keep every unfinished handshake.
+    fn subscribed(waiting: &mut Vec<Self>, owner: &Weak<Wake>) -> bool {
+        let mut found = false;
+        waiting.retain(|w| {
+            if w.owner.strong_count() == 0 {
+                return false;
+            }
+            if w.owner.ptr_eq(owner) && w.ready.load(Acquire) {
+                return !std::mem::replace(&mut found, true);
+            }
+            true
+        });
+        found
+    }
+
     pub fn park(self) {
         if self.ready.swap(true, AcqRel)
             && let Some(wake) = self.owner.upgrade()
@@ -71,7 +81,7 @@ impl Memory {
             drawn: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             slow: AtomicBool::new(false),
-            book: Mutex::new(Book::default()),
+            waiting: Mutex::default(),
         })
     }
 
@@ -122,20 +132,16 @@ impl Memory {
         if self.available() != 0 {
             return true;
         }
-        let mut b = self.book.lock().unwrap();
+        let mut b = self.waiting.lock().unwrap();
         self.slow.store(true, Release);
         self.drawn.fetch_add(0, AcqRel);
         if self.available() != 0 {
-            self.update(&b);
+            self.slow.store(!b.is_empty(), Release);
             return true;
         }
         let id = Arc::downgrade(owner);
-        if !b
-            .waiting
-            .iter()
-            .any(|w| w.owner.ptr_eq(&id) && w.ready.load(Acquire))
-        {
-            b.waiting.push(Waiter {
+        if !Waiter::subscribed(&mut b, &id) {
+            b.push(Waiter {
                 owner: id,
                 ready: Arc::new(AtomicBool::new(true)),
             });
@@ -155,66 +161,45 @@ impl Memory {
         self.peak.fetch_max(before + bytes, Relaxed);
     }
 
-    /// Ordinary credit is independent of head ownership. Only a refusal
-    /// needs to register a waiter or claim the right to borrow.
+    /// The client has established that these bytes serve its head.
+    pub fn borrow(self: &Arc<Self>, bytes: usize) -> Charge {
+        self.add(bytes);
+        Charge {
+            bank: Arc::clone(self),
+            bytes,
+        }
+    }
+
     pub fn take(
         self: &Arc<Self>,
         bytes: usize,
         head: bool,
         owner: &Arc<Wake>,
     ) -> Result<Charge, Waiter> {
+        if head {
+            return Ok(self.borrow(bytes));
+        }
         let mut credit = self.empty();
         if credit.extend(bytes) {
             return Ok(credit);
         }
-        let mut b = self.book.lock().unwrap();
+        let mut b = self.waiting.lock().unwrap();
         self.slow.store(true, Release);
         // Pair with the subtract on return. Either the return sees slow
         // and waits for registration, or this recheck sees the refund.
         self.drawn.fetch_add(0, AcqRel);
         if credit.extend(bytes) {
-            self.update(&b);
+            self.slow.store(!b.is_empty(), Release);
             return Ok(credit);
         }
         let id = Arc::downgrade(owner);
-        if !head
-            || b.borrower
-                .as_ref()
-                .is_some_and(|w| w.strong_count() != 0 && !w.ptr_eq(&id))
-        {
-            let ready = Arc::new(AtomicBool::new(false));
-            b.waiting.push(Waiter {
-                owner: Weak::clone(&id),
-                ready: Arc::clone(&ready),
-            });
-            return Err(Waiter { owner: id, ready });
-        }
-        b.borrower = Some(id);
-        self.add(bytes);
-        credit.bytes = bytes;
-        Ok(credit)
-    }
-
-    fn update(&self, b: &Book) {
-        self.slow
-            .store(b.borrower.is_some() || !b.waiting.is_empty(), Release);
-    }
-
-    pub fn handoff(&self, owner: &Arc<Wake>) {
-        if !self.slow.load(Acquire) {
-            return;
-        }
-        let mut b = self.book.lock().unwrap();
-        if b.borrower
-            .as_ref()
-            .is_some_and(|w| w.ptr_eq(&Arc::downgrade(owner)))
-        {
-            b.borrower = None;
-            let waiters = std::mem::take(&mut b.waiting);
-            self.update(&b);
-            drop(b);
-            wake(waiters)
-        }
+        Waiter::subscribed(&mut b, &id);
+        let ready = Arc::new(AtomicBool::new(false));
+        b.push(Waiter {
+            owner: Weak::clone(&id),
+            ready: Arc::clone(&ready),
+        });
+        Err(Waiter { owner: id, ready })
     }
 
     fn refund(&self, bytes: usize) {
@@ -222,17 +207,12 @@ impl Memory {
         if !self.slow.load(Acquire) {
             return;
         }
-        let mut b = self.book.lock().unwrap();
-        let total = self.total.load(Acquire);
-        if left <= total && self.drawn() <= total {
-            b.borrower = None
-        } else if left > total && b.borrower.as_ref().is_some_and(|w| w.strong_count() != 0) {
-            // Only this borrower can make progress. Preserve registrations
-            // until repayment or handoff.
+        let mut b = self.waiting.lock().unwrap();
+        if left >= self.capacity() {
             return;
         }
-        let waiters = std::mem::take(&mut b.waiting);
-        self.update(&b);
+        let waiters = std::mem::take(&mut *b);
+        self.slow.store(false, Release);
         drop(b);
         wake(waiters)
     }
@@ -328,4 +308,25 @@ fn a_live_pool_observes_smaller_and_larger_limits() {
     assert_eq!(bank.available(), 4);
     drop(charge);
     assert_eq!(bank.available(), 12);
+}
+
+#[cfg(all(test, not(loom)))]
+#[test]
+fn retries_in_debt_keep_the_unpublished_wake_separate() {
+    let bank = Memory::new(1);
+    let loan = bank.borrow(2);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hit = calls.clone();
+    let owner: Arc<Wake> = Arc::new(move || {
+        hit.fetch_add(1, Relaxed);
+    });
+    let pending = bank.take(1, false, &owner).err().unwrap();
+    for _ in 0..100 {
+        bank.take(1, false, &owner).err().unwrap().park();
+    }
+    assert!(!bank.available_or_wait(&owner));
+    drop(loan);
+    assert_eq!(calls.load(Relaxed), 1);
+    pending.park();
+    assert_eq!(calls.load(Relaxed), 2);
 }

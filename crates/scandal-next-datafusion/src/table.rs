@@ -9,14 +9,13 @@ use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{ColumnStatistics, Result};
 use datafusion::common::{ScalarValue, plan_datafusion_err};
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt, stream};
 use scandal_datafusion::expr::is_infallible;
-use scandal_datafusion::{
-    PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr,
-};
+use scandal_datafusion::{TranslatedFilter, default_scandal_session, translate_logical_expr};
 use scandal_next::plan::{Directory, Plan};
 use scandal_next::scan::Memory;
 use scandal_next::values::Store;
@@ -32,10 +31,11 @@ use crate::to_df;
 
 /// A table over Parquet or Vortex files of one type.
 #[derive(Clone)]
-pub struct NextTable(pub(crate) Arc<Inner>, bool);
+pub struct NextTable(pub(crate) Arc<Inner>, bool, pub(super) Option<SchemaRef>);
 
 pub(crate) struct Inner {
-    pub iceberg: Option<Arc<scandal_next_iceberg::open::Table>>,
+    pub positions: tokio::sync::OnceCell<NextTable>,
+    pub iceberg: Option<(Arc<scandal_next_iceberg::open::Table>, Arc<RuntimeEnv>)>,
     pub files: Arc<Files>,
     pub plan: Arc<Plan>,
     pub schema: SchemaRef,
@@ -252,7 +252,7 @@ impl NextTable {
         files: Arc<Files>,
         plan: Arc<Plan>,
         session: VortexSession,
-        iceberg: Option<Arc<scandal_next_iceberg::open::Table>>,
+        iceberg: Option<(Arc<scandal_next_iceberg::open::Table>, Arc<RuntimeEnv>)>,
     ) -> Result<Self> {
         let schema = Arc::new(
             session
@@ -266,6 +266,7 @@ impl NextTable {
         Ok(Self(
             Arc::new(Inner {
                 iceberg,
+                positions: Default::default(),
                 files,
                 plan,
                 schema,
@@ -273,6 +274,7 @@ impl NextTable {
                 columns,
             }),
             true,
+            None,
         ))
     }
 
@@ -284,6 +286,22 @@ impl NextTable {
 
     pub(crate) fn projection_pushdown(&self) -> bool {
         self.1
+    }
+
+    /// Register this pinned directory with a named physical address column.
+    pub async fn with_position(mut self, name: &str) -> Result<Self> {
+        self = self.position_source().await?;
+        let schema = &self.0.schema;
+        if name.is_empty() || schema.index_of(name).is_ok() || self.2.is_some() {
+            return datafusion::common::plan_err!("invalid position column {name}");
+        }
+        let mut fields = schema.fields().to_vec();
+        fields.push(Arc::new(Field::new(name, DataType::UInt64, false)));
+        self.2 = Some(Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            schema.metadata().clone(),
+        )));
+        Ok(self)
     }
 
     pub fn files(&self) -> &Files {
@@ -309,7 +327,7 @@ impl NextTable {
 #[async_trait]
 impl TableProvider for NextTable {
     fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.0.schema)
+        self.2.clone().unwrap_or_else(|| Arc::clone(&self.0.schema))
     }
     fn table_type(&self) -> TableType {
         TableType::Base
@@ -323,6 +341,15 @@ impl TableProvider for NextTable {
         // A filter that can fail may rely on those before it, so all of them have to be here in full.
         let mut guarded = true;
         Ok(filters.iter().map(|filter| {
+            if let Some(schema) = &self.2 {
+                if crate::exec::position::restriction(schema, filter).is_some() {
+                    return TableProviderFilterPushDown::Exact;
+                }
+                if filter.column_refs().iter().any(|c| c.name == *schema.field(self.0.schema.fields().len()).name()) {
+                    guarded = false;
+                    return TableProviderFilterPushDown::Unsupported;
+                }
+            }
             let translated = self.translate(filter);
             let safe = guarded || matches!(&translated, TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p) if is_infallible(p.expr()));
             let support = match translated {
@@ -343,28 +370,45 @@ impl TableProvider for NextTable {
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         self.0.files.validate(None).await.map_err(to_df)?;
-        let translated: Vec<_> = filters
-            .iter()
-            .map(|filter| self.translate(filter))
-            .collect();
-        // Rows that DataFusion still has to reject must not count.
-        let limit = limit.filter(|_| translated.iter().all(TranslatedFilter::is_exact));
-        let filters: Vec<PushedPredicate> = translated
-            .into_iter()
-            .filter_map(TranslatedFilter::into_predicate)
-            .collect();
+        let mut rows: Option<scandal::kernel::RowSet> = None;
+        let mut predicates = Vec::new();
+        let mut limit = limit;
+        for filter in filters {
+            if let Some(ids) = self
+                .2
+                .as_ref()
+                .and_then(|s| crate::exec::position::restriction(s, filter))
+            {
+                rows = Some(match rows {
+                    None => ids,
+                    Some(old) => old.intersect(&ids),
+                });
+                continue;
+            }
+            let translated = self.translate(filter);
+            // Rows that DataFusion still has to reject must not count.
+            if !translated.is_exact() {
+                limit = None;
+            }
+            predicates.extend(translated.into_predicate());
+        }
         let projection = projection.map_or_else(
-            || (0..self.0.schema.fields().len()).collect(),
+            || (0..self.schema().fields().len()).collect(),
             <[usize]>::to_vec,
         );
-        let partitions = state.config().target_partitions();
         let table = match &self.0.iceberg {
-            Some(t) => self.directory(state, t, &filters).await?,
+            Some((t, _)) => self.directory(state, t, &predicates).await?,
             _ => self.clone(),
         };
-        Ok(Arc::new(NextExec::try_new(
-            table, projection, filters, limit, partitions,
-        )?))
+        let mut scan = NextExec::try_new(
+            table,
+            projection,
+            predicates,
+            limit,
+            state.config().target_partitions(),
+        )?;
+        scan.addresses = rows;
+        Ok(Arc::new(scan))
     }
 }
 

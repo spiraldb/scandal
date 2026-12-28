@@ -1,13 +1,49 @@
 //! A bind and its executions share pins. Only readers own open files.
 use once_cell::race::OnceBox;
 use rustc_hash::FxHashMap;
+use scandal::io::ObjectRevision;
+use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::plan::{Object, Span};
 use crate::scan::Read;
+
+/// Name a physical table for both cached objects and saved positions.
+/// Paths cannot contain NUL. Lengths keep argument boundaries unambiguous.
+pub fn object_name(path: &[u8], args: &[String]) -> Vec<u8> {
+    let mut name = path.to_vec();
+    for arg in args {
+        name.push(0);
+        name.extend_from_slice(&(arg.len() as u64).to_le_bytes());
+        name.extend_from_slice(arg.as_bytes());
+    }
+    name
+}
+
+/// Both filesystem clocks must have passed the coarse timestamp tick.
+/// The host supplies the observation time, including when checking saved rows.
+pub fn local_revision(len: u64, modified: SystemTime, id: [u64; 4], now: SystemTime) -> Vec<u8> {
+    let changed = u32::try_from(id[3])
+        .ok()
+        .and_then(|ns| UNIX_EPOCH.checked_add(Duration::new(id[2], ns)));
+    let mature = |t| now.duration_since(t).is_ok_and(|age| age.as_secs() >= 1);
+    if cfg!(unix) && mature(modified) && changed.is_some_and(mature) {
+        format!("local:{len}:{modified:?}:{id:?}").into_bytes()
+    } else {
+        vec![]
+    }
+}
+
+pub fn object_revision(len: u64, revision: &ObjectRevision) -> Vec<u8> {
+    revision
+        .validators()
+        .map(|v| format!("object:{:?}", (len, v.etag(), v.version())).into_bytes())
+        .unwrap_or_default()
+}
 
 pub type Pins = Arc<[std::sync::OnceLock<Arc<Object>>]>;
 
@@ -60,6 +96,28 @@ impl<L, V: Eq> Files<L, V> {
                 revision,
             })
         });
+    }
+
+    /// A persistent position table needs the ordered directory, not just
+    /// its first file. Empty validators only identify a single live binding.
+    pub fn position_revision(&self, revision: impl Fn(&V) -> Vec<u8>) -> VortexResult<String> {
+        if self.objects.is_empty() {
+            return Ok("empty".into());
+        }
+        let mut key = String::new();
+        for (i, object) in self.objects.iter().enumerate() {
+            let version = self.version(i).map(&revision).unwrap_or_default();
+            if version.is_empty() {
+                vortex_bail!("object {i} has no stable position revision")
+            }
+            for part in [object.name.as_slice(), version.as_slice()] {
+                for byte in part {
+                    write!(key, "{byte:02x}").expect("writing into a String");
+                }
+                key.push('.');
+            }
+        }
+        Ok(key)
     }
 
     pub fn span(&self, read: &Read) -> VortexResult<Span> {
@@ -198,6 +256,14 @@ impl<H: FileOps> Reader<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argument_boundaries_distinguish_table_objects() {
+        assert_ne!(
+            object_name(b"a.db", &["a".into(), "bc".into()]),
+            object_name(b"a.db", &["ab".into(), "c".into()])
+        );
+    }
 
     #[test]
     fn repeated_locations_keep_distinct_rows_but_share_the_bind_version() {

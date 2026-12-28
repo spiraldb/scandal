@@ -448,7 +448,7 @@ pub(crate) struct SharedLocalFsFile(FsFile);
 /// The cache, footer recipe and reads all use this same observation.
 /// The version survives eviction of a scan handle.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Snapshot(FooterVersion, Option<(i64, i64)>);
+pub(crate) struct Snapshot(FooterVersion, Option<(std::time::SystemTime, u64, u64)>);
 
 impl Snapshot {
     pub(crate) fn open(context: &ClientContextPtr, path: &str) -> VortexResult<(FsFile, Self)> {
@@ -508,7 +508,11 @@ impl Snapshot {
         };
         Ok(Self(
             FooterVersion::Local(version),
-            Some((meta.ctime(), meta.ctime_nsec())),
+            Some((
+                meta.modified()?,
+                meta.ctime() as u64,
+                meta.ctime_nsec() as u64,
+            )),
         ))
     }
 
@@ -519,31 +523,30 @@ impl Snapshot {
         }
     }
 
-    pub(crate) fn revision(&self, connection: u64) -> Vec<u8> {
+    pub(crate) fn position_revision(&self) -> Vec<u8> {
         match (&self.0, self.1) {
-            (FooterVersion::Local(id), Some((sec, ns)))
-                if cacheable_local_version(*id).is_some()
-                    && std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .is_ok_and(|age| {
-                            age.as_nanos() as i128
-                                >= (i128::from(sec) + 1) * 1_000_000_000 + i128::from(ns)
-                        }) =>
-            {
-                format!(
-                    "local:{connection}:{:?}",
-                    (id.len, id.dev, id.ino, id.mtime_us, sec, ns)
+            (FooterVersion::Local(id), Some((modified, sec, ns))) => {
+                scandal_next::files::local_revision(
+                    id.len,
+                    modified,
+                    [id.dev, id.ino, sec, ns],
+                    std::time::SystemTime::now(),
                 )
-                .into_bytes()
             }
-            (FooterVersion::Remote(version, len), _) => version
-                .validators()
-                .map(|v| {
-                    format!("remote:{connection}:{:?}", (len, v.etag(), v.version())).into_bytes()
-                })
-                .unwrap_or_default(),
+            (FooterVersion::Remote(version, len), _) => {
+                scandal_next::files::object_revision(*len, version)
+            }
             _ => vec![],
         }
+    }
+
+    pub(crate) fn revision(&self, connection: u64) -> Vec<u8> {
+        // Cache entries belong to the connection. Saved positions do not.
+        let mut key = self.position_revision();
+        if !key.is_empty() {
+            key.extend_from_slice(&connection.to_le_bytes());
+        }
+        key
     }
 
     pub(crate) fn local(&self) -> bool {
