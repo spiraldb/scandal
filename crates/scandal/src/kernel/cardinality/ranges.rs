@@ -254,7 +254,12 @@ impl Values {
             Self::Typical { negated, .. } => return fallback(*negated),
             Self::Ranges(spans) => spans,
         };
-        let Some((lo, hi)) = facts.bounds.or(facts.sampled_range) else {
+        // A sparse sample does not give a frequency for individual keys.
+        // Equality and IN use counted_keys when the population is credible.
+        let sample = facts
+            .sampled_range
+            .filter(|_| spans.iter().any(|r| r.end != r.start + i256::ONE));
+        let Some((lo, hi)) = facts.bounds.or(sample) else {
             let all = universe();
             return fallback(
                 spans.first().is_some_and(|r| r.start == all.start)
