@@ -25,14 +25,9 @@ mod values;
 use vortex_error::{VortexError, vortex_err};
 
 pub use file::{open, open_tail};
-use scandal_next::format::{Format, register};
+use scandal_next::format::Format;
 
-register! {
-    Format {
-        dense: true,
-        ..Format::new("lance", &["lance"], |tail, session, _| open_tail(tail, session))
-    }
-}
+pub const FORMAT: Format = Format::new("lance", &["lance"], open_tail).dense();
 
 fn external(error: impl std::fmt::Display) -> VortexError {
     vortex_err!("Lance: {error}")

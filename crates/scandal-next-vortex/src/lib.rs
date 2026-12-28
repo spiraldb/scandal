@@ -14,12 +14,8 @@ pub use file::{open, open_tail};
 /// Where the writer puts buffers. One that lies elsewhere in memory is copied when it is decoded.
 pub const ALIGNMENT: vortex_buffer::Alignment = vortex_buffer::Alignment::new(64);
 
-use scandal_next::format::{Format, register};
+use scandal_next::format::Format;
 
-register! {
-    Format {
-        dense: true,
-        alignment: ALIGNMENT,
-        ..Format::new("vortex", &["vortex"], |tail, session, _| open_tail(tail, session))
-    }
-}
+pub const FORMAT: Format = Format::new("vortex", &["vortex"], open_tail)
+    .dense()
+    .aligned(ALIGNMENT);

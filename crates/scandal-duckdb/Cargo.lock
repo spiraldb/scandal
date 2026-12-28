@@ -5335,7 +5335,6 @@ dependencies = [
  "bytes",
  "crossbeam-queue",
  "futures",
- "inventory",
  "once_cell",
  "parking_lot",
  "rustc-hash",

@@ -12,9 +12,8 @@ use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
 use scandal::plan::FieldOrdinal;
 pub use scandal_iceberg::metadata;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
-use scandal_next::format::Format;
+use scandal_next::format::Formats;
 use scandal_next::plan::{Cell, Directory, Evidence, Object, Plan, Span};
-use scandal_next_parquet as _;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
@@ -26,6 +25,22 @@ pub fn plan(
     object: impl Fn(&str) -> VortexResult<u32>,
     session: &VortexSession,
 ) -> VortexResult<Arc<Plan>> {
+    plan_with_formats(
+        selected,
+        manifests,
+        object,
+        session,
+        &Formats::new([scandal_next_parquet::FORMAT])?,
+    )
+}
+
+pub fn plan_with_formats(
+    selected: SelectedSnapshot,
+    manifests: Vec<DecodedManifest>,
+    object: impl Fn(&str) -> VortexResult<u32>,
+    session: &VortexSession,
+    formats: &Formats,
+) -> VortexResult<Arc<Plan>> {
     plan_at(
         selected,
         manifests,
@@ -33,6 +48,7 @@ pub fn plan(
         |p| Ok(p.to_owned()),
         session,
         Default::default(),
+        formats,
     )
 }
 
@@ -43,6 +59,7 @@ fn plan_at(
     resolve: impl Fn(&str) -> VortexResult<String>,
     session: &VortexSession,
     link: scandal_next::scan::LinkEstimate,
+    formats: &Formats,
 ) -> VortexResult<Arc<Plan>> {
     let (snapshot, positions) = ResolvedSnapshot::resolve_with_positions(selected, manifests)?;
     // The files of the snapshot, by the numbers their spans use: a device reads them by name. A
@@ -87,7 +104,8 @@ fn plan_at(
         shared.push(cell.index);
     }
     for (data, positions) in snapshot.files.iter().zip(inputs) {
-        let format = Format::data(&data.file_format)
+        let format = formats
+            .named(&data.file_format)
             .map_err(|e| e.with_context(format!("Iceberg data file {}", data.path)))?;
         vortex_ensure!(
             data.row_count <= Directory::STRIDE,
@@ -139,7 +157,7 @@ fn plan_at(
         let mapping = Arc::clone(&mapping);
         let bind_session = plan_session.clone();
         let tail = Span::first(object, size, count, link);
-        let footer = Cell::read((format.open)(tail, &footer_session, ""), move |file| {
+        let footer = Cell::read(format.open(tail, &footer_session), move |file| {
             vortex_ensure!(
                 file.rows() == rows,
                 "manifest and footer disagree on row count"

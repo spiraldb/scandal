@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use scandal_iceberg::IcebergLocations;
 use scandal_next::condition::{Conditions, Zone};
+use scandal_next::format::Formats;
 use scandal_next::plan::{Cell, Plan, Span, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
@@ -174,7 +175,13 @@ impl Table {
         filter: Option<&BoundExpression>,
         session: &VortexSession,
     ) -> VortexResult<Cell<Listing>> {
-        self.manifests_with_link(size, filter, session, Default::default())
+        self.manifests_with_link(
+            size,
+            filter,
+            session,
+            Default::default(),
+            Formats::new([scandal_next_parquet::FORMAT])?,
+        )
     }
 
     pub fn manifests_with_link(
@@ -183,6 +190,7 @@ impl Table {
         filter: Option<&BoundExpression>,
         session: &VortexSession,
         link: scandal_next::scan::LinkEstimate,
+        formats: Formats,
     ) -> VortexResult<Cell<Listing>> {
         let snapshot = self
             .selected
@@ -209,6 +217,7 @@ impl Table {
                 .collect::<VortexResult<Vec<_>>>()?;
             let session = session.clone();
             let base = base.clone();
+            let formats = formats.clone();
             let directory = Cell::read(requests, move |inputs| {
                 let decoded = manifests
                     .iter()
@@ -227,6 +236,7 @@ impl Table {
                     |path| resolve(&base, path),
                     &session,
                     link,
+                    &formats,
                 )?;
                 Ok(Step::Ready(plan, 0))
             });

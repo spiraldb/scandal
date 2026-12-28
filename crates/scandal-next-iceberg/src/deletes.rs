@@ -12,7 +12,6 @@ use scandal::plan::FieldOrdinal;
 use scandal_iceberg::PuffinDv;
 use scandal_iceberg::metadata::DataFile;
 use scandal_next::condition::{Zone, ZoneTable};
-use scandal_next::format::Format;
 use scandal_next::plan::{Cell, ColumnPlan, Evidence, Need, Plan, Shape, Span, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
@@ -175,7 +174,7 @@ pub fn positions(
     count: u64,
     session: &VortexSession,
 ) -> VortexResult<Positions> {
-    let file = (Format::data("parquet")?.open)(Span::trailer(object, size), session, "");
+    let file = scandal_next_parquet::FORMAT.open(Span::trailer(object, size), session);
     let session = session.clone();
     let columns = Cell::read(file.clone(), move |plan| {
         vortex_ensure!(plan.rows() == count, "position delete count mismatch");

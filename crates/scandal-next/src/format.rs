@@ -1,33 +1,25 @@
-//! File readers linked into this binary. Registration has no I/O or mutable session state.
+//! File readers selected by a host. A table uses the same list as its host.
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use vortex_buffer::Alignment;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::plan::{Cell, Plan, Span};
+use crate::plan::{Cell, Plan, Span, Step};
 
-pub use inventory::submit as register;
+type Open = fn(Span, &VortexSession) -> Cell<Arc<Plan>>;
 
-type Sidecars = (fn(&str) -> Vec<String>, fn(&str, u64) -> VortexResult<()>);
-type Open = fn(Span, &VortexSession, &str) -> Cell<Arc<Plan>>;
-
-/// One file reader. The engine supplies the initial suffix. The last argument
-/// names a table inside a database file and is empty for ordinary files.
-#[derive(Debug)]
+/// One single-table file reader. The engine supplies the initial suffix.
+#[derive(Clone, Copy, Debug)]
 pub struct Format {
     pub name: &'static str,
     pub extensions: &'static [&'static str],
     pub alignment: Alignment,
-    pub open: Open,
-    /// Every physical position names a visible row before any table deletes.
     pub dense: bool,
-    /// Database files need a table name and may require absent or empty sidecars.
-    pub database: Option<Sidecars>,
+    open: Open,
 }
-
-inventory::collect!(Format);
 
 impl Format {
     pub const fn new(name: &'static str, extensions: &'static [&'static str], open: Open) -> Self {
@@ -35,52 +27,91 @@ impl Format {
             name,
             extensions,
             alignment: Alignment::none(),
-            open,
             dense: false,
-            database: None,
+            open,
         }
     }
 
-    pub fn all() -> impl Iterator<Item = &'static Self> {
-        inventory::iter::<Self>.into_iter()
+    #[must_use]
+    pub const fn aligned(mut self, alignment: Alignment) -> Self {
+        self.alignment = alignment;
+        self
     }
 
-    /// A table may mix formats and its paths need not have extensions.
-    pub fn max_alignment() -> Alignment {
-        static ALIGNMENT: LazyLock<Alignment> = LazyLock::new(|| {
-            Format::all()
-                .map(|f| f.alignment)
-                .max()
-                .unwrap_or_else(Alignment::none)
-        });
-        *ALIGNMENT
+    /// A manifest may count every physical position without reading the file.
+    #[must_use]
+    pub const fn dense(mut self) -> Self {
+        self.dense = true;
+        self
     }
 
-    /// Ambiguous registrations never depend on linker order.
-    pub fn named(name: &str) -> VortexResult<&'static Self> {
-        let mut found = Self::all().filter(|f| f.name.eq_ignore_ascii_case(name));
-        let format = found
-            .next()
-            .ok_or_else(|| vortex_err!("unregistered file format {name}"))?;
-        vortex_ensure!(found.next().is_none(), "duplicate file format {name}");
-        Ok(format)
+    pub fn open(self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
+        let file = (self.open)(tail, session);
+        if !self.dense {
+            return file;
+        }
+        let name = self.name;
+        Cell::read(file, move |plan| {
+            vortex_ensure!(
+                plan.is_dense(),
+                "{name} promised dense rows but opened a sparse file"
+            );
+            Ok(Step::Ready(Arc::clone(plan.as_ref()), 0))
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Formats {
+    readers: Arc<[Format]>,
+    alignment: Alignment,
+}
+
+impl Formats {
+    pub fn new(formats: impl IntoIterator<Item = Format>) -> VortexResult<Self> {
+        let formats: Arc<[Format]> = formats.into_iter().collect();
+        let mut alignment = Alignment::none();
+        let mut names = BTreeSet::new();
+        let mut extensions = BTreeSet::new();
+        for format in &*formats {
+            alignment = alignment.max(format.alignment);
+            let name = format.name;
+            vortex_ensure!(
+                !name.is_empty() && names.insert(name.to_ascii_lowercase()),
+                "empty or duplicate file format {name}"
+            );
+            for &ext in format.extensions {
+                vortex_ensure!(
+                    !ext.is_empty() && extensions.insert(ext.to_ascii_lowercase()),
+                    "empty or ambiguous file extension .{ext}"
+                );
+            }
+        }
+        Ok(Self { readers: formats, alignment })
     }
 
-    pub fn of(path: &Path) -> VortexResult<Option<&'static Self>> {
-        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-            return Ok(None);
-        };
-        let mut found =
-            Self::all().filter(|f| f.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)));
-        let format = found.next();
-        vortex_ensure!(found.next().is_none(), "ambiguous file extension .{ext}");
-        Ok(format)
+    pub fn with(&self, format: Format) -> VortexResult<Self> {
+        Self::new(self.all().chain([format]))
     }
 
-    /// A manifest names the format, even for paths with no extension.
-    pub fn data(name: &str) -> VortexResult<&'static Self> {
-        let format = Self::named(name)?;
-        vortex_ensure!(format.database.is_none(), "{name} needs a table name");
-        Ok(format)
+    pub fn all(&self) -> impl Iterator<Item = Format> + '_ {
+        self.readers.iter().copied()
+    }
+
+    /// Manifests can name formats independently of path extensions.
+    pub fn max_alignment(&self) -> Alignment {
+        self.alignment
+    }
+
+    pub fn named(&self, name: &str) -> VortexResult<Format> {
+        self.all()
+            .find(|f| f.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| vortex_err!("unregistered file format {name}"))
+    }
+
+    pub fn of(&self, path: &Path) -> Option<Format> {
+        let ext = path.extension()?.to_str()?;
+        self.all()
+            .find(|f| f.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
     }
 }

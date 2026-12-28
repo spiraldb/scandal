@@ -13,7 +13,6 @@ counters = ["scandal-next-core/counts"]
 loom = ["dep:loom"]
 
 [dependencies]
-inventory = "0.3"
 futures.workspace = true
 once_cell = "1"
 bytes.workspace = true

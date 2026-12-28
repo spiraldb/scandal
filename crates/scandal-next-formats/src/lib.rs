@@ -1,26 +1,32 @@
-//! The readers shipped with both SQL hosts. Linking a reader brings its registration.
-pub use scandal_next::format::Format;
-use scandal_next_arrow as _;
-use scandal_next_duckdb as _;
-use scandal_next_lance as _;
-use scandal_next_parquet as _;
-use scandal_next_vortex as _;
-
+//! Readers shipped with both SQL hosts.
 use std::collections::BTreeSet;
-use vortex_error::{VortexResult, vortex_ensure};
+use std::sync::LazyLock;
 
-/// Reserve snapshot functions and their position helpers before registering
-/// anything. A duplicate must not silently replace a SQL function.
-pub fn functions() -> VortexResult<Vec<(String, &'static Format)>> {
+pub use scandal_next::format::{Format, Formats};
+pub use scandal_next_duckdb as duckdb;
+use vortex_error::{VortexExpect, VortexResult, vortex_ensure};
+
+pub fn defaults() -> Formats {
+    static DEFAULTS: LazyLock<Formats> = LazyLock::new(|| {
+        Formats::new([
+            scandal_next_arrow::FORMAT,
+            scandal_next_lance::FORMAT,
+            scandal_next_parquet::FORMAT,
+            scandal_next_vortex::FORMAT,
+        ])
+        .vortex_expect("distinct names and extensions in the shipped readers")
+    });
+    DEFAULTS.clone()
+}
+
+/// Check SQL names before installing the first function.
+pub fn functions(formats: &Formats) -> VortexResult<Vec<(String, Format)>> {
     let mut names = BTreeSet::new();
-    Format::all()
+    formats
+        .all()
         .map(|format| {
             let name = format.name.to_ascii_lowercase();
-            vortex_ensure!(
-                !name.is_empty() && !name.starts_with("take_") && !name.starts_with("revision_"),
-                "reserved format name {name}"
-            );
-            let function = if matches!(name.as_str(), "lance" | "iceberg") {
+            let function = if matches!(name.as_str(), "lance" | "iceberg" | "duckdb") {
                 format!("next_{name}_file")
             } else {
                 format!("next_{name}")

@@ -28,9 +28,9 @@ use lance_table::format::{DeletionFileType, Manifest};
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::deletion::relative_deletion_file_path;
 use scandal::session::new_scan_session;
+use scandal_next::format::Formats;
 use scandal_next::plan::Plan;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
-use scandal_next_arrow as _;
 use scandal_next_lance_table::Table;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
@@ -56,6 +56,14 @@ fn object(root: &Path, path: &str) -> scandal_next::plan::Object {
     }
 }
 
+fn formats() -> vortex_error::VortexResult<Formats> {
+    Formats::new([
+        scandal_next_lance::FORMAT,
+        scandal_next_arrow::FORMAT,
+        scandal_next_tablet::FORMAT,
+    ])
+}
+
 fn listing(
     root: &Path,
     manifest: &Manifest,
@@ -71,7 +79,7 @@ fn listing(
             paths.push(path);
         }
     }
-    let table = Table::with_link(
+    let table = Table::with_formats(
         manifest,
         root.to_str().unwrap(),
         move |path| {
@@ -82,6 +90,7 @@ fn listing(
         },
         session,
         LinkEstimate::OBJECT_STORE,
+        formats()?,
     )?;
     Ok((table, paths))
 }
@@ -585,8 +594,11 @@ async fn fragment_deletes_reach_sibling_files_and_counts() -> Result<()> {
     file.fields = [manifest.schema.fields[0].id].into();
     file.column_indices = [0].into();
     fs::write(root.join("data").join(&file.path), bytes)?;
-    let snapshot =
-        scandal_next_lance_table::open::Snapshot::new("test/_versions/1.manifest", &manifest)?;
+    let snapshot = scandal_next_lance_table::open::Snapshot::new(
+        "test/_versions/1.manifest",
+        &manifest,
+        formats()?,
+    )?;
     assert_eq!(snapshot.rows, None);
     // Lance deletes the even keys. Tablet deletes 4 and 5 in the second group.
     let [key, derived] = [manifest.schema.fields[0].id, manifest.schema.fields[2].id];

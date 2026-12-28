@@ -60,7 +60,11 @@ fn avro(schema: &str, rows: Vec<Value>) -> Vec<u8> {
     writer.into_inner().unwrap()
 }
 
-fn parquet(columns: Vec<(&str, Option<i32>, ArrayRef)>, group: usize, delta: bool) -> Vec<u8> {
+pub(crate) fn parquet(
+    columns: Vec<(&str, Option<i32>, ArrayRef)>,
+    group: usize,
+    delta: bool,
+) -> Vec<u8> {
     let mut fields = vec![];
     let mut arrays = vec![];
     for (name, id, array) in columns {
@@ -219,11 +223,18 @@ impl Table {
             .rev()
             .map(|(m, bytes)| m.decode(&bytes))
             .collect::<VortexResult<_>>()?;
-        scandal_next_iceberg::plan(
+        scandal_next_iceberg::plan_with_formats(
             selected,
             manifests,
             |path| Ok(path.parse().unwrap()),
             session,
+            &scandal_next::format::Formats::new([
+                scandal_next_parquet::FORMAT,
+                scandal_next_vortex::FORMAT,
+                scandal_next_arrow::FORMAT,
+                scandal_next_lance::FORMAT,
+                scandal_next_tablet::FORMAT,
+            ])?,
         )
     }
 }
