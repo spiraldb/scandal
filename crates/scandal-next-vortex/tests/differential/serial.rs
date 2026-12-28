@@ -111,7 +111,7 @@ fn shredded_lists() {
     assert!(same_rows(&concat(got, &want, &session), &want));
 }
 
-fn shredded(batch: &RecordBatch, session: &VortexSession) -> Bytes {
+pub(super) fn shredded(batch: &RecordBatch, session: &VortexSession) -> Bytes {
     let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
     let a = session
         .arrow()

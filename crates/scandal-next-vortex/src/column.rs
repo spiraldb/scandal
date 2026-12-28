@@ -51,26 +51,6 @@ impl Column {
             };
             return Ok(plan.with_evidence(Evidence::zones(zones)));
         }
-        if layout.is::<Dict>() || layout.is::<List>() {
-            let part = |slot| {
-                let node = child(layout, slot)?;
-                Self::new(&self.file, &node).plan(&node).map(Arc::new)
-            };
-            if layout.is::<Dict>() {
-                return Plan::dict(part(1)?, part(0)?);
-            }
-            let list = Plan::list(
-                self.dtype.as_nonnullable(),
-                part(OFFSETS_CHILD_INDEX)?,
-                part(ELEMENTS_CHILD_INDEX)?,
-                None,
-            )?;
-            return if self.dtype.is_nullable() {
-                Plan::nullable(Arc::new(list), part(VALIDITY_CHILD_INDEX)?)
-            } else {
-                Ok(list)
-            };
-        }
         if layout.is::<Struct>() {
             return Self::structure(&self.file, layout);
         }
@@ -82,6 +62,33 @@ impl Column {
         }
         if layout.is::<LegacyStats>() || layout.is::<Indexed>() {
             return self.plan(&child(layout, 0)?);
+        }
+        // The view layout has independent starts and lengths, unlike
+        // vortex.list's shared boundaries. It is supplied by a layout plugin.
+        let views = layout.encoding_id().as_str() == "vortex.listview";
+        if layout.is::<Dict>() || layout.is::<List>() || views {
+            let part = |slot| {
+                let node = child(layout, slot)?;
+                Self::new(&self.file, &node).plan(&node).map(Arc::new)
+            };
+            if layout.is::<Dict>() {
+                return Plan::dict(part(1)?, part(0)?);
+            }
+            let list = Plan::list(
+                self.dtype.as_nonnullable(),
+                part(OFFSETS_CHILD_INDEX)?,
+                part(ELEMENTS_CHILD_INDEX)?,
+                views.then(|| part(2)).transpose()?,
+            )?;
+            if list.rows() != layout.row_count() {
+                vortex_bail!("wrong number of offsets in {}", layout.encoding_id());
+            }
+            return if self.dtype.is_nullable() {
+                let slot = if views { 3 } else { VALIDITY_CHILD_INDEX };
+                Plan::nullable(Arc::new(list), part(slot)?)
+            } else {
+                Ok(list)
+            };
         }
         vortex_bail!("a {} layout is not supported here", layout.encoding_id())
     }

@@ -36,27 +36,39 @@ fn indexed_table_and_list_children() -> VortexResult<()> {
         ("k", Arc::new(Int32Array::from_iter_values(0..1000)) as ArrayRef),
         ("xs", Arc::new(lists) as ArrayRef),
     ]).unwrap();
-    let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
-    let a = session.arrow().from_arrow_array(Arc::new(StructArray::from(batch)), &schema)?;
     let flat = || Arc::new(Indexed(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())));
     let table = TableStrategy::new(flat(), flat()).with_list_layout();
+    let file = write_table(batch, Indexed(table), &session)?;
+    check(&file, &file, &session)
+}
+
+pub(super) fn write_table(
+    batch: RecordBatch,
+    table: impl LayoutStrategy,
+    session: &VortexSession,
+) -> VortexResult<Bytes> {
+    let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
+    let a = session.arrow().from_arrow_array(Arc::new(StructArray::from(batch)), &schema)?;
     let mut out = ByteBufferMut::empty();
     block_on(|handle| async {
         session.clone().with_handle(handle).write_options()
             .disable_editions()
-            .with_strategy(Arc::new(Indexed(table)))
+            .with_strategy(Arc::new(table))
             .write(&mut out, a.to_array_stream()).await
     })?;
-    let file = Bytes::copy_from_slice(out.freeze().as_slice());
+    Ok(Bytes::copy_from_slice(out.freeze().as_slice()))
+}
+
+pub(super) fn check(file: &Bytes, oracle: &Bytes, session: &VortexSession) -> VortexResult<()> {
     let output = pack([("xs", col("xs"))], Nullability::NonNullable);
     for n in [0, 1, 500, 999, 1000] {
         let filter = lt(col("k"), lit(n));
-        let want = existing(&file, Some(&filter), &output, &session)?;
-        let (got, _) = scan(&mut Rng(5), open, &file, Some(&filter), &[1], &session)?;
+        let want = existing(oracle, Some(&filter), &output, session)?;
+        let (got, _) = scan(&mut Rng(5), open, file, Some(&filter), &[1], session)?;
         assert_eq!(got.iter().map(|a| a.len()).sum::<usize>(), n as usize);
         if n > 0 {
-            let form = arrow(want[0].clone(), &session);
-            assert!(same_rows(&concat(got, &form, &session), &concat(want, &form, &session)));
+            let form = arrow(want[0].clone(), session);
+            assert!(same_rows(&concat(got, &form, session), &concat(want, &form, session)));
         }
     }
     Ok(())
