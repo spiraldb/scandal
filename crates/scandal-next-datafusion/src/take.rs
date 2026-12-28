@@ -1,5 +1,4 @@
 //! One caller-driven stream per client. Reads live only while the client polls.
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -7,8 +6,8 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
 use datafusion::common::Result;
 use datafusion::execution::TaskContext;
-use futures::future::{BoxFuture, FutureExt};
-use futures::stream::{FuturesUnordered, Stream, StreamExt};
+use futures::future::{BoxFuture, FutureExt, poll_fn};
+use futures::stream::{FuturesUnordered, StreamExt};
 use futures::task::AtomicWaker;
 use scandal_next::gather::{Delivery, Gather};
 use scandal_next::scan::Stats;
@@ -27,7 +26,6 @@ pub struct Take {
     gather: Arc<Gather>,
     wake: Arc<AtomicWaker>,
     reads: FuturesUnordered<BoxFuture<'static, ()>>,
-    check: Option<BoxFuture<'static, Result<Option<Delivery>>>>,
     done: bool,
     export: ArrowBatchExport,
     ctx: ExecutionCtx,
@@ -110,7 +108,6 @@ impl NextTable {
             gather,
             wake,
             reads: FuturesUnordered::new(),
-            check: None,
             done: false,
             export: ArrowBatchExport::identity(schema, &t.session),
             ctx: t.session.create_execution_ctx(),
@@ -119,8 +116,8 @@ impl NextTable {
 }
 
 impl Take {
-    pub fn announce(&self, id: u64, positions: Arc<[u64]>) -> Result<()> {
-        self.gather.announce(id, positions).map_err(to_df)
+    pub fn announce(&mut self, id: u64, positions: Arc<[u64]>) -> Result<()> {
+        self.gather.announce(id, positions).map_err(to_df).inspect_err(|_| self.stop())
     }
 
     pub fn cancel(&self, id: u64) {
@@ -140,40 +137,40 @@ impl Take {
         self.gather.max_batch_rows()
     }
 
-    /// Poll Arrow deliveries and announce or cancel through the same handle.
-    pub fn arrow(&mut self) -> ArrowTake<'_> {
-        ArrowTake(self)
+    /// Return live rows in announcement order. Announce or cancel between calls.
+    /// After end and the last delivery, validate the snapshot and return None.
+    pub async fn next_batch(&mut self) -> Result<Option<TakeBatch>> {
+        if self.done {
+            return Ok(None);
+        }
+        let result = match poll_fn(|cx| self.drive(cx)).await {
+            Ok(Some(item)) => {
+                let missing = item.missing().to_vec();
+                let options = ArrowExportOptions::default().with(CompactBuffers(false));
+                self.export.export(item.array, &options, &mut self.ctx)
+                    .map(|batch| Some(TakeBatch { id: item.id, batch, missing }))
+                    .map_err(to_df)
+            }
+            Ok(None) => self.table.0.files.validate(None).await.map(|_| None).map_err(to_df),
+            Err(e) => Err(e),
+        };
+        if !matches!(result, Ok(Some(_))) {
+            self.stop();
+        }
+        result
     }
 
     fn stop(&mut self) {
         self.done = true;
         self.gather.abort(vortex_err!("take stopped"));
         self.reads.clear();
-        self.check = None;
     }
 
     fn drive(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Delivery>>> {
         self.wake.register(cx.waker());
         loop {
-            if let Some(check) = self.check.as_mut() {
-                let result = futures::ready!(check.poll_unpin(cx));
-                self.check = None;
-                return Poll::Ready(result);
-            }
-            match self.gather.pop().map_err(to_df)? {
-                Poll::Ready(Some(item)) => return Poll::Ready(Ok(Some(item))),
-                Poll::Ready(item) => {
-                    let files = Arc::clone(&self.table.0.files);
-                    self.check = Some(
-                        async move {
-                            files.validate(None).await.map_err(to_df)?;
-                            Ok(item)
-                        }
-                        .boxed(),
-                    );
-                    continue;
-                }
-                Poll::Pending => {}
+            if let Poll::Ready(item) = self.gather.pop().map_err(to_df)? {
+                return Poll::Ready(Ok(item));
             }
             let progress = self.gather.turn().map_err(to_df)?;
             for _ in 0..self.gather.more_reads() {
@@ -197,23 +194,6 @@ impl Take {
     }
 }
 
-impl Stream for Take {
-    type Item = Result<Delivery>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.done {
-            return Poll::Ready(None);
-        }
-        let Poll::Ready(result) = self.drive(cx) else {
-            return Poll::Pending;
-        };
-        if !matches!(result, Ok(Some(_))) {
-            self.stop();
-        }
-        Poll::Ready(result.transpose())
-    }
-}
-
 impl Drop for Take {
     fn drop(&mut self) {
         if !self.done {
@@ -222,32 +202,10 @@ impl Drop for Take {
     }
 }
 
-/// An announcement ID, live rows in request order and missing input ordinals.
-pub struct ArrowTake<'a>(&'a mut Take);
-impl std::ops::Deref for ArrowTake<'_> {
-    type Target = Take;
-    fn deref(&self) -> &Self::Target {
-        self.0
-    }
-}
-impl Stream for ArrowTake<'_> {
-    type Item = Result<(u64, RecordBatch, Vec<u32>)>;
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let take = &mut *self.get_mut().0;
-        let Some(item) = futures::ready!(Pin::new(&mut *take).poll_next(cx)) else {
-            return Poll::Ready(None);
-        };
-        let result = item.and_then(|delivery| {
-            let options = ArrowExportOptions::default().with(CompactBuffers(false));
-            let batch = take
-                .export
-                .export(delivery.array.clone(), &options, &mut take.ctx)
-                .map_err(to_df)?;
-            Ok((delivery.id, batch, delivery.missing().to_vec()))
-        });
-        if result.is_err() && !take.done {
-            take.stop()
-        }
-        Poll::Ready(Some(result))
-    }
+/// One announced batch. Missing ordinals count from zero, including repeats.
+#[derive(Debug)]
+pub struct TakeBatch {
+    pub id: u64,
+    pub batch: RecordBatch,
+    pub missing: Vec<u32>,
 }

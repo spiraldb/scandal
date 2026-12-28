@@ -200,7 +200,7 @@ impl Gather {
                 workers: config.workers.max(1),
                 expansion: 0.into(),
                 notify,
-                batch_rows: config.batch_rows.max(1),
+                batch_rows: config.batch_rows.clamp(1, u32::MAX as usize),
                 order: Default::default(),
                 ready: Default::default(),
                 parked: Default::default(),
@@ -229,7 +229,7 @@ impl Gather {
 
     fn enqueue(&self, id: u64, positions: Arc<[u64]>) -> VortexResult<()> {
         vortex_ensure!(
-            positions.len() <= self.batch_rows.min(u32::MAX as usize),
+            positions.len() <= self.batch_rows,
             "batch too large"
         );
         let batch = Arc::new(Batch::new(id, positions, self));

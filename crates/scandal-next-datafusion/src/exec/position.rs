@@ -164,7 +164,7 @@ impl PositionExec {
                 };
                 let Some(batch) = input.try_next().await? else {
                     take.end();
-                    take.try_next().await?;
+                    take.next_batch().await?;
                     return Ok(None);
                 };
                 let ids = batch
@@ -173,9 +173,8 @@ impl PositionExec {
                     .downcast_ref::<UInt64Array>()
                     .ok_or_else(|| plan_datafusion_err!("expected UInt64 positions"))?;
                 take.announce(0, ids.iter().map(|i| i.unwrap_or(u64::MAX)).collect())?;
-                let (_, payload, missing) = take
-                    .arrow()
-                    .try_next()
+                let crate::TakeBatch { batch: payload, missing, .. } = take
+                    .next_batch()
                     .await?
                     .ok_or_else(|| plan_datafusion_err!("missing delivery"))?;
                 let mut absent = missing.into_iter().peekable();

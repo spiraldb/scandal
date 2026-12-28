@@ -4,10 +4,9 @@ use std::sync::Arc;
 use arrow_array::{Int64Array, RecordBatch};
 use datafusion::common::Result;
 use datafusion::execution::TaskContext;
-use futures::TryStreamExt;
 use parquet::arrow::ArrowWriter;
 use scandal_next::plan::Directory;
-use scandal_next_datafusion::NextTable;
+use scandal_next_datafusion::{NextTable, TakeBatch};
 
 #[tokio::test]
 async fn independent_epochs() -> Result<()> {
@@ -38,9 +37,8 @@ async fn independent_epochs() -> Result<()> {
             ]),
         )?;
         take.cancel(1);
-        take.announce(3, Arc::from([4, 4]))?;
-        take.end();
-        let (id, rows, missing) = take.arrow().try_next().await?.unwrap();
+        take.announce(7, Arc::from([2]))?;
+        let TakeBatch {id, batch: rows, missing} = take.next_batch().await?.unwrap();
         assert_eq!(id, 2);
         assert_eq!(missing, [1, 3]);
         assert_eq!(
@@ -51,15 +49,18 @@ async fn independent_epochs() -> Result<()> {
                 (i != 4).then_some(i as i64)
             ])
         );
+        take.cancel(7);
+        take.announce(3, Arc::from([4, 4]))?;
+        take.end();
         if i != 0 {
-            let (id, nulls, missing) = take.arrow().try_next().await?.unwrap();
+            let TakeBatch {id, batch: nulls, missing} = take.next_batch().await?.unwrap();
             assert_eq!(id, 3);
             assert!(missing.is_empty());
             assert_eq!(
                 nulls.column(0).as_ref(),
                 &Int64Array::from(vec![None, None])
             );
-            assert!(take.try_next().await?.is_none());
+            assert!(take.next_batch().await?.is_none());
         }
         Ok::<_, datafusion::common::DataFusionError>(())
     };
@@ -73,16 +74,16 @@ async fn independent_epochs() -> Result<()> {
     );
     let mut paused = table.take(vec![0], &task).await?;
     paused.announce(0, Arc::from([7; 64]))?;
-    assert!(futures::poll!(paused.try_next()).is_pending());
+    assert!(futures::poll!(std::pin::pin!(paused.next_batch())).is_pending());
     let mut next = table.take(vec![0], &task).await?;
     next.announce(0, Arc::from([8; 64]))?;
-    let out = tokio::time::timeout(std::time::Duration::from_secs(5), next.try_next())
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), next.next_batch())
         .await
         .unwrap()?
         .unwrap();
-    assert_eq!(out.array.len(), 64);
+    assert_eq!(out.batch.num_rows(), 64);
     drop(out);
-    assert_eq!(paused.try_next().await?.unwrap().array.len(), 64);
+    assert_eq!(paused.next_batch().await?.unwrap().batch.num_rows(), 64);
     Ok(())
 }
 
@@ -109,7 +110,7 @@ async fn sql_positions() -> Result<()> {
         .await?;
     let mut client = table.take(vec![1, 0], &ctx.task_ctx()).await?;
     client.announce(0, Arc::from([1, 99, 1]))?;
-    let (_, batch, missing) = client.arrow().try_next().await?.unwrap();
+    let TakeBatch {batch, missing, ..} = client.next_batch().await?.unwrap();
     assert_eq!(missing, [1]);
     assert_eq!(
         batch.column(0).as_ref(),
@@ -187,9 +188,9 @@ async fn sql_positions() -> Result<()> {
     std::fs::write(&replacement, b"replaced")?;
     std::fs::rename(replacement, &paths[1])?;
     client.end();
-    assert!(client.try_next().await?.is_some());
-    assert!(client.try_next().await.is_err());
-    assert!(client.try_next().await?.is_none());
+    assert!(client.next_batch().await?.is_some());
+    assert!(client.next_batch().await.is_err());
+    assert!(client.next_batch().await?.is_none());
     assert!(
         ctx.sql("select * from t where p=1")
             .await?
@@ -238,7 +239,7 @@ async fn iceberg_keeps_physical_lanes() -> Result<()> {
     let mut take = table.take(vec![0], &ctx.task_ctx()).await?;
     take.announce(1, Arc::from([live, live - 1, live, u64::MAX]))?;
     take.end();
-    let (_, batch, missing) = take.arrow().try_next().await?.unwrap();
+    let TakeBatch {batch, missing, ..} = take.next_batch().await?.unwrap();
     assert_eq!(missing, [1, 3]);
     assert_eq!(batch.column(0).as_ref(), &Int64Array::from(vec![14, 14]));
     Ok(())

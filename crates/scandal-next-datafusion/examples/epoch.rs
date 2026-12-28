@@ -2,7 +2,6 @@
 use std::sync::Arc;
 
 use datafusion::execution::TaskContext;
-use futures::TryStreamExt;
 use scandal_next_datafusion::NextTable;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -17,20 +16,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (0..args.next().ok_or("expected row count")?.parse::<u64>()?).collect();
     let seed = RandomState::new();
     shuffled.sort_by_cached_key(|i| seed.hash_one(i));
-    let mut take = take.arrow();
-    let size = take.max_batch_rows();
-    let mut batches = shuffled.chunks(size).enumerate();
+    let mut batches = shuffled.chunks(take.max_batch_rows()).enumerate();
     for (id, rows) in batches.by_ref().take(2) {
         take.announce(id as u64, Arc::from(rows))?;
     }
-    loop {
+    while let Some(out) = {
         if batches.len() == 0 {
             take.end();
         }
-        let Some((id, batch, missing)) = take.try_next().await? else {
-            break;
-        };
-        println!("{id} {} rows, missing {missing:?}", batch.num_rows());
+        take.next_batch().await?
+    } {
+        println!("{} rows, missing {:?}", out.batch.num_rows(), out.missing);
         if let Some((id, rows)) = batches.next() {
             take.announce(id as u64, Arc::from(rows))?;
         }

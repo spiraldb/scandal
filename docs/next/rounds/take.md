@@ -3,8 +3,8 @@
 `NextTable::take` shares the table's directory, revisions and Store. Each client
 has its own Gather and polls its reads. Announce up to the limit reported by max_batch_rows()
 per ID. Cancel by ID, or end and drain. Drop aborts outstanding work.
-The Rust stream yields Delivery. `arrow()` gives (ID, live rows, missing
-input ordinals). Gaps, out-of-range and deleted addresses are missing.
+`next_batch().await?` gives a TakeBatch with ID, live Arrow rows and missing
+input ordinals. Announce or cancel between calls. Gaps, out-of-range and deleted addresses are missing.
 Each client can borrow for one delivery head and its dependencies.
 Errors abort outstanding reads. A resolved Iceberg directory
 is shared between clients. See scandal-next-datafusion/examples/epoch.rs. There is no forecast for
