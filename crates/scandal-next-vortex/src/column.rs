@@ -120,15 +120,37 @@ impl Column {
         scandal_next::plan::Plan::structure(layout.row_count(), dtype, fields, validity)
     }
 
-    fn chunks(&self, layout: &LayoutRef) -> VortexResult<Plan> {
+    fn ends(layout: &LayoutRef) -> Arc<[u64]> {
         let mut rows = 0;
         let typed = layout.as_::<Chunked>();
-        let row_ends: Vec<_> = (0..typed.nchildren())
+        (0..typed.nchildren())
             .map(|i| {
                 rows += typed.child_row_count(i);
                 rows
             })
-            .collect();
+            .collect()
+    }
+
+    /// Above the fields, chunks concatenate tables and wrappers have no column proof.
+    pub fn table(file: &Arc<File>, layout: &LayoutRef) -> VortexResult<scandal_next::plan::Plan> {
+        if layout.is::<Struct>() {
+            return Self::structure(file, layout);
+        }
+        if layout.is::<Indexed>() || layout.is::<LegacyStats>() || layout.is::<Zoned>() {
+            return Self::table(file, &child(layout, 0)?);
+        }
+        if layout.is::<Chunked>() && layout.dtype().is_struct() {
+            let (file, chunks) = (Arc::clone(file), Arc::clone(layout));
+            return scandal_next::plan::Plan::lazy(
+                layout.dtype().clone(),
+                Self::ends(layout),
+                move |i| Self::table(&file, &child(&chunks, i)?).map(Arc::new),
+            );
+        }
+        vortex_bail!("expected a Vortex table, got {} ({})", layout.encoding_id(), layout.dtype())
+    }
+
+    fn chunks(&self, layout: &LayoutRef) -> VortexResult<Plan> {
         let (column, codec, chunks) = (self.clone(), self.codec(layout, true), Arc::clone(layout));
         let children = move |i| {
             let chunk = child(&chunks, i)?;
@@ -137,7 +159,7 @@ impl Column {
             }
             column.plan(&chunk).map(Arc::new)
         };
-        Plan::lazy(self.dtype.clone(), row_ends.into(), children)
+        Plan::lazy(self.dtype.clone(), Self::ends(layout), children)
     }
 
     /// Of a flat layout, or of all flat chunks of a layout.

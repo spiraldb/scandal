@@ -38,7 +38,18 @@ fn indexed_table_and_list_children() -> VortexResult<()> {
     ]).unwrap();
     let flat = || Arc::new(Indexed(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())));
     let table = TableStrategy::new(flat(), flat()).with_list_layout();
-    let file = write_table(batch, Indexed(table), &session)?;
+    let file = write_table(batch.clone(), Indexed(table), &session)?;
+    check(&file, &file, &session)?;
+    let table = TableStrategy::new(flat(), flat()).with_list_layout();
+    let data = to_array(batch, &session)?;
+    let chunks = ChunkedArray::try_new(
+        vec![data.slice(0..345)?, data.slice(345..1000)?],
+        data.dtype().clone(),
+    )?;
+    let file = encode(chunks.into_array(), ChunkedLayoutStrategy::new(Indexed(table)), &session)?;
+    let mut seen = BTreeMap::new();
+    layouts(&file, &session, &mut seen);
+    assert!(seen.contains_key("vortex.chunked"));
     check(&file, &file, &session)
 }
 
@@ -47,8 +58,19 @@ pub(super) fn write_table(
     table: impl LayoutStrategy,
     session: &VortexSession,
 ) -> VortexResult<Bytes> {
+    encode(to_array(batch, session)?, table, session)
+}
+
+fn to_array(batch: RecordBatch, session: &VortexSession) -> VortexResult<vortex_array::ArrayRef> {
     let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
-    let a = session.arrow().from_arrow_array(Arc::new(StructArray::from(batch)), &schema)?;
+    session.arrow().from_arrow_array(Arc::new(StructArray::from(batch)), &schema)
+}
+
+fn encode(
+    a: vortex_array::ArrayRef,
+    table: impl LayoutStrategy,
+    session: &VortexSession,
+) -> VortexResult<Bytes> {
     let mut out = ByteBufferMut::empty();
     block_on(|handle| async {
         session.clone().with_handle(handle).write_options()
