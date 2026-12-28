@@ -1,9 +1,16 @@
-# File readers and table sources
+# Format author guide
 
-## Describe a file reader
+A format reader describes a file as a typed `Plan` tree and provides pure, synchronous callbacks for parsing metadata and decoding selected rows. Scandal owns I/O scheduling, read coalescing, predicate ordering, evidence pricing, concurrency, and memory budgets. A reader never opens files, spawns threads, reads clocks, or schedules reads.
 
-Export a single description from the reader crate. For a reader with a
-function `open_tail(Span) -> Cell<Arc<Plan>>`, the declaration is
+This guide walks through the smallest complete reader in the workspace, [`crates/scandal-next-tablet`](../../crates/scandal-next-tablet), then lists what is required versus optional, how to test a reader, how to register it in hosts and table formats, and how much code each existing reader took.
+
+## Walkthrough: `scandal-next-tablet`
+
+`scandal-next-tablet` (542 lines of Rust excluding tests, blanks, and comments across four files in [`crates/scandal-next-tablet/src/`](../../crates/scandal-next-tablet/src)) reads a four-column binary format (`id: i64`, `city: utf8?`, `price: f64`, `tags: list<i32>`) with row groups, page indexes, a custom codec, dictionary encoding, separate validity bitmaps, row-group deletes, and statistics.
+
+### 1. Export a `Format`
+
+A single-table file reader exports one `Format` value from its crate root ([`crates/scandal-next-tablet/src/lib.rs`](../../crates/scandal-next-tablet/src/lib.rs)):
 
 ```rust
 use scandal_next::format::Format;
@@ -11,32 +18,227 @@ use scandal_next::format::Format;
 pub const FORMAT: Format = Format::new("tablet", &["tablet"], |tail, _| open_tail(tail));
 ```
 
-The callback receives the initial suffix `Span` and a borrowed
-`VortexSession`. The suffix ends at the file length. Read the supplied
-span through a cell, ask for missing prerequisites through `Step::More`
-and describe the physical schema and positions in the returned plan.
-Use `Plan::holding_bytes` to keep payload bytes from the suffix available
-to later reads. Scandal decides which optional evidence to fetch, how
-large reads should be and how many to run at once.
+The callback has signature `fn(Span, &VortexSession) -> Cell<Arc<Plan>>`. The engine supplies the initial suffix `Span` ending at the file length (typically the last `Span::TRAILER_BYTES`, 64 KiB, or more when a host fetches extra suffix bytes) and a borrowed `VortexSession`.
 
-Use `.aligned(alignment)` for a buffer alignment requirement.
-Use `.dense()` only if every physical position is present before table
-deletes. A table may then answer a count without opening the file.
-`Format::open` checks this promise against the plan whenever it opens a file.
+Two optional modifiers on `Format`:
 
-File fields match their top-level ordinals by default. A reader that
-uses different storage indexes supplies `Plan::with_physical_columns`,
-one optional index per field. An absent index means the field cannot
-be addressed as one flat column. A reader that carries Iceberg IDs
-supplies `Plan::with_iceberg_ids`. Each `IcebergField` has an optional
-root ID and the descendant IDs in schema preorder, including list
-elements and map keys and values. Native Lance IDs belong to Lance.
+- `.aligned(alignment)` requests read buffers with that alignment (for example `Alignment::new(64)` in [`scandal-next-vortex`](../../crates/scandal-next-vortex/src/lib.rs)).
+- `.dense()` promises that every physical row position in `0..plan.rows()` exists before table-level deletes. A table format can then answer `COUNT(*)` from manifest counts without opening the file. `Format::open` checks `plan.is_dense()` at open time and fails if a file violates that promise. `tablet` omits `.dense()` because a tablet file can carry row-group deletes.
 
-## Select readers in a host
+### 2. Parse the footer lazily with `Cell`
 
-Both SQL hosts export `defaults()` and `Formats`. The default list contains
-Arrow IPC, Lance, Parquet and Vortex. Add a reader in the embedding program
-or build a complete list with `Formats::new([reader::FORMAT, ...])?`.
+`Cell<T>` describes a pure synchronous parse over byte `Span`s and other `Cell`s. When its inputs arrive, the callback returns `Step::Ready(value, weight)` (where `weight` is the number of newly retained bytes, excluding inputs already charged) or `Step::More(extra)` to request additional inputs and run again with everything collected so far.
+
+`open_tail` in [`crates/scandal-next-tablet/src/lib.rs`](../../crates/scandal-next-tablet/src/lib.rs) reads the 8-byte trailer from the initial suffix, asks for the missing footer prefix via `Step::More` only if the footer did not fit in `tail`, and lends the already-fetched tail bytes to later reads with `Plan::holding_bytes`:
+
+```rust
+fn open_tail(tail: Span) -> Cell<Arc<Plan>> {
+    let object = tail.object;
+    let len = tail.offset + u64::from(tail.len);
+    let file = File { object, len };
+    Cell::read((tail, None::<Span>), move |(tail, prefix)| {
+        vortex_ensure!(tail.len() >= TRAILER, "missing trailer");
+        let end = tail.len() - TRAILER;
+        let size = footer_len(&tail[end..])?;
+        let offset = (len - TRAILER as u64)
+            .checked_sub(size)
+            .ok_or_else(|| vortex_err!("invalid footer length"))?;
+        let groups = if size <= end as u64 {
+            parse_footer(&tail[end - usize::try_from(size)?..end])?
+        } else if let Some(prefix) = prefix {
+            parse_footer(&[&prefix[..], &tail[..end]].concat())?
+        } else {
+            return Ok(Step::More(Span {
+                object,
+                offset,
+                len: u32::try_from(size - end as u64)?,
+            }));
+        };
+        let table =
+            table(file, &groups)?.holding_bytes(object, len - tail.len() as u64, tail.clone());
+        Ok(Step::Ready(Arc::new(table), usize::try_from(size)?))
+    })
+}
+```
+
+For standalone scans (outside `Format::open`), `tablet::plan(object, len)` wraps `open_tail` in `Plan::unopened(u64::MAX, schema(), open_tail(Span::trailer(object, len)))`.
+
+Request signatures (`Requests` in [`crates/scandal-next/src/plan/inputs.rs`](../../crates/scandal-next/src/plan/inputs.rs)) accept:
+
+- A single `Span`, `Cell<T>`, or `Buffer<Cell<T>>` (either a `Span` read directly or a shared `Cell<T>`).
+- Right-nested pairs `(R, S)` and `(Option<R>, S)` (for example `(a, (b, c))`).
+- A trailing `Option<R>` (asks for at most one extra item via `Step::More(item)`) or `Vec<R>` (asks for batches via `Step::More(vec)`).
+- `Vec<Option<Span>>` in `Cell::read` and `ColumnPlan::array` to preserve positional slots for absent buffers.
+
+### 3. Build row groups and columns
+
+`Plan` is `Plan<true>` (a table of rows; root schema is a non-nullable `DType::Struct`). `ColumnPlan` is `Plan<false>` (a column or nested field). The const generic keeps row-level operations such as `Plan::deletes` and `Plan::with_objects` out of columns at compile time.
+
+`tablet` builds each row group with `Plan::group` and joins them with `Plan::concat` ([`crates/scandal-next-tablet/src/lib.rs`](../../crates/scandal-next-tablet/src/lib.rs)):
+
+- **Row groups**: `Plan::group(rows, schema, Children::resident(fields))` or `Children::new(|field_ordinal| ...)` for lazy field construction. Use `Plan::groups(dtype, row_ends, get)` when row groups are dense and you want `is_dense()` certified without constructing every group up front. Use `Plan::lazy(dtype, row_ends, get)` for lazy concatenations of groups or pages.
+- **Deletes**: `Plan::deletes(Arc::new(group), deleted_flags)` wraps a row plan with a non-null `Bool` column (`true` means deleted). Deletes exclude rows without renumbering physical addresses, so child statistics stay valid in the child's coordinates. When deletes are stored as a position list rather than a dense bitmap, use `Plan::deleting(child, cell_of_row_set)` or `ColumnPlan::selected_flags(rows, |row_set| ...)`.
+- **Whole-buffer columns**: `ColumnPlan::array(rows, dtype, requests, |bound| ...)` decodes all `rows` of a leaf once into an `ArrayRef` (used in `tablet` for validity bitmaps, delete bitmaps, dictionary entry pages, and u16 code pages).
+- **Custom codecs**: `ColumnPlan::leaf(rows, codec.leaf(part, requests))` separates a one-time `open` step (such as decompression or header parsing) from `decode` over selected rows. Leaves sharing the same `Arc<C>` can be decoded together in one `Run`.
+- **Packed page indexes**: `ColumnPlan::packed(rows, dtype, cell_of_column_plan)` defers parsing a page index or chunk header until selection reaches the column. `tablet::File::pages` reads an array of `(row_end, byte_end)` pairs in a `Cell` and returns a `ColumnPlan::concat` of page leaves.
+- **Dictionaries**: `ColumnPlan::dict(codes, entries)` exposes integer codes and entry values as separate domains. Null codes and null entries both produce null; out-of-range reached non-null codes fail at decode. When entry count is unknown until read, build entries with `ColumnPlan::read_entries(dtype, input, decode)`.
+- **Separate validity**: `ColumnPlan::nullable(values, present_flags)` pairs a non-nullable child with a non-null `Bool` plan (`true` means present). If nulls are interleaved in the same bytes as values, return a nullable array from the leaf instead of wrapping in `ColumnPlan::nullable`.
+- **Lists**: `ColumnPlan::list(dtype, offsets, elements, sizes)` takes a non-nullable `DType::List`, non-null integer `offsets`, and `elements` of the element type. Without `sizes`, `offsets` has `rows + 1` monotone entries. With `sizes`, `offsets` and `sizes` each have `rows` entries and lists may overlap or appear in any order. Nullable lists wrap `ColumnPlan::list` inside `ColumnPlan::nullable`.
+- **Nested structs**: `ColumnPlan::structure(rows, dtype, fields, validity)` builds a struct field; nullable structs require a non-null `Bool` validity plan (use `scandal_next::fields::all_valid(rows)` when no struct row is null).
+
+### 4. Implement `Codec` for selective decoding and cuts
+
+`tablet` includes two `Codec` implementations:
+
+- [`crates/scandal-next-tablet/src/fixed.rs`](../../crates/scandal-next-tablet/src/fixed.rs) (`Fixed<T>`): uncompressed little-endian `i64`/`u32`/`i32` columns. `open` clones the `ByteBuffer` with weight `0` (already charged as the read buffer), `cuts` returns `Cuts::Anywhere`, and `decode` reads only positions where `piece.mask.value(k)` is true.
+- [`crates/scandal-next-tablet/src/price.rs`](../../crates/scandal-next-tablet/src/price.rs) (`PriceDecoder`): pages whose first byte tags raw `f64` or run-length encoded `(u32, f64)` runs. `open` parses the page once and returns its retained `weight`; `cuts` keeps the default `Cuts::Whole`; `decode` walks `run.iter()` and emits selected rows in mask order.
+
+```rust
+impl<T: Le> Codec for Fixed<T> {
+    type Inputs = Span;
+    type Opened = ByteBuffer;
+
+    fn dtype(&self) -> DType {
+        DType::Primitive(T::PTYPE, NonNullable)
+    }
+
+    fn open(&self, _: u32, bytes: &ByteBuffer) -> VortexResult<Opening<Self>> {
+        Ok(Step::Ready(bytes.clone(), 0))
+    }
+
+    fn cuts(&self, _: u32, _: Option<&ByteBuffer>) -> Cuts {
+        Cuts::Anywhere
+    }
+
+    fn decode(&self, run: Run<'_, ByteBuffer>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        let mut out = Vec::new();
+        for piece in run.iter() {
+            for (k, row) in piece.rows.clone().enumerate() {
+                if piece.mask.value(k) {
+                    let at = usize::try_from(row)? * T::WIDTH;
+                    out.push(T::read(&piece.opened[at..at + T::WIDTH]));
+                }
+            }
+        }
+        Ok(PrimitiveArray::from_iter(out).into_array())
+    }
+}
+```
+
+Two additional `Codec` hooks exist for more complex formats:
+
+- `Codec::block_end(&self, part: u32, row: u64) -> Option<u64>` reports the exclusive end of an independently skippable block inside a leaf (used by Lance mini-blocks in [`crates/scandal-next-lance/src/mini_block.rs`](../../crates/scandal-next-lance/src/mini_block.rs) so `Gather` decodes only touched blocks).
+- `Run::reads_byte_length(&self) -> bool` lets a string/binary codec see when the projection only asks for byte lengths.
+
+### 5. Attach evidence
+
+Attach evidence at the node that holds it via `.with_evidence(...)`. `FieldPath` (`&[FieldOrdinal]`) is relative to that node; `&[]` means the node itself. Evidence describes the assembled logical field (not raw dictionary codes and not values beneath a separate `Validity` node).
+
+`tablet` attaches two kinds of evidence ([`crates/scandal-next-tablet/src/lib.rs`](../../crates/scandal-next-tablet/src/lib.rs)):
+
+1. **Row-group zone maps (`Evidence::Zones`)** on the table root for field `0` (`id`), built from footer min/max values with `ZoneTable::try_new`, `InclusiveUpper`, and `min_exact`/`max_exact` masks:
+
+```rust
+let zones = ZoneTable::try_new(
+    DType::Primitive(PType::I64, NonNullable),
+    Arc::clone(row_ends),
+    ZoneColumns {
+        min: Some(PrimitiveArray::from_iter(groups.iter().map(|g| g.id_min)).into_array()),
+        upper: Some(InclusiveUpper(
+            PrimitiveArray::from_iter(groups.iter().map(|g| g.id_max)).into_array(),
+        )),
+        min_exact: Some(vortex_mask::Mask::new_true(groups.len())),
+        max_exact: Some(vortex_mask::Mask::new_true(groups.len())),
+        ..Default::default()
+    },
+    &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+)?;
+let zones = Cell::ready(zones);
+plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
+    matches!(path, [field] if field.0 == 0).then(|| zones.clone())
+})))
+```
+
+2. **Whole-column membership exclusion (`Evidence::Membership`)** on the `city` column, implementing `Membership::excludes` over the dictionary vocabulary and attaching it with `ZoneTable::with_membership`:
+
+```rust
+#[derive(Debug)]
+struct Vocabulary(HashSet<String>);
+
+impl Membership for Vocabulary {
+    fn excludes(&self, query: &MembershipClause) -> bool {
+        query.literals.iter().all(|s| {
+            s.as_utf8()
+                .value()
+                .is_some_and(|v| !self.0.contains(v.as_str()))
+        })
+    }
+}
+```
+
+Returning `true` from `excludes` proves no matching value exists in that domain; returning `false` proves nothing. Never return `true` if a matching value could be present.
+
+For optional page-index refinement, see [`crates/scandal-next-toy/src/lib.rs`](../../crates/scandal-next-toy/src/lib.rs), which pairs a coarse `ColumnPlan::packed` stream with `.with_refine(...)` and `.holding(&index)` so Scandal fetches the page index only when the cost model predicts refining beats reading the coarse chunk.
+
+## Required vs. optional: what each piece buys
+
+### Required for a working reader
+
+Every reader must provide:
+
+1. A `Format` (name, extensions without dots, and `open_tail: fn(Span, &VortexSession) -> Cell<Arc<Plan>>`).
+2. A non-nullable `DType::Struct` root `Plan` built from `Plan::group`, `Plan::groups`, `Plan::concat`, or `Plan::lazy` (wrapped in `Plan::deletes` if the file has row-level tombstones).
+3. A `ColumnPlan` for each field (starting with `ColumnPlan::array` is enough; a custom `Codec` is optional).
+4. Adherence to the core invariants:
+   - **Pure and synchronous**: callbacks do no I/O, locking across waits, or thread spawning.
+   - **Disjoint co-needed inputs**: among inputs that can be needed together (a leaf and the cells it uses), no byte range of an object appears twice. Share bytes through a `Cell`. Alternatives (`with_refine`) may cover the same bytes.
+   - **Exact counts and types**: every leaf, concat child, struct field, validity bitmap, and delete column must match its declared row count and `DType`.
+   - **Sound evidence**: a lower bound may round down and an `InclusiveUpper` may round up, or be omitted; set `min_exact`/`max_exact` only when the bound actually occurs in the zone; `sum` must be exact with no overflow or rounding; `nan_count` must be supplied before float comparisons can be proved true; `Membership::excludes` must never exclude a stored value. A format answers for its statistics: wrong statistics produce wrong query results.
+
+### Optional features and what each buys
+
+| Optional piece | API | What it buys |
+| --- | --- | --- |
+| Retain trailer bytes | `Plan::holding_bytes` | Avoids re-reading payload or index bytes already delivered in the initial footer suffix. |
+| Scope shared cells | `Plan::holding`, `Plan::holding_column` | Keeps shared metadata (page indexes, dictionaries, shared blocks) alive across sibling users without re-reading or re-parsing. |
+| Cross-scan cache keys | `Cell::keyed`, `Cell::keyed_range`, `Cell::derived` | Lets `values::Store` reuse parsed footers, column metadata, dictionaries, and derived zone tables across scans of the same object revision. |
+| Dense row promise | `Format::dense()`, `Plan::groups` | Lets tables and `COUNT(*)` answer from metadata without opening data pages or files. |
+| Buffer alignment | `Format::aligned(alignment)` | Requests aligned read buffers from hosts to avoid copies when zero-copy decoding requires alignment. |
+| Custom `Codec` + cuts | `Codec`, `Cuts::Anywhere`, `Codec::block_end` | Opens/decompresses a leaf once across batches, fuses adjacent leaves into one `Run`, lets workers split leaves without decoding whole pages, and lets `Gather` decode only touched blocks. |
+| Coarse/fine refinement | `ColumnPlan::packed`, `Plan::with_refine` | Exposes a coarse chunk and an optional finer page grid; Scandal fetches the index only when its price beats reading the coarse chunk (for example skipping the index on high-latency links when the whole chunk is cheap). |
+| First-class dictionaries | `ColumnPlan::dict`, `ColumnPlan::read_entries` | Evaluates predicates on the entry table first, pushes filters into codes, and skips reading codes or values when entries rule out all rows. |
+| Separate validity | `ColumnPlan::nullable` | Evaluates `IS NULL` / `IS NOT NULL` and null-only checks without reading value pages. |
+| Separate list offsets/elements | `ColumnPlan::list` | Answers list-length checks without reading elements, pushes element predicates down, and reads only needed element ranges for selective queries and `UNNEST`. |
+| Row-level deletes | `Plan::deletes`, `Plan::deleting`, `ColumnPlan::selected_flags` | Excludes deleted rows without renumbering addresses or invalidating child statistics; `selected_flags` avoids reading delete pages outside requested rows. |
+| Zone statistics | `Evidence::Zones`, `ZoneTable`, `Cell::zones` | Prunes groups/pages, proves filters true without reading data, answers exact `MIN`/`MAX`/`COUNT`/`SUM` from metadata, and supplies cardinality/distinctness facts to host planners. |
+| Membership exclusion | `Evidence::Membership`, `Membership` | Rules out whole chunks or files for equality and `IN` predicates using Bloom filters, dictionaries, or hash buckets without decoding values. |
+| Sort order | `Evidence::Sorted`, `Evidence::FieldOrder` | Enables binary/sorted search for `IN` lists and tighter range pruning. |
+| Secondary/candidate index | `Evidence::Index`, `Index`, `Candidates` | Supplies snapshot-verified candidate or exact row sets for specific bound predicates. |
+| Table-format bindings | `Plan::with_iceberg_ids`, `Plan::with_physical_columns`, `Children::typed` | Lets Iceberg bind by field ID, lets Lance tables bind by physical column index, and lets a reader decode directly into a promoted target type. |
+
+## How to test a reader
+
+1. **Structural and statistics audit (`scandal_next::audit`)**: enable the `audit` feature on `scandal-next` in `[dev-dependencies]` and call `scandal_next::audit::file(open_cell, &bytes, &session)` or `scandal_next::audit::audit(&plan, &[(0, &bytes)], &session)`. The audit eagerly walks every node and checks:
+   - no cycles in cells or plans,
+   - disjoint byte spans among co-needed inputs,
+   - `holding_bytes` matches the underlying object bytes,
+   - every `with_refine` plan produces the exact same rows, addresses, and deletes as its coarse alternative,
+   - every `ZoneTable` matches the decoded column's min, upper bound, `min_exact`/`max_exact` attainment, `null_count`, `nan_count`, and `sum`.
+
+   Compare the returned `ArrayRef` against an independent reference reader or the rows written to the fixture. Note that `audit` decodes full leaves with an all-true mask and does not test `Evidence::Membership`, `Evidence::Sorted`/`FieldOrder`, `Evidence::Index`, or partial row masks—test those with real scans.
+
+2. **Serial scan tests with read accounting**: drive `Scan::open` through a minimal single-thread host loop (`worker.step(|| 0)`, `scan.next_read(0)`, `read.complete(...)`) as in [`crates/scandal-next-tablet/tests/common.rs`](../../crates/scandal-next-tablet/tests/common.rs) and [`crates/scandal-next-tablet/tests/tablet.rs`](../../crates/scandal-next-tablet/tests/tablet.rs). Check both output rows and `scan.stats()` (or recorded read spans) across different `LinkEstimate` profiles—for example verifying that a filtered query skips pruned groups, `COUNT(*)` reads only the footer, and a dictionary miss never reads projected columns.
+
+3. **Differential selectivity, list, and aggregate tests (in-tree helpers)**: workspace format crates include shared harnesses from `crates/scandal-next/tests/support/` via `#[path = ...]`:
+   - [`shares.rs`](../../crates/scandal-next/tests/support/shares.rs): tests `0%`, `0.1%`, `50%`, `99.9%`, and `100%` filter selectivities combined with `Query::rows` selections (exercising partial masks, cuts, and row addresses), plus `lists()` for list projection and `UNNEST` with null/empty parents.
+   - [`image.rs`](../../crates/scandal-next/tests/support/image.rs): runs multi-worker scans across link estimates and simulated read latencies.
+   - [`aggregate.rs`](../../crates/scandal-next/tests/support/aggregate.rs) and [`extremes.rs`](../../crates/scandal-next/tests/support/extremes.rs): check zone-answered aggregates and attained extrema against brute-force results.
+
+4. **Host and table integration tests**: verify registration with `Formats::with` in DataFusion ([`crates/scandal-next-datafusion/tests/tablet.rs`](../../crates/scandal-next-datafusion/tests/tablet.rs)), DuckDB ([`crates/scandal-duckdb/tests/table_scan_multi_file/next.rs`](../../crates/scandal-duckdb/tests/table_scan_multi_file/next.rs)), Iceberg ([`crates/scandal-next-iceberg/tests/snapshot/mixed.rs`](../../crates/scandal-next-iceberg/tests/snapshot/mixed.rs)), and Lance tables ([`crates/scandal-next-lance-table/tests/table.rs`](../../crates/scandal-next-lance-table/tests/table.rs)).
+
+## Register a reader in hosts
+
+Both SQL hosts export `defaults()` and `Formats` (re-exported from [`crates/scandal-next-formats`](../../crates/scandal-next-formats/src/lib.rs)). The default list contains Arrow IPC, Lance, Parquet, and Vortex. Add a custom reader in the embedding program or construct a list from scratch with `Formats::new([reader::FORMAT, ...])?`:
 
 ```rust
 let formats = scandal_next_formats::defaults().with(scandal_next_tablet::FORMAT)?;
@@ -44,81 +246,63 @@ scandal_next_datafusion::register_table_functions_with(&ctx, formats.clone())?;
 db.register_next_formats_with(session, formats)?;
 ```
 
-Each immutable list validates names and extensions at construction.
-Extensions omit the dot. `formats.named(name)` and `formats.of(path)`
-ignore ASCII case. Use `formats.all()` to enumerate readers and
-`formats.max_alignment()` for a table that may contain any of them.
+`Formats` validates names and extensions at construction (rejecting empty, duplicate, or malformed names and extensions). Extensions omit the dot. `formats.named(name)` and `formats.of(path)` ignore ASCII case. Use `formats.all()` to enumerate readers and `formats.max_alignment()` for a table that may contain any of them.
 
-* DataFusion uses a multi-thread Tokio runtime. The default entry point is
-  `register_table_functions(&ctx)`. Direct callers can supply the list to
-  `NextTable::open_in_with_formats`, `iceberg_with_formats` and
-  `lance_with_formats`.
-* DuckDB's Rust adapter provides `DatabaseRef::register_next_formats(session)`
-  for the defaults. The embedding program or extension selects readers when
-  it registers functions. SQL and independently loaded extensions cannot
-  add Rust callbacks to that list.
+- **DataFusion**: requires a multi-thread Tokio runtime for SQL table functions. The default entry point is `register_table_functions(&ctx)?`. Direct Rust callers can pass a `Formats` list to `NextTable::open_in_with_formats`, `NextTable::iceberg_with_formats`, and `NextTable::lance_with_formats`.
+- **DuckDB**: `DatabaseRef::register_next_formats(session)` installs the defaults; `DatabaseRef::register_next_formats_with(session, formats)` installs a custom list, automatically creating `next_<format>`, `next_revision_<format>`, and `next_take_<format>` (along with `filename`, `hive_partitioning`, `allow_empty`, `union_by_name`, and a shared `Store`). The embedding program or extension selects readers at registration time; SQL and independently loaded extensions cannot add Rust callbacks to that list.
 
-The usual SQL name is `next_<format>`, such as `next_tablet('events.tablet')`.
-The table functions `next_lance`, `next_iceberg` and `next_duckdb` reserve
-their names. File functions with those names receive a `_file` suffix.
-DuckDB also reserves the `next_take_` and `next_revision_` prefixes.
-`next_duckdb(path, table)` opens a database table and checks its WAL
-separately from single-table file readers.
+The SQL function name for a format is `next_<format>` (for example `next_tablet('events.tablet')`). The names `next_lance`, `next_iceberg`, and `next_duckdb` are reserved for table/database functions, so file readers named `lance`, `iceberg`, or `duckdb` receive a `_file` suffix (such as `next_lance_file`). DuckDB also reserves the `next_take_` and `next_revision_` prefixes. `next_duckdb(path, table)` opens a named table in a `.duckdb` file and checks its WAL separately from single-table file readers.
 
-DataFusion directory listings skip relative path components beginning
-with a dot or underscore. Every other file matching the requested listing
-or glob must have a recognized extension. A format-specific function
-then selects files of its own format. An explicit file path is checked
-directly. DuckDB uses its native glob expansion and the first registered
-extension as a hint.
+In DataFusion, directory listings skip relative path components starting with `.` or `_`; every other file matching the listing or glob must have a recognized extension in `Formats`, and a format-specific function selects files of its own format. Explicit file paths are checked directly. DuckDB uses its native glob expansion with the reader's first registered extension as a hint.
 
-## Bind a table
+## Table formats and column identities
 
-Both adapters pass their list to the table readers. Direct callers can use
-`scandal_next_iceberg::plan_with_formats` and
-`scandal_next_lance_table::Table::with_formats`. The convenience calls
-`plan` and `Table::new` select Parquet and Lance respectively.
+Both hosts pass their `Formats` list to the table layers. Direct callers can use `scandal_next_iceberg::plan_with_formats` and `scandal_next_lance_table::Table::with_formats` (the convenience calls `scandal_next_iceberg::plan` and `scandal_next_lance_table::Table::new` select Parquet and Lance respectively).
 
-Iceberg looks up each data file by the manifest's format name, including
-paths with no extension. Position delete files use Parquet. Puffin
-deletion vectors retain their own addressing. Metrics, partition values
-and deletes use the snapshot's fields and physical positions.
+### Iceberg
 
-Positive Iceberg field IDs in the file take precedence. A field without an
-ID uses the table property `schema.name-mapping.default` if present.
-Without it, exact current names are safe only when retained schemas have
-consecutive IDs from zero, every ID through `last-column-id` is accounted
-for and the names and IDs have stayed paired. A rename or reuse can
-otherwise attach old data to an unrelated column. Supply the mapping
-when that history is incomplete or ambiguous. Nested fields require
-matching embedded descendant IDs in schema order. A mismatch fails
-binding when the file opens.
+Iceberg looks up each data file by the manifest's `file_format` name (case-insensitive), including paths with no extension. Position delete files use Parquet; v3 Puffin deletion vectors use their own format. Manifest metrics, partition values, and deletes address the snapshot's fields and physical positions.
 
-Lance selects each fragment file by extension, using Lance for paths
-without one. The manifest supplies field identities, physical column
-indexes and row alignment. A fragment column must be available as one
-flat column over the same physical rows. Deletes in any fragment file
-hide those positions in its siblings, including for count-only queries.
+A file reader that stores Iceberg field IDs attaches them with `Plan::with_iceberg_ids(Vec<IcebergField>)`. Each `IcebergField` has an optional root `id` and `child_ids` in schema preorder (including list elements and map keys and values).
+
+- Positive Iceberg field IDs in the file take precedence.
+- A field without an embedded ID uses the table property `schema.name-mapping.default` if present.
+- Without that mapping, matching by current field name is allowed only when retained schemas have consecutive IDs from zero, every ID through `last-column-id` is accounted for, and names and IDs stayed paired. Otherwise supply `schema.name-mapping.default` so renames or reused IDs cannot bind old data to an unrelated column.
+- Nested fields require matching embedded descendant IDs in schema order; a mismatch fails when the file opens.
+
+### Lance tables
+
+Lance tables select each fragment file by extension, defaulting to Lance for paths with no extension. The manifest supplies field identities, physical column indexes, and row alignment.
+
+By default, physical column indexes match top-level field ordinals. A reader with different storage indexes attaches `Plan::with_physical_columns(Vec<Option<usize>>)`, using `None` for any field that cannot be addressed as one flat column. Native Lance field IDs belong to Lance. A fragment column must be available as one flat column over the same physical rows. Deletes in any fragment file hide those positions across sibling files in the fragment, including for count-only queries.
 
 ## Combine sources
+
+Concatenate same-schema plans from different sources into one scan (for example an Iceberg snapshot, in-memory resident columns, and host-served byte buffers):
 
 ```rust
 let plan = Plan::concat(dtype, vec![snapshot, resident, host_bytes])?;
 let scan = Scan::open(Arc::new(plan), query, config)?;
 ```
 
-Each part has the same schema. Parts may themselves be concatenations.
-Addresses include each preceding part's full address space, including
-gaps in a `Directory`. Catalog evidence and sort order apply within the
-part declaring them. One filter, aggregate, limit or Top-N applies to
-the combined input. The host orders Top-N winners for display. Rows
-retain duplicates.
+Each part has the same schema and may itself be a concatenation. Addresses span each preceding part's full address space, including gaps in a `Directory`. Catalog evidence and sort order apply within the part that declares them. One filter, aggregate, limit, or Top-N applies across the combined input (the host orders Top-N winners for display), and duplicate rows are preserved.
 
-Use `Plan::with_objects` to give local numbers names and revisions.
-A declaration shadows the same number in a parent and leaves other
-host pins available. Equal names with equal nonempty revisions identify
-shareable bytes. Each unversioned handle stays private to its declaration.
-The host pins live sources for the scan and can serve spans from any
-byte service. Resident columns need no reads. See
-`crates/scandal-next-iceberg/tests/snapshot/mixed.rs` for a combined
-scan and a gather using its row addresses.
+Use `Plan::with_objects` to map local object numbers to `Object { name, revision }` pairs on a file or directory node. A declaration shadows the same object number in an ancestor while leaving other host pins available. Equal names with equal nonempty revisions identify shareable bytes across scans; an empty revision stays private to its declaration. Resident columns (`ColumnPlan::resident` / `ColumnPlan::constant`) need no reads. See [`crates/scandal-next-iceberg/tests/snapshot/mixed.rs`](../../crates/scandal-next-iceberg/tests/snapshot/mixed.rs) for an end-to-end combined scan and `Gather` over its addresses.
+
+## Size of existing readers
+
+Lines of Rust excluding tests, blank lines, and comments (measured over each crate's `src/`):
+
+| Reader crate | Reader lines | What it delegates to |
+| --- | ---: | --- |
+| [`scandal-next-toy`](../../crates/scandal-next-toy) | 338 | Self-contained (`serde_json` footer; page-index `with_refine` + sidecar deletes; no `Format` export) |
+| [`scandal-next-tablet`](../../crates/scandal-next-tablet) | 542 | Self-contained (binary footer, custom `Codec`, dict + `Membership`, `list`, `nullable`, `deletes`, zones; exports `FORMAT`) |
+| [`scandal-next-arrow`](../../crates/scandal-next-arrow) | 687 | `arrow-ipc`, `vortex-arrow`, `lz4_flex`, `zstd` |
+| [`scandal-next-vortex`](../../crates/scandal-next-vortex) | 1,093 | `vortex-file`, `vortex-layout`, `vortex-array` |
+| [`scandal-next-iceberg`](../../crates/scandal-next-iceberg) | 1,276 | Table layer; delegates metadata/manifest/evolution parsing to `scandal-iceberg` (3,518 lines), `apache-avro`, `roaring` |
+| [`scandal-next-duckdb`](../../crates/scandal-next-duckdb) | 1,310 | Delegates catalog, header, and compression decoders to `scandal-duckdb-format` (8,991 lines) |
+| [`scandal-next-lance-table`](../../crates/scandal-next-lance-table) | 537 | Table layer; delegates manifests and deletion formats to `lance-table`, `scandal-lance-file`, `arrow-ipc`, `roaring` |
+| [`scandal-next-lance`](../../crates/scandal-next-lance) | 2,102 | Delegates protobuf/decompression to `lance-file`, `lance-encoding`, and `scandal-lance-file` (1,050 lines) |
+| [`scandal-next-parquet`](../../crates/scandal-next-parquet) | 4,368 | Delegates page decompression, flat decoders, Bloom filters, and Arrow fallback to `parquet` and `scandal-parquet` (21,301 lines) |
+
+If your format already has a synchronous buffer decoder and metadata parser, expect roughly 500–1,300 lines of Scandal wiring for a flat or layout-tree format, and up to ~2,000–4,400 lines when exposing fine-grained page indexes, custom encodings, dictionaries, nested repetition/definition levels, and statistics.
