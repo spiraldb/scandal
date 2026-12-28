@@ -392,3 +392,47 @@ fn a_probe_discovers_a_change_halfway_through_the_file() {
     let (trials, rows) = advisory_scan(128);
     assert!(rows < 224 && trials > 32, "{trials} trials, {rows} rows");
 }
+
+#[test]
+fn only_sustained_host_work_pays_for_a_partial_cut() {
+    // All pages survive and are projected. A long pause after the
+    // first output alone should not keep buying the test.
+    let handed = |gap| {
+        let ends = (1..=128).map(|i| i * 16).collect::<Vec<_>>();
+        let a = ints((0..2048).map(|i| i64::from(i % 16 == 15)), &ends, 0);
+        let plan = table(vec![a]);
+        let query = Query {
+            rows: None,
+            ordered: false,
+            wanted: Wanted::Candidates(vec![Advice::new(small_keys().bind(plan.dtype()).unwrap()).unwrap()]),
+            filter: None,
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        };
+        let scan = scan::Scan::open(plan, query, Config {
+            workers: 1,
+            reads: 1,
+            ..Config::new(scandal::session::new_scan_session())
+        }).unwrap();
+        let mut worker = scan.worker();
+        let clock = AtomicU64::new(1);
+        let now = || clock.fetch_add(1, Relaxed);
+        let mut rows = 0;
+        loop {
+            match worker.step(now).unwrap() {
+                Progress::Idle => {
+                    let r = scan.next_read(now()).unwrap();
+                    let n = r.span().len;
+                    r.complete(now(), Ok(vec![0; n as usize].into()));
+                }
+                Progress::Output(batch) => {
+                    clock.fetch_add(if rows == 0 { 1_000_000 } else { gap }, Relaxed);
+                    rows += batch.rows.len();
+                }
+                Progress::Done => return rows,
+                _ => {}
+            }
+        }
+    };
+    assert_eq!(handed(1000), 128 * 15);
+    assert!(handed(0) > 128 * 15);
+}

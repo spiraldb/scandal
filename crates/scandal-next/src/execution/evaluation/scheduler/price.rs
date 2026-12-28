@@ -206,9 +206,12 @@ impl File {
         let mut bills = SmallVec::<[Bill; 8]>::new();
         let mut slots = SmallVec::<[usize; 24]>::new();
         let mut shared = false;
+        // A worker can be descheduled between polls. Use the cheaper
+        // measured batches, just as for the scan's own handoff.
+        let host = book.at(Goal::Host, 0).filter().0;
         let mut optional = SmallVec::<[(usize, crate::ledger::Filter); 4]>::new();
         // A handoff has the same inputs and shared bill as any other
-        // continuation. Only the scan's part of its CPU is observable.
+        // continuation. Charge both sides of the handoff per survivor.
         let mut charge = |columns: &[usize], mut term: Term, defer: bool| {
             let mut work = Remaining::default();
             let mut owned = Bill::new();
@@ -265,7 +268,10 @@ impl File {
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
             let rate = book.at(Goal::Test(id), test.generation());
-            let omitted = test.is_advice() && !self.ranked;
+            // Until both sides have a price, keep trying the test.
+            // A measured zero cut cannot save even an unknown host cost.
+            let priced = rate.history.trials > 0 && (host.is_some() || rate.observed().0 == 0.);
+            let omitted = test.is_advice() && !self.ranked && priced;
             let (cut, reject) = if omitted {
                 optional.push((k, rate));
                 rate.observed()
@@ -288,7 +294,7 @@ impl File {
             let columns = (0..self.known.len()).collect::<SmallVec<[usize; 8]>>();
             charge(&columns, Term {
                 guarded: true,
-                cpu: cpu(Goal::Groups) * state.0.len() as f64,
+                cpu: (cpu(Goal::Groups) + host.unwrap_or_default() / workers) * state.0.len() as f64,
                 ..Default::default()
             }, false);
         }

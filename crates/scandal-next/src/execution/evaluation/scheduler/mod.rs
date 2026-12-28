@@ -14,7 +14,7 @@ type OpeningSlot = Mutex<Option<(Arc<Plan>, Args, Scope, Box<plan::Tables>)>>;
 pub(crate) struct WorkerState {
     last: Option<Role>,
     worker: Worker<Op, Seat, ScanTypes>,
-    left: Option<u64>,
+    left: Option<(u64, u64)>,
 }
 
 impl WorkerState {
@@ -354,6 +354,10 @@ impl ScanState {
             match scheduler.poll(driver, now) {
                 Ok(Progress::Done) => self.close(None),
                 Err(e) => self.cancel(e),
+                Ok(Progress::Output(batch)) => {
+                    driver.left = Some((now(), batch.array.len() as u64));
+                    return Ok(Progress::Output(batch));
+                }
                 step => return step,
             }
         }
@@ -622,15 +626,18 @@ impl Scheduler {
         if self.scan.failure().is_some() {
             return Ok(Progress::Done);
         }
-        let polled = now();
-        if let Some(t) = left.take() {
-            self.host.store(
-                halfway(self.host.load(Relaxed), polled.saturating_sub(t)),
-                Relaxed,
-            );
+        if let Some((t, rows)) = left.take() {
+            let ns = now().saturating_sub(t);
+            self.host.store(halfway(self.host.load(Relaxed), ns), Relaxed);
+            if self.speculative && self.top.is_none() && !self.prefix {
+                self.program.rates.rcu(|old| {
+                    let mut book = Book::clone(old);
+                    book.sample((Goal::Host, 0), rows, 0, rows, rows, ns);
+                    Arc::new(book)
+                });
+            }
         }
         if let Some(out) = self.output.pop() {
-            *left = Some(polled);
             return Ok(Progress::Output(out.0));
         }
         if self.schedule(!self.scan.available(), *last) {
