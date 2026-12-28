@@ -232,7 +232,7 @@ impl Program {
         }
         program
             .query
-            .unnest(&program.plan.dtype().clone(), &mut program.ctx.clone())?;
+            .unnest(&program.plan.dtype().clone(), program.limit != u64::MAX, &mut program.ctx.clone())?;
 
         let grown = program
             .query
