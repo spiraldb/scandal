@@ -191,6 +191,27 @@ mod models {
     }
 
     #[test]
+    fn loom_a_loan_cannot_replace_a_subscribed_maker() {
+        check(|| {
+            let slot = Arc::new(Slot::new(0..1));
+            let lender = slot.clone();
+            let other = thread::spawn(move || lender.offer(1));
+            let mut makers = vec![];
+            let resumed = Count::new(0);
+            let wake = |()| {
+                resumed.fetch_add(1, Relaxed);
+            };
+            slot.require((), &mut makers, &(), wake);
+            if !makers.is_empty() {
+                slot.land(2, wake);
+            }
+            other.join().unwrap();
+            assert_eq!(resumed.load(Relaxed), 1);
+            assert_eq!(slot.get(), Some(&if makers.is_empty() { 1 } else { 2 }));
+        });
+    }
+
+    #[test]
     fn loom_last_cover() {
         check(|| {
             let pages: Arc<[_]> = Arc::from([Arc::from([Slot::<()>::new(5..12)])]);

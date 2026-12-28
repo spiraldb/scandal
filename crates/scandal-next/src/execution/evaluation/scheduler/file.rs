@@ -636,6 +636,22 @@ impl File {
         }
         Inputs::new(node, base, &rows, &self.scope)
     }
+    fn share_gaps(&self, rows: &Range<u64>, args: &Args) {
+        for (_, slot) in args {
+            if let Some(Ok(bytes)) = slot.get()
+                && let Some(bridge) = &bytes.3
+            {
+                for (col, column) in self.cols.iter().enumerate() {
+                    for j in covering(column, rows) {
+                        if let Some(input) = self.inputs[col][j].lock().as_ref() {
+                            bridge.lend(&input.args);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn install(&self, d: &Scheduler, i: usize) -> VortexResult<usize> {
         let span = &self.strips[i].0;
         let cols = &self.cols;
@@ -883,6 +899,7 @@ impl File {
                     };
                     let mut input = self.inputs[col][i].lock().take().unwrap();
                     let start = now();
+                    self.share_gaps(&page.rows, &input.args);
                     let read = crate::reads::indexed(&input.args);
                     let mut at = Arrived::new(&read, &program.ctx, &self.scope);
                     at.offers = Some((

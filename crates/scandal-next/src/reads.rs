@@ -73,6 +73,9 @@ pub(crate) struct Reads<W> {
 struct Queue<W> {
     pending: BTreeMap<Address, Vec<Piece<W>>>,
     subscriptions: Vec<Piece<W>>,
+    // New subscribers inside an extent already being transferred ride
+    // that flight, even before its buffer enters the live index.
+    bridges: BTreeMap<Address, Vec<Instance<W>>>,
 }
 type Piece<W> = Weak<Slot<VortexResult<Bytes>, W>>;
 type Instance<W> = (Address, Piece<W>);
@@ -99,6 +102,7 @@ impl<W> Reads<W> {
             queue: Mutex::new(Queue {
                 pending: BTreeMap::new(),
                 subscriptions: vec![],
+                bridges: BTreeMap::new(),
             }),
         }
     }
@@ -169,12 +173,37 @@ pub(crate) fn bytes<W>(args: &Args<W>, span: &Address) -> Option<VortexResult<By
     args.iter().find(|(s, ..)| s == span)?.1.get().cloned()
 }
 
+/// A joined buffer can be the only copy of a later input. Before the
+/// first consumer releases it, give installed borrowers their own views.
+pub(crate) struct Bridge {
+    source: scope::Source,
+    start: u64,
+    bytes: Bytes,
+}
+
+impl Bridge {
+    pub(crate) fn lend<W>(&self, args: &Args<W>) {
+        for (key, slot) in args {
+            let span = key.span;
+            if slot.get().is_none()
+                && key.source == self.source
+                && span.offset >= self.start
+                && span.offset + u64::from(span.len) <= self.start + self.bytes.len() as u64
+            {
+                let at = (span.offset - self.start) as usize;
+                slot.offer(Ok(self.bytes.slice(at..at + span.len as usize)));
+            }
+        }
+    }
+}
+
 /// One read under way. The host has it, and only it can settle it.
 pub(crate) struct Flight<D: Driver> {
     scheduler: Weak<D>,
     records: Arc<Traffic>,
     pieces: Vec<Instance<D::User>>,
     credit: Charge,
+    bridge: bool,
     span: Span,
     start: u64,
 }
@@ -209,6 +238,15 @@ impl<D: Driver> Flight<D> {
         )
     }
 
+    fn close_bridge(d: &D, span: Span, pieces: &mut Vec<Instance<D::User>>) {
+        let key = Address {
+            span,
+            ..pieces[0].0.clone()
+        };
+        let late = d.reads().queue.lock().bridges.remove(&key).unwrap();
+        pieces.extend(late);
+    }
+
     pub fn land(self, now: u64, result: VortexResult<ByteBuffer>) {
         self.records
             .flying
@@ -220,13 +258,7 @@ impl<D: Driver> Flight<D> {
                 .fetch_add(self.span.len.into(), Relaxed);
             return;
         };
-        let Self {
-            pieces,
-            span,
-            start,
-            credit,
-            ..
-        } = self;
+        let span = self.span;
         let n = u64::from(span.len);
         let result = result.and_then(|b| {
             if b.len() as u64 == n {
@@ -235,15 +267,29 @@ impl<D: Driver> Flight<D> {
                 Err(vortex_err!("read of {span:?} returned {} bytes", b.len()))
             }
         });
-        let bytes = match result {
-            Ok(b) => d.reads().paid(
+        let Self {
+            mut pieces,
+            credit,
+            bridge,
+            start,
+            ..
+        } = self;
+        let result = result.map(|b| {
+            d.reads().paid(
                 Address {
                     span,
                     ..pieces[0].0.clone()
                 },
                 b,
                 credit,
-            ),
+            )
+        });
+        // Publish the live allocation before closing the subscription.
+        if bridge {
+            Self::close_bridge(&d, span, &mut pieces);
+        }
+        let bytes = match result {
+            Ok(b) => b,
             Err(e) => {
                 // A transport failure follows the same path as a parse failure.
                 // Each consumer knows whether it can proceed without this input.
@@ -252,7 +298,6 @@ impl<D: Driver> Flight<D> {
                         slot.land(Err(e.clone()), D::landed);
                     }
                 }
-                drop(credit);
                 return d.settle();
             }
         };
@@ -268,6 +313,13 @@ impl<D: Driver> Flight<D> {
                 .sum::<usize>();
             useful < bytes.0.len() && copies.extend(useful)
         };
+        let covered = (bridge && !pack).then(|| {
+            Arc::new(Bridge {
+                source: pieces[0].0.source.clone(),
+                start: span.offset,
+                bytes: bytes.clone(),
+            })
+        });
         let share = 1. / pieces.len() as f64;
         let mut first = true;
         for (addr, piece) in pieces {
@@ -288,6 +340,7 @@ impl<D: Driver> Flight<D> {
                     .paid(addr, copy, copies.split(s.len as usize).unwrap());
             }
             part.1 = share;
+            part.3 = covered.clone();
             slot.land(Ok(part), D::landed);
         }
         drop(copies);
@@ -296,13 +349,16 @@ impl<D: Driver> Flight<D> {
     }
 
     /// The host let go of it. What it was to bring is wanted again.
-    pub fn back(self) {
+    pub fn back(mut self) {
         self.records
             .flying
             .fetch_sub(self.span.len as usize, Relaxed);
         let Some(d) = self.scheduler.upgrade() else {
             return;
         };
+        if self.bridge {
+            Self::close_bridge(&d, self.span, &mut self.pieces);
+        }
         drop(self.credit);
         for (_, slot) in &self.pieces {
             if let Some(slot) = slot.upgrade() {
@@ -371,6 +427,18 @@ pub(crate) trait Driver: Sized {
             }
             if track {
                 queue.subscriptions.push(piece.clone())
+            }
+            if !queue.bridges.is_empty() {
+                let mut last = key.clone();
+                last.span.len = u32::MAX;
+                let end = key.span.offset + u64::from(key.span.len);
+                if let Some((_, late)) = queue.bridges.range_mut(..=last).rev()
+                    .take_while(|(a, _)| a.source == key.source)
+                    .find(|(a, _)| a.span.offset + u64::from(a.span.len) >= end)
+                {
+                    late.push((key, piece));
+                    continue;
+                }
             }
             added += u64::from(key.span.len);
             queue.pending.entry(key).or_default().push(piece);
@@ -628,7 +696,15 @@ pub(crate) trait Driver: Sized {
             offset: run.start,
             len: len as u32,
         };
+        if bridged > 0 {
+            let key = Address {
+                span,
+                ..pieces[0].0.clone()
+            };
+            queue.bridges.insert(key, Vec::new());
+        }
         Some(Flight {
+            bridge: bridged > 0,
             scheduler: Arc::downgrade(self),
             records: self.reads().traffic.clone(),
             pieces,

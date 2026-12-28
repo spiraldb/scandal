@@ -1,5 +1,6 @@
 //! The engine's types on the seam of the core, and what a host opens a scan with.
 use std::ops::Range;
+use std::sync::Arc;
 
 use vortex_buffer::{Alignment, ByteBuffer};
 
@@ -10,17 +11,22 @@ pub use load::{Load, load};
 pub use scandal_next_core::seam as core;
 
 #[derive(Clone)]
-pub struct Bytes(pub ByteBuffer, pub f64, Option<ByteBuffer>);
+pub struct Bytes(
+    pub ByteBuffer,
+    pub f64,
+    Option<ByteBuffer>,
+    pub(crate) Option<Arc<crate::reads::Bridge>>,
+);
 
 impl Bytes {
     pub(crate) fn new(data: ByteBuffer, trips: f64) -> Self {
-        Self(data, trips, None)
+        Self(data, trips, None, None)
     }
 
     // Both views refer to the same allocation. Only scan views prolong the
     // loan. A keyed parser can hand its view to the store independently.
     pub(crate) fn charged(data: ByteBuffer, credit: impl Send + Sync + 'static) -> Self {
-        Self(crate::scan::paid(data.clone(), credit), 0., Some(data))
+        Self(crate::scan::paid(data.clone(), credit), 0., Some(data), None)
     }
 
     /// The bytes as a recipe takes them. What a scheduler claims of their alignment ends here: whether
@@ -44,6 +50,7 @@ impl Bytes {
             self.0.slice_unaligned(range.clone()),
             self.1,
             self.2.as_ref().map(|b| b.slice_unaligned(range)),
+            None,
         )
     }
 

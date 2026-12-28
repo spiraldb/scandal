@@ -227,6 +227,16 @@ impl<T, W> Slot<T, W> {
         users.push(user);
     }
 
+    /// A passive loan may fill an unused input, never overtake its maker.
+    pub fn offer(&self, value: T) {
+        let users = self.users.lock().unwrap();
+        if users.is_empty() {
+            let unused = self.value.set(value);
+            drop(users);
+            drop(unused);
+        }
+    }
+
     pub fn land(&self, value: T, ready: impl Fn(W)) {
         let mut users = self.users.lock().unwrap();
         assert!(self.value.set(value).is_ok());

@@ -1316,3 +1316,56 @@ fn adjacent_inputs_only_split_for_exposed_transfer() {
         assert_eq!(scan.stats().reads, reads, "rate {rate}");
     }
 }
+
+#[test]
+fn a_request_inside_a_flying_gap_uses_the_original_read() {
+    let plan = direct_plan();
+    let query = Query {
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        rows: Some(RowSet::from_range(0..8)),
+        filter: None,
+        ordered: true,
+        wanted: Wanted::All,
+    };
+    let cfg = config();
+    let state = Program::new(plan, query, cfg.session.clone())
+        .unwrap()
+        .drive(cfg, true)
+        .unwrap();
+    let root = state.root.load();
+    let d = root.as_deref().unwrap().as_ref().unwrap();
+    let byte = |offset| scope::Address {
+        span: Span {
+            object: 0,
+            offset,
+            len: 1,
+        },
+        source: scope::Source::Number(0),
+        shared: false,
+        record: false,
+    };
+    for (issued, returned) in [(true, false), (false, false), (true, true)] {
+        let scope = Scope::default();
+        let (ends, _) = scope.keyed(vec![byte(0), byte(2)]);
+        let (middle, _) = scope.keyed(vec![byte(1)]);
+        d.subscribe(ends.clone());
+        let mut read = d.next_read(0, None).unwrap();
+        assert_eq!(read.span().len, 3);
+        if issued {
+            d.subscribe(middle.clone());
+            assert!(d.next_read(1, None).is_none(), "read byte 1 twice");
+        }
+        if returned {
+            read.back();
+            read = d.next_read(1, None).unwrap();
+            assert_eq!(read.span().len, 3);
+        }
+        read.land(2, Ok(vec![1, 42, 3].into()));
+        if !issued {
+            let first = ends[0].1.get().unwrap().as_ref().unwrap();
+            first.3.as_ref().unwrap().lend(&middle);
+        }
+        drop(ends);
+        assert_eq!(middle[0].1.get().unwrap().as_ref().unwrap().0[0], 42);
+    }
+}
