@@ -165,7 +165,7 @@ fn parse(
         .filter_map(|(id, col)| Some((id, usize::try_from(col).ok()?)))
         .collect();
     let file = Parsed {
-        tail: ByteBuffer::copy_from(tail.as_slice()),
+        tail: tail.clone(),
         version: trailer.version,
         rows: descriptor.length,
         arrow: arrow_schema(&schema)?,

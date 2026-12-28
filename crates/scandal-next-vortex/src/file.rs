@@ -141,7 +141,7 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
         move |(tail, prefix)| {
             let tail: vortex_buffer::ByteBuffer = match prefix {
                 Some(head) => [head.as_slice(), tail.as_slice()].concat().into(),
-                None => vortex_buffer::ByteBuffer::copy_from(tail.as_slice()),
+                None => tail.clone(),
             };
             let mut reader =
                 Footer::deserializer(tail.clone(), metadata_session(&decode)).with_size(len);

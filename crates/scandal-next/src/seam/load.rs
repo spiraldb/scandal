@@ -2,7 +2,9 @@
 //! A host steps it, asks for each read when it can start one, and hands over what lands. Nothing
 //! here waits or runs on its own.
 
-use crate::scan::{Memory, Read, paid};
+use crate::scan::{Memory, Read};
+use super::Bytes;
+use scandal_next_core::seam::Buffer;
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
 use scandal_next_core::work::Charge;
@@ -50,7 +52,7 @@ pub struct Load<T> {
 struct Requests {
     wanted: Vec<Span>,
     flying: Vec<Span>,
-    completed: Vec<(Span, VortexResult<ByteBuffer>)>,
+    completed: Vec<(Span, VortexResult<Bytes>)>,
 }
 
 type Timing = (Arc<scandal_next_core::Link>, fn() -> u64, u64);
@@ -74,7 +76,7 @@ impl Bind {
         io.flying.retain(|s| *s != span);
         match result {
             Some(Ok(bytes)) => {
-                let bytes = paid(bytes, self.credit);
+                let bytes = Bytes::charged(bytes, self.credit);
                 io.completed.push((span, Ok(bytes)));
             }
             Some(Err(error)) => io.completed.push((span, Err(error))),
@@ -85,14 +87,14 @@ impl Bind {
 
 /// What has landed, without overlaps.
 #[derive(Default)]
-struct Landed(Vec<(Span, ByteBuffer)>);
+struct Landed(Vec<(Span, Bytes)>);
 
 fn end(span: &Span) -> u64 {
     span.offset + u64::from(span.len)
 }
 
 impl Landed {
-    fn get(&self, span: Span) -> Option<ByteBuffer> {
+    fn get(&self, span: Span) -> Option<Bytes> {
         let mut parts = vec![];
         let mut at = span.offset;
         while at < end(&span) {
@@ -102,19 +104,11 @@ impl Landed {
                 .find(|(s, _)| s.object == span.object && (s.offset..end(s)).contains(&at))?;
             let stop = end(piece).min(end(&span));
             parts.push(
-                bytes.slice_unaligned((at - piece.offset) as usize..(stop - piece.offset) as usize),
+                bytes.slice((at - piece.offset) as usize..(stop - piece.offset) as usize),
             );
             at = stop;
         }
-        if parts.len() == 1 {
-            return parts.pop();
-        }
-        Some(ByteBuffer::from(
-            parts
-                .iter()
-                .flat_map(|part| part.iter().copied())
-                .collect::<Vec<_>>(),
-        ))
+        Some(Bytes::concat(&parts))
     }
 }
 
@@ -238,7 +232,7 @@ impl<T: Send + Sync + 'static> Load<T> {
         self.io
             .lock()
             .completed
-            .push((span, Ok(paid(bytes, credit))));
+            .push((span, Ok(Bytes::charged(bytes, credit))));
     }
 
     /// Parses what has landed. Without a value there is a read to ask for or one to wait for.
@@ -258,7 +252,7 @@ impl<T: Send + Sync + 'static> Load<T> {
         }
         let read = |address: &crate::execution::evaluation::Address| {
             let span = address.span;
-            let bytes = self.landed.get(span)?;
+            let mut bytes = self.landed.get(span)?;
             let trips = self
                 .landed
                 .0
@@ -271,7 +265,8 @@ impl<T: Send + Sync + 'static> Load<T> {
                         / s.len as f64
                 })
                 .sum();
-            Some(Ok(super::Bytes(bytes, trips)))
+            bytes.1 = trips;
+            Some(Ok(bytes))
         };
         let seen = Arrived::new(&read, &self.ctx, &self.scope);
         let root = catch_unwind(AssertUnwindSafe(|| seen.value(&self.root)))

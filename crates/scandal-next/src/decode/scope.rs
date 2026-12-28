@@ -384,14 +384,14 @@ impl<W> Scope<W> {
         if self.names.source(addr.span.object) == addr.source
             && let Some(bytes) = self.lent.iter().find_map(|r| r.lend(addr.span))
         {
-            return Some(Bytes(bytes, 0.));
+            return Some(Bytes::new(bytes, 0.));
         }
         if let Some(lend) = &self.resident
             && self.names.source(addr.span.object) == addr.source
         {
             return lend(addr.span)
                 .filter(|b| b.len() == addr.span.len as usize)
-                .map(|b| Bytes(b, 0.));
+                .map(|b| Bytes::new(b, 0.));
         }
         self.above.as_ref()?.lend(addr)
     }
@@ -432,7 +432,7 @@ impl<W> Scope<W> {
         suffix.span.len -= head.span.len;
         let tail = self.lend(&suffix)?;
         Some(read(&head)?.map(|head| {
-            Bytes(
+            Bytes::new(
                 [head.0.as_slice(), tail.0.as_slice()].concat().into(),
                 head.1,
             )

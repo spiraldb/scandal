@@ -68,7 +68,7 @@ pub(crate) fn array<T: Send + Sync + 'static>(
             let span = file.segment(block.as_::<Flat>().segment_id())?;
             Ok(Cell::read(span, |bytes| {
                 Ok(Step::Ready(
-                    ByteBuffer::copy_from(bytes.as_slice()),
+                    bytes.clone(),
                     bytes.len(),
                 ))
             })
