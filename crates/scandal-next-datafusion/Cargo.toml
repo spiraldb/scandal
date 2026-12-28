@@ -22,7 +22,7 @@ parking_lot = { workspace = true }
 scandal = { workspace = true }
 # Only its conversion of expressions.
 scandal-datafusion = { workspace = true }
-scandal-next = { path = "../scandal-next" }
+scandal-next = { path = "../scandal-next", features = ["gather"] }
 scandal-next-parquet = { path = "../scandal-next-parquet" }
 scandal-next-iceberg = { path = "../scandal-next-iceberg" }
 scandal-next-duckdb = { path = "../scandal-next-duckdb" }

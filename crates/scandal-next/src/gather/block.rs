@@ -97,6 +97,13 @@ impl Block {
                 Self::schedule(g, users, &scope, target, hits);
             }
             Shape::Struct { .. } => {
+                if g.columns.is_empty() {
+                    for hits in hits.chunk_by(|a, b| a.batch == b.batch) {
+                        if let Some(batch) = users[hits[0].batch as usize].upgrade() {
+                            batch.complete(g, hits.len());
+                        }
+                    }
+                }
                 for (col, &field) in g.columns.iter().enumerate() {
                     if Work::reuse(g, users, &hits, col, plan.rows())? {
                         continue;
@@ -368,15 +375,22 @@ impl Work {
                     return Ok(None);
                 };
                 let file = plan.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
-                vortex_ensure!(
-                    self.hits.iter().all(|h| h.lane < file.rows()),
-                    "position outside opened file"
-                );
+                // A directory reserves more addresses than a file contains.
+                let mut hits = self.hits.clone();
+                hits.retain(|hit| {
+                    if hit.lane < file.rows() {
+                        return true;
+                    }
+                    if let Some(batch) = self.users[hit.batch as usize].upgrade() {
+                        batch.exclude(g, hit.ordinal);
+                    }
+                    false
+                });
                 // Descendants retain the footer through their last turn.
                 let scope = Scope::below(&self.scope);
                 scope.keep(self.cells.clone());
                 scope.keep(at.cells.take());
-                Block::route(g, &self.users, &Arc::new(scope), file, self.hits.clone())?;
+                Block::route(g, &self.users, &Arc::new(scope), file, hits)?;
                 (g.notify)();
                 return Ok(None);
             }
@@ -498,31 +512,27 @@ impl Work {
             g.expansion.fetch_max(a.nbytes(), Relaxed);
             compact(a, ctx)
         };
-        if validity.is_none()
-            && let Some(all) = self.cover(g, &plan, &selected)
-        {
-            // A failure on a speculative lane says nothing about the
-            // subscribers. Retry just their lanes, including compaction.
-            match at
-                .chunk(&plan, 0, &all, &wanted, &mut ctx)
-                .and_then(|a| a.map(|v| pack(v, &mut ctx)).transpose())
-            {
+        let mut decode = |rows: &RowSet| -> VortexResult<Option<ArrayRef>> {
+            let mut array = at.chunk(&plan, 0, rows, &wanted, &mut ctx)?;
+            if let Some((valid, base)) = &validity {
+                let lanes = rows.shifted_forward(*base)?;
+                array = array
+                    .zip(at.chunk(valid, 0, &lanes, &wanted, &mut ctx)?)
+                    .map(|(a, flags)| ColumnPlan::mask(a, flags, &mut ctx))
+                    .transpose()?;
+            }
+            array.map(|a| pack(a, &mut ctx)).transpose()
+        };
+        if let Some(all) = self.cover(g, &plan, &selected) {
+            // Apply validity to the same lanes. A failure on a speculative
+            // lane says nothing about the subscribers. Retry just their lanes.
+            match decode(&all) {
                 Ok(array) => return Ok(array.map(|a| (a, all))),
                 Err(e) if short.get() => return Err(e),
                 Err(_) => (),
             }
         }
-        let mut array = at.chunk(&plan, 0, &selected, &wanted, &mut ctx)?;
-        if let Some((valid, base)) = validity {
-            let lanes = selected.shifted_forward(base)?;
-            array = array
-                .zip(at.chunk(&valid, 0, &lanes, &wanted, &mut ctx)?)
-                .map(|(a, flags)| ColumnPlan::mask(a, flags, &mut ctx))
-                .transpose()?;
-        }
-        array
-            .map(|a| pack(a, &mut ctx).map(|a| (a, selected)))
-            .transpose()
+        Ok(decode(&selected)?.map(|a| (a, selected)))
     }
 
     fn shared(&self, g: &Gather) -> bool {

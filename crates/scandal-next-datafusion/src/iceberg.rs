@@ -107,7 +107,12 @@ impl NextTable {
             .await
             .map_err(to_df)?;
         let empty = Plan::concat(table.dtype.clone(), vec![]).map_err(to_df)?;
-        Self::from_plan(files, Arc::new(empty), session, Some(table))
+        Self::from_plan(
+            files,
+            Arc::new(empty),
+            session,
+            Some((table, Arc::clone(state.runtime_env()))),
+        )
     }
 
     pub(crate) async fn directory(

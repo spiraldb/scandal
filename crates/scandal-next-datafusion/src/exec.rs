@@ -1,5 +1,6 @@
 //! The leaf of a physical plan.
 
+pub(crate) mod position;
 pub(crate) mod probe;
 mod reduce;
 pub(crate) mod topk;
@@ -66,6 +67,7 @@ pub struct NextExec {
     top_n: Option<TopN>,
     limit: Option<usize>,
     aggregate_rows: Option<std::ops::Range<u64>>,
+    addresses: Option<RowSet>,
     emit: ScanEmit,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -105,6 +107,7 @@ impl NextExec {
             emit: ScanEmit::Columns,
             limit,
             aggregate_rows: None,
+            addresses: None,
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -123,6 +126,7 @@ impl NextExec {
             emit: self.emit.clone(),
             limit: self.limit,
             aggregate_rows: self.aggregate_rows.clone(),
+            addresses: self.addresses.clone(),
             schema: Arc::clone(&self.schema),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -217,7 +221,7 @@ impl NextExec {
             (None, None) => Wanted::Candidates(advice),
         };
         Ok(Query {
-            rows,
+            rows: rows.or_else(|| self.addresses.clone()),
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype())
                 .map_err(to_df)?,
             emit: self.bind_output()?,

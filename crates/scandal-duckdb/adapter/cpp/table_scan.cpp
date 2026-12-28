@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
 #include <algorithm>
+#include "duckdb/common/vector/unified_vector_format.hpp"
+#include "duckdb/execution/execution_context.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 
 #include "data.hpp"
 #include "error.hpp"
@@ -56,6 +59,8 @@ struct TableScanSource {
     vector<LogicalType> types;
     vector<string> names;
     bool positioned = false;
+    string position;
+    idx_t key = DConstants::INVALID_INDEX;
 };
 
 struct TableScanBindData final : TableFunctionData {
@@ -92,10 +97,13 @@ struct TableScanGlobalState final : GlobalTableFunctionState {
 
     unique_ptr<CData> ffi_global;
     idx_t max_threads = 1;
+    bool finished = false;
 };
 
 struct TableScanLocalState final : LocalTableFunctionState {
     unique_ptr<CData> ffi_local;
+    unique_ptr<DataChunk> pending;
+    uint64_t announcement = 0;
 };
 
 void *GetFfiBind(const FunctionData *bind_data) {
@@ -108,7 +116,7 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
                                         vector<string> arg_values,
                                         vector<LogicalType> &return_types,
                                         vector<Identifier> &names,
-                                        optional_ptr<Binder> binder = nullptr, vector<Value> constants = {}, bool union_by_name = false) {
+                                        optional_ptr<Binder> binder = nullptr, vector<Value> constants = {}, bool union_by_name = false, string position = "", idx_t key = DConstants::INVALID_INDEX, bool revision = false) {
     vector<const char *> paths;
     vector<size_t> path_lens;
     paths.reserve(files.size());
@@ -139,6 +147,7 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
                                                             args.size(),
                                                             binder ? &uses_snapshot : nullptr,
                                                             &has_row_ids,
+                                                            revision || !position.empty(),
                                                             reinterpret_cast<duckdb_bind_result>(&result),
                                                             &error);
     if (error) {
@@ -154,6 +163,16 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
     source->positioned = has_row_ids && std::none_of(names.begin(), names.end(), [](const Identifier &name) {
         return name.GetIdentifierName() == "file_row_number";
     });
+    if (!position.empty()) {
+        for (auto &name : names) {
+            if (name == Identifier(position)) {
+                throw BinderException("Position column %s already exists", position);
+            }
+        }
+        source->positioned = true;
+        source->position = std::move(position);
+    }
+    source->key = key;
     source->files = std::move(files);
     source->union_by_name = union_by_name;
     source->constants = std::move(constants);
@@ -161,6 +180,25 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
     source->types = return_types;
     source->names = IdentifiersToStrings(names);
     return make_uniq<TableScanBindData>(std::move(table), std::move(source));
+}
+
+string PositionRevision(const TableScanBindData &bind) {
+    InsertionOrderPreservingMap<string> result;
+    duckdb_vx_error error = nullptr;
+    duckdb_position_revision(bind.ffi_table->DataPtr(), reinterpret_cast<duckdb_vx_string_map>(&result), &error);
+    if (error) {
+        throw BinderException(IntoErrString(error));
+    }
+    return result["revision"];
+}
+
+void Revision(ClientContext &, TableFunctionInput &input, DataChunk &output) {
+    auto &state = input.global_state->Cast<TableScanGlobalState>();
+    if (!state.finished) {
+        output.data[0].Append(Value(PositionRevision(input.bind_data->Cast<TableScanBindData>())));
+        output.SetCardinalityUnsafe(1);
+        state.finished = true;
+    }
 }
 
 unique_ptr<FunctionData> TableScanBind(ClientContext &context,
@@ -172,6 +210,22 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
     vector<Value> constants;
     bool union_by_name = false;
     vector<string> arg_values;
+    string position;
+    auto option = input.named_parameters.find(Identifier("position"));
+    if (option != input.named_parameters.end()) {
+        if (option->second.IsNull() || (position = StringValue::Get(option->second)).empty()) {
+            throw BinderException("Expected a position column name");
+        }
+        input.named_parameters.erase(option);
+    }
+    auto rev = input.named_parameters.find(Identifier("revision"));
+    string expected;
+    if (rev != input.named_parameters.end()) {
+        if (position.empty() || rev->second.IsNull() || (expected = StringValue::Get(rev->second)).empty()) {
+            throw BinderException("revision requires a position name and a saved revision");
+        }
+        input.named_parameters.erase(rev);
+    }
     if (info.name == "next_iceberg") {
         if (input.named_parameters.size() > 1) {
             throw BinderException("Choose one Iceberg snapshot selector");
@@ -234,17 +288,53 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
             }
         }
     }
-    for (idx_t idx = info.lists_files ? 1 : 0; idx < input.inputs.size(); idx++) {
-        if (input.inputs[idx].IsNull()) {
+    bool take = !input.input_table_types.empty();
+    idx_t key = DConstants::INVALID_INDEX;
+    if (take) {
+        for (idx_t i = 0; i < input.input_table_types.size(); ++i) {
+            if (input.input_table_names[i] == Identifier(position) && input.input_table_types[i] == LogicalType::UBIGINT) {
+                key = i;
+                break;
+            }
+        }
+        if (position.empty() || key == DConstants::INVALID_INDEX) {
+            throw BinderException("position must name a UBIGINT input column");
+        }
+    }
+    const idx_t args = info.name == "next_duckdb" ? 2 : (take ? 1 : input.inputs.size());
+    for (idx_t idx = info.lists_files ? 1 : 0; idx < args; idx++) {
+        if (input.inputs.at(idx).IsNull()) {
             throw BinderException("%s: argument %llu must not be NULL", info.name, idx + 1);
         }
         arg_values.push_back(StringValue::Get(input.inputs[idx]));
     }
-    auto bind = BindSource(context, info, std::move(files), std::move(arg_values), return_types, names, input.binder, std::move(constants), union_by_name);
+    const bool revision = input.table_function.function == Revision;
+    auto bind = BindSource(context, info, std::move(files), std::move(arg_values), return_types, names, input.binder,
+                           std::move(constants), union_by_name, position, key, revision);
+    if (revision) {
+        names = {Identifier("revision")};
+        return_types = {LogicalType::VARCHAR};
+        return bind;
+    }
+    if (!expected.empty() && expected != PositionRevision(*bind)) {
+        throw BinderException("Stale position revision");
+    }
+    if (take) {
+        names.insert(names.end(), input.input_table_names.begin(), input.input_table_names.end());
+        return_types.insert(return_types.end(), input.input_table_types.begin(), input.input_table_types.end());
+        return bind;
+    }
     // Only a single snapshot with exact physical positions has a stable
     // identity shared by the key scan and DuckDB's deferred payload fetch.
     if (bind->source->positioned) {
         auto &fn = input.table_function;
+        if (!position.empty()) {
+            // Only our complex-filter hook knows the meaning of the virtual
+            // address. Leave other operations on it with DuckDB.
+            fn.filter_pushdown = false;
+            fn.serialize = nullptr;
+            fn.deserialize = nullptr;
+        }
         fn.late_materialization = true;
         fn.get_row_id_columns = [](auto &, auto) -> vector<column_t> {
             return {MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER};
@@ -456,6 +546,18 @@ bool OutsideDomain(const LogicalGet &get, const TableScanBindData &bind, const E
            (v < Value::Numeric(v.type(), facts.minimum) || v > Value::Numeric(v.type(), facts.maximum));
 }
 
+bool UsesPosition(const LogicalGet &get, const Expression &expr) {
+    bool found = false;
+    ExpressionIterator::VisitExpression<BoundColumnRefExpression>(expr, [&](const BoundColumnRefExpression &col) {
+        const auto &id = col.Binding();
+        if (id.table_index == get.table_index && id.column_index < get.GetColumnIds().size() &&
+            get.GetColumnIds()[id.column_index].GetPrimaryIndex() == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
+            found = true;
+        }
+    });
+    return found;
+}
+
 void TableScanPushdownComplexFilter(ClientContext &,
                                     LogicalGet &get,
                                     FunctionData *bind_data,
@@ -464,6 +566,14 @@ void TableScanPushdownComplexFilter(ClientContext &,
     void *const ffi_bind = GetFfiBind(bind_data);
     duckdb_vx_error error = nullptr;
     for (auto iter = filters.begin(); iter != filters.end();) {
+        if (!bind.source->position.empty() && UsesPosition(get, **iter)) {
+            if (duckdb_position_expression(ffi_bind, reinterpret_cast<duckdb_vx_expr>(iter->get()))) {
+                iter = filters.erase(iter);
+            } else {
+                ++iter;
+            }
+            continue;
+        }
         if (OutsideDomain(get, bind, **iter)) {
             ++iter;
             continue;
@@ -610,9 +720,66 @@ virtual_column_map_t TableScanVirtualColumns(ClientContext &, optional_ptr<Funct
     result.insert({COLUMN_IDENTIFIER_EMPTY, TableColumn(Identifier(""), LogicalType::BOOLEAN)});
     if (data && data->Cast<TableScanBindData>().source->positioned) {
         result.insert({MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER,
-                       TableColumn(Identifier(""), LogicalType::UBIGINT)});
+                       TableColumn(Identifier(data->Cast<TableScanBindData>().source->position), LogicalType::UBIGINT)});
     }
     return result;
+}
+
+// A pipeline worker owns its Gather and one copied input. DuckDB may
+// recycle the input as soon as NEED_MORE_INPUT is returned.
+unique_ptr<LocalTableFunctionState> TakeLocal(ExecutionContext &, TableFunctionInitInput &, GlobalTableFunctionState *) {
+    auto local = make_uniq<TableScanLocalState>();
+    duckdb_vx_error error = nullptr;
+    local->ffi_local.reset(reinterpret_cast<CData *>(duckdb_table_take_init(&error)));
+    if (error) {
+        throw IOException(IntoErrString(error));
+    }
+    return local;
+}
+
+void Deliver(ExecutionContext &ctx, TableFunctionInput &data, const vector<uint64_t> &ids, DataChunk &output) {
+    auto &bind = data.bind_data->Cast<TableScanBindData>();
+    auto &local = data.local_state->Cast<TableScanLocalState>();
+    auto input = std::move(local.pending);
+    DataChunk payload;
+    payload.Initialize(ctx.client, bind.source->types);
+    auto previous = input ? input->size() : 0;
+    SelectionVector keep(previous);
+    duckdb_vx_error error = nullptr;
+    duckdb_table_take(bind.ffi_table->DataPtr(), reinterpret_cast<duckdb_client_context>(&ctx.client),
+                      local.ffi_local->DataPtr(), local.announcement++, ids.data(), ids.size(),
+                      reinterpret_cast<duckdb_data_chunk>(&payload), keep.data(), previous, &error);
+    if (error) {
+        throw IOException(IntoErrString(error));
+    }
+    if (input && payload.size()) {
+        for (idx_t i = 0; i < payload.ColumnCount(); ++i) {
+            output.data[i].Reference(payload.data[i]);
+        }
+        output.Slice(*input, keep, payload.size(), payload.ColumnCount());
+    }
+    output.SetCardinalityUnsafe(payload.size());
+}
+
+OperatorResultType Take(ExecutionContext &ctx, TableFunctionInput &data, DataChunk &input, DataChunk &output) {
+    if (!input.size()) {
+        return OperatorResultType::NEED_MORE_INPUT;
+    }
+    auto &bind = data.bind_data->Cast<TableScanBindData>();
+    UnifiedVectorFormat key;
+    input.data[bind.source->key].ToUnifiedFormat(key);
+    auto values = key.GetData<uint64_t>();
+    vector<uint64_t> ids(input.size());
+    for (idx_t i = 0; i < input.size(); i++) {
+        auto j = key.sel->get_index(i);
+        ids[i] = key.validity.RowIsValid(j) ? values[j] : UINT64_MAX;
+    }
+    Deliver(ctx, data, ids, output);
+    auto &pending = data.local_state->Cast<TableScanLocalState>().pending;
+    pending = make_uniq<DataChunk>();
+    pending->Initialize(ctx.client, input.GetTypes());
+    input.Copy(*pending);
+    return OperatorResultType::NEED_MORE_INPUT;
 }
 
 TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_args,
@@ -621,16 +788,17 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
         arguments.emplace_back(LogicalType::VARCHAR);
     }
     TableFunction fn(Identifier(info->name), std::move(arguments), TableScanFunction, TableScanBind);
-    if (info->name == "next_iceberg") {
-        fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
-            options.Add("snapshot_id", LogicalType::BIGINT).Add("ref", LogicalType::VARCHAR)
-                .Add("timestamp", LogicalType::BIGINT);
-        });
-    }
-    if (info->name == "next_parquet" || info->name == "next_vortex") {
-        fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
-            options.Add("filename", LogicalType::ANY).Add("hive_partitioning", LogicalType::BOOLEAN)
-                .Add("allow_empty", LogicalType::BOOLEAN).Add("union_by_name", LogicalType::BOOLEAN);
+    if (info->name == "next_duckdb" || info->name == "next_iceberg" ||
+        info->name == "next_parquet" || info->name == "next_vortex") {
+        fn.GetSignature().WithTypedKwargs("options", [&](TypedKwargs &options) {
+            options.Add("position", LogicalType::VARCHAR).Add("revision", LogicalType::VARCHAR);
+            if (info->name == "next_iceberg") {
+                options.Add("snapshot_id", LogicalType::BIGINT).Add("ref", LogicalType::VARCHAR)
+                    .Add("timestamp", LogicalType::BIGINT);
+            } else if (info->name != "next_duckdb") {
+                options.Add("filename", LogicalType::ANY).Add("hive_partitioning", LogicalType::BOOLEAN)
+                    .Add("allow_empty", LogicalType::BOOLEAN).Add("union_by_name", LogicalType::BOOLEAN);
+            }
         });
     }
     fn.function_info = info;
@@ -700,6 +868,40 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
         auto transaction = CatalogTransaction::GetSystemTransaction(db);
         CreateTableFunctionInfo create(std::move(functions));
         catalog.CreateFunction(transaction, create);
+        if (info->name == "next_parquet" || info->name == "next_vortex" ||
+            info->name == "next_iceberg" || info->name == "next_duckdb") {
+            vector<LogicalType> args {info->name == "next_iceberg" ? LogicalType::VARCHAR : LogicalType::ANY};
+            args.insert(args.end(), extra_args, LogicalType::VARCHAR);
+            Identifier rev_name("next_revision_" + info->name.substr(5));
+            TableFunction rev(rev_name, args, Revision, TableScanBind);
+            rev.function_info = info;
+            rev.init_global = [](ClientContext &, TableFunctionInitInput &) -> unique_ptr<GlobalTableFunctionState> {
+                return make_uniq<TableScanGlobalState>();
+            };
+            CreateTableFunctionInfo rev_create(std::move(rev));
+            catalog.CreateFunction(transaction, rev_create);
+            args.emplace_back(LogicalType::TABLE);
+            Identifier take_name("next_take_" + info->name.substr(5));
+            TableFunctionSet takes(take_name);
+            {
+                TableFunction fn(take_name, args, nullptr, TableScanBind);
+                fn.function_info = info;
+                fn.init_local = TakeLocal;
+                fn.in_out_function = Take;
+                fn.in_out_function_final = [](ExecutionContext &ctx, TableFunctionInput &data, DataChunk &output) {
+                    if (data.local_state->Cast<TableScanLocalState>().pending) {
+                        Deliver(ctx, data, {}, output);
+                    }
+                    return OperatorFinalizeResultType::FINISHED;
+                };
+                fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
+                    options.Add("position", LogicalType::VARCHAR).Add("revision", LogicalType::VARCHAR);
+                });
+                takes.AddFunction(std::move(fn));
+            }
+            CreateTableFunctionInfo take_create(std::move(takes));
+            catalog.CreateFunction(transaction, take_create);
+        }
         return DuckDBSuccess;
     } catch (const std::exception &e) {
         DUCKDB_LOG_ERROR(db, "Failed to create the " + string(name) + " function: " + ErrorData(e).Message());

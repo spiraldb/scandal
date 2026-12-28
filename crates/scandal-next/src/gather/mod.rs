@@ -134,10 +134,7 @@ impl Gather {
             }) as Arc<dyn Fn() + Send + Sync>,
             None => config.notify,
         };
-        vortex_ensure!(
-            !columns.is_empty() && plan.dtype().is_struct(),
-            "expected projected fields"
-        );
+        vortex_ensure!(plan.dtype().is_struct(), "expected projected fields");
         let fields = plan.dtype().as_struct_fields();
         vortex_ensure!(
             columns.iter().all(|&i| i < fields.names().len()),
@@ -219,10 +216,6 @@ impl Gather {
     }
 
     fn enqueue(&self, id: u64, positions: Arc<[u64]>) -> VortexResult<()> {
-        vortex_ensure!(
-            positions.iter().all(|&r| r < self.plan.rows()),
-            "position outside file"
-        );
         vortex_ensure!(
             positions.len() <= self.batch_rows.min(u32::MAX as usize),
             "batch too large"
@@ -429,6 +422,10 @@ impl Gather {
                 batch.publish(self)?;
             }
             for (j, &row) in batch.positions.iter().enumerate() {
+                if row >= self.plan.rows() {
+                    batch.exclude(self, j as u32);
+                    continue;
+                }
                 let (group, lane) = match self.plan.shape() {
                     Shape::Concat { row_ends, .. } => locate(row_ends, row),
                     _ => (0, row),

@@ -79,7 +79,7 @@ impl Version {
         Ok(Self::Local(meta.len(), meta.modified()?, id))
     }
 
-    fn revision(&self) -> Vec<u8> {
+    pub(crate) fn revision(&self) -> Vec<u8> {
         match self {
             Version::Local(len, modified, id) => {
                 let changed = u32::try_from(id[3]).ok().and_then(|ns| {
@@ -400,8 +400,22 @@ impl Files {
         reader.read(&self.0, &(), span, wait)
     }
 
-    // Discovery only. Load and Scan enter drive before the pull.
-    async fn read(self: &Arc<Self>, span: Span) -> VortexResult<ByteBuffer> {
+    pub(crate) async fn pin_positions(self: &Arc<Self>) -> VortexResult<()> {
+        for i in 0..self.len() {
+            if self.0.version(i).is_none() {
+                self.read(Span {
+                    object: i as u32,
+                    offset: 0,
+                    len: 0,
+                })
+                .await?;
+            }
+        }
+        self.validate(None).await
+    }
+
+    // Discovery and caller-driven Gather. Load and Scan enter drive before the pull.
+    pub(crate) async fn read(self: &Arc<Self>, span: Span) -> VortexResult<ByteBuffer> {
         let files = Arc::clone(self);
         let call = async move { files.start(span).await };
         match self.0.locations[span.object as usize] {
