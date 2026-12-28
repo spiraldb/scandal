@@ -29,6 +29,11 @@ pub(crate) fn retain<W>(
     let mut made = 0;
     let mut held: Vec<Backing> = vec![];
     for part in array.depth_first_traversal() {
+        // Boolean validity constants store their scalar inline. Their buffer
+        // is freshly serialized on every access and has no owner to charge.
+        if part.dtype().is_boolean() && part.is::<vortex_array::arrays::Constant>() {
+            continue;
+        }
         for b in part.buffers() {
             let capacity = b.backing_capacity();
             if capacity == 0 {
@@ -71,6 +76,9 @@ pub(crate) fn retain<W>(
 /// taking a slice or moving the array out of Delivery keeps it paid.
 #[cfg(feature = "gather")]
 pub(crate) fn export(mut array: ArrayRef, held: &[Backing]) -> VortexResult<ArrayRef> {
+    if array.dtype().is_boolean() && array.is::<vortex_array::arrays::Constant>() {
+        return Ok(array);
+    }
     if !array.slots().is_empty() {
         let slots = array
             .slots()

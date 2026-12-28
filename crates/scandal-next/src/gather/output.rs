@@ -7,7 +7,7 @@ use scandal_next_core::work::Charge;
 use std::sync::atomic::AtomicUsize;
 use vortex_array::{
     ArrayRef, IntoArray,
-    arrays::{BoolArray, ChunkedArray, Primitive, PrimitiveArray, StructArray, VarBinView},
+    arrays::{ChunkedArray, Primitive, PrimitiveArray, StructArray, VarBinView},
     builders::{ArrayBuilder, VarBinViewBuilder},
     builtins::ArrayBuiltins,
     match_each_native_ptype,
@@ -198,13 +198,10 @@ impl Batch {
                         Validity::AllValid
                     } else {
                         let masks = masks()?;
-                        Validity::Array(
-                            BoolArray::from_iter(
-                                lanes
-                                    .clone()
-                                    .map(|(s, i)| masks[s as usize].value(i as usize)),
-                            )
-                            .into_array(),
+                        Validity::from_iter(
+                            lanes
+                                .clone()
+                                .map(|(s, i)| masks[s as usize].value(i as usize)),
                         )
                     };
                     match_each_native_ptype!(ptype, |T| { primitive::<T>(parts, map, validity) })

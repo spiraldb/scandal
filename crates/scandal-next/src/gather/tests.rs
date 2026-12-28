@@ -1239,6 +1239,7 @@ fn text_scatter_preserves_nulls_and_repeated_long_values() {
         Config::new(scandal::session::new_scan_session()),
     );
     g.announce(1, Arc::from([1, 0, 1])).unwrap();
+    g.announce(2, Arc::from([0, 0])).unwrap();
     g.end();
     while g.turn().unwrap() {}
     let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
@@ -1255,6 +1256,14 @@ fn text_scatter_preserves_nulls_and_repeated_long_values() {
     for i in [0, 2] {
         assert_eq!(text.bytes_at(i).as_slice(), long.as_bytes());
     }
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(nulls)) = g.pop().unwrap() else {
+        panic!()
+    };
+    let a = nulls.array.execute::<StructArray>(ctx).unwrap();
+    assert_eq!(a.len(), 2);
+    assert!(a.unmasked_field(0).is_invalid(0, ctx).unwrap());
+    assert!(a.unmasked_field(0).is_invalid(1, ctx).unwrap());
 }
 
 #[test]
