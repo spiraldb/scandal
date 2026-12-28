@@ -124,7 +124,7 @@ impl File {
                 Want::Page(col, i, open) => (col, i, open),
                 Want::Evidence(i, goal, args) => {
                     io::fetch(d, self.position(i), after, &mut pending,
-                        goal.map(|op| (self.g, op)), i, &args);
+                        Some((self.g, goal)), i, &args);
                     continue;
                 }
             };
@@ -321,7 +321,8 @@ impl File {
                 let previous = self.proofs.load();
                 let tests = &previous.as_ref().unwrap().1;
                 let before = self.undecided(range, tests, id);
-                let read = |s: &Address| io::bytes(args, s);
+                let inputs = std::mem::take(&mut *args.lock());
+                let read = |s: &Address| io::bytes(&inputs, s);
                 let at = Arrived::new(&read, &program.ctx, &self.scope);
                 let (mut decided, mut rejected) = (0, 0);
                 if let Some(table) = program.table(cell, &at) {

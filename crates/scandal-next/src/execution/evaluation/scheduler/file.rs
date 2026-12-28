@@ -34,7 +34,7 @@ struct Table {
     col: usize,
     kind: Kind,
     cell: Arc<dyn AnyCell>,
-    args: Args,
+    args: Mutex<Args>,
     buyer: OnceLock<Purchase>,
     left: AtomicUsize,
     installed: AtomicBool,
@@ -312,7 +312,7 @@ impl Scheduler {
                     col: i,
                     kind,
                     cell,
-                    args: inputs,
+                    args: Mutex::new(inputs),
                     buyer: OnceLock::new(),
                     installed: AtomicBool::new(false),
                 }
@@ -501,11 +501,6 @@ impl File {
             room = room.saturating_sub(self.install(d, i)?);
             // Planning walks each stretch once, including on a reordered visit.
             self.unvisited.fetch_sub(1, Relaxed);
-            for t in &self.cold {
-                if span.start < t.range.end && t.range.start < span.end {
-                    t.left.fetch_sub(1, Relaxed);
-                }
-            }
             let pos = self.position(i);
             let strip = self.strip(i);
             {
@@ -888,3 +883,10 @@ impl File {
 #[cfg(test)]
 #[path = "tests/cost.rs"]
 mod cost;
+
+#[cfg(test)]
+impl File {
+    pub(super) fn released_map_inputs(&self) -> bool {
+        self.cold.iter().all(|t| t.args.lock().is_empty())
+    }
+}

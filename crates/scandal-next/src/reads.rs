@@ -329,7 +329,7 @@ impl<D: Driver> Flight<D> {
         for (_, slot) in &self.pieces {
             if let Some(slot) = slot.upgrade() { slot.issued.store(0, Relaxed); }
         }
-        d.add(false, self.pieces.into_iter());
+        d.add(false, |_| self.pieces.into_iter());
         d.settle()
     }
 }
@@ -367,7 +367,7 @@ pub(crate) trait Driver: Sized {
         true
     }
 
-    fn add(&self, first: bool, args: impl Iterator<Item = Instance<Self::User>>) {
+    fn add<I: Iterator<Item = Instance<Self::User>>>(&self, first: bool, args: impl FnOnce(usize) -> I) {
         let io = self.reads();
         let mut cancelled = vec![];
         let mut queue = io.queue.lock();
@@ -378,7 +378,7 @@ pub(crate) trait Driver: Sized {
                 .retain(|p| p.upgrade().is_some_and(|s| s.get().is_none()));
         }
         let mut added = 0;
-        for (key, piece) in args {
+        for (key, piece) in args(queue.pending.len()) {
             if !self.wanted(&piece, &mut cancelled) {
                 continue;
             }
@@ -396,7 +396,7 @@ pub(crate) trait Driver: Sized {
     fn subscribe(&self, args: Args<Self::User>) {
         self.add(
             true,
-            args.into_iter()
+            |_| args.into_iter()
                 .map(|(addr, slot)| (addr, Arc::downgrade(&slot))),
         );
         self.changed()

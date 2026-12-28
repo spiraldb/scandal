@@ -347,6 +347,14 @@ impl File {
         drop(state);
         drop(cancelled);
         drop(replaced);
+        for map in &self.cold {
+            if strip.rows.start < map.range.end && map.range.start < strip.rows.end
+                && map.left.fetch_sub(1, AcqRel) == 1
+            {
+                let unused = std::mem::take(&mut *map.args.lock());
+                drop(unused);
+            }
+        }
         if let Some(id) = first {
             let (early, late) = ready
                 .into_iter()

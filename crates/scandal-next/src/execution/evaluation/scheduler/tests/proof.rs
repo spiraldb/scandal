@@ -297,6 +297,7 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
         latency_ns: 1,
         bytes_per_s: 1_000_000_000,
     };
+    let held = d.active[0].load_full().unwrap();
     let mut outstanding = d.outstanding();
     assert_eq!(outstanding, 2);
     assert_eq!(Scheduler::after_wave(d.outstanding(), link), 1);
@@ -321,6 +322,7 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
             _ => panic!("the map excludes every row"),
         }
     }
+    assert!(held.released_map_inputs());
     assert!(d.learning.values().any(|s| s.get(0).recipe() >= 50_000.));
 }
 

@@ -136,12 +136,13 @@ type SendWork<'a> = Push<'a, Op>;
 #[derive(Clone)]
 enum Want {
     Page(usize, usize, bool),
-    Evidence(usize, Option<Goal>, Args),
+    Evidence(usize, Goal, Args),
 }
 #[derive(Default)]
 struct Fields {
     at: u64,
     wants: Vec<Want>,
+    companions: Vec<(u64, Args)>,
 }
 
 fn halfway(mean: u64, ns: u64) -> u64 {
@@ -676,7 +677,7 @@ impl Scheduler {
                 if matches!(goal, Goal::Describe) {
                     self.describe(g, &expose, after)?;
                 } else if let Some(file) = self.active[g].load_full() {
-                    let mut fields = Fields { at: begin, wants: vec![] };
+                    let mut fields = Fields { at: begin, ..Default::default() };
                     file.run(
                         self,
                         goal,
@@ -688,9 +689,11 @@ impl Scheduler {
                         seat,
                         now,
                     )?;
+                    let companions = std::mem::take(&mut fields.companions);
                     if !fields.wants.is_empty() {
                         self.offer(file.offer(self, fields, after))
                     }
+                    if !companions.is_empty() { self.ride(companions) }
                 }
                 // The reads include file descriptions, so their work
                 // must contribute to CPU per landing too.
