@@ -481,19 +481,28 @@ fn gather_selected(
     validity: &mut BitBufferMut,
     mut read: impl FnMut(usize) -> VortexResult<u32>,
 ) -> VortexResult<()> {
+    // Reserve both outputs once. A selected null consumes an output slot
+    // but no physical code. Only those holes need to edit the validity.
+    let count = selected.true_count();
+    let start = codes.len();
+    codes.push_n(0, count);
+    let mut out = &mut codes.as_mut_slice()[start..];
+    let first = validity.len();
+    validity.append_n(true, count);
     let words = valid.chunks();
     let keep = selected.chunks();
     for (bits, mut rows) in words.iter_padded().zip(keep.iter_padded()) {
-        while rows != 0 {
+        let n = rows.count_ones() as usize;
+        let offset = first + count - out.len();
+        let (slots, rest) = out.split_at_mut(n);
+        out = rest;
+        for (i, slot) in slots.iter_mut().enumerate() {
             let bit = rows & rows.wrapping_neg();
-            let present = bits & bit != 0;
-            let code = if present {
-                read(base + (bits & (bit - 1)).count_ones() as usize)?
+            if bits & bit != 0 {
+                *slot = read(base + (bits & (bit - 1)).count_ones() as usize)?;
             } else {
-                0
-            };
-            codes.push(code);
-            validity.append(present);
+                validity.unset(offset + i);
+            }
             rows &= rows - 1;
         }
         base += bits.count_ones() as usize;
@@ -513,7 +522,9 @@ mod tests {
             let mut codes = BufferMut::empty();
             let mut out = BitBufferMut::with_capacity(len);
             let mut rank = 17;
-            let mut expected = vec![];
+            codes.push(11);
+            out.append(true);
+            let mut expected = vec![(11, true)];
             for (present, selected) in valid.iter().zip(keep.iter()) {
                 if selected {
                     expected.push((if present { rank } else { 0 }, present));
