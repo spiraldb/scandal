@@ -195,11 +195,13 @@ impl BoundQuery {
                 });
             }
         }
-        // Empty lists disappear during projection. Counting their occurrences
-        // first only pays when a predicate can discard rows or a limit needs
-        // the exact output boundary. Otherwise keep the list out of the tests
-        // so parent predicates can settle before any elements are decoded.
-        let test = (limited || spec.element_filter.is_some() || spec.post_filter.is_some())
+        // Projection already drops empty lists and applies the element filter.
+        // If the list is the only output input, expanding it to parent numbers
+        // first cannot save any sibling reads. Preserve limit and error order.
+        let test = (limited
+            || fallible
+            || spec.post_filter.is_some()
+            || self.projected > 1 && spec.element_filter.is_some())
             .then(|| self.conditions.expand(input, program, fallible))
             .transpose()?;
         self.unnest = Some(Unnest {
