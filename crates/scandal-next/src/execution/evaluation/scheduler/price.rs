@@ -94,9 +94,39 @@ impl Price {
     }
 }
 
-// Count disjoint runs after rounding survivors out to page boundaries.
+// Price the same union whichever side is shorter to walk. At unit
+// width the bitmap itself is the coverage. Count rising edges in words.
 fn coverage(span: &Range<u64>, live: &RowSet, width: u64) -> (u64, u64) {
     let n = span.end - span.start;
+    if live.is_bitmap() {
+        if width == 1
+            && let Some(bits) = live.bounds().and_then(|r| live.slice_to_mask(r))
+            && let vortex_mask::AllOr::Some(bits) = bits.bit_buffer()
+        {
+            let mut previous = 0;
+            let mut runs = 0;
+            for word in bits.chunks().iter_padded() {
+                runs += u64::from((word & !((word << 1) | previous)).count_ones());
+                previous = word >> 63;
+            }
+            return (live.len(), runs);
+        }
+        if n.div_ceil(width) < live.len() {
+            let (mut covered, mut runs, mut last) = (0, 0, false);
+            let mut start = span.start;
+            while start < span.end {
+                let end = start.saturating_add(width).min(span.end);
+                let hit = live.overlaps_range(start..end);
+                if hit {
+                    covered += end - start;
+                    runs += u64::from(!last);
+                }
+                last = hit;
+                start = end;
+            }
+            return (covered, runs);
+        }
+    }
     let (mut through, mut covered, mut runs) = (0, 0, 0u64);
     live.visit_runs(|run| {
         let first = (run.start - span.start) / width * width;
