@@ -6,7 +6,6 @@ mod reduce;
 pub(crate) mod topk;
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
@@ -75,14 +74,7 @@ pub struct NextExec {
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
-    running: OnceLock<Result<Running, Arc<DataFusionError>>>,
-}
-
-/// One execution. Partitions may start at different times, and one that starts after the end gets nothing.
-struct Running {
-    host: Arc<Host>,
-    /// Partitions that have been started.
-    started: Vec<AtomicBool>,
+    running: OnceLock<Result<Arc<Host>, Arc<DataFusionError>>>,
 }
 
 impl NextExec {
@@ -168,7 +160,7 @@ impl NextExec {
 
     /// Of the execution, if it has begun.
     pub fn stats(&self) -> Option<Stats> {
-        Some(self.running.get()?.as_ref().ok()?.host.scan.stats())
+        Some(self.running.get()?.as_ref().ok()?.scan.stats())
     }
 
     fn bind_output(&self) -> Result<Emit> {
@@ -262,15 +254,9 @@ impl NextExec {
         .map_err(to_df)
     }
 
-    fn execution(&self, open: impl FnOnce() -> Result<Arc<Host>>) -> Result<&Running> {
+    fn execution(&self, open: impl FnOnce() -> Result<Arc<Host>>) -> Result<&Arc<Host>> {
         self.running
-            .get_or_init(|| {
-                let host = open().map_err(Arc::new)?;
-                let started = (0..self.partitions())
-                    .map(|_| AtomicBool::new(false))
-                    .collect();
-                Ok(Running { host, started })
-            })
+            .get_or_init(|| open().map_err(Arc::new))
             .as_ref()
             .map_err(|e| DataFusionError::Shared(Arc::clone(e)))
     }
@@ -282,13 +268,7 @@ impl NextExec {
                 self.partitions()
             );
         }
-        let Running { host, started } = self.execution(|| self.start(task))?;
-        if started[partition].swap(true, Relaxed) {
-            return internal_err!(
-                "partition {partition} of NextExec has been executed, and reset_state is needed for another execution"
-            );
-        }
-        Ok(host.partition())
+        self.execution(|| self.start(task))?.partition(partition)
     }
 }
 
