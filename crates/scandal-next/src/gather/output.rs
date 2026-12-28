@@ -125,22 +125,42 @@ impl Batch {
         let mut names = vec![];
         for (&i, col) in g.columns.iter().zip(&self.columns) {
             let dtype = schema.field_by_index(i).unwrap();
+
             names.push(schema.names()[i].clone());
             // The last subscriber owns this column. Borrow the block
             // owners once and leave them intact for a possible retry.
             let column = std::mem::take(&mut *col.lock());
             let parts = &column.parts;
-            let mut skip = missing.iter().copied().peekable();
-            let lanes =
-                column.lanes.iter().enumerate().filter_map(|(i, &lane)| {
-                    skip.next_if_eq(&(i as u32)).is_none().then_some(lane)
-                });
+            // Keep the common lane walk exact-sized. Missing ordinals
+            // are sparse and the original map must survive a credit retry.
+            let live;
+            let lanes = if missing.is_empty() {
+                column.lanes.as_slice()
+            } else {
+                let mut skip = missing.iter().copied().peekable();
+                live = column
+                    .lanes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &lane)| skip.next_if_eq(&(i as u32)).is_none().then_some(lane))
+                    .collect::<Vec<_>>();
+                live.as_slice()
+            }
+            .iter()
+            .copied();
             let array = if parts.is_empty() {
                 lists::empty(&dtype)
             } else {
+                let mut masks = || {
+                    parts
+                        .iter()
+                        .map(|a| a.validity()?.execute_mask(a.len(), &mut ctx))
+                        .collect::<VortexResult<Vec<_>>>()
+                };
                 // The destination already knows its source and lane. A
                 // chunked take would sort them back into source order.
                 if matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
+                    let masks = masks()?;
                     let mut out = VarBinViewBuilder::with_capacity_in(
                         dtype.clone(),
                         column.lanes.len() - missing.len(),
@@ -155,7 +175,7 @@ impl Batch {
                     for (source, lane) in lanes {
                         let a = &values[source as usize];
                         let i = lane as usize;
-                        if dtype.is_nullable() && parts[source as usize].is_invalid(i, &mut ctx)? {
+                        if !masks[source as usize].value(i) {
                             out.append_null();
                         } else {
                             let view = &a.views()[i];
@@ -168,19 +188,32 @@ impl Batch {
                         }
                     }
                     out.finish_into_varbinview().into_array()
-                } else if let DType::Primitive(
-                    ptype,
-                    vortex_array::dtype::Nullability::NonNullable,
-                ) = dtype
-                {
+                } else if let DType::Primitive(ptype, _) = dtype {
+                    let validity = if !dtype.is_nullable() {
+                        Validity::NonNullable
+                    } else if parts.iter().all(|p| {
+                        matches!(p.validity(), Ok(Validity::AllValid | Validity::NonNullable))
+                    }) {
+                        Validity::AllValid
+                    } else {
+                        let masks = masks()?;
+                        Validity::from_iter(
+                            lanes
+                                .clone()
+                                .map(|(s, i)| masks[s as usize].value(i as usize)),
+                        )
+                    };
                     match_each_native_ptype!(ptype, |T| {
                         let owners = parts
                             .iter()
                             .map(|p| p.as_opt::<Primitive>().unwrap())
                             .collect::<Vec<_>>();
                         let slices = owners.iter().map(|a| a.as_slice::<T>()).collect::<Vec<_>>();
-                        PrimitiveArray::from_iter(
-                            lanes.map(|(s, i)| slices[s as usize][i as usize]),
+                        PrimitiveArray::new(
+                            lanes
+                                .map(|(s, i)| slices[s as usize][i as usize])
+                                .collect::<vortex_buffer::Buffer<T>>(),
+                            validity,
                         )
                         .into_array()
                     })
@@ -191,7 +224,7 @@ impl Batch {
                         parts[0]
                             .clone()
                             .take(PrimitiveArray::from_iter(indices).into_array())?
-                    } else if dtype.is_primitive() || dtype.is_boolean() || dtype.is_decimal() {
+                    } else if dtype.is_boolean() || dtype.is_decimal() {
                         PrimitiveArray::from_iter(sources)
                             .into_array()
                             .interleave(parts, PrimitiveArray::from_iter(indices).into_array())?
