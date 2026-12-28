@@ -317,27 +317,26 @@ impl Scheduler {
                     "index snapshot mismatch for object {}",
                     index.object
                 );
+                let cell = index.answer.erase();
+                let mut spans = vec![];
+                crate::decode::needs(&[crate::plan::Need::Value(cell.clone())], &scope, &mut spans, &mut vec![]);
                 indexes.push((
                     range,
                     col,
                     Kind::Index,
-                    index.answer.erase(),
+                    cell,
+                    spans,
                     Some((test.id(), index.cost_ns)),
                 ));
             }
         }
         let cold = cold
             .into_iter()
-            .map(|(r, i, k, c, _)| (r, i, k, c, None))
+            // An already polled cell can have asked for More. Price
+            // that wave, not the (possibly empty) initial declaration.
+            .map(|(r, i, k, c, (_, spans))| (r, i, k, c, spans, None))
             .chain(indexes)
-            .map(|(range, i, kind, cell, index)| {
-                let mut spans = vec![];
-                crate::decode::needs(
-                    &[crate::plan::Need::Value(cell.clone())],
-                    &scope,
-                    &mut spans,
-                    &mut vec![],
-                );
+            .map(|(range, i, kind, cell, spans, index)| {
                 let inputs = scope.keyed(spans).0;
                 Table {
                     left: AtomicUsize::new(

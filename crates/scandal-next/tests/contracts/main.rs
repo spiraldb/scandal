@@ -8,7 +8,7 @@ use scandal::plan::Emit;
 use scandal_next::condition::{Advice, Membership, Zone, ZoneTable};
 use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Evidence, Plan};
-use scandal_next::scan::{Query, Wanted};
+use scandal_next::scan::{LinkEstimate, Query, Wanted};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
 use vortex_array::dtype::{DType, Nullability, StructFields};
@@ -81,6 +81,19 @@ fn run(
     filter: Option<Expression>,
     wanted: Wanted,
 ) -> (Vec<Vec<Scalar>>, Vec<u64>) {
+    run_on(plan, emit, filter, wanted, LinkEstimate::LOCAL_DISK)
+}
+
+// Isolate transfer cost in tests that need an optional map to win.
+const NO_WAIT: LinkEstimate = LinkEstimate { latency_ns: 0, ..LinkEstimate::LOCAL_DISK };
+
+fn run_on(
+    plan: Arc<Plan>,
+    emit: Emit,
+    filter: Option<Expression>,
+    wanted: Wanted,
+    link: LinkEstimate,
+) -> (Vec<Vec<Scalar>>, Vec<u64>) {
     let filter = filter.map(|e| e.bind(plan.dtype()).unwrap());
     let query = Query {
         rows: None,
@@ -91,6 +104,7 @@ fn run(
     };
     let mut reads = vec![];
     let setup = image::Setup {
+        link: Some(link),
         sources: image::one(b"test"),
         ..Default::default()
     };
