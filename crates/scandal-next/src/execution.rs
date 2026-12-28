@@ -1,6 +1,7 @@
 //! What a scan holds from the query and learns from its files.
 pub mod evaluation;
 mod rank;
+pub(crate) mod topn;
 
 use std::sync::Arc;
 
@@ -26,6 +27,7 @@ pub(crate) enum Goal {
     Test(ConditionId),
     Advice(ConditionId),
     Rank,
+    Winners,
     Groups,
     Reduce(usize, usize),
     Emit(usize),
@@ -36,6 +38,12 @@ pub(crate) enum Goal {
     Map,
 }
 
+struct VisitKey {
+    col: usize,
+    descending: bool,
+    nulls_first: bool,
+}
+
 pub struct Program {
     plan: Arc<Plan>,
     query: BoundQuery,
@@ -43,8 +51,7 @@ pub struct Program {
     // An attained integer bound from a seat, in scalar request order.
     extrema: Vec<arc_swap::ArcSwapOption<vortex_array::scalar::Scalar>>,
     limit: u64,
-    order: Option<(crate::fields::Path, bool)>,
-    fetch: Option<u64>,
+    order: Vec<VisitKey>,
     // Clone the pristine kernel snapshot for each planner turn.
     ctx: ExecutionCtx,
     rates: ArcSwap<Book>,
@@ -63,18 +70,10 @@ impl Program {
             membership,
             extrema,
             limit,
-            order: None,
-            fetch: None,
+            order: vec![],
             ctx: ExecutionCtx::new(session),
             rates: Default::default(),
             batch: u64::MAX,
         })
-    }
-
-    fn top_k(&mut self, heap: scan::TopK) {
-        if heap.fetch > 0 && self.query.conditions.iter().any(|c| c.is_advice()) {
-            self.order = Some((heap.field.into(), heap.descending));
-            self.fetch = Some(heap.fetch);
-        }
     }
 }

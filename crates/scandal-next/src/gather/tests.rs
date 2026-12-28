@@ -1,5 +1,8 @@
 use super::*;
 use crate::plan::{Cell, Children, ColumnPlan, Directory, Object, Step};
+use crate::seam::Load;
+use crate::values::Store;
+use scandal_next_core::Estimate;
 use std::sync::atomic::AtomicUsize;
 use vortex_array::IntoArray;
 use vortex_array::arrays::{FixedSizeListArray, fixed_size_list::FixedSizeListArraySlotsExt};
@@ -159,7 +162,8 @@ fn cancelled_flight_does_not_feed_a_later_batch() {
 #[test]
 fn generated_cases() {
     let count = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |v| v.parse().unwrap());
-    for seed in 0..count {
+    let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
+    for seed in first..first + count {
         for with_deletes in [false, true] {
             exercise(seed, with_deletes);
         }
@@ -179,9 +183,44 @@ fn exercise(seed: usize, with_deletes: bool) {
         let rows = (0..12).filter(|&r| deleted(r)).collect();
         let flags = Cell::ready(scandal::kernel::RowSet::from_indices(rows).unwrap());
         let file = Plan::deleting(g.plan.clone(), flags).unwrap();
-        let dir = Directory::plan(file.dtype().clone(), vec![Cell::ready(Arc::new(file))]);
         let mut config = Config::new(g.ctx.session().clone());
         config.memory = limit;
+        let file = Arc::new(file);
+        let footer = if seed.is_multiple_of(3) {
+            Cell::ready(file.clone())
+        } else {
+            struct Trailer;
+            let plan = file.clone();
+            let footer = Cell::read(
+                Span {
+                    object: 0,
+                    offset: 4_000_000,
+                    len: 3,
+                },
+                move |_| Ok(Step::Ready(plan.clone(), 3)),
+            )
+            .keyed::<Trailer>(0, 4_000_003, 0);
+            config.store = Some(Store::new(usize::MAX));
+            let objects = vec![crate::plan::Object {
+                name: vec![0],
+                revision: vec![1],
+            }];
+            config.objects = objects.clone().into();
+            if seed % 3 == 1 {
+                let bound = Load::new(&footer, g.ctx.session(), &objects)
+                    .with_store(
+                        config.store.clone(),
+                        Estimate::LOCAL_DISK,
+                        || 0,
+                        Default::default(),
+                    )
+                    .run(|_| Ok(vec![12, 13, 14].into()), || unreachable!())
+                    .unwrap();
+                assert!(Arc::ptr_eq(&file, &bound));
+            }
+            footer
+        };
+        let dir = Directory::plan(file.dtype().clone(), vec![footer]);
         Gather::open(Arc::new(dir), vec![0], config).unwrap()
     } else {
         g
@@ -351,7 +390,7 @@ fn failure_of_a_cancelled_page_leaves_its_neighbour_live() {
 }
 
 #[test]
-fn opened_layout_is_paid_across_the_payload_wait() {
+fn published_layout_survives_a_tiny_gather_budget() {
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let schema = DType::Struct(
         StructFields::new(["n"].into(), vec![dtype.clone()]),
@@ -359,7 +398,10 @@ fn opened_layout_is_paid_across_the_payload_wait() {
     );
     let bytes = 1 << 16;
     let ty = dtype.clone();
+    let parses = Arc::new(AtomicUsize::default());
+    let count = parses.clone();
     let layout = Cell::read(Cell::ready(()), move |_| {
+        count.fetch_add(1, Relaxed);
         let leaf = ColumnPlan::array(
             3,
             ty.clone(),
@@ -372,22 +414,33 @@ fn opened_layout_is_paid_across_the_payload_wait() {
         )
         .holding_bytes(0, 3, vec![0; bytes].into());
         Ok(Step::Ready(Arc::new(leaf), bytes))
-    });
+    })
+    .keyed::<()>(0, 3, 0);
     let col = ColumnPlan::unopened(3, dtype, layout);
     let plan = Plan::group(3, schema, Children::resident(vec![Arc::new(col)])).unwrap();
-    let config = Config::new(scandal::session::new_scan_session());
-    let g = Gather::open(Arc::new(plan), vec![0], config).unwrap();
-    g.announce(0, Arc::from([1])).unwrap();
-    g.end();
-    while g.turn().unwrap() {}
-    assert!(g.io.memory.drawn() >= bytes);
-    land(g.next_read(0).unwrap());
-    while g.turn().unwrap() {}
-    assert!(g.io.memory.drawn() < bytes);
-    let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
-        panic!()
-    };
-    assert_eq!(values(&batch, &g), [1]);
+    let store = Store::new(bytes * 2);
+    let plan = Arc::new(plan);
+    for _ in 0..2 {
+        let mut config = Config::new(scandal::session::new_scan_session());
+        config.store = Some(store.clone());
+        config.objects = vec![Object {
+            name: vec![0],
+            revision: vec![1],
+        }]
+        .into();
+        config.memory = 1;
+        let g = Gather::open(plan.clone(), vec![0], config).unwrap();
+        g.announce(0, Arc::from([1])).unwrap();
+        g.end();
+        while g.turn().unwrap() {}
+        land(g.next_read(0).unwrap());
+        while g.turn().unwrap() {}
+        let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
+            panic!()
+        };
+        assert_eq!(values(&batch, &g), [1]);
+    }
+    assert_eq!(parses.load(Relaxed), 1);
 }
 
 #[test]
@@ -608,6 +661,8 @@ fn a_nullable_refinement_keeps_the_split_layout_and_absolute_flags() {
         },
         |_| panic!("coarse"),
     );
+    let layout_ref = Arc::new(Mutex::new(Weak::new()));
+    let observed = layout_ref.clone();
     let layout = Cell::read(Cell::ready(()), move |_| {
         let parts =
             (0..2)
@@ -627,10 +682,9 @@ fn a_nullable_refinement_keeps_the_split_layout_and_absolute_flags() {
                     ))
                 })
                 .collect();
-        Ok(Step::Ready(
-            Arc::new(ColumnPlan::concat(ty.clone(), parts)?),
-            1 << 16,
-        ))
+        let plan = Arc::new(ColumnPlan::concat(ty.clone(), parts)?);
+        *observed.lock() = Arc::downgrade(&plan);
+        Ok(Step::Ready(plan, 0))
     });
     let valid = ColumnPlan::resident(
         vortex_array::arrays::BoolArray::from_iter([false, false, false, true, false, true])
@@ -644,7 +698,7 @@ fn a_nullable_refinement_keeps_the_split_layout_and_absolute_flags() {
     g.announce(0, Arc::from([4, 5, 4])).unwrap();
     g.end();
     while g.turn().unwrap() {}
-    assert!(g.io.memory.drawn() >= 1 << 16);
+    assert!(layout_ref.lock().upgrade().is_some());
     let r = g.next_read(0).unwrap();
     assert_eq!(r.span().offset, 1_000_000);
     land(r);
@@ -667,7 +721,7 @@ fn a_nullable_refinement_keeps_the_split_layout_and_absolute_flags() {
             .as_slice::<i64>()[1],
         5
     );
-    assert!(g.io.memory.drawn() < 1 << 16);
+    assert!(layout_ref.lock().upgrade().is_none());
 }
 
 #[test]
@@ -1195,7 +1249,7 @@ fn text_scatter_preserves_nulls_and_repeated_long_values() {
 }
 
 #[test]
-fn discovered_pages_belong_to_the_directory_for_scan_and_gather() {
+fn discovered_pages_use_the_store_for_scan_and_gather() {
     let (src, _) = fixture(1 << 20);
     let made = Arc::new(AtomicUsize::default());
     let pages = [1, 2].map(|object| {
@@ -1211,6 +1265,7 @@ fn discovered_pages_belong_to_the_directory_for_scan_and_gather() {
                 Ok(Step::Ready(vec![bytes[0]; 49152], 49152))
             },
         )
+        .keyed::<Vec<u8>>(object, 1, 0)
     });
     let file = Cell::ready(src.plan.clone());
     let index = Cell::read(file.clone(), move |_| Ok(Step::Ready(pages.clone(), 0)));
@@ -1230,6 +1285,13 @@ fn discovered_pages_belong_to_the_directory_for_scan_and_gather() {
     let config = || {
         let mut c = Config::new(scandal::session::new_scan_session());
         c.memory = 65536;
+        c.store = Some(Store::new(1 << 20));
+        c.objects = (0..3)
+            .map(|i| crate::plan::Object {
+                name: vec![i],
+                revision: vec![1],
+            })
+            .collect();
         c
     };
     let complete = |r: Read| {
@@ -1278,4 +1340,57 @@ fn discovered_pages_belong_to_the_directory_for_scan_and_gather() {
         }
     }
     assert_eq!(made.load(Relaxed), 2);
+}
+
+#[test]
+fn a_credit_starved_tail_publishes_once_promoted() {
+    let text = "payload".repeat(512);
+    let col = VarBinViewArray::from_iter_str([text.as_str()]).into_array();
+    let mut config = Config::new(scandal::session::new_scan_session());
+    config.reads = 3;
+    config.memory = 1 << 20;
+    let g = one_column(ColumnPlan::resident(col), config);
+    for i in 0..3 {
+        g.announce(i, Arc::from([0])).unwrap();
+    }
+    g.end();
+    assert!(g.turn().unwrap());
+    let mut other = g.io.memory.empty();
+    assert!(other.extend(g.io.memory.available()));
+    while g.turn().unwrap() {}
+    assert_eq!(g.parked.len(), 2);
+    drop(other);
+    let Poll::Ready(Some(first)) = g.pop().unwrap() else {
+        panic!()
+    };
+    assert_eq!(first.id, 0);
+    drop(first);
+    // Even if every batch now fits, the wake promotes just the next one.
+    while g.turn().unwrap() {}
+    assert_eq!(g.parked.len(), 1);
+    for id in 1..3 {
+        while g.turn().unwrap() {}
+        let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
+            panic!()
+        };
+        assert_eq!(batch.id, id);
+    }
+    assert_eq!(g.io.memory.drawn(), 0);
+}
+
+#[test]
+fn scatter_keeps_alignment_padding_but_detaches_a_small_slice() {
+    let buffer = vortex_buffer::ByteBuffer::copy_from([1u8; 4096]);
+    let mut ctx = vortex_array::ExecutionCtx::new(scandal::session::new_scan_session());
+    let compact = |bytes: vortex_buffer::ByteBuffer, ctx: &mut vortex_array::ExecutionCtx| {
+        let data = PrimitiveArray::new(bytes, vortex_array::validity::Validity::NonNullable);
+        crate::decode::prepare::compact(data.into_array(), ctx)
+            .unwrap()
+            .execute::<PrimitiveArray>(ctx)
+            .unwrap()
+    };
+    let whole = compact(buffer.clone(), &mut ctx);
+    assert_eq!(whole.as_slice::<u8>().as_ptr(), buffer.as_ptr());
+    let part = compact(buffer.slice(0..1), &mut ctx);
+    assert_ne!(part.as_slice::<u8>().as_ptr(), buffer.as_ptr());
 }

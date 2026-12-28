@@ -56,6 +56,9 @@ impl Scheduler {
     }
 
     pub(in super::super) fn urgent(&self, path: &Path, (g, goal): Op, i: usize) -> bool {
+        if self.top.as_ref().is_some_and(|t| t.left.load(Acquire) == 0) {
+            return true;
+        }
         let Some((&at, mark)) = path.first_key_value() else {
             return matches!(goal, Goal::Describe) && self.planning.load(Acquire) == g;
         };

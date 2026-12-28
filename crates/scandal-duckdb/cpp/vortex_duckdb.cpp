@@ -84,11 +84,12 @@ static void VortexOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<Lo
         plan = TryPushdownAggregateFunctions(input.context, input.optimizer, std::move(plan));
     }
     plan = TryPushdownUnnest(input.context, std::move(plan));
-    plan_topk_zone_order(*plan);
+    plan_topn(*plan, false);
 }
 
 static void VortexPreOptimizeFunction(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
     plan_table_scan_limits(*plan, ScanLimitPass::BeforeOptimization);
+    plan_topn(*plan, true);
     RestoreSpatialOverrides(input.context, *plan);
     // DuckDB turns mixed DISTINCT into a shared CTE before the post pass.
     bool aggregates = true;

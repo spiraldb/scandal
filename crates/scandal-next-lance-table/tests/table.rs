@@ -48,6 +48,13 @@ struct Output {
     bytes: u64,
 }
 
+fn object(root: &Path, path: &str) -> scandal_next::plan::Object {
+    scandal_next::plan::Object {
+        name: root.join(path).into_os_string().into_encoded_bytes(),
+        revision: b"lance-table-immutable".to_vec(),
+    }
+}
+
 fn listing(
     root: &Path,
     manifest: &Manifest,
@@ -65,6 +72,7 @@ fn listing(
     }
     let table = Table::new(
         manifest,
+        root.to_str().unwrap(),
         move |path| {
             listing
                 .get(path)
@@ -81,6 +89,16 @@ fn scan(
     manifest: &Manifest,
     project: &[i32],
     filter: Option<(i32, i64)>,
+) -> Result<Output> {
+    scan_with(root, manifest, project, filter, None)
+}
+
+fn scan_with(
+    root: &Path,
+    manifest: &Manifest,
+    project: &[i32],
+    filter: Option<(i32, i64)>,
+    store: Option<Arc<scandal_next::values::Store>>,
 ) -> Result<Output> {
     let session = new_scan_session();
     let (table, paths) = listing(root, manifest, &session)?;
@@ -110,7 +128,7 @@ fn scan(
     let config = Config {
         memory: 1 << 20,
         link: LinkEstimate::OBJECT_STORE,
-
+        store,
         ..Config::new(session.clone())
     };
     let scan = Scan::open(table.plan, query, config)?;
@@ -392,7 +410,23 @@ async fn shared_footer_and_delete_across_batches() -> Result<()> {
     let f = &manifest.fragments[0];
     let deletion = relative_deletion_file_path(f.id, f.deletion_file.as_ref().unwrap());
     let [key, other, added] = std::array::from_fn(|i| manifest.schema.fields[i].id);
-    let result = scan(&root, &manifest, &[key, other], None)?;
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || scan_with(&root, &manifest, &[key, other], None, Some(store.clone()));
+    let result = run()?;
+    let warm = run()?;
+    assert_eq!(result.columns, warm.columns);
+    assert!(!warm.reads.contains_key(&deletion));
+    // Identical manifest and relative names under a different dataset root.
+    let copy = tmp.path().join("copy.lance");
+    for dir in ["data", "_deletions"] {
+        fs::create_dir_all(copy.join(dir))?;
+        for file in root.join(dir).read_dir()? {
+            let file = file?;
+            fs::hard_link(file.path(), copy.join(dir).join(file.file_name()))?;
+        }
+    }
+    let other_root = scan_with(&copy, &manifest, &[key, other], None, Some(store.clone()))?;
+    assert_eq!(other_root.reads, result.reads);
     assert_eq!(result.reads[&deletion], 1);
     assert_eq!(result.reads.len(), 2);
     assert!(
@@ -457,6 +491,14 @@ async fn nullability_changes_without_rewriting_data() -> Result<()> {
         }),
     )
     .await?;
+    fs::create_dir_all(root.join("_deletions"))?;
+    let store = scandal_next::values::Store::new(1 << 20);
+    let ids = [
+        dataset.manifest().schema.fields[0].id,
+        dataset.manifest().schema.fields[1].id,
+    ];
+    let before = scan_with(&root, dataset.manifest(), &ids, None, Some(store.clone()))?;
+    assert!(before.bytes > 0);
     dataset
         .alter_columns(&[
             ColumnAlteration::new("required".into()).set_nullable(true),
@@ -466,7 +508,9 @@ async fn nullability_changes_without_rewriting_data() -> Result<()> {
     fs::create_dir_all(root.join("_deletions"))?;
     let manifest = dataset.manifest();
     let [required, optional, empty] = std::array::from_fn(|i| manifest.schema.fields[i].id);
-    let result = scan(&root, manifest, &[required, optional], None)?;
+    let result = scan_with(&root, manifest, &[required, optional], None, Some(store))?;
+    assert_eq!(result.bytes, 0);
+    assert_eq!(result.columns, before.columns);
     assert_eq!(result.columns, vec![vec![Some(3), Some(5), Some(8)]; 2]);
 
     // A corrupt manifest must not turn an all-null page into required values.
@@ -521,7 +565,7 @@ async fn exact_renamed_column_after_deletes() -> Result<()> {
         table.plan.clone(),
         &session,
         &files,
-        |i| paths[i].as_bytes().to_vec(),
+        |i| object(root, &paths[i]),
         requests.clone().into(),
         None,
     );
@@ -548,15 +592,7 @@ async fn shares_match_source() -> Result<()> {
         let (table, paths) = listing(&root, &manifest, &session)?;
         let files = paths
             .iter()
-            .map(|path| {
-                Ok((
-                    scandal_next::plan::Object {
-                        name: path.clone().into_bytes(),
-                        revision: vec![],
-                    },
-                    fs::read(root.join(path))?,
-                ))
-            })
+            .map(|path| Ok((object(&root, path), fs::read(root.join(path))?)))
             .collect::<Result<Vec<_>>>()?;
         assert_eq!(table.plan.rows(), 9000);
         shares::check(
@@ -612,7 +648,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         Arc::clone(&table.plan),
         &session,
         &files,
-        |i| paths[i].as_bytes().to_vec(),
+        |i| object(&root, &paths[i]),
         vec![AggRequest::row_count()],
         None,
     );
@@ -623,7 +659,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
     assert!(projected.reads.is_empty());
 
     // With deletes across three fragments: exact extent, zero fragment footer reads,
-    // and one deletion-file read per fragment with partial deletes.
+    // and zero deletion-file reads when num_deleted_rows is recorded on every fragment.
     let (table, paths) = listing(&root, &with_deletes, &session)?;
     assert_eq!(table.plan.rows(), keys.len() as u64);
     let files = read_files(&paths)?;
@@ -631,29 +667,29 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         Arc::clone(&table.plan),
         &session,
         &files,
-        |i| paths[i].as_bytes().to_vec(),
+        |i| object(&root, &paths[i]),
         vec![AggRequest::row_count()],
         None,
     );
     assert_eq!(states, vec![(expected_live.len() as u64).into()]);
-    for (path, &count) in paths.iter().zip(&reads) {
-        if path.starts_with("data/") {
-            assert_eq!(count, 0, "unexpected footer read on {path}");
-        } else {
-            assert_eq!(count, 1, "expected single delete read on {path}");
-        }
-    }
+    assert!(reads.iter().all(|&n| n == 0), "{reads:?}");
 
-    // When num_deleted_rows equals physical_rows on a fragment, even its deletion file is skipped.
+    // When num_deleted_rows equals physical_rows on a fragment, its deletion file is also skipped;
+    // when num_deleted_rows is absent on another fragment, only that fragment's deletion file is read.
     let mut all_deleted_first = with_deletes.clone();
     Arc::make_mut(&mut all_deleted_first.fragments)[0]
         .deletion_file
         .as_mut()
         .unwrap()
         .num_deleted_rows = Some(30);
-    let first_del = relative_deletion_file_path(
-        all_deleted_first.fragments[0].id,
-        all_deleted_first.fragments[0]
+    Arc::make_mut(&mut all_deleted_first.fragments)[1]
+        .deletion_file
+        .as_mut()
+        .unwrap()
+        .num_deleted_rows = None;
+    let second_del = relative_deletion_file_path(
+        all_deleted_first.fragments[1].id,
+        all_deleted_first.fragments[1]
             .deletion_file
             .as_ref()
             .unwrap(),
@@ -664,22 +700,23 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         Arc::clone(&table.plan),
         &session,
         &files,
-        |i| paths[i].as_bytes().to_vec(),
+        |i| object(&root, &paths[i]),
         vec![AggRequest::row_count()],
         None,
     );
     let remaining_live = keys[30..].iter().filter(|&&x| x % 3 != 0).count() as u64;
     assert_eq!(states, vec![remaining_live.into()]);
     for (path, &count) in paths.iter().zip(&reads) {
-        if path.starts_with("data/") || path == &first_del {
-            assert_eq!(count, 0, "unexpected read on {path}");
-        } else {
+        if path == &second_del {
             assert_eq!(count, 1, "expected single delete read on {path}");
+        } else {
+            assert_eq!(count, 0, "unexpected read on {path}");
         }
     }
 
     // Absent physical_rows (None or Some(0)) falls back to the 2^40 lazy directory stride,
-    // reads a footer for each fragment missing its count, and still returns exact rows and positions.
+    // reads a footer for each fragment missing its count (to learn physical_rows), skips every
+    // deletion file whose num_deleted_rows is recorded, and still returns exact rows and positions.
     let [key, other, derived] = std::array::from_fn(|i| with_deletes.schema.fields[i].id);
     for absent in [None, Some(0)] {
         let mut legacy = with_deletes.clone();
@@ -691,14 +728,14 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
             Arc::clone(&table.plan),
             &session,
             &files,
-            |i| paths[i].as_bytes().to_vec(),
+            |i| object(&root, &paths[i]),
             vec![AggRequest::row_count()],
             None,
         );
         assert_eq!(states, vec![(expected_live.len() as u64).into()]);
         let probed = format!("data/{}", legacy.fragments[1].files[0].path);
         for (path, &count) in paths.iter().zip(&reads) {
-            if path == &probed || path.starts_with("_deletions/") {
+            if path == &probed {
                 assert_eq!(count, 1, "expected one read on {path}");
             } else {
                 assert_eq!(count, 0, "unexpected read on {path}");
@@ -727,15 +764,7 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         let share_files = paths
             .iter()
             .zip(&files)
-            .map(|(path, bytes)| {
-                (
-                    scandal_next::plan::Object {
-                        name: path.clone().into_bytes(),
-                        revision: vec![],
-                    },
-                    bytes.as_slice(),
-                )
-            })
+            .map(|(path, bytes)| (object(&root, path), bytes.as_slice()))
             .collect::<Vec<_>>();
         shares::check(
             || Arc::clone(&table.plan),
@@ -753,5 +782,141 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
                 }),
         );
     }
+
+    // Mixed fragment states in one table:
+    // - fragment 0: partial deletes (10 of 30 deleted)
+    // - fragment 1: all deleted (30 of 30 deleted)
+    // - fragment 2: none deleted (deletion_file = None, 0 of 30 deleted)
+    // Compare COUNT(*) (0 reads) against a row scan that reads partial deletes.
+    let mut mixed = with_deletes.clone();
+    {
+        let frags = Arc::make_mut(&mut mixed.fragments);
+        frags[1].deletion_file.as_mut().unwrap().num_deleted_rows = Some(30);
+        frags[2].deletion_file = None;
+    }
+    let scanned_mixed = scan(&root, &mixed, &[], None)?;
+    let expected_mixed = keys[..30].iter().filter(|&&x| x % 3 != 0).count() + 30;
+    assert_eq!(scanned_mixed.count, expected_mixed);
+    let frag0_del = relative_deletion_file_path(
+        mixed.fragments[0].id,
+        mixed.fragments[0].deletion_file.as_ref().unwrap(),
+    );
+    assert_eq!(scanned_mixed.reads.get(&frag0_del), Some(&1));
+    let (table, paths) = listing(&root, &mixed, &session)?;
+    let files = read_files(&paths)?;
+    let (states, reads) = image::reduce(
+        Arc::clone(&table.plan),
+        &session,
+        &files,
+        |i| object(&root, &paths[i]),
+        vec![AggRequest::row_count()],
+        None,
+    );
+    assert_eq!(states, vec![(expected_mixed as u64).into()]);
+    assert!(
+        reads.iter().all(|&n| n == 0),
+        "expected 0 reads, got {reads:?}"
+    );
+
+    // Drop `derived` from fragment 0 so fragment 0 has constant NULL `derived`,
+    // while fragments 1 and 2 have `derived = key_id * 3` (non-null).
+    let mut partial_null = with_deletes.clone();
+    Arc::make_mut(&mut partial_null.fragments)[0].files.pop();
+    let (table, paths) = listing(&root, &partial_null, &session)?;
+    let files = read_files(&paths)?;
+
+    // COUNT(nullable_col `derived`) over `partial_null` must read deletes on non-null fragments and match row count.
+    let count_derived = AggRequest::expr(
+        table.column(derived)?.bind(table.plan.dtype())?,
+        vortex_array::aggregate_fn::fns::count::Count.bind(Default::default()),
+    );
+    let (states, reads) = image::reduce(
+        Arc::clone(&table.plan),
+        &session,
+        &files,
+        |i| object(&root, &paths[i]),
+        vec![count_derived],
+        None,
+    );
+    let scanned_derived = scan(&root, &partial_null, &[derived], None)?;
+    let expected_non_null = scanned_derived.columns[0]
+        .iter()
+        .filter(|v| v.is_some())
+        .count() as u64;
+    assert_eq!(states, vec![expected_non_null.into()]);
+    let frag1_del = relative_deletion_file_path(
+        partial_null.fragments[1].id,
+        partial_null.fragments[1].deletion_file.as_ref().unwrap(),
+    );
+    assert_eq!(
+        reads[paths.iter().position(|p| p == &frag1_del).unwrap()],
+        1
+    );
+
+    // Two overlapping delete sources stacked on one Lance fragment (deleting row 2 in both):
+    // must not double-subtract sums and must match a scan that reads both delete sources.
+    let (frag0_table, frag0_paths) = {
+        let mut one = with_deletes.clone();
+        Arc::make_mut(&mut one.fragments).truncate(1);
+        listing(&root, &one, &session)?
+    };
+    let frag0_files = read_files(&frag0_paths)?;
+    let extra_zone = scandal_next::condition::ZoneTable::from_zones(
+        vortex_array::dtype::DType::Bool(vortex_array::dtype::Nullability::NonNullable),
+        [30].into(),
+        &[scandal_next::condition::Zone {
+            min: Some(false.into()),
+            upper: Some(scandal_next::condition::InclusiveUpper(true.into())),
+            min_exact: true,
+            max_exact: true,
+            null_count: Some(0),
+            sum: Some(3u64.into()),
+            ..Default::default()
+        }],
+        &mut session.create_execution_ctx(),
+    )?;
+    // Row index 2 has key 3 (already deleted by `% 3 == 0`), rows 0 and 1 have keys 1 and 2 (newly deleted).
+    let extra_set = scandal::kernel::RowSet::from_indices(vec![0, 1, 2])?;
+    let extra_flags =
+        scandal_next::plan::ColumnPlan::flags(30, scandal_next::plan::Cell::ready(extra_set))
+            .with_evidence(scandal_next::plan::Evidence::zones(
+                scandal_next::plan::Cell::ready(extra_zone),
+            ));
+    let frag0 = Arc::try_unwrap(frag0_table.plan.get(0)?).unwrap();
+    let objects = frag0.objects().to_vec();
+    let stacked = Arc::new(
+        scandal_next::plan::Plan::deletes(
+            Arc::new(frag0.with_objects([])?),
+            Arc::new(extra_flags),
+        )?
+        .with_objects(objects)?,
+    );
+    let (states, reads) = image::reduce(
+        Arc::clone(&stacked),
+        &session,
+        &frag0_files,
+        |i| object(&root, &frag0_paths[i]),
+        vec![AggRequest::row_count()],
+        None,
+    );
+    let expected_stacked = (0..30usize)
+        .filter(|&i| keys[i] % 3 != 0 && ![0, 1, 2].contains(&i))
+        .count() as u64;
+    assert_eq!(states, vec![expected_stacked.into()]);
+    assert_eq!(
+        reads[frag0_paths.iter().position(|p| p == &frag0_del).unwrap()],
+        1,
+        "overlapping delete sources must read the deletion file"
+    );
+
+    // Invalid num_deleted_rows > physical_rows is rejected as an error, never a wrong answer.
+    let mut bad_manifest = with_deletes;
+    Arc::make_mut(&mut bad_manifest.fragments)[0]
+        .deletion_file
+        .as_mut()
+        .unwrap()
+        .num_deleted_rows = Some(31);
+    assert!(listing(&root, &bad_manifest, &session).is_err());
+
     Ok(())
 }

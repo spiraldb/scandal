@@ -22,8 +22,20 @@ pub(crate) struct Traffic {
     pub overlap: AtomicU64,
     pub withdrawn: AtomicU64,
     pub abandoned: AtomicU64,
+    handling_ns: AtomicU64,
+    pieces: AtomicU64,
 }
 impl Traffic {
+    pub fn handled(&self, ns: u64, pieces: usize) {
+        self.handling_ns.fetch_add(ns, Relaxed);
+        self.pieces.fetch_add(pieces as u64, Relaxed);
+    }
+
+    // The measured flight cost is shared by its logical inputs.
+    pub fn piece_ns(&self) -> f64 {
+        self.handling_ns.load(Relaxed) as f64 / self.pieces.load(Relaxed).max(1) as f64
+    }
+
     pub(crate) fn snapshot(&self) -> crate::scan::Stats {
         let [reads, bytes_read, bytes_bridged] = self.issued.each_ref().map(|n| n.load(Relaxed));
         crate::scan::Stats {
@@ -173,25 +185,13 @@ impl<W> Reads<W> {
 
 /// Record refinements can have one argument per selected lane. Build
 /// the index once per attempt, including after a second input wave.
-pub(crate) fn indexed<W>(
-    args: &Args<W>,
-) -> impl Fn(&Address) -> Option<VortexResult<ByteBuffer>> + '_ {
+pub(crate) fn indexed<W>(args: &Args<W>) -> impl Fn(&Address) -> Option<VortexResult<Bytes>> + '_ {
     let index: rustc_hash::FxHashMap<_, _> = args.iter().map(|(a, slot)| (a, slot)).collect();
-    move |a| {
-        index
-            .get(a)?
-            .get()
-            .cloned()
-            .map(|result| result.map(|b| b.0))
-    }
+    move |a| index.get(a)?.get().cloned()
 }
 
-pub(crate) fn bytes<W>(args: &Args<W>, span: &Address) -> Option<VortexResult<ByteBuffer>> {
-    args.iter()
-        .find(|(s, ..)| s == span)?
-        .1
-        .get()
-        .map(|b| b.clone().map(|b| b.0))
+pub(crate) fn bytes<W>(args: &Args<W>, span: &Address) -> Option<VortexResult<Bytes>> {
+    args.iter().find(|(s, ..)| s == span)?.1.get().cloned()
 }
 
 /// One read under way. The host has it, and only it can settle it.
@@ -210,9 +210,20 @@ impl<D: Driver> Flight<D> {
     }
     pub fn object(&self) -> Option<&Object> {
         match &self.pieces.first()?.0.source {
-            scope::Source::Named(name) => Some(name),
+            scope::Source::Named(name, _) => Some(name),
             _ => None,
         }
+    }
+
+    // Keep formation off the fitted link. It consumes a processor
+    // even when another transfer covers the whole wait.
+    pub fn sent(&mut self, at: u64) -> (Arc<Traffic>, u64, usize) {
+        let began = std::mem::replace(&mut self.start, at);
+        (
+            self.records.clone(),
+            at.saturating_sub(began),
+            self.pieces.len(),
+        )
     }
 
     pub fn land(self, now: u64, result: VortexResult<ByteBuffer>) {
@@ -274,6 +285,7 @@ impl<D: Driver> Flight<D> {
                 .sum::<usize>();
             useful < bytes.0.len() && copies.extend(useful)
         };
+        let share = 1. / pieces.len() as f64;
         let mut first = true;
         for (addr, piece) in pieces {
             let s = addr.span;
@@ -292,6 +304,7 @@ impl<D: Driver> Flight<D> {
                     .reads()
                     .paid(addr, copy, copies.split(s.len as usize).unwrap());
             }
+            part.1 = share;
             slot.land(Ok(part), D::landed);
         }
         drop(copies);

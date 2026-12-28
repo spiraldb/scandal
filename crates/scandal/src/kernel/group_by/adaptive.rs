@@ -9,6 +9,30 @@ use rustc_hash::FxBuildHasher;
 use vortex_array::arrays::{DictArray, Primitive, VarBinViewArray};
 use vortex_buffer::BitBuffer;
 
+impl AtomicGroupByCardinalityPolicy {
+    /// Share the observed reduction across workers and across grouping
+    /// strategies. A batch of singleton partials is an observation too.
+    pub fn partials(
+        &self,
+        batch: &ArrayRef,
+        keys: &[BoundExpression],
+        measures: &[AggRequest],
+        scratch: &mut GroupScratch,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        if !self.should_group() && !keys.is_empty() && !batch.is_empty() {
+            let columns = keys
+                .iter()
+                .map(|key| eval_expr_preserving_encoding(batch, key))
+                .collect::<VortexResult<_>>()?;
+            return singleton_groups(batch, columns, measures, ctx);
+        }
+        let result = eval_grouped_partials(batch, keys, measures, scratch, ctx)?;
+        self.observe_morsel(batch.len() as u64, result.len() as u64);
+        Ok(result)
+    }
+}
+
 /// Emit mergeable states for one batch, independently of worker order. The calling worker keeps
 /// `scratch` for its next batch.
 pub fn eval_grouped_partials(
@@ -91,7 +115,7 @@ pub(super) fn compact(
 /// Equal dictionary codes suffice: aliases just start extra partials.
 pub(super) fn runs(
     batch: &ArrayRef,
-    keys: &[ArrayRef],
+    keys: &mut [ArrayRef],
     aggs: &[AggRequest],
     scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
@@ -135,7 +159,7 @@ pub(super) fn runs(
     starts.clear();
     starts.resize(n, false);
     starts[0] = true;
-    for key in keys {
+    for key in keys.iter_mut() {
         if key.is::<Dict>() || key.dtype().is_int() || key.is::<Chunked>() {
             if !chunks::changes(key, starts, ctx)? {
                 return Ok(None);
@@ -145,8 +169,11 @@ pub(super) fn runs(
                 return Ok(None);
             }
             let views = key.clone().execute::<VarBinViewArray>(ctx)?;
+            // Run detection has paid for these strings. Keep the views for
+            // representative gathers and for the singleton fallback.
+            *key = views.clone().into_array();
             let pairs = starts[1..].iter_mut().zip(views.views().windows(2));
-            if keys.len() == 1 {
+            if single_string {
                 let buffers = (0..views.data_buffers().len())
                     .map(|i| views.buffer(i).as_slice())
                     .collect::<Vec<_>>();

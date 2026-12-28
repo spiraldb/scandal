@@ -132,6 +132,27 @@ struct Partial<S> {
 }
 
 impl Slots<'_> {
+    // Bound every possible subtotal, including those formed in separate
+    // floating lanes. Only then can we widen once per populated slot.
+    fn exact_double(ptype: PType, rows: usize) -> bool {
+        ptype.is_signed_int()
+            && ptype.byte_width() <= 4
+            && ((rows as u128) << (8 * ptype.byte_width() - 1)) <= (1 << f64::MANTISSA_DIGITS)
+    }
+
+    fn finish_double(&self, kind: SlotSum, sums: &[i64]) -> VortexResult<ArrayRef> {
+        let states = sums
+            .iter()
+            .zip(self.counts)
+            .map(|(&sum, &count)| Partial {
+                sum: sum as f64,
+                count,
+                overflow: false,
+            })
+            .collect::<Vec<_>>();
+        self.finish_sum(kind, &states)
+    }
+
     /// Strict masked SumV2 uses the grouped kernel to preserve validity-run order.
     pub(super) fn sum(
         &self,
@@ -144,6 +165,12 @@ impl Slots<'_> {
     ) -> VortexResult<ArrayRef> {
         let valid = input.validity()?.execute_mask(input.len(), ctx)?;
         if widen_to_f64 {
+            if valid.all_true() && Self::exact_double(input.ptype(), input.len()) {
+                match_each_integer_ptype!(input.ptype(), |T| {
+                    self.try_narrow(input.as_slice::<T>(), true, sums);
+                });
+                return self.finish_double(kind, sums);
+            }
             return match_each_integer_ptype!(input.ptype(), |T| {
                 self.floats_with_valid(
                     kind,
@@ -217,10 +244,10 @@ impl Slots<'_> {
     pub(super) fn sum_dict(
         &self,
         kind: SlotSum,
-        codes: &PrimitiveArray,
-        values: &PrimitiveArray,
+        (codes, values): (&PrimitiveArray, &PrimitiveArray),
         out: &DType,
         widen_to_f64: bool,
+        sums: &mut Vec<i64>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let code_valid = codes.validity()?.execute_mask(codes.len(), ctx)?;
@@ -276,10 +303,42 @@ impl Slots<'_> {
                 })
             }};
         }
-        if widen_to_f64 {
+        let narrow = all_valid
+            && codes.len() <= u32::MAX as usize
+            && matches!(values.ptype(), PType::I8 | PType::I16 | PType::I32);
+        if widen_to_f64 && !(narrow && Self::exact_double(values.ptype(), codes.len())) {
             return match_each_integer_ptype!(values.ptype(), |T| {
                 sum_float_dict!(values.as_slice::<T>(), |v: T| v as f64)
             });
+        }
+        // At most u32::MAX terms, each signed and at most 32 bits,
+        // fit every prefix in i64. Use the population as the count.
+        if narrow {
+            sums.clear();
+            sums.resize(self.counts.len(), 0);
+            macro_rules! scatter {
+                ($t:ty) => {{
+                    let vals = values.as_slice::<$t>();
+                    match_each_integer_ptype!(codes.ptype(), |C| {
+                        for (&code, &slot) in codes.as_slice::<C>().iter().zip(self.rows) {
+                            let value = vals.get(code as usize).ok_or_else(|| {
+                                vortex_err!("dictionary code {code} out of range")
+                            })?;
+                            sums[slot as usize] += i64::from(*value);
+                        }
+                    });
+                }};
+            }
+            match values.ptype() {
+                PType::I8 => scatter!(i8),
+                PType::I16 => scatter!(i16),
+                PType::I32 => scatter!(i32),
+                _ => unreachable!(),
+            }
+            if widen_to_f64 {
+                return self.finish_double(kind, sums);
+            }
+            return self.finish_narrow(kind, sums, out.as_decimal_opt().copied());
         }
         match values.ptype() {
             PType::F32 => sum_float_dict!(values.as_slice::<f32>(), f64::from),

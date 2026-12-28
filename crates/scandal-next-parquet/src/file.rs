@@ -1,6 +1,6 @@
 //! Row groups and fields.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
@@ -12,6 +12,7 @@ use scandal_next::plan::{
     Cell, Children, Evidence, FieldPath, FloatOrder, NullsOrder, Plan, SortDirection, SortKey, Step,
 };
 use scandal_parquet::ParquetBloom;
+use scandal_parquet::ParquetStatsExtractor;
 use scandal_parquet::metadata::arrow_schema_to_vortex_dtype;
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
@@ -32,7 +33,7 @@ pub struct File {
     apart: bool,
     /// Row groups that have rows.
     groups: Arc<[usize]>,
-    zones: Vec<Option<Cell<ZoneTable>>>,
+    zones: Vec<OnceLock<Cell<ZoneTable>>>,
     row_ends: Arc<[u64]>,
 }
 
@@ -111,33 +112,14 @@ impl File {
         };
         let row_ends: Arc<[u64]> = row_ends.into();
         let groups: Arc<[usize]> = groups.into();
-        let metadata = Cell::ready(Arc::clone(&footer));
-        let zones = footer
-            .schema
-            .arrow_schema()
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(i, field)| {
-                if field.data_type().is_nested() {
-                    return None;
-                }
-                let ends = Arc::clone(&row_ends);
-                let ordinals = Arc::clone(&groups);
-                Some(Cell::zones(metadata.clone(), move |footer| {
-                    stats::groups(footer, FieldOrdinal(i), Arc::clone(&ends), &ordinals)?
-                        .ok_or_else(|| vortex_err!("missing column statistics"))
-                }))
-            })
-            .collect();
         Ok(Arc::new(File {
+            zones: vec![OnceLock::new(); footer.schema.arrow_schema().fields().len()],
             footer,
             groups,
             row_ends,
             dtype,
             projection,
             apart,
-            zones,
         }))
     }
 
@@ -162,11 +144,29 @@ impl File {
 
     /// Statistics of every row group. They are in the footer, so there is nothing to load.
     pub fn zones(&self, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
-        let field = match &self.projection {
-            Some(p) => FieldOrdinal(*p.roots.get(field.0)?),
-            None => field,
+        let field = self.scalar(field)?;
+        Some(
+            self.zones[field.0]
+                .get_or_init(|| {
+                    let ends = Arc::clone(&self.row_ends);
+                    let ordinals = Arc::clone(&self.groups);
+                    let footer = Arc::clone(&self.footer);
+                    Cell::derived(Arc::clone(&footer.zones), field.0, move || {
+                        stats::groups(&footer, field, Arc::clone(&ends), &ordinals)?
+                            .ok_or_else(|| vortex_err!("missing column statistics"))
+                    })
+                })
+                .clone(),
+        )
+    }
+
+    fn scalar(&self, field: FieldOrdinal) -> Option<FieldOrdinal> {
+        let i = match &self.projection {
+            Some(p) => *p.roots.get(field.0)?,
+            None => field.0,
         };
-        self.zones.get(field.0)?.clone()
+        let schema = self.footer.schema.arrow_schema();
+        (!schema.fields().get(i)?.data_type().is_nested()).then_some(FieldOrdinal(i))
     }
 
     fn group(self: &Arc<Self>, group: usize) -> VortexResult<(Children, Vec<Evidence>)> {
@@ -179,12 +179,7 @@ impl File {
         // A parent concat can prune, but only here is delete visibility known.
         let file = Arc::clone(self);
         let zones = Evidence::Zones(Arc::new(move |path| {
-            let field = root_field(path)?;
-            let field = match &file.projection {
-                Some(p) => FieldOrdinal(*p.roots.get(field.0)?),
-                None => field,
-            };
-            file.zones.get(field.0)?.as_ref()?;
+            let field = file.scalar(root_field(path)?)?;
             let ordinal = file.groups[group];
             Some(Cell::zones(
                 Cell::ready(Arc::clone(&file.footer)),
@@ -208,6 +203,13 @@ impl File {
                         return None;
                     }
                     let column = schema.column(leaf);
+                    if !ParquetStatsExtractor::has_sound_bounds(
+                        &self.footer.schema,
+                        self.metadata(),
+                        leaf,
+                    ) {
+                        return None;
+                    }
                     if column.path().parts().len() != 1 || column.max_rep_level() != 0 {
                         return None;
                     }
@@ -321,9 +323,6 @@ fn column_chunk(
         (Err(_), Some(refine)) => Plan::unopened(chunk.rows, chunk.output.clone(), refine),
         (whole, None) => whole?,
     })?;
-    if let Some(index) = &index {
-        plan = plan.holding(index);
-    }
     if chunk.dtype == chunk.output {
         if let Some(filter) = bloom(&chunk, FieldOrdinal(field)) {
             plan = plan.with_evidence(Evidence::Membership(Arc::new(move |path| {
@@ -343,7 +342,7 @@ fn column_chunk(
 }
 
 #[derive(Debug)]
-struct Bloom(ParquetBloom);
+struct Bloom(Arc<ParquetBloom>);
 
 impl Membership for Bloom {
     fn excludes(&self, clause: &MembershipClause) -> bool {
@@ -366,17 +365,18 @@ fn bloom(chunk: &Chunk, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
     let dtype = chunk.dtype.clone();
     let rows = chunk.rows;
     let session = footer.session.clone();
-    Some(Cell::read(span, move |bytes| {
+    let parsed = Cell::read(span, move |bytes| {
         let filter = ParquetBloom::decode(bytes, Arc::clone(&descriptor))?;
+        Ok(Step::Ready(filter, bytes.len()))
+    })
+    .keyed_range::<ParquetBloom>(span, chunk.ordinal());
+    Some(Cell::read(parsed, move |filter| {
         let table = ZoneTable::try_new(
             dtype.clone(),
             [rows].into(),
             ZoneColumns::default(),
             &mut session.create_execution_ctx(),
         )?;
-        Ok(Step::Ready(
-            table.with_membership(Bloom(filter)),
-            bytes.len(),
-        ))
+        Ok(Step::Ready(table.with_membership(Bloom(filter)), 0))
     }))
 }

@@ -10,6 +10,18 @@ use arrow_array::{
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
+/// Each seed writes one input shared by fifty SQL comparisons.
+pub fn seeds() -> std::ops::Range<usize> {
+    let setting = |name, default| {
+        std::env::var(name)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(default)
+    };
+    let start = setting("SCANDAL_SEED", 100);
+    start..start + setting("SCANDAL_CASE_COUNT", 100)
+}
+
 #[expect(
     clippy::many_single_char_names,
     reason = "The names match columns of the generated relation."

@@ -15,7 +15,6 @@ pub fn bind(
     file: Arc<File>,
     table: &SchemaEvolution,
     mapping: Option<&NameMapping>,
-    deletes: Option<Arc<ColumnPlan>>,
     session: &VortexSession,
 ) -> VortexResult<Plan> {
     let schema = file.metadata().file_metadata().schema_descr().root_schema();
@@ -87,17 +86,13 @@ pub fn bind(
         }
     })?;
     let file_session = session.clone();
-    let plan = plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
+    Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
         let [index] = path else { return None };
         let (FieldMapping::Physical(source), target) = columns.get(index.0)? else {
             return None;
         };
         widen_zones(&file, *source, target, None, &file_session)
-    })));
-    match deletes {
-        Some(flags) => Plan::deletes(Arc::new(plan), flags),
-        None => Ok(plan),
-    }
+    }))))
 }
 
 fn is_exact_widening(from: &DType, to: &DType) -> bool {

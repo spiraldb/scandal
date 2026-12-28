@@ -30,7 +30,7 @@ use vortex_error::{VortexError, VortexResult, vortex_ensure};
 
 // Slot waiters can test urgency under the pull queue without taking
 // ownership of a block or acquiring the announcement lock.
-type User = Arc<(Weak<Block>, Box<[Weak<Batch>]>)>;
+type User = Arc<(Weak<Block>, Arc<[Weak<Batch>]>, Box<[u32]>)>;
 
 // Only store spans in the pinned root namespace. Files may rebind numbers. The
 // underlying paid allocation owns the credit, even across evictions.
@@ -74,8 +74,6 @@ pub struct Gather {
     delivered: AtomicU64,
     decoded: AtomicU64,
     packed: AtomicU64,
-    inputs: AtomicU64,
-    records: AtomicU64,
 }
 
 impl Drop for Gather {
@@ -85,10 +83,14 @@ impl Drop for Gather {
 }
 
 impl Gather {
-    pub fn open(plan: Arc<Plan>, columns: Vec<usize>, config: Config) -> VortexResult<Arc<Self>> {
-        vortex_ensure!(config.top_k.is_none(), "top-k requires a scan");
+    pub fn open(
+        plan: Arc<Plan>,
+        columns: Vec<usize>,
+        mut config: Config,
+    ) -> VortexResult<Arc<Self>> {
         let (memory, link) = config.resources();
         let workers = config.workers.max(1);
+        let mut scope = Scope::execution(&mut config, &plan, link.clone());
         let notify = match config.ring {
             Some(ring) => Arc::new(move || {
                 for seat in 0..workers {
@@ -105,15 +107,6 @@ impl Gather {
         vortex_ensure!(
             columns.iter().all(|&i| i < fields.names().len()),
             "unknown field"
-        );
-        let mut scope = Scope::default();
-        scope.resident = config.resident;
-        scope.names.add(
-            config
-                .objects
-                .into_iter()
-                .enumerate()
-                .map(|(i, o)| (i as u32, o)),
         );
         scope.list(plan.objects());
         scope.hold(plan.held().to_vec());
@@ -160,8 +153,6 @@ impl Gather {
                 delivered: 0.into(),
                 decoded: 0.into(),
                 packed: 0.into(),
-                inputs: 0.into(),
-                records: 0.into(),
             }
         }))
     }
@@ -270,10 +261,10 @@ impl Gather {
             (self.output_bytes.load(Relaxed) as usize).div_ceil(done)
         };
         let packed = self.packed.load(Relaxed) as usize;
-        let inputs = self.inputs.load(Relaxed) as usize;
-        let values = packed.div_ceil(done.max(1));
-        // Destination indices, selection, ranks and take indices.
-        let marks = width + self.columns.len() * size_of::<[u64; 4]>();
+        // Only the output and its scatter map survive a full wave.
+        // Source arrays and slot tables are temporary, like codec scratch.
+        let marks = self.columns.len() * size_of::<(u32, u64)>().max(size_of::<Hit>());
+        let estimate = marks.saturating_add(width);
         // The first prefix buys a sample without delaying a lookup.
         // For each subsequent pass, estimate how much input and decode
         // the head would share with the backlog at observed block size.
@@ -292,19 +283,12 @@ impl Gather {
             .saturating_mul(self.columns.len())
             .max(1);
         let shared = excess.saturating_mul(covered.min(file)) / file;
-        // Indices and packed sources coexist with the output. Input
-        // slots for shared pages are a cost per pass, not per row.
-        let slots = inputs.saturating_mul(block::PER_INPUT) / waves;
-        let estimate = marks
-            + values
-            + self.columns.len() * size_of::<Hit>()
-            + (self.records.load(Relaxed) as usize).div_ceil(done.max(1));
         let backlog = q.iter().map(|b| b.positions.len()).sum::<usize>();
         let capacity = self.io.memory.capacity().max(1);
         // The packed backlog competes with one pass worth of work.
         // Stop extending the lead when the first delivery would have
         // to wait for more bytes than the prefix saves.
-        let extra = (shared / values.max(1)).min(backlog.saturating_mul(shared) / capacity);
+        let extra = (shared / width.max(1)).min(backlog.saturating_mul(shared) / capacity);
         let mut lead = head.positions.len().saturating_add(
             self.depth
                 .max((self.prefix.load(Relaxed) as usize).saturating_add(extra)),
@@ -324,23 +308,17 @@ impl Gather {
         if q.front().is_none_or(|b| b.admitted.load(Acquire)) {
             return Ok(false);
         }
-        let mut working = self
-            .io
-            .memory
-            .available()
-            .saturating_sub(self.headroom())
-            .saturating_sub(slots);
+        let mut working = self.io.memory.available();
         for batch in q.iter() {
-            // Reserve indices now. Allow space for both the source and
-            // compacted result without billing the read before its pull.
+            // Charge the map now and the actual array at publication.
             let rows = batch.positions.len();
-            let estimate = rows * estimate;
+            let estimate = rows.saturating_mul(estimate);
             if !users.is_empty() && (rows > lead || estimate > working) {
                 break;
             }
             lead = lead.saturating_sub(rows);
             working = working.saturating_sub(estimate);
-            let cost = rows * (marks + size_of::<Hit>()) + batch.unfunded;
+            let cost = rows * marks + batch.unfunded;
             let mut credit = self.io.memory.empty();
             if !credit.extend(cost) {
                 if !users.is_empty() {
@@ -702,10 +680,7 @@ impl Driver for Gather {
         self.ended.load(Acquire)
     }
     fn decode_room(&self) -> usize {
-        // A landing may have to hold the selected records and their
-        // coalesced source simultaneously.
-        let useful = self.io.bytes.load(Relaxed) as usize;
-        self.headroom().saturating_add(useful)
+        self.headroom()
     }
     fn demand(&self) -> usize {
         if self.failure.get().is_some() {
@@ -738,7 +713,7 @@ impl Driver for Gather {
     fn priority(&self) -> impl Fn(&User) -> bool {
         // Identity only. Each weak subscriber pins its address.
         let head = self.head.load(Acquire).cast_const();
-        move |u| u.1.iter().any(|b| b.as_ptr() == head)
+        move |u| u.2.iter().any(|&i| u.1[i as usize].as_ptr() == head)
     }
 }
 

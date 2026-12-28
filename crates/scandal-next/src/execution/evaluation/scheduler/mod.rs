@@ -95,7 +95,7 @@ use crate::plan::Plan;
 use crate::scan::Query;
 use crate::scan::{Batch, Config, Progress, Stats};
 use crossbeam_queue::SegQueue;
-use scandal::kernel::group_by::eval_grouped_partials;
+use scandal::kernel::group_by::AtomicGroupByCardinalityPolicy;
 use scandal_next_core::work::{Await, Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use vortex_error::{VortexError, VortexResult, vortex_err};
@@ -148,7 +148,9 @@ fn halfway(mean: u64, ns: u64) -> u64 {
 }
 
 pub(crate) struct Scheduler {
+    grouping: AtomicGroupByCardinalityPolicy,
     program: Program,
+    top: Option<file::winners::Ranking>,
     scan: Arc<WorkCursor>,
     workers: usize,
     ordered: bool,
@@ -183,17 +185,27 @@ pub(crate) struct Scheduler {
     drain: AtomicUsize,
 }
 impl Program {
-    pub(crate) fn drive(self, config: Config, ordered: bool) -> VortexResult<Arc<ScanState>> {
+    pub(crate) fn drive(self, mut config: Config, ordered: bool) -> VortexResult<Arc<ScanState>> {
         let (bank, link) = config.resources();
         let mut program = self;
-        if let Some(heap) = config.top_k {
-            program.top_k(heap)
+        let scope = Scope::execution(&mut config, &program.plan, link.clone());
+        if let Some(top) = &program.query.top {
+            for key in &top.request.keys {
+                let Some(col) = program
+                    .query
+                    .columns
+                    .iter()
+                    .position(|f| f.matches(&key.expr))
+                else {
+                    break;
+                };
+                program.order.push(crate::execution::VisitKey {
+                    col,
+                    descending: key.descending,
+                    nulls_first: key.nulls_first,
+                });
+            }
         }
-        // The host's objects, under those that the table lists. A host that starts reads itself
-        // knows an object by its number, as the format does.
-        let mut scope = Scope::default();
-        scope.resident = config.resident;
-        scope.names.add((0..).zip(config.objects));
         let mut catalog = catalog::Catalog::default();
         let groups = program.enter(ordered, scope, &mut catalog)?;
         if !program.plan.is_dense() {
@@ -214,7 +226,11 @@ impl Program {
             .map(|col| {
                 tests
                     .iter()
-                    .find(|c| c.is_advice() && c.input.columns.contains(&col))
+                    .find(|c| {
+                        program.query.top.is_none()
+                            && c.is_advice()
+                            && c.input.columns.contains(&col)
+                    })
                     .map(|c| c.id())
             })
             .collect();
@@ -231,7 +247,9 @@ impl Program {
         let shared = config.ring.is_none();
         let ring = config.ring.unwrap_or_else(|| Arc::new(move |_| notify()));
         let scan = Cursor::new(
-            (0..workers).map(|_| Seat::default()).collect(),
+            (0..workers)
+                .map(|i| (None, Default::default(), vec![], i))
+                .collect(),
             move |seat| ring(seat),
             (0, Goal::Describe),
             0..1,
@@ -256,11 +274,17 @@ impl Program {
             }
         }
         let scheduler = Arc::new_cyclic(|weak: &std::sync::Weak<Scheduler>| Scheduler {
+            grouping: Default::default(),
             needed: AtomicU64::new(program.limit),
             until: AtomicU64::new(u64::MAX),
             active: groups.iter().map(|_| ArcSwapOption::empty()).collect(),
             opening: groups.iter().map(|_| Mutex::default()).collect(),
             boundaries: (0..=groups.len()).map(|_| AtomicUsize::new(0)).collect(),
+            top: program
+                .query
+                .top
+                .as_ref()
+                .map(|_| file::winners::Ranking::new(groups.len(), workers)),
             learning,
             program,
             ordered,
@@ -366,7 +390,7 @@ impl Scheduler {
         (start < end, path.len() - path.range(..end).count())
     }
     fn heap(&self) -> bool {
-        self.program.order.is_some() && !self.ordered && !self.prefix
+        !self.program.order.is_empty() && !self.ordered && !self.prefix
     }
     fn admit(&self, start: u64, file: Option<usize>) -> bool {
         let path = self.history.lock();
@@ -396,7 +420,7 @@ impl Scheduler {
                 .query
                 .conditions
                 .iter()
-                .map(|c| book.filter(Goal::Test(c.id()), 0))
+                .map(|c| book.filter(Goal::Test(c.id())))
                 .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
                 .map(|(_, cut, _)| 1. - cut)
                 .product::<f64>();
@@ -419,6 +443,13 @@ impl Scheduler {
     }
 
     fn need(&self) -> usize {
+        self.refill(true)
+    }
+
+    // Bound physical pulls by both transfer and CPU. A stretch is
+    // not a read. When publishing neighbours together, form the CPU
+    // refill before applying the link limit to the resulting extents.
+    fn refill(&self, physical: bool) -> usize {
         // 2. Mean issue-to-landing time of completed reads.
         let wait = self.io.link.mean_ns();
         let (unit, read) = self.cover();
@@ -431,6 +462,8 @@ impl Scheduler {
             .saturating_sub(reserve.saturating_mul(unit));
         let extra = if read == 0 {
             0
+        } else if !physical {
+            uncovered.div_ceil(read) as usize
         } else {
             // During the uncovered wait a read needs both reader
             // bandwidth and a share of the workers. The slower limits
@@ -493,7 +526,14 @@ impl Scheduler {
         if self.front.is_empty() {
             return false;
         }
-        if !self.io.blocked.load(Acquire) && (!idle || self.io.link.flying() > 0 || wants > 0) {
+        // Early projection reads can fill the queue without supplying a
+        // single ranking turn. They may even need the next turn to make
+        // progress when the bank is full.
+        let rank_starved = idle && self.top.is_some() && self.history.lock().is_empty();
+        if !rank_starved
+            && !self.io.blocked.load(Acquire)
+            && (!idle || self.io.link.flying() > 0 || wants > 0)
+        {
             if !idle && self.stay(last, Role::Frontier) {
                 return false;
             }
@@ -667,7 +707,12 @@ impl Scheduler {
                 *last = Some(Role::Frontier);
                 Ok(Progress::Continue)
             }
-            Poll::Pending => Ok(Progress::Idle),
+            Poll::Pending => {
+                if let Some(top) = &self.top {
+                    top.overlap(self)?
+                }
+                Ok(Progress::Idle)
+            }
             Poll::Ready(Err(_)) => Ok(Progress::Done),
             Poll::Ready(Ok(true)) => Ok(Progress::Continue),
             Poll::Ready(Ok(false)) => self.finish(),

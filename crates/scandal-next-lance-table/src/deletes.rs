@@ -11,19 +11,24 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 pub fn cell(file: &DeletionFile, rows: u64, span: Span) -> Cell<RowSet> {
     let (kind, count) = (file.file_type.clone(), file.num_deleted_rows);
-    Cell::read(span, move |bytes| {
+    let codec = usize::from(matches!(kind, DeletionFileType::Array));
+    let parsed = Cell::read(span, move |bytes| {
         let bitmap = match kind {
             DeletionFileType::Bitmap => RoaringBitmap::deserialize_from(&bytes[..])?,
             DeletionFileType::Array => arrow(bytes)?,
         };
-        vortex_ensure!(
-            bitmap.max().is_none_or(|last| u64::from(last) < rows)
-                && count.is_none_or(|n| n as u64 == bitmap.len()),
-            "invalid Lance deletion offsets"
-        );
         let weight = bitmap.serialized_size();
         let set = RowSet::from_roaring(RoaringTreemap::from_bitmaps([(0, bitmap)]))?;
         Ok(Step::Ready(set, weight))
+    })
+    .keyed_range::<DeletionFile>(span, codec);
+    Cell::read(parsed, move |set| {
+        vortex_ensure!(
+            set.bounds().is_none_or(|r| r.end <= rows)
+                && count.is_none_or(|n| n as u64 == set.len()),
+            "invalid Lance deletion offsets"
+        );
+        Ok(Step::Ready(set.as_ref().clone(), 0))
     })
 }
 

@@ -1,18 +1,22 @@
 //! From the end of a file to its plan.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Evidence, FloatOrder, Plan, SortDirection, SortKey, Span, Step};
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
+use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::session::DTypeSession;
+use vortex_array::session::ArraySession;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_file::{DeserializeStep, Footer};
 use vortex_layout::layouts::struct_::Struct;
 use vortex_layout::segments::SegmentId;
-use vortex_session::VortexSession;
+use vortex_layout::session::LayoutSession;
+use vortex_session::{SessionExt, VortexSession};
 
 use crate::column::Column;
 use crate::stats;
@@ -21,8 +25,29 @@ use crate::stats;
 pub(crate) struct File {
     object: u32,
     pub footer: Footer,
+    parsed: Arc<Parsed>,
     pub session: VortexSession,
     len: u64,
+}
+
+// Lazy layout children keep their decoder. Give it only format registries,
+// so sharing the footer cannot retain a host runtime or allocator.
+fn metadata_session(source: &VortexSession) -> VortexSession {
+    let session = VortexSession::empty();
+    session.register((*source.get::<LayoutSession>()).clone());
+    session.register((*source.get::<DTypeSession>()).clone());
+    session.register((*source.get::<ArraySession>()).clone());
+    session.register((*source.get::<AggregateFnSession>()).clone());
+    if source.allows_unknown() {
+        session.allow_unknown();
+    }
+    session
+}
+
+struct Parsed {
+    footer: Footer,
+    tail: vortex_buffer::ByteBuffer,
+    zones: OnceLock<Arc<[OnceLock<Arc<scandal_next::condition::ZoneTable>>]>>,
 }
 
 impl File {
@@ -83,18 +108,26 @@ impl File {
                 ));
             }
         }
-        let footer = Cell::ready(file);
-        let zones: Vec<_> = (0..root.dtype().as_struct_fields().names().len())
-            .map(|i| {
-                Cell::zones(footer.clone(), move |file| {
-                    stats::file(file, FieldOrdinal(i))?
-                        .ok_or_else(|| vortex_err!("missing column statistics"))
-                })
-            })
-            .collect();
+
+        let zones = vec![OnceLock::new(); root.dtype().as_struct_fields().names().len()];
         let evidence = Evidence::Zones(Arc::new(move |path| {
-            let [field] = path else { return None };
-            zones.get(field.0).cloned()
+            let &[field] = path else { return None };
+            Some(
+                zones
+                    .get(field.0)?
+                    .get_or_init(|| {
+                        let slots = file
+                            .parsed
+                            .zones
+                            .get_or_init(|| vec![OnceLock::new(); zones.len()].into());
+                        let file = Arc::clone(&file);
+                        Cell::derived(Arc::clone(slots), field.0, move || {
+                            stats::file(&file, field)?
+                                .ok_or_else(|| vortex_err!("missing column statistics"))
+                        })
+                    })
+                    .clone(),
+            )
         }));
         Ok(plan.with_evidence(evidence))
     }
@@ -103,53 +136,57 @@ impl File {
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     let session = session.clone();
-    Cell::trailer(object, len, move |(tail, prefix)| {
-        // Starting the deserializer at the postscript makes its first
-        // missing offset exact, even when the whole footer is resident.
-        let end = tail
-            .len()
-            .checked_sub(8)
-            .ok_or_else(|| vortex_err!("short Vortex trailer"))?;
-        let n = u16::from_le_bytes([tail[end + 2], tail[end + 3]]) as usize;
-        let at = end
-            .checked_sub(n)
-            .ok_or_else(|| vortex_err!("short Vortex postscript"))?;
-        let mut reader =
-            Footer::deserializer(tail.slice_unaligned(at..), session.clone()).with_size(len);
-        let footer = match reader.deserialize()? {
-            DeserializeStep::Done(footer) => footer,
-            DeserializeStep::NeedMoreData { offset, .. } => {
-                let start = len - tail.len() as u64;
-                if offset < start && prefix.is_none() {
+    let decode = session.clone();
+    let parsed = Cell::read(
+        (Span::trailer(object, len), None::<Span>),
+        move |(tail, prefix)| {
+            let tail: vortex_buffer::ByteBuffer = match prefix {
+                Some(head) => [head.as_slice(), tail.as_slice()].concat().into(),
+                None => vortex_buffer::ByteBuffer::copy_from(tail.as_slice()),
+            };
+            let mut reader =
+                Footer::deserializer(tail.clone(), metadata_session(&decode)).with_size(len);
+            let footer = match reader.deserialize()? {
+                DeserializeStep::Done(footer) => footer,
+                DeserializeStep::NeedFileSize => vortex_bail!("missing Vortex file size"),
+                DeserializeStep::NeedMoreData { offset, .. } => {
+                    let start = len - tail.len() as u64;
+                    vortex_ensure!(
+                        prefix.is_none() && offset < start,
+                        "incomplete Vortex footer"
+                    );
                     return Ok(Step::More(Span {
                         object,
                         offset,
                         len: u32::try_from(start - offset)?,
                     }));
                 }
-                reader.prefix_data(tail.slice_unaligned(..at));
-                if let Some(bytes) = prefix {
-                    reader.prefix_data(bytes.clone());
-                }
-                let DeserializeStep::Done(footer) = reader.deserialize()? else {
-                    vortex_bail!("incomplete Vortex footer")
-                };
-                footer
-            }
-            _ => vortex_bail!("the Vortex footer is incomplete"),
-        };
-        let tail = reader.buffer().clone();
-        let weight = tail.len() + footer.approx_byte_size().unwrap_or(tail.len());
+            };
+            let weight = tail.len() + footer.approx_byte_size().unwrap_or_default();
+            Ok(Step::Ready(
+                Parsed {
+                    footer,
+                    tail,
+                    zones: OnceLock::new(),
+                },
+                weight,
+            ))
+        },
+    )
+    .keyed::<Parsed>(object, len, 0);
+    Cell::read(parsed, move |parsed| {
+        let tail = &parsed.tail;
         let file = File {
             object,
-            footer,
-            session: session.clone(),
             len,
+            session: session.clone(),
+            parsed: Arc::clone(&parsed),
+            footer: parsed.footer.clone(),
         };
         let plan = file
             .plan()?
-            .holding_bytes(object, len - tail.len() as u64, tail);
-        Ok(Step::Ready(Arc::new(plan), weight))
+            .holding_bytes(object, len - tail.len() as u64, tail.clone());
+        Ok(Step::Ready(Arc::new(plan), 0))
     })
 }
 

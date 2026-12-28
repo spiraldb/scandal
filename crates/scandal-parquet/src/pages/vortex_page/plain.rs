@@ -259,7 +259,7 @@ pub(super) fn append_plain_mapped<T: Copy + 'static, const N: usize>(
     slice_offset: usize,
     slice_len: usize,
     mask: Option<&Mask>,
-    convert: impl Fn([u8; N]) -> VortexResult<T>,
+    convert: impl Fn([u8; N]) -> (T, bool),
     out: &mut BufferMut<T>,
 ) -> VortexResult<()> {
     let expected = page_rows
@@ -279,19 +279,27 @@ pub(super) fn append_plain_mapped<T: Copy + 'static, const N: usize>(
         None | Some(Mask::AllTrue(_)) => {
             let base = out.len();
             let dst = &mut out.spare_capacity_mut()[..slice_len];
+            // Validate the round trip alongside the stores. One reduction
+            // lets the compiler pack the narrow words without a branch per row.
+            let mut fits = true;
             for (slot, &chunk) in dst
                 .iter_mut()
                 .zip(&chunks[slice_offset..slice_offset + slice_len])
             {
-                slot.write(convert(chunk)?);
+                let (value, valid) = convert(chunk);
+                slot.write(value);
+                fits &= valid;
             }
+            vortex_ensure!(fits, "PLAIN integer exceeds logical range");
             // SAFETY: all `slice_len` slots written above.
             unsafe { out.set_len(base + slice_len) };
         }
         Some(Mask::AllFalse(_)) => {}
         Some(Mask::Values(values)) => {
             values.bit_buffer().try_for_each_set_index(|i| {
-                out.push(convert(chunks[slice_offset + i])?);
+                let (value, valid) = convert(chunks[slice_offset + i]);
+                vortex_ensure!(valid, "PLAIN integer exceeds logical range");
+                out.push(value);
                 Ok::<_, vortex_error::VortexError>(())
             })?;
         }

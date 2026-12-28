@@ -34,6 +34,7 @@ fn one_plan_per_revision_and_one_scalar_per_file() -> VortexResult<()> {
                 .write(true)
                 .open(&file)?
                 .set_modified(SystemTime::now() - Duration::from_secs(5))?;
+            std::thread::sleep(Duration::from_secs(1));
             for (expr, expected) in [("count(*)", n), ("max(x)", n - 1), ("count(*)", n)] {
                 let reads = IO.file_reads.load(Relaxed);
                 let partials = IO.next_rows.load(Relaxed);
@@ -67,6 +68,7 @@ fn one_plan_per_revision_and_one_scalar_per_file() -> VortexResult<()> {
         "{observed:?}"
     );
     wide_footer(&db)?;
+    later_files_share_their_own_versioned_footers()?;
     Ok(())
 }
 
@@ -87,6 +89,7 @@ fn wide_footer(db: &Database) -> VortexResult<()> {
         .write(true)
         .open(&file)?
         .set_modified(SystemTime::now() - Duration::from_secs(5))?;
+    std::thread::sleep(Duration::from_secs(1));
     conn.query(&format!(
         "CREATE VIEW wide AS SELECT * FROM next_parquet('{path}')"
     ))?;
@@ -111,6 +114,7 @@ fn changed_file(query: &str, cache_hit: bool) -> VortexResult<()> {
     File::options().write(true).open(&file)?
         .set_modified(SystemTime::now() - Duration::from_secs(5))?;
     if cache_hit {
+        std::thread::sleep(Duration::from_secs(1));
         conn.query(&format!("SELECT count(*) FROM next_parquet('{path}')"))?;
         AFTER_PLAN_HIT.set(Some(|name| {
             File::options().write(true).open(name).unwrap().set_len(0).unwrap();
@@ -140,4 +144,38 @@ fn replacement_before_early_stop() -> VortexResult<()> {
 #[test]
 fn change_after_cache_hit() -> VortexResult<()> {
     changed_file("SELECT count(*) FROM @", true)
+}
+
+fn later_files_share_their_own_versioned_footers() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=1")?;
+    for format in ["parquet", "vortex"] {
+        let paths = ["a", "b"].map(|name| dir.path().join(format!("{name}.{format}")));
+        let sql = format!("SELECT count(*) FROM next_{format}(['{}','{}'])",
+            paths[0].display(), paths[1].display());
+        for (pass, expected) in [3, 3, 4].into_iter().enumerate() {
+            for (i, file) in paths.iter().enumerate() {
+                if pass == 1 || (pass == 2 && i == 0) { continue }
+                let n = i + 1 + pass / 2;
+                conn.query(&format!("COPY (SELECT i FROM range({n}) t(i)) TO '{}' (FORMAT {format})",
+                    file.display()))?;
+                File::options().write(true).open(file)?
+                    .set_modified(SystemTime::now() - Duration::from_secs(5))?;
+            }
+            if pass == 0 { std::thread::sleep(Duration::from_secs(1)); }
+            let before = IO.file_reads.load(Relaxed);
+            let mut values = vec![];
+            for chunk in conn.query(&sql)? {
+                let value = chunk.get_vector(0).get_value(0, chunk.len()).unwrap();
+                let ExtractedValue::BigInt(n) = value.extract() else { panic!("expected count") };
+                values.push(n);
+            }
+            assert_eq!(values, [expected]);
+            assert_eq!(IO.file_reads.load(Relaxed) - before, [2, 0, 1][pass], "{format}");
+        }
+    }
+    Ok(())
 }

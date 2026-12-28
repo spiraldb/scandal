@@ -1091,7 +1091,8 @@ pub(super) fn values(array: &ArrayRef, ctx: &mut ExecutionCtx) -> Vec<Vec<Option
 fn generated_cases() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
-    'seeds: for seed in 0..cases {
+    let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
+    'seeds: for seed in first..first + cases {
         let mut state = seed as u64 + 1;
         let mut pick = |n| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -1110,7 +1111,8 @@ fn generated_cases() {
         l.config.objects = vec![crate::execution::Object {
             name: vec![0],
             revision: vec![],
-        }];
+        }]
+        .into();
         l.config.batch_rows = 1 + pick(19) as usize;
         let (mut poll, finish) = l.cursors(workers, |_| {}, |s| vec![0; s.len as usize].into());
         for turn in 0..10_000 {
@@ -1447,10 +1449,11 @@ fn only_a_whole_proven_page_skips_its_input() {
         wanted: Wanted::All,
     };
     let mut program = Fixture::new(Arc::new(plan), query, session);
-    program.config.objects.push(crate::execution::Object {
+    program.config.objects = vec![crate::execution::Object {
         name: vec![0],
         revision: vec![0],
-    });
+    }]
+    .into();
     let (mut poll, finish) = program.cursors(
         1,
         |_| {},
@@ -1512,10 +1515,11 @@ fn footer_rejection_needs_neither_the_finer_map_nor_the_page() {
         wanted: Wanted::Candidates(vec![advice]),
     };
     let mut program = Fixture::new(Arc::new(plan), query, session);
-    program.config.objects.push(crate::execution::Object {
+    program.config.objects = vec![crate::execution::Object {
         name: vec![0],
         revision: vec![0],
-    });
+    }]
+    .into();
     let (mut poll, finish) = program.cursors(1, |_| {}, |_| panic!("unnecessary read"));
     loop {
         match poll[0](&|| 0) {

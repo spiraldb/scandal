@@ -52,7 +52,9 @@ fn generated_aggregates() -> VortexResult<()> {
     };
     let mut failures = 0;
     let mut errors = 0;
-    for seed in 100..200 {
+    let seeds = cases::seeds();
+    let comparisons = seeds.len() * 50;
+    for seed in seeds {
         let path = dir.path().join(format!("{seed}.parquet"));
         drop(cases::input(seed, &path));
         for (j, sql) in cases::queries(seed, true).iter().enumerate() {
@@ -70,7 +72,7 @@ fn generated_aggregates() -> VortexResult<()> {
             }
         }
     }
-    eprintln!("5000 comparisons, {errors} both errored");
+    eprintln!("{comparisons} comparisons, {errors} both errored");
     assert_eq!(failures, 0);
     Ok(())
 }

@@ -8,11 +8,11 @@ use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal_iceberg::PuffinDv;
 use scandal_iceberg::metadata::DataFile;
-use scandal_next::condition::{Zone, ZoneTable};
-use scandal_next::plan::{Cell, ColumnPlan, Evidence, Plan, Shape, Span, Step};
-use vortex_array::ExecutionCtx;
+use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
+use scandal_next::plan::{Cell, ColumnPlan, Evidence, Need, Plan, Shape, Span, Step};
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
-use vortex_array::dtype::{DType, PType};
+use vortex_array::dtype::{DType, Nullability, PType};
+use vortex_array::{ExecutionCtx, VortexSessionExecute};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
@@ -32,7 +32,7 @@ struct Page {
 
 enum Values {
     Paths(Vec<(Range<u64>, String)>),
-    Positions { array: PrimitiveArray, sorted: bool },
+    Positions { array: Vec<i64>, sorted: bool },
 }
 
 fn column(
@@ -109,13 +109,31 @@ fn values(
     names: bool,
     session: VortexSession,
 ) -> VortexResult<Cell<Values>> {
-    Ok(Cell::read(page.array_value()?, move |array| {
+    // The page's data (or codes) locate its physical values in this
+    // immutable file. The dictionary is fixed by the same footer.
+    fn data(plan: &ColumnPlan) -> Option<Span> {
+        let direct = |inputs: &[Need]| {
+            inputs.iter().find_map(|n| match n {
+                Need::Bytes(span) => Some(*span),
+                Need::Value(_) => None,
+            })
+        };
+        match plan.shape() {
+            Shape::Leaf(leaf) => direct(leaf.inputs()),
+            Shape::Packed(cell) => direct(cell.erase().inputs()),
+            Shape::Dict { codes, .. } => data(codes),
+            _ => None,
+        }
+    }
+    let cell = Cell::read(page.array_value()?, move |array| {
         let mut ctx = ExecutionCtx::new(session.clone());
         vortex_ensure!(array.all_valid(&mut ctx)?, "null position delete");
         if !names {
             let array = array.as_ref().clone().execute::<PrimitiveArray>(&mut ctx)?;
-            let sorted = array.as_slice::<i64>().is_sorted();
-            return Ok(Step::Ready(Values::Positions { array, sorted }, 0));
+            let array = array.as_slice::<i64>().to_vec();
+            let sorted = array.is_sorted();
+            let weight = size_of_val(&array[..]);
+            return Ok(Step::Ready(Values::Positions { array, sorted }, weight));
         }
         // Keep one name per run. A shared page can serve thousands of files.
         let paths = array
@@ -140,7 +158,11 @@ fn values(
         // Stable so repeated runs of one path retain delete-file order.
         runs.sort_by(|a, b| a.1.cmp(&b.1));
         Ok(Step::Ready(Values::Paths(runs), weight))
-    }))
+    });
+    Ok(match data(page) {
+        Some(span) => cell.keyed_range::<Values>(span, usize::from(names)),
+        None => cell,
+    })
 }
 
 pub fn positions(object: u32, size: u64, count: u64, session: &VortexSession) -> Positions {
@@ -235,7 +257,10 @@ fn candidates<'a>(index: &'a [Arc<Column>], path: &str, live: &RowSet, rows: u64
         let (paths, positions) = (&pair[0].0, &pair[1].0);
         let mut first = 0;
         let mut last = None;
-        for names in paths.iter().filter(|p| p.may_name(path)) {
+        for names in paths
+            .iter()
+            .filter(|p| !p.rows.is_empty() && p.may_name(path))
+        {
             while first < positions.len() && positions[first].rows.end <= names.rows.start {
                 first += 1;
             }
@@ -244,7 +269,7 @@ fn candidates<'a>(index: &'a [Arc<Column>], path: &str, live: &RowSet, rows: u64
                 .iter()
                 .take_while(|p| p.rows.start < names.rows.end)
             {
-                if !page.may_hit(live, rows) {
+                if page.rows.is_empty() || !page.may_hit(live, rows) {
                     continue;
                 }
                 if take_names {
@@ -302,7 +327,7 @@ impl Positions {
                     for range in runs[first..].iter().take_while(|r| r.start < page.end) {
                         let start = usize::try_from(range.start.max(page.start) - page.start)?;
                         let end = usize::try_from(range.end.min(page.end) - page.start)?;
-                        let mut slice = &array.as_slice::<i64>()[start..end];
+                        let mut slice = &array[start..end];
                         if *sorted && let Some(bounds) = live.bounds() {
                             vortex_ensure!(
                                 slice[0] >= 0 && (slice[slice.len() - 1] as u64) < rows,
@@ -312,7 +337,7 @@ impl Positions {
                             let hi = slice.partition_point(|&i| (i as u64) < bounds.end);
                             slice = &slice[lo..hi];
                         }
-                        if *sorted && live.len() == rows {
+                        if *sorted && rows > 0 && live.len() == rows {
                             gone.extend(slice.iter().map(|&i| i as u64));
                         } else {
                             for &i in slice {
@@ -338,7 +363,8 @@ pub fn for_file(
     data: &DataFile,
     positions: Vec<Positions>,
     object: &impl Fn(&str) -> VortexResult<u32>,
-) -> VortexResult<Option<Arc<ColumnPlan>>> {
+    session: &VortexSession,
+) -> VortexResult<Arc<ColumnPlan>> {
     let rows = data.row_count;
     if let Some(dv) = &data.dv {
         let span = Span {
@@ -346,15 +372,63 @@ pub fn for_file(
             offset: dv.offset,
             len: u32::try_from(dv.length)?,
         };
-        let cardinality = dv.row_count;
-        let set = Cell::read(span, move |bytes| {
-            let set = PuffinDv::parse_for_file(bytes, rows, Some(cardinality))?;
-            Ok(Step::Ready(set, span.len as usize))
+        let deleted = dv.row_count;
+        vortex_ensure!(deleted <= rows, "invalid Iceberg deletion count");
+        let parsed = Cell::read(span, move |bytes| {
+            Ok(Step::Ready(PuffinDv::parse(bytes)?, span.len as usize))
+        })
+        .keyed_range::<PuffinDv>(span, 0);
+        let set = Cell::read(parsed, move |set| {
+            vortex_ensure!(
+                set.len() == deleted && set.bounds().is_none_or(|r| r.end <= rows),
+                "invalid Iceberg deletion vector"
+            );
+            Ok(Step::Ready(set.as_ref().clone(), 0))
         });
-        return Ok(Some(Arc::new(ColumnPlan::flags(rows, set))));
+        let mut flags = ColumnPlan::flags(rows, set);
+        if rows > 0 {
+            let min = deleted == rows;
+            let max = deleted > 0;
+            let zone = Zone {
+                min: Some(min.into()),
+                upper: Some(InclusiveUpper(max.into())),
+                min_exact: true,
+                max_exact: true,
+                null_count: Some(0),
+                sum: Some(deleted.into()),
+                ..Zone::default()
+            };
+            let table = ZoneTable::from_zones(
+                DType::Bool(Nullability::NonNullable),
+                [rows].into(),
+                &[zone],
+                &mut session.create_execution_ctx(),
+            )?;
+            flags = flags.with_evidence(Evidence::zones(Cell::ready(table)));
+        }
+        return Ok(Arc::new(flags));
     }
     if positions.is_empty() {
-        return Ok(None);
+        let mut flags = ColumnPlan::flags(rows, Cell::ready(RowSet::empty()));
+        if rows > 0 {
+            let zone = Zone {
+                min: Some(false.into()),
+                upper: Some(InclusiveUpper(false.into())),
+                min_exact: true,
+                max_exact: true,
+                null_count: Some(0),
+                sum: Some(0u64.into()),
+                ..Zone::default()
+            };
+            let table = ZoneTable::from_zones(
+                DType::Bool(Nullability::NonNullable),
+                [rows].into(),
+                &[zone],
+                &mut session.create_execution_ctx(),
+            )?;
+            flags = flags.with_evidence(Evidence::zones(Cell::ready(table)));
+        }
+        return Ok(Arc::new(flags));
     }
     let path: Arc<str> = data.path.clone().into();
     let flags = ColumnPlan::selected_flags(rows, move |live| {
@@ -371,5 +445,60 @@ pub fn for_file(
             Ok(Step::Ready(set, weight))
         })
     });
-    Ok(Some(Arc::new(flags)))
+    Ok(Arc::new(flags))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_pages_cannot_hide_the_next_position() {
+        let page = |rows| Page {
+            rows,
+            zone: Zone::default(),
+            values: Cell::ready(Values::Paths(vec![])),
+        };
+        let index = [
+            Arc::new(Column(vec![page(0..3)])),
+            Arc::new(Column(vec![page(0..1), page(1..1), page(1..3)])),
+        ];
+        let rows: Vec<_> = candidates(&index, "a", &RowSet::from_range(0..3), 3)
+            .iter()
+            .map(|p| p.rows.clone())
+            .collect();
+        assert_eq!(rows, [0..3, 0..1, 1..3]);
+    }
+
+    #[test]
+    fn zero_rows_cannot_have_a_deleted_position() -> VortexResult<()> {
+        let page = |values| {
+            Arc::new(Column(vec![Page {
+                rows: 0..1,
+                zone: Zone::default(),
+                values: Cell::ready(values),
+            }]))
+        };
+        let source = Positions {
+            file: Cell::ready(Arc::new(Plan::concat(
+                DType::Struct(Default::default(), Nullability::NonNullable),
+                vec![],
+            )?)),
+            index: Cell::ready(vec![
+                page(Values::Paths(vec![(0..1, "a".into())])),
+                page(Values::Positions {
+                    array: vec![0],
+                    sorted: true,
+                }),
+            ]),
+        };
+        let cell = source.selected("a".into(), 0, RowSet::empty());
+        let answer = scandal_next::seam::load(
+            &cell,
+            &scandal::session::new_scan_session(),
+            |_| unreachable!(),
+        );
+        assert!(answer.is_err_and(|e| e.to_string().contains("delete outside")));
+        Ok(())
+    }
 }

@@ -26,7 +26,7 @@ use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_expr::{Expression, col};
 use vortex_session::VortexSession;
 
-type ObjectLookup = Arc<dyn Fn(&str) -> VortexResult<(u32, u64)> + Send + Sync>;
+type ObjectLookup = Arc<dyn Fn(&str) -> VortexResult<(u32, u64, Object)> + Send + Sync>;
 
 /// A version's field IDs address both the query and the fragment mappings.
 pub struct Table {
@@ -71,6 +71,7 @@ impl Table {
     /// Resolve dataset-relative paths to (object number, byte length) from a pinned listing.
     pub fn new(
         manifest: &Manifest,
+        dataset: &str,
         object: impl Fn(&str) -> VortexResult<(u32, u64)> + Send + Sync + 'static,
         session: &VortexSession,
     ) -> VortexResult<Self> {
@@ -103,7 +104,20 @@ impl Table {
         }
         let fields = Arc::clone(&ids);
         let session = session.clone();
-        let object: ObjectLookup = Arc::new(object);
+        vortex_ensure!(!dataset.is_empty(), "missing Lance dataset URI");
+        let root = dataset.trim_end_matches('/').to_owned();
+        let object: ObjectLookup = Arc::new(move |path| {
+            let (number, len) = object(path)?;
+            let name = format!("{root}/{path}").into_bytes();
+            Ok((
+                number,
+                len,
+                Object {
+                    name,
+                    revision: b"lance-table-immutable".to_vec(),
+                },
+            ))
+        });
         let known: Option<Vec<u64>> = fragments
             .iter()
             .map(|f| f.physical_rows.filter(|&n| n > 0).map(|n| n as u64))
@@ -124,7 +138,7 @@ impl Table {
                     rows,
                     Arc::clone(&fields),
                     &dtype,
-                    &*object,
+                    &object,
                     &session,
                 )?;
                 Ok(Arc::new(plan))
@@ -194,7 +208,7 @@ fn unopened_fragment(
                 rows as u64,
                 Arc::clone(&ids),
                 &schema,
-                &*object,
+                &object,
                 &session,
             )?;
             Ok(Step::Ready(Arc::new(plan), 0))
@@ -210,7 +224,7 @@ fn unopened_fragment(
         "invalid Lance data path"
     );
     let path = format!("data/{}", first.path);
-    let (number, len) = object(&path)?;
+    let (number, len, source) = object(&path)?;
     let probe = open(number, len, &session);
     let frag = frag.clone();
     let schema = dtype.clone();
@@ -220,18 +234,12 @@ fn unopened_fragment(
             probed.rows(),
             Arc::clone(&ids),
             &schema,
-            &*object,
+            &object,
             &session,
         )?;
         Ok(Step::Ready(Arc::new(plan), 0))
     });
-    Plan::unopened(Directory::STRIDE, dtype, refine).with_objects([(
-        number,
-        Object {
-            name: path.into_bytes(),
-            revision: vec![],
-        },
-    )])
+    Plan::unopened(Directory::STRIDE, dtype, refine).with_objects([(number, source)])
 }
 
 fn fragment(
@@ -239,7 +247,7 @@ fn fragment(
     rows: u64,
     ids: Arc<[i32]>,
     dtype: &DType,
-    object: &(dyn Fn(&str) -> VortexResult<(u32, u64)> + Send + Sync),
+    object: &ObjectLookup,
     session: &VortexSession,
 ) -> VortexResult<Plan> {
     vortex_ensure!(fragment.overlays.is_empty(), "Lance overlays unsupported");
@@ -249,14 +257,8 @@ fn fragment(
     // The files found here, by the numbers their spans use: a device reads them by name.
     let mut listed = vec![];
     let mut object = |path: String| -> VortexResult<(u32, u64)> {
-        let (number, len) = object(&path)?;
-        listed.push((
-            number,
-            Object {
-                name: path.into_bytes(),
-                revision: vec![],
-            },
-        ));
+        let (number, len, source) = object(&path)?;
+        listed.push((number, source));
         Ok((number, len))
     };
     for data in &fragment.files {

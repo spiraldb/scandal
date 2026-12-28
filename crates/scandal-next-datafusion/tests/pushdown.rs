@@ -594,7 +594,7 @@ fn topk_rule_is_registered_at_most_once() {
         let count = state
             .physical_optimizers()
             .iter()
-            .filter(|rule| rule.name() == "scandal_topk_late_materialize_probe")
+            .filter(|rule| rule.name() == "scandal_next_topn")
             .count();
         assert_eq!(count, 1, "enabled={enabled}, repeats={repeats}");
     }

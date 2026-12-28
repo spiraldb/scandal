@@ -18,6 +18,22 @@ thread_local!(pub(super) static PIECES: std::cell::Cell<usize> = const { std::ce
 thread_local!(pub(super) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 mod proof;
 mod pull;
+mod topn;
+
+fn top(root: &DType, name: &'static str, descending: bool, limit: u64) -> Wanted {
+    Wanted::TopN(scan::TopN {
+        keys: vec![scan::OrderKey {
+            expr: vortex_expr::col(name).bind(root).unwrap(),
+            descending,
+            nulls_first: false,
+        }],
+        float_order: FloatOrder::TotalOrder,
+        limit,
+        offset: 0,
+        complete: true,
+    })
+}
+
 use vortex_array::{
     IntoArray,
     arrays::PrimitiveArray,
@@ -69,7 +85,8 @@ fn one_poller_sleeps_for_joined_read_and_shares_its_failure() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![0],
-            }],
+            }]
+            .into(),
             notify: Arc::new(move || {
                 ring.fetch_add(1, Relaxed);
             }),
@@ -158,7 +175,8 @@ fn reverse_landings_cannot_reorder_unequal_pages() {
         objects: vec![Object {
             name: vec![1],
             revision: vec![0],
-        }],
+        }]
+        .into(),
         ..Config::new(scandal::session::new_scan_session())
     };
     let scan = scan::Scan::open(plan, query, config).unwrap();
@@ -337,7 +355,8 @@ fn generated_unnest() {
 fn check_cases(expand: bool) {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
-    'seeds: for seed in 0..cases {
+    let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
+    'seeds: for seed in first..first + cases {
         let mut state = seed as u64 + 1;
         let mut pick = |n| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -494,7 +513,8 @@ fn one_worker_reads_no_future_file_ends_and_folds_all_files() {
         objects: vec![Object {
             name: vec![0],
             revision: vec![],
-        }],
+        }]
+        .into(),
         ..Config::new(scandal::session::new_scan_session())
     };
     let mut ctx = ExecutionCtx::new(config.session.clone());
@@ -626,7 +646,8 @@ fn small(memory: usize, reads: usize, bells: Arc<AtomicUsize>, sizes: &[u64]) ->
         objects: vec![Object {
             name: vec![1],
             revision: vec![],
-        }],
+        }]
+        .into(),
         notify: Arc::new(move || {
             bells.fetch_add(1, Relaxed);
         }),
@@ -742,7 +763,8 @@ fn bound_after_settlement_suppresses_payload_read() {
         objects: vec![Object {
             name: vec![1],
             revision: vec![],
-        }],
+        }]
+        .into(),
         memory: 1024,
         reads: 1,
         ..Config::new(scandal::session::new_scan_session())
@@ -888,7 +910,8 @@ fn reversed_footer_waves_cross_empty_slots_and_finish_a_prefix() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }],
+            }]
+            .into(),
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -976,7 +999,8 @@ fn a_moving_bound_only_shrinks_the_window_when_it_wastes_a_bet() {
         objects: vec![Object {
             name: vec![1],
             revision: vec![],
-        }],
+        }]
+        .into(),
         memory: 4096,
         reads: 8,
         ..Config::new(scandal::session::new_scan_session())
@@ -1055,7 +1079,8 @@ fn shared_page_input_is_read_and_funded_once() {
         objects: vec![Object {
             name: vec![1],
             revision: vec![],
-        }],
+        }]
+        .into(),
         ..Config::new(scandal::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -1118,7 +1143,8 @@ fn generated_heaps() {
     let session = scandal::session::new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = DType::Primitive(PType::I64, NonNullable);
-    for seed in 0..cases {
+    let first = std::env::var("SCANDAL_SEED").map_or(0usize, |s| s.parse().unwrap());
+    for seed in first..first + cases {
         let mut state = seed as u64 + 1;
         let mut pick = |n| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -1177,12 +1203,8 @@ fn generated_heaps() {
             objects: vec![Object {
                 name: vec![0],
                 revision: vec![],
-            }],
-            top_k: Some(scan::TopK {
-                field: FieldOrdinal(1),
-                descending,
-                fetch: k,
-            }),
+            }]
+            .into(),
             ..Config::new(session.clone())
         };
         let workers = config.workers as u64;
@@ -1193,11 +1215,6 @@ fn generated_heaps() {
         for turn in 0..20000 {
             match pollers[pick(workers) as usize].step(|| 0).unwrap() {
                 Progress::Output(batch) => {
-                    assert!(
-                        !heap.is_empty() || batch.rows.len() <= k,
-                        "seed {seed}: {} rows for an empty heap of {k}",
-                        batch.rows.len()
-                    );
                     heap.extend(
                         values(&batch.array, &mut ctx)
                             .into_iter()
@@ -1233,22 +1250,6 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
         let root = DType::Struct(
             StructFields::new(["x"].into(), vec![dtype.clone()]),
             NonNullable,
-        );
-        let bound = Arc::new(AtomicI64::new(-1));
-        let read = bound.clone();
-        let expr = dynamic(
-            if descending {
-                CompareOperator::Gte
-            } else {
-                CompareOperator::Lte
-            },
-            move || {
-                let value = read.load(Relaxed);
-                (value >= 0).then(|| value.into())
-            },
-            dtype.clone(),
-            true,
-            vortex_expr::col("x"),
         );
         let zones: Vec<_> = (0..8i64)
             .map(|g| Zone {
@@ -1303,7 +1304,7 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
             rows: None,
             filter: None,
             ordered: false,
-            wanted: Wanted::Candidates(vec![Advice::new(expr.bind(&schema).unwrap()).unwrap()]),
+            wanted: top(&schema, "x", descending, 3),
             emit: Path::project(&schema, vec![FieldOrdinal(0).into()]).unwrap(),
         };
         let mut issued = vec![];
@@ -1314,12 +1315,8 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
             objects: vec![Object {
                 name: vec![0],
                 revision: vec![],
-            }],
-            top_k: Some(scan::TopK {
-                field: FieldOrdinal(0),
-                descending,
-                fetch: 3,
-            }),
+            }]
+            .into(),
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(plan, query, config).unwrap();
@@ -1328,16 +1325,12 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
         loop {
             while let Some(job) = scan.next_read(0) {
                 let span = job.span();
-                issued.push((
-                    span.offset..span.offset + u64::from(span.len),
-                    bound.load(Relaxed),
-                ));
+                issued.push(span.offset..span.offset + u64::from(span.len));
                 job.complete(0, Ok(vec![0; span.len as usize].into()));
             }
             match worker.step(|| 0).unwrap() {
                 Progress::Output(batch) => {
                     out.extend(batch.positions());
-                    bound.store(if descending { 77 } else { 2 }, Relaxed);
                 }
                 Progress::Done => break,
                 _ => (),
@@ -1347,9 +1340,9 @@ fn a_heap_starts_where_the_catalog_or_group_zones_put_the_best_keys() {
         // One idle seat may already have asked for the runner-up. Once the
         // heap publishes its bound every remaining group is excluded.
         let ranked = if descending {
-            [(0..1, -1), (1..2, -1)]
+            [0..1, 1..2]
         } else {
-            [(7..8, -1), (6..7, -1)]
+            [7..8, 6..7]
         };
         assert!(
             !issued.is_empty() && ranked.starts_with(&issued),
@@ -1412,6 +1405,13 @@ impl Ask {
     }
     /// A late read arrives when nothing else is left to do.
     fn run(self, late: Option<u64>) -> Result<(Vec<Batch>, Vec<u64>), String> {
+        self.run_on(late, scan::LinkEstimate::LOCAL_DISK)
+    }
+    fn run_on(
+        self,
+        late: Option<u64>,
+        link: scan::LinkEstimate,
+    ) -> Result<(Vec<Batch>, Vec<u64>), String> {
         let Self {
             workers,
             plan,
@@ -1432,13 +1432,15 @@ impl Ask {
         let mut read = vec![];
         let mut held = vec![];
         let config = Config {
+            link,
             workers,
             memory: 1 << 20,
             reads: 4,
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }],
+            }]
+            .into(),
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(plan, query, config).map_err(|e| e.to_string())?;

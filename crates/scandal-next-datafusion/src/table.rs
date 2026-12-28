@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{ColumnStatistics, DataFusionError, Result};
+use datafusion::common::{ColumnStatistics, Result};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -15,9 +15,9 @@ use scandal_datafusion::expr::is_infallible;
 use scandal_datafusion::{
     PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr,
 };
-use scandal_next::condition::ZoneTable;
-use scandal_next::plan::{Cell, Directory, Plan};
+use scandal_next::plan::{Directory, Plan};
 use scandal_next::scan::Memory;
+use scandal_next::values::Store;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
@@ -35,7 +35,6 @@ pub(crate) struct Inner {
     pub schema: SchemaRef,
     pub session: VortexSession,
     pub columns: Option<Vec<OnceLock<ColumnStatistics>>>,
-    pub zones: Arc<[OnceLock<Cell<ZoneTable>>]>,
 }
 
 impl fmt::Debug for NextTable {
@@ -47,12 +46,26 @@ impl fmt::Debug for NextTable {
 impl NextTable {
     /// A table over local files. Reads the first footer for the schema. Other files are checked when scanned.
     pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
+        // The runtime already knows its width. Rediscovering the machine
+        // on each bind walks the cgroup hierarchy on Linux.
+        let workers = tokio::runtime::Handle::try_current()
+            .map_or(1, |runtime| runtime.metrics().num_workers());
+        let store = Store::with_workers(scandal_next::scan::Config::DEFAULT_MEMORY, workers);
+        Self::open_with_store(paths, store).await
+    }
+
+    /// Reuse completed metadata across binds of local tables.
+    pub async fn open_with_store(
+        paths: impl IntoIterator<Item = impl Into<PathBuf>>,
+        store: Arc<Store>,
+    ) -> Result<Self> {
         Self::open_all(
             paths
                 .into_iter()
                 .map(|path| Location::Path(path.into()))
                 .collect(),
             Memory::new(usize::MAX),
+            store,
         )
         .await
     }
@@ -62,6 +75,21 @@ impl NextTable {
         state: &dyn Session,
         locations: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Self> {
+        let limit = crate::host::memory_limit(state.runtime_env().memory_pool.memory_limit());
+        Self::open_in_with_store(
+            state,
+            locations,
+            Store::with_workers(limit, state.config().target_partitions()),
+        )
+        .await
+    }
+
+    /// Scope the store to one object namespace and access policy.
+    pub async fn open_in_with_store(
+        state: &dyn Session,
+        locations: impl IntoIterator<Item = impl AsRef<str>>,
+        store: Arc<Store>,
+    ) -> Result<Self> {
         let pool = &state.runtime_env().memory_pool;
         let limit = crate::host::memory_limit(pool.memory_limit());
         Self::open_all(
@@ -70,23 +98,19 @@ impl NextTable {
                 .map(|location| Location::parse(state, location.as_ref()))
                 .collect::<Result<_>>()?,
             Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit),
+            store,
         )
         .await
     }
 
-    async fn open_all(places: Vec<Location>, bank: Arc<Memory>) -> Result<Self> {
+    async fn open_all(places: Vec<Location>, bank: Arc<Memory>, store: Arc<Store>) -> Result<Self> {
         let session = default_scandal_session();
-        let files = Files::open(places).await.map_err(to_df)?;
-        let root = files
-            .footer(0, &session)
-            .ok_or_else(|| DataFusionError::Execution("missing schema footer".into()))?;
-        let first = files.load(&root, &session, bank).await.map_err(to_df)?;
+        let files = Files::new(places, store).map_err(to_df)?;
+        let first = files.first(&session, bank).await.map_err(to_df)?;
         let directory = Arc::clone(&files);
         let recipes = session.clone();
-        let plan = Directory::discover(Arc::clone(&first), files.len(), move |i| {
-            directory.footer(i, &recipes)
-        })
-        .map_err(to_df)?;
+        let plan = Directory::discover(first, files.len(), move |i| directory.footer(i, &recipes))
+            .map_err(to_df)?;
         let schema = Arc::new(
             session
                 .arrow()
@@ -96,22 +120,6 @@ impl NextTable {
         let columns = plan
             .is_dense()
             .then(|| vec![OnceLock::new(); schema.fields().len()]);
-        // Only a single file shares coordinates with the table. Publish
-        // conversions already done for DataFusion, never force a new one.
-        let zones: Arc<[_]> = if files.len() == 1 {
-            (0..schema.fields().len())
-                .map(|_| OnceLock::<Cell<ZoneTable>>::new())
-                .collect()
-        } else {
-            Arc::from([])
-        };
-        let plan = if zones.is_empty() {
-            plan
-        } else {
-            let catalog = Arc::clone(&zones);
-            plan.with_catalog(move |i| catalog.get(i)?.get().cloned())
-                .map_err(to_df)?
-        };
         Ok(Self(
             Arc::new(Inner {
                 files,
@@ -119,7 +127,6 @@ impl NextTable {
                 schema,
                 session,
                 columns,
-                zones,
             }),
             true,
         ))

@@ -192,7 +192,9 @@ async fn generated_aggregates() {
     let mut failures = 0;
     let mut errors = 0;
     let mut pushed = 0;
-    for seed in 100..200 {
+    let seeds = cases::seeds();
+    let comparisons = seeds.len() * 50;
+    for seed in seeds {
         let path = dir.path().join(format!("{seed}.parquet"));
         let batch = cases::input(seed, &path);
         let config = SessionConfig::new().with_target_partitions(if seed % 2 == 0 { 1 } else { 4 });
@@ -237,7 +239,7 @@ async fn generated_aggregates() {
             }
         }
     }
-    eprintln!("5000 comparisons, {errors} both errored, {pushed} pushed");
+    eprintln!("{comparisons} comparisons, {errors} both errored, {pushed} pushed");
     assert_eq!(failures, 0);
 }
 

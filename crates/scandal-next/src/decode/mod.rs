@@ -12,9 +12,8 @@ use scope::{Address, Scope};
 use std::ops::Range;
 use std::sync::Arc;
 use vortex_array::ArrayRef;
-use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
-type Read<'a> = dyn Fn(&Address) -> Option<VortexResult<ByteBuffer>> + 'a;
+type Read<'a> = dyn Fn(&Address) -> Option<VortexResult<Bytes>> + 'a;
 
 use crate::fields::all_valid;
 use crate::ledger::Kind;
@@ -26,7 +25,7 @@ use vortex_array::dtype::DType;
 use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{vortex_bail, vortex_ensure, vortex_err};
 /// A cell that several pages use, and its value once one of them has made it.
-pub(crate) type Shared = (Arc<dyn AnyCell>, Slot<(plan::Value, Option<Charge>)>);
+pub(crate) type Shared = (Arc<dyn AnyCell>, Slot<plan::Value>);
 /// What a take can see. It collects the spans it lacks, and the take runs again when they are there.
 pub(crate) struct Arrived<'a, W> {
     read: &'a Read<'a>,
@@ -37,6 +36,7 @@ pub(crate) struct Arrived<'a, W> {
     opened: RefCell<Vec<Charge>>,
     pub scope: &'a Scope<W>,
     pub(crate) cells: RefCell<Vec<Arc<Shared>>>,
+    pub parsing: std::cell::Cell<Option<u32>>,
     resolving: RefCell<Vec<usize>>,
     pub missing: RefCell<Vec<Address>>,
     /// Of nodes that reach past the rows taken, so that a neighbour may need them.
@@ -55,6 +55,7 @@ impl<'a, W> Arrived<'a, W> {
             storage: None,
             opened: Default::default(),
             cells: Default::default(),
+            parsing: Default::default(),
             resolving: Default::default(),
             missing: Default::default(),
             edges: Default::default(),
@@ -72,15 +73,16 @@ impl<'a, W> Arrived<'a, W> {
         scope: &Scope<W>,
         needs: &[Need],
         args: &mut Vec<Input>,
+        mut cost: Option<&mut (usize, f64, u64)>,
     ) -> VortexResult<bool> {
         let mut all = true;
         for need in needs {
             let input = match need {
                 Need::Bytes(span) => {
-                    let addr = scope.bind(*span);
+                    let mut addr = scope.bind(*span);
+                    addr.shared = cost.is_some();
                     (self.read)(&addr)
                         .transpose()?
-                        .map(Bytes)
                         .or_else(|| scope.lend(&addr))
                         .or_else(|| {
                             self.held
@@ -89,19 +91,29 @@ impl<'a, W> Arrived<'a, W> {
                                 .find_map(|c| {
                                     c.ready()?.downcast_ref::<plan::Retained>()?.lend(*span)
                                 })
-                                .map(Bytes)
+                                .map(|b| Bytes(b, 0.))
                                 .filter(|_| self.scope.bind(*span) == addr)
                         })
                         .map(Ok)
                         .or_else(|| scope.extend(&addr, self.read))
                         .transpose()?
-                        .map(|b| b.input())
+                        .map(|b| {
+                            if b.1 > 0.
+                                && let Some(work) = cost.as_deref_mut()
+                            {
+                                work.0 += b.0.len();
+                                work.1 += b.1;
+                            }
+                            b.input()
+                        })
                         .or_else(|| {
                             self.missing.borrow_mut().push(addr);
                             None
                         })
                 }
-                Need::Value(cell) => self.resolve(scope, cell)?.map(Input::Value),
+                Need::Value(cell) => self
+                    .resolve(scope, cell, cost.as_deref_mut())?
+                    .map(Input::Value),
             };
             all &= input.is_some();
             args.extend(input);
@@ -116,7 +128,7 @@ impl<'a, W> Arrived<'a, W> {
         parse: impl Fn(&Inputs) -> VortexResult<Step<plan::Value>>,
     ) -> VortexResult<Option<plan::Value>> {
         let (mut args, mut more) = (vec![], needs.to_vec());
-        while self.inputs(scope, &more, &mut args)? {
+        while self.inputs(scope, &more, &mut args, None)? {
             match parse(&Inputs(&args))? {
                 Step::Ready(value, weight) => {
                     if let Some(bill) = self.storage
@@ -145,19 +157,20 @@ impl<'a, W> Arrived<'a, W> {
     }
 
     pub fn value(&self, cell: &Arc<dyn AnyCell>) -> VortexResult<Option<plan::Value>> {
-        self.resolve(self.scope, cell)
+        self.resolve(self.scope, cell, None)
     }
 
     fn resolve(
         &self,
         scope: &Scope<W>,
         cell: &Arc<dyn AnyCell>,
+        parent: Option<&mut (usize, f64, u64)>,
     ) -> VortexResult<Option<plan::Value>> {
         if let Some(value) = cell.ready() {
             return Ok(Some(value));
         }
         let (owner, shared) = match scope.find(cell) {
-            Some(found) if self.storage.is_none() => found,
+            Some(found) if self.storage.is_none() && cell.recipe().is_none() => found,
             // Another gather block may release its last reference before
             // our children finish using this layout.
             found => {
@@ -166,7 +179,7 @@ impl<'a, W> Arrived<'a, W> {
                 pair
             }
         };
-        if let Some((value, _)) = shared.1.get() {
+        if let Some(value) = shared.1.get() {
             return Ok(Some(value.clone()));
         }
         let key = Arc::as_ptr(cell).cast::<()>() as usize;
@@ -179,14 +192,52 @@ impl<'a, W> Arrived<'a, W> {
         // walks entering a cycle from opposite ends must be able to report it.
         let answer = (|| {
             let mut args = vec![];
+            let cache = owner.store.as_ref().zip(owner.key(cell));
             let mut needs = cell.inputs().to_vec();
-            while self.inputs(owner, &needs, &mut args)? {
+            // Attribute direct input work to the nearest cacheable
+            // ancestor. Independently keyed dependencies price themselves.
+            let mut own = (0, 0., 0u64);
+            let mut cost = if cell.recipe().is_some() {
+                Some(&mut own)
+            } else {
+                parent
+            };
+            loop {
+                let hit = || -> VortexResult<Option<plan::Value>> {
+                    if let Some(value) = shared.1.get() {
+                        return Ok(Some(value.clone()));
+                    }
+                    if let Some((store, key)) = &cache
+                        && let Some(value) = store.get(key)
+                    {
+                        return Ok(shared
+                            .1
+                            .try_make(|| Ok::<_, vortex_error::VortexError>(Some(value)))?
+                            .cloned());
+                    }
+                    Ok(None)
+                };
+                if let Some(value) = hit()? {
+                    return Ok(Some(value));
+                }
+                if !self.inputs(owner, &needs, &mut args, cost.as_deref_mut())? {
+                    break;
+                }
+                if let Some(value) = hit()? {
+                    return Ok(Some(value));
+                }
+                let mut made = None;
+                let start = cost.as_ref().map(|_| (owner.clock)());
+                self.parsing.set(needs.iter().find_map(|n| match n {
+                    Need::Bytes(s) => Some(s.object),
+                    Need::Value(child) => child.recipe().map(|(object, _)| object),
+                }));
                 let value = shared.1.try_make(|| {
                     match cell.parse_in(&Inputs(&args), Some(self.ctx.session()))? {
-                        Step::Ready(value, weight) => Ok(Some((
-                            value,
-                            self.storage.map(|bill| bill(weight)).transpose()?,
-                        ))),
+                        Step::Ready(value, weight) => {
+                            made = Some(weight);
+                            Ok(Some(value))
+                        }
                         Step::More(next) => {
                             vortex_ensure!(
                                 !next.is_empty(),
@@ -197,23 +248,28 @@ impl<'a, W> Arrived<'a, W> {
                         }
                     }
                 })?;
-                if let Some((value, _)) = value {
+                if let (Some(start), Some(work)) = (start, cost.as_deref_mut()) {
+                    work.2 = work.2.saturating_add((owner.clock)().saturating_sub(start));
+                }
+                if let Some(value) = value {
+                    // The store budgets shared values. A gather worker may
+                    // park for private buffers, never for a published slot.
+                    if let Some(weight) = made
+                        && let Some((store, key)) = cache
+                        && let Some(link) = &owner.link
+                    {
+                        let remake = link
+                            .estimate()
+                            .cost_ns(own.0 as f64, own.1, 0, own.2 as f64);
+                        store.insert(key, value.clone(), weight, remake);
+                    }
                     return Ok(Some(value.clone()));
                 }
                 if cell.indexed() {
-                    let Need::Value(index) = &cell.inputs()[0] else {
-                        unreachable!()
-                    };
                     let Input::Value(file) = &args[1] else {
                         unreachable!()
                     };
                     self.hold(file.downcast_ref::<Arc<Plan>>().expect("index file"));
-                    let scope = owner.find(index).map_or(owner, |(scope, _)| scope);
-                    for need in &needs {
-                        if let Need::Value(page) = need {
-                            scope.pin(page);
-                        }
-                    }
                 }
             }
             Ok(None)
@@ -234,7 +290,7 @@ impl<'a, W> Arrived<'a, W> {
             needs(
                 inputs,
                 self.scope,
-                &mut self.edges.borrow_mut(),
+                &mut *self.edges.borrow_mut(),
                 &mut vec![],
             );
             // A list can discover this leaf only after its offsets land.
@@ -337,11 +393,15 @@ impl<'a, W> Arrived<'a, W> {
             return Ok(Some(lists::empty(plan.dtype())));
         }
         let mut parts = vec![];
-        let all = self.parts(plan, base, rows, &mut parts)?;
+        let mut all = self.parts(plan, base, rows, &mut parts)?;
         // Every run asks for what it lacks, even after one that has to wait.
         let arrays = parts
             .chunk_by(|(_, a), (_, b)| alike(a, b))
-            .map(|run| self.run(run, rows, wanted, ctx))
+            .map(|run| {
+                let array = self.run(run, rows, wanted, ctx, all)?;
+                all &= array.is_some();
+                Ok(array)
+            })
             .collect::<VortexResult<Vec<_>>>()?;
         Ok(
             match arrays
@@ -405,10 +465,12 @@ impl<'a, W> Arrived<'a, W> {
         rows: &RowSet,
         wanted: &lists::Wanted<'_>,
         ctx: &mut ExecutionCtx,
+        ready: bool,
     ) -> VortexResult<Option<ArrayRef>> {
         let (base, plan) = &run[0];
         Ok(match plan.shape() {
             Shape::Dict { codes, values } => {
+                let entries = self.value(&values.entries().erase())?;
                 let codes = if matches!(codes.shape(), Shape::Leaf(_)) {
                     let codes: Vec<_> = run
                         .iter()
@@ -422,14 +484,11 @@ impl<'a, W> Arrived<'a, W> {
                             )
                         })
                         .collect();
-                    self.run(&codes, rows, wanted, ctx)?
+                    self.run(&codes, rows, wanted, ctx, ready && entries.is_some())?
                 } else {
                     self.chunk(codes, *base, rows, wanted, ctx)?
                 };
-                match codes.zip(
-                    self.value(&values.entries().erase())?
-                        .map(|v| v.downcast::<Dictionary>().unwrap()),
-                ) {
+                match codes.zip(entries.map(|v| v.downcast::<Dictionary>().unwrap())) {
                     Some((codes, dict)) => Some(dict.select(dict.checked(codes, ctx)?)?),
                     None => None,
                 }
@@ -452,6 +511,12 @@ impl<'a, W> Arrived<'a, W> {
                     };
                     let whole = leaf.codec().array_cell();
                     self.edge(*base..*base + plan.rows(), rows, leaf.inputs(), whole);
+                    // Gather missing prerequisites together, but don't inflate
+                    // pages that cannot contribute to a result this turn.
+                    if !ready && whole.is_none() {
+                        self.inputs(self.scope, leaf.inputs(), &mut vec![], None)?;
+                        continue;
+                    }
                     let opened = match whole {
                         Some(cell) => self.value(&cell.erase())?,
                         None => self.make(self.scope, leaf.inputs(), |args| leaf.open(args))?,
@@ -477,12 +542,14 @@ impl<'a, W> Arrived<'a, W> {
                 }
                 #[cfg(feature = "counters")]
                 crate::counters::codec();
-                let array = first.codec().decode_erased(&pieces, ctx)?;
+                let array = first
+                    .codec()
+                    .decode_projected(&pieces, wanted.lengths, ctx)?;
                 vortex_ensure!(
                     array.dtype() == plan.dtype() && array.len() == count,
                     "invalid decoded page"
                 );
-                Some(if anywhere {
+                Some(if anywhere || wanted.lengths {
                     array
                 } else {
                     array.execute::<Canonical>(ctx)?.into_array()
@@ -546,21 +613,27 @@ fn alike(a: &Arc<ColumnPlan>, b: &Arc<ColumnPlan>) -> bool {
 pub(crate) fn needs<W>(
     inputs: &[Need],
     scope: &Scope<W>,
-    spans: &mut Vec<Address>,
-    cells: &mut Vec<Arc<dyn AnyCell>>,
+    spans: &mut (impl Extend<Address> + AsMut<[Address]>),
+    cells: &mut (impl Extend<Arc<dyn AnyCell>> + AsRef<[Arc<dyn AnyCell>]>),
 ) {
     for input in inputs {
         match input {
-            Need::Bytes(span) => spans.push(scope.bind(*span)),
+            Need::Bytes(span) => spans.extend([scope.bind(*span)]),
             Need::Value(cell)
-                if cell.ready().is_none() && !cells.iter().any(|c| Arc::ptr_eq(c, cell)) =>
+                if scope.available(cell).is_none()
+                    && !cells.as_ref().iter().any(|c| Arc::ptr_eq(c, cell)) =>
             {
-                cells.push(cell.clone());
+                cells.extend([cell.clone()]);
                 // A value at hand asks for nothing more.
+                let before = spans.as_mut().len();
                 match scope.find(cell) {
-                    Some((_, s)) if s.1.get().is_some() => (),
                     Some((owner, _)) => needs(cell.inputs(), owner, spans, cells),
                     None => needs(cell.inputs(), scope, spans, cells),
+                }
+                if cell.recipe().is_some() {
+                    for addr in &mut spans.as_mut()[before..] {
+                        addr.shared = true;
+                    }
                 }
             }
             Need::Value(_) => (),

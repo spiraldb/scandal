@@ -17,6 +17,8 @@ mod evidence;
 mod finish;
 #[path = "price.rs"]
 mod price;
+#[path = "winners.rs"]
+pub(super) mod winners;
 pub(super) use evidence::Inputs;
 
 #[path = "order.rs"]
@@ -24,7 +26,7 @@ pub(super) mod order;
 
 enum Trial {
     Map(usize),
-    Entries(Purchase),
+    Entries(Purchase, usize),
 }
 
 struct Table {
@@ -59,6 +61,7 @@ pub(super) struct File {
     retained: Vec<Vec<AtomicUsize>>,
     selected: Option<RowSet>,
     conditions: usize,
+    ranked: bool,
     domains: Vec<OnceLock<bool>>,
     pub(super) scope: Scope,
 }
@@ -157,14 +160,36 @@ impl Scheduler {
             let read = |s: &Address| io::bytes(&args, s);
             scope.list(root.objects());
             let mut seen = Arrived::new(&read, &program.ctx, &scope);
-            while let Shape::Unopened(cell) = root.shape()
-                && let Some(value) = seen.value(&cell.erase())?
-            {
-                root = root.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
-                if !root.objects().is_empty() {
-                    drop(seen);
-                    scope.list(root.objects());
-                    seen = Arrived::new(&read, &program.ctx, &scope);
+            let mut partial = None;
+            loop {
+                if !self.prefix
+                    && selected_rows.is_none()
+                    && program.query.conditions.len() == usize::from(program.query.deletes)
+                    && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
+                    && keys.is_empty()
+                    && requests.iter().all(scandal::plan::AggRequest::is_row_count)
+                    && let Some(a) = root.scalar_partial(requests, &mut program.ctx.clone())
+                {
+                    partial = Some(a);
+                    break;
+                }
+                if let Shape::Unopened(cell) = root.shape()
+                    && let Some(v) = seen.value(&cell.erase())?
+                {
+                    root = root.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                    if !root.objects().is_empty() {
+                        drop(seen);
+                        scope.list(root.objects());
+                        seen = Arrived::new(&read, &program.ctx, &scope);
+                    }
+                } else if let Shape::Deletes { child, deleted } = root.shape()
+                    && let Shape::Unopened(cell) = child.shape()
+                    && let Some(v) = seen.value(&cell.erase())?
+                {
+                    let inner = child.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                    root = Arc::new(Plan::deletes(inner, deleted.clone())?);
+                } else {
+                    break;
                 }
             }
             // A dense unfiltered prefix needs only the groups through
@@ -188,12 +213,12 @@ impl Scheduler {
                     seen = Arrived::new(&read, &program.ctx, &scope);
                 }
             }
-            let layout = if seen.missing.borrow().is_empty() && root.rows() > 0 {
+            let layout = if partial.is_none() && seen.missing.borrow().is_empty() && root.rows() > 0
+            {
                 program.columns_of(&root, &seen, &self.records, &mut tables)?
             } else {
                 None
             };
-            let mut partial = None;
             let (missing, held) = (seen.missing.take(), seen.held.take());
             if missing.is_empty()
                 && let Some((c, s, found)) = layout
@@ -211,8 +236,7 @@ impl Scheduler {
                 }
             }
             // A single-input reduction can trade its data read for one map read.
-            // Both pay a trip. Compare only the bytes neither the footer nor
-            // another request supplied. Never follow a second, unpriced wave.
+            // Price both waves against the same outstanding work.
             let mut wave = scope.keyed(missing).0;
 
             if wave.is_empty()
@@ -227,17 +251,20 @@ impl Scheduler {
                     .iter()
                     .all(|r| r.is_row_count() || r.top_field_ordinal().is_some())
             {
+                let quote = price::Price::new(self);
                 let price = |needs: &[_]| {
                     let mut spans = vec![];
                     crate::decode::needs(needs, &scope, &mut spans, &mut vec![]);
-                    scope.keyed(spans)
+                    let args = scope.keyed(spans).0;
+                    let cost = quote.wave(&args);
+                    (args, cost)
                 };
                 let (_, data) = price(leaf.inputs());
                 if let Some((map, _)) = cold
                     .iter()
                     .map(|(_, _, _, c)| price(c.inputs()))
-                    .filter(|(_, cost)| *cost > 0 && *cost < data)
-                    .min_by_key(|(_, cost)| *cost)
+                    .filter(|(_, cost)| *cost > 0. && *cost < data)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
                 {
                     wave = map;
                 }
@@ -274,7 +301,12 @@ impl Scheduler {
             .into_iter()
             .map(|(range, i, kind, cell)| {
                 let mut spans = vec![];
-                crate::decode::needs(cell.inputs(), &scope, &mut spans, &mut vec![]);
+                crate::decode::needs(
+                    &[crate::plan::Need::Value(cell.clone())],
+                    &scope,
+                    &mut spans,
+                    &mut vec![],
+                );
                 let inputs = scope.keyed(spans).0;
                 Table {
                     left: AtomicUsize::new(
@@ -338,8 +370,14 @@ impl Scheduler {
                 .map(|_| OnceLock::new())
                 .collect(),
             conditions: program.query.conditions.iter().count(),
+            ranked: self.top.is_some(),
             scope,
         });
+        if let Some(top) = &self.top {
+            // The file already owns one place, even if empty.
+            top.requesting.fetch_add(file.strips.len() - 1, Relaxed);
+            top.left.fetch_add(file.strips.len() - 1, Relaxed);
+        }
         self.active[g].store(Some(file));
         self.begin_file(g, expose);
         Ok(())
@@ -355,7 +393,7 @@ impl File {
     fn strip(&self, i: usize) -> &Strip {
         self.strips[i].1.get_or_init(|| {
             let range = self.strips[i].0.clone();
-            let n = self.cols[..self.known.len()]
+            let n: usize = self.cols[..self.known.len()]
                 .iter()
                 .map(|c| covering(c, &range).count())
                 .sum();
@@ -369,7 +407,8 @@ impl File {
                     claim: OnceLock::new(),
                 },
                 state: Mutex::new((live, vec![], vec![Seen::default(); self.conditions], None)),
-                left: AtomicUsize::new(n),
+                // The final selection is one more input to the projection.
+                left: AtomicUsize::new(n + usize::from(self.ranked)),
                 ahead: Default::default(),
                 spans: Default::default(),
                 deferred: Default::default(),
@@ -401,7 +440,13 @@ impl File {
         part
     }
 
-    fn page_input(&self, col: usize, j: usize) -> VortexResult<Inputs> {
+    fn projected(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) {
+        if self.strip(i).left.fetch_sub(1, AcqRel) == 1 {
+            self.signal(d, push, i, Goal::Groups);
+        }
+    }
+
+    fn page_input(&self, col: usize, j: usize, selected: Option<&RowSet>) -> VortexResult<Inputs> {
         let column = &self.cols[col];
         let page = &column.2[j];
         // One outer slot can stand for a whole chunk in a file of many groups.
@@ -409,7 +454,12 @@ impl File {
             Shape::Concat { .. } => (page.rows.start, column.1.get(j)?),
             _ => (0, column.1.clone()),
         };
-        let rows = RowSet::from_range(page.rows.start - base..page.rows.end - base);
+        let mut rows = RowSet::from_range(page.rows.start - base..page.rows.end - base);
+        if let Some(selected) = selected {
+            rows = selected
+                .intersect(&RowSet::from_range(page.rows.clone()))
+                .shifted_back(base);
+        }
         Inputs::new(node, base, &rows, &self.scope)
     }
     fn install(&self, d: &Scheduler, i: usize) -> VortexResult<usize> {
@@ -417,6 +467,9 @@ impl File {
         let cols = &self.cols;
         let mut charge = 0;
         for (col, column) in cols.iter().enumerate() {
+            if d.program.winner_only(col) {
+                continue;
+            }
             let [read, made] = d.grown[col].each_ref().map(|n| n.load(Relaxed) as usize);
             for j in covering(column, span) {
                 let page = &column.2[j];
@@ -425,7 +478,7 @@ impl File {
                 }
                 let mut input = self.inputs[col][j].lock();
                 if input.is_none() {
-                    *input = Some(self.page_input(col, j)?);
+                    *input = Some(self.page_input(col, j, None)?);
                 }
                 let new_bytes = input.as_ref().unwrap().new_bytes;
                 charge +=
@@ -444,7 +497,11 @@ impl File {
     ) -> VortexResult<()> {
         let (program, goal) = (&d.program, Goal::Visible(0));
         let tests = &program.query.conditions;
-        let more = if d.speculative { 1 } else { d.need().max(1) };
+        let more = if d.speculative {
+            1
+        } else {
+            d.refill(false).max(1)
+        };
 
         let mut room = d.io.memory.available();
         for i in start..self.strips.len() {
@@ -569,6 +626,12 @@ impl File {
         'units: for i in range {
             match goal {
                 Goal::Map | Goal::Entries => self.apply_proof(d, push, fields, i, now)?,
+                Goal::Rank if d.top.is_some() => self.compete(d, push, i, seat)?,
+                Goal::Winners => {
+                    let strip = self.strip(i);
+                    self.settle(d, push, fields, i, strip.state.lock())?;
+                    self.projected(d, push, i);
+                }
                 Goal::Rank => {
                     if i < self.through.load(Acquire) {
                         self.choose(d, push, fields, goal, i, None)?
@@ -598,7 +661,16 @@ impl File {
                     if matches!(goal, Goal::Field(_)) {
                         let mut input = slot.take().unwrap();
                         drop(slot);
+                        let start = now();
                         input.refine(d, col, &rows, &self.scope)?;
+                        seat.2.push((
+                            goal,
+                            rows.len(),
+                            0,
+                            rows.len(),
+                            1,
+                            now().saturating_sub(start),
+                        ));
                         *self.inputs[col][i].lock() = Some(input);
                         fields.push(Want::Page(col, i, true));
                         continue;
@@ -652,14 +724,18 @@ impl File {
                     let made = {
                         let value = decoded.get_mut();
                         let PageData { array, held, .. } = value.as_mut().unwrap();
-                        // Aggregate inputs never cross the host batch boundary. Keep runs encoded.
+                        // Scalars consume the selection without splitting it into host batches.
                         if col < self.known.len()
-                            && program.query.aggregate().is_none()
                             && (n > program.batch || self.retained[col][i].load(Relaxed) > 1)
+                            && !matches!(program.query.aggregate(), Some(Output::Aggregate { keys, .. }) if keys.is_empty())
                         {
                             #[cfg(test)]
                             super::tests::PREPARED.set(super::tests::PREPARED.get() + 1);
-                            crate::decode::prepare::split_runs(array, &mut program.ctx.clone())?;
+                            crate::decode::prepare::split_runs(
+                                array,
+                                program.query.aggregate().is_some(),
+                                &mut program.ctx.clone(),
+                            )?;
                         }
                         let Some((made, buffers)) =
                             crate::decode::backing::retain(credit, array, &[], &args, |n| {
@@ -682,7 +758,7 @@ impl File {
                     }
                     d.records.page(program, col, n, &decoded, elapsed);
                     if !tests.is_empty() {
-                        seat.2.push((goal, n, 0, n, elapsed))
+                        seat.2.push((goal, n, 0, n, 1, elapsed))
                     }
                     page.land(decoded, |user| self.resume(push, user, col));
                     // Elements at the edge of a page belong to its neighbour too.
@@ -701,7 +777,7 @@ impl File {
                                     .next()
                                     .is_some_and(|k| self.strips[k].1.get().is_none())
                             {
-                                *slot = Some(self.page_input(col, near)?);
+                                *slot = Some(self.page_input(col, near, None)?);
                             }
                             if let Some(other) = slot.as_mut() {
                                 other.held.extend(edge_cells.iter().cloned());
@@ -772,9 +848,7 @@ impl File {
                         {
                             self.release_payload(d, push, fields, seat, now, j)?;
                         }
-                        if self.strip(j).left.fetch_sub(1, AcqRel) == 1 {
-                            self.signal(d, push, j, Goal::Groups);
-                        }
+                        self.projected(d, push, j);
                     }
                 }
                 Goal::Groups => {
@@ -791,7 +865,8 @@ impl File {
                     // A parked piece can outlive its original work range.
                     if pieces > 1 {
                         self.strip(i).left.store(pieces, Release);
-                    } else if self.strip(i).spans.get().is_some() {
+                    }
+                    if self.strip(i).spans.get().is_some() {
                         self.compact(d, i, &live, Some(program.batch), &mut vec![])?;
                     }
                     self.send(push, Goal::Reduce(i, pieces), 0..pieces);

@@ -1,14 +1,19 @@
 use datafusion::common::{ScalarValue, config::ConfigOptions};
 use datafusion::functions_aggregate::min_max::max_udaf;
 use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
 use datafusion::physical_expr::expressions::{binary, col, lit};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
 use datafusion::physical_plan::filter::FilterExecBuilder;
+use datafusion::physical_plan::sorts::sort::SortExec;
 use scandal::kernel::RowSet;
 use scandal_datafusion::rules::AggregatePushdownRule;
-use scandal_datafusion::rules::topk_probe::{ROW_ADDR_ROW_IDX_COL, TopKSource};
+use scandal_datafusion::rules::aggregate::AggregateSource;
 use scandal_datafusion::{TranslatedFilter, translate_physical_expr};
 use scandal_next::plan::{Cell, Plan};
 
@@ -17,7 +22,9 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::collect;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use futures::StreamExt;
@@ -42,6 +49,27 @@ pub(crate) async fn export_table(dir: &TempDir) -> NextTable {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     NextTable::open([path]).await.unwrap()
+}
+
+#[tokio::test]
+async fn arrow_slices_keep_the_session_size_and_the_last_partial_batch() {
+    let dir = TempDir::new().unwrap();
+    let exec = NextExec::try_new(export_table(&dir).await, vec![0], vec![], None, 1).unwrap();
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(997));
+    let mut stream = exec.execute(0, ctx.task_ctx()).unwrap();
+    let mut values = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
+        assert!(batch.num_rows() <= 997);
+        let column = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        values.extend_from_slice(column.values());
+    }
+    values.sort_unstable();
+    assert_eq!(values, (0..70_000).collect::<Vec<_>>());
 }
 
 /// The rows were scanned, and one partition could not convert its share.
@@ -96,7 +124,7 @@ async fn narrow_build_side_can_be_collected() {
 }
 
 #[tokio::test]
-async fn row_fetch_restores_winner_order_across_files() {
+async fn topn_preserves_winner_order_across_files() {
     let dir = TempDir::new().unwrap();
     let paths = [0, 1].map(|file| {
         let path = dir.path().join(format!("{file}.parquet"));
@@ -132,13 +160,17 @@ async fn row_fetch_restores_winner_order_across_files() {
     .unwrap();
     ctx.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
         .unwrap();
-    for (query, hydrate) in [
-        ("SELECT k, a FROM t ORDER BY k DESC LIMIT 1", false),
-        ("SELECT * FROM t ORDER BY k DESC LIMIT 100", false),
+    for (query, pushed) in [
+        ("SELECT k, a FROM t ORDER BY k DESC LIMIT 1", true),
+        ("SELECT * FROM t ORDER BY k DESC LIMIT 1025", true),
         ("SELECT * FROM t WHERE a > 10 ORDER BY k DESC LIMIT 1", true),
         (
             "SELECT * FROM single_file WHERE a > 10 ORDER BY k DESC LIMIT 1",
             true,
+        ),
+        (
+            "SELECT * FROM t WHERE random() > 0.5 ORDER BY k LIMIT 10",
+            false,
         ),
     ] {
         let plan = ctx
@@ -149,10 +181,10 @@ async fn row_fetch_restores_winner_order_across_files() {
             .await
             .unwrap();
         let text = displayable(plan.as_ref()).indent(false).to_string();
-        assert_eq!(text.contains("ScandalProbeHydrateExec"), hydrate, "{text}");
-        if hydrate {
-            // Both the sort key and the pushed predicate are already read.
-            assert!(text.contains("kept_cols=2, deferred_cols=3"), "{text}");
+        assert_eq!(text.contains("top_n="), pushed, "{text}");
+        assert!(text.contains("SortExec"), "{text}");
+        if pushed {
+            assert!(!text.contains("dynamic=["), "{text}");
         }
     }
     let plan = ctx
@@ -163,7 +195,7 @@ async fn row_fetch_restores_winner_order_across_files() {
         .await
         .unwrap();
     let text = displayable(plan.as_ref()).indent(false).to_string();
-    assert!(text.contains("ScandalProbeHydrateExec"), "{text}");
+    assert!(text.contains("top_n=10"), "{text}");
     let result = collect(plan, ctx.task_ctx()).await.unwrap();
     assert_eq!(result.len(), 1);
     for column in result[0].columns() {
@@ -288,7 +320,7 @@ async fn a_limit_on_final_groups_allows_local_reduction() {
 }
 
 #[tokio::test]
-async fn reduce_positions_and_exact_physical_filters() -> datafusion::common::Result<()> {
+async fn reduce_exact_physical_filters() -> datafusion::common::Result<()> {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("positions.parquet");
     let batch = RecordBatch::try_from_iter([(
@@ -314,20 +346,19 @@ async fn reduce_positions_and_exact_physical_filters() -> datafusion::common::Re
     };
     let advisory = TranslatedFilter::Inexact(bound).into_predicate().unwrap();
     let mut table = table;
-    for (positioned, project, residual, deletes) in [
-        (true, false, false, false),
-        (false, false, false, false),
-        (true, true, false, false),
-        (true, true, true, false),
-        (true, true, true, true),
+    for (project, residual, deletes) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
     ] {
         if deletes {
-            // Delete one earlier position and the last match. Survivors keep their addresses.
+            // Delete two matching rows including the maximum.
             let inner = Arc::get_mut(&mut table.0).unwrap();
             inner.plan = Arc::new(
                 Plan::deleting(
                     inner.plan.clone(),
-                    Cell::ready(RowSet::from_ranges([1..2, 49_999..50_000])),
+                    Cell::ready(RowSet::from_ranges([0..1, 49_999..50_000])),
                 )
                 .unwrap(),
             );
@@ -338,24 +369,15 @@ async fn reduce_positions_and_exact_physical_filters() -> datafusion::common::Re
             vec![]
         };
         let scan = NextExec::try_new(table.clone(), vec![0], filters, None, 1)?;
-        let scan = if positioned {
-            scan.narrow(vec![0], None)?
-        } else {
-            scan
-        };
         let schema = scan.schema();
         let predicate = binary(col("k", &schema)?, Operator::Gt, lit(49999i64), &schema)?;
         let input = Arc::new(
             FilterExecBuilder::new(predicate, Arc::new(scan))
-                .apply_projection(project.then(|| vec![1]))?
+                .apply_projection(project.then(|| vec![0]))?
                 .build()?,
         );
         let schema = input.schema();
-        let name = if positioned {
-            ROW_ADDR_ROW_IDX_COL
-        } else {
-            "k"
-        };
+        let name = "k";
         let max = AggregateExprBuilder::new(max_udaf(), vec![col(name, &schema)?])
             .schema(schema.clone())
             .alias("m")
@@ -378,13 +400,121 @@ async fn reduce_positions_and_exact_physical_filters() -> datafusion::common::Re
         let scalar = ScalarValue::try_from_array(result[0].column(0), 0)?;
         assert_eq!(
             scalar,
-            if positioned {
-                ScalarValue::UInt64(Some(if deletes { 49_998 } else { 49_999 }))
-            } else {
-                ScalarValue::Int64(Some(99_999))
-            }
+            ScalarValue::Int64(Some(if deletes { 99_998 } else { 99_999 }))
         );
     }
     assert!(missed.is_empty(), "{missed:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_fetch_guards_the_next_subtree() -> datafusion::common::Result<()> {
+    let dir = TempDir::new()?;
+    let scan = NextExec::try_new(export_table(&dir).await, vec![0], vec![], None, 2)?;
+    let mut plan: Arc<dyn ExecutionPlan> =
+        Arc::new(CoalescePartitionsExec::new(Arc::new(scan)).with_fetch(Some(1)));
+    let state = crate::register_rules(SessionStateBuilder::new().with_default_features()).build();
+    for rule in state.physical_optimizers() {
+        if rule.name() == "scandal_restore_fetch" {
+            plan = rule.optimize(plan, &ConfigOptions::default())?;
+        }
+        if rule.name() == "FilterPushdown(Post)" {
+            let guard = plan.downcast_ref::<LocalLimitExec>().unwrap();
+            assert!(guard.input().is::<CoalescePartitionsExec>());
+            assert_eq!(guard.fetch(), 1);
+            return Ok(());
+        }
+    }
+    panic!("missing post pass")
+}
+
+#[tokio::test]
+async fn local_fetch_must_not_become_a_shared_limit_or_widen_an_existing_one()
+-> datafusion::common::Result<()> {
+    let dir = TempDir::new()?;
+    let table = export_table(&dir).await;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_batch_size(10));
+
+    // 1. Multi-partition: LocalLimitExec(10) on 4 partitions under GlobalLimitExec(20)
+    // must yield min(20, 4 * 10) = 20 rows, not 10.
+    let scan = Arc::new(NextExec::try_new(table.clone(), vec![0], vec![], None, 4)?);
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(
+        Arc::new(CoalescePartitionsExec::new(Arc::new(LocalLimitExec::new(
+            scan, 10,
+        )))),
+        0,
+        Some(20),
+    ));
+    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::default())?;
+    let batches = collect(optimized, ctx.task_ctx()).await?;
+    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(rows, 20);
+
+    // 2. Single-partition with existing limit=5: a looser LocalLimitExec(20) or with_fetch(None)
+    // must not widen or erase the 5-row scan limit.
+    let limited = Arc::new(NextExec::try_new(table, vec![0], vec![], Some(5), 1)?);
+    assert!(limited.with_fetch(None).is_none());
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(LocalLimitExec::new(limited, 20));
+    let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::default())?;
+    let batches = collect(optimized, ctx.task_ctx()).await?;
+    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(rows, 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dynamic_filters_are_not_duplicated_or_kept_with_topn() -> datafusion::common::Result<()> {
+    let dir = TempDir::new()?;
+    let table = export_table(&dir).await;
+    let state = crate::register_rules(SessionStateBuilder::new().with_default_features()).build();
+    let config = ConfigOptions::default();
+
+    let scan: Arc<dyn ExecutionPlan> =
+        Arc::new(NextExec::try_new(table, vec![0], vec![], None, 1)?);
+    let schema = scan.schema();
+    let b = col("b", &schema)?;
+    let dyn_expr: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&b)],
+        binary(Arc::clone(&b), Operator::Gt, lit(10i64), &schema)?,
+    ));
+
+    // 1. Pre-phase FilterPushdown must not attach dynamic filters to NextExec before later
+    // rules (such as PushTopN) have finalized the plan tree.
+    let filter_plan: Arc<dyn ExecutionPlan> =
+        Arc::new(FilterExecBuilder::new(dyn_expr, Arc::clone(&scan)).build()?);
+    let after_pre = FilterPushdown::new().optimize(filter_plan, &config)?;
+    let pre_text = displayable(after_pre.as_ref()).indent(false).to_string();
+    assert!(
+        !pre_text.contains("dynamic=["),
+        "Pre-phase FilterPushdown must not attach dynamic filters:\n{pre_text}"
+    );
+
+    // 2. Repeated Post-phase FilterPushdown passes (e.g. from SortExec's TopK dynamic filter or
+    // AggregateExec's dynamic filter) must not duplicate an already attached dynamic filter,
+    // and PushTopN must not keep both top_n and dynamic on NextExec.
+    let sort_plan: Arc<dyn ExecutionPlan> = Arc::new(
+        SortExec::new(
+            [datafusion::physical_expr::PhysicalSortExpr::new_default(b)].into(),
+            scan,
+        )
+        .with_fetch(Some(5)),
+    );
+    let after_post1 = FilterPushdown::new_post_optimization().optimize(sort_plan, &config)?;
+    let after_post2 = FilterPushdown::new_post_optimization().optimize(after_post1, &config)?;
+    let child = after_post2.children()[0];
+    let pushed = child.downcast_ref::<NextExec>().unwrap();
+    assert_eq!(pushed.dynamic_filters().len(), 1);
+
+    let mut replanned = after_post2;
+    for rule in state.physical_optimizers() {
+        if rule.name() == "scandal_next_topn" {
+            replanned = rule.optimize(replanned, &config)?;
+        }
+    }
+    let sort_text = displayable(replanned.as_ref()).indent(false).to_string();
+    assert!(
+        !sort_text.contains("top_n=") && sort_text.contains("dynamic=["),
+        "NextExec kept both top_n and dynamic filter:\n{sort_text}"
+    );
     Ok(())
 }

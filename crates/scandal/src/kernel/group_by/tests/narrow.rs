@@ -1,6 +1,7 @@
 use super::*;
 use crate::kernel::decimal::{WIDE_CALLS, arithmetic};
 use crate::plan::{IntegerSum, SumWidth};
+use std::time::Instant;
 use vortex_array::aggregate_fn::combined::PairOptions;
 use vortex_array::aggregate_fn::fns::{mean::Mean, sum::Sum};
 use vortex_array::arrays::DecimalArray;
@@ -250,6 +251,120 @@ fn nullable_sum_keeps_zero_and_rejects_prefix_overflow() -> VortexResult<()> {
             acc.finish()?.remove(0).as_primitive().typed_value::<i64>(),
             expected
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "local kernel timings, run in release mode"]
+fn dictionary_group_cost() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let mut scratch = GroupScratch::default();
+    let n = 1 << 18;
+    for width in [64u32, 8192, 65536] {
+        let codes =
+            PrimitiveArray::from_iter((0..n).map(|i| (i as u32).wrapping_mul(0x9e37_79b9) % width));
+        let keys = DictArray::try_new(
+            codes.into_array(),
+            PrimitiveArray::from_iter(0..width).into_array(),
+        )?;
+        let codes = PrimitiveArray::from_iter((0..n).map(|i| (i % 251) as u8));
+        let vals = PrimitiveArray::from_iter(-125i16..=125);
+        let dict = DictArray::try_new(codes.into_array(), vals.into_array())?.into_array();
+        let flat = dict
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .into_array();
+        let mut reference = None;
+        for (layout, values) in [("flat", flat), ("dict", dict)] {
+            let batch = StructArray::try_new(
+                group_by_field_names(1, 1),
+                [keys.clone().into_array(), values],
+                n,
+                Validity::NonNullable,
+            )?
+            .into_array();
+            let key = [get_item("k0", root()).bind(batch.dtype())?];
+            let value = get_item("a0", root()).bind(batch.dtype())?;
+            let requests = [
+                AggRequest::row_count(),
+                AggRequest::expr(value, Sum.bind(Default::default())),
+            ];
+            for columns in 1..=2 {
+                let mut run = || {
+                    eval_grouped_partials(
+                        &batch,
+                        &key,
+                        &requests[..columns],
+                        &mut scratch,
+                        &mut ctx,
+                    )
+                };
+                let result = run()?;
+                let start = Instant::now();
+                for _ in 0..32 {
+                    std::hint::black_box(run()?);
+                }
+                let ns = start.elapsed().as_nanos() as f64 / (32 * n) as f64;
+                println!("{layout} groups={width} measures={columns} {ns:.2} ns/row");
+                assert_eq!(result.len(), width as usize);
+                if columns == 2 {
+                    let result = result.execute::<StructArray>(&mut ctx)?;
+                    let sums = result
+                        .unmasked_field(2)
+                        .clone()
+                        .execute::<PrimitiveArray>(&mut ctx)?;
+                    let sums = sums.as_slice::<i64>();
+                    assert_eq!(
+                        reference.get_or_insert_with(|| sums.to_vec()).as_slice(),
+                        sums
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn widened_means_match_float_lanes_on_plain_and_encoded_input() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let mut scratch = GroupScratch::default();
+    let opts = NumericalAggregateOpts::default();
+    let n = 8192usize;
+    let keys = PrimitiveArray::from_iter((0..n).map(|i| (i % 7) as i32)).into_array();
+    let codes = PrimitiveArray::from_iter((0..n).map(|i| (i % 3) as u8));
+    let vals = PrimitiveArray::from_iter([i32::MIN, -1, i32::MAX]);
+    let dict = DictArray::try_new(codes.into_array(), vals.into_array())?.into_array();
+    let flat = dict
+        .clone()
+        .execute::<PrimitiveArray>(&mut ctx)?
+        .into_array();
+    for input in [dict, flat] {
+        let batch = StructArray::from_fields(&[("k", keys.clone()), ("v", input)])?.into_array();
+        let key = get_item("k", root()).bind(batch.dtype())?;
+        let dtype = DType::Primitive(PType::F64, Nullability::NonNullable);
+        let value = vortex_expr::cast(col("v"), dtype).bind(batch.dtype())?;
+        let req = AggRequest::expr(value, Mean::combined().bind(PairOptions(opts, opts)));
+        let out = eval_grouped_partials(&batch, &[key], &[req], &mut scratch, &mut ctx)?
+            .execute::<StructArray>(&mut ctx)?;
+        let avg = out
+            .unmasked_field(1)
+            .clone()
+            .execute::<StructArray>(&mut ctx)?;
+        for k in 0..7 {
+            let group = (k..n).step_by(7);
+            let count = group.len();
+            let sum = group
+                .map(|i| [i32::MIN, -1, i32::MAX][i % 3] as f64)
+                .sum::<f64>();
+            let actual = avg.unmasked_field(0).execute_scalar(k, &mut ctx)?;
+            assert_eq!(actual.as_primitive().as_::<f64>(), Some(sum));
+            assert_eq!(
+                avg.unmasked_field(1).execute_scalar(k, &mut ctx)?,
+                Scalar::from(count as u64)
+            );
+        }
     }
     Ok(())
 }

@@ -16,7 +16,7 @@ pub use work::Worker;
 pub mod seam;
 
 pub mod link;
-pub use link::{Estimate, Link, Work};
+pub use link::{Estimate, Link};
 
 /// Visits to any lock that the workers of a scan share, by all threads of the process.
 #[cfg(feature = "counts")]

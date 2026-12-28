@@ -116,6 +116,20 @@ pub(in crate::execution) fn extrema(
 }
 
 impl Program {
+    // Ranking settles before projection. A field used only by the winners
+    // needs neither a layout nor evidence while we are comparing keys.
+    pub(super) fn winner_only(&self, i: usize) -> bool {
+        self.query.top.is_some()
+            && i < self.query.projected
+            && self.query.columns[i].path.len() == 1
+            && !self.query.columns[i].dtype.is_struct()
+            && !self
+                .query
+                .conditions
+                .iter()
+                .any(|c| c.input.columns.contains(&i))
+    }
+
     /// Only share a partial that came from rows already in the final reduction.
     /// The choice of seat and the order of publication can only affect pruning.
     pub(super) fn publish_extrema(&self, acc: &AccumulatorSet) {
@@ -147,7 +161,7 @@ impl Program {
     /// If only MIN or only MAX consumes a column, repeating the winning value
     /// leaves the state unchanged. All rows must contribute. An attained bound
     /// wins even against inexact bounds that cannot improve it.
-    fn extremum(&self, col: usize, plan: &ColumnPlan) -> Option<Arc<ColumnPlan>> {
+    fn extremum(&self, col: usize, plan: &ColumnPlan, at: &Arrived<'_>) -> Option<Arc<ColumnPlan>> {
         let Some(Output::Aggregate { keys, requests }) = self.query.aggregate() else {
             return None;
         };
@@ -178,7 +192,7 @@ impl Program {
         let mut ctx = self.ctx.clone();
         let table = plan
             .zone_cells(&[], false)
-            .find_map(|(_, c)| c.ready()?.downcast::<ZoneTable>().ok())?;
+            .find_map(|(_, c)| at.scope.available(&c)?.downcast::<ZoneTable>().ok())?;
         if !table.covers(plan.rows()) || !table.dtype().eq_ignore_nullability(plan.dtype()) {
             return None;
         }
@@ -312,6 +326,9 @@ impl Program {
             // Columns below one field share the cells of a single visit.
             let mut tops = FxHashMap::<usize, Arc<ColumnPlan>>::default();
             for (i, field) in fields[..data].iter().enumerate() {
+                if self.winner_only(i) {
+                    continue;
+                }
                 let mut zones: Vec<_> = node.zone_cells(&field.path, true).collect();
                 if matches!(node.shape(), Shape::Struct { .. }) {
                     let (top, rest) = field.path.split_first().expect("column of the root");
@@ -328,7 +345,7 @@ impl Program {
                         )
                     };
                     let part = if rest.is_empty()
-                        && let Some(answer) = self.extremum(i, plan)
+                        && let Some(answer) = self.extremum(i, plan, at)
                     {
                         at.reach(&answer, rest, field.column_dtype(), Some(&mut zones))?
                     } else if rest.is_empty()
@@ -424,10 +441,30 @@ impl Program {
             at.missing.replace(missing);
             return Ok(None);
         }
+        // Share the file's row groups across lazy fields. The normal page
+        // decoder descends only into children containing selected rows.
+        let groups = std::cell::OnceCell::new();
         let plans = parts
             .into_iter()
             .zip(fields)
-            .map(|(parts, field)| {
+            .enumerate()
+            .map(|(i, (parts, field))| {
+                if self.winner_only(i) {
+                    let (ends, nodes) = groups.get_or_init(|| {
+                        let (ends, nodes): (Vec<_>, Vec<_>) = nodes
+                            .iter()
+                            .filter(|(_, n)| matches!(n.shape(), Shape::Struct { .. }))
+                            .map(|(start, n)| (start + n.rows(), n.clone()))
+                            .unzip();
+                        (Arc::<[_]>::from(ends), Arc::<[_]>::from(nodes))
+                    });
+                    let nodes = nodes.clone();
+                    let ordinal = field.path[0].0;
+                    return ColumnPlan::lazy(field.dtype.clone(), ends.clone(), move |j| {
+                        nodes[j].field(ordinal)
+                    })
+                    .map(Arc::new);
+                }
                 let mut parts = parts
                     .into_iter()
                     .collect::<Option<Vec<_>>>()
@@ -470,25 +507,33 @@ impl Program {
                     .collect();
                 // A resident zone can supply an entire page before any
                 // subscribers exist. Never buy evidence to synthesize values.
-                for (range, _, cell) in found
+                for (range, _, kind, cell) in found
                     .iter()
                     .flat_map(|(range, cells)| {
                         cells
                             .iter()
                             .filter(|(_, kind, _)| *kind != Kind::Membership)
-                            .map(move |(j, _, cell)| (range, j, cell))
+                            .map(move |(j, kind, cell)| (range, j, kind, cell))
                     })
-                    .filter(|(_, j, _)| **j == i)
+                    .filter(|(_, j, _, _)| **j == i)
                 {
                     let mut spans = vec![];
-                    needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
+                    let resident = at.scope.available(cell);
+                    if resident.is_none() {
+                        needs(cell.inputs(), at.scope, &mut spans, &mut vec![]);
+                    }
                     if !spans.is_empty()
                         || field.dtype.is_struct()
-                        || *range != (0..plan.rows()) && cell.ready().is_none()
+                        || *kind == Kind::TreeZones
+                            && *range != (0..plan.rows())
+                            && resident.is_none()
                     {
                         continue;
                     }
-                    let Some(table) = self.table(cell, at) else {
+                    let Some(table) = resident
+                        .and_then(|v| v.downcast::<ZoneTable>().ok())
+                        .or_else(|| self.table(cell, at))
+                    else {
                         // A speculative lookup must not add a second wave to the layout.
                         at.missing.take();
                         continue;
@@ -628,6 +673,11 @@ impl Program {
     ) -> VortexResult<Option<Decoded>> {
         let mut ctx = self.ctx.clone();
         let mut wanted = self.query.wanted(index, self.limit);
+        wanted.lengths = matches!(
+            self.query.columns[index].dtype,
+            DType::Utf8(_) | DType::Binary(_)
+        ) && matches!(&self.query.projection, Some((_, Output::Project(expr)))
+                if self.query.columns[index].reads_byte_length(expr));
         let membership = self.membership.as_ref().filter(|_| index == 0);
         wanted.membership = membership.filter(|_| matches!(plan.shape(), Shape::List { .. }));
         // Select after the other tests have narrowed the page. The recipe
@@ -637,7 +687,7 @@ impl Program {
         let all = self.query.conditions.len() == 1
             && self.query.rows.is_none()
             && self.limit == u64::MAX
-            && self.fetch.is_none();
+            && self.query.top.is_none();
         let flags = (self.query.deletes && !all && index + 1 == self.query.columns.len())
             .then(|| plan.for_selection(&selected.shifted_back(base)))
             .flatten()

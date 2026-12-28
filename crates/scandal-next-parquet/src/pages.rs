@@ -43,11 +43,16 @@ pub(crate) fn index(chunk: &Arc<Chunk>) -> VortexResult<Option<Cell<PageIndex>>>
         return Ok(None);
     };
     let owner = Arc::clone(chunk);
-    Ok(Some(Cell::read(chunk.footer.need(&range)?, move |input| {
-        let bytes = input.clone().into_bytes();
-        let index = PageIndex::decode(&owner, &bytes)?;
-        Ok(Step::Ready(index, bytes.len()))
-    })))
+    let span = chunk.footer.need(&range)?;
+    Ok(Some(
+        Cell::read(span, move |input| {
+            let bytes = input.clone().into_bytes();
+            let index = PageIndex::decode(&owner, &bytes)?;
+            let weight = index.row_ends.len() * size_of::<u64>() + bytes.len();
+            Ok(Step::Ready(index, weight))
+        })
+        .keyed_range::<PageIndex>(span, chunk.ordinal()),
+    ))
 }
 
 /// The chunk again, as one leaf per page.
@@ -57,11 +62,10 @@ pub(crate) fn refine(chunk: &Arc<Chunk>, index: &Cell<PageIndex>) -> Cell<Arc<Pl
         let weight = index.row_ends.len() * size_of::<(u64, u64, u64)>();
         // Some writers do not mention the dictionary in the footer. It fills the gap at the front.
         let first = index.offsets.page_locations()[0].offset as u64;
-        let mut chunk = chunk
+        let chunk = chunk
             .dictionary_before(first)
             .transpose()?
             .unwrap_or_else(|| Chunk::clone(&chunk));
-        chunk.pages = Some(Arc::clone(&index));
         let chunk = Arc::new(chunk);
         Ok(Step::Ready(
             Arc::new(chunk.holding(paged(Arc::clone(&chunk), index)?)?),

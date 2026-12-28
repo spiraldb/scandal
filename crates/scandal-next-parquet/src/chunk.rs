@@ -17,18 +17,19 @@ use scandal_parquet::pages::decompress::FastPageDecompressor;
 use scandal_parquet::pages::vortex_page::decode::{
     PageAccumulator, PageLayout, is_supported_encoding, try_decode_single_plain_zero_copy,
 };
+use scandal_parquet::pages::vortex_page::{ParquetPage, ParquetPageData};
 use scandal_parquet::pages::{
     DefLevelSplitter, PageRangePlanner, PageValidity, ParquetPageDecoder,
 };
+use vortex_array::arrays::ChunkedArray;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
-use vortex_array::{ArrayRef, ExecutionCtx};
+use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_buffer::{BufferAllocatorRef, ByteBuffer};
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
 use crate::dictionary::{Codes, Dictionary};
 use crate::footer::Footer;
-use crate::pages::PageIndex;
 
 #[derive(Clone)]
 pub(crate) struct Chunk {
@@ -48,8 +49,6 @@ pub(crate) struct Chunk {
     dictionary: Option<Dictionary>,
     /// Every page needs the dictionary.
     pub(crate) all_dictionary: bool,
-    /// If its leaves are pages. A part is then a page, and otherwise the whole chunk.
-    pub pages: Option<Arc<PageIndex>>,
 }
 
 pub(crate) struct Page {
@@ -67,6 +66,18 @@ pub(crate) struct Pages {
 }
 
 impl Chunk {
+    // The descriptor for this chunk is fixed by the same pinned footer.
+    pub(crate) fn ordinal(&self) -> usize {
+        self.group
+            * self
+                .footer
+                .metadata
+                .file_metadata()
+                .schema_descr()
+                .num_columns()
+            + self.leaf
+    }
+
     pub fn try_new(
         footer: &Arc<Footer>,
         group: usize,
@@ -113,7 +124,6 @@ impl Chunk {
                 .filter(|layout| has_known_encodings(meta, *layout)),
             dictionary: None,
             all_dictionary: is_all_dictionary_encoded(meta),
-            pages: None,
             column,
             output: target.unwrap_or(&dtype).clone(),
             dtype,
@@ -126,7 +136,7 @@ impl Chunk {
 
     pub fn holding(&self, plan: Plan) -> VortexResult<Plan> {
         match &self.dictionary {
-            Some(d) => plan.holding(&d.page).holding_column(&d.values),
+            Some(d) => plan.holding_column(&d.values),
             None => Ok(plan),
         }
     }
@@ -143,8 +153,9 @@ impl Chunk {
         }
         Some(self.footer.need(&(self.bytes.start..first)).map(|span| {
             let dictionary = Dictionary::new(
-                Buffer::Read(span),
-                span.offset,
+                span,
+                None,
+                self.ordinal(),
                 self.meta(),
                 &self.dtype,
                 &self.output,
@@ -220,12 +231,14 @@ impl Chunk {
                 .ok_or_else(|| vortex_err!("malformed Parquet page at {}", offset + at as u64))?;
             let start = at;
             at += head.len;
-            let input = Buffer::Shared(Cell::ready(raw.slice(start..at)));
+            let page = Cell::ready(raw.slice(start..at));
             let Some(count) = head.values else {
                 vortex_ensure!(dict.is_none() && rows == 0, "unexpected dictionary page");
                 dict = Some(Dictionary::new(
-                    input,
-                    offset + start as u64,
+                    self.footer
+                        .need(&(offset + start as u64..offset + at as u64))?,
+                    Some(page),
+                    self.ordinal(),
                     self.meta(),
                     &self.dtype,
                     &self.output,
@@ -238,7 +251,7 @@ impl Chunk {
             let encoded = uses_dictionary(head.encoding);
             vortex_ensure!(!coded || encoded, "expected dictionary codes");
             let codec = if encoded { &keys } else { &plain };
-            let leaf = Plan::leaf(count.into(), codec.leaf(count, input));
+            let leaf = Plan::leaf(count.into(), codec.leaf(count, Buffer::Shared(page)));
             let plan = if encoded && !coded {
                 let dict = dict
                     .as_ref()
@@ -385,6 +398,38 @@ impl Codec for Pages {
     }
 
     fn decode(&self, run: Run<'_, Page>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        // Keep the physical page boundaries for the length kernel. A
+        // promoted column still needs the ordinary conversion below.
+        if run.reads_byte_length()
+            && !self.codes
+            && self.dtype == self.chunk.dtype
+            && matches!(self.chunk.layout, Some(PageLayout::ByteArray { .. }))
+            && run.iter().all(|p| {
+                p.opened.encoding == Encoding::PLAIN
+                    && p.opened.validity.is_all_present()
+                    && p.mask.all_true()
+                    && p.rows == (0..p.opened.validity.logical_len() as u64)
+            })
+        {
+            let chunks = run
+                .iter()
+                .map(|p| {
+                    let data = ParquetPageData::new(
+                        p.opened.values.clone(),
+                        Encoding::PLAIN,
+                        PhysicalType::BYTE_ARRAY,
+                        0,
+                        p.mask.len(),
+                        None,
+                    );
+                    ParquetPage::try_new(data, self.dtype.clone(), p.mask.len())
+                })
+                .collect::<VortexResult<Vec<_>>>()?;
+            if let [only] = chunks.as_slice() {
+                return Ok(only.clone());
+            }
+            return Ok(ChunkedArray::try_new(chunks, self.dtype.clone())?.into_array());
+        }
         let selected = run.iter().map(|p| p.mask.true_count()).sum();
         self.decode_run(selected, run.iter(), ctx)
     }

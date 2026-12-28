@@ -63,11 +63,8 @@ impl Scheduler {
     }
 
     // Only the queue left after one trip can hide a dependent wave.
-    pub(super) fn after_wave(&self, link: scandal_next_core::Estimate) -> u64 {
-        self.io
-            .bytes
-            .load(Relaxed)
-            .saturating_sub(link.round_trip_bytes())
+    pub(super) fn after_wave(outstanding: u64, link: scandal_next_core::Estimate) -> u64 {
+        outstanding.saturating_sub(link.round_trip_bytes())
     }
 
     pub(super) fn gap(&self) -> u64 {

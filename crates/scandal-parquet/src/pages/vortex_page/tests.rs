@@ -23,6 +23,7 @@ use vortex_array::validity::Validity;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray, VortexSessionExecute};
 use vortex_buffer::{BitBuffer, BufferAllocatorRef};
 use vortex_error::{VortexResult, vortex_err};
+use vortex_functions::byte_length::ByteLengthKernel;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -97,6 +98,39 @@ fn byte_order_proof_must_cross_pages_and_resolve_prefixes() -> VortexResult<()> 
     Ok(())
 }
 
+#[test]
+fn byte_order_checks_each_length_and_utf8() -> VortexResult<()> {
+    let append = |values: &[&[u8]]| {
+        let mut out = PageAccumulator::new(
+            PageLayout::ByteArray { utf8: true },
+            values.len(),
+            BufferAllocatorRef::static_ref(),
+        );
+        out.append_page(
+            &plain_byte_array_bytes(values),
+            Encoding::PLAIN,
+            values.len(),
+            &PageValidity::NonNullable(values.len()),
+            None,
+            0,
+            values.len(),
+            None,
+        )?;
+        out.finish(&DType::Utf8(Nullability::NonNullable), None)
+    };
+    // The first record has the mean length, but the next two differ.
+    let array = append(&[&[b'a'; 16], &[b'b'; 15], &[b'c'; 17]])?;
+    assert_eq!(
+        array
+            .execute::<VarBinViewArray>(&mut test_session().create_execution_ctx())?
+            .bytes_at(2)
+            .as_slice(),
+        &[b'c'; 17]
+    );
+    assert!(append(&[&[b'a'; 16], &[0xff; 16]]).is_err());
+    Ok(())
+}
+
 fn rle_single_run(bit_width: u8, value: u32, count: usize) -> Bytes {
     let mut out = vec![bit_width];
     let mut header = (count as u64) << 1;
@@ -150,6 +184,39 @@ fn bit_packed_codes(bit_width: u8, codes: &[u32]) -> Bytes {
         out.push(u8::try_from(acc & 0xFF).unwrap_or(0));
     }
     Bytes::from(out)
+}
+
+#[test]
+fn plain_lengths_respect_slices_and_validate_selected_strings() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(test_session());
+    let bytes = plain_byte_array_bytes(&[b"skip", b"", "é".as_bytes(), &[b'x'; 128], &[0xff]]);
+    let page = |bytes, ty, start, len| {
+        let mut data =
+            ParquetPageData::new(bytes, Encoding::PLAIN, PhysicalType::BYTE_ARRAY, 0, 5, None);
+        data.slice_offset = start;
+        ParquetPage::try_new(data, ty, len)
+    };
+    let mut lengths = |array: ArrayRef| -> VortexResult<_> {
+        let page = array
+            .as_opt::<ParquetPage>()
+            .ok_or_else(|| vortex_err!("expected Parquet page"))?;
+        let values = ParquetPage::byte_length(page, &mut ctx)?
+            .ok_or_else(|| vortex_err!("missing PLAIN length kernel"))?;
+        Ok(values
+            .execute::<PrimitiveArray>(&mut ctx)?
+            .as_slice::<u64>()
+            .to_vec())
+    };
+    let text = DType::Utf8(Nullability::Nullable);
+    assert_eq!(
+        lengths(page(bytes.clone(), text.clone(), 1, 3)?)?,
+        [0, 2, 128]
+    );
+    assert!(lengths(page(bytes.clone(), text, 4, 1)?).is_err());
+    let binary = DType::Binary(Nullability::NonNullable);
+    assert_eq!(lengths(page(bytes.clone(), binary.clone(), 4, 1)?)?, [1]);
+    assert!(lengths(page(bytes.slice(..bytes.len() - 1), binary, 4, 1)?).is_err());
+    Ok(())
 }
 
 #[test]
@@ -1267,5 +1334,53 @@ fn narrow_int_bool_flba_i64_decimal_and_dict_codes_disjoint_range() -> VortexRes
     bad_long.extend_from_slice(b"good");
     assert!(PlainDecoder::validate_plain_utf8(&bad_long, 2).is_err());
 
+    Ok(())
+}
+
+#[test]
+fn plain_narrow_checks_only_selected_words() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(test_session());
+    for (ty, lo, hi) in [
+        (PType::I8, -128, 127),
+        (PType::U8, 0, 255),
+        (PType::I16, -32768, 32767),
+        (PType::U16, 0, 65535),
+    ] {
+        for bad in [lo - 1, hi + 1] {
+            let mut src = [lo; 65];
+            src[31] = bad;
+            src[64] = hi;
+            let data = ParquetPageData::new(
+                plain_i32_bytes(&src),
+                Encoding::PLAIN,
+                PhysicalType::INT32,
+                0,
+                src.len(),
+                None,
+            );
+            let page = ParquetPage::try_new(
+                data,
+                DType::Primitive(ty, Nullability::NonNullable),
+                src.len(),
+            )?;
+            assert!(page.clone().execute::<Canonical>(&mut ctx).is_err());
+            let mask = Mask::from_iter((0..src.len()).map(|i| i != 31));
+            let filtered = FilterArray::try_new(page, mask)?
+                .into_array()
+                .execute::<Canonical>(&mut ctx)?
+                .into_primitive();
+            assert_eq!(filtered.len(), 64);
+            for (i, expected) in [(0, lo), (63, hi)] {
+                assert_eq!(
+                    filtered
+                        .as_ref()
+                        .execute_scalar(i, &mut ctx)?
+                        .as_primitive()
+                        .as_::<i32>(),
+                    Some(expected)
+                );
+            }
+        }
+    }
     Ok(())
 }

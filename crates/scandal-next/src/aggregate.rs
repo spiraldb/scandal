@@ -9,6 +9,7 @@ use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
 
 use crate::condition::Zone;
+
 use crate::plan::Plan;
 use crate::query::{BoundQuery, Output};
 use crate::scan::{Query, Wanted};
@@ -162,11 +163,15 @@ impl Plan {
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> Option<ArrayRef> {
-        if !self.is_dense() {
+        let rows = if self.is_dense() {
+            self.rows()
+        } else if requests.iter().all(AggRequest::is_row_count) {
+            self.resident_rows(ctx.session())?
+        } else {
             return None;
-        }
+        };
         let mut state = AccumulatorSet::try_new(requests).ok()?;
-        state.add_row_count(self.rows()).ok()?;
+        state.add_row_count(rows).ok()?;
         let mut fields = std::collections::BTreeMap::new();
         for (slot, req) in requests.iter().enumerate() {
             if req.is_row_count() {
@@ -183,7 +188,6 @@ impl Plan {
                 .entry(field.0)
                 .or_insert_with(|| self.resident_zones(field, ctx.session()))
                 .as_ref()?
-                .1
                 .as_ref();
             if !table.dtype().eq_ignore_nullability(&req.input_dtype()) {
                 return None;

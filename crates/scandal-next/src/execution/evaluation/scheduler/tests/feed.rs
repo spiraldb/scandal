@@ -4,7 +4,7 @@ use crate::plan::{Cell, Evidence};
 use crate::scan::LinkEstimate;
 use vortex_array::aggregate_fn::{NumericalAggregateOpts, fns::sum::Sum};
 use vortex_array::arrays::{
-    Dict, DictArray, ListView, ListViewArray, RunEnd, Struct, VarBinArray, VarBinView,
+    Dict, DictArray, ListView, ListViewArray, RunEnd, Struct, StructArray, VarBinArray, VarBinView,
     dict::DictArraySlotsExt, listview::ListViewArraySlotsExt, struct_::StructArrayExt,
 };
 use vortex_array::validity::Validity;
@@ -175,7 +175,8 @@ fn a_cold_test_leaves_even_adjacent_payload_unread() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }],
+            }]
+            .into(),
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -297,33 +298,22 @@ fn a_heap_walks_ready_files_only_when_their_zones_distinguish_them() {
             })
             .collect();
         let plan = crate::plan::Directory::plan(root.clone(), files);
-        let expr = dynamic(
-            CompareOperator::Lte,
-            || None,
-            dtype.clone(),
-            true,
-            vortex_expr::col("x"),
-        );
         let query = Query {
             rows: None,
             filter: None,
             ordered: false,
-            wanted: Wanted::Candidates(vec![Advice::new(expr.bind(&root).unwrap()).unwrap()]),
+            wanted: top(&root, "x", false, 6),
             emit: Path::project(&root, vec![FieldOrdinal(0).into()]).unwrap(),
         };
         let config = Config {
             workers: 4,
             reads: 4,
             memory: 3,
-            top_k: Some(scan::TopK {
-                field: FieldOrdinal(0),
-                descending: false,
-                fetch: 1,
-            }),
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }],
+            }]
+            .into(),
             ..Config::new(session.clone())
         };
         let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
@@ -512,7 +502,8 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
             objects: vec![Object {
                 name: vec![1],
                 revision: vec![],
-            }],
+            }]
+            .into(),
             batch_rows: batch,
             ..Config::new(scandal::session::new_scan_session())
         };
@@ -813,6 +804,43 @@ fn measured_demand_can_cover_later_footers_with_one_worker() {
 }
 
 #[test]
+fn a_dense_filter_shares_the_dictionary_across_output_batches() {
+    let entries = PrimitiveArray::from_iter(0..256i64).into_array();
+    let codes = PrimitiveArray::from_iter((0..4096u32).map(|i| i % 256)).into_array();
+    let plan = table(vec![
+        ColumnPlan::resident(PrimitiveArray::from_iter(0..4096i64).into_array()),
+        ColumnPlan::resident(
+            DictArray::try_new(codes, entries.clone())
+                .unwrap()
+                .into_array(),
+        ),
+    ]);
+    let filter = vortex_expr::lt(vortex_expr::col("a"), vortex_expr::lit(4095i64));
+    let query = Query {
+        rows: None,
+        ordered: true,
+        filter: Some(filter.bind(plan.dtype()).unwrap()),
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
+    };
+    let config = Config {
+        batch_rows: 512,
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(plan, query, config).unwrap();
+    let mut worker = scan.worker();
+    let mut rows = 0;
+    while let Progress::Output(batch) = advance(&mut worker).unwrap() {
+        let fields = batch.array.as_opt::<Struct>().unwrap();
+        let field = fields.unmasked_field(0);
+        let dict = field.as_opt::<Dict>().unwrap();
+        assert!(ArrayRef::ptr_eq(dict.values(), &entries));
+        rows += field.len();
+    }
+    assert_eq!(rows, 4095);
+}
+
+#[test]
 fn a_contiguous_projection_releases_unused_page_buffers() {
     let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
     let entries = PrimitiveArray::from_iter(0..8192i64).into_array();
@@ -929,7 +957,7 @@ fn only_projection_expands_runs_for_host_batches() {
         };
         let query = Query {
             rows: None,
-            ordered: false,
+            ordered: true,
             filter: None,
             wanted: Wanted::All,
             emit,
@@ -945,10 +973,109 @@ fn only_projection_expands_runs_for_host_batches() {
         .unwrap();
         let mut worker = scan.worker();
         let mut batches = 0;
-        while let Progress::Output(_) = advance(&mut worker).unwrap() {
+        let mut codes = vec![];
+        while let Progress::Output(batch) = advance(&mut worker).unwrap() {
             batches += 1;
+            if !aggregate {
+                let field = batch.array.as_::<Struct>().unmasked_field(0).clone();
+                let index = field.as_::<Dict>().codes().clone();
+                codes.push(index.execute::<PrimitiveArray>(&mut ctx).unwrap());
+            }
         }
         assert_eq!(batches, if aggregate { 1 } else { 8 });
+        // Slicing a lazy piecewise index can expand the entire page for
+        // every host batch. Successive batches must share one expansion.
+        for pair in codes.windows(2) {
+            assert_eq!(
+                pair[0].as_slice::<u64>().as_ptr_range().end,
+                pair[1].as_slice::<u64>().as_ptr(),
+            );
+        }
         assert_eq!(PREPARED.get(), usize::from(!aggregate));
+    }
+}
+
+#[test]
+fn a_transfer_limit_does_not_split_the_next_cpu_refill() {
+    let plan = table(vec![ints(0..9, &(1..=9).collect::<Vec<_>>(), 0)]);
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let scan = scan::Scan::open(
+        plan,
+        query,
+        Config {
+            workers: 1,
+            reads: 8,
+            link: LinkEstimate {
+                latency_ns: 3_000_000,
+                bytes_per_s: 1000,
+            },
+            ..Config::new(scandal::session::new_scan_session())
+        },
+    )
+    .unwrap();
+    let mut worker = scan.worker();
+    let clock = AtomicU64::new(1);
+    let mut pull = || loop {
+        let progress = worker.step(|| clock.fetch_add(1000, Relaxed)).unwrap();
+        if let Some(read) = scan.next_read(clock.load(Relaxed)) {
+            break read;
+        }
+        assert!(matches!(progress, Progress::Continue | Progress::Output(_)));
+    };
+    let first = pull();
+    assert_eq!(first.span().len, 1);
+    first.complete(
+        clock.fetch_add(4_000_000, Relaxed) + 4_000_000,
+        Ok(vec![0].into()),
+    );
+    // A four-transfer wait does not mean four pages. All eight neighbours
+    // fit one request and the worker can prepare them before that pull.
+    assert_eq!(
+        pull().span(),
+        Span {
+            object: 0,
+            offset: 2,
+            len: 15
+        }
+    );
+}
+
+#[test]
+fn a_dense_dictionary_slice_sheds_the_read_without_expanding_the_strings() {
+    let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+    let codes = PrimitiveArray::from_iter([0u8, 1].into_iter().cycle().take(65536))
+        .into_array()
+        .slice(256..512)
+        .unwrap();
+    let entries = VarBinArray::from_strs(vec![
+        "one long dictionary entry",
+        "another long dictionary entry",
+    ])
+    .into_array();
+    let dict = DictArray::try_new(codes, entries).unwrap().into_array();
+    let batch = StructArray::try_new(["s"].into(), vec![dict.clone()], 256, Validity::NonNullable)
+        .unwrap()
+        .into_array();
+    let batch = crate::decode::prepare::survivors(batch, &mut ctx).unwrap();
+    let out = batch.as_opt::<Struct>().unwrap().unmasked_field(0).clone();
+    assert!(out.is::<Dict>(), "{:?}", out.encoding_id());
+    for i in 0..2 {
+        assert_eq!(
+            out.execute_scalar(i, &mut ctx).unwrap(),
+            dict.execute_scalar(i, &mut ctx).unwrap()
+        );
+    }
+    for part in out.depth_first_traversal() {
+        assert!(
+            part.buffers()
+                .into_iter()
+                .all(|b| b.backing_capacity() < 65536)
+        );
     }
 }

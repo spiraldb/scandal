@@ -62,7 +62,7 @@ impl<'a> PlainByteArrays<'a> {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline]
     fn advance(&mut self, validate: bool) -> VortexResult<(usize, u32)> {
         let end = self
             .offset
@@ -428,6 +428,50 @@ impl PlainDecoder {
         views.reserve(count);
         let base = views.len();
         let dst = &mut views.spare_capacity_mut()[..count];
+        // Equal-length records let us issue independent loads. Check every
+        // header before committing the views or the cross-page order proof.
+        if start == 0
+            && let Some(header) = buffer.first_chunk::<4>()
+            && let len = u32::from_le_bytes(*header)
+            && len as usize > BinaryView::MAX_INLINED_SIZE
+            && (!check_utf8 || header.is_ascii())
+            && u32::try_from(buffer.len()).is_ok()
+            && let Some(stride) = (len as usize).checked_add(4)
+            && stride.checked_mul(count) == Some(buffer.len())
+        {
+            let mut previous = increasing.unwrap_or_default();
+            let mut ordered = increasing.is_some();
+            let complete = buffer
+                .chunks_exact(stride)
+                .zip(dst.iter_mut())
+                .enumerate()
+                .all(|(i, (record, slot))| {
+                    if record.first_chunk() != Some(header) {
+                        return false;
+                    }
+                    let prefix = &record[4..];
+                    let Some(bytes) = prefix.first_chunk() else {
+                        return false;
+                    };
+                    let word = u64::from_be_bytes(*bytes);
+                    ordered &= word > previous;
+                    previous = word;
+                    slot.write(BinaryView::new_ref(
+                        len,
+                        [bytes[0], bytes[1], bytes[2], bytes[3]],
+                        buf_index,
+                        u32::try_from(i * stride + 4).unwrap_or(u32::MAX),
+                    ));
+                    true
+                });
+            if complete {
+                cursor.validate_run(buffer.len())?;
+                *increasing = ordered.then_some(previous);
+                // SAFETY: exactly count complete records initialized dst.
+                unsafe { views.set_len(base + count) };
+                return Ok(true);
+            }
+        }
         // Strictly increasing big-endian prefixes suffice to prove binary
         // order. A short or equal prefix leaves order unknown.
         for slot in dst.iter_mut() {
@@ -587,6 +631,25 @@ impl PlainDecoder {
         }
         cursor.validate_run(cursor.offset)?;
         Ok(cursor.has_non_inlined)
+    }
+
+    /// Read only the lengths, with the same bounds and UTF-8 checks as view construction.
+    pub(super) fn plain_lengths(
+        buffer: &[u8],
+        check_utf8: bool,
+        start: usize,
+        count: usize,
+        out: &mut BufferMut<u64>,
+    ) -> VortexResult<()> {
+        let mut cursor = PlainByteArrays::new(buffer, check_utf8);
+        for _ in 0..start {
+            cursor.advance(false)?;
+        }
+        cursor.run_start = cursor.offset;
+        for _ in 0..count {
+            out.push(u64::from(cursor.advance(true)?.1));
+        }
+        cursor.validate_run(cursor.offset)
     }
 
     /// Validates UTF-8 across `present_count` `PLAIN`-encoded `BYTE_ARRAY` items in `buffer`.

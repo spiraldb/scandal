@@ -888,3 +888,10 @@ fn partial_refund_with_lent_outputs_makes_progress() {
     // A partial refund still leaves the head in debt.
     run_case(1992, Host::Deterministic);
 }
+
+#[test]
+fn a_dictionary_cannot_settle_a_multi_input_test() {
+    for seed in [210, 219] {
+        run_case(seed, Host::Deterministic);
+    }
+}

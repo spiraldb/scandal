@@ -70,8 +70,16 @@ pub(super) fn extract_scandal_with_proj_exprs<T: AggregateSource>(
             continue;
         }
         if let Some(limit) = downcast_plan::<LocalLimitExec>(&cur) {
-            // A per-partition cap is redundant only under a tighter global cap.
-            if !filters.is_empty() || !rows.as_ref().is_some_and(|r| r.end <= limit.fetch()) {
+            if !filters.is_empty() {
+                return None;
+            }
+            let n = limit.fetch();
+            if limit.input().properties().partitioning.partition_count() == 1 {
+                // After coalescing, a local cap limits the entire input.
+                let outer = rows.take().unwrap_or(0..n);
+                rows = Some(outer.start.min(n)..outer.end.min(n));
+            } else if !rows.as_ref().is_some_and(|r| r.end <= n) {
+                // Across partitions the cap must be redundant under a tighter global one.
                 return None;
             }
             cur = Arc::clone(limit.input());

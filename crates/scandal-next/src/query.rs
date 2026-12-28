@@ -28,6 +28,7 @@ pub(crate) enum Output {
 
 #[derive(Default)]
 pub(crate) struct BoundQuery {
+    pub top: Option<Arc<crate::execution::topn::Order>>,
     pub(crate) rows: Option<RowSet>,
     pub(crate) conditions: Conditions,
     pub(crate) projection: Option<(Input, Output)>,
@@ -80,7 +81,23 @@ impl BoundQuery {
             root.is_struct() && !root.is_nullable(),
             "a scan needs a non-nullable struct root"
         );
+        let mut top = None;
         let (limit, mut advice) = match query.wanted {
+            Wanted::TopN(request) => {
+                vortex_ensure!(
+                    matches!(query.emit, Emit::Project(_)),
+                    "Top-N needs a projection"
+                );
+                // A cutoff applied at the catalog can hide errors in WHERE.
+                // Still rank the survivors, but publish no bound in that case.
+                let prune = !query
+                    .filter
+                    .as_ref()
+                    .is_some_and(crate::condition::may_fail);
+                let (order, cut) = crate::execution::topn::Order::bind(request, root, prune)?;
+                top = Some(order);
+                (u64::MAX, cut)
+            }
             Wanted::All => (u64::MAX, vec![]),
             Wanted::First(rows) => (rows, vec![]),
             Wanted::Candidates(advice) => (u64::MAX, advice),
@@ -170,9 +187,15 @@ impl BoundQuery {
         });
         let projected = fields.columns.len();
         let (conditions, demanded) = Conditions::bind(&mut fields, query.filter.as_ref(), &advice)?;
+        let rows = if top.as_ref().is_some_and(|order| order.k() == 0) {
+            Some(RowSet::empty())
+        } else {
+            query.rows
+        };
         Ok((
             Self {
-                rows: query.rows,
+                top,
+                rows,
                 conditions,
                 projection,
                 measures,

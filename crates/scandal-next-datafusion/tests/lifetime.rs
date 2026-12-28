@@ -310,3 +310,91 @@ async fn a_late_partition_can_take_over_before_any_output() {
     let mut late = plan.execute(1, ctx.task_ctx()).unwrap();
     assert_eq!(drain(&mut late).await.unwrap(), 70_000);
 }
+
+#[tokio::test]
+async fn a_new_bind_reuses_only_unchanged_files() -> Result<()> {
+    let dir = TempDir::new().unwrap();
+    let first = dir.path().join("first.parquet");
+    std::fs::rename(write(dir.path(), vec![0], 1), &first)?;
+    let second = write(dir.path(), vec![1], 1);
+    let store = scandal_next::values::Store::new(usize::MAX);
+
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    for (step, expected) in [
+        (0, vec![0, 1]),
+        (1, vec![0, 1]),
+        (2, vec![0, 2]),
+        (3, vec![3, 4, 2]),
+    ] {
+        if step == 2 {
+            let modified = second.metadata()?.modified()?;
+            write(dir.path(), vec![2], 1);
+            std::fs::File::options()
+                .write(true)
+                .open(&second)?
+                .set_modified(modified)?;
+        } else if step == 3 {
+            let other = TempDir::new_in(dir.path()).unwrap();
+            std::fs::rename(write(other.path(), vec![3, 4], 2), &first)?;
+        }
+        // Change both local object numbers on the second bind.
+        let paths = if step == 1 {
+            [&second, &first]
+        } else {
+            [&first, &second]
+        };
+        let table = Arc::new(NextTable::open_with_store(paths, Arc::clone(&store)).await?);
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::<NextTable>::clone(&table))?;
+        let mut rows = Vec::new();
+        for batch in ctx.sql("SELECT b FROM t").await?.collect().await? {
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            rows.extend_from_slice(values.values());
+        }
+        rows.sort_unstable();
+        let mut expected = expected;
+        expected.sort_unstable();
+        assert_eq!(rows, expected);
+        if step == 1 {
+            // Two occurrences still contribute two sets of rows. The
+            // physical footer can serve both positions under its own key.
+            let duplicate =
+                Arc::new(NextTable::open_with_store([&first, &first], Arc::clone(&store)).await?);
+            let other = SessionContext::new();
+            other.register_table("t", Arc::<NextTable>::clone(&duplicate))?;
+            let chunks = other.sql("SELECT b FROM t").await?.collect().await?;
+            let mut copies = Vec::new();
+            for chunk in chunks {
+                let column = chunk
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                copies.extend_from_slice(column.values());
+            }
+            assert_eq!(copies, [0, 0]);
+            assert_eq!(duplicate.files().io().0, 0);
+        }
+        // Small files fit entirely in their trailers.
+        // The overwrite restores mtime. Its fresh ctime must prevent
+        // admission even though the file is old by the other clock.
+        if step < 3 {
+            assert_eq!(table.files().io().0, [2, 0, 1][step]);
+        } else {
+            assert!(table.files().io().0 >= 1);
+        }
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(&second)?
+        .set_len(0)?;
+    let table = Arc::new(NextTable::open_with_store([first, second], store).await?);
+    let ctx = SessionContext::new();
+    ctx.register_table("t", table)?;
+    assert!(ctx.sql("SELECT b FROM t").await?.collect().await.is_err());
+    Ok(())
+}

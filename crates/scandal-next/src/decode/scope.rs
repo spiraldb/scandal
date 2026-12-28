@@ -3,13 +3,14 @@
 use super::*;
 use crate::plan::Object;
 use crate::plan::{AnyCell, Evidence, Need, Retained, SortKey};
+use crate::values::{Mutex as MapLock, lock};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::sync::{OnceLock, Weak};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Source {
-    Named(Arc<Object>),
+    Named(Arc<Object>, u32),
     Number(u32),
     Missing(u32),
 }
@@ -17,6 +18,7 @@ pub(crate) enum Source {
 #[derive(Clone, Debug)]
 pub(crate) struct Address {
     /// A pull hint, deliberately outside the idempotency key.
+    pub(crate) shared: bool,
     pub(crate) record: bool,
     pub(crate) span: Span,
     pub(crate) source: Source,
@@ -50,26 +52,60 @@ impl std::hash::Hash for Address {
     }
 }
 
+/// Numbered objects, either already listed or pinned on first open.
 #[derive(Clone, Default)]
-pub(crate) struct Sources(Option<Arc<FxHashMap<u32, Arc<Object>>>>);
+pub enum Sources {
+    #[default]
+    Numbered,
+    Listed(Arc<FxHashMap<u32, Arc<Object>>>),
+    Pinned(crate::files::Pins),
+}
+
+impl FromIterator<Object> for Sources {
+    fn from_iter<I: IntoIterator<Item = Object>>(objects: I) -> Self {
+        let mut names = Self::default();
+        names.add((0..).zip(objects));
+        names
+    }
+}
+
+impl From<Vec<Object>> for Sources {
+    fn from(objects: Vec<Object>) -> Self {
+        objects.into_iter().collect()
+    }
+}
 
 impl Sources {
     pub(crate) fn add(&mut self, objects: impl IntoIterator<Item = (u32, Object)>) {
         let mut objects = objects.into_iter().peekable();
-        if objects.peek().is_some() {
-            Arc::make_mut(self.0.get_or_insert_with(Default::default))
-                .extend(objects.map(|(n, o)| (n, Arc::new(o))));
+        if objects.peek().is_none() {
+            return;
         }
+        if !matches!(self, Self::Listed(_)) {
+            *self = Self::Listed(Default::default())
+        }
+        let Self::Listed(names) = self else {
+            unreachable!()
+        };
+        Arc::make_mut(names).extend(objects.map(|(n, o)| (n, Arc::new(o))));
     }
 
     pub(crate) fn source(&self, id: u32) -> Source {
-        match &self.0 {
-            None => Source::Number(id),
-            Some(names) => names
-                .get(&id)
-                .cloned()
-                .map_or(Source::Missing(id), Source::Named),
-        }
+        let object = match self {
+            Self::Numbered => return Source::Number(id),
+            Self::Pinned(pins) => match pins.get(id as usize) {
+                Some(slot) => match slot.get() {
+                    Some(pin) => pin,
+                    None => return Source::Number(id),
+                },
+                None => return Source::Missing(id),
+            },
+            Self::Listed(names) => match names.get(&id) {
+                Some(object) => object,
+                None => return Source::Missing(id),
+            },
+        };
+        Source::named(object.clone(), id)
     }
 }
 
@@ -78,13 +114,25 @@ pub(crate) type Args<W> = Vec<Arg<W>>;
 type Keys<W> = FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, W>>>;
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
+#[derive(PartialEq, Eq, Hash)]
+enum Id {
+    Local(usize),
+    Physical(Source, crate::values::Recipe),
+}
+
+type Slots = MapLock<FxHashMap<Id, Weak<Shared>>>;
+
 pub(crate) struct Scope<W> {
     pub(crate) resident: Option<crate::scan::Lend>,
     pub(crate) names: Sources,
-    keys: Mutex<Keys<W>>,
+    pub(crate) store: Option<Arc<crate::values::Store>>,
+    pub(crate) link: Option<Arc<scandal_next_core::Link>>,
+    pub(crate) clock: fn() -> u64,
+    declared_ranges: OnceLock<()>,
+    keys: smallvec::SmallVec<[Mutex<Keys<W>>; 1]>,
     orders: Vec<SortKey>,
-    made: Mutex<FxHashMap<usize, Weak<Shared>>>,
-    held: OnceLock<Mutex<Vec<Arc<Shared>>>>,
+    made: smallvec::SmallVec<[Slots; 1]>,
+    held: OnceLock<Mutex<FxHashMap<usize, Arc<Shared>>>>,
     lent: Vec<Retained>,
     above: Option<Arc<Scope<W>>>,
 }
@@ -94,9 +142,13 @@ impl<W> Default for Scope<W> {
         Self {
             resident: None,
             names: Sources::default(),
-            keys: Mutex::default(),
+            store: None,
+            link: None,
+            clock: || 0,
+            declared_ranges: OnceLock::new(),
+            keys: smallvec::smallvec![Mutex::default()],
             orders: vec![],
-            made: Mutex::default(),
+            made: smallvec::smallvec![MapLock::default()],
             held: OnceLock::new(),
             lent: vec![],
             above: None,
@@ -104,9 +156,46 @@ impl<W> Default for Scope<W> {
     }
 }
 impl<W> Scope<W> {
+    pub(crate) fn execution(
+        config: &mut crate::scan::Config,
+        plan: &Plan,
+        link: Arc<scandal_next_core::Link>,
+    ) -> Self {
+        let store = config.store.take().or_else(|| {
+            (!plan.objects().is_empty())
+                .then(|| crate::values::Store::with_workers(config.memory, config.workers))
+        });
+        let mut scope = Self {
+            store,
+            clock: config.clock,
+            link: Some(link),
+            resident: config.resident.take(),
+            names: std::mem::take(&mut config.objects),
+            ..Self::default()
+        };
+        scope
+            .keys
+            .resize_with(config.workers.max(1), Mutex::default);
+        scope
+            .made
+            .resize_with(config.workers.max(1), MapLock::default);
+        scope
+    }
+
+    fn ranges(&self, addr: &Address) -> &Mutex<Keys<W>> {
+        &self.keys[crate::values::shard(addr, self.keys.len())]
+    }
+
+    fn slots(&self, id: &Id) -> &Slots {
+        &self.made[crate::values::shard(id, self.made.len())]
+    }
+
     pub(crate) fn below(above: &Arc<Self>) -> Self {
         Self {
             names: above.names.clone(),
+            store: above.store.clone(),
+            link: above.link.clone(),
+            clock: above.clock,
             above: Some(above.clone()),
             ..Self::default()
         }
@@ -139,15 +228,25 @@ impl<W> Scope<W> {
 
     pub(crate) fn bind(&self, span: Span) -> Address {
         Address {
+            shared: false,
             record: false,
             span,
-            source: self.names.source(span.object),
+            // Discovery opens a handle for this ordinal, even for the
+            // same path twice. Only subsequent byte ranges use its pin.
+            source: if span.len == 0 && matches!(self.names, Sources::Pinned(_)) {
+                Source::Number(span.object)
+            } else {
+                self.names.source(span.object)
+            },
         }
     }
 
-    pub(crate) fn keep(&mut self, slots: Vec<Arc<Shared>>) {
+    pub(crate) fn keep(&self, slots: Vec<Arc<Shared>>) {
         if !slots.is_empty() {
-            self.held.get_or_init(Mutex::default).lock().extend(slots);
+            let mut held = self.held.get_or_init(Mutex::default).lock();
+            for slot in slots {
+                held.entry(Arc::as_ptr(&slot) as usize).or_insert(slot);
+            }
         }
     }
 
@@ -159,52 +258,117 @@ impl<W> Scope<W> {
         self.lent = lent;
     }
 
-    // Step::More can disclose new cells after the directory has opened.
-    // Use exactly the same slots and range keys as a static declaration.
-    // The enclosing file supplies its own trailer to the resolving turn.
-    pub(crate) fn pin(&self, cell: &Arc<dyn AnyCell>) {
-        self.declare(cell, &mut Vec::new());
-    }
-
     fn declare(&self, cell: &Arc<dyn AnyCell>, lent: &mut Vec<Retained>) {
         if let Some(value) = cell.ready() {
             lent.extend(value.downcast_ref::<Retained>().cloned());
             return;
         }
-        if self.find(cell).is_some() {
-            return;
-        }
+        let shared = self.intern(cell.clone());
         let mut held = self.held.get_or_init(Mutex::default).lock();
-        if self.find(cell).is_some() {
+        if held.insert(Arc::as_ptr(&shared) as usize, shared).is_some() {
             return;
         }
-        held.push(self.intern(cell.clone()));
         drop(held);
+        if cell.recipe().is_some() {
+            return;
+        }
         for need in cell.inputs() {
             match need {
                 Need::Value(child) => self.declare(child, lent),
                 Need::Bytes(span) => {
-                    self.keys.lock().entry(self.bind(*span)).or_default();
+                    self.declared_ranges.get_or_init(|| ());
+                    let addr = self.bind(*span);
+                    self.ranges(&addr).lock().entry(addr).or_default();
                 }
             }
         }
     }
 
+    fn root(&self) -> &Self {
+        let mut root = self;
+        while let Some(parent) = &root.above {
+            root = parent;
+        }
+        root
+    }
+
+    pub(super) fn key(&self, cell: &Arc<dyn AnyCell>) -> Option<crate::values::Key> {
+        self.store.as_ref()?;
+        let (number, recipe) = cell.recipe()?;
+        let Source::Named(object, _) = self.names.source(number) else {
+            return None;
+        };
+        if object.revision.is_empty() {
+            return None;
+        }
+        Some((object, recipe))
+    }
+
+    pub(crate) fn available(&self, cell: &Arc<dyn AnyCell>) -> Option<crate::plan::Value> {
+        if let Some(value) = cell.ready() {
+            return Some(value);
+        }
+        let found = self.find(cell).map(|(_, slot)| slot);
+        let slot = if let Some(slot) = found.as_ref().filter(|s| s.1.get().is_some()) {
+            slot.clone()
+        } else {
+            let value = self.store.as_ref()?.get(&self.key(cell)?)?;
+            let slot = found.unwrap_or_else(|| self.intern(cell.clone()));
+            let Ok(_) = slot
+                .1
+                .try_make(|| Ok::<_, std::convert::Infallible>(Some(value)));
+            slot
+        };
+        // A plan priced without these inputs must survive eviction and
+        // the end of a sibling that first published this slot.
+        let value = slot.1.get()?.clone();
+        self.keep(vec![slot]);
+        Some(value)
+    }
+
+    fn id(&self, cell: &Arc<dyn AnyCell>) -> Id {
+        if let Some((number, recipe)) = cell.recipe() {
+            let source = self.names.source(number);
+            Id::Physical(source, recipe)
+        } else {
+            Id::Local(Arc::as_ptr(cell).cast::<()>() as usize)
+        }
+    }
+
     pub(crate) fn find(&self, cell: &Arc<dyn AnyCell>) -> Option<(&Self, Arc<Shared>)> {
-        self.above.as_ref().and_then(|a| a.find(cell)).or_else(|| {
-            let key = Arc::as_ptr(cell).cast::<()>() as usize;
-            Some((self, self.made.lock().get(&key)?.upgrade()?))
-        })
+        let id = self.id(cell);
+        if matches!(id, Id::Physical(..)) {
+            // Always resolve the caller's numbered inputs in its own namespace.
+            return Some((self, lock(self.root().slots(&id)).get(&id)?.upgrade()?));
+        }
+        self.local(&id)
+    }
+
+    fn local(&self, id: &Id) -> Option<(&Self, Arc<Shared>)> {
+        self.above
+            .as_ref()
+            .and_then(|a| a.local(id))
+            .or_else(|| Some((self, lock(self.slots(id)).get(id)?.upgrade()?)))
     }
 
     pub(crate) fn intern(&self, cell: Arc<dyn AnyCell>) -> Arc<Shared> {
-        if let Some((_, shared)) = self.above.as_ref().and_then(|a| a.find(&cell)) {
-            return shared;
+        let id = self.id(&cell);
+        let owner = match id {
+            Id::Physical(..) => self.root(),
+            Id::Local(_) => {
+                if let Some((_, slot)) = self.above.as_ref().and_then(|a| a.local(&id)) {
+                    return slot;
+                }
+                self
+            }
+        };
+        let mut made = lock(owner.slots(&id));
+        if made.len() == made.capacity() {
+            made.retain(|_, v| v.strong_count() > 0);
+            let live = made.len();
+            made.reserve(live);
         }
-        let mut made = self.made.lock();
-        let entry = made
-            .entry(Arc::as_ptr(&cell).cast::<()>() as usize)
-            .or_default();
+        let entry = made.entry(id).or_default();
         entry.upgrade().unwrap_or_else(|| {
             let shared = Arc::new((cell, Slot::new(0..0)));
             *entry = Arc::downgrade(&shared);
@@ -220,14 +384,14 @@ impl<W> Scope<W> {
         if self.names.source(addr.span.object) == addr.source
             && let Some(bytes) = self.lent.iter().find_map(|r| r.lend(addr.span))
         {
-            return Some(Bytes(bytes));
+            return Some(Bytes(bytes, 0.));
         }
         if let Some(lend) = &self.resident
             && self.names.source(addr.span.object) == addr.source
         {
             return lend(addr.span)
                 .filter(|b| b.len() == addr.span.len as usize)
-                .map(Bytes);
+                .map(|b| Bytes(b, 0.));
         }
         self.above.as_ref()?.lend(addr)
     }
@@ -244,6 +408,7 @@ impl<W> Scope<W> {
             })
         {
             return Address {
+                shared: addr.shared,
                 record: addr.record,
                 span: Span {
                     len: (r.offset - span.offset) as u32,
@@ -266,7 +431,12 @@ impl<W> Scope<W> {
         suffix.span.offset += u64::from(head.span.len);
         suffix.span.len -= head.span.len;
         let tail = self.lend(&suffix)?;
-        Some(read(&head)?.map(|head| Bytes([head.as_slice(), tail.0.as_slice()].concat().into())))
+        Some(read(&head)?.map(|head| {
+            Bytes(
+                [head.0.as_slice(), tail.0.as_slice()].concat().into(),
+                head.1,
+            )
+        }))
     }
 
     fn declared(&self, key: &Address) -> Option<parking_lot::MutexGuard<'_, Keys<W>>> {
@@ -275,30 +445,70 @@ impl<W> Scope<W> {
         {
             return Some(keys);
         }
-        self.held.get()?;
-        let keys = self.keys.lock();
+        self.declared_ranges.get()?;
+        let keys = self.ranges(key).lock();
         keys.contains_key(key).then_some(keys)
+    }
+
+    fn registry(&self, addr: &Address) -> parking_lot::MutexGuard<'_, Keys<W>> {
+        if addr.shared {
+            self.root().ranges(addr).lock()
+        } else {
+            self.above
+                .as_ref()
+                .and_then(|a| a.declared(addr))
+                .unwrap_or_else(|| self.ranges(addr).lock())
+        }
+    }
+
+    pub(crate) fn unpaid(&self, addr: &Address) -> Option<u32> {
+        let addr = self.short(addr);
+        let slot = self.registry(&addr).get(&addr).and_then(Weak::upgrade);
+        if slot.map_or_else(
+            || self.lend(&addr).is_some(),
+            |s| s.get().is_some() || s.any_waiter(|_| true),
+        ) {
+            None
+        } else {
+            Some(addr.span.len)
+        }
     }
 
     pub(crate) fn keyed(&self, spans: Vec<Address>) -> (Args<W>, usize) {
         let mut new_bytes = 0;
+        // A host loan can call back into the execution. Ask before
+        // locking any range map and release unused loans after unlocking.
+        let mut loans = std::iter::successors(Some(self), |s| s.above.as_deref())
+            .any(|s| s.resident.is_some())
+            .then(|| {
+                spans
+                    .iter()
+                    .map(|a| self.lend(&self.short(a)))
+                    .collect::<Vec<_>>()
+            });
         // One owner for the run unless an enclosing recipe declared
         // some of its keys. Keep the lock local to the column.
-        let mut local = None;
+
         let args = spans
             .into_iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(i, s)| {
                 let addr = self.short(&s);
                 let span = addr.span;
-                let mut enclosing = self.above.as_ref().and_then(|a| a.declared(&addr));
-                let keys = match enclosing.as_mut() {
-                    Some(keys) => keys,
-                    None => local.get_or_insert_with(|| self.keys.lock()),
-                };
+                let mut keys = self.registry(&addr);
+                if addr.shared && keys.len() == keys.capacity() {
+                    keys.retain(|key, weak| !key.shared || weak.strong_count() > 0);
+                    let live = keys.len();
+                    keys.reserve(live);
+                }
                 let slot = keys.entry(addr.clone()).or_default();
                 let value = slot.upgrade().unwrap_or_else(|| {
                     let cell = Arc::new(Slot::new(span.offset..span.offset + u64::from(span.len)));
-                    match self.lend(&addr) {
+                    let loan = match &mut loans {
+                        Some(ready) => ready[i].take(),
+                        None => self.lend(&addr),
+                    };
+                    match loan {
                         Some(bytes) => cell.land(Ok(bytes), |_| unreachable!()),
                         None => new_bytes += span.len as usize,
                     }
@@ -309,5 +519,93 @@ impl<W> Scope<W> {
             })
             .collect();
         (args, new_bytes)
+    }
+}
+
+impl Source {
+    fn named(object: Arc<Object>, id: u32) -> Self {
+        // A path without a revision only identifies this open handle.
+        let handle = if object.revision.is_empty() { id } else { 0 };
+        Self::Named(object, handle)
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+#[test]
+fn distinct_handles_share_ranges_and_decodes_only_with_a_revision() {
+    for revision in [vec![], vec![1]] {
+        let names = Sources::Pinned(
+            (0..2)
+                .map(|_| {
+                    OnceLock::from(Arc::new(Object {
+                        name: vec![1],
+                        revision: revision.clone(),
+                    }))
+                })
+                .collect(),
+        );
+        let scope = Scope::<()> {
+            names,
+            ..Default::default()
+        };
+        let get = |object| {
+            let span = Span {
+                object,
+                offset: 0,
+                len: 10,
+            };
+            let cell = crate::plan::Cell::read(span, |_| Ok(crate::plan::Step::Ready(1u32, 0)))
+                .keyed::<()>(object, 10, 0);
+            (scope.bind(span), scope.intern(cell.erase()))
+        };
+        let (a, x) = get(0);
+        let (b, y) = get(1);
+        assert_eq!(a == b, !revision.is_empty());
+        assert_eq!(Arc::ptr_eq(&x, &y), !revision.is_empty());
+        assert!(Arc::ptr_eq(&x, &get(0).1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{Cell, Step};
+    use crate::values::Store;
+
+    #[test]
+    fn planned_hit_survives_eviction() {
+        let store = Store::new(1024);
+        let scope = Scope::<()> {
+            names: vec![Object {
+                name: vec![1],
+                revision: vec![2],
+            }]
+            .into(),
+            store: Some(store.clone()),
+            ..Default::default()
+        };
+        let span = Span {
+            object: 0,
+            offset: 1,
+            len: 1,
+        };
+        let cell = Cell::read(span, |_| Ok(Step::Ready(42usize, 1)))
+            .keyed_range::<()>(span, 0)
+            .erase();
+        let key = scope.key(&cell).unwrap();
+        store.insert(key.clone(), Arc::new(42usize), 600, 1.);
+        let mut spans = vec![];
+        crate::decode::needs(
+            &[Need::Value(cell.clone())],
+            &scope,
+            &mut spans,
+            &mut vec![],
+        );
+        assert!(spans.is_empty());
+        let mut other = key.clone();
+        other.1.offset += 1;
+        store.insert(other, Arc::new(0usize), 600, 100.);
+        assert!(store.get(&key).is_none());
+        assert!(scope.find(&cell).unwrap().1.1.get().is_some());
     }
 }

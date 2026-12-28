@@ -75,7 +75,9 @@ fn random_pages() {
     let session = scandal::session::new_scan_session();
     let mut total = readers::Totals::default();
     let mut seen = BTreeMap::new();
-    for seed in 0..100 {
+    let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
+    let count = std::env::var("SCANDAL_CASE_COUNT").map_or(100, |s| s.parse().unwrap());
+    for seed in first..first + count {
         let mut rng = Rng(seed);
         let (file, batch) = file(&mut rng);
         layouts(&file, &mut seen);

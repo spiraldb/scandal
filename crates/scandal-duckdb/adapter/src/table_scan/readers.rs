@@ -161,8 +161,9 @@ impl Reading {
         if !self.has_tasks() && self.scan.more_reads() > 0 {
             self.bells.ring_one()
         }
+        let sent = self.file.now();
         let bytes = self.perform(&read, reader);
-        read.complete(self.file.now(), bytes);
+        read.complete_timed(sent, || self.file.now(), bytes);
         true
     }
 
@@ -222,8 +223,9 @@ impl Reader {
             let mut reader = FileReader::default();
             let mut current = read;
             loop {
+                let sent = reading.file.now();
                 let bytes = reading.perform(&current, &mut reader);
-                current.complete(reading.file.now(), bytes);
+                current.complete_timed(sent, || reading.file.now(), bytes);
                 if reading.file.interrupted() {
                     return reading.scan.cancel(vortex_err!("DuckDB query interrupted"));
                 }

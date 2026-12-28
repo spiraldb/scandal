@@ -95,7 +95,7 @@ fn last_slot_goes_to_the_proof_before_a_speculative_page() {
 }
 
 #[test]
-fn another_file_can_overlap_the_map_that_paid_for_the_first() {
+fn another_file_learns_from_the_single_cold_probe() {
     let f0 = table(vec![pages(0)]);
     let f1 = table(vec![pages(1000)]);
     let plan = Arc::new(Plan::concat(f0.dtype().clone(), vec![f0, f1]).unwrap());
@@ -110,6 +110,9 @@ fn another_file_can_overlap_the_map_that_paid_for_the_first() {
             Progress::Done => break,
             Progress::Idle => {
                 let batch = reads(&scan);
+                if offsets.is_empty() {
+                    assert!(batch.iter().all(|r| r.span().offset != 1100));
+                }
                 assert!(!batch.is_empty());
                 for r in batch {
                     offsets.push(r.span().offset);
@@ -123,7 +126,10 @@ fn another_file_can_overlap_the_map_that_paid_for_the_first() {
     out.sort_unstable();
     offsets.sort_unstable();
     assert_eq!(out, [0, 12]);
-    assert_eq!(offsets, [0, 100, 1000, 1100]);
+    // With the first probe in flight the second file begins exact
+    // work. Once the probe hits its remaining pages can use a map.
+    assert!(offsets.starts_with(&[0, 100, 1000]));
+    assert_eq!(offsets.last(), Some(&1100));
 }
 
 #[test]
@@ -208,33 +214,19 @@ fn a_descending_visit_can_save_the_physically_earlier_pages() {
         &mut ExecutionCtx::new(session.clone()),
     )
     .unwrap();
-    let bound = dynamic(
-        CompareOperator::Gte,
-        || None,
-        keys.dtype().clone(),
-        true,
-        vortex_expr::col("b"),
-    );
     let keys = keys.with_evidence(Evidence::zones(Cell::ready(map)));
     let plan = table(vec![pages(0), Arc::new(keys)]);
     let query = Query {
         rows: None,
         filter: Some(small_keys().bind(plan.dtype()).unwrap()),
         ordered: false,
-        wanted: Wanted::Candidates(vec![
-            Advice::new(bound.bind(plan.dtype()).unwrap()).unwrap(),
-        ]),
+        wanted: top(plan.dtype(), "b", true, 1),
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
     };
     let config = Config {
         workers: 4,
         reads: 4,
         link: LinkEstimate::OBJECT_STORE,
-        top_k: Some(scan::TopK {
-            field: FieldOrdinal(1),
-            descending: true,
-            fetch: 1,
-        }),
         ..Config::new(session)
     };
     let first = first_wave(scan::Scan::open(plan, query, config).unwrap());
@@ -297,21 +289,24 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
     let root = scan.root.load_full().unwrap();
     let d = root.as_ref().as_ref().unwrap();
     // One byte of service per trip. Both inputs can hide a wait
-    // now, but only the unissued remainder can cover a dependent wave.
+    // now. Pulling transfers bytes to flight without draining them.
     let link = scandal_next_core::Estimate {
         latency_ns: 1,
         bytes_per_s: 1_000_000_000,
     };
     let mut outstanding = d.outstanding();
     assert_eq!(outstanding, 2);
-    assert_eq!(d.after_wave(link), 1);
+    assert_eq!(Scheduler::after_wave(d.outstanding(), link), 1);
     while let Some(read) = scan.next_read(now()) {
         assert_eq!(
             d.outstanding(),
             outstanding,
             "pulling does not drain the link"
         );
-        assert_eq!(d.after_wave(link), 0);
+        assert_eq!(
+            Scheduler::after_wave(d.outstanding(), link),
+            outstanding.saturating_sub(1)
+        );
         read.land(now(), Ok(vec![0].into()));
         outstanding -= 1;
         assert_eq!(d.outstanding(), outstanding);

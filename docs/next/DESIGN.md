@@ -26,7 +26,7 @@ Ranking joins decisions in address order for a prefix. Once the rank is met the 
 
 1. Create at most `Config.workers` live worker handles. Latch notifications before stepping or asking for reads. Each handle uses one seat. A worker calls `step(now)` for one turn and receives output, continued work, idle or done.
 2. When a read can start, call `Scan::next_read(now)`. This is where Scandal drops obsolete requests, joins adjacent spans of one revision, **charges memory for the physical read** and counts it in flight. Pending requests have no read buffer charge. `Config.reads` bounds concurrency. The link estimate and queued work determine how much of it to use.
-3. Complete the token once with bytes or an error. Dropping the token returns still wanted ranges and releases its charge. The allocation keeps its charge while any slice survives, including a slice handed to the host.
+3. Complete the token once with bytes or an error. Dropping the token returns still wanted ranges and releases its charge. Read slices retain their charge. Decoded output is charged through handoff. Host arrays may outlive that charge, so memory limits are soft.
 4. `more_reads()` estimates the number of calls worth scheduling. `ReaderQueue::fill` accounts for queued calls. Each scheduled reader asks for a read when it starts. A dropped call returns its place. Only a pull returning None arms the reader wait. Recheck after a step or landing.
 5. An idle worker waits for a latched wake. A host can supply a common notification or ring one seat. Callbacks must not reenter the scan. Cancellation, failure and completion are shared. An unwinding host entry closes a live scan and resumes unwinding. Dropping the scan cancels unfinished work. A late reader can finish safely.
 

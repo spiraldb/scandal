@@ -73,7 +73,9 @@ fn write(rng: &mut Rng) -> (Bytes, RecordBatch) {
 fn random_ipc() {
     let session = scandal::session::new_scan_session();
     let mut total = readers::Totals::default();
-    for seed in 0..100 {
+    let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
+    let count = std::env::var("SCANDAL_CASE_COUNT").map_or(100, |s| s.parse().unwrap());
+    for seed in first..first + count {
         let mut rng = Rng(seed);
         let (file, batch) = write(&mut rng);
         let filter = match rng.below(4) {

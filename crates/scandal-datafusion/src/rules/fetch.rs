@@ -19,11 +19,18 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use crate::ScandalExec;
 
 #[derive(Debug)]
-pub(super) struct RestoreFetch;
+pub struct RestoreFetch(fn(&dyn ExecutionPlan) -> bool);
+
+pub(super) const DEFAULT: RestoreFetch = RestoreFetch(|_| false);
 
 type Plan = Arc<dyn ExecutionPlan>;
 
 impl RestoreFetch {
+    /// Protect fused fetches above either Scandal scan.
+    pub const fn with_scan(scan: fn(&dyn ExecutionPlan) -> bool) -> Self {
+        Self(scan)
+    }
+
     // These DF56 operators forward incoming filters even with fetch set. SortExec already
     // blocks incoming filters and must retain its fetch to generate its own Top-K filter.
     #[expect(deprecated, reason = "DF56 still supports plans with this operator")]
@@ -53,6 +60,7 @@ impl RestoreFetch {
 
     // Return scan presence with each rewritten subtree so nested fetches cost one walk.
     fn rewrite(
+        &self,
         plan: Plan,
         guarded: bool,
         budget: Option<usize>,
@@ -66,10 +74,10 @@ impl RestoreFetch {
             return Ok((Transformed::yes(Arc::new(limited)), true));
         }
         let child_budget = Self::child_budget(plan.as_ref(), budget);
-        let mut has_scan = plan.is::<ScandalExec>();
+        let mut has_scan = plan.is::<ScandalExec>() || self.0(plan.as_ref());
         let guards_child = concrete.is::<LocalLimitExec>();
         let rewritten = plan.map_children(|child| {
-            let (child, found) = Self::rewrite(child, guards_child, child_budget)?;
+            let (child, found) = self.rewrite(child, guards_child, child_budget)?;
             has_scan |= found;
             Ok(child)
         })?;
@@ -91,7 +99,7 @@ impl RestoreFetch {
 
 impl PhysicalOptimizerRule for RestoreFetch {
     fn optimize(&self, plan: Plan, _config: &ConfigOptions) -> Result<Plan> {
-        let (rewritten, _) = Self::rewrite(plan, false, None)?;
+        let (rewritten, _) = self.rewrite(plan, false, None)?;
         Ok(rewritten.data)
     }
 
@@ -124,7 +132,7 @@ mod tests {
     use datafusion::prelude::{SessionConfig, SessionContext};
     use object_store::memory::InMemory;
 
-    use super::{Plan, RestoreFetch};
+    use super::{DEFAULT as RestoreFetch, Plan};
     use crate::{
         ScandalExec, ScandalTableConfig, ScandalTableProvider, register_scandal_new_rules,
         register_scandal_rules,

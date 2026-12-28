@@ -1,6 +1,7 @@
 //! What a scan promises of a test that can fail.
 use super::scheduler::tests::{Ask, ints, table};
 use super::*;
+use crate::condition::{InclusiveUpper, Zone};
 use crate::plan::{Cell, Plan};
 use crate::scan::Wanted;
 use scandal::plan::{AggRequest, Emit};
@@ -171,4 +172,52 @@ fn a_branch_that_is_not_taken_cannot_fail_the_output() {
             ""
         );
     }
+}
+
+#[test]
+fn topn_must_test_even_a_losing_file_for_errors() {
+    let files = vec![
+        table(vec![ints([1], &[1], 0), ints([1], &[1], 100)]),
+        table(vec![ints([2], &[1], 200), ints([0], &[1], 300)]),
+    ];
+    let root = files[0].dtype().clone();
+    let zones = [1i64, 2].map(|v| Zone {
+        min: Some(v.into()),
+        upper: Some(InclusiveUpper(v.into())),
+        null_count: Some(0),
+        ..Default::default()
+    });
+    let catalog = ZoneTable::from_zones(
+        col("a").bind(&root).unwrap().dtype().clone(),
+        vec![1, 2].into(),
+        &zones,
+        &mut vortex_array::ExecutionCtx::new(scandal::session::new_scan_session()),
+    )
+    .unwrap();
+    let plan = Arc::new(Plan::concat(root.clone(), files).unwrap())
+        .with_catalog(move |i| (i == 0).then(|| Cell::ready(catalog.clone())))
+        .unwrap();
+    let wanted = |limit| {
+        Wanted::TopN(crate::scan::TopN {
+            keys: vec![crate::scan::OrderKey {
+                expr: col("a").bind(&root).unwrap(),
+                descending: false,
+                nulls_first: false,
+            }],
+            limit,
+            offset: 0,
+            complete: true,
+            float_order: crate::plan::FloatOrder::TotalOrder,
+        })
+    };
+    let ask = |limit| Ask {
+        workers: 1,
+        plan: plan.clone(),
+        filter: Some(ratio()),
+        rows: None,
+        wanted: wanted(limit),
+        emit: None,
+    };
+    assert!(ask(1).positions().is_err());
+    assert_eq!(ask(0).positions(), Ok(vec![]));
 }

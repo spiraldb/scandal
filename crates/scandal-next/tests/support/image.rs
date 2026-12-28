@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use scandal::plan::{AggRequest, Emit};
 use scandal_next::plan::Plan;
-use scandal_next::scan::{Batch, Config, LinkEstimate, Progress, Query, Scan, TopK, Wanted};
+use scandal_next::scan::{Batch, Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next::seam::Object;
 use vortex_array::ExecutionCtx;
 use vortex_array::arrays::StructArray;
@@ -23,7 +23,6 @@ pub struct Setup<'a> {
     pub workers: usize,
     /// No limit if zero.
     pub batch: usize,
-    pub top_k: Option<TopK>,
     pub link: Option<LinkEstimate>,
     /// Which of so many reads lands next. Without it each lands before the next step.
     pub pick: Option<&'a mut dyn FnMut(usize) -> usize>,
@@ -57,11 +56,10 @@ pub fn scan(
     if setup.batch > 0 {
         config.batch_rows = setup.batch
     }
-    config.top_k = setup.top_k;
     if let Some(link) = setup.link {
         config.link = link
     }
-    config.objects = std::mem::take(&mut setup.sources);
+    config.objects = std::mem::take(&mut setup.sources).into();
     let workers = config.workers;
     let scan = Scan::open(plan, query, config)?;
     let mut workers: Vec<_> = (0..workers).map(|_| scan.worker()).collect();
@@ -117,7 +115,7 @@ pub fn reduce(
     plan: Arc<Plan>,
     session: &VortexSession,
     files: &[impl AsRef<[u8]>],
-    name: impl Fn(usize) -> Vec<u8>,
+    object: impl Fn(usize) -> Object,
     requests: Vec<AggRequest>,
     filter: Option<Expression>,
 ) -> (Vec<Scalar>, Vec<usize>) {
@@ -133,12 +131,7 @@ pub fn reduce(
         ordered: true,
         wanted: Wanted::All,
     };
-    let sources: Vec<_> = (0..files.len())
-        .map(|i| Object {
-            name: name(i),
-            revision: vec![],
-        })
-        .collect();
+    let sources: Vec<_> = (0..files.len()).map(object).collect();
     let mut reads = vec![0; files.len()];
     let setup = Setup {
         sources: sources.clone(),

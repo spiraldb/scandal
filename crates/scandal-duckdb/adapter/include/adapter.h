@@ -63,6 +63,18 @@ bool duckdb_table_function_pushdown_grouped_aggregates(void *bind,
 
 extern bool duckdb_table_function_pushdown_expression(duckdb_vx_expr expr);
 
+extern bool duckdb_vx_next_rows(const void *bind);
+
+extern
+bool duckdb_vx_topn_key(void *bind,
+                        size_t index,
+                        bool descending,
+                        bool nulls_first,
+                        uint64_t limit,
+                        uint64_t offset,
+                        size_t ordinal,
+                        size_t count);
+
 extern
 void duckdb_vx_set_zone_order(void *bind,
                               const char *column,

@@ -10,7 +10,7 @@ use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
 use scandal::plan::FieldOrdinal;
 pub use scandal_iceberg::metadata;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
-use scandal_next::plan::{Cell, Directory, Evidence, Object, Plan};
+use scandal_next::plan::{Cell, Directory, Evidence, Object, Plan, Span};
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
@@ -30,7 +30,7 @@ pub fn plan(
         let number = object(path)?;
         let named = Object {
             name: path.as_bytes().to_vec(),
-            revision: vec![],
+            revision: b"iceberg-immutable".to_vec(),
         };
         let same = *listed
             .borrow_mut()
@@ -84,7 +84,7 @@ pub fn plan(
                 || data.null_counts.contains_key(&id)
                 || data.nan_counts.contains_key(&id);
         }
-        let deletes = deletes::for_file(data, positions, &object)?;
+        let deletes = deletes::for_file(data, positions, &object, session)?;
         files.push((
             object(&data.path)?,
             data.file_size,
@@ -103,22 +103,23 @@ pub fn plan(
     let mapping = snapshot.snapshot.name_mapping;
     let footer_session = session.clone();
     let plan_session = session.clone();
-    let mut directory = Directory::lazy(table.table_dtype().clone(), count, move |i| {
+    let table_dtype = table.table_dtype().clone();
+    let mut directory = Directory::lazy(table_dtype.clone(), count, move |i| {
         let (object, size, rows, evolution, deletes) = files[i].clone();
         let mapping = mapping.clone();
         let bind_session = plan_session.clone();
-        scandal_next_parquet::open_with(object, size, &footer_session, move |file| {
+        let footer = scandal_next_parquet::open_with(object, size, &footer_session, move |file| {
             vortex_ensure!(
                 file.row_ends().last().copied().unwrap_or(0) == rows,
                 "manifest and footer disagree on row count"
             );
-            file::bind(
-                file,
-                &evolution,
-                mapping.as_deref(),
-                deletes.clone(),
-                &bind_session,
-            )
+            file::bind(file, &evolution, mapping.as_deref(), &bind_session)
+        });
+        let schema = table_dtype.clone();
+        Cell::read(Vec::<Span>::new(), move |_| {
+            let unopened = Plan::unopened(rows, schema.clone(), footer.clone());
+            let plan = Plan::deletes_over_exact(Arc::new(unopened), Arc::clone(&deletes))?;
+            Ok(scandal_next::plan::Step::Ready(Arc::new(plan), 0))
         })
     });
     for cell in shared {

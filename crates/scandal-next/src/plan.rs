@@ -84,11 +84,17 @@ impl Cell<ZoneTable> {
 }
 
 enum CellInner<T> {
+    Derived(
+        Arc<[OnceLock<Arc<T>>]>,
+        usize,
+        Box<dyn Fn() -> VortexResult<T> + Send + Sync>,
+    ),
     Ready(Arc<T>),
     Read {
         inputs: Vec<Need>,
         parse: Parse<T>,
         share: bool,
+        key: Option<Box<(u32, crate::values::Recipe)>>,
     },
 }
 
@@ -160,10 +166,47 @@ impl<T: Send + Sync + 'static> Cell<T> {
             inputs,
             parse: Box::new(parse),
             share: false,
+            key: None,
         }))
     }
-    /// Request cells discovered in a shared index. Keep each requested result
-    /// in the index's scope, so other users of the same index can reuse it.
+    /// Identify a deterministic conversion of one pinned file. The marker C
+    /// and part must distinguish all options that affect the answer. Apply
+    /// before cloning the recipe. A ready value needs no key.
+    pub fn keyed<C: 'static>(mut self, object: u32, len: u64, part: usize) -> Self {
+        if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing")
+        {
+            *key = Some(Box::new((
+                object,
+                crate::values::Recipe::file::<C, T>(len, part),
+            )));
+        }
+        self
+    }
+
+    /// A physical subrange of a pinned file, interpreted by C. Use
+    /// part to distinguish different interpretations of the same bytes.
+    pub fn keyed_range<C: 'static>(mut self, span: Span, part: usize) -> Self {
+        if let CellInner::Read { key, .. } = Arc::get_mut(&mut self.0).expect("key before sharing")
+        {
+            let mut recipe = crate::values::Recipe::file::<C, T>(span.len.into(), part);
+            recipe.offset = span.offset;
+            *key = Some(Box::new((span.object, recipe)));
+        }
+        self
+    }
+
+    /// Lazily convert statistics into the parsed file's own slot. The
+    /// closure belongs to the bind, only its physical answer survives.
+    pub fn derived(
+        slots: Arc<[OnceLock<Arc<T>>]>,
+        field: usize,
+        make: impl Fn() -> VortexResult<T> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(CellInner::Derived(slots, field, Box::new(make))))
+    }
+
+    /// Request cells discovered in an index, with access to the file's
+    /// retained bytes. Results have the same lifetime as any other cell.
     pub fn indexed<I: Send + Sync + 'static, P: Send + Sync + 'static>(
         index: Cell<I>,
         file: Cell<Arc<Plan>>,
@@ -189,6 +232,7 @@ impl<T: Send + Sync + 'static> Cell<T> {
     /// Borrow a value supplied at construction without resolving anything.
     pub fn resident(&self) -> Option<&T> {
         match &*self.0 {
+            CellInner::Derived(slots, field, _) => slots[*field].get().map(AsRef::as_ref),
             CellInner::Ready(value) => Some(value),
             CellInner::Read { .. } => None,
         }
@@ -208,6 +252,7 @@ mod sealed {
 
 /// The engine's view of a cell. There are no others than [`Cell`].
 pub trait AnyCell: sealed::Sealed + Send + Sync {
+    fn recipe(&self) -> Option<(u32, crate::values::Recipe)>;
     fn indexed(&self) -> bool;
     fn inputs(&self) -> &[Need];
     fn ready(&self) -> Option<Value>;
@@ -222,17 +267,24 @@ pub trait AnyCell: sealed::Sealed + Send + Sync {
 }
 
 impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
+    fn recipe(&self) -> Option<(u32, crate::values::Recipe)> {
+        match self {
+            Self::Read { key, .. } => key.as_deref().copied(),
+            _ => None,
+        }
+    }
     fn indexed(&self) -> bool {
         matches!(self, Self::Read { share: true, .. })
     }
     fn inputs(&self) -> &[Need] {
         match self {
-            Self::Ready(_) => &[],
+            Self::Ready(_) | Self::Derived(..) => &[],
             Self::Read { inputs, .. } => inputs,
         }
     }
     fn ready(&self) -> Option<Value> {
         match self {
+            Self::Derived(slots, field, _) => slots[*field].get().map(|v| v.clone() as _),
             Self::Ready(value) => Some(Arc::clone(value) as _),
             Self::Read { .. } => None,
         }
@@ -243,6 +295,10 @@ impl<T: Send + Sync + 'static> AnyCell for CellInner<T> {
         session: Option<&VortexSession>,
     ) -> VortexResult<Step<Value>> {
         Ok(match self {
+            Self::Derived(slots, field, make) => {
+                let value = Arc::new(make()?);
+                Step::Ready(slots[*field].get_or_init(|| value).clone() as _, 0)
+            }
             Self::Ready(value) => Step::Ready(Arc::clone(value) as _, 0),
             Self::Read { parse, .. } => match parse(inputs, session)? {
                 Step::More(needs) => Step::More(needs),
@@ -391,7 +447,15 @@ pub trait ErasedCodec: Any + Send + Sync {
     /// the result until the last batch that needs it is done.
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>>;
     /// Selected rows of consecutive leaves as one array.
-    fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+    fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.decode_projected(run, false, ctx)
+    }
+    fn decode_projected(
+        &self,
+        run: &[Piece],
+        lengths: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef>;
 }
 
 pub struct Piece<T = Opened> {
@@ -443,9 +507,15 @@ pub trait Codec: Send + Sync + 'static {
 pub type Bound<'a, R> = <R as Requests>::Bound<'a>;
 pub type Opening<C> = Step<<C as Codec>::Opened, <<C as Codec>::Inputs as Requests>::More>;
 
-pub struct Run<'a, T>(&'a [Piece], PhantomData<T>);
+pub struct Run<'a, T>(&'a [Piece], PhantomData<T>, bool);
 
 impl<'a, T: 'static> Run<'a, T> {
+    /// The projection asks for byte lengths. An encoding may retain its
+    /// original bytes to answer that expression, but must still support all reads.
+    pub fn reads_byte_length(&self) -> bool {
+        self.2
+    }
+
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Piece<&'a T>> {
         self.0.iter().map(|piece| Piece {
             opened: piece.opened.downcast_ref().expect("opened by this codec"),
@@ -475,8 +545,13 @@ impl<C: Codec> ErasedCodec for C {
             },
         )
     }
-    fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let array = self.decode(Run(run, PhantomData), ctx)?;
+    fn decode_projected(
+        &self,
+        run: &[Piece],
+        lengths: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let array = self.decode(Run(run, PhantomData, lengths), ctx)?;
         let expected = self.dtype();
         vortex_ensure!(
             array.dtype() == &expected,
@@ -542,8 +617,13 @@ impl ErasedCodec for Whole {
     fn open_erased(&self, _: u32, _: u32, inputs: &Inputs) -> VortexResult<Step<Opened>> {
         self.array.erase().parse(inputs)
     }
-    fn decode_erased(&self, run: &[Piece], _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        let run = Run(run, PhantomData::<ArrayRef>);
+    fn decode_projected(
+        &self,
+        run: &[Piece],
+        lengths: bool,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let run = Run(run, PhantomData::<ArrayRef>, lengths);
         let mut pieces = run.iter();
         let select = |piece: Piece<&ArrayRef>| {
             let array = piece
@@ -899,26 +979,6 @@ impl ColumnPlan {
     pub fn packed(rows: u64, dtype: DType, contents: Cell<Arc<Self>>) -> Self {
         Self::new(rows, dtype, Shape::Packed(contents))
     }
-
-    /// Direct bytes declared for this block before optional refinement.
-    /// Excludes shared inputs such as dictionary values.
-    pub(crate) fn coarse_bytes(&self) -> Option<usize> {
-        let bytes = |inputs: &[Need]| {
-            inputs
-                .iter()
-                .map(|n| match n {
-                    Need::Bytes(span) => span.len as usize,
-                    Need::Value(_) => 0,
-                })
-                .sum()
-        };
-        match self.shape() {
-            Shape::Packed(cell) => Some(bytes(cell.erase().inputs())),
-            Shape::Dict { codes, .. } => codes.coarse_bytes(),
-            Shape::Leaf(leaf) => Some(bytes(leaf.inputs())),
-            _ => None,
-        }
-    }
 }
 
 impl Plan {
@@ -949,7 +1009,8 @@ impl Plan {
 
     /// Reuse whole-table zones converted by a host optimizer. The lookup
     /// must return only already published cells for this snapshot.
-    pub fn with_catalog(
+    #[cfg(test)]
+    pub(crate) fn with_catalog(
         self: Arc<Self>,
         lookup: impl Fn(usize) -> Option<Cell<ZoneTable>> + Send + Sync + 'static,
     ) -> VortexResult<Arc<Self>> {
@@ -1132,22 +1193,71 @@ impl<const R: bool> fmt::Debug for Plan<R> {
 
 impl Plan {
     /// A planner may convert resident metadata but must never issue an optional read.
-    /// Return the source cell too, so a host can reuse the conversion for this snapshot.
     pub fn resident_zones(
         &self,
         field: FieldOrdinal,
         session: &VortexSession,
-    ) -> Option<(Cell<ZoneTable>, Arc<ZoneTable>)> {
+    ) -> Option<Arc<ZoneTable>> {
         self.evidence().iter().find_map(|offer| {
             let Evidence::Zones(get) = offer else {
                 return None;
             };
             let cell = get(&[field])?;
-            let table = crate::seam::load(&cell, session, |_| {
-                Err(vortex_err!("nonresident statistics"))
-            })
-            .ok()?;
-            table.covers(self.rows()).then_some((cell, table))
+            let table = crate::seam::Load::new(&cell, session, &[])
+                .run(
+                    |_| Err(vortex_err!("nonresident statistics")),
+                    || unreachable!(),
+                )
+                .ok()?;
+            table.covers(self.rows()).then_some(table)
+        })
+    }
+
+    /// Exact surviving row count certified by resident metadata, without opening leaves or files.
+    pub fn resident_rows(&self, session: &VortexSession) -> Option<u64> {
+        match &self.shape {
+            _ if self.is_dense() => Some(self.rows),
+            Shape::Concat {
+                children: Children::Resident(n),
+                ..
+            } => n
+                .iter()
+                .try_fold(0u64, |a, c| a.checked_add(c.resident_rows(session)?)),
+            Shape::Deletes { child, deleted }
+                if child.is_dense() || matches!(child.shape, Shape::Unopened(_)) =>
+            {
+                let mut ctx = ExecutionCtx::new(session.clone());
+                self.rows.checked_sub(deleted.resident_bool_sum(&mut ctx)?)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl ColumnPlan {
+    fn resident_bool_sum(&self, ctx: &mut ExecutionCtx) -> Option<u64> {
+        if self.rows == 0 {
+            return Some(0);
+        }
+        let mut found = None;
+        for offer in self.evidence() {
+            if let Evidence::Zones(get) = offer
+                && let Some(c) = get(&[])
+                && let Ok(t) = crate::seam::load(&c, ctx.session(), |_| Err(vortex_err!("")))
+                && let Some(n) = t.exact_bool_sum(self.rows, ctx)
+                && found.replace(n).is_some_and(|prev| prev != n)
+            {
+                return None;
+            }
+        }
+        found.or_else(|| match &self.shape {
+            Shape::Concat {
+                children: Children::Resident(n),
+                ..
+            } => n
+                .iter()
+                .try_fold(0u64, |a, c| a.checked_add(c.resident_bool_sum(ctx)?)),
+            _ => None,
         })
     }
 }

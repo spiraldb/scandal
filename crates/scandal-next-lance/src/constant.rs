@@ -274,7 +274,10 @@ pub(crate) fn nested(
         let rep = r.map(|b| read(&rep, b, nr)).transpose()?;
         let mut def = d.map(|b| read(&def, b, nd)).transpose()?;
         if value.is_none() && def.is_none() {
-            def = Some(vec![1; usize::try_from(rows)?]);
+            // Without an explicit definition stream the constant is null
+            // at the outermost nullable item, once per repetition.
+            let count = rep.as_ref().map_or(usize::try_from(rows)?, Vec::len);
+            def = Some(vec![visible; count]);
         }
         let items = def.as_ref().map_or_else(
             || rep.as_ref().map_or(rows, |v| v.len() as u64),

@@ -17,6 +17,8 @@ use object_store::{
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Semaphore;
 
+use scandal_next::values::Store;
+
 use super::*;
 
 /// An object store that answers when the test lets it.
@@ -27,6 +29,7 @@ struct Gate {
     live: AtomicUsize,
     most: AtomicUsize,
     asked: AtomicUsize,
+    heads: AtomicUsize,
     fails: AtomicBool,
 }
 
@@ -68,6 +71,7 @@ impl ObjectStore for Gate {
     }
     async fn get_opts(&self, at: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         if options.head {
+            self.heads.fetch_add(1, SeqCst);
             return self.inner.get_opts(at, options).await;
         }
         self.asked.fetch_add(1, SeqCst);
@@ -144,6 +148,7 @@ async fn gated_projection(
         live: AtomicUsize::new(0),
         most: AtomicUsize::new(0),
         asked: AtomicUsize::new(0),
+        heads: AtomicUsize::new(0),
         fails: AtomicBool::new(false),
     });
     gate.put(&"t.parquet".into(), bytes.into()).await.unwrap();
@@ -331,6 +336,30 @@ fn a_store_that_has_another_version_of_the_file_fails_the_scan() {
                 .is_err()
         );
     });
+}
+
+#[tokio::test]
+async fn discovery_reads_the_suffix_or_validates_a_shared_footer() {
+    let (gate, ctx, _) = gated(1, 1).await;
+    gate.free();
+    let store = Store::new(usize::MAX);
+    let state = ctx.state();
+    let bind = || NextTable::open_in_with_store(&state, ["gate://disk/t.parquet"], store.clone());
+    let cold = bind().await.unwrap();
+    assert_eq!(gate.heads.load(SeqCst), 0);
+    assert_eq!(gate.asked.load(SeqCst), 1);
+
+    let warm = bind().await.unwrap();
+    assert_eq!(gate.heads.load(SeqCst), 1);
+    assert_eq!(gate.asked.load(SeqCst), 1);
+    assert_eq!(cold.files().bytes_total(), warm.files().bytes_total());
+
+    // A different revision cannot use the previously parsed metadata.
+    gate.put(&"t.parquet".into(), "invalid".into())
+        .await
+        .unwrap();
+    assert!(bind().await.is_err());
+    assert_eq!(gate.asked.load(SeqCst), 2);
 }
 
 #[tokio::test]

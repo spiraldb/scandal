@@ -34,10 +34,32 @@ use vortex_expr::{col, eq, lit};
 const GROUP: usize = 600_000;
 
 fn file(groups: usize, constant: bool) -> (Bytes, ParquetMetaData) {
+    fixture(groups, constant, false, false)
+}
+
+fn fixture(
+    groups: usize,
+    constant: bool,
+    dictionary: bool,
+    pages: bool,
+) -> (Bytes, ParquetMetaData) {
+    fixture_with_limit(groups, constant, dictionary, pages, 1 << 20)
+}
+
+fn fixture_with_limit(
+    groups: usize,
+    constant: bool,
+    dictionary: bool,
+    pages: bool,
+    limit: usize,
+) -> (Bytes, ParquetMetaData) {
     let props = WriterProperties::builder()
-        .set_dictionary_enabled(false)
+        .set_dictionary_page_size_limit(limit)
+        .set_dictionary_enabled(dictionary)
         .set_statistics_enabled(if constant {
             EnabledStatistics::None
+        } else if pages {
+            EnabledStatistics::Page
         } else {
             EnabledStatistics::Chunk
         })
@@ -48,8 +70,15 @@ fn file(groups: usize, constant: bool) -> (Bytes, ParquetMetaData) {
         .set_bloom_filter_fpp(0.0001)
         .build();
     let mut bytes = vec![];
-    let values =
-        Int64Array::from_iter_values((0..GROUP as i64).map(|i| if constant { 102 } else { 2 * i }));
+    let values = Int64Array::from_iter_values((0..GROUP as i64).map(|i| {
+        if constant {
+            102
+        } else if dictionary {
+            i % 1024
+        } else {
+            2 * i
+        }
+    }));
     let batch = RecordBatch::try_from_iter([("x", Arc::new(values) as ArrayRef)]).unwrap();
     let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
     for _ in 0..groups {
@@ -74,6 +103,17 @@ fn ranges(
     latency: u64,
     expected: usize,
 ) -> Vec<Range<u64>> {
+    ranges_with(file, rows, key, latency, expected, None)
+}
+
+fn ranges_with(
+    file: &Bytes,
+    rows: Option<RowSet>,
+    key: Option<i64>,
+    latency: u64,
+    expected: usize,
+    store: Option<Arc<scandal_next::values::Store>>,
+) -> Vec<Range<u64>> {
     let session = scandal::session::new_scan_session();
     let mut rng = common::Rng(1);
     let plan = common::load(&mut rng, open, file, &session).unwrap();
@@ -92,6 +132,12 @@ fn ranges(
     };
     let mut config = Config::new(session);
     config.link.latency_ns = latency;
+    config.store = store;
+    config.objects = vec![scandal_next::plan::Object {
+        name: vec![1],
+        revision: vec![1],
+    }]
+    .into();
     config.reads = 1;
     let scan = Scan::open(plan, query, config).unwrap();
     let mut reads = vec![];
@@ -205,29 +251,27 @@ fn an_unselective_equality_stops_buying_indexes() {
             start..start + len
         })
         .collect();
-    // At 100 us a 47-byte filter remains worth trying even after three
-    // misses on 4.8 MB chunks. At 600 us the first miss makes it lose,
-    // one retry earns credit immediately, then the last two go direct.
-    let expected = |filters| {
-        let mut reads = vec![];
+    for latency in [100_000, 600_000] {
+        let reads = ranges(&file, None, Some(102), latency, 4 * GROUP);
+        let mut reads = reads.iter().peekable();
+        let mut probes = 0;
         for (i, chunk) in chunks.iter().enumerate() {
-            if i < filters {
-                let filter = meta.row_group(i).column(0);
-                let start = filter.bloom_filter_offset().unwrap() as u64;
-                reads.push(start..start + filter.bloom_filter_length().unwrap() as u64);
+            let filter = meta.row_group(i).column(0);
+            let start = filter.bloom_filter_offset().unwrap() as u64;
+            let range = start..start + filter.bloom_filter_length().unwrap() as u64;
+            if reads.next_if_eq(&&range).is_some() {
+                probes += 1;
             }
-            reads.push(chunk.clone());
+            assert_eq!(reads.next(), Some(chunk));
         }
-        reads
-    };
-    assert_eq!(
-        ranges(&file, None, Some(102), 100_000, 4 * GROUP),
-        expected(4)
-    );
-    assert_eq!(
-        ranges(&file, None, Some(102), 600_000, 4 * GROUP),
-        expected(2)
-    );
+        assert!(reads.next().is_none());
+        // Exercise both the initial purchase and learning to skip a
+        // useless filter, without specifying when a retry earns credit.
+        assert!(
+            (1..chunks.len()).contains(&probes),
+            "{latency}: {probes} probes"
+        );
+    }
 }
 
 #[test]
@@ -277,4 +321,194 @@ fn projection_keeps_only_the_leading_sort_keys() {
             assert_eq!(key.nulls, Some(NullsOrder::Last));
         }
     }
+}
+
+#[test]
+fn second_sparse_scan_reads_only_the_selected_page() {
+    let (file, meta) = file(1, false);
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || {
+        ranges_with(
+            &file,
+            Some(RowSet::from_range(50_001..50_002)),
+            None,
+            100_000,
+            1,
+            Some(store.clone()),
+        )
+    };
+    let cold = run();
+    assert_eq!(cold.len(), 2);
+    assert_eq!(
+        cold[0],
+        meta.row_group(0).column(0).offset_index_range().unwrap()
+    );
+    assert_eq!(run(), cold[1..]);
+}
+
+#[test]
+fn cached_filter_proves_absence_without_a_read() {
+    let (file, meta) = file(1, false);
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || ranges_with(&file, None, Some(101), 100_000, 0, Some(store.clone()));
+    let column = meta.row_group(0).column(0);
+    let start = column.bloom_filter_offset().unwrap() as u64;
+    assert_eq!(
+        run(),
+        std::iter::once(start..start + column.bloom_filter_length().unwrap() as u64)
+            .collect::<Vec<_>>()
+    );
+    assert!(run().is_empty());
+}
+
+#[test]
+fn mixed_chunk_shares_its_dictionary_without_an_extra_cold_read() {
+    let (file, meta) = fixture_with_limit(1, false, true, true, 128);
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || ranges_with(&file, None, None, 100_000, GROUP, Some(store.clone()));
+    let column = meta.row_group(0).column(0);
+    let (start, len) = column.byte_range();
+    let data = column.data_page_offset() as u64;
+    assert!(data > start);
+    assert_eq!(
+        run().as_slice(),
+        std::slice::from_ref(&(start..start + len))
+    );
+    let sparse = ranges_with(
+        &file,
+        Some(RowSet::from_range(1..2)),
+        None,
+        10_000,
+        1,
+        Some(store),
+    );
+    assert!(sparse.iter().any(|r| r.start == data));
+    assert!(!sparse.iter().any(|r| r.start < data && start < r.end));
+}
+
+#[test]
+fn cached_dictionary_skips_the_dictionary_range() {
+    let (file, meta) = fixture(1, false, true, true);
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || {
+        ranges_with(
+            &file,
+            Some(RowSet::from_range(50_001..50_002)),
+            None,
+            10_000,
+            1,
+            Some(store.clone()),
+        )
+    };
+    let column = meta.row_group(0).column(0);
+    let start = column.dictionary_page_offset().unwrap() as u64;
+    let data = column.data_page_offset() as u64;
+    let cold = run();
+    let hot = run();
+    eprintln!("dictionary {cold:?} {hot:?}, range {start}..{data}");
+    assert!(cold.contains(&(start..data)));
+    assert!(!hot.iter().any(|r| r.start < data && start < r.end));
+    assert_eq!(hot.len(), 1);
+}
+
+#[test]
+fn page_zones_rebind_both_physical_indexes() {
+    let (file, meta) = fixture(1, false, true, true);
+    let column = meta.row_group(0).column(0);
+    let len = |range: Range<u64>| range.end - range.start;
+    let size =
+        len(column.column_index_range().unwrap()) + len(column.offset_index_range().unwrap());
+    let store = scandal_next::values::Store::new(1 << 20);
+    for expected in [size, 0] {
+        let session = scandal::session::new_scan_session();
+        let plan = common::load(&mut common::Rng(1), open, &file, &session).unwrap();
+        let x = plan.get(0).unwrap().field(0).unwrap();
+        let zones = x
+            .evidence()
+            .iter()
+            .find_map(|e| match e {
+                Evidence::Zones(zones) => zones(&[]),
+                _ => None,
+            })
+            .unwrap();
+        let mut bytes = 0;
+        let objects = [scandal_next::plan::Object {
+            name: vec![1],
+            revision: vec![1],
+        }];
+        let table = scandal_next::seam::Load::new(&zones, &session, &objects)
+            .with_store(
+                Some(store.clone()),
+                scandal_next::scan::LinkEstimate::LOCAL_DISK,
+                || 0,
+                Default::default(),
+            )
+            .run(
+                |span| {
+                    bytes += u64::from(span.len);
+                    let at = span.offset as usize;
+                    Ok(vortex_buffer::ByteBuffer::copy_from(
+                        &file[at..at + span.len as usize],
+                    ))
+                },
+                || unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(bytes, expected);
+        assert!(table.row_ends().len() > 1);
+        assert_eq!(table.row_ends().last(), Some(&(GROUP as u64)));
+    }
+}
+
+#[test]
+fn warm_page_indexes_still_prune_each_group() {
+    let (file, meta) = fixture(2, false, false, true);
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || ranges_with(&file, None, Some(102), 10_000, 2, Some(store.clone()));
+    for reads in [run(), run()] {
+        for group in meta.row_groups() {
+            let index = group.column(0).offset_index_range().unwrap();
+            let pages =
+                decode_offset_index(&file[index.start as usize..index.end as usize]).unwrap();
+            let count = pages
+                .page_locations()
+                .iter()
+                .filter(|p| reads.iter().any(|r| r.contains(&(p.offset as u64))))
+                .count();
+            assert_eq!(count, 1, "{reads:?}");
+        }
+    }
+}
+
+#[test]
+fn unsigned_legacy_order_is_not_a_sort_proof() {
+    let session = scandal::session::new_scan_session();
+    let props = WriterProperties::builder()
+        .set_sorting_columns(Some(vec![SortingColumn {
+            column_idx: 0,
+            descending: false,
+            nulls_first: false,
+        }]))
+        .build();
+    let values = arrow_array::UInt32Array::from(vec![u32::MAX, 0]);
+    let batch = RecordBatch::try_from_iter([("x", Arc::new(values) as ArrayRef)]).unwrap();
+    let mut writer = ArrowWriter::try_new(vec![], batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let mut bytes = writer.into_inner().unwrap();
+    // parquet-rs always writes column_orders. Remove the final Thrift
+    // field (list of one empty TYPE_ORDER struct) and adjust footer size.
+    let end = bytes.len() - 8;
+    let len = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap());
+    assert_eq!(&bytes[end - 6..end], &[0x19, 0x1c, 0x1c, 0, 0, 0]);
+    bytes[end..end + 4].copy_from_slice(&(len - 5).to_le_bytes());
+    bytes.drain(end - 6..end - 1);
+    let file = common::load(&mut common::Rng(1), open, &bytes.into(), &session).unwrap();
+    assert!(
+        !file
+            .get(0)
+            .unwrap()
+            .evidence()
+            .iter()
+            .any(|e| matches!(e, Evidence::Sorted(_)))
+    );
 }

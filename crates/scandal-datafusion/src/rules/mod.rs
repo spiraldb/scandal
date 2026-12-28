@@ -18,7 +18,7 @@
 //!   `ScanEmit::GroupBy`.
 
 pub mod aggregate;
-mod fetch;
+pub mod fetch;
 pub mod nested_projection;
 #[cfg(feature = "probe")]
 pub mod probe;
@@ -337,9 +337,9 @@ pub(crate) fn install(rules: &mut Vec<Rule>, additions: Vec<Rule>) {
             before_sort[i].get_or_insert(rule);
         } else if let Some(i) = AFTER_FILTER.iter().position(|&n| n == name) {
             after_filter[i].get_or_insert(rule);
-        } else if name != fetch::RestoreFetch.name() {
+        } else if name != fetch::DEFAULT.name() {
             if matches!(name, "FilterPushdown" | "FilterPushdown(Post)") {
-                rules.push(Arc::new(fetch::RestoreFetch));
+                rules.push(Arc::new(fetch::DEFAULT));
             }
             rules.push(rule);
         }
@@ -351,9 +351,9 @@ pub(crate) fn install(rules: &mut Vec<Rule>, additions: Vec<Rule>) {
         .iter()
         .position(|rule| matches!(rule.name(), "PushdownSort" | "FilterPushdown(Post)"))
         .unwrap_or(rules.len());
-    let guarded = before != 0 && rules[before - 1].name() == fetch::RestoreFetch.name();
+    let guarded = before != 0 && rules[before - 1].name() == fetch::DEFAULT.name();
     if !guarded {
-        rules.insert(before, Arc::new(fetch::RestoreFetch));
+        rules.insert(before, Arc::new(fetch::DEFAULT));
     }
     let position = before + usize::from(!guarded);
     rules.splice(position..position, before_sort.into_iter().flatten());

@@ -9,9 +9,7 @@ use datafusion::execution::memory_pool::MemoryLimit;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
-use scandal_next::scan::{
-    Batch, Config, LinkEstimate, Progress, QueuedReader, Read, ReaderQueue, Scan, Worker,
-};
+use scandal_next::scan::{Batch, Config, Progress, QueuedReader, Read, ReaderQueue, Scan, Worker};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -21,7 +19,7 @@ use vortex_session::VortexSession;
 
 use crate::files::{Files, LocalReader};
 use std::{sync::OnceLock, time::Instant};
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     static STARTED: OnceLock<Instant> = OnceLock::new();
     u64::try_from(STARTED.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
@@ -125,7 +123,9 @@ impl Host {
         let mut config = Config {
             notify,
             workers,
-            objects: files.0.objects.clone(),
+            store: Some(Arc::clone(&files.1)),
+            objects: scandal_next::scan::Sources::Pinned(Arc::clone(&files.0.pinned)),
+            clock: now,
             ..Config::new(session.clone())
         };
         // Metadata prefetch is a planning option. Neither transport
@@ -133,7 +133,7 @@ impl Host {
         config.reads = usize::MAX;
         let local = files.are_local();
         if !local {
-            config.link = LinkEstimate::OBJECT_STORE
+            config.link = files.2.estimate()
         }
         let pool = task.memory_pool();
         config.memory = memory_limit(pool.memory_limit());
@@ -190,8 +190,11 @@ impl Host {
         let Some(read) = self.scan.next_read(now()) else {
             return Ok(false);
         };
-        let result = read
-            .span_in(&self.files.0.objects)
+        let sent = now();
+        let result = self
+            .files
+            .0
+            .span(&read)
             .and_then(|span| self.files.try_local(span, &mut file, false));
         match result {
             Ok(None) => {
@@ -204,8 +207,8 @@ impl Host {
                     tasks.spawn_blocking_on(move || reader.run_local(file), &runtime);
                 }
             }
-            Ok(Some(bytes)) => read.complete(now(), Ok(bytes)),
-            Err(error) => read.complete(now(), Err(error)),
+            Ok(Some(bytes)) => read.complete_timed(sent, now, Ok(bytes)),
+            Err(error) => read.complete_timed(sent, now, Err(error)),
         }
         Ok(true)
     }
@@ -244,11 +247,12 @@ impl Host {
                 tasks.spawn_on(
                     async move {
                         if let Some(reader) = reader.start() {
-                            let bytes = match reader.work.span_in(&reader.files().0.objects) {
+                            let sent = now();
+                            let bytes = match reader.files().0.span(&reader.work) {
                                 Ok(span) => reader.files().read(span).await,
                                 Err(e) => Err(e),
                             };
-                            reader.complete(bytes);
+                            reader.complete(sent, bytes);
                         }
                     },
                     &runtime,
@@ -299,15 +303,18 @@ impl Reader<Read> {
         } = self;
         let host = &guard.host;
         loop {
-            let bytes = read
-                .span_in(&host.files.0.objects)
+            let sent = now();
+            let bytes = host
+                .files
+                .0
+                .span(&read)
                 .and_then(|span| host.files.read_local(span, &mut file));
             if bytes.is_ok()
                 && let Some(checked) = file.lend()
             {
                 host.readers.checked.offer(checked);
             }
-            read.complete(now(), bytes);
+            read.complete_timed(sent, now, bytes);
             if host.partitions.load(SeqCst) == 0 || host.failure.get().is_some() {
                 break;
             }
@@ -328,8 +335,8 @@ impl Reader<Read> {
         &self.guard.host.files
     }
 
-    fn complete(mut self, bytes: VortexResult<ByteBuffer>) {
-        self.work.complete(now(), bytes);
+    fn complete(mut self, sent: u64, bytes: VortexResult<ByteBuffer>) {
+        self.work.complete_timed(sent, now, bytes);
         let host = &self.guard.host;
         if let Err(error) = host.keep_reading() {
             host.abort(crate::to_df(error));

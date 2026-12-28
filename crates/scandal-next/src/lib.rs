@@ -12,6 +12,7 @@ pub mod files;
 #[cfg(feature = "gather")]
 pub mod gather;
 mod ledger;
+pub mod values;
 pub use scandal_next_core::link;
 #[cfg(feature = "counters")]
 pub mod counters;

@@ -4,7 +4,7 @@ mod image;
 use scandal::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Plan, Step};
-use scandal_next::scan::{Batch, Query, TopK, Wanted};
+use scandal_next::scan::{Batch, Query, Wanted};
 use std::sync::{Arc, LazyLock};
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
@@ -349,8 +349,33 @@ impl Random {
         let p = group(&["d", "s", "k"], vec![dict, s, key]);
         if deletes == 0 {
             p
-        } else {
+        } else if deletes == 1 {
             Arc::new(Plan::deleting(p, Cell::ready(RowSet::from_indices(gone).unwrap())).unwrap())
+        } else {
+            let deleted = gone.len() as u64;
+            let rows_n = n as u64;
+            let mut flags =
+                ColumnPlan::flags(rows_n, Cell::ready(RowSet::from_indices(gone).unwrap()));
+            if rows_n > 0 {
+                let z = Zone {
+                    min: Some((deleted == rows_n).into()),
+                    upper: Some(InclusiveUpper((deleted > 0).into())),
+                    min_exact: true,
+                    max_exact: true,
+                    null_count: Some(0),
+                    sum: Some(deleted.into()),
+                    ..Zone::default()
+                };
+                let t = ZoneTable::from_zones(
+                    DType::Bool(Nullability::NonNullable),
+                    [rows_n].into(),
+                    &[z],
+                    &mut ExecutionCtx::new(SESSION.clone()),
+                )
+                .unwrap();
+                flags = flags.with_evidence(Evidence::zones(Cell::ready(t)));
+            }
+            Arc::new(Plan::deletes(p, Arc::new(flags)).unwrap())
         }
     }
 }
@@ -409,22 +434,29 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
         8 if !top && mode != 2 => Some(div()),
         _ => Some(is_null(x())),
     };
+    let count_only = aggregate && !grouped && seed.is_multiple_of(4);
     let emit = if aggregate {
-        let requests = vec![
-            AggRequest::row_count(),
-            AggRequest::top_field(
-                schema,
-                FieldOrdinal(2),
-                if grouped && seed.is_multiple_of(2) {
-                    scandal::plan::NullableSum.bind(Default::default())
-                } else {
-                    Sum.bind(Default::default())
-                },
-            )
-            .unwrap(),
-            AggRequest::top_field(schema, FieldOrdinal(0), Min.bind(Default::default())).unwrap(),
-            AggRequest::top_field(schema, FieldOrdinal(0), Max.bind(Default::default())).unwrap(),
-        ];
+        let requests = if count_only {
+            vec![AggRequest::row_count()]
+        } else {
+            vec![
+                AggRequest::row_count(),
+                AggRequest::top_field(
+                    schema,
+                    FieldOrdinal(2),
+                    if grouped && seed.is_multiple_of(2) {
+                        scandal::plan::NullableSum.bind(Default::default())
+                    } else {
+                        Sum.bind(Default::default())
+                    },
+                )
+                .unwrap(),
+                AggRequest::top_field(schema, FieldOrdinal(0), Min.bind(Default::default()))
+                    .unwrap(),
+                AggRequest::top_field(schema, FieldOrdinal(0), Max.bind(Default::default()))
+                    .unwrap(),
+            ]
+        };
         if grouped {
             Emit::grouped_aggregate(vec![col("d").bind(schema).unwrap()], requests).unwrap()
         } else {
@@ -459,24 +491,23 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
     };
     let keep = rng.draw(5);
     let mask: Vec<_> = (0..rows.len()).map(|_| rng.draw(5) >= keep).collect();
-    let selected = RowSet::from_ranges(
-        (0..rows.len() as u64)
-            .filter(|&i| mask[i as usize])
-            .map(|i| i..i + 1),
-    );
+    let selected = if keep == 0 && seed.is_multiple_of(2) {
+        None
+    } else {
+        Some(RowSet::from_ranges(
+            (0..rows.len() as u64)
+                .filter(|&i| mask[i as usize])
+                .map(|i| i..i + 1),
+        ))
+    };
     let query = Query {
-        rows: Some(selected),
+        rows: selected,
         filter: filter.map(|e| e.bind(schema).unwrap()),
         emit,
         ordered: !top,
         wanted,
     };
     let batch = if rng.yes() { 1 + rng.draw(8) } else { 0 };
-    let top_k = top.then_some(TopK {
-        field: FieldOrdinal(2),
-        descending: false,
-        fetch: k as u64,
-    });
     let mut expect = vec![];
     let mut expected_groups = Groups::new();
     if aggregate && !grouped {
@@ -511,7 +542,11 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
         merge(
             &mut expected_groups,
             if grouped { r.d } else { None },
-            (1, r.k, r.d, r.d),
+            if count_only {
+                (1, 0, None, None)
+            } else {
+                (1, r.k, r.d, r.d)
+            },
         );
     }
     let eligible = expect.clone();
@@ -551,12 +586,16 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
                 merge(
                     &mut actual,
                     key,
-                    (
-                        field(n).unwrap(),
-                        field(n + 1).unwrap_or(0),
-                        field(n + 2),
-                        field(n + 3),
-                    ),
+                    if count_only {
+                        (field(n).unwrap(), 0, None, None)
+                    } else {
+                        (
+                            field(n).unwrap(),
+                            field(n + 1).unwrap_or(0),
+                            field(n + 2),
+                            field(n + 3),
+                        )
+                    },
                 );
             } else {
                 let id = ids[i] as usize;
@@ -579,7 +618,6 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
     let setup = image::Setup {
         sources: image::one(b"keys"),
         batch,
-        top_k,
         pick: Some(&mut pick),
         seen: Some(&mut seen),
         ..Default::default()

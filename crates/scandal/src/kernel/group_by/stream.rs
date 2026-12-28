@@ -1,9 +1,11 @@
 //! Decide how much grouping to do before allocating any slots. A sample
 //! chooses a representation only. Every emitted boundary is checked again.
 use super::*;
+use rustc_hash::FxHashMap;
 
 enum Shape {
     Runs,
+    RepeatedRuns,
     Singles,
     Indexed,
 }
@@ -24,15 +26,21 @@ fn shape<T: Copy + Ord>(values: &[T], states: usize) -> Shape {
         *point = values[row];
         equal += usize::from(row > 0 && values[row - 1] == *point);
     }
-    if equal * 2 >= len {
-        return Shape::Runs;
-    }
     let sample = &mut sample[..len];
     if equal > 0 && (sample.is_sorted() || sample.iter().rev().is_sorted()) {
         return Shape::Runs;
     }
+    let adjacent = sample.windows(2).filter(|p| p[0] == p[1]).count();
     sample.sort_unstable();
     let duplicates = sample.windows(2).filter(|p| p[0] == p[1]).count();
+    if equal * 2 >= len {
+        // Only a recurrence after a different key can save a run.
+        return if duplicates > adjacent {
+            Shape::RepeatedRuns
+        } else {
+            Shape::Runs
+        };
+    }
     // At low occupancy the number of matching pairs scales quadratically
     // with sample size. Extrapolate only to decide whether to index.
     let matches = (duplicates as f64 * (n as f64 / len as f64).powi(2)) as usize;
@@ -64,7 +72,35 @@ pub(super) fn integer(
             Shape::Singles => {
                 return singleton_groups(batch, vec![key.clone()], aggs, ctx).map(Some);
             }
-            Shape::Runs => {
+            Shape::RepeatedRuns if dict.is_none() && batch.len() <= u32::MAX as usize => {
+                // Probe once per change. Keep stable row IDs for the existing
+                // measure kernels instead of exporting each run to the host.
+                let groups = &mut scratch.groups;
+                groups.reset();
+                let track = aggs.iter().any(|a| !a.is_row_count());
+                if track {
+                    groups.rows.reserve(values.len());
+                }
+                let mut ids = FxHashMap::default();
+                let mut id = 0;
+                for (row, &v) in values.iter().enumerate() {
+                    if row == 0 || values[row - 1] != v {
+                        id = *ids.entry(v).or_insert_with(|| {
+                            let id = groups.first.len() as u32;
+                            groups.first.push(row as u32);
+                            groups.counts.push(0);
+                            id
+                        });
+                    }
+                    groups.counts[id as usize] += 1;
+                    if track {
+                        groups.rows.push(id);
+                    }
+                }
+                let out = groups.aggregate(batch, std::slice::from_ref(key), aggs, false, ctx)?;
+                return out.map(|out| adaptive::compact(out, 1, ctx)).transpose();
+            }
+            Shape::RepeatedRuns | Shape::Runs => {
                 let mut first = Vec::with_capacity(values.len() / 4);
                 first.push(0);
                 for (i, pair) in values.windows(2).enumerate() {

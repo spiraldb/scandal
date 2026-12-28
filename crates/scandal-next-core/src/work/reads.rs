@@ -17,6 +17,15 @@ pub struct Resume<T = ()> {
 }
 
 impl<T> Resume<T> {
+    /// Passive byte subscription with no continuation.
+    pub fn hint(from: u64) -> Self {
+        Self {
+            waiting: None,
+            from,
+            action: None,
+        }
+    }
+
     pub fn waiting(&self) -> Option<&(T, usize)> {
         self.action.as_ref()?;
         self.waiting.as_ref()
@@ -85,16 +94,9 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static, K: Kinds> Await<'_, T,
         }
         let Some(op) = op else {
             for input in inputs {
-                input.1.require(
-                    Resume {
-                        waiting: None,
-                        from,
-                        action: None,
-                    },
-                    makers,
-                    input,
-                    Resume::landed,
-                );
+                input
+                    .1
+                    .require(Resume::hint(from), makers, input, Resume::landed);
             }
             return;
         };

@@ -359,7 +359,7 @@ fn drain(
             plan,
             query,
             Config {
-                objects,
+                objects: objects.into(),
                 memory: 1 << 26,
 
                 ..Config::new(session.clone())
@@ -1065,7 +1065,10 @@ fn exact_prefixes_limits_and_deleted_extrema() -> VortexResult<()> {
             plan.clone(),
             &session,
             std::slice::from_ref(&file),
-            |i| i.to_le_bytes().to_vec(),
+            |i| Object {
+                name: i.to_le_bytes().to_vec(),
+                revision: vec![],
+            },
             requests.clone(),
             None,
         );

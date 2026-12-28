@@ -2,23 +2,13 @@
 //! across waits. Slots and the ready queue point back weakly.
 use super::*;
 use crate::decode::prepare::compact;
-use crate::decode::{
-    Arrived, Shared, backing,
-    scope::{Address, Args},
-};
-use crate::plan::{ColumnPlan, Piece};
-use crate::seam::Bytes;
+use crate::decode::{Arrived, Shared, scope::Args};
+use crate::plan::ColumnPlan;
 use scandal::kernel::RowSet;
-use scandal_next_core::work::Slot;
 use std::cell::Cell;
 use std::sync::atomic::AtomicUsize;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::FieldMask;
-
-type Input = Slot<VortexResult<Bytes>, User>;
-// Slot, waiter and entries in the scope, arguments and pending queue.
-pub(super) const PER_INPUT: usize =
-    size_of::<Input>() + size_of::<User>() + size_of::<[(Address, Weak<Input>); 3]>();
 
 #[derive(Clone, Copy)]
 pub(super) struct Hit {
@@ -47,7 +37,6 @@ struct Work {
     hits: Vec<Hit>,
     args: Args<User>,
     cells: Vec<Arc<Shared>>,
-    storage: Vec<Charge>,
 }
 
 fn live(user: &Weak<Batch>) -> bool {
@@ -116,7 +105,6 @@ impl Block {
         target: Target,
         hits: Vec<Hit>,
     ) {
-        let storage = vec![];
         let block = Arc::new(Self {
             owner: Arc::downgrade(g),
             left: 0.into(),
@@ -134,7 +122,6 @@ impl Block {
             hits,
             args: vec![],
             cells: vec![],
-            storage,
         });
         g.ready.push(Ready::Block(Arc::downgrade(&block)));
     }
@@ -210,11 +197,14 @@ impl Block {
             return Ok(());
         }
         let Some(inputs) = result? else { return Ok(()) };
+        // The wave already owns the weak references. Record only the
+        // batch indices interested in this particular block.
         let waiter = Arc::new((
             Arc::downgrade(&self),
+            work.users.clone(),
             work.hits
                 .chunk_by(|a, b| a.batch == b.batch)
-                .map(|same| work.users[same[0].batch as usize].clone())
+                .map(|same| same[0].batch)
                 .collect::<Box<[_]>>(),
         ));
         *self.work.lock() = Some(work);
@@ -226,7 +216,8 @@ impl Block {
                 .require(Arc::clone(&waiter), &mut makers, input, Self::landed);
         }
         // Cancellation may have crossed this worker turn.
-        for user in &waiter.1 {
+        for &i in &waiter.2 {
+            let user = &waiter.1[i as usize];
             if !live(user) {
                 self.withdraw(user.as_ptr());
             }
@@ -263,14 +254,8 @@ impl Work {
         bill: &Bill<'_>,
         short: &Cell<bool>,
     ) -> VortexResult<Option<Args<User>>> {
-        if self.storage.is_empty() {
-            self.storage.push(bill(
-                size_of::<Block>() + self.hits.capacity() * size_of::<Hit>(),
-            )?);
-        }
         // A fixed record can be a legal leaf. Resolve a sparse run by
         // address, without a linear search in its inputs for each record.
-        let _lookup = bill(self.args.len() * size_of::<(&Address, &Arc<Input>)>())?;
         let read = crate::reads::indexed(&self.args);
         let opened = |n| {
             g.expansion.fetch_max(n as u64, Relaxed);
@@ -278,15 +263,13 @@ impl Work {
         };
         let mut at = Arrived::new(&read, &g.ctx, &self.scope);
         at.storage = Some(&opened);
-        let result = self.decode(g, &at, bill, short);
+        let result = self.decode(g, &at, short);
         let missing = at.missing.take();
         self.cells.extend(at.cells.take());
         drop(at);
         drop(read);
         match result {
-            Ok(Some((array, selected))) => {
-                return self.scatter(g, array, &selected, bill).map(|()| None);
-            }
+            Ok(Some((array, selected))) => return self.scatter(g, array, &selected).map(|()| None),
             Err(e) => {
                 // Cancellation can cross the codec itself. Re-evaluate
                 // only the surviving lanes before attributing the error.
@@ -314,19 +297,6 @@ impl Work {
                 .all(|a| !matches!(a.source, crate::decode::scope::Source::Missing(_))),
             "unbound object in gather"
         );
-        let _registration = bill(missing.len() * size_of::<[(Address, Arc<Input>); 2]>())?;
-        // Record subscriptions grow with lanes even when a wave
-        // touches every page. Budget both slot and useful payload.
-        if matches!(&self.target, Target::Field(_, p, _) if p.refinement().is_some())
-            && missing.len() > 1
-        {
-            let bytes = missing.iter().map(|a| a.span.len as u64).sum::<u64>();
-            g.records
-                .fetch_add(bytes + (missing.len() * PER_INPUT) as u64, Relaxed);
-        } else {
-            g.inputs.fetch_add(missing.len() as u64, Relaxed);
-        }
-        self.storage.push(bill(missing.len() * PER_INPUT)?);
         let inputs = self.scope.keyed(missing).0;
         self.args.extend(inputs.iter().cloned());
         Ok(Some(inputs))
@@ -336,7 +306,6 @@ impl Work {
         &self,
         g: &Arc<Gather>,
         at: &Arrived<'_, User>,
-        bill: &Bill<'_>,
         short: &Cell<bool>,
     ) -> VortexResult<Option<(ArrayRef, RowSet)>> {
         let (column, mut plan, mut validity) = match self.target.clone() {
@@ -353,8 +322,8 @@ impl Work {
                     self.hits.iter().all(|h| h.lane < file.rows()),
                     "position outside opened file"
                 );
-                // Descendants retain the footer and its charge through their last turn.
-                let mut scope = Scope::below(&self.scope);
+                // Descendants retain the footer through their last turn.
+                let scope = Scope::below(&self.scope);
                 scope.keep(self.cells.clone());
                 scope.keep(at.cells.take());
                 Block::route(g, &self.users, &Arc::new(scope), file, self.hits.clone())?;
@@ -436,7 +405,6 @@ impl Work {
         if let Shape::Concat { row_ends, .. } = plan.shape()
             && row_ends.len() as u64 != plan.rows()
         {
-            let _split = bill(self.hits.len() * size_of::<Hit>())?;
             let mut parts = FxHashMap::<usize, Vec<Hit>>::default();
             for &hit in &self.hits {
                 let (i, lane) = locate(row_ends, hit.lane);
@@ -471,12 +439,6 @@ impl Work {
         }
 
         let selected = selected.map_or_else(selection, Ok)?;
-        let pieces = if matches!(plan.shape(), Shape::Concat { .. }) {
-            selected.len() as usize
-        } else {
-            1
-        };
-        let _pieces = bill(pieces * size_of::<(u64, Arc<ColumnPlan>, Piece, Address)>())?;
         let wanted = vec![FieldMask::All].into();
         let mut ctx = g.ctx.clone();
         let mut array = at.chunk(&plan, 0, &selected, &wanted, &mut ctx)?;
@@ -490,13 +452,7 @@ impl Work {
         Ok(array.map(|a| (a, selected)))
     }
 
-    fn scatter(
-        &mut self,
-        g: &Gather,
-        array: ArrayRef,
-        selected: &RowSet,
-        bill: &Bill<'_>,
-    ) -> VortexResult<()> {
+    fn scatter(&mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {
         let Target::Field(column, plan, _) = &self.target else {
             unreachable!()
         };
@@ -504,26 +460,11 @@ impl Work {
         // A sparse take can still reference the entire page.
         g.expansion.fetch_max(array.nbytes(), Relaxed);
         g.make_room(g.headroom());
-        let memory = &g.io.memory;
-        let Some((_, source)) =
-            backing::retain(memory.empty(), &array, &[], &self.args, |n| bill(n).ok())
-        else {
-            return Ok(());
-        };
         // Resolve dictionary references before keeping even one lane.
         // Normal string compaction can still slice a contiguous value
         // and keep its entire page alive through the last batch.
         let mut ctx = g.ctx.clone();
         let array = compact(array, &mut ctx)?;
-        let Some((_, backing)) =
-            backing::retain(memory.empty(), &array, &source, &self.args, |n| {
-                bill(n).ok()
-            })
-        else {
-            return Ok(());
-        };
-        drop(source);
-
         // A sparse result cannot answer a different selection. Retain
         // its paid inputs only when a later subscriber names this block.
         if let Some(start) = self.hits.iter().find_map(|h| {
@@ -550,11 +491,10 @@ impl Work {
         }
         self.args.clear();
         self.cells.clear();
-        self.storage.clear();
         g.packed.fetch_add(array.nbytes(), Relaxed);
-        let value = (array, Arc::new(backing));
+        let value = array;
         vortex_ensure!(
-            value.0.len() as u64 == selected.len(),
+            value.len() as u64 == selected.len(),
             "wrong gather result length"
         );
         // Keep the subscribers in announcement order. The selection

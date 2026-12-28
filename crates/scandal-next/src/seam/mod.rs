@@ -20,7 +20,7 @@ impl Kinds for ScanTypes {
 }
 
 #[derive(Clone)]
-pub struct Bytes(pub ByteBuffer);
+pub struct Bytes(pub ByteBuffer, pub f64);
 
 impl Bytes {
     /// The bytes as a recipe takes them. What a scheduler claims of their alignment ends here: whether
@@ -37,7 +37,7 @@ impl Buffer for Bytes {
     }
 
     fn slice(&self, range: Range<usize>) -> Self {
-        Self(self.0.slice_unaligned(range))
+        Self(self.0.slice_unaligned(range), self.1)
     }
 
     fn concat(parts: &[Self]) -> Self {
@@ -48,14 +48,14 @@ impl Buffer for Bytes {
         for part in parts {
             out.extend_from_slice(&part.0)
         }
-        Self(out.into())
+        Self(out.into(), parts.iter().map(|b| b.1).sum())
     }
 }
 
 #[cfg(test)]
 #[test]
 fn landed_slices_share_storage() {
-    let bytes = Bytes(ByteBuffer::from(vec![1, 2, 3, 4]));
+    let bytes = Bytes(ByteBuffer::from(vec![1, 2, 3, 4]), 0.);
     let cut = bytes.slice(1..3);
     assert_eq!(cut.0.as_ptr(), bytes.0[1..].as_ptr());
     assert_eq!(

@@ -2,12 +2,6 @@
 use super::*;
 use scandal::kernel::project::Evaluated;
 use vortex_array::{ArrayEq, EqMode, ExecutionCtx};
-use vortex_array::{
-    arrays::{ExtensionArray, PrimitiveArray, extension::ExtensionArrayExt},
-    dtype::NativePType,
-    match_each_native_ptype,
-};
-use vortex_mask::Mask;
 
 impl File {
     // Bound assembly by surviving rank. Use the last page end that
@@ -43,7 +37,7 @@ impl File {
         let waiting = d.scan.stock();
         let mut slots = d.workers.div_ceil(waiting + 1);
         match &d.program.query.projection.as_ref().unwrap().1 {
-            Output::Project(_) if d.program.fetch.is_none() => {
+            Output::Project(_) => {
                 if d.ordered || d.prefix {
                     slots = 1;
                 }
@@ -73,7 +67,7 @@ impl File {
         }
         // Without samples share the seats among waiting units. Afterwards
         // each handoff must also shorten the uncovered critical path.
-        let (rate, saved, _) = d.program.rates.load().filter(Goal::Groups, 0);
+        let (rate, saved, _) = d.program.rates.load().filter(Goal::Groups);
         let Some(ns) = rate else { return slots };
         let work = n as f64 * ns;
         let ready = waiting as f64 * d.cover().0 as f64 / d.workers as f64;
@@ -94,20 +88,14 @@ impl File {
         let (program, cols, begin) = (&d.program, &self.cols, now());
         let live = self.strip(index).state.lock().0.clone();
         let extent = &self.strip(index).decision.rows;
-        let filtered = live.len() < extent.end - extent.start
-            || program.query.rows.is_some()
-            || program.fetch.is_some();
+        // Compare the rows a copy would write with those it could release.
+        // Count the whole selection before cutting host batches: each batch
+        // can share the same backing. Explicit positions
+        // can retain pages extending beyond the decision interval.
+        let discarded = (extent.end - extent.start).saturating_sub(live.len());
+        let detach = live.len() < discarded || program.query.rows.is_some();
         let (input, out) = program.query.projection.as_ref().unwrap();
-        let rows = if let Some(first) = program.fetch {
-            // A heap can be empty or loose. Grow what it gets by what it
-            // had, a share for each seat. The rest waits for its answer.
-            let had = program.rates.load().rows(Goal::Emit(0));
-            self.best(
-                program,
-                &live,
-                first.max(had.div_ceil(d.workers as u64)).min(program.batch),
-            )?
-        } else if let Some(spans) = self.strip(index).spans.get() {
+        let rows = if let Some(spans) = self.strip(index).spans.get() {
             live.intersect(&RowSet::from_range(spans[i].clone()))
         } else if count == 1 {
             live
@@ -149,7 +137,9 @@ impl File {
             }
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();
-                let array = eval_grouped_partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
+                let array = d
+                    .grouping
+                    .partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
                 let elapsed = now().saturating_sub(started);
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);
@@ -197,7 +187,9 @@ impl File {
                     Evaluated::new(child, ctx)
                 };
                 let array = crate::recipes::apply_with(&batch, expr, &mut ctx, &mut values)?;
-                let array = if filtered {
+                // A slice shares its prepared page with the other batches.
+                // Charging the whole backing to each slice would copy it repeatedly.
+                let array = if detach && self.strip(index).spans.get().is_none() {
                     crate::decode::prepare::survivors(array, &mut ctx)?
                 } else {
                     array
@@ -250,73 +242,21 @@ impl File {
             rows.len(),
             saved,
             rows.len(),
+            rows.len(),
             now().saturating_sub(begin),
         ));
-        if program.fetch.is_some() {
-            let mut state = self.strip(index).state.lock();
-            state.0 = state.0.difference(&rows);
-            *self.strip(index).ahead.lock() = None;
-            seat.2.push((Goal::Emit(0), rows.len(), 0, rows.len(), 0));
-        }
         d.records.handoff(now().saturating_sub(begin));
         Ok(true)
     }
-    /// The rows with the best keys give a heap the tightest bound. The host owns the order, so
-    /// this one only chooses who goes first: rows it misjudges stay behind with the others.
-    fn best(&self, program: &Program, live: &RowSet, count: u64) -> VortexResult<RowSet> {
-        let (path, descending) = program.order.as_ref().unwrap();
-        let col = program.query.columns[..self.known.len()]
-            .iter()
-            .position(|c| c.path == *path);
-        if let Some(col) = col
-            && live.len() > count
-        {
-            let mut ctx = program.ctx.clone();
-            let mut keys = selected(&self.cols[col], &live.bounds().unwrap(), live)?;
-            if keys.dtype().is_extension() {
-                keys = keys
-                    .execute::<ExtensionArray>(&mut ctx)?
-                    .storage_array()
-                    .clone()
-            }
-            if keys.dtype().is_primitive() {
-                let keys = keys.execute::<PrimitiveArray>(&mut ctx)?;
-                let valid = keys.validity()?.execute_mask(keys.len(), &mut ctx)?;
-                let picked = match_each_native_ptype!(keys.ptype(), |T| {
-                    let keys = keys.as_slice::<T>();
-                    let mut at: Vec<_> = (0..keys.len()).filter(|&i| valid.value(i)).collect();
-                    if at.len() > count as usize {
-                        at.select_nth_unstable_by(count as usize - 1, |&a, &b| {
-                            let order = keys[a].total_compare(keys[b]);
-                            if *descending { order.reverse() } else { order }
-                        });
-                        at.truncate(count as usize);
-                    }
-                    at.sort_unstable();
-                    at
-                });
-                if !picked.is_empty() {
-                    return live
-                        .try_intersect_by_rank(&Mask::from_indices(live.len() as usize, picked));
-                }
-            }
-        }
-        Ok(live.delivery_prefix(count, false))
-    }
-    // Only the last prefix of this reduction can release its inputs.
-    pub(super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) -> bool {
-        let Strip {
-            decision: strip,
-            state,
-            ..
-        } = self.strip(i);
-        if d.program.fetch.is_some() && !state.lock().0.is_empty() {
-            self.send(push, Goal::Groups, i..i + 1);
-            return false;
-        }
+    pub(super) fn release_pages(&self, span: &Range<u64>, columns: Range<usize>) {
         let cols = &self.cols;
-        for (col, column) in cols.iter().enumerate() {
-            for j in covering(column, &strip.rows) {
+        for (col, column) in cols
+            .iter()
+            .enumerate()
+            .take(columns.end)
+            .skip(columns.start)
+        {
+            for j in covering(column, span) {
                 if self.retained[col][j].fetch_sub(1, AcqRel) == 1 {
                     if let Some(value) = column.2[j].get() {
                         value.lock().take();
@@ -325,12 +265,32 @@ impl File {
                 }
             }
         }
-        let ahead = self.strip(i).ahead.lock().take();
+    }
+
+    // Only the last piece of this reduction can release its inputs.
+    pub(super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) -> bool {
+        let Strip {
+            decision: strip,
+            state,
+            ..
+        } = self.strip(i);
+        let end = if self.ranked {
+            self.known.len()
+        } else {
+            self.cols.len()
+        };
+        self.release_pages(&strip.rows, 0..end);
         strip.claim.get().unwrap().deliver();
-        d.retired(self.position(i));
-        // A stretch pruned without making a bet says nothing about a wider window.
-        if ahead == Some(true) || !strip.decided().unwrap().is_empty() {
-            d.resize_window(ahead.is_some() && state.lock().0.is_empty());
+        if self.ranked {
+            d.io.memory.handoff(&d.io.wake);
+            d.retry();
+        } else {
+            let ahead = self.strip(i).ahead.lock().take();
+            d.retired(self.position(i));
+            // A stretch pruned without making a bet says nothing about a wider window.
+            if ahead == Some(true) || !strip.decided().unwrap().is_empty() {
+                d.resize_window(ahead.is_some() && state.lock().0.is_empty());
+            }
         }
         if d.ordered
             && (i + 1 < self.through.load(Acquire)

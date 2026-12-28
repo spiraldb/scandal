@@ -77,13 +77,11 @@ impl Compact<'_> {
                     if self.list(STRUCT)?.len() != schema.num_columns() {
                         return None;
                     }
-                    columns = Some(
-                        schema
-                            .columns()
-                            .iter()
-                            .map(|c| self.column(c))
-                            .collect::<Option<Vec<_>>>()?,
-                    );
+                    let mut chunks = Vec::with_capacity(schema.num_columns());
+                    for desc in schema.columns() {
+                        chunks.push(self.column(desc)?);
+                    }
+                    columns = Some(chunks);
                 }
                 (2, I64) => size = Some(self.int()?),
                 (3, I64) => rows = Some(self.int()?),
@@ -128,84 +126,109 @@ impl Compact<'_> {
     }
 
     fn column(&mut self, desc: &ColumnDescPtr) -> Option<ColumnChunkMetaData> {
-        let mut col = ColumnChunkMetaData::builder(std::sync::Arc::clone(desc));
+        // The parquet-rs setters consume the whole builder. Keep it out of
+        // both field loops so each Thrift tag only writes its own value.
         let mut id = 0;
+        let mut path = None;
         let mut offset = None;
-        let mut present = false;
+        let mut chunk = None;
+        let (mut oi, mut oi_len, mut ci, mut ci_len) = (None, None, None, None);
         while let Some(field) = self.field(&mut id)? {
-            col = match field {
-                (1, BINARY) => {
-                    col.set_file_path(std::str::from_utf8(self.bytes()?).ok()?.to_owned())
-                }
-                (2, I64) => {
-                    offset = Some(self.int()?);
-                    continue;
-                }
-                (3, STRUCT) => {
-                    present = true;
-                    self.chunk(col, desc.physical_type())?
-                }
-                (4, I64) => col.set_offset_index_offset(Some(self.int()?)),
-                (5, I32) => col.set_offset_index_length(Some(self.int()?.try_into().ok()?)),
-                (6, I64) => col.set_column_index_offset(Some(self.int()?)),
-                (7, I32) => col.set_column_index_length(Some(self.int()?.try_into().ok()?)),
+            match field {
+                (1, BINARY) => path = Some(std::str::from_utf8(self.bytes()?).ok()?.to_owned()),
+                (2, I64) => offset = Some(self.int()?),
+                (3, STRUCT) => chunk = Some(self.chunk(desc)?),
+                (4, I64) => oi = Some(self.int()?),
+                (5, I32) => oi_len = Some(self.int()?.try_into().ok()?),
+                (6, I64) => ci = Some(self.int()?),
+                (7, I32) => ci_len = Some(self.int()?.try_into().ok()?),
                 _ => return None,
             }
         }
         // The builder can only represent the modern zero file_offset.
-        if offset? != 0 || !present {
+        if offset? != 0 {
             return None;
         }
-        col.build().ok()
+        let mut col = chunk?;
+        if let Some(path) = path {
+            col = col.set_file_path(path);
+        }
+        col.set_offset_index_offset(oi)
+            .set_offset_index_length(oi_len)
+            .set_column_index_offset(ci)
+            .set_column_index_length(ci_len)
+            .build()
+            .ok()
     }
 
-    fn chunk(
-        &mut self,
-        mut col: ColumnChunkMetaDataBuilder,
-        physical: Type,
-    ) -> Option<ColumnChunkMetaDataBuilder> {
+    fn chunk(&mut self, desc: &ColumnDescPtr) -> Option<ColumnChunkMetaDataBuilder> {
+        let physical = desc.physical_type();
         let mut id = 0;
-        let mut required = 0;
-        while let Some(field) = self.field(&mut id)? {
-            col = match field {
-                (1, I32) if self.int()? == physical as i64 => col,
-                (2, LIST) => {
-                    let mut bits = 0;
-                    for _ in self.list(I32)? {
-                        bits |= self.encoding()?
-                    }
-                    col.set_encodings_mask(EncodingMask::try_new(bits).ok()?)
-                }
-                (3, LIST) => {
-                    for _ in self.list(BINARY)? {
-                        self.bytes()?;
-                    }
-                    col
-                }
-                (4, I32) => col.set_compression_codec(
-                    *CompressionCodec::VARIANTS.get(usize::try_from(self.int()?).ok()?)?,
-                ),
-                (5, I64) => col.set_num_values(self.int()?),
-                (6, I64) => col.set_total_uncompressed_size(self.int()?),
-                (7, I64) => col.set_total_compressed_size(self.int()?),
-                (8, LIST) => {
-                    self.skip(LIST)?;
-                    col
-                }
-                (9, I64) => col.set_data_page_offset(self.int()?),
-                (10, I64) => col.set_index_page_offset(Some(self.int()?)),
-                (11, I64) => col.set_dictionary_page_offset(Some(self.int()?)),
-                (12, STRUCT) => col.set_statistics(self.statistics(physical)?),
-                (13, LIST) => col.set_page_encoding_stats_mask(self.page_encodings()?),
-                (14, I64) => col.set_bloom_filter_offset(Some(self.int()?)),
-                (15, I32) => col.set_bloom_filter_length(Some(self.int()?.try_into().ok()?)),
-                (16, STRUCT) => self.sizes(col)?,
-                _ => return None,
-            };
-            required |= 1_u32 << id;
+        // Compact::field requires increasing ids, so read the required
+        // prefix in order. Other layouts go through the legacy reader.
+        if self.field(&mut id)?? != (1, I32)
+            || self.int()? != physical as i64
+            || self.field(&mut id)?? != (2, LIST)
+        {
+            return None;
         }
-        const REQUIRED: u32 = 0xfe | (1 << 9);
-        (required & REQUIRED == REQUIRED).then_some(col)
+        let mut bits = 0;
+        for _ in self.list(I32)? {
+            bits |= self.encoding()?;
+        }
+        if self.field(&mut id)?? != (3, LIST) {
+            return None;
+        }
+        for _ in self.list(BINARY)? {
+            self.bytes()?;
+        }
+        if self.field(&mut id)?? != (4, I32) {
+            return None;
+        }
+        let codec = *CompressionCodec::VARIANTS.get(usize::try_from(self.int()?).ok()?)?;
+        let mut required = |key| {
+            (self.field(&mut id)?? == (key, I64))
+                .then(|| self.int())
+                .flatten()
+        };
+        let values = required(5)?;
+        let raw = required(6)?;
+        let compressed = required(7)?;
+        let (mut data, mut index, mut dict) = (None, None, None);
+        let (mut stats, mut pages, mut bloom, mut bloom_len) = (None, None, None, None);
+        let mut col = ColumnChunkMetaData::builder(std::sync::Arc::clone(desc));
+        while let Some(field) = self.field(&mut id)? {
+            match field {
+                (8, LIST) => self.skip(LIST)?,
+                (9, I64) => data = Some(self.int()?),
+                (10, I64) => index = Some(self.int()?),
+                (11, I64) => dict = Some(self.int()?),
+                (12, STRUCT) => stats = Some(self.statistics(physical)?),
+                (13, LIST) => pages = Some(self.page_encodings()?),
+                (14, I64) => bloom = Some(self.int()?),
+                (15, I32) => bloom_len = Some(self.int()?.try_into().ok()?),
+                (16, STRUCT) => col = self.sizes(col)?,
+                _ => return None,
+            }
+        }
+        col = col
+            .set_encodings_mask(EncodingMask::try_new(bits).ok()?)
+            .set_compression_codec(codec)
+            .set_num_values(values)
+            .set_total_uncompressed_size(raw)
+            .set_total_compressed_size(compressed)
+            .set_data_page_offset(data?)
+            .set_index_page_offset(index)
+            .set_dictionary_page_offset(dict)
+            .set_bloom_filter_offset(bloom)
+            .set_bloom_filter_length(bloom_len);
+        if let Some(stats) = stats {
+            col = col.set_statistics(stats);
+        }
+        if let Some(pages) = pages {
+            col = col.set_page_encoding_stats_mask(pages);
+        }
+        Some(col)
     }
 
     fn sizes(&mut self, mut col: ColumnChunkMetaDataBuilder) -> Option<ColumnChunkMetaDataBuilder> {
@@ -249,10 +272,10 @@ impl Compact<'_> {
                     _ => return None,
                 }
             }
-            count?;
+            let count = count?;
             match page? {
-                0 | 3 => bits |= encoding?,
-                1 | 2 => {
+                0 | 3 if count > 0 => bits |= encoding?,
+                0..=3 => {
                     encoding?;
                 }
                 _ => return None,
@@ -371,4 +394,21 @@ pub(super) fn legacy(bytes: &[u8]) -> parquet::errors::Result<ParquetMetaData> {
         file = file.add_row_group(group.set_column_metadata(columns).build()?);
     }
     Ok(file.build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_plain_pages_do_not_change_dictionary_encoding() {
+        // Two PageEncodingStats entries, PLAIN x 0 and RLE_DICTIONARY x 1.
+        let data = [
+            0x2c, 0x15, 0, 0x15, 0, 0x15, 0, 0, 0x15, 0, 0x15, 16, 0x15, 2, 0,
+        ];
+        assert_eq!(
+            Compact(&data).page_encodings(),
+            EncodingMask::try_new(1 << 8).ok()
+        );
+    }
 }

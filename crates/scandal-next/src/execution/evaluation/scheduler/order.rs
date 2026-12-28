@@ -1,7 +1,8 @@
 //! One visit order for the planning walk. Keep physical indices for slots,
 //! proofs, addresses and delivery. Only window distances follow the walk.
 use super::*;
-use crate::execution::rank;
+use crate::execution::{VisitKey, rank};
+use smallvec::SmallVec;
 
 pub(super) struct Visit {
     pub at: u64,
@@ -9,43 +10,74 @@ pub(super) struct Visit {
     pub end: usize,
 }
 
-type Bounds = (u64, u64);
+// A prefix suffices for a visit preference. Unknown trailing fields
+// widen the interval, so a later key cannot jump an unknown earlier one.
+type Key = SmallVec<[u128; 2]>;
+type Bounds = (Key, Key);
+
+pub(in super::super) fn tuple(
+    program: &Program,
+    mut field: impl FnMut(usize, &VisitKey) -> Option<(u128, u128)>,
+) -> Option<Bounds> {
+    let mut lo = Key::new();
+    let mut hi = Key::new();
+    for (i, k) in program.order.iter().enumerate() {
+        let (a, b) = match field(i, k) {
+            Some(range) => range,
+            None if i == 0 => return None,
+            None => (0, u128::MAX),
+        };
+        lo.push(a);
+        hi.push(b);
+    }
+    Some((lo, hi))
+}
 
 pub(in super::super) fn bounds(
     program: &Program,
     table: &ZoneTable,
     rows: Range<u64>,
-    descending: bool,
-) -> Option<Bounds> {
+    key: &VisitKey,
+) -> Option<(u128, u128)> {
+    if rows.is_empty() {
+        return None;
+    }
     let ends = table.row_ends();
     let mut ctx = program.ctx.clone();
     let first = ends.partition_point(|&e| e <= rows.start);
     let last = ends.partition_point(|&e| e < rows.end);
-    let (mut low, mut high) = (u64::MAX, 0);
+    let (mut low, mut high) = (u128::MAX, 0);
     if first > last || last >= ends.len() {
         return None;
     }
+    let null = if key.nulls_first { 0 } else { u128::MAX };
     for i in first..=last {
         let zone = table.claim(i, &mut ctx).ok()?;
-        low = low.min(rank::encode(&zone.min?)?);
-        high = high.max(rank::encode(&zone.upper?.0)?);
+        if zone.null_count.is_some_and(|n| n > 0) {
+            low = low.min(null);
+            high = high.max(null);
+            if zone.null_count == Some(ends[i] - if i == 0 { 0 } else { ends[i - 1] }) {
+                continue;
+            }
+        }
+        let a = rank::encode(&zone.min?)?;
+        let b = rank::encode(&zone.upper?.0)?;
+        let (a, b) = if key.descending { (!b, !a) } else { (a, b) };
+        low = low.min(1 + u128::from(a));
+        high = high.max(1 + u128::from(b));
     }
-    Some(if descending {
-        (!high, !low)
-    } else {
-        (low, high)
-    })
+    Some((low, high))
 }
 
 /// Missing evidence is no reason to move. Where every interval has a
 /// common point, choosing by an extreme alone can only be a guess.
 pub(in super::super) fn sort<T>(runs: &mut [(Option<Bounds>, T)]) {
     for known in runs.split_mut(|r| r.0.is_none()) {
-        let Some(best_end) = known.iter().map(|r| r.0.unwrap().1).min() else {
+        let Some(best_end) = known.iter().map(|r| &r.0.as_ref().unwrap().1).min() else {
             continue;
         };
-        if known.iter().any(|r| r.0.unwrap().0 > best_end) {
-            known.sort_by_key(|r| r.0.unwrap().0);
+        if known.iter().any(|r| &r.0.as_ref().unwrap().0 > best_end) {
+            known.sort_by(|a, b| a.0.as_ref().unwrap().0.cmp(&b.0.as_ref().unwrap().0));
         }
     }
 }
@@ -55,16 +87,6 @@ impl Scheduler {
         if !self.heap() {
             return (k, 0);
         }
-        let (path, desc) = self.program.order.as_ref().unwrap();
-        let Some(col) = self
-            .program
-            .query
-            .columns
-            .iter()
-            .position(|c| c.path == *path)
-        else {
-            return (k, 0);
-        };
         // Never wait for a footer to improve the choice. Only the planning
         // turn can reach these files, and none of their slots has a user yet.
         let files: Vec<_> = self.active[k..]
@@ -90,15 +112,17 @@ impl Scheduler {
                     continue;
                 }
                 let rows = file.strips[start].0.start..span.end;
-                let key = tables
-                    .iter()
-                    .filter(|(r, _)| r.start <= rows.start && rows.end <= r.end)
-                    .flat_map(|(r, t)| t.iter().map(move |p| (r.start, p)))
-                    .filter(|(_, p)| p.0 == col)
-                    .filter_map(|(base, (_, t))| {
-                        bounds(&self.program, t, rows.start - base..rows.end - base, *desc)
-                    })
-                    .reduce(|a, b| (a.0.max(b.0), a.1.min(b.1)));
+                let key = tuple(&self.program, |_, k| {
+                    tables
+                        .iter()
+                        .filter(|(r, _)| r.start <= rows.start && rows.end <= r.end)
+                        .flat_map(|(r, t)| t.iter().map(move |p| (r.start, p)))
+                        .filter(|(_, p)| p.0 == k.col)
+                        .filter_map(|(base, (_, t))| {
+                            bounds(&self.program, t, rows.start - base..rows.end - base, k)
+                        })
+                        .reduce(|a, b| (a.0.max(b.0), a.1.min(b.1)))
+                });
                 runs.push((key, (file.g, start..i + 1)));
                 start = i + 1;
             }
