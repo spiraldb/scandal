@@ -273,6 +273,7 @@ impl crate::query::BoundQuery {
                     limit,
                     membership: None,
                     lengths: false,
+                    validity_only: false,
                 };
             }
             // The name of the list means the element there.
