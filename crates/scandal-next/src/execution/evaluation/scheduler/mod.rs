@@ -677,9 +677,13 @@ impl Scheduler {
                 }
                 let expose = |g, op, i, start| {
                     let gate = after.delay((g, op), i);
-                    self.front
-                        .push((start, (op == Goal::Describe).then_some(g), gate));
-                    self.scan.nudge();
+                    let file = (op == Goal::Describe).then_some(g);
+                    self.front.push((start, file, gate));
+                    // Publish before checking the window, as in schedule.
+                    // Retirement and read settlement signal newly eligible work.
+                    if self.admit(start, file) {
+                        self.scan.nudge()
+                    }
                 };
                 if matches!(goal, Goal::Describe) {
                     self.describe(g, &expose, after)?;
