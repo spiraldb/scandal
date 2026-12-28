@@ -872,7 +872,7 @@ impl<const R: bool> Plan<R> {
         vortex_ensure!(
             matches!(
                 self.shape,
-                Shape::Leaf(_) | Shape::Packed(_) | Shape::Dict { .. }
+                Shape::Leaf(_) | Shape::Packed(_) | Shape::Dict { .. } | Shape::Validity { .. }
             ),
             "no coarse alternative at {}",
             self.origin

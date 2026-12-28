@@ -42,7 +42,7 @@ impl Pack {
                     _ => (Arc::clone(item), element.as_ref().clone()),
                 }
             } else {
-                (self.field.clone(), self.dtype.clone())
+                (Arc::new(self.field.as_ref().clone().with_nullable(false)), self.dtype.as_nonnullable())
             };
         // Other physical conversions stay with the general Arrow reader.
         if !matches!(
@@ -61,7 +61,7 @@ impl Pack {
         ) {
             return None;
         }
-        nodes.push(Node::Leaf(field.is_nullable()));
+        nodes.push(Node::Leaf(if self.dtype.is_list() { field.is_nullable() } else { self.field.is_nullable() }));
         let column = self
             .footer
             .metadata
@@ -168,7 +168,17 @@ impl Window {
             let values = Cell::read(anchor.clone(), |column| {
                 Ok(Step::Ready(column.values.clone(), 0))
             });
-            return (Plan::packed(rows, pack.dtype.clone(), values), anchor);
+            let child = Plan::packed(rows, dtype.as_nonnullable(), values);
+            let plan = if dtype.is_nullable() {
+                let valid = Plan::array(rows, DType::Bool(NonNullable), anchor.clone(), |column| {
+                    Ok(column.valid())
+                });
+                Plan::nullable(Arc::new(child), Arc::new(valid))
+                    .vortex_expect("matching level stream")
+            } else {
+                child
+            };
+            return (plan, anchor);
         }
         let lists = Cell::read(anchor.clone(), move |first| {
             let DType::List(element, _) = &dtype else {
@@ -285,6 +295,9 @@ impl Window {
             }
             if let Some(layer) = piece.layers.pop() {
                 flags.get_or_insert_default().extend(layer.valid)
+            }
+            if !pack.dtype.is_list() && pack.dtype.is_nullable() {
+                lists.valid.extend_from_slice(&present);
             }
             if !present.is_empty() {
                 let data = page.buffer().slice_ref(piece.data);
