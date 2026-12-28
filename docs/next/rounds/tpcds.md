@@ -60,3 +60,33 @@ after binding views. DataFusion includes registration. Compare within a host.
 Data, SQL, harness patch, answers, logs and pairs live in
 `/mnt/nvme/sn/bench/tpcds`. Run `python3 -B run.py fd` there with the
 compare and patched duckdb_native_suites (db) release examples.
+
+## DuckDB Q58 and Q83
+
+The plans with the large losses each show three EXPORT_STATE aggregates
+below the date joins. Store sales alone contains 2,493,783 date/item pairs in
+2,880,404 rows. Of 2,651 Vortex Q58 SIGPROF samples, 380 were in DuckDB's
+CollectionWithinCollectionComputeHeapSizes and 358 in FindOrCreateGroupsInternal.
+Withholding all estimated distinct counts removes all three aggregates, but
+would also lose useful eager grouping by a single repeated key.
+
+ColumnFacts supplies an integer domain estimate when its inclusive range can
+fit in the non-null population. It leaves wider ranges unknown. The estimate
+cannot establish uniqueness or prune rows. The DuckDB adapter shares this
+path between Scandal scans. A cutoff at half the row count hid both dimension
+domains (73,049 dates and 18,000 items) while exposing the fact key estimates.
+The complete estimates let DuckDB join on date before aggregating. No selection
+or grouping rule changes. The single-key eager grouping test still passes.
+
+Paired DuckDB Vortex CPU and wall ratios for the repair against b90644117,
+using ab.py -w 8. The isolated branch is the store_sales subquery of Q58.
+
+| Work | CPU | Wall | Rows handed over, baseline | Rows handed over, repair |
+|---|---:|---:|---:|---:|
+| Store branch | 0.084 | 0.253 | 2,898,419 | 38,078 |
+| Q58 | 0.098 | 0.416 | 5,095,379 | 87,419 |
+| Q83 | 0.329 | 0.677 | 557,633 | 41,358 |
+
+Both formats agree for every host and arm in the sweep. Q58 and Q83 match
+the native answers on both formats with the repair. The other losses in the
+table have no post-repair measurements.
