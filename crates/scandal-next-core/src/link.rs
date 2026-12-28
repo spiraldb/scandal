@@ -91,6 +91,7 @@ impl Work {
 
 #[derive(Default)]
 struct Totals {
+    elapsed_ns: u64,
     reads: Work,
     weight: f64,
     /// Time with a read under way: the closed intervals, and the last one with the end of that before it.
@@ -143,11 +144,21 @@ impl Link {
         self.out.fetch_sub(1, Release);
     }
 
+    /// Sum of flight durations. Unlike the throughput estimate this retains
+    /// past waves and counts simultaneous transfers separately.
+    pub fn elapsed_ns(&self) -> u64 {
+        self.totals.lock().unwrap_or_else(|e| e.into_inner()).elapsed_ns
+    }
+
     pub fn land(&self, bytes: u64, started: u64, landed: u64) {
-        if bytes == 0 || landed <= started {
+        if landed <= started {
             return;
         }
         let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
+        t.elapsed_ns = t.elapsed_ns.saturating_add(landed - started);
+        if bytes == 0 {
+            return;
+        }
         if started >= t.wave {
             // Stop ageing when the weight reaches the precision of a unit observation.
             t.weight = (if t.reads.n == 0. { 0.5 } else { t.weight / 2. }).max(f64::EPSILON);
@@ -329,6 +340,7 @@ mod tests {
         for (start, end) in [(0, 10), (0, 10), (5, 20), (100, 110), (15, 120), (102, 130)] {
             link.land(1000, start, end);
         }
+        assert_eq!(link.elapsed_ns(), 10 + 10 + 15 + 10 + 105 + 28);
         // Busy from 0 to 130. The sums halved at 5, which began a wave, and at 100.
         let t = link.totals.lock().unwrap();
         assert_eq!((t.from, t.to, t.before), (20, 130, 20));

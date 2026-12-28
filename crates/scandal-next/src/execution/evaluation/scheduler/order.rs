@@ -118,7 +118,7 @@ impl Scheduler {
                         .filter(|(r, _)| r.start <= rows.start && rows.end <= r.end)
                         .flat_map(|(r, t)| t.iter().map(move |p| (r.start, p)))
                         .filter(|(_, p)| p.0 == k.col)
-                        .filter_map(|(base, (_, t))| {
+                        .filter_map(|(base, (_, t, _))| {
                             bounds(&self.program, t, rows.start - base..rows.end - base, k)
                         })
                         .reduce(|a, b| (a.0.max(b.0), a.1.min(b.1)))

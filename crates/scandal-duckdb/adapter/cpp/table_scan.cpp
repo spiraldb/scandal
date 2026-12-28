@@ -20,6 +20,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
+#include "duckdb/main/profiler/profiling_node.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -552,12 +553,26 @@ TableScanProgress(ClientContext &, const FunctionData *, const GlobalTableFuncti
     return duckdb_table_scan_progress(global.ffi_global->DataPtr());
 }
 
+void TableScanMetrics(TableFunctionGetMetricsInput &input) {
+    if (!input.global_state) {
+        return;
+    }
+    const auto &global = input.global_state->Cast<TableScanGlobalState>();
+    InsertionOrderPreservingMap<string> result;
+    duckdb_table_scan_metrics(global.ffi_global->DataPtr(), reinterpret_cast<duckdb_vx_string_map>(&result));
+    for (const auto &entry : result) {
+        input.operator_metrics.AddExtraInfo(entry.first, entry.second);
+    }
+}
+
 InsertionOrderPreservingMap<string> TableScanToString(TableFunctionToStringInput &input) {
     InsertionOrderPreservingMap<string> result;
     duckdb_table_function_to_string(GetFfiBind(input.bind_data.get()),
                                     reinterpret_cast<duckdb_vx_string_map>(&result));
     result["Function"] = input.table_function.function_info->Cast<TableScanInfo>().name;
-    const auto limit = input.bind_data->Cast<TableScanBindData>().output_limit;
+    const auto &bind = input.bind_data->Cast<TableScanBindData>();
+    result["files"] = std::to_string(duckdb_table_scan_files(bind.ffi_table->DataPtr()));
+    const auto limit = bind.output_limit;
     if (limit != DConstants::INVALID_INDEX) {
         result["Scan Limit"] = std::to_string(limit);
     }
@@ -610,6 +625,7 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     fn.statistics = TableScanStatistics;
     fn.table_scan_progress = TableScanProgress;
     fn.to_string = TableScanToString;
+    fn.get_metrics = TableScanMetrics;
     if (replayable) {
         fn.serialize = TableScanSerialize;
         fn.deserialize = TableScanDeserialize;

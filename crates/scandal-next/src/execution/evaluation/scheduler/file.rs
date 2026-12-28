@@ -103,6 +103,7 @@ impl Scheduler {
                 .scalar_partial(requests, &mut program.ctx.clone())
         {
             if let Some(credit) = self.output_credit(op, &answer, &[], || after.delay(op, 0)) {
+                Event::rows_considered.add(program.plan.rows());
                 self.scan.partition().finish();
                 self.enqueue(0, 0., RowSet::empty(), answer, credit);
             }
@@ -142,6 +143,9 @@ impl Scheduler {
             Some(turn) => turn,
             None => {
                 self.records.file();
+                if !skip {
+                    Event::files_opened.add(1);
+                }
                 let child = match program.plan.shape() {
                     // Never ask a format for what is excluded.
                     _ if skip => program.plan.clone(),
@@ -154,6 +158,7 @@ impl Scheduler {
                 (child, vec![], Scope::below(&parent))
             }
         };
+        let mut considered = 0;
         let (mut rows, mut cols, mut strips, mut cold) = (0, vec![], vec![0..0], vec![]);
         if !skip {
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
@@ -279,6 +284,7 @@ impl Scheduler {
                 return Ok(());
             }
             scope.hold(held);
+            considered = root.rows();
             if let Some(answer) = partial {
                 let Some(credit) = self.output_credit(op, &answer, &[], || {
                     *self.opening[g].lock() = Some((
@@ -323,7 +329,14 @@ impl Scheduler {
                 }
             })
             .collect();
-        let proofs = ArcSwapOption::from(Some(program.judge(&mut tables)?));
+        let answers = program.judge(&mut tables)?;
+        Event::rows_considered.add(considered);
+        if (skip || (considered > 0 && tables.excluded.len() == considered))
+            && !(program.plan.is_dense() && self.groups.len() > 1)
+        {
+            Event::files_excluded.add(1);
+        }
+        let proofs = ArcSwapOption::from(Some(answers));
         let strips: planning::Layout = strips.into_iter().map(|r| (r, OnceLock::new())).collect();
         let through = AtomicUsize::new(strips.len());
         let known: Arc<[_]> = cols
@@ -746,6 +759,8 @@ impl File {
                             continue;
                         };
                         *held = buffers;
+                        Event::bytes_decoded.add(array.nbytes());
+                        Event::decode_ns.add(elapsed);
                         made as u64
                     };
                     for (sum, n) in d.grown[col].iter().zip([bytes, made]) {

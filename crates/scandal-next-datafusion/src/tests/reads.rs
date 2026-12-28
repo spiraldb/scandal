@@ -288,6 +288,9 @@ fn the_last_partition_to_leave_cancels_the_reads() {
             (gate.live.load(SeqCst), gate.asked.load(SeqCst)),
             (0, asked)
         );
+        let stats = plan.downcast_ref::<NextExec>().unwrap().stats().unwrap();
+        assert!(stats.reads >= asked as u64 && stats.bytes_read > 0);
+        assert_eq!((stats.bytes_in_flight, stats.rows_delivered), (0, 0));
     });
 }
 

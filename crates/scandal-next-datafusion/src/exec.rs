@@ -399,6 +399,17 @@ impl DisplayAs for NextExec {
             self.partitions(),
             names.join(", ")
         )?;
+        write!(f, ", files={}", self.table.0.files.len())?;
+        if matches!(self.emit, ScanEmit::Columns) {
+            let stats = self.table.statistics(
+                &self.projection,
+                &self.schema,
+                &self.filters,
+                !self.dynamic.is_empty(),
+                self.limit,
+            );
+            write!(f, ", estimated_rows={}", stats.num_rows)?;
+        }
         if let ScanEmit::Project(project) = &self.emit {
             write!(f, ", emit=project({})", project.expression())?;
         }
@@ -668,18 +679,11 @@ impl ExecutionPlan for NextExec {
     fn metrics(&self) -> Option<MetricsSet> {
         let mut metrics = self.metrics.clone_inner();
         if let Some(stats) = self.stats() {
-            for (name, value) in [
-                ("reads", stats.reads),
-                ("bytes_read", stats.bytes_read),
-                ("bytes_abandoned", stats.bytes_abandoned),
-            ] {
+            for (name, value) in stats.metrics() {
                 let count = Count::new();
                 count.add(usize::try_from(value).unwrap_or(usize::MAX));
                 metrics.push(Arc::new(Metric::new(
-                    MetricValue::Count {
-                        name: name.into(),
-                        count,
-                    },
+                    MetricValue::Count { name, count },
                     None,
                 )));
             }

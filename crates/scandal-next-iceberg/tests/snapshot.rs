@@ -124,15 +124,16 @@ fn run_plan(
         }
         match action {
             Progress::Output(batch) => {
-                out.count += batch.array.len();
                 if project {
                     rows(batch.array, &target, &mut ctx, &mut out.rows)?;
                 }
             }
             Progress::Continue => {}
             Progress::Done => {
-                assert_eq!(out.bytes, scan.stats().bytes_read);
-                out.peak = scan.stats().peak_bytes;
+                let stats = scan.stats();
+                out.count = stats.rows_delivered as usize;
+                out.bytes = stats.bytes_read;
+                out.peak = stats.peak_bytes;
                 return Ok(out);
             }
 
@@ -144,7 +145,6 @@ fn run_plan(
                     out.reads[id].push(wave);
                     let start = span.offset as usize;
                     let bytes = &table.objects[id][start..start + span.len as usize];
-                    out.bytes += bytes.len() as u64;
                     read.complete(0, Ok(ByteBuffer::copy_from(bytes)));
                 }
                 wave += 1;

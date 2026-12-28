@@ -1,6 +1,7 @@
 //! Drive cursor work through the host scheduler. A group owns its column
 //! slots. Its last row handoff drops the directory for the whole group.
 use super::*;
+use crate::scan::profile::{Event, WorkerTotals};
 use planning::overlaps;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,8 @@ impl WorkerState {
 /// The scan may still be cancelled after the last take, while the host drains output.
 /// Only the first terminal result survives the scheduler.
 pub(crate) struct ScanState {
+    totals: Vec<WorkerTotals>,
+    files: u64,
     scan: Arc<WorkCursor>,
     root: ArcSwapOption<VortexResult<Arc<Scheduler>>>,
     records: Arc<Records>,
@@ -80,14 +83,21 @@ impl ScanState {
             .as_deref()
             .and_then(|r| r.as_ref().ok())
             .map_or(0, |d| d.io.bytes.load(Acquire) as usize);
+        let mut stats = self.records.snapshot();
+        for worker in &self.totals {
+            worker.collect(&mut stats);
+        }
+        stats.files_opened = stats.files_opened.min(self.files);
         Stats {
+            files: self.files,
+            read_ns: self.link.elapsed_ns(),
             link_bytes_per_s: link.bytes_per_s,
             link_latency_ns: link.latency_ns,
             queued_bytes,
             ready: self.scan.stock(),
             peak_bytes: self.bank.peak(),
             debt_bytes: self.bank.debt(),
-            ..self.records.snapshot()
+            ..stats
         }
     }
     #[cfg(test)]
@@ -269,7 +279,7 @@ impl Program {
             program.plan.rows(),
         );
         let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
-        let records = Arc::new(Records::new(program.query.columns.len()));
+        let records = Arc::new(Records::new(program.query.columns.len(), tests.len()));
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
         for goal in [Goal::Host, Goal::Groups]
             .into_iter()
@@ -292,6 +302,11 @@ impl Program {
                 }
             }
         }
+        let files = if program.plan.is_dense() {
+            1
+        } else {
+            groups.len() as u64
+        };
         let scheduler = Arc::new_cyclic(|weak: &std::sync::Weak<Scheduler>| Scheduler {
             grouping: Default::default(),
             needed: AtomicU64::new(program.limit),
@@ -346,6 +361,8 @@ impl Program {
             host: Default::default(),
         });
         Ok(Arc::new(ScanState {
+            totals: (0..workers).map(|_| WorkerTotals::default()).collect(),
+            files,
             scan: scheduler.scan.clone(),
             root: ArcSwapOption::new(Some(Arc::new(Ok(scheduler)))),
             bank,
@@ -372,7 +389,13 @@ impl ScanState {
                 Some(Err(e)) => return Err(e.clone()),
                 Some(Ok(scheduler)) => scheduler,
             };
-            match scheduler.poll(driver, now) {
+            match self.totals[driver.seat()].during(|| {
+                let result = scheduler.poll(driver, now);
+                if let Ok(Progress::Output(batch)) = &result {
+                    Event::rows_delivered.add(batch.array.len() as u64);
+                }
+                result
+            }) {
                 Ok(Progress::Done) => self.close(None),
                 Err(e) => self.cancel(e),
                 step => return step,

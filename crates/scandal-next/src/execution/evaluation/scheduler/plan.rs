@@ -16,13 +16,14 @@ pub(super) type Group = (usize, Range<u64>, u64, Arc<Scope>);
 
 pub(super) type Cold = Vec<(Range<u64>, usize, Kind, Arc<dyn AnyCell>)>;
 
-type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>)>);
+type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
 
 /// Every new table adds independent evidence. Keep the prefix already
 /// considered by each conjunct, including inconclusive answers.
 #[derive(Default)]
 pub(in crate::execution::evaluation) struct Tables {
     pub(super) bounds: Vec<Bounds>,
+    pub(super) excluded: RowSet,
     through: Vec<(u64, usize)>,
     pub(super) answers: Arc<Answers>,
     pub(super) catalog_versions: Vec<u64>,
@@ -198,7 +199,7 @@ impl Program {
             for (i, kind, cell) in cells {
                 if let Some(value) = at.scope.available(&cell) {
                     if let Ok(table) = value.downcast() {
-                        warm.push((i, table));
+                        warm.push((i, table, kind));
                     }
                     continue;
                 }
@@ -210,7 +211,7 @@ impl Program {
                     continue;
                 }
                 match self.table(&cell, at) {
-                    Some(table) => warm.push((i, table)),
+                    Some(table) => warm.push((i, table, kind)),
                     None if !at.missing.take().is_empty() => {
                         cold.push((range.clone(), i, kind, cell))
                     }
@@ -225,7 +226,7 @@ impl Program {
                         && t.len() == warm.len()
                         && t.iter()
                             .zip(&warm)
-                            .all(|((a, x), (b, y))| a == b && Arc::ptr_eq(x, y))
+                            .all(|((a, x, _), (b, y, _))| a == b && Arc::ptr_eq(x, y))
                 })
             {
                 tables.bounds.push((range, warm))
@@ -295,7 +296,7 @@ impl Program {
                 .iter()
                 .filter(|(r, _)| *r == (0..rows))
                 .flat_map(|(_, t)| t)
-                .find_map(|(i, t)| {
+                .find_map(|(i, t, _)| {
                     (*i == col
                         && t.row_ends().as_ref() == [rows]
                         && t.dtype().eq_ignore_nullability(&field.dtype))
@@ -358,8 +359,8 @@ impl Program {
             for (range, tables) in &tables.bounds {
                 let table = tables
                     .iter()
-                    .find(|(i, _)| *self.query.columns[*i].path == [field]);
-                let Some((_, table)) = table.filter(|(_, t)| {
+                    .find(|(i, _, _)| *self.query.columns[*i].path == [field]);
+                let Some((_, table, _)) = table.filter(|(_, t, _)| {
                     range.start == through && t.dtype().eq_ignore_nullability(&req.input_dtype())
                 }) else {
                     continue;
@@ -420,6 +421,21 @@ impl Program {
         ))
     }
 
+    pub(super) fn cause(&self, c: &crate::condition::Condition, kind: Kind) -> Event {
+        if c.is_advice() {
+            return if self.query.top.is_some() {
+                Event::zones_top
+            } else {
+                Event::zones_join
+            };
+        }
+        match kind {
+            Kind::Membership => Event::zones_bloom,
+            Kind::Refinement => Event::zones_index,
+            _ => Event::zones_stats,
+        }
+    }
+
     pub(in crate::execution::evaluation) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<Answers>> {
         self.judge_in(tables, None)
     }
@@ -457,8 +473,8 @@ impl Program {
             for (j, (range, group)) in tables.bounds.iter().enumerate().skip(*through) {
                 let zones: Vec<_> = group
                     .iter()
-                    .filter(|(i, _)| c.input.columns.contains(i))
-                    .map(|(i, table)| (&self.query.columns[*i].path, &**table))
+                    .filter(|(i, _, _)| c.input.columns.contains(i))
+                    .map(|(i, table, _)| (&self.query.columns[*i].path, &**table))
                     .collect();
                 if zones.is_empty() {
                     continue;
@@ -482,8 +498,28 @@ impl Program {
                         c.prove_in(0, span, &zones, &mut ctx)?
                     }
                 };
+                let rejected = proof.reject.shifted_forward(range.start)?;
+                if !rejected.is_empty() {
+                    // A fine proof may accompany a coarser table. Charge the
+                    // joint conclusion to its finest participating grid.
+                    let (_, table, kind) = group
+                        .iter()
+                        .filter(|(i, _, _)| c.input.columns.contains(i))
+                        .max_by_key(|(_, t, _)| t.row_ends().len())
+                        .unwrap();
+                    let cause = self.cause(c, *kind);
+                    let ends = table.row_ends();
+                    rejected.difference(&tables.excluded).visit_runs(|r| {
+                        let r = r.start - range.start..r.end - range.start;
+                        let first =
+                            ends.partition_point(|&end| end < r.start) + usize::from(r.start != 0);
+                        let last = ends.partition_point(|&end| end <= r.end);
+                        cause.add(last.saturating_sub(first) as u64);
+                    });
+                    tables.excluded = tables.excluded.union(&rejected);
+                }
                 *accept = accept.union(&proof.accept.shifted_forward(range.start)?);
-                *reject = reject.union(&proof.reject.shifted_forward(range.start)?);
+                *reject = reject.union(&rejected);
             }
             *through = tables.bounds.len();
         }

@@ -75,10 +75,16 @@ impl Catalog {
             if program.query.deletes && i == 0 {
                 continue;
             }
+            let excluded = || {
+                if program.plan.is_dense() {
+                    program.cause(c, Kind::TreeZones).add(1);
+                }
+                Ok(true)
+            };
             if let Some(search) = &mut searches[i] {
                 for (run, live) in &self.runs {
                     if search.inherit(run, &rows) && !live.overlaps_range(rows.clone()) {
-                        return Ok(true);
+                        return excluded();
                     }
                 }
                 if self.facts.is_empty() {
@@ -86,7 +92,7 @@ impl Catalog {
                 }
                 if let Some(skip) = search.catalog(c, &self.facts, rows.clone()) {
                     if skip {
-                        return Ok(true);
+                        return excluded();
                     }
                     continue;
                 }
@@ -96,7 +102,7 @@ impl Catalog {
                 .len()
                 == rows.end - rows.start
             {
-                return Ok(true);
+                return excluded();
             }
         }
         Ok(false)

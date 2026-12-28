@@ -695,3 +695,70 @@ async fn sources_partition_zones_precede_discovery() {
         1
     );
 }
+
+#[tokio::test]
+async fn explain_scan_work() {
+    let dir = TempDir::new().unwrap();
+    let mut paths = vec![];
+    for i in 0..2 {
+        let start = i * 32768;
+        paths.push(dir.path().join(format!("{i}.parquet")));
+        let file = std::fs::File::create(paths.last().unwrap()).unwrap();
+        let batch = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int64Array::from_iter_values(start..start + 32768)) as ArrayRef,
+        )])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(16384))
+            .set_data_page_row_count_limit(8192)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    ctx.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
+        .unwrap();
+    for suffix in ["", " LIMIT 3"] {
+        let sql = format!("EXPLAIN ANALYZE SELECT x FROM t WHERE x < 100{suffix}");
+        let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        let plan = batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0);
+        let expected = if suffix.is_empty() {
+            [
+                "files_opened=2",
+                "files_excluded=1",
+                "zones_stats=3",
+                "rows_delivered=100",
+                "reads=3",
+            ]
+        } else {
+            [
+                "files_opened=1",
+                "files_excluded=0",
+                "zones_stats=1",
+                "rows_delivered=3",
+                "limit=3",
+            ]
+        };
+        for text in expected.into_iter().chain([
+            "files=2",
+            "zones_index=1",
+            "pages_decoded=1",
+            "bytes_decoded=65.54 K",
+            "values_tested=8.19 K",
+            "decode_ns=",
+            "read_ns=",
+            "store_hits=0",
+        ]) {
+            assert!(plan.contains(text), "missing {text} in {plan}");
+        }
+    }
+}

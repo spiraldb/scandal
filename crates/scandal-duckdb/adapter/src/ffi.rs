@@ -542,6 +542,28 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_max_threads(global: *const c_v
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_metrics(
+    global: *const c_void,
+    map: cpp::duckdb_vx_string_map,
+) {
+    let global =
+        unsafe { global.cast::<TableGlobalState>().as_ref() }.vortex_expect("null pointer");
+    let map = unsafe { DuckdbStringMap::borrow_mut(map) };
+    if let Some(stats) = global.stats() {
+        for (key, value) in stats.metrics() {
+            map.push(&key, &value.to_string());
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_scan_files(table: *const c_void) -> u64 {
+    unsafe { table.cast::<TableBindState>().as_ref() }
+        .vortex_expect("null pointer")
+        .file_count
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_table_scan_progress(global: *const c_void) -> f64 {
     let global =
         unsafe { global.cast::<TableGlobalState>().as_ref() }.vortex_expect("null pointer");

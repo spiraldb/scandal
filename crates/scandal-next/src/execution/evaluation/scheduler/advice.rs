@@ -103,6 +103,7 @@ impl Program {
             evaluated = batch.len() as u64;
             under.try_intersect_by_rank(&c.filter(&batch, &mut self.ctx.clone())?)?
         };
+        Event::values_tested.add(evaluated);
         seat.2.push((
             (Goal::Test(id), version),
             under.len(),
