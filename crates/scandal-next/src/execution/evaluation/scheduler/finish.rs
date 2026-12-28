@@ -85,6 +85,68 @@ pub(super) fn insert(tests: &[Test], order: &mut Order, k: usize) -> f64 {
     best
 }
 
+// Keep the existing path on ties, including zero gain over doing nothing.
+pub(super) fn best<T>(offers: impl Iterator<Item = (f64, T)>) -> Option<T> {
+    let (mut saved, mut choice) = (0., None);
+    for (gain, item) in offers {
+        if gain > saved {
+            saved = gain;
+            choice = Some(item);
+        }
+    }
+    choice
+}
+
+pub(super) fn refine(coarse: f64, index: f64, fine: f64) -> bool {
+    index + fine < coarse
+}
+
+impl History {
+    // Stretches since the last purchase are opportunities forgone.
+    // Express each as the share of a perfect hit left after paying the step.
+    // Space probes quadratically in trials, discounted by observed hits.
+    // The initial unit of credit buys probe zero.
+    pub(crate) fn probe(self, batches: u64, saving: f64, risk: f64) -> Option<f64> {
+        if risk <= 0. {
+            return Some(0.5);
+        }
+        if self.buyers != 0 || saving <= 0. {
+            return None;
+        }
+        let age = batches.saturating_sub(self.last) as f64;
+        let credit = 1. + age * saving / (saving + risk);
+        let debt = (self.trials as f64 + 1.).powi(2) / (self.hits + 1.);
+        // A marginally funded probe ranks midway between hit and miss.
+        // More opportunities can eventually fund even a costly miss.
+        (credit >= debt).then_some(credit / (credit + debt))
+    }
+}
+
+// Leave only probes needing a reservation in the optional list.
+pub(super) fn advise(
+    steps: &mut [Test],
+    order: &mut Order,
+    optional: &mut SmallVec<[(usize, History); 4]>,
+) {
+    optional.retain(|&mut (k, h)| {
+        let base = rest(steps, order, &[], None);
+        if insert(steps, order, k) >= base {
+            order.retain(|&mut i| i != k);
+            let t = &mut steps[k];
+            let cost = rest(std::slice::from_ref(t), &[0], &[], None);
+            if let Some(p) = h.probe(h.opportunities, base - cost, cost) {
+                t.cut = p;
+                t.reject = p;
+                if insert(steps, order, k) < base {
+                    return true;
+                }
+                order.retain(|&mut i| i != k);
+            }
+        }
+        false
+    });
+}
+
 // Exact rates describe misses. Those branches cancel except for prepaid
 // inputs. On a rejection the saving ends at the test if it was owed.
 // On acceptance remove only the test, leaving all other users to pay.

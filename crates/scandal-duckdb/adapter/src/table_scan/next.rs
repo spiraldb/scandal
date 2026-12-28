@@ -95,7 +95,12 @@ impl Bound {
             Arc::new(Files {
                 connection: current.map(|q| q.connection),
                 footers: paths.iter().map(|_| OnceLock::new()).collect(),
-                list: scandal_next::files::Files::new(paths, |p| object_name(p, input.args)),
+                list: scandal_next::files::Files::new(paths, |p| {
+                    scandal_next::files::object_name(
+                        p.as_bytes(),
+                        if iceberg { &[] } else { input.args },
+                    )
+                }),
                 open: Arc::clone(open),
                 session: session.clone(),
                 args: input.args.to_vec(),
@@ -110,12 +115,7 @@ impl Bound {
                 .iter()
                 .find(|p| p.ends_with("/version-hint.text"))
             {
-                let file = File {
-                    handles: Vec::new(),
-                    files: make_files(vec![path.clone()]),
-                    context: ClientContextPtr(context),
-                    allocator: DuckDbAllocator::for_read(session.allocator()),
-                };
+                let file = File::new(make_files(vec![path.clone()]), context);
                 Some(*file.load(&open::hint(file.size()?)?)?)
             } else {
                 None
@@ -143,12 +143,7 @@ impl Bound {
             });
         }
         let mut reader = Reader::default();
-        let file = File {
-            handles: Vec::new(),
-            files: Arc::clone(&files),
-            context: ClientContextPtr(context),
-            allocator: DuckDbAllocator::for_read(session.allocator()),
-        };
+        let file = File::new(Arc::clone(&files), context);
         if iceberg {
             let selector = match input.args {
                 [] => Selector::Current,
@@ -283,6 +278,98 @@ impl Bound {
         })
     }
 
+    fn directory(
+        &self,
+        context: cpp::duckdb_client_context,
+        predicate: Option<&vortex::expr::BoundExpression>,
+    ) -> VortexResult<(Arc<Files>, Arc<Plan>)> {
+        let mut files = Arc::clone(&self.files);
+        let mut plan = Arc::clone(&self.plan);
+        if let Some(table) = &self.iceberg
+            && let Some(list) = &table.list
+        {
+            let file = |paths| {
+                let manifest = Arc::new(Files {
+                    connection: files.connection,
+                    list: scandal_next::files::Files::new(paths, |p: &String| {
+                        p.as_bytes().to_vec()
+                    }),
+                    footers: vec![],
+                    open: Arc::clone(&files.open),
+                    session: self.files.session.clone(),
+                    args: vec![],
+                    remote: files.remote,
+                });
+                File::new(manifest, context)
+            };
+            let list = file(vec![list.clone()]);
+            let link = if files.remote {
+                LinkEstimate::OBJECT_STORE
+            } else {
+                Default::default()
+            };
+            let listing = list.load(&table.manifests_with_link(
+                list.size()?,
+                predicate,
+                &self.files.session,
+                link,
+            )?)?;
+            let manifests = file(listing.paths.clone());
+            plan = Arc::unwrap_or_clone(manifests.load(&listing.directory)?);
+            let paths = plan
+                .objects()
+                .iter()
+                .map(|(_, o)| String::from_utf8_lossy(&o.name).into_owned())
+                .collect();
+            // An empty snapshot is still identified by its metadata.
+            if plan.objects().is_empty() {
+                return Ok((files, plan));
+            }
+            files = file(paths).files;
+            for (i, o) in plan.objects().iter() {
+                files.list.pinned[*i as usize].get_or_init(|| Arc::new(o.clone()));
+            }
+        }
+        Ok((files, plan))
+    }
+
+    // Addresses are valid only within this complete, unpruned snapshot.
+    pub(super) fn pin_positions(
+        &mut self,
+        context: cpp::duckdb_client_context,
+    ) -> VortexResult<()> {
+        (self.files, self.plan) = self.directory(context, None)?;
+        self.iceberg = None;
+        let file = File::new(Arc::clone(&self.files), context);
+        for i in 0..self.files.list.locations.len() {
+            if self.files.list.version(i).is_none() {
+                file.fetch(
+                    Span {
+                        object: u32::try_from(i)?,
+                        offset: 0,
+                        len: 0,
+                    },
+                    &mut Reader::default(),
+                )?;
+            }
+        }
+        self.files.validate(&file.context)
+    }
+
+    fn config(&self, files: &Files, context: cpp::duckdb_client_context, workers: usize) -> Config {
+        let (memory, bank) = memory(context);
+        Config {
+            workers,
+            reads: workers.max(1),
+            memory,
+            bank: Some(bank),
+            store: self.store.clone(),
+            objects: scandal_next::scan::Sources::Pinned(Arc::clone(&files.list.pinned)),
+            clock: now,
+            ..Config::new(files.session.clone())
+        }
+    }
+
     pub fn start(
         &self,
         input: &TableInitInput,
@@ -296,51 +383,7 @@ impl Bound {
         }
         let (filter, advisory, emit, row_number) = bind_output(input, true, output, &[])?;
         let context = input.client_context();
-        let mut files = Arc::clone(&self.files);
-        let mut plan = Arc::clone(&self.plan);
-        if let Some(table) = &self.iceberg
-            && let Some(list) = &table.list
-        {
-            let file = |paths| File {
-                handles: Vec::new(),
-                files: Arc::new(Files {
-                    connection: files.connection,
-                    list: scandal_next::files::Files::new(paths, |p: &String| {
-                        p.as_bytes().to_vec()
-                    }),
-                    footers: vec![],
-                    open: Arc::clone(&files.open),
-                    session: bind.session.clone(),
-                    args: vec![],
-                    remote: files.remote,
-                }),
-                context: ClientContextPtr(context),
-                allocator: DuckDbAllocator::for_read(bind.session.allocator()),
-            };
-            let list = file(vec![list.clone()]);
-            let link = if files.remote {
-                LinkEstimate::OBJECT_STORE
-            } else {
-                Default::default()
-            };
-            let listing = list.load(&table.manifests_with_link(
-                list.size()?,
-                filter.filter.as_ref(),
-                &bind.session,
-                link,
-            )?)?;
-            let manifests = file(listing.paths.clone());
-            plan = Arc::unwrap_or_clone(manifests.load(&listing.directory)?);
-            let paths = plan
-                .objects()
-                .iter()
-                .map(|(_, o)| String::from_utf8_lossy(&o.name).into_owned())
-                .collect();
-            files = file(paths).files;
-            for (i, o) in plan.objects().iter() {
-                files.list.pinned[*i as usize].get_or_init(|| Arc::new(o.clone()));
-            }
-        }
+        let (files, plan) = self.directory(context, filter.filter.as_ref())?;
         let rows = if let Some(range) = bind.aggregate_rows() {
             if !plan.is_dense() || filter.filter.is_some() {
                 vortex_bail!("aggregate slice needs a dense snapshot, replan the query");
@@ -355,6 +398,12 @@ impl Bound {
             }
         };
         // A limit hint recorded on the original GET counts rows, never states.
+        let rows = match &bind.positions {
+            Some(positions) => Some(
+                positions.intersect(&rows.unwrap_or_else(|| RowSet::from_range(0..plan.rows()))),
+            ),
+            None => rows,
+        };
         let limit = limit.filter(|_| !bind.has_reduction());
         // DuckDB still checks advisory predicates, so an unsupported hint is safe to discard.
         // Its check may drop rows, so a limit must not end the scan before it.
@@ -413,13 +462,7 @@ impl Bound {
             Output::Rows(row_number)
         };
 
-        let mut config = Config {
-            workers: input.max_threads(),
-            store: self.store.clone(),
-            objects: scandal_next::scan::Sources::Pinned(Arc::clone(&files.list.pinned)),
-            clock: now,
-            ..Config::new(bind.session.clone())
-        };
+        let mut config = self.config(&files, context, input.max_threads());
         // ArrayExporter drains a projection over as many DataChunks as it
         // takes. Only bound the scan handoff when the next vector can
         // change which rows are needed, or when delivering aggregate states.
@@ -504,6 +547,17 @@ impl Files {
         Ok(())
     }
 
+    fn validate_positions(&self, context: &ClientContextPtr) -> VortexResult<()> {
+        for (i, path) in self.list.locations.iter().enumerate() {
+            if self.snapshot(i)?.local() {
+                self.check(i, context)?;
+            } else {
+                self.list.pin(i, Snapshot::open(context, path)?.1)?;
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self, context: &ClientContextPtr) -> VortexResult<()> {
         (0..self.list.locations.len()).try_for_each(|i| self.check(i, context))
     }
@@ -519,6 +573,15 @@ pub(crate) struct File {
 }
 
 impl File {
+    fn new(files: Arc<Files>, context: cpp::duckdb_client_context) -> Self {
+        Self {
+            allocator: DuckDbAllocator::for_read(files.session.allocator()),
+            handles: Vec::new(),
+            context: ClientContextPtr(context),
+            files,
+        }
+    }
+
     fn size(&self) -> VortexResult<u64> {
         self.fetch(
             Span {
@@ -741,24 +804,12 @@ impl Host {
         open: impl FnOnce(Config) -> VortexResult<Scan>,
         mut config: Config,
     ) -> VortexResult<Self> {
-        let (limit, bank) = memory(context);
-        config.memory = limit;
-        config.bank = Some(bank);
-        let file = File {
-            handles: if remote {
-                Vec::new()
-            } else {
-                (0..config.workers.max(1).min(files.list.locations.len()))
-                    .map(|_| RwLock::new(None))
-                    .collect()
-            },
-            allocator: DuckDbAllocator::for_read(files.session.allocator()),
-            files,
-            context: ClientContextPtr(context),
-        };
-        // Workers read local files themselves, so there are no more reads than workers. Those that
-        // take long go to DuckDB's async threads, if it has any.
-        config.reads = config.workers.max(1);
+        let mut file = File::new(files, context);
+        if !remote {
+            let slots = config.reads.min(file.files.list.locations.len());
+            file.handles.resize_with(slots, || RwLock::new(None));
+        }
+        // Local reads use workers. Remote reads may also use DuckDB's async threads.
         let mut pool = None;
         if remote {
             config.link = LinkEstimate::OBJECT_STORE;
@@ -917,25 +968,103 @@ impl Host {
     }
 }
 
-fn object_name(path: &str, args: &[String]) -> Vec<u8> {
-    let mut name = path.as_bytes().to_vec();
-    for arg in args {
-        name.extend_from_slice(arg.as_bytes());
-        name.extend_from_slice(&arg.len().to_le_bytes());
+impl super::TableBindState {
+    pub(crate) fn position_revision(
+        &self,
+        context: cpp::duckdb_client_context,
+    ) -> VortexResult<String> {
+        let super::BoundSource::Next(bound) = self.source.as_ref() else {
+            vortex_bail!("expected a Next table")
+        };
+        bound.files.validate_positions(&ClientContextPtr(context))?;
+        bound
+            .files
+            .list
+            .position_revision(Snapshot::position_revision)
     }
-    name.extend_from_slice(&args.len().to_le_bytes());
-    name
-}
 
-#[cfg(test)]
-mod tests {
-    use super::object_name;
-
-    #[test]
-    fn argument_boundaries_distinguish_table_objects() {
-        assert_ne!(
-            object_name("a.db", &["a".into(), "bc".into()]),
-            object_name("a.db", &["ab".into(), "c".into()])
-        );
+    // The pipeline lends one input at a time. Keep its most recent
+    // announcement pending so Gather sees subscribers across the boundary.
+    pub(crate) fn take(
+        &self,
+        context: cpp::duckdb_client_context,
+        state: &mut super::TakeState,
+        fields: &[usize],
+        (id, ids): (u64, &[u64]),
+        chunk: Option<&mut DataChunkRef>,
+        keep: &mut [u32],
+    ) -> VortexResult<usize> {
+        let super::BoundSource::Next(bound) = self.source.as_ref() else {
+            vortex_bail!("expected a Next table")
+        };
+        let files = &bound.files;
+        let file = File::new(Arc::clone(files), context);
+        if state.is_none() {
+            if let Some(query) = bound.query {
+                query.validate(context)?;
+            }
+            files.validate_positions(&file.context)?;
+            let latch = Arc::new(Latch::default());
+            let wake = Arc::clone(&latch);
+            let mut config = bound.config(files, context, 1);
+            config.batch_rows = super::duckdb_vector_size();
+            config.notify = Arc::new(move || wake.wake_by_ref());
+            if files.remote {
+                config.link = LinkEstimate::OBJECT_STORE;
+            }
+            let gather = scandal_next::gather::Gather::open(
+                Arc::clone(&bound.plan),
+                fields.to_vec(),
+                config,
+            )?;
+            *state = Some((gather, latch));
+        }
+        let Some((gather, latch)) = state else {
+            unreachable!()
+        };
+        if ids.is_empty() {
+            gather.end();
+        } else {
+            gather.announce(id, Arc::from(ids))?;
+        }
+        if keep.is_empty() {
+            return Ok(0);
+        }
+        let mut reader = Reader::default();
+        loop {
+            if file.interrupted() {
+                vortex_bail!("DuckDB query interrupted")
+            }
+            if let std::task::Poll::Ready(delivery) = gather.pop()? {
+                let batch = delivery.ok_or_else(|| vortex_err!("missing position batch"))?;
+                if ids.is_empty() {
+                    files.validate(&file.context)?;
+                }
+                let mut missing = batch.missing().iter().copied().peekable();
+                let count = u32::try_from(keep.len())
+                    .map_err(|_| vortex_err!("position batch too large"))?;
+                let live = (0..count).filter(|i| missing.next_if_eq(i).is_none());
+                for (out, i) in keep.iter_mut().zip(live) {
+                    *out = i;
+                }
+                let count = batch.array.len();
+                if let Some(chunk) = chunk {
+                    let mut exporter = super::ArrayExporter::try_new_from_array(
+                        batch.array,
+                        &super::ConversionCache::default(),
+                        files.session.create_execution_ctx(),
+                    )?;
+                    exporter.export(chunk, None)?;
+                }
+                return Ok(count);
+            }
+            let advanced = gather.turn()?;
+            if let Some(read) = gather.next_read(now()) {
+                let bytes = file.fetch_read(&read, &mut reader);
+                read.complete(now(), bytes);
+            } else if !advanced {
+                latch.wait_interruptible(|| file.interrupted())?;
+            }
+        }
     }
 }

@@ -23,6 +23,8 @@ use scandal_datafusion::rules::fetch::RestoreFetch;
 use scandal_datafusion::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnnestRule};
 
 mod exec;
+use exec::position::PositionJoin;
+pub use scandal_next::scan::Stats;
 mod files;
 mod host;
 mod iceberg;
@@ -30,6 +32,8 @@ mod sources;
 pub use sources::register_table_functions;
 mod stats;
 mod table;
+mod take;
+pub use take::{Take, TakeBatch};
 #[cfg(test)]
 mod tests;
 #[doc(hidden)]
@@ -96,11 +100,13 @@ fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionSta
             "scandal_unnest_pushdown"
                 | "scandal_next_topn"
                 | "scandal_defer_probe"
+                | "scandal_position_join"
                 | "scandal_restore_fetch"
                 | "scandal_aggregate_pushdown"
                 | "scandal_scalar_inputs"
         )
     });
+    rules.insert(0, Arc::new(PositionJoin));
     let before = rules
         .iter()
         .position(|rule| matches!(rule.name(), "PushdownSort" | "FilterPushdown(Post)"))

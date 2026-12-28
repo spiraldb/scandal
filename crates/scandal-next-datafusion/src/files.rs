@@ -13,7 +13,7 @@ use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt};
 use scandal::host::LocalFileDriver;
-use scandal_next::files::{FileOps, Reader};
+use scandal_next::files::{FileOps, Reader, object_name};
 use scandal_next::link::Link;
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::{LinkEstimate, Memory};
@@ -79,26 +79,17 @@ impl Version {
         Ok(Self::Local(meta.len(), meta.modified()?, id))
     }
 
-    fn revision(&self) -> Vec<u8> {
+    pub(crate) fn revision(&self) -> Vec<u8> {
         match self {
-            Version::Local(len, modified, id) => {
-                let changed = u32::try_from(id[3]).ok().and_then(|ns| {
-                    std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(id[2], ns))
-                });
-                let mature =
-                    |t: std::time::SystemTime| t.elapsed().is_ok_and(|age| age.as_secs() >= 1);
-                if cfg!(unix) && mature(*modified) && changed.is_some_and(mature) {
-                    format!("local:{len}:{modified:?}:{id:?}").into_bytes()
-                } else {
-                    vec![]
-                }
-            }
+            Version::Local(len, modified, id) => scandal_next::files::local_revision(
+                *len,
+                *modified,
+                *id,
+                std::time::SystemTime::now(),
+            ),
             Version::Store(m) => {
                 scandal::io::ObjectRevision::validated(m.e_tag.as_deref(), m.version.as_deref())
-                    .and_then(|revision| {
-                        let v = revision.validators()?;
-                        Some(format!("object:{:?}", (m.size, v.etag(), v.version())).into_bytes())
-                    })
+                    .map(|revision| scandal_next::files::object_revision(m.size, &revision))
                     .unwrap_or_default()
             }
         }
@@ -340,8 +331,12 @@ impl Files {
         let blocking = places.iter().any(|p| matches!(p, Location::Path(_)));
         let files = Arc::new(Self(
             scandal_next::files::Files::new(places, |location| match location {
-                Location::Path(path) => path.as_os_str().as_encoded_bytes().to_vec(),
-                Location::Object(_, url) => url.to_string().into_bytes(),
+                Location::Path(path) => {
+                    object_name(path.as_os_str().as_encoded_bytes(), table.as_slice())
+                }
+                Location::Object(_, url) => {
+                    object_name(url.to_string().as_bytes(), table.as_slice())
+                }
             }),
             store,
             Arc::new(Link::new(link)),
@@ -407,8 +402,32 @@ impl Files {
         reader.read(&self.0, &(), span, wait)
     }
 
-    // Discovery only. Load and Scan enter drive before the pull.
-    async fn read(self: &Arc<Self>, span: Span) -> VortexResult<ByteBuffer> {
+    pub(crate) async fn pin_positions(self: &Arc<Self>) -> VortexResult<()> {
+        futures::future::try_join_all(self.0.locations.iter().enumerate().map(
+            |(i, loc)| async move {
+                if let Location::Object(store, url) = loc {
+                    let meta = store
+                        .head(url.prefix())
+                        .await
+                        .map_err(|e| vortex_err!("{url}: {e}"))?;
+                    self.0.pin(i, Version::Store(meta))?;
+                } else if self.0.version(i).is_none() {
+                    self.read(Span {
+                        object: u32::try_from(i)?,
+                        offset: 0,
+                        len: 0,
+                    })
+                    .await?;
+                }
+                Ok::<_, vortex_error::VortexError>(())
+            },
+        ))
+        .await?;
+        self.validate(None).await
+    }
+
+    // Discovery and caller-driven Gather. Load and Scan enter drive before the pull.
+    pub(crate) async fn read(self: &Arc<Self>, span: Span) -> VortexResult<ByteBuffer> {
         let files = Arc::clone(self);
         let call = async move { files.start(span).await };
         match self.0.locations[span.object as usize] {
@@ -543,7 +562,7 @@ impl Files {
         )?;
         let mut load = Load::new(&root, session, &[]);
         if let Some((span, body)) = body {
-            load.supply(span, body, || async {}).await;
+            load.supply(span, body);
         }
         self.bind_load(load, Arc::new(Notify::new())).await
     }
@@ -652,7 +671,7 @@ impl Files {
             Arc::clone(&self.0.pinned),
         );
         if let Some((span, bytes)) = trailer {
-            load.supply(span, bytes, || progress.notified()).await;
+            load.supply(span, bytes);
         }
         self.bind_load(load, progress)
             .await
@@ -1109,4 +1128,22 @@ fn a_pending_bind_observes_runtime_shutdown() {
                 .is_err()
         );
     });
+}
+
+#[test]
+fn positions_do_not_cross_tables_in_one_file() {
+    let token = |name: &str| {
+        let files = Files::new(
+            vec![Location::Path("one.duckdb".into())],
+            Store::new(usize::MAX),
+            Some(name.into()),
+        )
+        .unwrap();
+        files
+            .0
+            .pin(0, Version::Local(42, std::time::UNIX_EPOCH, [0; 4]))
+            .unwrap();
+        files.0.position_revision(|_| vec![1]).unwrap()
+    };
+    assert_ne!(token("t1"), token("t2"));
 }

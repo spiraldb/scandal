@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
+use futures::FutureExt;
 use scandal::session::new_scan_session;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
@@ -9,7 +10,6 @@ use crate::plan::{Cell, Span, Step};
 use crate::scan::Memory;
 use crate::seam::{Load, Object, load};
 use crate::values::Store;
-use futures::FutureExt;
 use scandal_next_core::{Estimate, Link};
 
 fn part(object: u32, offset: u64, len: u32) -> Span {
@@ -216,9 +216,7 @@ fn a_supplied_suffix_pays_memory_but_only_the_original_trip() -> VortexResult<()
         || panic!("unexpected trip"),
         Default::default(),
     );
-    load.supply(suffix, vec![3, 4].into(), futures::future::pending)
-        .now_or_never()
-        .unwrap();
+    load.supply(suffix, vec![3, 4].into());
     let view = load.run(|_| unreachable!(), || unreachable!())?;
     assert_eq!(view.as_slice(), &[3, 4]);
     assert_eq!(link.mean_ns(), 30_000_000);
@@ -252,27 +250,15 @@ fn bind_pays_for_joined_bytes_through_the_last_view() -> VortexResult<()> {
 }
 
 #[test]
-fn a_synchronous_bind_waits_for_the_other_borrower() -> VortexResult<()> {
+fn a_synchronous_bind_is_independent_of_other_clients() -> VortexResult<()> {
     let bank = Memory::new(1);
-    let other: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-    let hold = bank.take(2, true, &other).unwrap();
+    let hold = bank.borrow(2);
     let root = Cell::read(part(0, 0, 2), |b| Ok(Step::Ready(b[0], 1)));
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let wake = wakes.clone();
-    let load = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), move || {
-        wake.fetch_add(1, SeqCst);
-    });
-    let mut hold = Some(hold);
-    let value = load.run(
-        |_| Ok(vec![42, 1].into()),
-        || {
-            drop(hold.take().unwrap());
-            assert_eq!(wakes.load(SeqCst), 1);
-            Ok(())
-        },
-    )?;
+    let load = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), || {});
+    let value = load.run(|_| Ok(vec![42, 1].into()), || unreachable!())?;
     assert_eq!(*value, 42);
-    assert_eq!(wakes.load(SeqCst), 1);
+    assert_eq!(bank.drawn(), 2);
+    drop(hold);
     assert_eq!(bank.drawn(), 0);
     Ok(())
 }
@@ -409,9 +395,7 @@ fn dropped_and_supplied_bytes_change_the_next_join() -> VortexResult<()> {
     let first = load.next_read().unwrap();
     assert_eq!(first.span(), part(0, 0, 4));
     drop(first);
-    load.supply(part(0, 1, 2), vec![1, 2].into(), futures::future::pending)
-        .now_or_never()
-        .unwrap();
+    load.supply(part(0, 1, 2), vec![1, 2].into());
     let a = load.next_read().unwrap();
     let b = load.next_read().unwrap();
     assert_eq!(a.span(), part(0, 0, 1));

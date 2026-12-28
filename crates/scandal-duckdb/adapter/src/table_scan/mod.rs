@@ -44,6 +44,10 @@ pub use self::files::file_spec;
 pub(crate) use self::files::{FooterBinding, FooterVersion, LastFooter, cacheable_local_version};
 
 pub(crate) use self::readers::Reader;
+pub(crate) type TakeState = Option<(
+    Arc<scandal_next::gather::Gather>,
+    Arc<crate::native_io::Latch>,
+)>;
 use crate::cpp;
 use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;
@@ -121,6 +125,7 @@ pub(crate) fn table_scan_bind(
     paths: Vec<String>,
     args: Vec<String>,
     allow_statistics: bool,
+    positioned: bool,
     result: &mut BindResultRef,
 ) -> VortexResult<TableBindState> {
     let session = &registration.session;
@@ -137,7 +142,7 @@ pub(crate) fn table_scan_bind(
             plans,
             extension,
         } => {
-            let file = next::Bound::bind(
+            let mut file = next::Bound::bind(
                 extension == "iceberg",
                 open,
                 plans.as_ref(),
@@ -146,6 +151,9 @@ pub(crate) fn table_scan_bind(
                 client_context,
                 allow_statistics,
             )?;
+            if positioned {
+                file.pin_positions(client_context)?;
+            }
             let dtype = file.plan.dtype().clone();
             let rows = file.cardinality();
             (BoundSource::Next(file), dtype, rows, remote)

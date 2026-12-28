@@ -212,21 +212,8 @@ impl<T: Send + Sync + 'static> Load<T> {
 
     /// Bytes already fetched to identify the object. Keep the original
     /// transfer sample instead of timing a second, in-memory delivery.
-    pub async fn supply<W: Future<Output = ()>>(
-        &mut self,
-        span: Span,
-        bytes: ByteBuffer,
-        mut wait: impl FnMut() -> W,
-    ) {
-        let credit = loop {
-            match self.bank.take(bytes.len(), true, &self.wake) {
-                Ok(credit) => break credit,
-                Err(waiter) => {
-                    waiter.park();
-                    wait().await;
-                }
-            }
-        };
+    pub fn supply(&mut self, span: Span, bytes: ByteBuffer) {
+        let credit = self.bank.borrow(bytes.len());
         self.io
             .lock()
             .completed
@@ -403,11 +390,5 @@ impl<T: Send + Sync + 'static> Load<T> {
             |o| String::from_utf8_lossy(&o.name).into_owned(),
         );
         vortex_err!("{name}{place}: {e}")
-    }
-}
-
-impl<T> Drop for Load<T> {
-    fn drop(&mut self) {
-        self.bank.handoff(&self.wake);
     }
 }

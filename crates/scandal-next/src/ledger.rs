@@ -120,9 +120,9 @@ pub(crate) struct History {
     pub version: u64,
     pub trials: u64,
     pub buyers: u64,
-    hits: f64,
+    pub(crate) hits: f64,
     rejects: f64,
-    last: u64,
+    pub(crate) last: u64,
     pub width: Option<u64>,
     pub opportunities: u64,
     cleared: f64,
@@ -176,24 +176,6 @@ impl History {
         (self.hits / n, self.rejects / n)
     }
 
-    // Stretches since the last purchase are opportunities forgone.
-    // Express each as the share of a perfect hit left after paying the step.
-    // Space probes quadratically in trials, discounted by observed hits.
-    // The initial unit of credit buys probe zero.
-    pub fn probe(self, batches: u64, saving: f64, risk: f64) -> Option<f64> {
-        if risk <= 0. {
-            return Some(0.5);
-        }
-        if self.buyers != 0 || saving <= 0. {
-            return None;
-        }
-        let age = batches.saturating_sub(self.last) as f64;
-        let credit = 1. + age * saving / (saving + risk);
-        let debt = (self.trials as f64 + 1.).powi(2) / (self.hits + 1.);
-        // A marginally funded probe ranks midway between hit and miss.
-        // More opportunities can eventually fund even a costly miss.
-        (credit >= debt).then_some(credit / (credit + debt))
-    }
     // A short residual supplies real row observations even if it
     // says little about clearing a page. Only required tests use a
     // prior. For optional work the probe budget funds exploration.

@@ -283,7 +283,7 @@ fn intersect_virtual_filters(
 }
 
 /// Since 2.0 some filters are ExpressionRef instead of TableFilterRef
-fn try_from_v2_virtual_column_filter(
+pub(crate) fn try_from_v2_virtual_column_filter(
     expr: &ExpressionRef,
 ) -> VortexResult<(Selection, Option<Range<u64>>)> {
     // DuckDB may combine an optional row-id IN list with an opaque
@@ -293,11 +293,9 @@ fn try_from_v2_virtual_column_filter(
     {
         return intersect_virtual_filters(and.children().map(try_from_v2_virtual_column_filter));
     }
-    let Some(ExpressionClass::BoundFunction(bfn)) = expr.as_class() else {
-        return Ok((Selection::All, None));
-    };
-    let Some(inner) = bfn.optional() else {
-        return Ok((Selection::All, None));
+    let inner = match expr.as_class() {
+        Some(ExpressionClass::BoundFunction(function)) => function.optional().unwrap_or(expr),
+        _ => expr,
     };
     match inner.as_class() {
         Some(ExpressionClass::BoundOperator(op))

@@ -140,7 +140,7 @@ fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, encoded: bool) -> VortexResul
         _ if encoded => array,
         DType::Utf8(_) | DType::Binary(_) => array
             .execute::<VarBinViewArray>(ctx)?
-            .compact_with_threshold(f64::INFINITY, ctx)?
+            .compact_buffers(ctx)?
             .into_array(),
         DType::List(..) => {
             list_from_list_view(array.execute::<ListViewArray>(ctx)?, ctx)?.into_array()
