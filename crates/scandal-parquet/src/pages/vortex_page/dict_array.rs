@@ -506,7 +506,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selected_codes_rank_across_unaligned_words() {
+    fn selected_codes_rank_across_unaligned_words() -> VortexResult<()> {
         for len in [1, 63, 64, 65, 191, 256] {
             let valid = BitBuffer::collect_bool(len + 5, |i| i % 3 != 0).slice(5..len + 5);
             let keep = BitBuffer::collect_bool(len + 7, |i| i % 5 != 0).slice(7..len + 7);
@@ -520,7 +520,9 @@ mod tests {
                 }
                 rank += u32::from(present);
             }
-            gather_selected(&valid, &keep, 17, &mut codes, &mut out, |i| Ok(i as u32)).unwrap();
+            gather_selected(&valid, &keep, 17, &mut codes, &mut out, |i| {
+                u32::try_from(i).map_err(|e| vortex_err!("{e}"))
+            })?;
             assert_eq!(codes.len(), expected.len());
             assert_eq!(
                 codes
@@ -532,5 +534,6 @@ mod tests {
                 expected
             );
         }
+        Ok(())
     }
 }
