@@ -12,6 +12,7 @@ use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
 use scandal::kernel::RowSet;
 use scandal_next::plan::{Buffer, Cell, Children, ColumnPlan as Plan, Step};
+use scandal_parquet::pages::decompress::FastPageDecompressor as Fast;
 use scandal_parquet::pages::{PageValidity, SparseChunkReader};
 use scandal_parquet::shredded_pack::nested_pages;
 use vortex_array::arrays::{BoolArray, PrimitiveArray};
@@ -42,7 +43,10 @@ impl Pack {
                     _ => (Arc::clone(item), element.as_ref().clone()),
                 }
             } else {
-                (Arc::new(self.field.as_ref().clone().with_nullable(false)), self.dtype.as_nonnullable())
+                (
+                    Arc::new(self.field.as_ref().clone().with_nullable(false)),
+                    self.dtype.as_nonnullable(),
+                )
             };
         // Other physical conversions stay with the general Arrow reader.
         if !matches!(
@@ -61,7 +65,11 @@ impl Pack {
         ) {
             return None;
         }
-        nodes.push(Node::Leaf(if self.dtype.is_list() { field.is_nullable() } else { self.field.is_nullable() }));
+        nodes.push(Node::Leaf(if self.dtype.is_list() {
+            field.is_nullable()
+        } else {
+            self.field.is_nullable()
+        }));
         let column = self
             .footer
             .metadata
@@ -226,21 +234,67 @@ impl Window {
         let leaf = pack.leaves[i];
         let (path, values) = pack.path(i).ok_or_else(|| vortex_err!("no element path"))?;
         let values = Arc::new(values);
-        let reader = Arc::new(SparseChunkReader::from_slices(pack.footer.len, slices)?);
-        let mut chunks = nested_pages(
-            reader,
-            Arc::clone(&pack.footer.metadata),
-            pack.group,
-            leaf,
-            self.indexes.get(i),
-            self.rows.clone(),
-        )
-        .map_err(|e| vortex_err!("{e}"))?;
-        let mut pages = chunks
-            .next()
-            .transpose()
-            .map_err(|e| vortex_err!("{e}"))?
-            .ok_or_else(|| vortex_err!("missing nested pages"))?;
+        // Keep the general reader for headers the fast parser cannot locate.
+        let mut pages = Vec::new();
+        let mut complete = true;
+        for (range, bytes) in slices {
+            let mut at = 0;
+            while at < bytes.len() {
+                let Some(head) = Fast::page_head(&bytes[at..])
+                    .filter(|h| h.len > 0 && h.len <= bytes.len() - at)
+                else {
+                    complete = false;
+                    break;
+                };
+                let raw = bytes.slice(at..at + head.len);
+                let offset = range.start + at as u64;
+                at += head.len;
+                if let Some(page) = Fast::v2_levels(&raw)? {
+                    let prefix = page.buffer().len();
+                    let footer = pack.footer.clone();
+                    let group = pack.group;
+                    let inflate: Arc<dyn Fn() -> VortexResult<Bytes> + Send + Sync> =
+                        Arc::new(move || {
+                            let meta = footer.metadata.row_group(group).column(leaf);
+                            let page = Fast::try_decode_page(&raw, offset, meta)?
+                                .ok_or_else(|| vortex_err!("invalid V2 page"))?;
+                            Ok(page.buffer().slice(prefix..))
+                        });
+                    pages.push((page, Some(inflate)));
+                } else {
+                    let meta = pack.footer.metadata.row_group(pack.group).column(leaf);
+                    let Some(page) = Fast::try_decode_page(&raw, offset, meta)? else {
+                        complete = false;
+                        break;
+                    };
+                    pages.push((page, None));
+                }
+            }
+            if !complete {
+                break;
+            }
+        }
+        if !complete {
+            pages.clear();
+            let reader = Arc::new(SparseChunkReader::from_slices(pack.footer.len, slices)?);
+            let mut chunks = nested_pages(
+                reader,
+                Arc::clone(&pack.footer.metadata),
+                pack.group,
+                leaf,
+                self.indexes.get(i),
+                self.rows.clone(),
+            )
+            .map_err(|e| vortex_err!("{e}"))?;
+            let mut reader = chunks
+                .next()
+                .transpose()
+                .map_err(|e| vortex_err!("{e}"))?
+                .ok_or_else(|| vortex_err!("missing nested pages"))?;
+            while let Some(page) = reader.get_next_page().map_err(|e| vortex_err!("{e}"))? {
+                pages.push((page, None));
+            }
+        }
         let rows = self.rows.end - self.rows.start;
         let keep = RowSet::from_range(0..rows);
         let mut carry = Carry::default();
@@ -252,7 +306,7 @@ impl Window {
         let mut flags = None::<Vec<bool>>;
         let mut parts = Vec::new();
         let mut weight = 0;
-        while let Some(page) = pages.get_next_page().map_err(|e| vortex_err!("{e}"))? {
+        for (page, inflate) in pages {
             weight += page.buffer().len();
             if matches!(page, Page::DictionaryPage { .. }) {
                 let meta = pack.footer.metadata.row_group(pack.group).column(leaf);
@@ -289,7 +343,11 @@ impl Window {
                 lists.valid.extend_from_slice(&present);
             }
             if !present.is_empty() {
-                let data = page.buffer().slice_ref(piece.data);
+                let data = if inflate.is_some() {
+                    Bytes::new()
+                } else {
+                    page.buffer().slice_ref(piece.data)
+                };
                 let present_count = present.iter().filter(|&&b| b).count();
                 let validity = if present_count == present.len() {
                     PageValidity::AllValid(present_count)
@@ -302,6 +360,7 @@ impl Window {
                 parts.push(Payload {
                     encoding: page.encoding(),
                     bytes: data,
+                    inflate,
                     validity,
                 });
             }

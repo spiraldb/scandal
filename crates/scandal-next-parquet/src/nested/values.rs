@@ -45,7 +45,16 @@ pub(super) struct Values {
 pub(super) struct Payload {
     pub encoding: Encoding,
     pub bytes: Bytes,
+    pub inflate: Option<Arc<dyn Fn() -> VortexResult<Bytes> + Send + Sync>>,
     pub validity: PageValidity,
+}
+
+impl Payload {
+    fn data(&self) -> VortexResult<Bytes> {
+        self.inflate
+            .as_ref()
+            .map_or_else(|| Ok(self.bytes.clone()), |read| read())
+    }
 }
 
 impl Values {
@@ -139,7 +148,7 @@ impl Values {
                 );
                 continue;
             }
-            let dense = self.decode(p.encoding, p.bytes.clone(), n)?;
+            let dense = self.decode(p.encoding, p.data()?, n)?;
             let dense = cast(&dense, self.field.data_type())?;
             let array = if let PageValidity::Nullable { valid, .. } = &p.validity {
                 let mut at = 0;
@@ -220,16 +229,23 @@ struct Selected {
 
 impl Codec for Selected {
     type Inputs = Vec<Span>;
-    type Opened = usize;
+    type Opened = (usize, Bytes);
     fn dtype(&self) -> DType {
         self.dtype.clone()
     }
     fn open(&self, part: u32, _: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
-        Ok(Step::Ready(part as usize, 0))
+        let i = part as usize;
+        let bytes = self.pages[i].data()?;
+        let weight = if self.pages[i].inflate.is_some() {
+            bytes.len()
+        } else {
+            0
+        };
+        Ok(Step::Ready((i, bytes), weight))
     }
     fn decode(
         &self,
-        run: Run<'_, usize>,
+        run: Run<'_, Self::Opened>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<vortex_array::ArrayRef> {
         let n = run.iter().map(|p| p.mask.true_count()).sum();
@@ -237,7 +253,7 @@ impl Codec for Selected {
         let hidden = !self.dtype.is_nullable()
             && run
                 .iter()
-                .any(|p| !self.pages[*p.opened].validity.is_all_present());
+                .any(|p| !self.pages[p.opened.0].validity.is_all_present());
         let dtype = if hidden {
             self.dtype.as_nullable()
         } else {
@@ -246,9 +262,9 @@ impl Codec for Selected {
         let array = if let Some(layout) = self.layout {
             let mut out = PageAccumulator::new(layout, n, ctx.allocator());
             for p in run.iter() {
-                let v = &self.pages[*p.opened];
+                let v = &self.pages[p.opened.0];
                 out.append_page(
-                    &v.bytes,
+                    &p.opened.1,
                     v.encoding,
                     v.validity.logical_len(),
                     &v.validity,
@@ -262,9 +278,9 @@ impl Codec for Selected {
         } else {
             let mut out = Codes::new(n, ctx.allocator());
             for p in run.iter() {
-                let v = &self.pages[*p.opened];
+                let v = &self.pages[p.opened.0];
                 out.append(
-                    &v.bytes,
+                    &p.opened.1,
                     &v.validity,
                     p.rows.start as usize,
                     p.mask.len(),
