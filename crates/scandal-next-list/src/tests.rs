@@ -212,3 +212,15 @@ fn shared_elements_are_read_once_even_after_filtering() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[test]
+fn absent_views_do_not_address_elements() -> Result<(), Error> {
+    let views = Mapping::Views {
+        offsets: &[u64::MAX, u64::MAX, 1],
+        sizes: &[1, 0, 2],
+    };
+    let result = views.resolve_packed(&RowSet::from_range(0..3), Some(&[false, true, true]), 3)?;
+    assert_eq!(result.rows(), &RowSet::from_range(1..3));
+    assert_eq!(result.unnest_count(Policy::Drop, true)?, 2);
+    Ok(())
+}
