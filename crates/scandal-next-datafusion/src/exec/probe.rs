@@ -21,13 +21,17 @@ pub(crate) struct DeferProbe;
 
 // Opening one output of a fan-in starts every input. Never defer an
 // individual partition of a join: even an unpolled stream owes a report.
+fn eager(plan: &Plan) -> bool {
+    (plan.is::<CoalescePartitionsExec>() || plan.is::<SortPreservingMergeExec>())
+        && plan.children()[0].output_partitioning().partition_count() > 1
+}
+
 fn defer(plan: Plan, ids: &[u64]) -> Result<Transformed<Plan>> {
     plan.transform_down(|node| {
         if node.is::<OnDemand>() {
             return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
         }
-        if (node.is::<CoalescePartitionsExec>() || node.is::<SortPreservingMergeExec>())
-            && node.children()[0].output_partitioning().partition_count() > 1
+        if eager(&node)
             && node.exists(|p| {
                 Ok(p.downcast_ref::<NextExec>().is_some_and(|scan| {
                     scan.dynamic
@@ -120,6 +124,18 @@ impl ExecutionPlan for OnDemand {
     ) -> Result<Arc<Statistics>> {
         Ok(Arc::clone(&input[0]))
     }
+    fn try_swapping_with_projection(&self, projection: &ProjectionExec) -> Result<Option<Plan>> {
+        // Let the merge decide whether the projection preserves its sort keys.
+        let projection = ProjectionExec::try_new_with_schema_metadata(
+            projection.expr().to_vec(),
+            self.0.clone(),
+            projection.schema().as_ref(),
+        )?;
+        Ok(self
+            .0
+            .try_swapping_with_projection(&projection)?
+            .map(|plan| Arc::new(Self(plan)) as Plan))
+    }
     fn gather_filters_for_pushdown(
         &self,
         _: FilterPushdownPhase,
@@ -142,7 +158,11 @@ impl ExecutionPlan for OnDemand {
         let [child] = children.as_slice() else {
             return internal_err!("OnDemand expects one input");
         };
-        Ok(Arc::new(Self(Arc::clone(child))))
+        // A later rewrite may have removed the fan-in.
+        if !eager(child) {
+            return Ok(child.clone());
+        }
+        Ok(Arc::new(Self(child.clone())))
     }
     fn with_new_children(self: Arc<Self>, children: Vec<Plan>) -> Result<Plan> {
         self.replace_children(
@@ -177,6 +197,7 @@ mod tests {
 
     use datafusion::common::stats::Precision;
     use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, col, lit};
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
     use datafusion::physical_plan::statistics::StatisticsContext;
     use datafusion::prelude::SessionContext;
     use futures::StreamExt;
@@ -193,6 +214,17 @@ mod tests {
         ));
         scan.dynamic.push(filter.clone());
         let scan = Arc::new(scan);
+        let order = LexOrdering::new([PhysicalSortExpr::new(key(), Default::default())]).unwrap();
+        let merge: Plan = Arc::new(SortPreservingMergeExec::new(order, scan.clone()));
+        let ids = [filter.expression_id().unwrap()];
+        let deferred = defer(merge, &ids)?.data;
+        assert!(deferred.is::<OnDemand>());
+        assert!(deferred.output_ordering().is_some());
+        let replaced = deferred.replace_children(
+            vec![scan.clone()],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        assert!(!replaced.is::<OnDemand>());
         let plan: Plan = Arc::new(CoalescePartitionsExec::new(scan.clone()));
         let other = DynamicFilterPhysicalExpr::new(vec![key()], lit(true));
         assert!(!defer(plan.clone(), &[other.expression_id().unwrap()])?.transformed);
@@ -212,10 +244,12 @@ mod tests {
 
     #[tokio::test]
     async fn deferred_input_preserves_partition_statistics_and_order() -> Result<()> {
-        let b = RecordBatch::try_from_iter([(
-            "b",
-            Arc::new(Int64Array::from(vec![42])) as arrow_array::ArrayRef,
-        )])?;
+        let b = RecordBatch::try_from_iter(["b", "c"].map(|name| {
+            (
+                name,
+                Arc::new(Int64Array::from(vec![42])) as arrow_array::ArrayRef,
+            )
+        }))?;
         let input = SessionContext::new()
             .read_batch(b)?
             .create_physical_plan()
@@ -225,6 +259,11 @@ mod tests {
             .compute(&probe, &StatisticsArgs::new().with_partition(Some(0)))?;
         assert_eq!(stats.num_rows, Precision::Exact(1));
         assert_eq!(probe.maintains_input_order(), vec![true]);
+        let probe = Arc::new(probe);
+        let projection = ProjectionExec::try_new([(key(), "b".to_owned())], probe.clone())?;
+        let narrowed = probe.try_swapping_with_projection(&projection)?.unwrap();
+        assert!(narrowed.is::<OnDemand>());
+        assert_eq!(narrowed.schema(), projection.schema());
         Ok(())
     }
 
