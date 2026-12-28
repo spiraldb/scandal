@@ -610,7 +610,7 @@ fn direct(bank: &Arc<Memory>, bell: Arc<AtomicUsize>) -> scan::Scan {
 }
 
 #[test]
-fn one_borrower_and_a_refund_wakes_the_other_scan() {
+fn each_scan_can_fund_its_head() {
     for limit in [1, 8] {
         let bank = Memory::new(limit);
         let first = direct(&bank, Arc::default());
@@ -624,18 +624,9 @@ fn one_borrower_and_a_refund_wakes_the_other_scan() {
         assert_eq!(bank.drawn(), 8);
         assert_eq!(bank.debt(), 8 - limit);
         assert_eq!(first.stats().debt_bytes, 8 - limit);
-        if limit == 1 {
-            assert!(second.next_read(1).is_none());
-            let before = bell.load(Relaxed);
-            drop(a);
-            assert!(bell.load(Relaxed) > before);
-            assert_eq!(bank.drawn(), 0);
-        } else {
-            // Owning ordinary bytes confers no privilege to borrow.
-            let b = second.next_read(1).unwrap();
-            assert_eq!(bank.debt(), 8);
-            drop((a, b));
-        }
+        let b = second.next_read(1).unwrap();
+        assert_eq!(bank.debt(), 16 - limit);
+        drop((a, b));
         let read = second.next_read(2).unwrap();
         read.complete(3, Ok(vec![0; 8].into()));
         let out = advance(&mut v).unwrap();
@@ -643,7 +634,7 @@ fn one_borrower_and_a_refund_wakes_the_other_scan() {
         assert_eq!(bank.drawn(), 8);
         assert!(matches!(advance(&mut v), Ok(Progress::Done)));
         assert_eq!(bank.drawn(), 8);
-        assert_eq!(bank.peak(), if limit == 1 { 8 } else { 16 });
+        assert_eq!(bank.peak(), 16);
         drop(out);
         assert_eq!(bank.drawn(), 0);
         assert_eq!(finish(&first, &mut w).unwrap(), (0..8).collect::<Vec<_>>());
@@ -1036,7 +1027,7 @@ fn an_underestimated_page_waits_for_its_turn_to_borrow() {
 }
 
 #[test]
-fn grouped_pieces_wait_for_another_borrower_before_publishing() {
+fn grouped_pieces_publish_despite_an_outstanding_loan() {
     let bank = Memory::new(8);
     let plan = direct_plan();
     let key = vortex_expr::col("a").bind(plan.dtype()).unwrap();
@@ -1063,9 +1054,6 @@ fn grouped_pieces_wait_for_another_borrower_before_publishing() {
     assert!(matches!(advance(&mut other.worker()), Ok(Progress::Idle)));
     let loan = other.next_read(2).unwrap();
     read.complete(3, Ok((0..8u8).collect::<Vec<_>>().into()));
-    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
-    assert_eq!(bank.peak(), 16);
-    drop(loan);
     let mut groups = 0;
     loop {
         match advance(&mut worker).unwrap() {
@@ -1075,6 +1063,7 @@ fn grouped_pieces_wait_for_another_borrower_before_publishing() {
         }
     }
     assert_eq!(groups, 8);
+    drop(loan);
     assert_eq!(scan.stats().reads, 1);
     assert_eq!(bank.drawn(), 0);
 }

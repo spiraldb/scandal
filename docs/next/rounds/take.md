@@ -5,8 +5,8 @@ has its own Gather and polls its reads. Announce up to the limit reported by max
 per ID. Cancel by ID, or end and drain. Drop aborts outstanding work.
 The Rust stream yields Delivery. `arrow()` gives (ID, live rows, missing
 input ordinals). Gaps, out-of-range and deleted addresses are missing.
-Announce and cancel on either handle. A suspended poll hands back exclusive
-borrowing rights. Errors abort outstanding reads. A resolved Iceberg directory
+Each client can borrow for one delivery head and its dependencies.
+Errors abort outstanding reads. A resolved Iceberg directory
 is shared between clients. See scandal-next-datafusion/examples/epoch.rs. There is no forecast for
 unseen positions. Increase lookahead while pages_decoded per row falls.
 [Two batches](lookups2.md) suffice for these Parquet and Vortex blocks.

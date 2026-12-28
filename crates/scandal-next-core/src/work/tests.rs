@@ -105,30 +105,24 @@ mod models {
     }
 
     #[test]
-    fn loom_a_refund_racing_the_other_heads_request() {
+    fn loom_two_heads_may_borrow_during_repayment() {
         check(|| {
             let bank = Memory::new(1);
-            let first: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-            let charge = bank.take(2, true, &first).unwrap();
-            let calls = Arc::new(AtomicUsize::new(0));
-            let called = calls.clone();
-            let second: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                called.fetch_add(1, Relaxed);
-            });
-            let t = thread::spawn(move || drop(charge));
-            let got = park(bank.take(2, true, &second));
+            let first = bank.borrow(2);
+            let t = thread::spawn(move || drop(first));
+            let second = bank.borrow(2);
             t.join().unwrap();
-            assert_eq!(usize::from(got.is_some()) + calls.load(Relaxed), 1);
-            assert_eq!(bank.peak(), 2);
+            assert_eq!(bank.drawn(), 2);
+            drop(second);
+            assert_eq!(bank.drawn(), 0);
         })
     }
 
     #[test]
-    fn loom_partial_repayment_leaves_the_waiter_armed_for_handoff() {
+    fn loom_partial_repayment_leaves_the_waiter_armed_for_capacity() {
         check(|| {
             let bank = Memory::new(1);
-            let first: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-            let mut charge = bank.take(3, true, &first).unwrap();
+            let mut charge = bank.borrow(3);
             let refund = charge.split(1);
             let calls = Arc::new(AtomicUsize::new(0));
             let called = calls.clone();
@@ -136,12 +130,12 @@ mod models {
                 called.fetch_add(1, Relaxed);
             });
             let t = thread::spawn(move || drop(refund));
-            assert!(park(bank.take(1, true, &second)).is_none());
+            assert!(park(bank.take(1, false, &second)).is_none());
             t.join().unwrap();
             assert_eq!(calls.load(Relaxed), 0);
-            bank.handoff(&first);
+            drop(charge);
             assert_eq!(calls.load(Relaxed), 1);
-            assert!(park(bank.take(1, true, &second)).is_some());
+            assert!(park(bank.take(1, false, &second)).is_some());
         })
     }
 

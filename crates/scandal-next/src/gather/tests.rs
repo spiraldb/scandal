@@ -1032,8 +1032,8 @@ fn later_short_read_does_not_hide_a_wider_cached_range() {
 }
 
 #[test]
-fn a_scan_returns_the_shared_bank_to_a_waiting_gather() {
-    let (g, calls) = fixture(1);
+fn a_gather_finishes_while_a_scan_holds_a_loan() {
+    let (g, _) = fixture(1);
     let query = crate::scan::Query {
         rows: None,
         filter: None,
@@ -1051,10 +1051,6 @@ fn a_scan_returns_the_shared_bank_to_a_waiting_gather() {
     assert!(g.stats().debt_bytes > 0);
     g.announce(1, Arc::from([2, 0, 2])).unwrap();
     g.end();
-    assert!(!g.turn().unwrap());
-    let before = calls.load(Relaxed);
-    drop((worker, scan, read));
-    assert!(calls.load(Relaxed) > before);
     while g.turn().unwrap() {}
     land(g.next_read(2).unwrap());
     while g.turn().unwrap() {}
@@ -1062,7 +1058,7 @@ fn a_scan_returns_the_shared_bank_to_a_waiting_gather() {
         panic!("missing delivery")
     };
     assert_eq!(values(&batch, &g), [2, 0, 2]);
-    drop(batch);
+    drop((worker, scan, read, batch));
     assert_eq!(g.io.memory.drawn(), 0);
 }
 

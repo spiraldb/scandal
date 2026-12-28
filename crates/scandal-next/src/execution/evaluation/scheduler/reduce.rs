@@ -288,7 +288,6 @@ impl File {
         self.release_pages(&strip.rows, 0..end);
         strip.claim.get().unwrap().deliver();
         if self.ranked {
-            d.io.memory.handoff(&d.io.wake);
             d.retry();
         } else {
             let ahead = self.strip(i).ahead.lock().take();

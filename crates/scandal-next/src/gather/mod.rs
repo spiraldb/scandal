@@ -112,12 +112,6 @@ pub struct Gather {
     packed: AtomicU64,
 }
 
-impl Drop for Gather {
-    fn drop(&mut self) {
-        self.io.memory.handoff(&self.io.wake)
-    }
-}
-
 impl Gather {
     pub fn open(plan: Arc<Plan>, columns: Vec<usize>, config: Config) -> VortexResult<Arc<Self>> {
         Self::open_with_position(plan, columns, config, None)
@@ -287,7 +281,6 @@ impl Gather {
             }
             drop(batch);
             if i == 0 {
-                self.io.memory.handoff(&self.io.wake);
                 self.retry();
             }
             self.io.blocked.store(false, Release);
@@ -393,14 +386,7 @@ impl Gather {
                 if !users.is_empty() {
                     break;
                 }
-                credit = match self.io.memory.take(cost, true, &self.io.wake) {
-                    Ok(credit) => credit,
-                    Err(waiter) => {
-                        drop(q);
-                        waiter.park();
-                        return Ok(false);
-                    }
-                };
+                credit = self.io.memory.borrow(cost);
             }
             *batch.credit.lock() = Some(credit);
             batch.admitted.store(true, Release);
@@ -477,14 +463,8 @@ impl Gather {
         };
         drop(abandoned);
         self.clear_recent();
-        self.io.memory.handoff(&self.io.wake);
         (self.notify)();
         e
-    }
-
-    /// A caller that stops polling may no longer be the sole borrower.
-    pub fn handoff(&self) {
-        self.io.memory.handoff(&self.io.wake);
     }
 
     pub fn max_batch_rows(&self) -> usize {
@@ -565,7 +545,6 @@ impl Gather {
         drop(q);
         drop(old);
         drop(retired);
-        self.io.memory.handoff(&self.io.wake);
         self.retry();
         self.changed();
         (self.notify)();
@@ -681,7 +660,7 @@ impl Gather {
     }
 
     // Only a job with a subscriber at the delivery head may borrow.
-    // Others wait for promotion. A competing borrower wakes the head.
+    // Others wait for promotion.
     fn storage(&self, bytes: usize, job: &Ready) -> Option<Charge> {
         let mut credit = self.io.memory.empty();
         if credit.extend(bytes) {
@@ -701,12 +680,7 @@ impl Gather {
                 .iter()
                 .any(|b| Arc::as_ptr(b) == w.as_ptr()),
         };
-        if !needed {
-            return None;
-        }
-        let result = self.io.memory.take(bytes, true, &self.io.wake);
-        drop(q);
-        result.map_err(|w| w.park()).ok()
+        needed.then(|| self.io.memory.borrow(bytes))
     }
 
     /// Read traffic, link, bank and ready work use scan units. Counters

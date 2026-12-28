@@ -51,7 +51,6 @@ impl Scheduler {
             return;
         }
         drop(path);
-        self.io.memory.handoff(&self.io.wake);
         self.retry();
     }
 

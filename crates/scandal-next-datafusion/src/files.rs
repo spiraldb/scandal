@@ -490,7 +490,7 @@ impl Files {
         )?;
         let mut load = Load::new(&root, session, &[]);
         if let Some(body) = body {
-            load.supply(span, body, || async {}).await;
+            load.supply(span, body);
         }
         load.run_async(|span| self.read(span), || async {}).await
     }
@@ -558,7 +558,7 @@ impl Files {
             Arc::clone(&self.0.pinned),
         );
         if let Some((span, bytes)) = trailer {
-            load.supply(span, bytes, || progress.notified()).await;
+            load.supply(span, bytes);
         }
         load.run_async(|span| self.read(span), || progress.notified())
             .await

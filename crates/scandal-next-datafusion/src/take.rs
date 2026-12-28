@@ -205,7 +205,6 @@ impl Stream for Take {
             return Poll::Ready(None);
         }
         let Poll::Ready(result) = self.drive(cx) else {
-            self.gather.handoff();
             return Poll::Pending;
         };
         if !matches!(result, Ok(Some(_))) {
