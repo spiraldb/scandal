@@ -38,7 +38,7 @@ async fn independent_epochs() -> Result<()> {
             ]),
         )?;
         take.cancel(1);
-        take.announce(3, Arc::from([9]))?;
+        take.announce(3, Arc::from([4, 4]))?;
         take.end();
         let (id, rows, missing) = take.arrow().try_next().await?.unwrap();
         assert_eq!(id, 2);
@@ -52,7 +52,13 @@ async fn independent_epochs() -> Result<()> {
             ])
         );
         if i != 0 {
-            assert_eq!(take.try_next().await?.unwrap().id, 3);
+            let (id, nulls, missing) = take.arrow().try_next().await?.unwrap();
+            assert_eq!(id, 3);
+            assert!(missing.is_empty());
+            assert_eq!(
+                nulls.column(0).as_ref(),
+                &Int64Array::from(vec![None, None])
+            );
             assert!(take.try_next().await?.is_none());
         }
         Ok::<_, datafusion::common::DataFusionError>(())
