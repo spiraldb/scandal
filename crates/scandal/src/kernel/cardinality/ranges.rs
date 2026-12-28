@@ -192,7 +192,7 @@ impl Selection {
             return Some(before.unwrap_or(1).min(1));
         }
         if let Some(n) = before
-            && facts.bounds.is_some()
+            && facts.bounds.or(facts.sampled_range).is_some()
         {
             return Some(self.values.estimate(n, facts));
         }
@@ -254,7 +254,7 @@ impl Values {
             Self::Typical { negated, .. } => return fallback(*negated),
             Self::Ranges(spans) => spans,
         };
-        let Some((lo, hi)) = facts.bounds else {
+        let Some((lo, hi)) = facts.bounds.or(facts.sampled_range) else {
             let all = universe();
             return fallback(
                 spans.first().is_some_and(|r| r.start == all.start)

@@ -13,6 +13,8 @@ pub struct ColumnFacts {
     pub(crate) distinct: Option<Cardinality>,
     pub(crate) nulls: Option<u64>,
     pub(crate) bounds: Option<(i128, i128)>,
+    // Only for interpolation. Never a bound on unseen files.
+    pub(crate) sampled_range: Option<(i128, i128)>,
     pub(crate) exact_extrema: bool,
     pub(crate) strings: Option<Arc<(String, String)>>,
 }
@@ -74,8 +76,9 @@ impl ColumnFacts {
         };
         Self {
             nulls,
-            strings: None,
+            sampled_range: None,
             distinct: None,
+            strings: None,
             bounds: Self::supports(dtype).then(bounds).flatten(),
             exact_extrema: false,
         }
@@ -120,6 +123,7 @@ impl ColumnFacts {
                     std::cmp::max(&a.1, &b.1).clone(),
                 ))
             }),
+            sampled_range: None,
             exact_extrema: self.exact_extrema && other.exact_extrema,
         }
     }
