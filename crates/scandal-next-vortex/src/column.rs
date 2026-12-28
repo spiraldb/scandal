@@ -9,6 +9,7 @@ use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::dict::Dict;
 use vortex_layout::layouts::flat::Flat;
+use vortex_layout::layouts::indexed::Indexed;
 use vortex_layout::layouts::list::{
     ELEMENTS_CHILD_INDEX, List, OFFSETS_CHILD_INDEX, VALIDITY_CHILD_INDEX,
 };
@@ -79,7 +80,7 @@ impl Column {
         if layout.is::<Chunked>() {
             return self.chunks(layout);
         }
-        if layout.is::<LegacyStats>() {
+        if layout.is::<LegacyStats>() || layout.is::<Indexed>() {
             return self.plan(&child(layout, 0)?);
         }
         vortex_bail!("a {} layout is not supported here", layout.encoding_id())
