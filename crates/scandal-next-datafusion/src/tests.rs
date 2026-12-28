@@ -15,11 +15,11 @@ use scandal::kernel::RowSet;
 use scandal_datafusion::rules::AggregatePushdownRule;
 use scandal_datafusion::rules::aggregate::AggregateSource;
 use scandal_datafusion::{TranslatedFilter, translate_physical_expr};
-use scandal_next::plan::{Cell, Plan};
+use scandal_next::plan::{Cell, Directory, Evidence, Plan};
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Decimal128Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -517,4 +517,46 @@ async fn dynamic_filters_are_not_duplicated_or_kept_with_topn() -> datafusion::c
         "NextExec kept both top_n and dynamic filter:\n{sort_text}"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn a_manifest_bound_proves_decimal_sums_without_dense_addresses() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("prices.parquet");
+    let prices = Decimal128Array::from(vec![100, 200, 300]).with_precision_and_scale(15, 2).unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("k", Arc::new(Int64Array::from(vec![1, 1, 1])) as ArrayRef),
+        ("price", Arc::new(prices) as ArrayRef),
+    ]).unwrap();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(), batch.schema(), None,
+    ).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    for bounded in [false, true] {
+        let mut table = NextTable::open([path.clone()]).await.unwrap();
+        let inner = Arc::get_mut(&mut table.0).unwrap();
+        let mut plan = Directory::plan(
+            inner.plan.dtype().clone(), vec![Cell::ready(Arc::clone(&inner.plan))],
+        );
+        if bounded {
+            plan = plan.with_evidence(Evidence::RowBound(3));
+        }
+        inner.plan = Arc::new(plan);
+        inner.columns = None;
+        let builder = SessionStateBuilder::new()
+            .with_config(SessionConfig::new().with_target_partitions(2))
+            .with_default_features();
+        let ctx = SessionContext::new_with_state(crate::register_rules(builder).build());
+        ctx.register_table("t", Arc::new(table)).unwrap();
+        let plan = ctx.sql("select k, sum(price) from t group by k").await.unwrap()
+            .create_physical_plan().await.unwrap();
+        let text = displayable(plan.as_ref()).indent(false).to_string();
+        assert_eq!(text.contains("emit=group_by"), bounded, "{text}");
+        let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+        let sums = batches.iter().flat_map(|batch| {
+            batch.column(1).as_any().downcast_ref::<Decimal128Array>().unwrap().iter()
+        }).collect::<Vec<_>>();
+        assert_eq!(sums, [Some(600)]);
+    }
 }
