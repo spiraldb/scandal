@@ -11,8 +11,8 @@ use std::sync::{Arc, Weak};
 use parking_lot::{Condvar, Mutex};
 use scandal::sync::WaitQueue;
 use scandal_next::files::Reader as FileReader;
-use scandal_next::scan::{QueuedReader, ReaderQueue, Scan};
-use vortex::error::{VortexResult, vortex_err};
+use scandal_next::scan::{QueuedReader, Read, ReaderQueue, Scan};
+use vortex::error::vortex_err;
 
 use super::next::{File, now};
 use crate::cpp;
@@ -23,7 +23,6 @@ use crate::native_io::{FsFile, NATIVE_IO_STATS, panic_message};
 /// into DuckDB can itself run a task, so it cannot hold the drain lock.
 #[derive(Default)]
 struct Submissions {
-    queue: ReaderQueue,
     state: Mutex<Submitting>,
     idle: Condvar,
 }
@@ -47,7 +46,7 @@ impl Drop for Submission<'_> {
 }
 
 impl Submissions {
-    fn submit(&self, schedule: impl FnOnce(&ReaderQueue)) {
+    fn submit(&self, schedule: impl FnOnce()) {
         let mut state = self.state.lock();
         if state.closed {
             return;
@@ -55,7 +54,7 @@ impl Submissions {
         state.active += 1;
         drop(state);
         let _submission = Submission(self);
-        schedule(&self.queue);
+        schedule();
     }
 
     fn drain(&self) {
@@ -70,7 +69,8 @@ impl Submissions {
 /// DuckDB's executor for the async tasks of one scan.
 pub(super) struct AsyncPool {
     executor: NonNull<cpp::duckdb_vx_readers_>,
-    queue: Submissions,
+    queue: ReaderQueue,
+    submissions: Submissions,
 }
 
 // SAFETY: DuckDB schedules tasks from any thread.
@@ -90,7 +90,8 @@ impl AsyncPool {
         Some((
             Self {
                 executor: NonNull::new(pool)?,
-                queue: Submissions::default(),
+                queue: ReaderQueue::default(),
+                submissions: Submissions::default(),
             },
             usize::try_from(threads).unwrap_or(usize::MAX),
         ))
@@ -167,22 +168,26 @@ impl Reading {
         if !self.has_tasks() {
             self.bells.pass(self.scan.more_reads());
         }
-        let sent = now();
-        let bytes = self.perform(&read, reader);
-        read.complete_timed(sent, now, bytes);
+        self.complete(read, reader);
         true
     }
 
-    fn perform(&self, read: &scandal_next::scan::Read, reader: &mut FileReader<FsFile>) -> VortexResult<vortex::buffer::ByteBuffer> {
-        catch_unwind(AssertUnwindSafe(|| self.file.fetch_read(read, reader)))
-            .unwrap_or_else(|panic| Err(vortex_err!("a read panicked: {}", panic_message(&*panic))))
+    fn complete(&self, read: Read, reader: &mut FileReader<FsFile>) {
+        let sent = now();
+        let bytes = catch_unwind(AssertUnwindSafe(|| self.file.fetch_read(&read, reader)))
+            .unwrap_or_else(|panic| Err(vortex_err!("a read panicked: {}", panic_message(&*panic))));
+        read.complete_timed(sent, now, bytes);
     }
 
     /// After a pipeline step or async completion. Only queued calls count against demand.
     pub fn keep_reading(self: &Arc<Self>) {
         let Some(pool) = &self.pool else { return };
-        pool.queue.submit(|queue| {
-            for queued in queue.fill(&self.scan) {
+        let batch = pool.queue.fill(&self.scan);
+        if batch.len() == 0 {
+            return;
+        }
+        pool.submissions.submit(|| {
+            for queued in batch {
                 let task = Box::into_raw(Box::new(Reader(Arc::downgrade(self), queued)));
                 let mut error = ptr::null_mut();
                 // SAFETY: the pool is live, and DuckDB frees the task.
@@ -203,7 +208,7 @@ impl Reading {
             // Close demand, then wait for submissions that already took a
             // batch. A landing inside CancelAndDrain must see an empty queue.
             self.scan.cancel(vortex_err!("DuckDB stopped reading"));
-            pool.queue.drain();
+            pool.submissions.drain();
             // SAFETY: the pool is live. This is not one of its threads.
             unsafe { cpp::duckdb_vx_readers_end(pool.executor.as_ptr()) }
         }
@@ -226,20 +231,8 @@ impl Reader {
                 return;
             };
             NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
-            let mut reader = FileReader::default();
-            let mut current = read;
-            loop {
-                let sent = now();
-                let bytes = reading.perform(&current, &mut reader);
-                current.complete_timed(sent, now, bytes);
-                if reading.file.interrupted() {
-                    return reading.scan.cancel(vortex_err!("DuckDB query interrupted"));
-                }
-                let Some(next) = reading.scan.next_read(now()) else { break };
-                current = next;
-                NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
-                reading.keep_reading();
-            }
+            // Give the shared pool another scheduling decision after each read.
+            reading.complete(read, &mut FileReader::default());
             reading.keep_reading();
         }));
         if let Err(panic) = result {
@@ -277,12 +270,12 @@ impl Drop for Readers {
 #[test]
 fn scheduling_does_not_hold_the_drain_lock() {
     let queue = Submissions::default();
-    queue.submit(|_| {
+    queue.submit(|| {
         assert_eq!(queue.state.try_lock().unwrap().active, 1);
-        queue.submit(|_| assert_eq!(queue.state.try_lock().unwrap().active, 2));
+        queue.submit(|| assert_eq!(queue.state.try_lock().unwrap().active, 2));
     });
     queue.drain();
-    queue.submit(|_| panic!("scheduled after drain"));
+    queue.submit(|| panic!("scheduled after drain"));
 }
 
 #[cfg(test)]
