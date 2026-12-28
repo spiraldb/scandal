@@ -156,7 +156,7 @@ impl Reading {
         self.pool.is_some()
     }
 
-    /// A worker without an async pool pulls only when it has no decode ready.
+    /// A pipeline worker pulls on demand or before it parks, without an async pool.
     pub fn read_one(&self, reader: &mut FileReader<FsFile>) -> bool {
         let Some(read) = self.scan.next_read(now()) else {
             return false;

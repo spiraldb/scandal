@@ -491,7 +491,11 @@ impl Host {
                                 break epoch;
                             }
                         }
-                        Ok(Progress::Continue) => {}
+                        Ok(Progress::Continue) => {
+                            if !self.reading.has_tasks() && scan.more_reads() > 0 {
+                                self.reading.read_one(&mut reader);
+                            }
+                        }
                     }
                 }
             };
