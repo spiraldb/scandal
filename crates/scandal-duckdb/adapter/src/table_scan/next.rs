@@ -130,7 +130,10 @@ impl Bound {
         }
         let (limit, bank) = memory(context);
         let store = cache.zip(current).map(|(store, _)| Arc::clone(store.get_or_init(|| {
-            Store::with_workers(limit, vortex_utils::parallelism::get_available_parallelism().unwrap_or(1))
+            let values = Store::with_workers(limit, vortex_utils::parallelism::get_available_parallelism().unwrap_or(1));
+            #[cfg(feature = "_test-harness")]
+            NATIVE_IO_STATS.first_store.get_or_init(|| Arc::downgrade(&values));
+            values
         })));
         let link = if files.remote { LinkEstimate::OBJECT_STORE } else { LinkEstimate::LOCAL_DISK };
         // SAFETY: the bind result and its values live until this call returns.

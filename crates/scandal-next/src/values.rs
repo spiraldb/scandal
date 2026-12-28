@@ -47,6 +47,7 @@ struct Entry {
 
 #[derive(Default)]
 struct State {
+    hits: u64,
     values: FxHashMap<Key, Entry>,
     rank: BTreeSet<(u64, Key)>,
 }
@@ -91,20 +92,27 @@ impl Store {
         self.used.load(Relaxed) == 0
     }
 
+    /// Successful lookups, including entries since evicted.
+    pub fn hits(&self) -> u64 {
+        self.shards.iter().map(|s| lock(s).hits).sum()
+    }
+
     fn shard(&self, key: &Key) -> &Mutex<State> {
         &self.shards[shard(key, self.shards.len())]
     }
 
     pub(crate) fn get(&self, key: &Key) -> Option<Value> {
         let mut state = lock(self.shard(key));
-        let State { values, rank } = &mut *state;
+        let State { values, rank, .. } = &mut *state;
         let entry = values.get_mut(key)?;
         rank.remove(&(entry.priority.to_bits(), key.clone()));
         entry.hits = entry.hits.saturating_add(1);
         entry.priority =
             f64::from_bits(self.floor.load(Relaxed)) + entry.density * entry.hits as f64;
         rank.insert((entry.priority.to_bits(), key.clone()));
-        Some(entry.value.clone())
+        let value = entry.value.clone();
+        state.hits += 1;
+        Some(value)
     }
 
     pub(crate) fn insert(&self, key: Key, value: Value, weight: usize, cost: f64) {
