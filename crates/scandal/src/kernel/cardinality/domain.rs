@@ -228,6 +228,12 @@ mod tests {
             scan.distinct(FieldOrdinal(0), &recurring, None),
             Some(Estimate(3))
         );
+        let nullable = or(eq(col("x"), lit(5_i64)), is_null(col("x")));
+        let scan = Estimate(40).estimate(&schema(), [&nullable], |_| recurring.clone());
+        assert_eq!(
+            scan.distinct(FieldOrdinal(0), &recurring, None),
+            Some(Estimate(1))
+        );
         let growing = bounds(1, 4).sample(bounds(17, 20), 5);
         assert_eq!(growing.distinct(Estimate(40)), Some(Estimate(20)));
         let missing = bounds(1, 4).sample(ColumnFacts::default(), 5);

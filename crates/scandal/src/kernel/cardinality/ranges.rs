@@ -192,7 +192,7 @@ impl Selection {
             return Some(before.unwrap_or(1).min(1));
         }
         if let Some(n) = before
-            && facts.bounds.or(facts.sampled_range).is_some()
+            && self.values.domain(facts).is_some()
         {
             return Some(self.values.estimate(n, facts));
         }
@@ -230,6 +230,17 @@ impl Selection {
 }
 
 impl Values {
+    // Only interpolate ranges. A sparse sample gives no frequency for
+    // individual keys. Equality and IN use the distinct count when known.
+    fn domain(&self, facts: &ColumnFacts) -> Option<(i128, i128)> {
+        facts.bounds.or_else(|| match self {
+            Self::Ranges(spans) if spans.iter().any(|r| r.end != r.start + i256::ONE) => {
+                facts.sampled_range
+            }
+            _ => None,
+        })
+    }
+
     fn constant(&self) -> Option<bool> {
         match self {
             Self::Ranges(spans) if spans.is_empty() => Some(false),
@@ -254,12 +265,7 @@ impl Values {
             Self::Typical { negated, .. } => return fallback(*negated),
             Self::Ranges(spans) => spans,
         };
-        // A sparse sample does not give a frequency for individual keys.
-        // Equality and IN use counted_keys when the population is credible.
-        let sample = facts
-            .sampled_range
-            .filter(|_| spans.iter().any(|r| r.end != r.start + i256::ONE));
-        let Some((lo, hi)) = facts.bounds.or(sample) else {
+        let Some((lo, hi)) = self.domain(facts) else {
             let all = universe();
             return fallback(
                 spans.first().is_some_and(|r| r.start == all.start)
