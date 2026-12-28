@@ -1,13 +1,13 @@
 # Scandal-owned filters in DuckDB 2.0
 
-The scan removes its predicates at bind. Cardinality::filtered estimates each required predicate once.
+The scan removes its predicates at bind. DuckDB bindings reuse the estimate until the filters or input change.
 Both DataFusion paths use the same estimator. Unknown selectivity is one fifth. No planning reads.
 Integer, date and unscaled decimal intervals use uniform density. Literal membership deduplicates
 keys and intersects other constraints. Across columns AND takes the smallest marginal and OR the
 largest. A unique limiting conjunct retains its domain so OR can union disjoint arms.
-UTF-8 bounds settle constants and exclusions. DuckDB gets typed bounds from pinned files only.
-Directories widen nullable fields including structs. Replayed scans supply no proofs. Stored table
-filters and projected references bind separately. DuckDB keeps potentially throwing casts.
+UTF-8 bounds settle constants and exclusions. Only whole-input facts supply proofs, including
+pinned footers and directory-wide Hive and filename zones. Replayed scans supply no proofs.
+Stored and projected references bind separately. DuckDB keeps throwing CASE and FILTER conditions.
 
 P = Parquet, V = Vortex. d = TPC-DS SF1, h = TPC-H SF1, x = TPC-DS SF10. DuckDB GET inputs
 come from ExtractGetStats. Truth uses count(*) and count(distinct key) over the same static filters.
@@ -55,6 +55,6 @@ Other unchanged plans above 1.2× in bench/summary were not retimed. P Q62/Q86 m
 correct 366 date rows. P Q93 also matches. Reason rows are 7 vs 1. V Q29 joins returns to items
 before sales instead of catalog sales first. Ours wrong on dates (364 vs 30 and 122).
 
-DuckDB passes 335 parallel and 92 serial tests and 2160 generated comparisons. A wider check
+DuckDB passes 336 parallel and 97 serial tests and 2160 generated comparisons. A wider check
 of 108000 comparisons finds 37 DECIMAL(38) sum/average overflow disagreements, all reproduced
 on trunk. Native alone errors 33 times and Scandal alone four. See bench/ownest/verify.

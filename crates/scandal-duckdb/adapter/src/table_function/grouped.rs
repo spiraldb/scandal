@@ -269,6 +269,6 @@ pub fn pushdown_grouped_aggregates(
         return Ok(false);
     };
 
-    bind_data.filters.required.extend(filters);
+    bind_data.required_mut().extend(filters);
     Reduction::new(bind_data, keys, measures, rows)?.bind(bind_data)
 }

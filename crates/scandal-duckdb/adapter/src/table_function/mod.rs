@@ -36,6 +36,7 @@ pub use self::unnest::set_unnest_projected_subfields;
 
 use std::fmt;
 use std::fmt::Formatter;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 
 use itertools::Itertools;
@@ -98,6 +99,7 @@ pub struct BindState {
     pub session: VortexSession,
     pub(crate) revision: Vec<u8>,
     pub filters: FilterConjuncts,
+    filtered_rows: OnceLock<(Cardinality, Cardinality)>,
     pub columns: Vec<DuckdbField>,
     reduction: Option<reduction::BoundReduction>,
     // Whether the bound scan targets remote object storage / HTTP URLs.
@@ -116,6 +118,13 @@ pub struct BindState {
 assert_impl_all!(BindState: Send, Clone);
 
 impl BindState {
+    // The join search revisits a binding. Compute selectivity (including
+    // normalization of literal sets) only once per set of owned filters.
+    fn required_mut(&mut self) -> &mut Vec<Expression> {
+        self.filtered_rows.take();
+        &mut self.filters.required
+    }
+
     pub(crate) fn needs_survivor_limit(&self) -> bool {
         !self.pinned_reader
             || self.positions.is_some()
@@ -129,6 +138,7 @@ impl BindState {
             first_cardinality: Cardinality::Estimate(1),
             session: crate::SESSION.clone(),
             filters: FilterConjuncts::default(),
+            filtered_rows: OnceLock::new(),
             columns: vec![],
             reduction: None,
             is_remote: false,
@@ -160,6 +170,7 @@ impl BindState {
             first_cardinality,
             session,
             filters: FilterConjuncts::default(),
+            filtered_rows: OnceLock::new(),
             columns,
             reduction: None,
             is_remote,
@@ -245,14 +256,21 @@ pub fn optimize_and_bind(expr: Expression, dtype: &DType) -> VortexResult<BoundE
 pub(crate) fn cardinality(
     bind: &BindState,
     files: u64,
-    facts: impl FnMut(scandal::plan::FieldOrdinal) -> ColumnFacts,
+    mut facts: impl FnMut(scandal::plan::FieldOrdinal) -> ColumnFacts,
 ) -> Cardinality {
     let input = bind.first_cardinality.extrapolate(files);
     if bind.has_reduction() {
         // DuckDB sizes parallel partial aggregation from the input weight.
         return Cardinality::Estimate(input.rows().max(1));
     }
-    let rows = input.filtered(&bind.dtype, &bind.filters.required, facts);
+    // MultiFileReader can ask about a different number of files.
+    let mut estimate = || input.filtered(&bind.dtype, &bind.filters.required, &mut facts);
+    let &(population, cached) = bind.filtered_rows.get_or_init(|| (input, estimate()));
+    let rows = if population == input {
+        cached
+    } else {
+        estimate()
+    };
     if bind.unnest.is_some() {
         // Parent selectivity is useful for planning but never bounds the
         // number of emitted elements. Element filters have a different domain.

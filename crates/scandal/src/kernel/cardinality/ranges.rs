@@ -107,8 +107,11 @@ impl Selection {
         }
         match (&mut self.values, other.values) {
             (Values::Ranges(left), Values::Ranges(right)) => {
+                // Bound growth from normalization, without discarding a literal
+                // set just because the intersection still contains many keys.
+                let budget = MAX_SPANS.max(left.len()).max(right.len());
                 combine_ranges(left, right, union);
-                if left.len() > MAX_SPANS {
+                if left.len() > budget {
                     self.values = Values::Typical { negated: false };
                 }
             }

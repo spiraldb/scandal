@@ -58,7 +58,6 @@ impl TableBindState {
             return ColumnFacts::with_budget(node, field, budget);
         }
         if let BoundSource::Next(file) = self.source.as_ref()
-            && !self.bind.multi_file
             && let Some(slot) = file.facts.get(field.0)
         {
             let summary = slot.get_or_init(|| {
@@ -78,7 +77,7 @@ impl TableBindState {
     }
 
     pub(crate) fn statistics(&self, column: usize) -> Option<DuckDbScanStats> {
-        if self.bind.multi_file || self.bind.has_reduction() || self.bind.unnest.is_some() {
+        if self.bind.has_reduction() || self.bind.unnest.is_some() {
             return None;
         }
         let root = &self.bind.dtype;
@@ -87,7 +86,8 @@ impl TableBindState {
         if root.is_nullable() {
             return None;
         }
-        // Only a pinned, single-file binding can prove anything about execution.
+        // A snapshot covers its whole input. A directory root also covers every path:
+        // its schema widens stored fields and its resident zones must span the root.
         match self.source.as_ref() {
             BoundSource::Files(files) => {
                 files.snapshot()?;

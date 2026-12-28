@@ -197,3 +197,69 @@ fn typed_bounds_across_join_and_nullable_constant() -> Result<(), Box<dyn std::e
     assert_eq!(format!("{:?}", rows(&conn, &sql)?), format!("{expected:?}"));
     Ok(())
 }
+
+#[rstest::rstest]
+#[case("SUM(CASE WHEN x<=100 AND CAST(x AS TINYINT)=10 THEN v ELSE 0 END)")]
+#[case("COUNT(*) FILTER (WHERE x<=100 AND CAST(x AS TINYINT)=10)")]
+fn guarded_measure(
+    #[case] measure: &str,
+    #[values("scandal_parquet", "next_parquet")] reader: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("t.parquet");
+    conn.query(&format!("COPY (SELECT * FROM (VALUES (1,10::BIGINT,5),(1,1000,7)) t(k,x,v)) TO '{}' (FORMAT PARQUET)",file.display()))?;
+    let sql = format!(
+        "SELECT k,{measure} FROM {reader}('{}') GROUP BY k",
+        file.display()
+    );
+    let expected = rows(&conn, &sql.replace(reader, "read_parquet"));
+    let actual = rows(&conn, &sql);
+    match expected {
+        Ok(expected) => assert_eq!(format!("{:?}", actual?), format!("{expected:?}")),
+        Err(e) => {
+            assert!(measure.contains("FILTER") && e.to_string().contains("Conversion Error"));
+            assert!(actual.unwrap_err().to_string().contains("Conversion Error"));
+        }
+    }
+    Ok(())
+}
+#[test]
+fn directory_bounds_cover_all_partition_values() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for y in 1998..=2000 {
+        let path = dir.path().join(format!("year={y}"));
+        std::fs::create_dir(&path)?;
+        conn.query(&format!(
+            "COPY (SELECT i FROM range(100) t(i)) TO '{}/a.parquet' (FORMAT PARQUET)",
+            path.display()
+        ))?;
+    }
+    let source = format!(
+        "next_parquet('{}/*/*.parquet', hive_partitioning=true, filename='src')",
+        dir.path().display()
+    );
+    let explain = |suffix: &str| {
+        rows(&conn, &format!("EXPLAIN SELECT i FROM {source} {suffix}")).map(|r| format!("{r:?}"))
+    };
+    let plan = explain("WHERE year=1999")?;
+    assert!(plan.contains("~100 rows"), "{plan}");
+    for year in [1997, 2001] {
+        let outside = dir.path().join(format!("{year}.parquet"));
+        conn.query(&format!(
+            "COPY (SELECT {year}::BIGINT AS y) TO '{}' (FORMAT PARQUET)",
+            outside.display()
+        ))?;
+        let plan = explain(&format!(
+            "JOIN read_parquet('{}') ON year=y",
+            outside.display()
+        ))?;
+        assert!(plan.contains("Empty Result"), "{plan}");
+    }
+    Ok(())
+}
