@@ -7,7 +7,7 @@ pub(super) fn streams(args: &[String]) -> VortexResult<()> {
     let [engine, format, base, n] = args else {
         vortex_bail!("expected reader format root clients")
     };
-    let n: usize = n.parse().unwrap();
+    let n: usize = n.parse().map_err(|e| vortex_err!("invalid client count {e}"))?;
     let db = Database::open_in_memory()?;
     scandal_duckdb::set_scan_mode(ScanEngineMode::V1);
     scandal_duckdb::initialize(&db)?;
@@ -18,7 +18,7 @@ pub(super) fn streams(args: &[String]) -> VortexResult<()> {
         admin.query("LOAD httpfs")?;
         admin.query("SET GLOBAL enable_external_file_cache=false")?;
     }
-    let sql = std::fs::read_to_string("queries").unwrap();
+    let sql = std::fs::read_to_string("queries")?;
     let queries: Vec<_> = sql
         .split("-- ")
         .skip(1)
@@ -48,9 +48,9 @@ pub(super) fn streams(args: &[String]) -> VortexResult<()> {
                 start.wait();
                 for j in 0..queries.len() {
                     let (q,sql)=queries[(id+j*(1+id/queries.len()))%queries.len()];
-                    let t=Instant::now();
+                    let started=Instant::now();
                     let answer=Answer::collect(conn.query(sql).unwrap(),q,engine).unwrap();
-                    println!("query,{id},{q},{},{}",t.elapsed().as_micros(),answer.rows);
+                    println!("query,{id},{q},{},{}",started.elapsed().as_micros(),answer.rows);
                     save(&answer,true,format!("{id}-{q}.out").into()).unwrap();
                 }
                 start.wait();
