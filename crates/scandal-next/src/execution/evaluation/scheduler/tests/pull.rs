@@ -1299,3 +1299,18 @@ fn a_cpu_handoff_rechecks_non_head_retirement_and_withdrawal() {
         });
     }
 }
+
+#[test]
+fn adjacent_inputs_share_a_trip_but_not_the_entire_transfer() {
+    let mut cfg = config();
+    cfg.link.latency_ns = 1;
+    cfg.link.bytes_per_s = 1_000_000_000;
+    let scan = paged(1, 2, Wanted::All, cfg);
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    let first = scan.next_read(1).unwrap();
+    assert_eq!(first.span().len, 1);
+    first.complete(2, Ok(vec![0].into()));
+    assert_eq!(finish(&scan, &mut worker).unwrap(), [0, 1]);
+    assert_eq!(scan.stats().reads, 2);
+}

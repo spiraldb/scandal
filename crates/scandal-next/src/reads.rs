@@ -453,7 +453,8 @@ pub(crate) trait Driver: Sized {
         let gap = self.gap_limit();
         let mut queue = self.reads().queue.lock();
         // Others may have taken what was left, or the last flight.
-        if self.more() == 0 {
+        let pulls = self.more();
+        if pulls == 0 {
             return None;
         }
         // With room for the queue, preserve physical order. Under
@@ -522,6 +523,13 @@ pub(crate) trait Driver: Sized {
         // Reserve the observed working set before bridging gaps.
         // A declared input stays indivisible at the head.
         let mut cap = u32::MAX as u64;
+        // Share independent spans across pulls that can start now. Preserve
+        // a full trip of useful transfer and never split a declared input.
+        if pulls > 1 && !self.scattered() {
+            let io = self.reads();
+            let share = io.bytes.load(Relaxed).div_ceil(pulls as u64);
+            cap = cap.min(share.max(io.link.estimate().round_trip_bytes()).max(size as u64));
+        }
         if self.scattered() {
             let spare = room.saturating_sub(self.decode_room());
             cap = cap.min(spare.max(size) as u64);
