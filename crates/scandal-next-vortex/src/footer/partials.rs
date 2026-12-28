@@ -8,8 +8,13 @@ use vortex_array::scalar::ScalarValue;
 
 pub(super) struct Partials {
     functions: Vec<Option<AggregateFnRef>>,
-    // Top-level field -> (entry, first byte of the entry's partials).
-    fields: Vec<Option<(usize, usize)>>,
+    fields: Vec<Entry>,
+}
+
+enum Entry {
+    Missing,
+    Value { id: usize, offset: usize },
+    Children(Vec<Entry>),
 }
 
 // Vortex omits a leaf containing a variant. Structs have entries of
@@ -33,19 +38,24 @@ fn variant(t: ty::DType<'_>) -> bool {
             .is_some_and(variant)
 }
 
-fn entry(t: ty::DType<'_>, next: &mut usize) -> Option<usize> {
+fn entry(t: ty::DType<'_>, next: &mut usize, offsets: &[usize]) -> Entry {
     if let Some(s) = t.type__as_struct_() {
-        for child in s.dtypes().into_iter().flat_map(|v| v.iter()) {
-            entry(child, next);
-        }
+        let children = s.dtypes().into_iter().flat_map(|v| v.iter())
+            .map(|child| entry(child, next, offsets)).collect();
+        // A nullable struct masks its descendants. Only the struct's
+        // own partials describe logical rows.
         if !s.nullable() {
-            return None;
+            return Entry::Children(children);
         }
     } else if variant(t) {
-        return None;
+        return Entry::Missing;
     }
+    let id = *next;
     *next += 1;
-    Some(*next - 1)
+    match offsets.get(id) {
+        Some(&offset) => Entry::Value { id, offset },
+        None => Entry::Missing,
+    }
 }
 
 fn take<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
@@ -93,10 +103,7 @@ impl Partials {
         let fields = root
             .dtypes()?
             .iter()
-            .map(|field| {
-                let id = entry(field, &mut next)?;
-                Some((id, *offsets.get(id)?))
-            })
+            .map(|field| entry(field, &mut next, &offsets))
             .collect();
         (bytes.is_empty() && next + usize::from(root.nullable()) == offsets.len())
             .then_some(Self { functions, fields })
@@ -105,11 +112,17 @@ impl Partials {
     pub(super) fn decode(
         &self,
         table: fb::FileStatistics<'_>,
-        i: usize,
+        path: &[FieldOrdinal],
         dtype: &DType,
         session: &VortexSession,
     ) -> Option<AggregateStats> {
-        let (id, offset) = self.fields.get(i).copied().flatten()?;
+        let (first, rest) = path.split_first()?;
+        let mut entry = self.fields.get(first.0)?;
+        for field in rest {
+            let Entry::Children(children) = entry else { return None };
+            entry = children.get(field.0)?;
+        }
+        let Entry::Value { id, offset } = *entry else { return None };
         let set = table
             .aggregate_sets()?
             .get(usize::from(table.entry_sets()?.get(id)));

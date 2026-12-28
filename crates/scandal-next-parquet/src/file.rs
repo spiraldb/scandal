@@ -138,7 +138,49 @@ impl File {
         let children = move |group| groups.group(group);
         let plan = Plan::groups(self.dtype.clone(), Arc::clone(&self.row_ends), children)?;
         Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
-            self.zones(root_field(path)?)
+            if self.groups.is_empty() { return None; }
+            if let [field] = path {
+                return self.zones(*field);
+            }
+            // Each non-repeated leaf has exactly one definition per root
+            // row. Missing ancestors count as nulls and supply no extrema.
+            let (top, rest) = path.split_first()?;
+            let schema = self
+                .projection
+                .as_ref()
+                .map_or_else(|| self.footer.schema.arrow_schema(), |p| &p.schema);
+            let mut field = schema.fields().get(top.0)?;
+            let mut dtype = self.dtype.as_struct_fields().field_by_index(top.0)?;
+            let mut offset = 0;
+            for part in rest {
+                let arrow_schema::DataType::Struct(fields) = field.data_type() else {
+                    return None;
+                };
+                offset += fields
+                    .iter()
+                    .take(part.0)
+                    .map(|f| scandal_parquet::shredded_pack::count_arrow_leaves(f.data_type()))
+                    .sum::<usize>();
+                field = fields.get(part.0)?;
+                let child = dtype.as_struct_fields_opt()?.field_by_index(part.0)?;
+                dtype = if dtype.is_nullable() {
+                    child.as_nullable()
+                } else {
+                    child
+                };
+            }
+            if field.data_type().is_nested() {
+                return None;
+            }
+            let leaf = match &self.projection {
+                Some(p) => *p.leaves.get(top.0)?.get(offset)?,
+                None => self.footer.schema.leaf_range(*top)?.nth(offset)?,
+            };
+            let column = stats::Column::at(&self.footer, field, dtype, leaf).ok()?;
+            Some(Cell::ready(
+                stats::group_table(&self.footer, column, Arc::clone(&self.row_ends), &self.groups)
+                    .ok()?,
+            ))
         }))))
     }
 

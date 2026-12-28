@@ -173,7 +173,6 @@ impl Scheduler {
                     && program.query.conditions.len() == usize::from(program.query.deletes)
                     && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
                     && keys.is_empty()
-                    && requests.iter().all(scandal::plan::AggRequest::is_row_count)
                     && let Some(a) = root.scalar_partial(requests, &mut program.ctx.clone())
                 {
                     partial = Some(a);

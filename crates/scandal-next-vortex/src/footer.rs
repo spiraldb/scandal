@@ -3,6 +3,7 @@
 mod partials;
 use std::sync::{Arc, OnceLock};
 
+use scandal::plan::FieldOrdinal;
 use vortex_array::ArrayId;
 use vortex_array::dtype::DType;
 use vortex_array::flatbuffers::FlatBuffer;
@@ -28,6 +29,16 @@ impl Columns {
         // SAFETY: constructed only after root::<FileStatistics> verified this
         // exact immutable slice. Neither offsets nor bytes can change.
         unsafe { flatbuffers::root_unchecked::<fb::FileStatistics>(&self.bytes) }
+    }
+
+    pub fn nested(&self, path: &[FieldOrdinal], root: &DType, session: &VortexSession) -> Option<(AggregateStats, DType)> {
+        let partials = self.partials.as_ref()?;
+        let mut dtype = root.clone();
+        for field in path {
+            if dtype.is_nullable() { return None; }
+            dtype = dtype.as_struct_fields_opt()?.field_by_index(field.0)?;
+        }
+        Some((partials.decode(self.table(), path, &dtype, session)?, dtype))
     }
 
     pub fn sorted(&self, i: usize, dtype: &DType, session: &VortexSession) -> bool {
@@ -62,7 +73,7 @@ impl Columns {
             .get(i)?
             .get_or_init(|| {
                 if let Some(p) = &self.partials {
-                    return p.decode(self.table(), i, dtype, session);
+                    return p.decode(self.table(), &[FieldOrdinal(i)], dtype, session);
                 }
                 let field = self.table().field_stats()?.get(i);
                 let set = StatsSet::from_flatbuffer(&field, dtype, session).ok()?;

@@ -1,7 +1,10 @@
 use super::{Error, Kind, List, Mask, Policy, Recipe, Resolved, RowSet};
 
 /// Each run ends at (physical, packed). Rank is constant in every hole.
-struct Ranks(Vec<(u64, u64)>);
+struct Ranks {
+    ends: Vec<(u64, u64)>,
+    next: usize,
+}
 
 impl Ranks {
     fn new(rows: &RowSet) -> Self {
@@ -11,20 +14,32 @@ impl Ranks {
             count += r.end - r.start;
             ends.push((r.end, count));
         });
-        Self(ends)
+        Self { ends, next: 0 }
     }
 
-    fn before(&self, x: u64) -> u64 {
-        let i = self.0.partition_point(|&(end, _)| end <= x);
-        let prior = if i == 0 { 0 } else { self.0[i - 1].1 };
-        self.0.get(i).map_or(prior, |&(end, rank)| {
+    fn before(&mut self, x: u64) -> u64 {
+        // Contiguous lists ask for the same boundary twice. Walk forward
+        // through surviving runs. After a backwards seek (overlapping or
+        // unordered views), find the new position by binary search.
+        if self.next > 0 && self.ends[self.next - 1].0 > x {
+            self.next = self.ends[..self.next].partition_point(|&(end, _)| end <= x);
+        } else if self.next < self.ends.len() && self.ends[self.next].0 <= x {
+            self.next += 1;
+            // Bound the cost of a long jump even for alternating views.
+            if self.next < self.ends.len() && self.ends[self.next].0 <= x {
+                self.next += self.ends[self.next..].partition_point(|&(end, _)| end <= x);
+            }
+        }
+        let i = self.next;
+        let prior = if i == 0 { 0 } else { self.ends[i - 1].1 };
+        self.ends.get(i).map_or(prior, |&(end, rank)| {
             prior.max(rank.saturating_sub(end - x))
         })
     }
 
     // Physical exclusive end just after the nth survivor, n > 0.
     fn through(&self, n: u64) -> u64 {
-        let (end, rank) = self.0[self.0.partition_point(|&(_, rank)| rank < n)];
+        let (end, rank) = self.ends[self.ends.partition_point(|&(_, rank)| rank < n)];
         end - (rank - n)
     }
 }
@@ -104,7 +119,7 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
 
     /// Ranges into rows() in parent order. Repeated views repeat their ranges.
     pub fn lists(&self) -> impl Iterator<Item = List> + '_ {
-        let ranks = Ranks::new(&self.rows);
+        let mut ranks = Ranks::new(&self.rows);
         self.spans().map(move |mut list| {
             let r = list.elements;
             list.elements = ranks.before(r.start)..ranks.before(r.end);
@@ -114,11 +129,14 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
 
     // Unfiltered lengths need no ranks, even for unordered views.
     fn lengths(&self) -> impl Iterator<Item = u64> + '_ {
-        let ranks = self.filtered.then(|| Ranks::new(&self.rows));
+        let mut ranks = self.filtered.then(|| Ranks::new(&self.rows));
         self.spans().map(move |list| {
             let r = list.elements;
-            match &ranks {
-                Some(index) => index.before(r.end) - index.before(r.start),
+            match &mut ranks {
+                Some(index) => {
+                    let start = index.before(r.start);
+                    index.before(r.end) - start
+                }
                 None => r.end - r.start,
             }
         })
@@ -208,13 +226,13 @@ impl<'a, T: Copy + TryInto<u64>> Resolved<'a, T> {
 
     /// Count synthetic rows against the same occurrence limit as real rows.
     pub fn prefix(&self, mut n: u64, policy: Policy, synthetic_passes: bool) -> Self {
-        let ranks = (self.filtered && n > 0).then(|| Ranks::new(&self.rows));
+        let mut ranks = (self.filtered && n > 0).then(|| Ranks::new(&self.rows));
         let mut lists = Vec::new();
         for mut list in self.spans() {
             if n == 0 {
                 break;
             }
-            let rank = |x| ranks.as_ref().map_or(x, |r| r.before(x));
+            let mut rank = |x| ranks.as_mut().map_or(x, |r| r.before(x));
             let start = rank(list.elements.start);
             let len = if list.kind == Kind::Elements {
                 rank(list.elements.end) - start
