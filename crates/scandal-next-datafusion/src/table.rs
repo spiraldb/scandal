@@ -27,7 +27,7 @@ use vortex_session::VortexSession;
 use crate::exec::NextExec;
 use crate::files::{Files, Location, Version};
 use crate::sources::{Input, expand};
-use crate::to_df;
+use crate::{Formats, defaults, to_df};
 
 /// A pinned file collection or table snapshot.
 #[derive(Clone)]
@@ -67,17 +67,28 @@ impl NextTable {
         paths: impl IntoIterator<Item = impl Into<PathBuf>>,
         store: Arc<Store>,
     ) -> Result<Self> {
+        let formats = defaults();
         let mut inputs = Vec::new();
         for path in paths {
             let path = path.into();
             if path.is_dir() || path.to_string_lossy().contains(['*', '?', '[']) {
                 let state = datafusion::prelude::SessionContext::new().state();
-                inputs.extend(expand(&state, [path.to_string_lossy()], None).await?);
+                inputs
+                    .extend(expand(&state, [path.to_string_lossy()], &formats, None, false).await?);
             } else {
                 inputs.push((Location::Path(path), None));
             }
         }
-        Self::open_all(inputs, Memory::new(usize::MAX), store, None, vec![], 1).await
+        Self::open_all(
+            inputs,
+            Memory::new(usize::MAX),
+            store,
+            None,
+            vec![],
+            1,
+            formats,
+        )
+        .await
     }
 
     /// The same for anything that the session has an object store for.
@@ -85,11 +96,20 @@ impl NextTable {
         state: &dyn Session,
         locations: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Self> {
-        let limit = crate::host::memory_limit(state.runtime_env().memory_pool.memory_limit());
-        Self::open_in_with_store(
+        Self::open_in_with_formats(state, locations, defaults()).await
+    }
+
+    pub async fn open_in_with_formats(
+        state: &dyn Session,
+        locations: impl IntoIterator<Item = impl AsRef<str>>,
+        formats: Formats,
+    ) -> Result<Self> {
+        Self::bind(
             state,
-            locations,
-            Store::with_workers(limit, state.config().target_partitions()),
+            expand(state, locations, &formats, None, false).await?,
+            None,
+            None,
+            formats,
         )
         .await
     }
@@ -100,11 +120,13 @@ impl NextTable {
         locations: impl IntoIterator<Item = impl AsRef<str>>,
         store: Arc<Store>,
     ) -> Result<Self> {
+        let formats = defaults();
         Self::bind(
             state,
-            expand(state, locations, None).await?,
+            expand(state, locations, &formats, None, false).await?,
             Some(store),
             None,
+            formats,
         )
         .await
     }
@@ -114,6 +136,7 @@ impl NextTable {
         inputs: Vec<Input>,
         store: Option<Arc<Store>>,
         table: Option<String>,
+        formats: Formats,
     ) -> Result<Self> {
         let pool = &state.runtime_env().memory_pool;
         let limit = crate::host::memory_limit(pool.memory_limit());
@@ -126,6 +149,7 @@ impl NextTable {
             table,
             vec![],
             state.config().target_partitions(),
+            formats,
         )
         .await
     }
@@ -137,7 +161,8 @@ impl NextTable {
         keys: &[(String, DataType)],
         filename: Option<&str>,
     ) -> Result<Self> {
-        let inputs = expand(state, locations, None).await?;
+        let formats = defaults();
+        let inputs = expand(state, locations, &formats, None, false).await?;
         let paths = inputs
             .iter()
             .map(|(place, _)| match place {
@@ -192,6 +217,7 @@ impl NextTable {
             None,
             columns,
             1,
+            formats,
         )
         .await
     }
@@ -203,18 +229,18 @@ impl NextTable {
         table: Option<String>,
         columns: Vec<(String, Vec<Scalar>)>,
         concurrency: usize,
+        formats: Formats,
     ) -> Result<Self> {
         let session = default_scandal_session();
         let union =
             columns.is_empty() && inputs.len() > 1 && inputs.iter().any(|(_, meta)| meta.is_some());
         let (places, metadata): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
-        for place in &places {
-            let format = place.format().map_err(to_df)?;
-            if format.database.is_some() != table.is_some() {
-                return datafusion::common::plan_err!("use next_{}(path, table)", format.name);
+        if table.is_none() {
+            for place in &places {
+                place.format(&formats).map_err(to_df)?;
             }
         }
-        let files = Files::new(places, store, table).map_err(to_df)?;
+        let files = Files::new(places, store, table, formats).map_err(to_df)?;
         for (i, meta) in metadata.into_iter().enumerate() {
             if let Some(meta) = meta
                 && matches!(files.0.locations[i], Location::Object(..))

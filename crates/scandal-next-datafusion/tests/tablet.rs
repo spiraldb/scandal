@@ -6,10 +6,11 @@ mod fixture;
 use datafusion::arrow::array::Int64Array;
 use datafusion::prelude::SessionContext;
 use fixture::{Row, write};
-use scandal_next_datafusion::register_table_functions;
+use scandal_next_datafusion::{NextTable, defaults, register_table_functions_with};
+use scandal_next_tablet::FORMAT;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn linked_tablet_reader() -> datafusion::common::Result<()> {
+async fn explicit_tablet_reader() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     for id in [1, 4] {
         let rows = (id..id + 3)
@@ -22,11 +23,25 @@ async fn linked_tablet_reader() -> datafusion::common::Result<()> {
             .collect();
         std::fs::write(
             dir.path().join(format!("{id}.tablet")),
-            write(&[rows], &[None]),
+            write(&[rows], &[(id == 1).then_some(vec![false, true, false])]),
         )?;
     }
     let ctx = SessionContext::new();
-    register_table_functions(&ctx)?;
+    let formats = defaults().with(FORMAT)?;
+    register_table_functions_with(&ctx, formats.clone())?;
+    let path = dir.path().to_string_lossy();
+    let bad = defaults().with(FORMAT.dense())?;
+    let result = NextTable::open_in_with_formats(&ctx.state(), [&path], bad).await;
+    assert!(matches!(result, Err(e) if e.to_string().contains("promised dense")));
+    std::fs::write(dir.path().join("_SUCCESS"), [])?;
+    std::fs::write(dir.path().join(".hidden"), [])?;
+    NextTable::open_in_with_formats(&ctx.state(), [&path], formats).await?;
+    // A supported file must never hide a second, unsupported file.
+    std::fs::write(dir.path().join("other.data"), [])?;
+    let result = ctx
+        .sql(&format!("select * from next_tablet('{path}')"))
+        .await;
+    assert!(matches!(result, Err(e) if e.to_string().contains("other.data")));
     let sql = format!(
         "select sum(id) from next_tablet('{}/*.tablet') where id > 2",
         dir.path().display()
@@ -41,4 +56,14 @@ async fn linked_tablet_reader() -> datafusion::common::Result<()> {
         Some(18)
     );
     Ok(())
+}
+
+#[test]
+fn conflicting_readers_fail_before_registration() {
+    let mut reader = FORMAT;
+    reader.name = "PARQUET";
+    assert!(defaults().with(reader).is_err());
+    reader.name = "tablet";
+    reader.extensions = &["tablet", "IpC"];
+    assert!(defaults().with(reader).is_err());
 }

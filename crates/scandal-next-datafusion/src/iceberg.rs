@@ -16,10 +16,10 @@ use scandal_next_iceberg::open::{self, Selector, Table};
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::files::{Files, Location};
-use crate::{NextTable, to_df};
+use crate::{Formats, NextTable, defaults, to_df};
 
 #[derive(Debug)]
-pub(crate) struct Iceberg;
+pub(crate) struct Iceberg(pub Formats);
 
 impl TableFunctionImpl for Iceberg {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
@@ -52,7 +52,7 @@ impl TableFunctionImpl for Iceberg {
         if handle.runtime_flavor() == RuntimeFlavor::CurrentThread {
             return plan_err!("next_iceberg needs a multi-thread Tokio runtime");
         }
-        let bind = NextTable::iceberg(args.session(), path, selector);
+        let bind = NextTable::iceberg_with_formats(args.session(), path, selector, self.0.clone());
         Ok(Arc::new(tokio::task::block_in_place(|| {
             handle.block_on(bind)
         })?))
@@ -60,10 +60,15 @@ impl TableFunctionImpl for Iceberg {
 }
 
 impl NextTable {
-    pub async fn iceberg(
+    pub async fn iceberg(state: &dyn Session, path: String, selector: Selector) -> Result<Self> {
+        Self::iceberg_with_formats(state, path, selector, defaults()).await
+    }
+
+    pub async fn iceberg_with_formats(
         state: &dyn Session,
         mut path: String,
         selector: Selector,
+        formats: Formats,
     ) -> Result<Self> {
         let session = default_scandal_session();
         let limit = crate::host::memory_limit(state.runtime_env().memory_pool.memory_limit());
@@ -91,6 +96,7 @@ impl NextTable {
                     vec![Location::parse(state, hint)?],
                     Arc::clone(&cache),
                     None,
+                    formats.clone(),
                 )
                 .map_err(to_df)?;
                 Some(*addr.whole(&session, open::hint).await.map_err(to_df)?)
@@ -99,7 +105,8 @@ impl NextTable {
             };
             path = open::latest(files, hint).map_err(to_df)?;
         }
-        let files = Files::new(vec![Location::parse(state, &path)?], cache, None).map_err(to_df)?;
+        let files = Files::new(vec![Location::parse(state, &path)?], cache, None, formats)
+            .map_err(to_df)?;
         let table = files
             .whole(&session, |size| {
                 open::metadata(&path, size, selector, &session)
@@ -124,10 +131,17 @@ impl NextTable {
     ) -> Result<Self> {
         let session = &self.0.session;
         let store = || Arc::clone(&self.0.files.1);
+        let formats = &self.0.files.5;
         let Some(path) = table.list.as_deref() else {
             return Ok(self.clone());
         };
-        let list = Files::new(vec![Location::parse(state, path)?], store(), None).map_err(to_df)?;
+        let list = Files::new(
+            vec![Location::parse(state, path)?],
+            store(),
+            None,
+            formats.clone(),
+        )
+        .map_err(to_df)?;
         let filter = PushedPredicate::bind_conjunction(filters, &table.dtype).map_err(to_df)?;
         let listing = list
             .whole(session, |size| {
@@ -136,7 +150,7 @@ impl NextTable {
                 } else {
                     list.2.estimate()
                 };
-                table.manifests_with_link(size, filter.as_ref(), session, link)
+                table.manifests_with_link(size, filter.as_ref(), session, link, formats.clone())
             })
             .await
             .map_err(to_df)?;
@@ -149,7 +163,8 @@ impl NextTable {
                 .map(|p| Location::parse(state, p))
                 .collect::<Result<Vec<_>>>()
         };
-        let manifests = Files::new(locations(&listing.paths)?, store(), None).map_err(to_df)?;
+        let manifests = Files::new(locations(&listing.paths)?, store(), None, formats.clone())
+            .map_err(to_df)?;
         let plan = manifests
             .bind_load(
                 Load::new(&listing.directory, session, &[]),
@@ -165,7 +180,7 @@ impl NextTable {
             .iter()
             .map(|(_, o)| String::from_utf8_lossy(&o.name).into_owned())
             .collect::<Vec<_>>();
-        let files = Files::snapshot(locations(&paths)?, store());
+        let files = Files::snapshot(locations(&paths)?, store(), formats.clone());
         for (i, o) in plan.objects().iter() {
             files.0.pinned[*i as usize].get_or_init(|| Arc::new(o.clone()));
         }
