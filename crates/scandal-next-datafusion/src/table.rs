@@ -168,12 +168,12 @@ impl NextTable {
                 .map(|i| files.load(i, &session, Arc::clone(&bank)))
                 .buffered(concurrency.max(1))
                 .try_collect().await.map_err(to_df)?;
-            Directory::union(plans, columns, &mut ctx)
+            Directory::union(plans, columns, &mut ctx, scandal_next::plan::Names::Exact)
         } else {
             let first = files.load(0, &session, bank).await.map_err(to_df)?;
             let directory = Arc::clone(&files);
             let recipes = session.clone();
-            Directory::with_columns(first, files.len(), move |i| directory.footer(i, &recipes), columns, &mut ctx)
+            Directory::with_columns(first, files.len(), move |i| directory.footer(i, &recipes), columns, &mut ctx, scandal_next::plan::Names::Exact)
         }.map_err(to_df)?;
         let schema = Arc::new(
             session

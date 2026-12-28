@@ -155,11 +155,11 @@ impl Bound {
         }
         let mut ctx = ExecutionCtx::new(session.clone());
         let plan = if union {
-            Directory::union(plans, columns, &mut ctx)?
+            Directory::union(plans, columns, &mut ctx, scandal_next::plan::Names::AsciiInsensitive)?
         } else {
             Directory::with_columns(Arc::clone(first), input.paths.len(), move |index| {
                 directory.footers[index].get().cloned()
-            }, columns, &mut ctx)?
+            }, columns, &mut ctx, scandal_next::plan::Names::AsciiInsensitive)?
         };
         let query = current.filter(|_| allow_statistics);
         let columns = plan

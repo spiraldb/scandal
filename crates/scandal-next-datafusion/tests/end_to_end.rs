@@ -910,3 +910,18 @@ async fn sources_first_schema_resolves_later_fields_lazily() {
     let expected = text(&ctx, "select * from (values (1,2,'a'),(7,null,'b')) as t(id,n,v) order by id").await;
     assert_eq!(text(&ctx, "select id,n,v from files order by id").await, expected);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sources_partition_shadows_exact_name() {
+    let dir = TempDir::new().unwrap();
+    let ctx = SessionContext::new();
+    let base = dir.path().display();
+    std::fs::create_dir(dir.path().join("yr=24")).unwrap();
+    ctx.sql(&format!(r#"copy (select 1 as yr, 2 as "YR", 3 as x) to '{base}/yr=24/one.parquet' stored as parquet"#))
+        .await.unwrap().collect().await.unwrap();
+    let keys = vec![("yr".to_string(), arrow_schema::DataType::Int64)];
+    ctx.register_parquet("native", base.to_string(), datafusion::prelude::ParquetReadOptions::default().table_partition_cols(keys.clone())).await.unwrap();
+    let ours = NextTable::open_partitioned(&ctx.state(), [base.to_string()], &keys, None).await.unwrap();
+    ctx.register_table("ours", Arc::new(ours)).unwrap();
+    assert_eq!(text(&ctx, "select * from ours").await, text(&ctx, "select * from native").await);
+}

@@ -599,3 +599,21 @@ fn sources_empty_and_union() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sources_case_and_hive_shadowing() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for (yr, field) in [(24, "X"), (25, "x")] {
+        let path = dir.path().join(format!("yr={yr}"));
+        std::fs::create_dir(&path)?;
+        conn.query(&format!("COPY (SELECT 1 YR, {yr} AS {field}) TO '{}/t.parquet'", path.display()))?;
+    }
+    for union in [true,false] {
+        let sql = format!("SELECT * FROM @('{}/*/*.parquet', union_by_name={union}) ORDER BY yr", dir.path().display());
+        check_rows(&rows(&conn, &sql.replace('@',"read_parquet"))?, &rows(&conn, &sql.replace('@',"next_parquet"))?, &sql);
+    }
+    Ok(())
+}
