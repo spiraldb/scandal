@@ -1638,3 +1638,99 @@ fn an_optional_layout_must_beat_the_payload() {
     };
     assert_eq!(values(&out, &g), [2]);
 }
+
+#[test]
+fn cancellation_cannot_replay_routing() {
+    for seed in 0..12 {
+        let target = Arc::new(std::sync::OnceLock::<Weak<Gather>>::new());
+        let inside = target.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let fail = move |_| {
+            observed.fetch_add(1, Relaxed);
+            inside.get().unwrap().upgrade().unwrap().cancel(seed % 2);
+            Err(VortexError::external("failed child"))
+        };
+        let ty = DType::Primitive(PType::I64, NonNullable);
+        let schema = DType::Struct(
+            StructFields::new(["n"].into(), vec![ty.clone()]),
+            NonNullable,
+        );
+        let plan = if seed % 3 == 0 {
+            let col = ColumnPlan::lazy(ty, Arc::from([2, 4]), fail).unwrap();
+            Plan::group(4, schema, Children::resident(vec![Arc::new(col)])).unwrap()
+        } else {
+            let child = Arc::new(Plan::group(4, schema.clone(), Children::new(fail)).unwrap());
+            if seed % 3 == 1 {
+                Plan::unopened(12, schema, Cell::ready(child))
+            } else {
+                Plan::deleting(child, Cell::ready(RowSet::from_range(1..2))).unwrap()
+            }
+        };
+        let g = Gather::open(
+            Arc::new(plan),
+            vec![0],
+            Config::new(scandal::session::new_scan_session()),
+        )
+        .unwrap();
+        target.set(Arc::downgrade(&g)).unwrap();
+        g.announce(0, Arc::from([0, 1, 10])).unwrap();
+        g.announce(1, Arc::from([seed / 6])).unwrap();
+        g.end();
+        let error = loop {
+            match g.turn() {
+                Ok(true) => (),
+                Ok(false) => panic!("lost routing error, seed {seed}"),
+                Err(e) => break e,
+            }
+        };
+        assert!(error.to_string().contains("failed child"));
+        assert_eq!(calls.load(Relaxed), 1, "seed {seed}");
+    }
+}
+
+#[test]
+fn failed_speculation_cannot_subscribe_to_private_flags() {
+    let values = Arc::new(ColumnPlan::array(
+        3,
+        DType::Primitive(PType::I64, NonNullable),
+        Cell::ready(()),
+        |_| Ok(PrimitiveArray::from_iter([0i64, 1, 2]).into_array()),
+    ));
+    let flags = ColumnPlan::lazy(DType::Bool(NonNullable), Arc::from([1, 2, 3]), |i| {
+        vortex_ensure!(i != 1, "bad speculative flags");
+        let input = Span {
+            object: 0,
+            offset: i as u64 * 1_000_000,
+            len: 1,
+        };
+        let page = Cell::read(input, |_| {
+            Ok(Step::Ready(
+                ColumnPlan::resident(
+                    vortex_array::arrays::BoolArray::from_iter([true]).into_array(),
+                ),
+                1,
+            ))
+        });
+        Ok(Arc::new(ColumnPlan::packed(
+            1,
+            DType::Bool(NonNullable),
+            page,
+        )))
+    })
+    .unwrap();
+    let col = ColumnPlan::nullable(values, Arc::new(flags)).unwrap();
+    let g = one_column(
+        Arc::new(col),
+        Config::new(scandal::session::new_scan_session()),
+    );
+    g.announce(0, Arc::from([2])).unwrap();
+    g.announce(1, Arc::from([0, 1].repeat(8))).unwrap();
+    while g.turn().unwrap() {}
+    let read = g.next_read(0).unwrap();
+    assert_eq!(read.span().offset, 2_000_000);
+    read.complete(1, Ok(vec![1].into()));
+    while g.turn().unwrap() {}
+    assert!(g.next_read(1).is_none());
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(Some(_))));
+}

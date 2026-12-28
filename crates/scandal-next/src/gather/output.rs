@@ -304,6 +304,9 @@ impl Gather {
         let Some(&first) = self.columns.first() else {
             return Default::default();
         };
+        if self.cached.load(Relaxed) == 0 {
+            return Default::default();
+        }
         let held = self.recent.lock();
         if self.deletes.load(Acquire) {
             return Default::default();
@@ -316,7 +319,7 @@ impl Gather {
         if ranges.is_empty() {
             return Default::default();
         }
-        ranges.sort_unstable();
+        ranges.sort_unstable_by_key(|r| r.1);
         let parts = self
             .columns
             .iter()

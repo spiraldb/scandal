@@ -339,7 +339,11 @@ impl Work {
         };
         let mut at = Arrived::new(&read, &g.ctx, &self.scope);
         at.storage = Some(&opened);
-        let result = self.decode(g, &at, short);
+        // Only an uncommitted decode can retry. Routing consumes the
+        // entire input before it can publish even one child or exclusion.
+        let mut hits = std::mem::take(&mut self.hits);
+        let result = self.decode(g, &at, short, &mut hits);
+        self.hits = hits;
         let missing = at.missing.take();
         self.cells.extend(at.cells.take());
         drop(at);
@@ -383,6 +387,7 @@ impl Work {
         g: &Arc<Gather>,
         at: &Arrived<'_, User>,
         short: &Cell<bool>,
+        hits: &mut Vec<Hit>,
     ) -> VortexResult<Option<(ArrayRef, RowSet)>> {
         let (column, mut plan, mut validity) = match self.target.clone() {
             Target::Field(column, plan, validity) => (column, plan, validity),
@@ -395,7 +400,7 @@ impl Work {
                 };
                 let file = plan.refined(value.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
                 // A directory reserves more addresses than a file contains.
-                let mut hits = self.hits.clone();
+                let mut hits = std::mem::take(hits);
                 hits.retain(|hit| {
                     if hit.lane < file.rows() {
                         return true;
@@ -422,10 +427,8 @@ impl Work {
                     deleted.bounds().is_none_or(|b| b.end <= child.rows()),
                     "delete outside group"
                 );
-                let (gone, live): (Vec<_>, Vec<_>) = self
-                    .hits
-                    .iter()
-                    .copied()
+                let (gone, live): (Vec<_>, Vec<_>) = std::mem::take(hits)
+                    .into_iter()
                     .partition(|hit| deleted.contains(hit.lane));
                 Block::route(g, &self.users, &self.scope, child, live)?;
                 for hit in gone {
@@ -437,7 +440,7 @@ impl Work {
                 return Ok(None);
             }
         };
-        let selection = || RowSet::from_indices(self.hits.iter().map(|h| h.lane).collect());
+        let selection = || RowSet::from_indices(hits.iter().map(|h| h.lane).collect());
         let mut selected = None;
         loop {
             at.hold(&plan);
@@ -490,7 +493,7 @@ impl Work {
             && row_ends.len() as u64 != plan.rows()
         {
             let mut parts = FxHashMap::<usize, Vec<Hit>>::default();
-            for &hit in &self.hits {
+            for hit in std::mem::take(hits) {
                 let (i, lane) = locate(row_ends, hit.lane);
                 parts.entry(i).or_default().push(Hit { lane, ..hit });
             }
@@ -544,42 +547,49 @@ impl Work {
             }
             array.map(|a| pack(a, &mut ctx)).transpose()
         };
-        if let Some(all) = self.cover(g, &plan, &selected) {
+        if let Some(all) = self.cover(g, &plan, &selected, hits) {
             // Apply validity to the same lanes. A failure on a speculative
             // lane says nothing about the subscribers. Retry just their lanes.
             match decode(&all) {
                 Ok(array) => return Ok(array.map(|a| (a, all))),
                 Err(e) if short.get() => return Err(e),
-                Err(_) => (),
+                Err(_) => {
+                    at.missing.take();
+                }
             }
         }
         Ok(decode(&selected)?.map(|a| (a, selected)))
     }
 
-    fn shared(&self, g: &Gather) -> bool {
-        !g.ended.load(Acquire)
-            && self.hits.first().map(|h| h.batch) != self.hits.last().map(|h| h.batch)
+    fn shared(g: &Gather, hits: &[Hit]) -> bool {
+        !g.ended.load(Acquire) && hits.first().map(|h| h.batch) != hits.last().map(|h| h.batch)
     }
 
     // Union in units the codec can skip. Neither distant endpoints
     // nor repeated visits justify decoding the blocks in a hole.
-    fn cover(&self, g: &Gather, plan: &ColumnPlan, selected: &RowSet) -> Option<RowSet> {
+    fn cover(
+        &self,
+        g: &Gather,
+        plan: &ColumnPlan,
+        selected: &RowSet,
+        hits: &[Hit],
+    ) -> Option<RowSet> {
         let Shape::Leaf(leaf) = plan.shape() else {
             return None;
         };
         let future = g.future.load();
         let rows = plan.rows();
-        if selected.len() == rows || future.is_empty() && !self.shared(g) {
+        if selected.len() == rows || future.is_empty() && !Self::shared(g, hits) {
             return None;
         }
-        let start = Self::start(&self.users, &self.hits)?;
+        let start = Self::start(&self.users, hits)?;
         let touches = |from, to| {
             future
                 .iter()
                 .filter_map(Weak::upgrade)
                 .any(|b| !b.cancelled.load(Acquire) && b.touches(start + from..start + to))
         };
-        if !self.shared(g) && !touches(0, rows) {
+        if !Self::shared(g, hits) && !touches(0, rows) {
             return None;
         }
         let cover = if leaf.codec().block_end(leaf.part, 0).is_some() {
@@ -649,11 +659,11 @@ impl Work {
                 b.upgrade()
                     .is_some_and(|b| !b.cancelled.load(Acquire) && b.touches(range.clone()))
             };
-            if self.shared(g) || future.iter().any(touches) {
+            if Self::shared(g, &self.hits) || future.iter().any(touches) {
                 let key = (g.columns[*column], start, range.end);
                 g.covered.fetch_add(plan.rows(), Relaxed);
                 let decoded = Held::Column(array.clone(), selected.clone());
-                if self.shared(g)
+                if Self::shared(g, &self.hits)
                     || future
                         .iter()
                         .filter_map(Weak::upgrade)
