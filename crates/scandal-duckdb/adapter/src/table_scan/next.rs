@@ -2,7 +2,7 @@
 //! One DuckDB pipeline task owns a worker across callbacks, including blocked returns.
 
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::task::Wake;
 #[cfg(feature = "_test-harness")]
 use std::thread::{self, ThreadId};
@@ -459,7 +459,7 @@ impl File {
             let file = Arc::new(File{handles:Vec::new(),files:Arc::clone(&self.files),context:ClientContextPtr(self.context.0),allocator:self.allocator.clone()});
             loop {
                 if let Some(result) = load.step()? {return Ok(result)}
-                let (tx,rx) = std::sync::mpsc::channel();
+                let (tx,rx) = mpsc::channel();
                 while let Some(read) = load.next_read() {
                     let file=Arc::clone(&file);
                     let tx=tx.clone();
@@ -545,7 +545,7 @@ impl File {
                 return Ok(ByteBuffer::empty());
             }
             files.issue(span);
-            return self.range(current.as_ref().expect("pinned file").1.file(), span);
+            return self.range(current.as_ref().ok_or_else(|| vortex_err!("missing pinned DuckDB file"))?.1.file(), span);
         }
         reader.read(&self.files.list, self, span, true)?
             .ok_or_else(|| vortex_err!("DuckDB declined a blocking read"))
