@@ -889,7 +889,7 @@ fn row_count_over_recorded_deletes_reads_nothing_and_guards_edge_cases() {
     );
     assert!(reads.is_empty(), "expected 0 reads, got {reads:?}");
     assert_eq!(rows, vec![vec![2u64.into(), 2u64.into()]]);
-    assert_eq!(p_partial.resident_rows(&SESSION), Some(2));
+    assert_eq!(p_partial.count(&SESSION).exact(), Some(2));
     let meta = Query {
         rows: None,
         filter: None,
@@ -921,7 +921,7 @@ fn row_count_over_recorded_deletes_reads_nothing_and_guards_edge_cases() {
         ),
     );
     let p_two_deletes = Arc::new(Plan::deletes(p_partial.clone(), second_flags).unwrap());
-    assert_eq!(p_two_deletes.resident_rows(&SESSION), None);
+    assert_eq!(p_two_deletes.count(&SESSION).exact(), None);
     let (rows, mut reads) = run(
         p_two_deletes,
         Emit::scalar_aggregate(vec![AggRequest::row_count()]),
@@ -1011,7 +1011,7 @@ fn row_count_over_recorded_deletes_reads_nothing_and_guards_edge_cases() {
         )
         .unwrap(),
     );
-    assert_eq!(p_part_zone.resident_rows(&SESSION), None);
+    assert_eq!(p_part_zone.count(&SESSION).exact(), None);
     let (rows, reads) = run(
         p_part_zone,
         Emit::scalar_aggregate(vec![AggRequest::row_count()]),
@@ -1027,7 +1027,7 @@ fn row_count_over_recorded_deletes_reads_nothing_and_guards_edge_cases() {
             Evidence::zones(Cell::ready(make_del_zone(4, Some(bad_sum), false, true))),
         ));
         let p_bad = Arc::new(Plan::deletes(make_base(), bad_flags).unwrap());
-        assert_eq!(p_bad.resident_rows(&SESSION), None);
+        assert_eq!(p_bad.count(&SESSION).exact(), None);
         let (rows, reads) = run(
             p_bad,
             Emit::scalar_aggregate(vec![AggRequest::row_count()]),

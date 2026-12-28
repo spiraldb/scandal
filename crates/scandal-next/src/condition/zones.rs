@@ -334,49 +334,44 @@ impl ZoneTable {
         self.row_ends.last().copied().unwrap_or(0) == rows
     }
 
-    /// Exact total of `true` entries certified by non-negative zone sums covering `0..rows`.
-    pub(crate) fn exact_bool_sum(&self, rows: u64, ctx: &mut ExecutionCtx) -> Option<u64> {
-        if !self.dtype.is_boolean() || !self.covers(rows) {
-            return None;
-        }
-        let ty = Scalar::from(0u64).dtype().clone();
-        let mut total = 0u64;
-        for i in 0..self.row_ends.len() {
-            let len = self.zone_len(i);
-            if len > 0 {
-                let sum = self.claim(i, ctx).ok()?.sum?.cast(&ty).ok()?;
-                let n = sum.as_primitive().as_::<u64>()?;
-                total = (n <= len).then(|| total.checked_add(n))??;
-            }
-        }
-        (total <= rows).then_some(total)
+    /// Sum the nonnegative sizes of the disjoint parts of one delete mask.
+    pub(crate) fn mask_sum(&self, ctx: &mut ExecutionCtx) -> Option<u64> {
+        let sums = self.sum.as_ref()?;
+        (0..sums.len()).try_fold(0, |total, i| {
+            let value = sums.execute_scalar(i, ctx).ok()?;
+            let n = value.as_primitive_opt()?.as_opt::<u64>()??;
+            (n <= self.zone_len(i)).then_some(total + n)
+        })
     }
 
     pub fn row_ends(&self) -> &Arc<[u64]> {
         &self.row_ends
     }
 
-    pub(crate) fn records(&self, ends: &Arc<[u64]>) -> Option<Self> {
-        if ends.len() != self.row_ends.len() {
+    pub(crate) fn records(&self, files: &[crate::plan::Count]) -> Option<Self> {
+        if files.len() != self.row_ends.len() {
             return None;
         }
         let compact = |counts: &Arc<[Option<u64>]>| {
-            let mut start = 0;
             counts
                 .iter()
+                .zip(files)
                 .enumerate()
-                .map(|(i, &n)| {
-                    let rows = ends[i] - start;
-                    start = ends[i];
-                    match n {
-                        Some(n) if n == self.zone_len(i) => Some(rows),
-                        _ => n.filter(|&n| n <= rows),
-                    }
+                .map(|(i, (&n, c))| match n {
+                    Some(n) if n == self.zone_len(i) => Some(c.physical),
+                    _ => n.filter(|&n| n <= c.physical),
                 })
                 .collect()
         };
+        let mut end = 0;
         Some(Self {
-            row_ends: Arc::clone(ends),
+            row_ends: files
+                .iter()
+                .map(|c| {
+                    end += c.physical;
+                    end
+                })
+                .collect(),
             null_count: self.null_count.as_ref().map(compact),
             nan_count: self.nan_count.as_ref().map(compact),
             ..self.clone()

@@ -11,7 +11,7 @@ use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_mask::Mask;
 
-use super::{AnyCell, Bound, Cell, Codec, ColumnPlan, Cuts, Need, Opening, Plan, Run, Shape, Step};
+use super::{Bound, Cell, Codec, ColumnPlan, Cuts, Need, Opening, Plan, Run, Shape, Step};
 
 /// A set of rows as a column of flags: one leaf, opened once, decoded for any range.
 type Select = dyn Fn(&RowSet) -> Cell<RowSet> + Send + Sync;
@@ -148,38 +148,29 @@ impl ColumnPlan {
     pub(crate) fn any_flag(rows: u64, parts: Vec<(u64, Arc<Self>)>) -> VortexResult<Self> {
         let sets = parts
             .iter()
-            .map(|(_, flags)| Ok(Need::Value(flags.delete_set()?)))
-            .collect::<VortexResult<_>>()?;
-        let starts: Vec<_> = parts.iter().map(|part| part.0).collect();
-        let union = Cell::recipe(sets, move |args, _| {
-            let sets = args
-                .0
-                .iter()
-                .zip(&starts)
-                .map(|(arg, &start)| {
-                    let super::Input::Value(set) = arg else {
-                        unreachable!()
-                    };
-                    set.downcast_ref::<RowSet>()
-                        .expect("a set of rows")
-                        .shifted_forward(start)
-                })
+            .map(|(_, flags)| flags.delete_set())
+            .collect::<VortexResult<Vec<_>>>()?;
+        let union = Cell::read(sets, move |sets| {
+            let masks = sets
+                .zip(&parts)
+                .map(|(s, (start, _))| s.shifted_forward(*start))
                 .collect::<VortexResult<Vec<_>>>()?;
-            Ok(Step::Ready(RowSet::union_all(sets), 0))
+            Ok(Step::Ready(RowSet::union_all(masks), 0))
         });
         Ok(Self::flags(rows, union))
     }
 
     // Gather and the scan share this conversion. The delete consumer
     // takes a whole set. Program places the flag plan directly.
-    pub(crate) fn delete_set(&self) -> VortexResult<Arc<dyn AnyCell>> {
+    pub(crate) fn delete_set(&self) -> VortexResult<Cell<RowSet>> {
         // The set backing Flags is already the answer. A fresh cell
         // would turn resident deletes into a wait and lose pruning.
         if let Shape::Leaf(leaf) = self.shape()
             && (leaf.codec.as_ref() as &dyn Any).is::<Flags>()
             && let [Need::Value(set)] = leaf.inputs()
         {
-            return Ok(set.clone());
+            let value: super::Value = set.clone();
+            return Ok(Cell(value.downcast().expect("flags take a row set")));
         }
         Ok(Cell::bind(self.materialize()?, |flags, session| {
             let mut ctx = Self::context(session);
@@ -192,7 +183,6 @@ impl ColumnPlan {
             let set = RowSet::from_mask(0, gone)?;
             let weight = usize::try_from(set.len())?.saturating_mul(8);
             Ok(Step::Ready(set, weight))
-        })
-        .erase())
+        }))
     }
 }

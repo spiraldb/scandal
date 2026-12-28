@@ -45,29 +45,6 @@ impl Names {
 }
 
 impl Directory {
-    /// Physical records and (when certified) live rows in file order.
-    /// Directory addresses remain stable even for files with no survivors.
-    pub fn records(counts: impl Iterator<Item = (u64, Option<u64>)>) -> VortexResult<Evidence> {
-        let mut ends = Vec::with_capacity(counts.size_hint().0);
-        let mut total = 0;
-        let mut live = Some(0);
-        for (rows, survivors) in counts {
-            vortex_ensure!(
-                ends.len() < Self::MAX_FILES
-                    && rows <= Self::STRIDE
-                    && survivors.is_none_or(|n| n <= rows),
-                "invalid directory record counts"
-            );
-            total += rows;
-            ends.push(total);
-            live = live.zip(survivors).map(|(sum, n)| sum + n);
-        }
-        Ok(Evidence::FileRows {
-            ends: ends.into(),
-            live,
-        })
-    }
-
     /// Union needs all schemas at bind. Keep those plans as ready children.
     pub fn union(
         files: Vec<Arc<Plan>>,
@@ -103,13 +80,7 @@ impl Directory {
             StructFields::try_new(names.into(), types)?,
             Nullability::NonNullable,
         );
-        let records = if files.len() > 1 && files.iter().all(|file| file.is_dense()) {
-            Some(Self::records(
-                files.iter().map(|file| (file.rows(), Some(file.rows()))),
-            )?)
-        } else {
-            None
-        };
+        let counts = files.iter().map(|p| p.count(ctx.session())).collect();
         let mut plan = Self::bind(
             Arc::clone(&files[0]),
             files.len(),
@@ -119,11 +90,12 @@ impl Directory {
             ctx,
             rule,
         )?;
-        if let Some(records) = records {
-            Arc::get_mut(&mut plan)
-                .expect("fresh directory")
-                .evidence
-                .push(records);
+        if plan.rows() > Directory::STRIDE {
+            plan = Arc::new(
+                Arc::into_inner(plan)
+                    .expect("fresh directory")
+                    .with_counts(counts)?,
+            );
         }
         Ok(plan)
     }

@@ -1,7 +1,6 @@
 //! What a file states of its columns, and how a page of one is made.
 //! A page owns the inputs of all its nodes: values, flags and entries.
 use super::*;
-use crate::condition::{InclusiveUpper, Zone};
 use crate::decode::needs;
 use crate::ledger::Kind;
 use crate::plan::{AnyCell, Cuts, Evidence, Need, Plan, SortKey};
@@ -13,7 +12,7 @@ use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::{ExecutionCtx, IntoArray};
-use vortex_error::{vortex_bail, vortex_ensure};
+use vortex_error::vortex_ensure;
 use vortex_functions::is_null::IsNull;
 
 /// Tables on the rows they describe, by column.
@@ -65,33 +64,6 @@ fn ends(plan: &ColumnPlan, grid: &[Range<u64>]) -> VortexResult<Vec<u64>> {
         _ if free(plan) && !grid.is_empty() => grid.iter().map(|r| r.end).collect(),
         _ => vec![plan.rows()],
     })
-}
-
-/// Every node of rows with its place.
-fn visit(
-    plan: &Arc<Plan>,
-    start: u64,
-    nodes: &mut Vec<(u64, Arc<Plan>)>,
-    enter: &mut impl FnMut(u64, &Plan) -> VortexResult<bool>,
-) -> VortexResult<bool> {
-    if !enter(start, plan)? {
-        return Ok(false);
-    }
-    nodes.push((start, plan.clone()));
-    match plan.shape() {
-        Shape::Struct { .. } => (),
-        Shape::Deletes { child, .. } => return visit(child, start, nodes, enter),
-        Shape::Concat { row_ends, .. } => {
-            for (i, end) in row_ends.iter().enumerate() {
-                let child = plan.get(i)?;
-                if !visit(&child, start + end - child.rows(), nodes, enter)? {
-                    return Ok(false);
-                }
-            }
-        }
-        _ => vortex_bail!("unsupported scan input: {plan:?} below a file"),
-    }
-    Ok(true)
 }
 
 // Integer storage, including dates and timestamps. The encoding is
@@ -356,7 +328,8 @@ impl Program {
         let mut headers = vec![];
         // Ask each enclosing table before descending, and each group before
         // opening its columns. Reuse these cells for synthesis and cold reads.
-        if !visit(plan, 0, &mut nodes, &mut |start, node| {
+        if !plan.visit(0, &mut |start, node| {
+            nodes.push((start, node.clone()));
             at.hold(node);
             let range = start..start + node.rows();
             let mut header = vec![];
@@ -709,6 +682,9 @@ impl Program {
             let Shape::Deletes { deleted, .. } = node.shape() else {
                 continue;
             };
+            if deleted.mask_sum(&self.ctx) == Some(0) {
+                continue;
+            }
             match tops.last_mut() {
                 Some((top, all)) if *start < top.end => {
                     all.push((start - top.start, deleted.clone()))
@@ -717,51 +693,31 @@ impl Program {
             }
         }
         let mut through = 0;
+        let mut append = |range, flags: Arc<ColumnPlan>| -> VortexResult<()> {
+            let mut zones = vec![];
+            parts.push(at.reach(&flags, &[], &bool, Some(&mut zones))?);
+            found.push((
+                range,
+                zones
+                    .into_iter()
+                    .map(|(kind, cell)| (index, kind, cell))
+                    .collect(),
+            ));
+            Ok(())
+        };
         for (range, mut all) in tops.into_iter().chain([(rows..rows, vec![])]) {
             if through < range.start {
-                let none = Zone {
-                    min: Some(false.into()),
-                    min_exact: true,
-                    max_exact: true,
-                    upper: Some(InclusiveUpper(false.into())),
-                    null_count: Some(0),
-                    ..Default::default()
-                };
-                let table = ZoneTable::from_zones(
-                    bool.clone(),
-                    [range.start - through].into(),
-                    &[none],
-                    &mut self.ctx.clone(),
-                )?;
-                found.push((
-                    through..range.start,
-                    vec![(
-                        index,
-                        Kind::ColumnZones,
-                        crate::plan::Cell::ready(table).erase(),
-                    )],
-                ));
-                parts.push(Some(Arc::new(ColumnPlan::flags(
-                    range.start - through,
-                    crate::plan::Cell::ready(RowSet::empty()),
-                ))));
+                let flags = ColumnPlan::constant(range.start - through, false.into());
+                append(through..range.start, Arc::new(flags))?;
             }
             through = range.end;
-            if all.len() > 1 {
-                parts.push(Some(Arc::new(ColumnPlan::any_flag(
-                    range.end - range.start,
-                    all,
-                )?)))
-            } else if let Some((_, flags)) = all.pop() {
-                let mut zones = vec![];
-                parts.push(at.reach(&flags, &[], &bool, Some(&mut zones))?);
-                found.push((
-                    range,
-                    zones
-                        .into_iter()
-                        .map(|(kind, cell)| (index, kind, cell))
-                        .collect(),
-                ));
+            match all.len() {
+                0 => (),
+                1 => append(range, all.pop().unwrap().1)?,
+                _ => append(
+                    range.clone(),
+                    Arc::new(ColumnPlan::any_flag(range.end - range.start, all)?),
+                )?,
             }
         }
         Ok(())

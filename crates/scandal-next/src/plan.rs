@@ -8,7 +8,7 @@ use std::panic::Location;
 use std::sync::{Arc, OnceLock};
 
 pub use scandal::kernel::{NullsOrder, SortDirection};
-use scandal::operator::scan::Cardinality;
+
 use scandal::plan::FieldOrdinal;
 pub use scandal::plan::FloatOrder;
 use smallvec::SmallVec;
@@ -23,6 +23,8 @@ use vortex_session::VortexSession;
 use crate::condition::ZoneTable;
 use crate::ledger::Kind;
 
+mod count;
+pub use count::Count;
 mod deletes;
 mod directory;
 mod file;
@@ -258,7 +260,7 @@ mod sealed {
 }
 
 /// The engine's view of a cell. There are no others than [`Cell`].
-pub trait AnyCell: sealed::Sealed + Send + Sync {
+pub trait AnyCell: sealed::Sealed + Any + Send + Sync {
     fn recipe(&self) -> Option<(u32, crate::values::Recipe)>;
     fn indexed(&self) -> bool;
     fn inputs(&self) -> &[Need];
@@ -679,15 +681,8 @@ pub struct SortKey {
 #[non_exhaustive]
 #[derive(Clone)]
 pub enum Evidence {
-    /// Maximum rows present across the address space, including any
-    /// rows that deletes might remove. Does not certify a dense prefix.
-    RowBound(u64),
-    /// Cumulative physical records per file, without reserved addresses.
-    /// Live rows are known only when deletes have a certified cardinality.
-    FileRows {
-        ends: Arc<[u64]>,
-        live: Option<u64>,
-    },
+    /// File counts in child order.
+    Records(Arc<[Count]>),
     /// An ordered run. Separate declarations are independent orders.
     /// Only the leading key orders rows independently.
     Sorted(SortKey),
@@ -1007,21 +1002,16 @@ impl ColumnPlan {
 }
 
 impl Plan {
-    /// A bound for arithmetic on the input cardinality. Even without
-    /// catalog evidence each address contributes at most one row.
-    pub fn row_bound(&self) -> u64 {
-        let bound = match &self.shape {
-            Shape::Concat {
-                children: Children::Resident(parts),
-                ..
-            } => parts.iter().map(|p| p.row_bound()).sum(),
-            _ => self.rows,
-        };
-        self.evidence.iter().fold(bound, |n, offer| match offer {
-            Evidence::RowBound(bound) => n.min(*bound),
-            Evidence::FileRows { ends, .. } => n.min(ends.last().copied().unwrap_or(0)),
-            _ => n,
-        })
+    /// A file with an exact physical extent from a manifest.
+    pub fn file(
+        rows: u64,
+        dtype: DType,
+        footer: Cell<Arc<Self>>,
+        format: crate::format::Format,
+    ) -> Self {
+        let mut file = Self::unopened(rows, dtype, footer);
+        file.dense = format.dense;
+        file
     }
 
     /// Every address exists and no descendant can hide it.
@@ -1242,15 +1232,14 @@ impl Plan {
         let zones = self.resident_path(&[field], session)?;
         // Execution proofs use addresses. Planning counts records, including
         // for an all-null zone whose proof spans an entire reserved slot.
-        if let Some(ends) = self.evidence().iter().find_map(|e| match e {
-            Evidence::FileRows { ends, .. } => Some(ends),
-            _ => None,
-        }) {
-            return zones.records(ends).map(Arc::new);
+        match self.records() {
+            Some(counts) => zones.records(counts).map(Arc::new),
+            None => Some(zones),
         }
-        Some(zones)
     }
+}
 
+impl<const R: bool> Plan<R> {
     pub(crate) fn resident_path(
         &self,
         path: &FieldPath,
@@ -1261,88 +1250,14 @@ impl Plan {
                 return None;
             };
             let cell = get(path)?;
-            let table = crate::seam::Load::new(&cell, session, &[])
-                .run(
-                    |_| Err(vortex_err!("nonresident statistics")),
-                    || unreachable!(),
-                )
-                .ok()?;
+            let table = crate::seam::load(&cell, session, |_| {
+                Err(vortex_err!("nonresident statistics"))
+            })
+            .ok()?;
             table.covers(self.rows()).then_some(table)
         })
     }
 
-    /// Prefer a certified live count. With unresolved deletes the file
-    /// totals are only a hint. A lazy listing has just its schema file.
-    pub fn resident_cardinality(&self, session: &VortexSession) -> Option<Cardinality> {
-        if let Some(rows) = self.resident_rows(session) {
-            return Some(Cardinality::Exact(rows));
-        }
-        let bound = self.row_bound();
-        if bound < self.rows() {
-            return Some(Cardinality::Estimate(bound));
-        }
-        let Shape::Concat { row_ends, .. } = self.shape() else {
-            return None;
-        };
-        Some(Cardinality::Estimate(self.dense_prefix()?).extrapolate(row_ends.len() as u64))
-    }
-
-    /// Exact surviving row count certified by resident metadata, without opening leaves or files.
-    pub fn resident_rows(&self, session: &VortexSession) -> Option<u64> {
-        if let Some(n) = self.evidence().iter().find_map(|e| match e {
-            Evidence::FileRows { live, .. } => *live,
-            _ => None,
-        }) {
-            return Some(n);
-        }
-        match &self.shape {
-            _ if self.is_dense() => Some(self.rows),
-            Shape::Concat {
-                children: Children::Resident(n),
-                ..
-            } => n
-                .iter()
-                .try_fold(0u64, |a, c| a.checked_add(c.resident_rows(session)?)),
-            Shape::Deletes { child, deleted }
-                if child.is_dense() || matches!(child.shape, Shape::Unopened(_)) =>
-            {
-                let mut ctx = ExecutionCtx::new(session.clone());
-                self.rows.checked_sub(deleted.resident_bool_sum(&mut ctx)?)
-            }
-            _ => None,
-        }
-    }
-}
-
-impl ColumnPlan {
-    fn resident_bool_sum(&self, ctx: &mut ExecutionCtx) -> Option<u64> {
-        if self.rows == 0 {
-            return Some(0);
-        }
-        let mut found = None;
-        for offer in self.evidence() {
-            if let Evidence::Zones(get) = offer
-                && let Some(c) = get(&[])
-                && let Ok(t) = crate::seam::load(&c, ctx.session(), |_| Err(vortex_err!("")))
-                && let Some(n) = t.exact_bool_sum(self.rows, ctx)
-                && found.replace(n).is_some_and(|prev| prev != n)
-            {
-                return None;
-            }
-        }
-        found.or_else(|| match &self.shape {
-            Shape::Concat {
-                children: Children::Resident(n),
-                ..
-            } => n
-                .iter()
-                .try_fold(0u64, |a, c| a.checked_add(c.resident_bool_sum(ctx)?)),
-            _ => None,
-        })
-    }
-}
-
-impl<const R: bool> Plan<R> {
     pub(crate) fn zone_cells<'a>(
         &'a self,
         path: &'a crate::plan::FieldPath,
@@ -1366,8 +1281,7 @@ impl<const R: bool> Plan<R> {
             | Evidence::Membership(_)
             | Evidence::Sorted(_)
             | Evidence::FieldOrder(_)
-            | Evidence::FileRows { .. }
-            | Evidence::RowBound(_) => None,
+            | Evidence::Records(_) => None,
         })
     }
 }

@@ -167,7 +167,7 @@ impl Scheduler {
         if g == 0
             && !self.prefix
             && program.query.rows.is_none()
-            && program.query.conditions.is_empty()
+            && program.query.conditions.len() == usize::from(program.query.deletes)
             && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
             && keys.is_empty()
             && let Some(answer) = program
@@ -249,7 +249,11 @@ impl Scheduler {
                     && program.query.conditions.len() == usize::from(program.query.deletes)
                     && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
                     && keys.is_empty()
-                    && let Some(mut state) = root.scalar_state(requests, &mut program.ctx.clone())
+                    && let Some(mut state) = root.scalar_state(
+                        requests,
+                        &mut program.ctx.clone(),
+                        file.and_then(|i| catalog.plan.records()?[i].exact()),
+                    )
                 {
                     // A footer contributes to the same reduction as decoded
                     // rows. Its attained extrema can settle later groups.
@@ -270,6 +274,9 @@ impl Scheduler {
                     }
                 } else if let Shape::Deletes { child, deleted } = root.shape()
                     && let Shape::Unopened(cell) = child.shape()
+                    && !(child.is_dense()
+                        && program.query.columns.len() == 1
+                        && program.query.deletes)
                     && let Some(v) = seen.value(&cell.erase())?
                 {
                     let inner = child.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;

@@ -91,7 +91,11 @@ fn check(seed: u64) {
     }
     let plan = Arc::new(Plan::concat(files[0].dtype().clone(), files).unwrap());
     let count = plan.count(&SESSION);
-    assert_eq!((count.lower, count.upper), (minimum, maximum), "seed {seed}");
+    assert_eq!(
+        (count.lower, count.upper),
+        (minimum, maximum),
+        "seed {seed}"
+    );
     assert_eq!(count.exact(), (minimum == maximum).then_some(truth));
     let (values, reads) = image::reduce(
         plan,

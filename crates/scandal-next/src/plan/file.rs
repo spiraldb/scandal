@@ -6,9 +6,9 @@ use scandal::plan::SchemaEvolution;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use super::{AnyCell, Children, ColumnPlan, Plan, Shape};
+use super::{Children, ColumnPlan, Plan, Shape};
 
 #[derive(Default)]
 pub(super) struct FileFields {
@@ -56,62 +56,57 @@ impl Plan {
         Ok(self)
     }
 
-    /// Carry a file's visibility to every column of a vertical fragment.
-    /// Positions stay physical, including across group boundaries.
-    pub fn with_file_deletes(self: &Arc<Self>, file: &Self) -> VortexResult<Arc<Self>> {
-        vortex_ensure!(
-            file.rows() == self.rows(),
-            "fragment and file row counts differ"
-        );
-        let mut parts = Vec::new();
-        let mut held = self.held.clone();
-        file.collect_deletes(0, &mut parts, &mut held)?;
-        if parts.is_empty() {
-            return Ok(Arc::clone(self));
-        }
-        let child = match self.shape() {
-            Shape::Deletes { child, deleted } => {
-                parts.push((0, Arc::clone(deleted)));
-                child
-            }
-            _ => self,
-        };
-        let flags = ColumnPlan::any_flag(self.rows(), parts)?;
-        let mut group = Self::deletes(Arc::clone(child), Arc::new(flags))?;
-        group.held = held;
-        group.objects = Arc::clone(&self.objects);
-        Ok(Arc::new(group))
-    }
-
-    fn collect_deletes(
-        &self,
-        mut start: u64,
-        parts: &mut Vec<(u64, Arc<ColumnPlan>)>,
-        held: &mut Vec<Arc<dyn AnyCell>>,
-    ) -> VortexResult<()> {
-        held.extend_from_slice(&self.held);
-        if self.is_dense() {
-            return Ok(());
+    /// Visit the row tree in physical order, stopping at the first exclusion.
+    pub(crate) fn visit(
+        self: &Arc<Self>,
+        start: u64,
+        enter: &mut impl FnMut(u64, &Arc<Self>) -> VortexResult<bool>,
+    ) -> VortexResult<bool> {
+        if !enter(start, self)? {
+            return Ok(false);
         }
         match self.shape() {
-            Shape::Deletes { deleted, child } => {
-                parts.push((start, Arc::clone(deleted)));
-                child.collect_deletes(start, parts, held)?;
-            }
+            Shape::Struct { .. } => (),
+            Shape::Unopened(_) if self.is_dense() => (),
+            Shape::Deletes { child, .. } => return child.visit(start, enter),
             Shape::Concat { row_ends, .. } => {
-                for i in 0..row_ends.len() {
+                for (i, end) in row_ends.iter().enumerate() {
                     let child = self.get(i)?;
-                    child.collect_deletes(start, parts, held)?;
-                    start += child.rows();
+                    if !child.visit(start + end - child.rows(), enter)? {
+                        return Ok(false);
+                    }
                 }
             }
-            _ => {
-                return Err(vortex_err!(
-                    "cannot establish file visibility for a vertical fragment"
-                ));
-            }
+            _ => vortex_bail!("unsupported scan input: {self:?} below a file"),
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Apply file-local masks to the same positions in every sibling column.
+    pub fn with_file_deletes(self: &Arc<Self>, file: &Arc<Self>) -> VortexResult<Arc<Self>> {
+        vortex_ensure!(
+            file.rows == self.rows,
+            "fragment and file row counts differ"
+        );
+        if file.is_dense() {
+            return Ok(self.clone());
+        }
+        let mut parts = Vec::new();
+        let mut held = Vec::new();
+        file.visit(0, &mut |start, node| {
+            held.extend_from_slice(&node.held);
+            if let Shape::Deletes { deleted, .. } = node.shape() {
+                parts.push((start, deleted.clone()));
+            }
+            Ok(true)
+        })?;
+        if parts.is_empty() {
+            return Ok(self.clone());
+        }
+        let flags = ColumnPlan::any_flag(self.rows, parts)?;
+        let mut group = Self::deletes(self.clone(), Arc::new(flags))?;
+        group.held = held;
+        Ok(Arc::new(group))
     }
 
     /// Bind by storage index. The fragment applies file deletes to all columns
