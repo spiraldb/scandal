@@ -57,24 +57,24 @@ Approximate code lines excluding tests, blanks and comments. Entries overlap. S 
 | Partials, extrema | Answer measures from exact statistics or accumulate per seat. Attained bounds can eliminate later work. | aggregate, evaluation/pages | 400 |
 | Gather, Ready, Recent | Admit announced batches in order, queue blocks and publications, park for credit, retain through the last interested batch. | gather/mod | 720 |
 | Hit, Block, Delivery | Route physical lanes through files and deletes. Scatter by original ordinal, preserving repeats and reporting holes. | gather/block, output | 880 |
-| Load, Bind, Landed | A parser names missing inputs. Each host pull subtracts delivered and flying bytes, joins one range and takes credit. Only started calls can wait. | seam/load | 370 |
+| Load, Bind, Landed | A parser names missing inputs. Each host pull subtracts delivered and flying bytes, joins one range and takes credit. Only started calls can wait. | seam/load | 340 |
 | Traffic, Records, Event, Stats | Read bills, seat-local totals and optional operator counters for the host and cost feedback. | scan/profile, S/records | 225 |
 
 ## Where a choice remains
 
-* A speculative page spanning several strips can preempt refinement. Defer it if its bytes cost more than the trip it might hide.
-* Ask for dictionary entries alone only if the gap to the codes would split the read. Otherwise buying them first adds a trip.
-* A companion spends the winner’s remaining wait and a read slot. Unopened files share the payload allowance. Charge a refinable page its entire transfer as possible waste, since even a survivor may need only a fraction. Admission checks bytes and slots again because concurrent turns can spend the same slack.
-* Gather expands only to codec blocks wanted by announced users, within available credit. For freely selectable rows it takes the whole leaf only on full coverage. This limits retained decoded memory.
+* `File::offer` defers a speculative page spanning several strips if its bytes cost more than the trip it might hide. The last strip may still justify refinement.
+* `Inputs::entries` offers dictionary entries alone only if the gap to the codes would split the read. Otherwise buying them first adds a trip.
+* `File::pick` budgets the winner’s remaining wait and spare read slots for companions. Unopened files share the payload allowance. Charge a refinable page its entire transfer as possible waste, since even a survivor may need only a fraction. `Scheduler::ride` checks bytes and slots again because concurrent turns can spend the same slack.
+* Gather’s `Work::cover` expands only to codec blocks wanted by announced users, within available credit. For freely selectable rows it takes the whole leaf only on full coverage. This limits retained decoded memory.
 
 ## Five concepts to leave for a second reading
 
-The costs of omitting them are predictions, not timings.
+These estimates describe the extra work we would expect if each feature were removed.
 
 | Concept | Cost of doing without it |
 |---|---|
-| Keys, Search, Layer | Unordered membership tests visit the entire candidate domain instead of searching the ordered subrange. |
+| Keys, Search, Layer | Losing ordered search can turn a logarithmic lookup into a walk over all keys. |
 | RangeProof | A rejected range needs exact tests and their column reads. No change where the host supplies no proof. |
 | Recipe, Store | Reopening a file pays again for parsing and fetching shared metadata. A cold scan gains nothing from reuse. |
 | live::Index | An overlapping request under another address can repeat a transfer even while its bytes are live. |
-| Recent in Gather | Scattered batches can decode one block per batch instead of once across all announced users. Single visits cost the same. |
+| Recent in Gather | A block shared by N scattered batches can cost N decodes. Single visits cost the same. |
