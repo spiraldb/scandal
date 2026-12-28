@@ -303,14 +303,22 @@ impl File {
         let mut probe = None;
         for (k, rate) in optional {
             let t = terms[k];
-            let quote = |cut, reject| plan.changed(k, Term { cut, reject, omitted: false, ..t });
-            let expected = quote(t.cut, t.reject);
+            // A profitable test can still be cheaper after a required cut.
+            // Commit only the first move and price the survivors again.
+            let quote = |cut, reject| plan.rank(Some((k, Term { cut, reject, omitted: false, ..t })));
+            let (first, expected) = quote(t.cut, t.reject);
+            if first != k {
+                if expected < best {
+                    (head, best, probe) = (first, expected, None);
+                }
+                continue;
+            }
             let trial = expected >= plan.base().1;
             if trial && rate.history.buyers != 0 {
                 continue;
             }
             if let Some(q) = rate.history.bid(
-                plan.base().1, t.total(), rate.opportunities, false, expected, |p| quote(p, p),
+                plan.base().1, t.total(), rate.opportunities, false, expected, |p| quote(p, p).1,
             ) && q <= best {
                 (head, best) = (k, q);
                 probe = trial.then_some(rate.history);

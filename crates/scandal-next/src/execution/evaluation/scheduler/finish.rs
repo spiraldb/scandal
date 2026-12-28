@@ -49,10 +49,8 @@ impl<'a> Finish<'a> {
         plan
     }
 
-    fn rank(&self, change: Option<(usize, Term)>) -> (usize, f64) {
+    pub(super) fn rank(&self, change: Option<(usize, Term)>) -> (usize, f64) {
         let term = |i| change.filter(|c| c.0 == i).map_or(self.terms[i], |c| c.1);
-        // An optional term joins only as the next move, never in the tail.
-        let force = change.filter(|&(i, t)| self.terms[i].omitted && !t.omitted);
         let mut best = (usize::MAX, 0.);
         let mut prefix = Term::default();
         for i in 0..self.terms.len() {
@@ -60,7 +58,7 @@ impl<'a> Finish<'a> {
             if t.omitted {
                 continue;
             }
-            let legal = force.is_none_or(|(k, _)| k == i) && (best.0 == usize::MAX || !t.guarded);
+            let legal = best.0 == usize::MAX || !t.guarded;
             if self.shared.is_empty() {
                 // Swapping past the prefix leaves both survival products
                 // unchanged. The suffix cancels from the difference in F.
@@ -405,8 +403,8 @@ mod tests {
                         let mut order = (0..kept).chain([k]).collect::<Vec<_>>();
                         visit(&mut order, 0, &terms, shared, &mut bids);
                         let cost = plan.changed(k, Term { omitted: false, ..terms[k] });
-                        assert_eq!(cost, bids[2 + k]);
-                        expected = expected.min(bids[2 + k]);
+                        assert_eq!(cost, bids[1]);
+                        expected = expected.min(bids[1]);
                         actual = actual.min(cost);
                     }
                     assert_eq!(actual, expected);
