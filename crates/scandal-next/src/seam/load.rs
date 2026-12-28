@@ -5,7 +5,7 @@
 use crate::scan::{Memory, Read};
 use super::Bytes;
 use scandal_next_core::seam::Buffer;
-use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use futures::{StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
 use scandal_next_core::work::Charge;
 use std::marker::PhantomData;

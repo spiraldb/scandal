@@ -453,8 +453,9 @@ impl Scheduler {
             && tests.len() > usize::from(self.program.query.deletes)
             && self.program.query.projected > 0
         {
-            let book = self.program.rates.load();
-            if tests.iter().all(|t| book.batches(Goal::Test(t.id())) == 0) {
+            if tests.iter().all(|t| {
+                self.program.rates[&Goal::Test(t.id())].get(t.generation()).trials == 0
+            }) {
                 return false;
             }
         }

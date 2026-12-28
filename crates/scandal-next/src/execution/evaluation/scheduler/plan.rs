@@ -30,6 +30,12 @@ pub(in crate::execution::evaluation) struct Tables {
 }
 
 impl Tables {
+    pub(in crate::execution::evaluation) fn live(&self, rows: u64) -> RowSet {
+        self.answers.1.iter().fold(RowSet::from_range(0..rows), |rows, (_, _, reject)| {
+            rows.difference(reject)
+        })
+    }
+
     pub(in crate::execution::evaluation) fn declare(
         &mut self,
         program: &Program,
@@ -237,11 +243,7 @@ impl Program {
         if early || !cold.is_empty() {
             let answers = self.judge(tables)?;
             let proofs = &answers.1;
-            let live = proofs
-                .iter()
-                .fold(RowSet::from_range(0..rows), |rows, (_, _, reject)| {
-                    rows.difference(reject)
-                });
+            let live = tables.live(rows);
             if live.is_empty() {
                 return Ok(None);
             }
