@@ -40,6 +40,13 @@ impl Scheduler {
     pub(super) fn ride(&self, companions: Vec<(u64, Args)>) {
         self.add(true, |queued| {
             let mut makers = vec![];
+            // Concurrent turns can have priced against the same slack.
+            let mut left = self
+                .io
+                .link
+                .estimate()
+                .round_trip_bytes()
+                .saturating_sub(self.outstanding());
             for (from, args) in &companions {
                 if *from >= self.until.load(Acquire) {
                     continue;
@@ -48,12 +55,20 @@ impl Scheduler {
                     if spare(self.reads, self.io.link.flying(), queued, makers.len()) == 0 {
                         break;
                     }
+                    let bytes = u64::from(addr.span.len);
+                    if bytes > left {
+                        continue;
+                    }
+                    let before = makers.len();
                     slot.require(
                         Resume::hint(*from),
                         &mut makers,
                         &(addr.clone(), Arc::downgrade(slot)),
                         drop,
                     );
+                    if makers.len() > before {
+                        left -= bytes;
+                    }
                 }
             }
             makers.into_iter()

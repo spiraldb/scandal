@@ -723,3 +723,75 @@ fn pulling_does_not_multiply_the_first_trip() {
     }
     assert_eq!(pending.len(), 8);
 }
+#[test]
+fn one_hit_in_a_thousand_wide_files() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let schema = DType::Struct(
+        StructFields::new(names.into(), vec![dtype.clone(); 11]),
+        NonNullable,
+    );
+    let files = (0..1000)
+        .map(|i| {
+            let columns = (0..11)
+                .map(|j| {
+                    Arc::new(ColumnPlan::array(
+                        1,
+                        dtype.clone(),
+                        Span {
+                            object: 0,
+                            offset: (i * 11 + j) * 10_000_000,
+                            len: if j == 0 { 1000 } else { 1_000_000 },
+                        },
+                        move |_| Ok(PrimitiveArray::from_iter([i as i64]).into_array()),
+                    ))
+                })
+                .collect();
+            Arc::new(Plan::group(1, schema.clone(), Children::resident(columns)).unwrap())
+        })
+        .collect();
+    let query = Query {
+        rows: None,
+        filter: Some(small_keys().bind(&schema).unwrap()),
+        ordered: false,
+        wanted: Wanted::All,
+        emit: Path::project(&schema, (1..11).map(|j| FieldOrdinal(j).into()).collect()).unwrap(),
+    };
+    let config = Config {
+        workers: 8,
+        reads: usize::MAX,
+        link: LinkEstimate::OBJECT_STORE,
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(
+        Arc::new(Plan::concat(schema, files).unwrap()),
+        query,
+        config,
+    )
+    .unwrap();
+    let mut worker = scan.worker();
+    let (mut bytes, mut rows, mut now) = (0u64, 0, 1);
+    let mut pending = vec![];
+    loop {
+        let step = worker.step(|| now).unwrap();
+        pending.extend(std::iter::from_fn(|| scan.next_read(now)));
+        match step {
+            Progress::Continue => (),
+            Progress::Output(batch) => rows += batch.positions().len(),
+            Progress::Done => break,
+            Progress::Idle => {
+                assert!(!pending.is_empty());
+                now += 30_000_000;
+                for r in pending.drain(..) {
+                    let n = r.span().len as usize;
+                    bytes += n as u64;
+                    now += n as u64;
+                    r.complete(now, Ok(vec![0; n].into()));
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 1);
+    eprintln!("wide lookup {bytes} bytes");
+    assert!(bytes <= 11_000_000 + LinkEstimate::OBJECT_STORE.round_trip_bytes());
+}

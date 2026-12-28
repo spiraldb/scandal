@@ -598,7 +598,19 @@ impl File {
                 }
                 // Projection follows the last test. When independent reads
                 // already share a trip, price those pages on the same flight.
-                if d.io.link.flying() > 0 && !d.speculative && room > 0 {
+                if chosen.is_none()
+                    && (d.io.link.flying() > 0
+                        || book[&Goal::Test(state.1[head])]
+                            .get(tests.get(state.1[head]).generation())
+                            .trials
+                            > 0)
+                    && !d.speculative
+                    && room > 0
+                    && state.1.iter().all(|&id| {
+                        let test = tests.get(id);
+                        book[&Goal::Test(id)].get(test.generation()).filter().2 != Some(1.)
+                    })
+                {
                     for (col, column) in self.known.iter().enumerate() {
                         if state
                             .1
@@ -610,6 +622,7 @@ impl File {
                         let j = page_at(&self.cols[col], bounds.start);
                         if column[j].get().is_none()
                             && let Some(input) = self.inputs[col][j].lock().as_ref()
+                            && input.finer.is_none()
                         {
                             let page = price.inputs(&input.args, now);
                             if page.slots > 0 {
@@ -618,6 +631,8 @@ impl File {
                         }
                     }
                 }
+                // All companions share the same exposed wait.
+                let mut left = trip.wait;
                 let mut survive = live;
                 let mut next = 0;
                 for (k, col, j, mut page) in pages {
@@ -635,7 +650,7 @@ impl File {
                         page.exclude(a.trip);
                     }
                     if page.slots <= room
-                        && page.rides(survive, trip.wait)
+                        && page.rides(survive, left)
                         && let Some(input) = self.inputs[col][j].lock().as_ref()
                     {
                         let args = if dict.is_some() {
@@ -644,6 +659,7 @@ impl File {
                             &input.args
                         };
                         out.companions.push((from, args.to_vec()));
+                        left = (left - page.work).max(0.);
                         room -= page.slots;
                     }
                 }
