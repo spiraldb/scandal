@@ -37,6 +37,9 @@ type User = Arc<(Weak<Block>, Arc<[Weak<Batch>]>, Box<[u32]>)>;
 // number and absolute physical rows within this Gather, across waves.
 enum Held {
     Input(ByteBuffer),
+    // Rows spent on fine units while this parent has consecutive users.
+    // The same next-use and credit rules retire this count and paid data.
+    Visits(u64),
     Column(vortex_array::ArrayRef, RowSet),
 }
 
@@ -56,6 +59,7 @@ impl Held {
 
     fn bytes(&self) -> u64 {
         match self {
+            Self::Visits(_) => size_of::<u64>() as u64,
             Self::Input(b) => b.len() as u64,
             Self::Column(a, rows) => a.nbytes() + rows.memory_bytes() as u64,
         }
@@ -588,7 +592,7 @@ impl Gather {
         let mut credit = self.io.memory.empty();
         let weight = match &value {
             Held::Input(_) => 0, // Already charged at pull.
-            Held::Column(..) => value.bytes() as usize,
+            Held::Visits(_) | Held::Column(..) => value.bytes() as usize,
         };
         if !credit.extend(weight.saturating_add(size_of::<Paid>())) {
             return;

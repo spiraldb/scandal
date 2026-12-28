@@ -101,6 +101,15 @@ pub(super) fn refine(coarse: f64, index: f64, fine: f64) -> bool {
     index + fine < coarse
 }
 
+#[cfg(feature = "gather")]
+impl price::Price {
+    // With the layout known, measure work in rows of the same codec.
+    // Buy one traversal once separate visits would pay for it.
+    pub(crate) fn keep_leaf(rows: u64, separate: u64) -> bool {
+        !refine(rows as f64, 0., separate as f64)
+    }
+}
+
 impl History {
     // Stretches since the last purchase are opportunities forgone.
     // Express each as the share of a perfect hit left after paying the step.

@@ -1734,3 +1734,51 @@ fn failed_speculation_cannot_subscribe_to_private_flags() {
     assert!(g.next_read(1).is_none());
     assert!(matches!(g.pop().unwrap(), Poll::Ready(Some(_))));
 }
+
+#[test]
+fn generated_epochs() {
+    let count = std::env::var("SCANDAL_CASE_COUNT").map_or(32, |s| s.parse().unwrap());
+    let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
+    let session = scandal::session::new_scan_session();
+    for seed in first..first + count {
+        // One coarse leaf or its independently addressable blocks. Each
+        // announcement takes one lane per block, in shuffled order.
+        let blocks = 2 + seed % 17;
+        let width = 3 + seed / 17 % 13;
+        let leaf = |from: u64, len: u64| {
+            let values = PrimitiveArray::from_iter((from..from + len).map(|i| i as i64));
+            let array = values.into_array();
+            ColumnPlan::array(len, array.dtype().clone(), Cell::ready(array), |a| {
+                Ok(a.as_ref().clone())
+            })
+        };
+        let children = (0..blocks)
+            .map(|i| Arc::new(leaf(i * width, width)))
+            .collect();
+        let coarse = leaf(0, blocks * width);
+        let fine = ColumnPlan::concat(coarse.dtype().clone(), children).unwrap();
+        let page = coarse.with_refine(Cell::ready(Arc::new(fine))).unwrap();
+        let mut config = Config::new(session.clone());
+        config.reads = 1;
+        let g = one_column(Arc::new(page), config);
+        let batch = |id: u64| {
+            (0..blocks)
+                .map(|i| (i + id + seed) % blocks)
+                .map(|b| b * width + (b + id + seed) % width)
+                .collect::<Vec<_>>()
+        };
+        for id in 0..width {
+            g.announce(id, batch(id).into()).unwrap();
+        }
+        g.end();
+        for id in 0..width {
+            while g.turn().unwrap() {}
+            let Poll::Ready(Some(out)) = g.pop().unwrap() else {
+                panic!("stalled epoch {seed}");
+            };
+            assert_eq!(out.id, id);
+            assert_eq!(values(&out, &g), batch(id).into_iter().map(|v| v as i64).collect::<Vec<_>>());
+        }
+        assert_eq!(g.stats().pages_decoded, 1, "epoch {seed}");
+    }
+}
