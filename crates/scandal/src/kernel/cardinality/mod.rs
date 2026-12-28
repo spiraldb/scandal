@@ -24,6 +24,7 @@ use vortex_expr::Expression;
 use vortex_functions::between::Between;
 use vortex_functions::is_null::IsNull;
 use vortex_functions::like::Like;
+use vortex_functions::list_contains::{InList, ListContains};
 
 use crate::plan::{BooleanOperator, CompareOperator, FieldOrdinal};
 
@@ -114,6 +115,11 @@ impl Cardinality {
     }
 }
 
+// Planning prior for a predicate without a usable domain or distribution.
+fn unknown(rows: u64) -> u64 {
+    rows.div_ceil(5)
+}
+
 struct Estimator<'a, F> {
     rows: u64,
     dtype: &'a DType,
@@ -158,8 +164,8 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
             .map(FieldOrdinal)
     }
 
-    fn facts(&mut self, field: FieldOrdinal) -> ColumnFacts {
-        *self.cache.entry(field).or_insert_with(|| {
+    fn facts(&mut self, field: FieldOrdinal) -> &ColumnFacts {
+        self.cache.entry(field).or_insert_with(|| {
             let mut facts = (self.lookup)(field);
             if !self.dtype.is_nullable()
                 && self
@@ -184,13 +190,22 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
     fn finish(&mut self, mut group: Group) -> Term {
         let fields = std::mem::take(&mut group.fields);
         let single = fields.len() == 1 && group.other.is_none();
+        // Under complete correlation the narrowest conjunct determines
+        // the estimate. Keep its coordinates for an enclosing OR, so that
+        // (x=1 AND ...) OR (x=2 AND ...) counts disjoint arms separately.
+        // A tie between fields gives us no single limiting domain.
+        let mut limiting = None;
         for (field, set) in fields {
             if single {
                 return Term::Field(field, set);
             }
-            group.include(self.count(Term::Field(field, set)));
+            let rows = set.estimate(self.rows, self.facts(field));
+            if !group.union && group.other.is_none_or(|n| rows <= n) {
+                limiting = (group.other != Some(rows)).then_some(Term::Field(field, set));
+            }
+            group.include(rows);
         }
-        Term::Rows(group.other.unwrap_or(self.rows))
+        limiting.unwrap_or(Term::Rows(group.other.unwrap_or(self.rows)))
     }
 
     // Carry polarity through the expression. Complementing a row count
@@ -220,7 +235,7 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
             self.finish(nested)
         } else {
             self.atomic(expr, negated)
-                .unwrap_or(Term::Rows(self.rows.div_ceil(5)))
+                .unwrap_or(Term::Rows(unknown(self.rows)))
         };
         match term {
             Term::Rows(n) => group.include(n),
@@ -296,6 +311,23 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
             );
             return Some(Term::Field(field, set));
         }
+        if let [a, b] = expr.children()
+            && (expr.is::<InList>() || expr.is::<ListContains>())
+        {
+            let (needle, list) = if expr.is::<InList>() { (a, b) } else { (b, a) };
+            let field = self.field(needle)?;
+            let dtype = self.dtype.as_struct_fields_opt()?.field_by_index(field.0)?;
+            let values = list.as_opt::<Literal>()?.as_list_opt()?.elements()?;
+            if negated && values.iter().any(|v| v.is_null()) {
+                return Some(Term::Rows(0));
+            }
+            let keys = values
+                .iter()
+                .filter(|v| !v.is_null())
+                .map(|v| ColumnFacts::coordinate(&dtype, v))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(Term::Field(field, Selection::membership(keys, negated)));
+        }
         let [lhs, rhs] = expr.children() else {
             return None;
         };
@@ -308,6 +340,33 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
         };
         if rhs.as_opt::<Literal>().is_some_and(|v| v.is_null()) {
             return Some(Term::Rows(0));
+        }
+        if let Some(text) = rhs.as_opt::<Literal>().and_then(|s| s.as_utf8_opt())
+            && let Some((lo, hi)) = self.facts(field).string_bounds()
+        {
+            let value = text.value()?;
+            let v = value.as_str();
+            let all = match op {
+                CompareOperator::Eq if v < lo || v > hi => false,
+                CompareOperator::NotEq if v < lo || v > hi => true,
+                CompareOperator::Eq if lo == hi => true,
+                CompareOperator::NotEq if lo == hi => false,
+                CompareOperator::Lt if hi < v || lo >= v => hi < v,
+                CompareOperator::Lte if hi <= v || lo > v => hi <= v,
+                CompareOperator::Gt if lo > v || hi <= v => lo > v,
+                CompareOperator::Gte if lo >= v || hi < v => lo >= v,
+                _ => {
+                    return Some(Term::Field(
+                        field,
+                        Selection::typical(op == CompareOperator::NotEq),
+                    ));
+                }
+            };
+            return Some(if all {
+                Term::Field(field, Selection::validity(false))
+            } else {
+                Term::Rows(0)
+            });
         }
         Some(Term::Field(
             field,

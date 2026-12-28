@@ -1,16 +1,18 @@
 //! Comparable coordinates for one input field. Dates retain their storage
 //! unit and decimals their unscaled coefficient. Never compare across units.
 
+use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_temporal::datetime::{Date, Timestamp};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 /// Resident facts about live rows. Nulls and endpoints can be known independently.
 pub struct ColumnFacts {
     pub(crate) nulls: Option<u64>,
     pub(crate) bounds: Option<(i128, i128)>,
     pub(crate) exact_extrema: bool,
+    pub(crate) strings: Option<Arc<(String, String)>>,
 }
 
 impl ColumnFacts {
@@ -22,6 +24,37 @@ impl ColumnFacts {
         nulls: Option<u64>,
         zones: impl IntoIterator<Item = Option<(Scalar, Scalar)>>,
     ) -> Self {
+        let nulls = if dtype.is_nullable() { nulls } else { Some(0) };
+        if matches!(dtype, DType::Utf8(_)) {
+            let mut bounds: Option<(String, String)> = None;
+            let strings = (|| {
+                for pair in zones {
+                    let (low, high) = pair?;
+                    let low = low.as_utf8_opt()?.value()?;
+                    let high = high.as_utf8_opt()?.value()?;
+                    if low.as_str() > high.as_str() {
+                        return None;
+                    }
+                    match &mut bounds {
+                        Some((lo, hi)) => {
+                            if low.as_str() < lo.as_str() {
+                                low.as_str().clone_into(lo);
+                            }
+                            if high.as_str() > hi.as_str() {
+                                high.as_str().clone_into(hi);
+                            }
+                        }
+                        None => bounds = Some((low.to_string(), high.to_string())),
+                    }
+                }
+                bounds.map(Arc::new)
+            })();
+            return Self {
+                nulls,
+                strings,
+                ..Self::default()
+            };
+        }
         let bounds = || {
             let mut lo = i128::MAX;
             let mut hi = i128::MIN;
@@ -38,7 +71,8 @@ impl ColumnFacts {
             (lo <= hi).then_some((lo, hi))
         };
         Self {
-            nulls: if dtype.is_nullable() { nulls } else { Some(0) },
+            nulls,
+            strings: None,
             bounds: Self::supports(dtype).then(bounds).flatten(),
             exact_extrema: false,
         }
@@ -57,19 +91,33 @@ impl ColumnFacts {
                 .bounds
                 .zip(other.bounds)
                 .map(|((a, b), (c, d))| (a.min(c), b.max(d))),
+            strings: self.strings.zip(other.strings).map(|(a, b)| {
+                Arc::new((
+                    std::cmp::min(&a.0, &b.0).clone(),
+                    std::cmp::max(&a.1, &b.1).clone(),
+                ))
+            }),
             exact_extrema: self.exact_extrema && other.exact_extrema,
         }
     }
 
+    /// Inclusive UTF-8 bounds across all populated zones, possibly rounded outwards.
+    #[must_use]
+    pub fn string_bounds(&self) -> Option<(&str, &str)> {
+        self.strings
+            .as_deref()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+    }
+
     /// The number of nulls, if known across the entire input.
     #[must_use]
-    pub fn null_count(self) -> Option<u64> {
+    pub fn null_count(&self) -> Option<u64> {
         self.nulls
     }
 
     /// Inclusive bounds for a host that represents the field as a signed integer.
     #[must_use]
-    pub fn integer_bounds(self) -> Option<(i64, i64)> {
+    pub fn integer_bounds(&self) -> Option<(i64, i64)> {
         let (lo, hi) = self.bounds?;
         Some((i64::try_from(lo).ok()?, i64::try_from(hi).ok()?))
     }
@@ -80,29 +128,17 @@ impl ColumnFacts {
     /// estimate unknown. Clamping a sparse range to the number of rows
     /// would suggest uniqueness. This estimate never proves uniqueness.
     #[must_use]
-    pub fn estimated_integer_distinct(self, rows: u64) -> Option<u64> {
+    pub fn estimated_integer_distinct(&self, rows: u64) -> Option<u64> {
         let (lo, hi) = self.integer_bounds()?;
         let span = u64::try_from(i128::from(hi) - i128::from(lo) + 1).ok()?;
         let values = rows.checked_sub(self.nulls.unwrap_or(0))?;
         (span != 0 && span <= values).then_some(span)
     }
 
-    /// Distinct keys visible to a join. Validate the domain and its null
-    /// count against the input, then cap the estimate by surviving rows.
-    /// The input null count need not describe the survivors.
-    #[must_use]
-    pub fn estimated_integer_distinct_after(
-        self,
-        rows: u64,
-        output: super::Cardinality,
-    ) -> Option<u64> {
-        Some(self.estimated_integer_distinct(rows)?.min(output.rows()))
-    }
-
     /// Only exact extrema on a non-null column can supply both host extrema
     /// and proof of zero nulls.
     #[must_use]
-    pub fn non_null_extrema(self) -> Option<(i64, i64)> {
+    pub fn non_null_extrema(&self) -> Option<(i64, i64)> {
         if self.exact_extrema && self.nulls == Some(0) {
             self.integer_bounds()
         } else {

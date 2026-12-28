@@ -480,7 +480,11 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind_clone(
 pub struct DuckDbScanStats {
     pub minimum: i64,
     pub maximum: i64,
-    pub distinct_count: u64,
+    // Borrowed from the bound file for the duration of the statistics callback.
+    pub low: *const u8,
+    pub high: *const u8,
+    pub low_len: usize,
+    pub high_len: usize,
     pub has_bounds: bool,
     pub no_nulls: bool,
 }

@@ -2175,7 +2175,7 @@ fn multi_file_octet_length_pushes_byte_length() -> VortexResult<()> {
 }
 
 #[rstest::rstest]
-fn distinct_count_stats_unlock_partial_aggregate_below_join(
+fn range_estimates_match_native_aggregation_below_join(
     #[values("scandal_parquet", "next_parquet")] scan: &str,
 ) -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
@@ -2205,13 +2205,13 @@ fn distinct_count_stats_unlock_partial_aggregate_below_join(
     );
     let explain = rows(&conn, &format!("EXPLAIN {sql}"))?;
     let plan_text = format!("{explain:?}");
-    // Distinct-count stats on `o_custkey` (span 2000 <= 20000 / 2) enable DuckDB's
-    // eager partial aggregation below the join: at least 3 Group By nodes total
-    // (outer group-by + post-join group-by + pushed-down partial group-by on orders).
-    let group_by_count = plan_text.matches("Group By").count();
-    assert!(
-        group_by_count >= 3,
-        "expected eager partial Group By below join (found {group_by_count}):\n{plan_text}"
+    // A range alone must not trigger the rewrite for measured distinct counts.
+    let native = sql.replace(scan, "read_parquet");
+    let reference = format!("{:?}", rows(&conn, &format!("EXPLAIN {native}"))?);
+    assert_eq!(
+        plan_text.matches("Group By").count(),
+        reference.matches("Group By").count(),
+        "{plan_text}"
     );
     let actual = rows(&conn, &sql)?;
     let expected = rows(&conn, "SELECT 10::BIGINT, 2000::BIGINT")?;

@@ -52,6 +52,33 @@ impl Selection {
         }
     }
 
+    // Normalize a literal list once, including duplicates. Complement only
+    // the non-null domain for NOT IN.
+    pub fn membership(mut keys: Vec<i128>, negated: bool) -> Self {
+        keys.sort_unstable();
+        keys.dedup();
+        let mut start = universe().start;
+        let mut spans = Vec::new();
+        for key in keys {
+            let v = i256::from_i128(key);
+            if negated {
+                if start < v {
+                    spans.push(start..v);
+                }
+                start = v + i256::ONE;
+            } else {
+                spans.push(v..v + i256::ONE);
+            }
+        }
+        if negated && start < universe().end {
+            spans.push(start..universe().end);
+        }
+        Self {
+            values: Values::Ranges(spans),
+            nulls: false,
+        }
+    }
+
     pub fn typical(negated: bool) -> Self {
         Self {
             values: Values::Typical { negated },
@@ -92,13 +119,13 @@ impl Selection {
         }
     }
 
-    pub fn estimate(&self, rows: u64, facts: ColumnFacts) -> u64 {
+    pub fn estimate(&self, rows: u64, facts: &ColumnFacts) -> u64 {
         let known = facts.nulls.filter(|&n| n <= rows);
         let non_null = rows - known.unwrap_or(0);
         let count = self.values.estimate(non_null, facts);
         if self.nulls {
             count
-                .saturating_add(known.unwrap_or_else(|| rows.div_ceil(5)))
+                .saturating_add(known.unwrap_or_else(|| super::unknown(rows)))
                 .min(rows)
         } else {
             count
@@ -115,12 +142,12 @@ impl Values {
         }
     }
 
-    fn estimate(&self, non_null: u64, facts: ColumnFacts) -> u64 {
+    fn estimate(&self, non_null: u64, facts: &ColumnFacts) -> u64 {
         if let Some(all) = self.constant() {
             return if all { non_null } else { 0 };
         }
         let fallback = |negated: bool| {
-            let positive = non_null.div_ceil(5);
+            let positive = super::unknown(non_null);
             if negated && facts.nulls.is_some() {
                 non_null - positive
             } else {

@@ -5,6 +5,7 @@ use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{FieldOrdinal, LazyNode};
 use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
+use vortex::extension::datetime::Date;
 
 use super::{BoundSource, Cardinality, TableBindState, next};
 use crate::ffi::DuckDbScanStats;
@@ -57,7 +58,7 @@ impl TableBindState {
             return ColumnFacts::with_budget(node, field, budget);
         }
         if let BoundSource::Next(file) = self.source.as_ref()
-            && file.query.is_some()
+            && !self.bind.multi_file
             && let Some(slot) = file.facts.get(field.0)
         {
             let summary = slot.get_or_init(|| {
@@ -70,7 +71,7 @@ impl TableBindState {
                 Summary { cost, facts }
             });
             if summary.cost <= budget {
-                return summary.facts;
+                return summary.facts.clone();
             }
         }
         ColumnFacts::default()
@@ -96,31 +97,27 @@ impl TableBindState {
             }
             BoundSource::Plan(_) => return None,
         }
-        // DuckDB infers join domains from complete integer bounds. Read
-        // the requested field across the bound snapshot, even when a cheap
-        // selectivity estimate would decline the file. Never sample groups.
-        let integer = matches!(dtype, DType::Primitive(p, _) if p.is_int());
-        let facts = if integer {
-            self.facts(field, usize::MAX)
-        } else {
-            self.column_facts(field)
-        };
+        let facts = self.facts(field, usize::MAX);
+        let numeric = matches!(dtype, DType::Primitive(p, _) if p.is_int())
+            || matches!(dtype, DType::Decimal(..))
+            || dtype.as_extension_opt().is_some_and(|e| e.is::<Date>());
         let mut stats = DuckDbScanStats {
             no_nulls: !dtype.is_nullable() || facts.null_count() == Some(0),
             ..Default::default()
         };
-        if integer && let Some((lo, hi)) = facts.integer_bounds() {
+        if numeric && let Some((lo, hi)) = facts.integer_bounds() {
             stats.has_bounds = true;
             stats.minimum = lo;
             stats.maximum = hi;
-            let files = self.cardinality_inputs();
-            let rows = self.bind.first_cardinality.extrapolate(files).rows();
-            let output = crate::table_function::cardinality(&self.bind, files, |field| {
-                self.column_facts(field)
-            });
-            stats.distinct_count = facts
-                .estimated_integer_distinct_after(rows, output)
-                .unwrap_or(0);
+        }
+        if let BoundSource::Next(file) = self.source.as_ref()
+            && let Some(summary) = file.facts.get(column).and_then(|s| s.get())
+            && let Some((low, high)) = summary.facts.string_bounds()
+        {
+            stats.low = low.as_ptr();
+            stats.high = high.as_ptr();
+            stats.low_len = low.len();
+            stats.high_len = high.len();
         }
         Some(stats)
     }

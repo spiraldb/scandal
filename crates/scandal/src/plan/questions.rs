@@ -301,6 +301,7 @@ impl ColumnFacts {
             nulls,
             bounds,
             exact_extrema: exact.is_some(),
+            strings: None,
         })
     }
 }

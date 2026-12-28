@@ -1090,7 +1090,7 @@ impl ScandalExec {
                 .iter()
                 .filter(|pred| !pred.has_residual())
                 .map(PushedPredicate::expr),
-            |field| self.column_facts.get(&field).copied().unwrap_or_default(),
+            |field| self.column_facts.get(&field).cloned().unwrap_or_default(),
         );
         let mut stats = build_schema_statistics(
             self.projected_schema.as_ref(),

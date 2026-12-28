@@ -2,7 +2,7 @@ use vortex_array::dtype::{DType, DecimalDType, FieldNames, Nullability, PType, S
 use vortex_array::scalar::{DecimalValue, Scalar};
 use vortex_expr::{and, col, eq, gt, gt_eq, is_not_null, lit, lt, not, not_eq, or};
 use vortex_functions::between::{BetweenOptions, StrictComparison};
-use vortex_functions::expr::{between, is_null, not_like};
+use vortex_functions::expr::{between, in_list_of, is_null, not_like};
 use vortex_temporal::datetime::{Date, TimeUnit, Timestamp, TimestampOptions};
 
 use super::Cardinality::{Estimate, Exact};
@@ -145,7 +145,7 @@ fn disjunction_and_negation_match_three_valued_dense_rows() {
                 (or(is_null(col("x")), retained), inside + 4),
             ] {
                 assert_eq!(
-                    Exact(25).filtered(&dtype, [&pred], |_| facts),
+                    Exact(25).filtered(&dtype, [&pred], |_| facts.clone()),
                     Estimate(count.max(1))
                 );
             }
@@ -179,7 +179,7 @@ fn nulls_and_truth_are_independent_of_endpoints() {
             (not(lit(true)), 0),
         ] {
             assert_eq!(
-                Exact(100).filtered(&nullable, [&expr], |_| facts),
+                Exact(100).filtered(&nullable, [&expr], |_| facts.clone()),
                 Estimate(count.max(1))
             );
         }
@@ -236,7 +236,7 @@ fn nullable_disjunctions_cost_the_null_and_non_null_branches_once() {
         (not(eq(col("x"), lit("part"))), 640),
     ] {
         assert_eq!(
-            Exact(1000).filtered(&dtype, [&expr], |_| facts),
+            Exact(1000).filtered(&dtype, [&expr], |_| facts.clone()),
             Estimate(n)
         );
     }
@@ -245,7 +245,8 @@ fn nullable_disjunctions_cost_the_null_and_non_null_branches_once() {
         ..Default::default()
     };
     assert_eq!(
-        Exact(1000).filtered(&schema(), [&not(eq(col("x"), lit(3_i64)))], |_| no_bounds),
+        Exact(1000).filtered(&schema(), [&not(eq(col("x"), lit(3_i64)))], |_| no_bounds
+            .clone()),
         Estimate(800)
     );
     let full = or(gt_eq(col("x"), lit(0_i64)), is_not_null(col("x")));
@@ -273,30 +274,35 @@ fn disjoint_files_require_complete_coverage_for_each_fact() {
         nulls: Some(0),
         bounds: Some((1, 10)),
         exact_extrema: true,
+        strings: None,
     };
     let other = ColumnFacts {
         nulls: Some(0),
         bounds: Some((11, 20)),
         exact_extrema: true,
+        strings: None,
     };
-    assert_eq!(first.concat(other).non_null_extrema(), Some((1, 20)));
-    let incomplete = first.concat(ColumnFacts {
+    assert_eq!(
+        first.clone().concat(other.clone()).non_null_extrema(),
+        Some((1, 20))
+    );
+    let incomplete = first.clone().concat(ColumnFacts {
         bounds: None,
-        ..other
+        ..other.clone()
     });
     assert_eq!(incomplete.null_count(), Some(0));
     assert_eq!(incomplete.integer_bounds(), None);
     for partial in [
         ColumnFacts {
             nulls: None,
-            ..other
+            ..other.clone()
         },
         ColumnFacts {
             exact_extrema: false,
-            ..other
+            ..other.clone()
         },
     ] {
-        let union = first.concat(partial);
+        let union = first.clone().concat(partial);
         assert_eq!(union.integer_bounds(), Some((1, 20)));
         assert_eq!(union.non_null_extrema(), None);
     }
@@ -359,18 +365,94 @@ fn join_domains_cover_dimension_keys_without_claiming_sparse_keys_are_unique() {
 }
 
 #[test]
-fn filtered_dimension_cannot_offer_more_join_keys_than_rows() {
-    let mut key = bounds(1, 900);
-    key.nulls = Some(100);
-    let output = Exact(1000).filtered(&schema(), &[eq(col("y"), lit(4i64))], |_| bounds(1, 10));
-    assert_eq!(output, Estimate(100));
-    assert_eq!(
-        key.estimated_integer_distinct_after(1000, output),
-        Some(100)
+fn dense_domain_estimates_against_uniform_and_skewed_counts() {
+    // Skew changes the frequency of a key, not the population of a dense
+    // domain. The frequency estimate must never be advertised as exact.
+    for skew in [false, true] {
+        let values: Vec<_> = (0_i64..32)
+            .flat_map(|k| std::iter::repeat_n(k, if skew && k == 0 { 33 } else { 1 }))
+            .collect();
+        let facts = bounds(0, 31);
+        let rows = values.len() as u64;
+        let distinct = values.chunk_by(|a, b| a == b).count() as u64;
+        assert_eq!(facts.estimated_integer_distinct(rows), Some(distinct));
+        let mut differs = false;
+        for k in 0..32 {
+            let actual = values.iter().filter(|&&v| v == k).count() as u64;
+            let result =
+                Exact(rows).filtered(&schema(), &[eq(col("x"), lit(k))], |_| facts.clone());
+            assert_eq!(result, Estimate(rows / distinct));
+            differs |= result.rows() != actual;
+        }
+        assert_eq!(differs, skew);
+    }
+}
+
+#[test]
+fn membership_intersects_the_other_constraints_once() -> vortex_error::VortexResult<()> {
+    let keys = [-2_i64, 2, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29];
+    let member = in_list_of(
+        col("x"),
+        DType::Primitive(PType::I64, Nullability::NonNullable),
+        keys.into_iter().map(Scalar::from).collect(),
+    )?;
+    for limit in [0, 3, 10, 18000] {
+        for invert in [false, true] {
+            let predicate = if invert {
+                not(member.clone())
+            } else {
+                member.clone()
+            };
+            let expected = (1..=18000)
+                .filter(|i| *i <= limit && (keys.contains(i) != invert))
+                .count() as u64;
+            let actual = Exact(18000).filtered(
+                &schema(),
+                &[predicate, lt(col("x"), lit(limit + 1))],
+                |_| bounds(1, 18000),
+            );
+            assert_eq!(actual, Estimate(expected.max(1)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn constant_string_domain_excludes_nulls_even_in_a_disjunction() {
+    let ty = DType::Utf8(Nullability::Nullable);
+    let facts = ColumnFacts::from_zones(
+        &ty,
+        Some(2),
+        [Some((Scalar::from("same"), Scalar::from("same")))],
     );
-    assert_eq!(
-        bounds(1, 20).estimated_integer_distinct_after(1000, output),
-        Some(20)
-    );
-    assert_eq!(key.estimated_integer_distinct_after(999, output), None);
+    let table = one_field(ty);
+    let other = eq(col("x"), lit("other"));
+    let same = eq(col("x"), lit("same"));
+    for (expr, rows) in [
+        (other.clone(), 1),
+        (lt(col("x"), lit("same")), 1),
+        (gt_eq(col("x"), lit("same")), 8),
+        (or(other, same.clone()), 8),
+        (or(is_null(col("x")), same), 10),
+    ] {
+        assert_eq!(
+            Exact(10).filtered(&table, &[expr], |_| facts.clone()),
+            Estimate(rows)
+        );
+    }
+}
+
+#[test]
+fn disjoint_conjunctions_retain_the_limiting_field() {
+    let arm = |x: i64| and(eq(col("x"), lit(x)), lt(col("y"), lit(7_i64)));
+    let domain = |_: FieldOrdinal| bounds(0, 9);
+    for b in [0_i64, 2, 4] {
+        let pred = or(arm(0), or(arm(b), arm(4)));
+        // Fully correlated x=y. Repeated arms must be counted only once.
+        let count = (0..10).filter(|&x| [0, b, 4].contains(&x) && x < 7).count();
+        assert_eq!(
+            Exact(10).filtered(&schema(), &[pred], domain),
+            Estimate(count as u64)
+        );
+    }
 }

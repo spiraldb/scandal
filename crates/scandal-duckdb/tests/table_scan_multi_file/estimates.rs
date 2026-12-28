@@ -172,3 +172,28 @@ fn mapped_output(
     );
     Ok(())
 }
+
+#[test]
+fn typed_bounds_across_join_and_nullable_constant() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("bounds.parquet");
+    conn.query(&format!(
+        "COPY (SELECT * FROM (VALUES (1, 12.34, DATE '2001-01-01','constant label'),
+         (2, 11.11, DATE '2001-02-02', NULL)) t(k,price,day_key,label))
+         TO '{}' (FORMAT parquet)",
+        file.display()
+    ))?;
+    let sql = format!(
+        "SELECT k,label FROM next_parquet('{}') JOIN (VALUES (1,1),(2,1)) v(id,n) ON k=id
+         WHERE (price>500 OR n=1) AND day_key>=DATE '2001-01-01' ORDER BY k",
+        file.display()
+    );
+    let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {sql}"))?);
+    assert!(!plan.contains("500"), "{plan}");
+    let expected = rows(&conn, "VALUES (1,'constant label'), (2,NULL)")?;
+    assert_eq!(format!("{:?}", rows(&conn, &sql)?), format!("{expected:?}"));
+    Ok(())
+}

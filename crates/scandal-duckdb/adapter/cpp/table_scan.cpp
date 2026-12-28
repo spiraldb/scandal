@@ -34,6 +34,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/storage/statistics/string_stats.hpp"
 
 namespace {
 
@@ -668,20 +669,42 @@ unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &, const FunctionDa
     }
     const auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), column);
     const auto &type = bind.source->types[column];
-    if (!facts.has_bounds && !facts.no_nulls) {
+    if (!facts.has_bounds && !facts.no_nulls && !facts.low) {
         return nullptr;
     }
     auto stats = BaseStatistics::CreateUnknown(type);
     if (facts.no_nulls) {
         stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
     }
+    // A range is not an observed distinct count. Let DuckDB infer the domain.
     if (facts.has_bounds) {
-        NumericStats::SetMin(stats, Value::Numeric(type, facts.minimum));
-        NumericStats::SetMax(stats, Value::Numeric(type, facts.maximum));
+        const auto bound = [&](int64_t n) {
+            if (type.id() == LogicalTypeId::DECIMAL) {
+                return Value::DECIMAL(n, DecimalType::GetWidth(type), DecimalType::GetScale(type));
+            }
+            if (type.id() == LogicalTypeId::DATE) {
+                return Value::DATE(date_t(NumericCast<int32_t>(n)));
+            }
+            return Value::Numeric(type, n);
+        };
+        NumericStats::SetMin(stats, bound(facts.minimum));
+        NumericStats::SetMax(stats, bound(facts.maximum));
     }
-    if (facts.distinct_count > 0) {
-        stats.SetDistinctCount(facts.distinct_count);
+    if (facts.low && type.id() == LogicalTypeId::VARCHAR) {
+        const string_t low(reinterpret_cast<const char *>(facts.low), facts.low_len);
+        const string_t high(reinterpret_cast<const char *>(facts.high), facts.high_len);
+        if (low == high) {
+            // Coincident inclusive bounds prove a constant even if rounded.
+            stats = BaseStatistics::FromConstant(Value(low.GetString()));
+            if (!facts.no_nulls) {
+                stats.SetHasNull();
+            }
+        } else {
+            StringStats::SetMin(stats, low, StringStatsType::TRUNCATED_STATS);
+            StringStats::SetMax(stats, high, StringStatsType::TRUNCATED_STATS);
+        }
     }
+
     return stats.ToUnique();
 }
 
