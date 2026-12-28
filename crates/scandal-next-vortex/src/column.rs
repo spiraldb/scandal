@@ -42,6 +42,36 @@ impl Column {
         }
     }
 
+    /// Estimate the file domain only if every chunk has a dictionary.
+    /// Entries can be unused or repeated in other chunks. With required
+    /// codes, a known null occupies at least one dictionary entry.
+    pub fn dictionary_entries(root: &LayoutRef, field: usize, has_nulls: bool) -> Option<u64> {
+        fn count(layout: &LayoutRef, field: Option<usize>, null_entry: &mut bool) -> Option<u64> {
+            let slot = |i| layout.slot(i).ok().flatten();
+            if layout.is::<Zoned>() || layout.is::<LegacyStats>() || layout.is::<Indexed>() {
+                return count(&slot(0)?, field, null_entry);
+            }
+            if layout.is::<Chunked>() {
+                return (0..layout.nchildren()).try_fold(0_u64, |sum, i| {
+                    sum.checked_add(count(&slot(i)?, field, null_entry)?)
+                });
+            }
+            if let Some(index) = field {
+                layout.as_opt::<Struct>()?;
+                return count(&slot(StructLayout::field_slot(index))?, None, null_entry);
+            }
+            let dict = layout.as_opt::<Dict>()?;
+            if *null_entry && slot(1)?.dtype().is_nullable() {
+                *null_entry = false;
+            }
+            Some(dict.child_row_count(0))
+        }
+
+        let mut null_entry = has_nulls;
+        let entries = count(root, Some(field), &mut null_entry)?;
+        entries.checked_sub(u64::from(null_entry))
+    }
+
     /// Of a layout that holds the values.
     pub fn plan(&self, layout: &LayoutRef) -> VortexResult<Plan> {
         if layout.is::<Zoned>() {

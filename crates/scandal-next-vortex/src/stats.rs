@@ -16,7 +16,7 @@ use vortex_error::VortexResult;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::zoned::Zoned;
 
-use crate::column::child;
+use crate::column::{Column, child};
 use crate::file::File;
 use crate::flat;
 
@@ -25,12 +25,21 @@ pub(crate) fn file(
     file: &File,
     stats: &vortex_layout::layouts::file_stats::AggregateStats,
     dtype: &DType,
+    field: Option<usize>,
 ) -> VortexResult<ZoneTable> {
     let exact = |stat: Stat| stats.get(&stat.aggregate_fn()?).as_exact();
     let Some(bounds) = VortexFileZoneSource::physical_column_stats(stats, dtype) else {
         vortex_error::vortex_bail!("missing column statistics");
     };
+    let estimated_distinct = field.and_then(|i| {
+        Column::dictionary_entries(
+            file.footer.layout(),
+            i,
+            bounds.null_count.is_some_and(|n| n > 0),
+        )
+    });
     let zone = Zone {
+        estimated_distinct,
         min: bounds.min,
         upper: bounds.max.map(InclusiveUpper),
         null_count: bounds.null_count,
@@ -97,6 +106,7 @@ pub(crate) fn zones(file: &Arc<File>, layout: &LayoutRef) -> VortexResult<Option
             max_exact: Some(table.exact_max_bits(ctx)?.clone().into()),
             sum: sums(&stats, &aggregates, &dtype, ctx)?,
             distinct_count: None,
+            estimated_distinct: None,
         };
         let row_ends = (1..=stats.len() as u64)
             .map(|zone| (zone * len).min(rows))
