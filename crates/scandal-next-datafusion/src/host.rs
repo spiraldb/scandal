@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 use arc_swap::ArcSwapOption;
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryLimit;
 use futures::FutureExt;
@@ -14,7 +14,7 @@ use scandal_next::scan::{Batch, Config, Progress, QueuedReader, Read, ReaderQueu
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
 use crate::files::{Files, LocalReader};
@@ -35,10 +35,13 @@ pub(crate) struct Host {
     /// Reaches every partition that waits, because some may not be polled again.
     progress: Arc<Notify>,
     readers: Readers,
-    /// Partitions that exist now.
-    partitions: AtomicUsize,
+    /// Each partition has one turn, even if all earlier streams have already gone.
+    started: Vec<AtomicBool>,
+    /// Unstarted partitions and live streams own the scan.
+    remaining: AtomicUsize,
+    /// Only live streams need reader tasks.
+    streams: AtomicUsize,
     failure: OnceLock<Arc<DataFusionError>>,
-    delivered: AtomicBool,
     before: Shared<BoxFuture<'static, VortexResult<()>>>,
     after: Shared<BoxFuture<'static, VortexResult<()>>>,
 }
@@ -129,7 +132,7 @@ impl Host {
         config
     }
 
-    /// `workers` is how many partitions step the scan at a time.
+    /// `workers` is the number of partitions advertised by the plan.
     pub fn start(
         files: Arc<Files>,
         session: &VortexSession,
@@ -158,9 +161,10 @@ impl Host {
             local,
             progress,
             readers,
-            partitions: AtomicUsize::new(0),
+            started: (0..workers).map(|_| AtomicBool::new(false)).collect(),
+            remaining: AtomicUsize::new(workers),
+            streams: AtomicUsize::new(0),
             failure: OnceLock::new(),
-            delivered: AtomicBool::new(false),
         }))
     }
 
@@ -174,13 +178,18 @@ impl Host {
         DataFusionError::Shared(Arc::clone(error))
     }
 
-    pub fn partition(self: &Arc<Self>) -> Partition {
-        self.partitions.fetch_add(1, SeqCst);
-        Partition {
+    pub fn partition(self: &Arc<Self>, partition: usize) -> Result<Partition> {
+        if self.started[partition].swap(true, SeqCst) {
+            return internal_err!(
+                "partition {partition} of NextExec has been executed, and reset_state is needed for another execution"
+            );
+        }
+        self.streams.fetch_add(1, SeqCst);
+        Ok(Partition {
             worker: self.scan.worker(),
             left: STEPS,
             host: Arc::clone(self),
-        }
+        })
     }
 
     /// One batch after each step and completion, including the last step before waiting.
@@ -225,7 +234,7 @@ impl Host {
         let mut tasks = self.readers.tasks.lock();
         // A blocking call may finish after the last partition aborted
         // the tasks. Check under the same lock as abort_all.
-        if self.partitions.load(SeqCst) == 0 || self.failure.get().is_some() {
+        if self.streams.load(SeqCst) == 0 || self.failure.get().is_some() {
             drop(tasks);
             drop(batch);
             // A new partition may have seen these reserved calls.
@@ -292,7 +301,7 @@ impl Host {
 
     // The current reader has first refusal. Recruit only for the remainder.
     fn another(self: &Arc<Self>) -> Option<Read> {
-        if self.partitions.load(SeqCst) == 0 || self.failure.get().is_some() {
+        if self.streams.load(SeqCst) == 0 || self.failure.get().is_some() {
             return None;
         }
         let next = self.scan.next_read(now());
@@ -370,7 +379,7 @@ impl Drop for OnCancel {
     }
 }
 
-/// A later partition can still consume the whole scan if none took a batch.
+/// A stream owns only the batches it takes. All other output stays on the scan.
 pub(crate) struct Partition {
     worker: Worker,
     left: usize,
@@ -397,9 +406,6 @@ impl Partition {
             match done {
                 Progress::Output(batch) => {
                     worker.handoff(None);
-                    if !host.delivered.load(SeqCst) {
-                        host.delivered.store(true, SeqCst);
-                    }
                     return Ok(Some(batch));
                 }
                 Progress::Done => break,
@@ -450,31 +456,33 @@ impl Partition {
 impl Drop for Partition {
     fn drop(&mut self) {
         let host = &self.host;
-        let is_last = host.partitions.fetch_sub(1, SeqCst) == 1;
+        let last_stream = host.streams.fetch_sub(1, SeqCst) == 1;
+        let last_partition = host.remaining.fetch_sub(1, SeqCst) == 1;
         if std::thread::panicking() {
             host.abort(DataFusionError::Execution(
                 "another partition panicked".into(),
             ));
             return;
         }
-        if !is_last {
+        // The plan may outlive every partition to report statistics. Release
+        // the scan's work as soon as nobody can ever resume it.
+        if last_partition {
+            host.readers.checked.close();
+            host.scan
+                .cancel(VortexError::external("all partitions dropped"));
+        }
+        if !last_stream {
             return;
         }
         // Another partition can join while we wait for a submission.
         // Detach only the abandoned tasks and abort them after unlocking.
-        let (abandoned, reset) = {
+        let abandoned = {
             let mut tasks = host.readers.tasks.lock();
-            let reset = host.delivered.load(SeqCst) && host.after.peek().is_none();
-            if host.partitions.load(SeqCst) != 0 {
+            if host.streams.load(SeqCst) != 0 {
                 return;
             }
-            (std::mem::take(&mut *tasks), reset)
+            std::mem::take(&mut *tasks)
         };
-        if reset {
-            host.abort(DataFusionError::Execution(
-                "every partition of this execution stopped before its end, and reset_state is needed for another".into(),
-            ));
-        }
         drop(abandoned);
     }
 }
@@ -488,8 +496,8 @@ fn queued_directory_readers_leave_demand_in_the_scan() {
         .unwrap();
     runtime.block_on(async {
         let dir = tempfile::tempdir().unwrap();
-        let host = directory(&dir, 1).await;
-        let mut partition = host.partition();
+        let host = directory(&dir, 2).await;
+        let mut partition = host.partition(0).unwrap();
         host.before.clone().await.unwrap();
         let (release, wait) = std::sync::mpsc::channel();
         let (started, ready) = tokio::sync::oneshot::channel();
@@ -526,7 +534,7 @@ fn queued_directory_readers_leave_demand_in_the_scan() {
         // tries to replenish demand. Nobody is consuming it yet.
         host.keep_reading(None).unwrap();
         assert!(host.readers.tasks.lock().is_empty());
-        let mut partition = host.partition();
+        let mut partition = host.partition(1).unwrap();
         let mut rows = 0;
         while let Some(n) = partition.next(|batch| Ok(batch.array.len())).await.unwrap() {
             rows += n;
@@ -575,8 +583,8 @@ fn test_host(table: crate::NextTable, workers: usize) -> Arc<Host> {
 async fn a_failed_export_aborts_reads_while_peers_are_alive() {
     let dir = tempfile::tempdir().unwrap();
     let host = directory(&dir, 2).await;
-    let first = host.partition();
-    let _peer = host.partition();
+    let first = host.partition(0).unwrap();
+    let _peer = host.partition(1).unwrap();
     let (send, wait) = tokio::sync::oneshot::channel::<()>();
     host.readers.tasks.lock().spawn(async move {
         let _ = wait.await;
@@ -593,7 +601,7 @@ async fn a_failed_export_aborts_reads_while_peers_are_alive() {
 async fn ready_batches_share_one_poll_budget() {
     let dir = tempfile::tempdir().unwrap();
     let host = directory(&dir, 1).await;
-    let mut partition = host.partition();
+    let mut partition = host.partition(0).unwrap();
     // Drive the first read to completion. One decoded page now spans many batches.
     assert!(partition.next(|_| Ok(())).await.unwrap().is_some());
     for _ in 0..STEPS {
@@ -611,16 +619,16 @@ async fn ready_batches_share_one_poll_budget() {
 async fn a_departing_partition_cannot_abort_a_late_read() {
     let dir = tempfile::tempdir().unwrap();
     let host = directory(&dir, 2).await;
-    let first = host.partition();
+    let first = host.partition(0).unwrap();
     let (send, wait) = tokio::sync::oneshot::channel::<()>();
     let _late = std::thread::scope(|s| {
         // Pause cleanup between the last departure and reader cancellation.
         let mut tasks = host.readers.tasks.lock();
         s.spawn(move || drop(first));
-        while host.partitions.load(SeqCst) != 0 {
+        while host.streams.load(SeqCst) != 0 {
             std::thread::yield_now();
         }
-        let late = host.partition();
+        let late = host.partition(1).unwrap();
         tasks.spawn(async move {
             let _ = wait.await;
         });
@@ -643,8 +651,8 @@ fn two_scans_share_one_blocking_thread_when_one_stops_polling() {
         let b = tempfile::tempdir().unwrap();
         let first = directory(&a, 1).await;
         let other = directory(&b, 1).await;
-        let mut paused = first.partition();
-        let mut active = other.partition();
+        let mut paused = first.partition(0).unwrap();
+        let mut active = other.partition(0).unwrap();
         let mut rows = paused
             .next(|batch| Ok(batch.array.len()))
             .await
@@ -669,7 +677,7 @@ fn two_scans_share_one_blocking_thread_when_one_stops_polling() {
 async fn parked_and_finished_consumers_release_descriptors_even_on_late_completion() {
     let dir = tempfile::tempdir().unwrap();
     let host = directory(&dir, 1).await;
-    let mut partition = host.partition();
+    let mut partition = host.partition(0).unwrap();
     let slot = &host.readers.checked;
     let count = || {
         std::fs::read_dir("/proc/self/fd")
@@ -710,7 +718,7 @@ async fn a_failed_or_abandoned_partition_cannot_leave_a_lent_file() {
     for cause in ["export", "interrupt", "early stop", "panic"] {
         let dir = tempfile::tempdir().unwrap();
         let host = directory(&dir, 1).await;
-        let mut partition = host.partition();
+        let mut partition = host.partition(0).unwrap();
         assert!(partition.next(|_| Ok(())).await.unwrap().is_some());
         let mut tasks = std::mem::take(&mut *host.readers.tasks.lock());
         while tasks.join_next().await.is_some() {}
@@ -782,8 +790,8 @@ fn a_parked_partition_cannot_keep_the_only_wake() {
                 let _ = wait.recv();
             });
             ready.await.unwrap();
-            let mut first = host.partition();
-            let mut other = host.partition();
+            let mut first = host.partition(0).unwrap();
+            let mut other = host.partition(1).unwrap();
             let mut stalled = std::pin::pin!(first.next(|_| Ok(())));
             let mut active = std::pin::pin!(async {
                 let mut rows = 0;

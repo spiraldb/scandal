@@ -265,7 +265,7 @@ async fn a_dropped_stream_leaves_its_rows_to_others() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_last_stream_cancels_the_scan() {
+async fn a_late_stream_can_finish_after_the_plan_is_dropped() {
     let (_dir, ctx, _) = contexts(3, 400_000, 3).await;
     let plan = ctx
         .sql("SELECT a, b, s FROM t")
@@ -277,20 +277,14 @@ async fn the_last_stream_cancels_the_scan() {
     let mut streams: Vec<_> = (0..2)
         .map(|p| plan.execute(p, ctx.task_ctx()).unwrap())
         .collect();
-    streams[0].next().await.unwrap().unwrap();
+    let mut rows = streams[0].next().await.unwrap().unwrap().num_rows();
     drop(streams);
-    // A partition that never started observes cancellation. Read-ahead
-    // and cache hits make bytes read incomparable across executions.
     let mut late = plan.execute(2, ctx.task_ctx()).unwrap();
-    let error = late.next().await.unwrap().unwrap_err();
-    assert!(error.to_string().contains("every partition"), "{error}");
-    drop(late);
-    let plan = reset_plan_states(plan).unwrap();
-    let all = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
-    assert_eq!(
-        all.iter().map(RecordBatch::num_rows).sum::<usize>(),
-        1_200_000
-    );
+    drop(plan);
+    while let Some(batch) = late.next().await {
+        rows += batch.unwrap().num_rows();
+    }
+    assert_eq!(rows, 1_200_000);
 }
 
 /// What DataFusion no longer does itself, and what it still does.
@@ -1055,6 +1049,28 @@ async fn iceberg_address() {
     }
 }
 
+/// A local limit can drop its input before the next partition starts. Keep
+/// each whole batch and drain the last stream so the oracle sees every row.
+async fn staggered(
+    plan: &Arc<dyn ExecutionPlan>,
+    ctx: &SessionContext,
+    case: usize,
+) -> Vec<RecordBatch> {
+    let count = plan.output_partitioning().partition_count();
+    assert!(count > 1);
+    let mut batches = vec![];
+    for p in 0..count {
+        let mut stream = plan.execute(p, ctx.task_ctx()).unwrap();
+        while let Some(batch) = stream.next().await {
+            batches.push(batch.unwrap_or_else(|e| panic!("case {case}, partition {p}: {e}")));
+            if p + 1 < count {
+                break;
+            }
+        }
+    }
+    batches
+}
+
 /// Independent plans sharing both the runtime and the versioned object store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn generated_streams() {
@@ -1082,8 +1098,15 @@ async fn generated_streams() {
                 let hi = lo + seed % 1024;
                 let cutoff = (seed >> 16) % 1001;
                 let sql = format!("select a from t{client} where a between {lo} and {hi} and (b is null or b < {cutoff})");
+                let frame = ctx.sql(&sql).await.unwrap();
+                let batches = if case % 2 == 0 {
+                    let plan = frame.create_physical_plan().await.unwrap();
+                    staggered(&plan, &ctx, case).await
+                } else {
+                    frame.collect().await.unwrap()
+                };
                 let mut actual = vec![];
-                for batch in ctx.sql(&sql).await.unwrap().collect().await.unwrap() {
+                for batch in batches {
                     actual.extend_from_slice(batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values());
                 }
                 actual.sort_unstable();

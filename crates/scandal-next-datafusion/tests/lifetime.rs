@@ -203,25 +203,27 @@ async fn advice_does_not_run_before_its_guard() {
 }
 
 #[tokio::test]
-async fn the_last_partition_to_leave_ends_the_execution() {
+async fn replaying_a_partition_requires_a_reset_even_after_a_gap() {
     let dir = TempDir::new().unwrap();
     let path = write(dir.path(), (0..400_000).collect(), 50_000);
     let (ctx, plan) = plan(&path, "SELECT b FROM t", 2).await;
     let mut only = plan.execute(0, ctx.task_ctx()).unwrap();
-    only.next().await.unwrap().unwrap();
+    let taken = only.next().await.unwrap().unwrap().num_rows();
     drop(only);
-    // Its rows are gone, so the other cannot pretend that the rest is all.
-    let error = drain(&mut plan.execute(1, ctx.task_ctx()).unwrap())
-        .await
-        .unwrap_err();
+    let error = plan.execute(0, ctx.task_ctx()).err().unwrap();
     assert!(error.to_string().contains("reset_state"), "{error}");
-    let again = collect(reset_plan_states(plan).unwrap(), ctx.task_ctx())
-        .await
-        .unwrap();
+    let again = collect(
+        reset_plan_states(Arc::clone(&plan)).unwrap(),
+        ctx.task_ctx(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         again.iter().map(RecordBatch::num_rows).sum::<usize>(),
         400_000
     );
+    let mut late = plan.execute(1, ctx.task_ctx()).unwrap();
+    assert_eq!(taken + drain(&mut late).await.unwrap(), 400_000);
 }
 
 /// Partitions may run one after another. The first takes everything.
@@ -265,8 +267,8 @@ async fn a_cursor_partition_leaves_remaining_batches_to_others() {
     let mut first = plan.execute(0, ctx.task_ctx()).unwrap();
     let batch = first.next().await.unwrap().unwrap();
     assert_eq!(batch.num_rows(), 256);
-    let mut peer = plan.execute(1, ctx.task_ctx()).unwrap();
     drop(first);
+    let mut peer = plan.execute(1, ctx.task_ctx()).unwrap();
     assert!(plan.execute(0, ctx.task_ctx()).is_err());
     // The two takes can walk alternating spans. Verify the entire
     // handoff, including the tail, without imposing a partition order.
@@ -286,19 +288,6 @@ async fn a_cursor_partition_leaves_remaining_batches_to_others() {
     }
     rows.sort_unstable();
     assert_eq!(rows, (0..70_000).collect::<Vec<_>>());
-    // Also batches that nobody took go when the last partition leaves.
-    let plan = reset_plan_states(plan).unwrap();
-    plan.execute(0, ctx.task_ctx())
-        .unwrap()
-        .next()
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        drain(&mut plan.execute(1, ctx.task_ctx()).unwrap())
-            .await
-            .is_err()
-    );
 }
 
 #[tokio::test]
