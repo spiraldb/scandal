@@ -96,8 +96,14 @@ impl File {
         apart: bool,
     ) -> VortexResult<Arc<Self>> {
         let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
-        for (ordinal, group) in footer.metadata.row_groups().iter().enumerate() {
-            let n = u64::try_from(group.num_rows())
+        let count = footer.index.as_ref().map_or_else(
+            || footer.metadata.num_row_groups(), |index| index.rows.len(),
+        );
+        for ordinal in 0..count {
+            let n = u64::try_from(match &footer.index {
+                Some(index) => index.rows[ordinal],
+                None => footer.metadata.row_group(ordinal).num_rows(),
+            })
                 .map_err(|_| vortex_err!("negative Parquet row count"))?;
             if n > 0 {
                 rows += n;
@@ -179,7 +185,7 @@ impl File {
             if file.groups.len() == 1 {
                 return Some(table);
             }
-            let rows = file.metadata().row_group(file.groups[group]).num_rows() as u64;
+            let rows = file.row_ends[group] - group.checked_sub(1).map_or(0, |i| file.row_ends[i]);
             let session = file.footer.session.clone();
             Some(Cell::zones(table, move |zones| {
                 let mut ctx = session.create_execution_ctx();
@@ -192,8 +198,12 @@ impl File {
             }))
         }));
         let mut evidence = vec![zones];
-        let metadata = self.metadata().row_group(self.groups[group]);
-        if let Some(order) = metadata.sorting_columns() {
+        let ordinal = self.groups[group];
+        let order = match &self.footer.index {
+            Some(index) => index.order[ordinal].as_ref(),
+            None => self.metadata().row_group(ordinal).sorting_columns(),
+        };
+        if let Some(order) = order {
             // SortingColumn numbers physical leaves. A missing component
             // ends the prefix, even if later components survive projection.
             let keys: Vec<_> = order
@@ -355,7 +365,7 @@ impl Membership for Bloom {
 /// A length in the footer lets this index be priced independently of the chunk.
 fn bloom(chunk: &Chunk, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
     let footer = &chunk.footer;
-    let column = footer.metadata.row_group(chunk.group).column(chunk.leaf);
+    let column = chunk.meta();
     let start = u64::try_from(column.bloom_filter_offset()?).ok()?;
     let len = u64::try_from(column.bloom_filter_length()?).ok()?;
     let end = start.checked_add(len)?;

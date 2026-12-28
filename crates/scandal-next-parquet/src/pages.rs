@@ -28,8 +28,8 @@ impl PageIndex {
 
 impl Footer {
     pub fn offsets(&self, group: usize, leaf: usize) -> VortexResult<Option<Cell<PageIndex>>> {
-        let metadata = self.metadata.row_group(group);
-        let column = metadata.column(leaf);
+        let metadata = self.group(group, leaf)?;
+        let column = metadata.column(self.projected(leaf));
         let Some(range) = column.offset_index_range() else {
             return Ok(None);
         };

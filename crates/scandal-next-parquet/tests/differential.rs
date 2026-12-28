@@ -33,7 +33,7 @@ use parquet::schema::types::ColumnPath;
 use scandal::plan::AggRequest;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::plan::{Directory, Evidence, Need, Object, Shape};
+use scandal_next::plan::{Directory, Evidence, Need, Object, Plan, Shape};
 use scandal_next::scan::{Config, Query, Scan, Wanted};
 use scandal_next::values::Store;
 use scandal_next_parquet::open;
@@ -416,6 +416,24 @@ fn footer_zones_are_scan_work() {
         Arc::ptr_eq(&zones.erase(), &get(&[FieldOrdinal(0)]).unwrap().erase()),
         "lookup lost its key"
     );
+
+    // Keep the real footer proof and make opening any rejected group observable.
+    let root = Plan::groups(plan.dtype().clone(), [2].into(), |_| {
+        panic!("opened a row group excluded by the footer")
+    })
+    .unwrap()
+    .with_evidence(Evidence::Zones(Arc::clone(get)));
+    let root = Plan::unopened(2, root.dtype().clone(), scandal_next::plan::Cell::ready(Arc::new(root)));
+    let query = Query {
+        rows: None,
+        filter: Some(gt(col("a"), lit(2_i32)).bind(root.dtype()).unwrap()),
+        emit: Path::project(root.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        ordered: true,
+        wanted: Wanted::All,
+    };
+    let scan = Scan::open(Arc::new(root), query, Config::new(session)).unwrap();
+    let batches = common::drive(|_| {}, &mut Rng(1), &scan, &[]).unwrap();
+    assert!(batches.is_empty());
 }
 
 #[test]

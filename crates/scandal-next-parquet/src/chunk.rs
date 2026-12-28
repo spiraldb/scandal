@@ -96,8 +96,8 @@ impl Chunk {
         dtype: DType,
         target: Option<&DType>,
     ) -> VortexResult<Self> {
-        let group_meta = footer.metadata.row_group(group);
-        let meta = group_meta.column(leaf);
+        let group_meta = footer.group(group, leaf)?;
+        let meta = group_meta.column(footer.projected(leaf));
         let column = meta.column_descr_ptr();
         vortex_ensure!(
             ParquetPageDecoder::supports_flat_column(&column, &dtype),
@@ -124,7 +124,7 @@ impl Chunk {
     }
 
     pub fn meta(&self) -> &ColumnChunkMetaData {
-        self.footer.metadata.row_group(self.group).column(self.leaf)
+        self.footer.column(self.group, self.leaf).vortex_expect("validated chunk")
     }
 
     pub fn holding(&self, plan: Plan) -> VortexResult<Plan> {
