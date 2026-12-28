@@ -15,7 +15,7 @@ pub fn bind(
     session: &VortexSession,
 ) -> VortexResult<Arc<Plan>> {
     let embedded = file
-        .file_fields()
+        .iceberg_ids()
         .map(|fields| fields.iter().map(|field| field.id).collect());
     let ids = NameMapping::physical_ids(Some(mapping), file.dtype(), embedded, |id| {
         table.missing_default(id).is_some()

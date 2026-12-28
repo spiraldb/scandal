@@ -16,7 +16,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_file::versions;
 use prost::Message;
 use scandal_lance_file::{arrow_schema, schema_dtype};
-use scandal_next::plan::{Bound, Cell, Children, FileField, Plan, Span, Step};
+use scandal_next::plan::{Bound, Cell, Children, Plan, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -211,21 +211,18 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
     let object = tail.object;
     footer(tail, session, move |file, start, tail| {
         let (rows, dtype) = (file.rows, file.dtype.clone());
-        let mut identities = Vec::new();
+        let mut columns = Vec::new();
         for root in &file.schema.fields {
             let column = file.columns.get(&root.id).copied();
             if let Some(index) = column {
                 vortex_ensure!(index < file.metadata.len(), "missing column {index}");
             }
-            identities.push(FileField {
-                id: Some(root.id),
-                column,
-            });
+            columns.push(column);
         }
         let fields = Children::typed(move |field, target| file.field(field, target).map(Arc::new));
         Ok(Arc::new(
             Plan::group(rows, dtype, fields)?
-                .with_file_fields(identities)?
+                .with_physical_columns(columns)?
                 .holding_bytes(object, start, tail),
         ))
     })

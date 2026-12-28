@@ -25,6 +25,7 @@ use crate::ledger::Kind;
 mod deletes;
 mod directory;
 mod file;
+pub use file::IcebergField;
 pub use directory::Names;
 mod index;
 mod list;
@@ -347,7 +348,7 @@ pub struct Plan<const ROWS: bool = true> {
     evidence: Vec<Evidence>,
     held: Vec<Arc<dyn AnyCell>>,
     objects: Arc<[(u32, Object)]>,
-    file_fields: Option<Box<[FileField]>>,
+    file_fields: Option<Box<file::FileFields>>,
     origin: &'static Location<'static>,
 }
 
@@ -390,13 +391,6 @@ pub enum Shape<const ROWS: bool> {
     Leaf(Leaf),
     Unopened(Cell<Arc<Plan<ROWS>>>),
     Packed(Cell<Arc<ColumnPlan>>),
-}
-
-/// Storage coordinates for a top-level field. A structural field may have
-/// several physical columns and no single address in a fragment manifest.
-pub struct FileField {
-    pub id: Option<i32>,
-    pub column: Option<usize>,
 }
 
 type TypedField<const R: bool> =

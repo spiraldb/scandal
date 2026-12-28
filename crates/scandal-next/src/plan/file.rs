@@ -8,26 +8,50 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use super::{Children, ColumnPlan, FileField, Plan, Shape};
+use super::{Children, ColumnPlan, Plan, Shape};
+
+#[derive(Default)]
+pub(super) struct FileFields {
+    iceberg: Option<Vec<IcebergField>>,
+    columns: Option<Vec<Option<usize>>>,
+}
+
+/// Iceberg field IDs only. Native storage IDs belong to the file reader.
+pub struct IcebergField {
+    pub id: Option<i32>,
+    /// Descendant IDs in schema preorder, including list elements and map keys and values.
+    pub child_ids: Vec<Option<i32>>,
+}
 
 impl Plan {
-    pub fn with_file_fields(mut self, fields: Vec<FileField>) -> VortexResult<Self> {
+    fn check_fields(&self, count: usize) -> VortexResult<()> {
         vortex_ensure!(
-            self.dtype()
-                .as_struct_fields_opt()
-                .is_some_and(|f| f.nfields() == fields.len()),
+            self.dtype().as_struct_fields_opt().is_some_and(|f| f.nfields() == count),
             "file field count mismatch"
         );
-        let mut columns = FxHashSet::default();
-        for index in fields.iter().filter_map(|f| f.column) {
-            vortex_ensure!(columns.insert(index), "duplicate physical column {index}");
-        }
-        self.file_fields = Some(fields.into());
+        Ok(())
+    }
+
+    pub fn with_iceberg_ids(mut self, fields: Vec<IcebergField>) -> VortexResult<Self> {
+        self.check_fields(fields.len())?;
+        self.file_fields.get_or_insert_default().iceberg = Some(fields);
         Ok(self)
     }
 
-    pub fn file_fields(&self) -> Option<&[FileField]> {
-        self.file_fields.as_deref()
+    pub fn iceberg_ids(&self) -> Option<&[IcebergField]> {
+        self.file_fields.as_ref()?.iceberg.as_deref()
+    }
+
+    /// Nonordinal storage indexes for a fragment manifest. A structural field
+    /// without a single physical column has no index.
+    pub fn with_physical_columns(mut self, columns: Vec<Option<usize>>) -> VortexResult<Self> {
+        self.check_fields(columns.len())?;
+        let mut unique = FxHashSet::default();
+        for index in columns.iter().flatten() {
+            vortex_ensure!(unique.insert(*index), "duplicate physical column {index}");
+        }
+        self.file_fields.get_or_insert_default().columns = Some(columns);
+        Ok(self)
     }
 
     /// Carry a file's visibility to every column of a vertical fragment.
@@ -89,10 +113,10 @@ impl Plan {
     /// Bind by storage index. The fragment applies file deletes to all columns
     /// with `with_file_deletes`, even if this column is never requested.
     pub fn physical_column(&self, column: usize, target: &DType) -> VortexResult<Arc<ColumnPlan>> {
-        let ordinal = match self.file_fields() {
+        let ordinal = match self.file_fields.as_ref().and_then(|f| f.columns.as_ref()) {
             Some(fields) => fields
                 .iter()
-                .position(|f| f.column == Some(column))
+                .position(|&index| index == Some(column))
                 .ok_or_else(|| vortex_err!("no flat field at column {column}"))?,
             None => column,
         };
