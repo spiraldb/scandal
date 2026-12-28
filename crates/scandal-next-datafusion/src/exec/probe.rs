@@ -4,9 +4,11 @@
 use super::*;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::ExecutionPlanProperties;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::ChildrenPropertiesMode;
 use datafusion::physical_plan::joins::HashJoinExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use futures::TryStreamExt;
 
 type Plan = Arc<dyn ExecutionPlan>;
@@ -14,12 +16,31 @@ type Plan = Arc<dyn ExecutionPlan>;
 #[derive(Debug)]
 pub(crate) struct DeferProbe;
 
-fn eager_scan(plan: &Plan, eager: bool) -> bool {
-    if let Some(scan) = plan.downcast_ref::<NextExec>() {
-        return eager && !scan.dynamic.is_empty();
-    }
-    let eager = eager || plan.is::<CoalescePartitionsExec>();
-    plan.children().iter().any(|child| eager_scan(child, eager))
+// Opening one output of a fan-in starts every input. Never defer an
+// individual partition of a join: even an unpolled stream owes a report.
+fn defer(plan: Plan, ids: &[u64]) -> Result<Transformed<Plan>> {
+    plan.transform_down(|node| {
+        if node.is::<OnDemand>() {
+            return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+        }
+        if (node.is::<CoalescePartitionsExec>() || node.is::<SortPreservingMergeExec>())
+            && node.children()[0].output_partitioning().partition_count() > 1
+            && node.exists(|p| {
+                Ok(p.downcast_ref::<NextExec>().is_some_and(|scan| {
+                    scan.dynamic
+                        .iter()
+                        .any(|e| e.expression_id().is_some_and(|id| ids.contains(&id)))
+                }))
+            })?
+        {
+            return Ok(Transformed::new(
+                Arc::new(OnDemand(node)) as Plan,
+                true,
+                TreeNodeRecursion::Jump,
+            ));
+        }
+        Ok(Transformed::no(node))
+    })
 }
 
 impl PhysicalOptimizerRule for DeferProbe {
@@ -32,19 +53,22 @@ impl PhysicalOptimizerRule for DeferProbe {
     fn optimize(&self, plan: Plan, _: &ConfigOptions) -> Result<Plan> {
         Ok(plan
             .transform_up(|node| {
-                if let Some(join) = node.downcast_ref::<HashJoinExec>()
-                    && !join.dynamic_expressions_produced().is_empty()
-                    && !join.right().is::<OnDemand>()
-                    && eager_scan(join.right(), false)
-                {
-                    let children: Vec<Plan> = vec![
-                        Arc::clone(join.left()),
-                        Arc::new(OnDemand(Arc::clone(join.right()))),
-                    ];
-                    return Ok(Transformed::yes(node.replace_children(
-                        children,
-                        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
-                    )?));
+                if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+                    let ids: Vec<_> = join
+                        .dynamic_expressions_produced()
+                        .iter()
+                        .filter_map(|e| e.expression_id())
+                        .collect();
+                    if !ids.is_empty() {
+                        let probe = defer(join.right().clone(), &ids)?;
+                        if probe.transformed {
+                            let children = vec![join.left().clone(), probe.data];
+                            return Ok(Transformed::yes(node.replace_children(
+                                children,
+                                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+                            )?));
+                        }
+                    }
                 }
                 Ok(Transformed::no(node))
             })?
@@ -111,6 +135,13 @@ impl ExecutionPlan for OnDemand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::{Int64Array, RecordBatch};
+    use datafusion::common::{JoinType, NullEquality};
+    use datafusion::physical_plan::collect_partitioned;
+    use datafusion::physical_plan::joins::PartitionMode;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use std::time::Duration;
+
     use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, col, lit};
     use datafusion::prelude::SessionContext;
     use futures::StreamExt;
@@ -128,8 +159,10 @@ mod tests {
         scan.dynamic.push(filter.clone());
         let scan = Arc::new(scan);
         let plan: Plan = Arc::new(CoalescePartitionsExec::new(scan.clone()));
-        assert!(eager_scan(&plan, false));
-        let probe = OnDemand(plan);
+        let other = DynamicFilterPhysicalExpr::new(vec![key()], lit(true));
+        assert!(!defer(plan.clone(), &[other.expression_id().unwrap()])?.transformed);
+        let probe = defer(plan, &[filter.expression_id().unwrap()])?.data;
+        assert!(probe.is::<OnDemand>());
         let mut stream = probe.execute(0, SessionContext::new().task_ctx())?;
         assert!(scan.stats().is_none());
         filter.update(lit(false))?;
@@ -137,6 +170,111 @@ mod tests {
             assert_eq!(batch?.num_rows(), 0);
         }
         assert!(scan.stats().is_some());
+        Ok(())
+    }
+
+    fn key() -> Arc<dyn PhysicalExpr> {
+        Arc::new(Column::new("b", 0))
+    }
+
+    fn split(input: Plan) -> Result<Plan> {
+        Ok(Arc::new(RepartitionExec::try_new(
+            input,
+            Partitioning::Hash(vec![key()], 2),
+        )?))
+    }
+
+    #[expect(
+        deprecated,
+        reason = "Wire the same dynamic expression into the producer and consumer in this physical plan fixture"
+    )]
+    fn join(
+        left: Plan,
+        right: Plan,
+        kind: JoinType,
+        mode: PartitionMode,
+        filter: Option<Arc<DynamicFilterPhysicalExpr>>,
+    ) -> Result<Plan> {
+        let join = HashJoinExec::try_new(
+            left,
+            right,
+            vec![(key(), key())],
+            None,
+            &kind,
+            None,
+            mode,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?;
+        Ok(Arc::new(match filter {
+            Some(f) => join.with_dynamic_filter_expr(f)?,
+            None => join,
+        }))
+    }
+
+    async fn nested(anti: bool) -> Result<usize> {
+        let dir = TempDir::new().unwrap();
+        let ctx = SessionContext::new();
+        let table = crate::tests::export_table(&dir).await;
+        let mut scan = NextExec::try_new(table, vec![0], vec![], None, 2)?;
+        let filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![key()], lit(true)));
+        scan.dynamic.push(filter.clone());
+        let probe = split(Arc::new(CoalescePartitionsExec::new(Arc::new(scan))))?;
+        // Exactly one outer build partition is empty. The other needs a
+        // matching probe row (or a final unmatched row from the anti join).
+        let b = RecordBatch::try_from_iter([(
+            "b",
+            Arc::new(Int64Array::from(vec![if anti { 80000 } else { 42 }]))
+                as arrow_array::ArrayRef,
+        )])?;
+        let build = ctx.read_batch(b)?.create_physical_plan().await?;
+        let inner = if anti {
+            // CollectLeft can emit the unmatched row on either partition.
+            split(join(
+                build.clone(),
+                probe,
+                JoinType::LeftAnti,
+                PartitionMode::CollectLeft,
+                None,
+            )?)?
+        } else {
+            join(
+                split(build.clone())?,
+                probe,
+                JoinType::Inner,
+                PartitionMode::Partitioned,
+                Some(Arc::new(DynamicFilterPhysicalExpr::new(
+                    vec![key()],
+                    lit(true),
+                ))),
+            )?
+        };
+        let plan = join(
+            split(build)?,
+            inner,
+            JoinType::Inner,
+            PartitionMode::Partitioned,
+            Some(filter),
+        )?;
+        let plan = DeferProbe.optimize(plan, &ConfigOptions::default())?;
+        let output = tokio::time::timeout(
+            Duration::from_secs(3),
+            collect_partitioned(plan, ctx.task_ctx()),
+        )
+        .await
+        .expect("missing partition report")?;
+        Ok(output.iter().flatten().map(RecordBatch::num_rows).sum())
+    }
+
+    #[tokio::test]
+    async fn empty_outer_build_does_not_strand_an_inner_report() -> Result<()> {
+        assert_eq!(nested(false).await?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nested_anti_keeps_final_build_rows() -> Result<()> {
+        assert_eq!(nested(true).await?, 1);
         Ok(())
     }
 }
