@@ -14,13 +14,20 @@ impl Dice {
     }
 }
 
+enum Job {
+    Scan(Option<scan::Scan>, Vec<Option<scan::Worker>>),
+    #[cfg(feature = "gather")]
+    Gather(Arc<crate::gather::Gather>),
+    Load(Box<crate::seam::Load<()>>),
+    Finished,
+}
+
 struct Host {
     ready: Arc<AtomicUsize>,
     seats: usize,
     depth: usize,
     flying: Vec<scan::Read>,
-    scan: Option<scan::Scan>,
-    workers: Vec<Option<scan::Worker>>,
+    job: Job,
     mark: Arc<AtomicI64>,
     cancelled: bool,
 }
@@ -42,7 +49,7 @@ enum Event {
 }
 
 impl Host {
-    fn new(r: &mut Dice, bank: Arc<scan::Memory>, session: &VortexSession) -> Self {
+    fn new(r: &mut Dice, bank: Arc<scan::Memory>, session: &VortexSession, kind: u64) -> Self {
         let n = 1 + r.pick(4);
         let seats = (1 << n) - 1;
         let depth = 1 + r.pick(4);
@@ -57,6 +64,21 @@ impl Host {
             reader: Arc::new(move || { reader.fetch_or(READER, Relaxed); }),
             ..Config::new(session.clone())
         };
+        let mark = Arc::new(AtomicI64::new(6));
+        if kind == 1 {
+            let spans = (0..3).map(|i| Span { object: 0, offset: i * 100, len: 4 }).collect::<Vec<_>>();
+            let cell = Cell::read(spans, |_| Ok(Step::Ready((), 0)));
+            let bell = ready.clone();
+            ready.store(1, Relaxed);
+            let load = crate::seam::Load::with_bank(
+                &cell, session, &[], config.bank.unwrap(),
+                move || { bell.fetch_or(READER, Relaxed); },
+            );
+            return Self {
+                ready, seats: 1, depth, flying: vec![],
+                job: Job::Load(Box::new(load)), mark, cancelled: false,
+            };
+        }
         let files = 1 + r.pick(3);
         let groups = (0..files).map(|f| {
             let offset = f as u64 * 1_000_000;
@@ -71,7 +93,19 @@ impl Host {
         }).collect::<Vec<_>>();
         let plan = Arc::new(Plan::concat(groups[0].dtype().clone(), groups).unwrap());
         let root = plan.dtype();
-        let mark = Arc::new(AtomicI64::new(6));
+        #[cfg(feature = "gather")]
+        if kind == 2 {
+            let g = crate::gather::Gather::open(plan.clone(), vec![0, 1], config).unwrap();
+            for id in 0..3 {
+                let rows = (0..3).map(|_| r.pick(plan.rows() as usize) as u64).collect::<Vec<_>>();
+                g.announce(id, rows.into()).unwrap();
+            }
+            g.end();
+            return Self {
+                ready, seats, depth, flying: vec![],
+                job: Job::Gather(g), mark, cancelled: false,
+            };
+        }
         let wanted = match r.pick(4) {
             0 => Wanted::First(1 + r.pick(6) as u64),
             1 => top(root, "a", true, 1 + r.pick(4) as u64),
@@ -104,7 +138,7 @@ impl Host {
             let seat = worker.seat().unwrap();
             workers[seat] = Some(worker);
         }
-        Self { ready, seats, depth, flying: vec![], scan: Some(scan), workers, mark, cancelled: false }
+        Self { ready, seats, depth, flying: vec![], job: Job::Scan(Some(scan), workers), mark, cancelled: false }
     }
 
     fn runnable(&self) -> usize {
@@ -118,6 +152,11 @@ impl Host {
         if choice < self.flying.len() {
             let read = self.flying.swap_remove(choice);
             let span = read.span();
+            // Load has no worker bell. Its caller owns the continuation
+            // on completion or return, and the bank bell on refusal.
+            if matches!(self.job, Job::Load(_)) {
+                self.ready.fetch_or(1, Relaxed);
+            }
             if r.pick(12) == 0 {
                 return Event::Return(span.offset);
             }
@@ -125,12 +164,22 @@ impl Host {
             return Event::Land(span.offset);
         }
         if !self.cancelled && r.pick(256) == 0 {
+            #[cfg(feature = "gather")]
+            if let Job::Gather(g) = &self.job {
+                g.cancel(r.pick(3) as u64);
+                return Event::Cancel;
+            }
+            let Job::Scan(scan, _) = &mut self.job else {
+                self.seats = 0;
+                self.job = Job::Finished;
+                return Event::Drop;
+            };
             self.cancelled = true;
             if r.pick(2) == 0 {
-                self.scan.take();
+                scan.take();
                 return Event::Drop;
             }
-            self.scan.as_ref().unwrap().cancel(VortexError::external("stop"));
+            scan.as_ref().unwrap().cancel(VortexError::external("stop"));
             return Event::Cancel;
         }
         if r.pick(32) == 0 && self.mark.load(Relaxed) > 0 {
@@ -143,7 +192,13 @@ impl Host {
         let bit = 1 << i;
         self.ready.fetch_and(!bit, Relaxed);
         if bit == READER {
-            let read = self.scan.as_ref().unwrap().next_read(now);
+            let read = match &mut self.job {
+                Job::Scan(s, _) => s.as_ref().unwrap().next_read(now),
+                Job::Load(l) => l.next_read(),
+                #[cfg(feature = "gather")]
+                Job::Gather(g) => g.next_read(now),
+                Job::Finished => unreachable!(),
+            };
             let offset = read.as_ref().map(|q| q.span().offset);
             if let Some(read) = read {
                 self.flying.push(read);
@@ -152,11 +207,30 @@ impl Host {
             return Event::Pull(offset);
         }
         if self.seats != bit && r.pick(24) == 0 {
-            self.workers[i].take();
+            if let Job::Scan(_, workers) = &mut self.job {
+                workers[i].take();
+            }
             self.seats ^= bit;
             return Event::Leave(i);
         }
-        let step = self.workers[i].as_mut().unwrap().step(|| now);
+        let step = match &mut self.job {
+            Job::Scan(_, workers) => workers[i].as_mut().unwrap().step(|| now),
+            Job::Load(l) => {
+                if l.step().unwrap().is_none() {
+                    self.ready.fetch_or(READER, Relaxed);
+                    return Event::Idle(i);
+                }
+                Ok(Progress::Done)
+            }
+            #[cfg(feature = "gather")]
+            Job::Gather(g) => match g.pop().unwrap() {
+                Poll::Ready(None) => Ok(Progress::Done),
+                Poll::Ready(Some(_)) => Ok(Progress::Continue),
+                Poll::Pending if g.turn().unwrap() => Ok(Progress::Continue),
+                Poll::Pending => Ok(Progress::Idle),
+            },
+            Job::Finished => unreachable!(),
+        };
         match step {
             Err(_) if self.cancelled => (),
             Ok(Progress::Done) => (),
@@ -167,8 +241,13 @@ impl Host {
             }
             Err(e) => panic!("{e}"),
         }
-        self.workers[i].take();
+        if let Job::Scan(_, workers) = &mut self.job {
+            workers[i].take();
+        }
         self.seats ^= bit;
+        if self.seats == 0 {
+            self.job = Job::Finished;
+        }
         Event::Done(i)
     }
 }
@@ -176,7 +255,9 @@ impl Host {
 fn simulate(seed: u64, session: &VortexSession) {
     let mut r = Dice(seed + 1);
     let bank = scan::Memory::new([1, 4, 32, 256, 65536][r.pick(5)]);
-    let mut hosts = (0..1 + r.pick(2)).map(|_| Host::new(&mut r, bank.clone(), session)).collect::<Vec<_>>();
+    let mut hosts = (0..1 + r.pick(2)).map(|i| {
+        Host::new(&mut r, bank.clone(), session, if i == 0 { 0 } else { seed / 2 % 4 })
+    }).collect::<Vec<_>>();
     let mut log = VecDeque::with_capacity(50);
     let mut now = 0;
     for _ in 0..10000 {
