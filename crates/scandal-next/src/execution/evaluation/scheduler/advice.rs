@@ -81,14 +81,17 @@ impl Program {
                 let PageData {
                     rows,
                     array,
-                    advice: cache,
+                    answers,
                     ..
                 } = value.as_mut().unwrap();
-                if cache.as_ref().is_none_or(|(key, _)| *key != id) {
+                let (_, answer) = if let Some(hit) = answers.iter().find(|(key, _)| *key == id) {
+                    hit
+                } else {
                     let mask = unary(&page.rows, array)?;
-                    *cache = Some((id, rows.try_intersect_by_rank(&mask)?));
-                }
-                hits.push(cache.as_ref().unwrap().1.intersect(under));
+                    answers.push((id, rows.try_intersect_by_rank(&mask)?));
+                    answers.last().unwrap()
+                };
+                hits.push(answer.intersect(under));
             }
             RowSet::union_all(hits)
         } else if let [col] = c.input.columns[..]

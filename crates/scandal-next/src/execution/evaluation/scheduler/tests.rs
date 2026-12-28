@@ -1834,3 +1834,52 @@ fn check_crossing(mid: u64, workers: usize, slots: usize) -> VortexResult<()> {
 fn late_advice_on_a_shared_test_page() -> VortexResult<()> {
     check_crossing(4, 1, 1)
 }
+
+#[test]
+fn each_unary_test_runs_once_per_shared_page() -> VortexResult<()> {
+    // Four stretches cross the first page of a. All three tests pass everywhere.
+    let plan = table(vec![
+        ints(0..68, &[64, 65, 66, 67, 68], 0),
+        ints(0..68, &[16, 32, 48, 68], 100000),
+    ]);
+    let filter = vortex_expr::and(
+        vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit(-1i64)),
+        vortex_expr::not_eq(vortex_expr::col("a"), vortex_expr::lit(69i64)),
+    );
+    let filter = vortex_expr::and(
+        filter,
+        vortex_expr::gt(vortex_expr::col("b"), vortex_expr::lit(-1i64)),
+    );
+    let query = Query {
+        rows: None,
+        filter: Some(filter.bind(plan.dtype())?),
+        ordered: true,
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    let scan = scan::Scan::open(
+        plan,
+        query,
+        Config {
+            workers: 1,
+            ..Config::new(scandal::session::new_scan_session())
+        },
+    )?;
+    let mut worker = scan.worker();
+    let mut rows = vec![];
+    loop {
+        match worker.step(|| 0)? {
+            Progress::Continue => (),
+            Progress::Output(batch) => rows.extend(batch.positions()),
+            Progress::Done => break,
+            Progress::Idle => {
+                let read = scan.next_read(0).unwrap();
+                let len = read.span().len;
+                read.complete(0, Ok(vec![0; len as usize].into()));
+            }
+        }
+    }
+    assert_eq!(rows, (0..68).collect::<Vec<_>>());
+    assert_eq!(scan.stats().values_tested, 3 * 68);
+    Ok(())
+}

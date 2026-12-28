@@ -44,7 +44,7 @@ type Decoded = Mutex<Option<PageData>>;
 struct PageData {
     rows: RowSet,
     array: ArrayRef,
-    advice: Option<(ConditionId, RowSet)>,
+    answers: smallvec::SmallVec<[(ConditionId, RowSet); 1]>,
     held: Vec<scheduler::Backing>,
     values: Vec<scandal::kernel::project::Evaluated>,
     ranks: Option<Box<scandal::kernel::row_set::RowRanks>>,
@@ -54,7 +54,7 @@ fn decoded(rows: RowSet, array: ArrayRef) -> Decoded {
     Mutex::new(Some(PageData {
         rows,
         array,
-        advice: None,
+        answers: Default::default(),
         held: vec![],
         values: vec![],
         ranks: None,
