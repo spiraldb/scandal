@@ -346,7 +346,7 @@ impl Scheduler {
                     let pieces = (1..lanes)
                         .find(|&k| work / k as f64 <= work / (k + 1) as f64 + dispatch)
                         .unwrap_or(lanes);
-                    let width = n.div_ceil(pieces as u64);
+                    let width = n.div_ceil(pieces as u64).max(1);
                     let end = r.end;
                     r.step_by(width as usize)
                         .map(move |start| start..end.min(start.saturating_add(width)))
