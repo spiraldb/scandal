@@ -151,6 +151,9 @@ impl File {
 
     /// Statistics of every row group. They are in the footer, so there is nothing to load.
     pub fn zones(&self, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
+        if self.groups.is_empty() {
+            return None;
+        }
         let field = self.scalar(field)?;
         Some(
             self.zones[field.0]

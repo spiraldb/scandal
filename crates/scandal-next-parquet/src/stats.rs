@@ -157,9 +157,6 @@ pub(crate) fn groups(
     let Some(column) = Column::try_new(footer, field)? else {
         return Ok(None);
     };
-    if ordinals.is_empty() {
-        return Ok(None);
-    }
     let leaf = footer.projected(column.leaf);
     let groups: Vec<_> = ordinals
         .iter()
