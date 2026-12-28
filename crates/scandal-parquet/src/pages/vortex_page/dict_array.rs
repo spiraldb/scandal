@@ -386,7 +386,7 @@ fn append_nullable_dict_codes(
     out_valid: &mut BitBufferMut,
 ) -> VortexResult<()> {
     let selected = mask.map_or(slice_len, Mask::true_count);
-    if mask.is_none() {
+    let Some(mask) = mask else {
         let is_full = slice_offset == 0 && slice_len == valid.len();
         let (p_start, unpack_end, sub_valid) = if is_full {
             (0, present_count, valid.clone())
@@ -440,69 +440,97 @@ fn append_nullable_dict_codes(
             )?;
         }
         return Ok(());
-    }
+    };
 
     let unpack_end = valid.count_range(0, slice_offset + slice_len);
-    let mut prior = 0usize;
-    let mut p = 0usize;
+    let selection = mask.to_bit_buffer();
+    let present = valid.slice(slice_offset..slice_offset + slice_len);
+    let start = unpack_end - present.true_count();
+    let check = |code: u32| {
+        vortex_ensure!(
+            (code as usize) < dict_len,
+            "Dictionary code {code} out of bounds (dict_len = {dict_len})"
+        );
+        Ok(code)
+    };
     if selected >= unpack_end.div_ceil(32) {
         let (&width, stream) = encoded
             .split_first()
             .ok_or_else(|| vortex_err!("Empty Parquet dictionary code stream"))?;
         scratch.clear();
         HybridRleDecoder::decode_u32_append(stream, width, unpack_end, None, scratch)?;
-        let present = scratch.as_slice();
-        let mut visit = |row: usize| -> VortexResult<()> {
-            p += valid.count_range(prior, row);
-            prior = row + 1;
-            if valid.value(row) {
-                let code = present[p];
-                vortex_ensure!(
-                    (code as usize) < dict_len,
-                    "Dictionary code {code} out of bounds (dict_len = {dict_len})"
-                );
-                codes.push(code);
-                out_valid.append(true);
-                p += 1;
-            } else {
-                codes.push(0);
-                out_valid.append(false);
-            }
-            Ok(())
-        };
-        match mask {
-            None => (slice_offset..slice_offset + slice_len).try_for_each(&mut visit),
-            Some(mask) => mask
-                .to_bit_buffer()
-                .set_indices()
-                .try_for_each(|i| visit(slice_offset + i)),
-        }
+        let values = scratch.as_slice();
+        gather_selected(&present, &selection, start, codes, out_valid, |i| {
+            check(values[i])
+        })
     } else {
         let mut cursor = SelectedCodes::new(encoded, present_count)?;
-        let mut visit = |row: usize| -> VortexResult<()> {
-            p += valid.count_range(prior, row);
-            prior = row + 1;
-            if valid.value(row) {
-                let code = cursor.code(p)?;
-                vortex_ensure!(
-                    (code as usize) < dict_len,
-                    "Dictionary code {code} out of bounds (dict_len = {dict_len})"
-                );
-                codes.push(code);
-                out_valid.append(true);
-                p += 1;
+        gather_selected(&present, &selection, start, codes, out_valid, |i| {
+            check(cursor.code(i)?)
+        })
+    }
+}
+
+/// Definition levels index the packed stream by rank. Count each word once,
+/// then rank selected rows within it, including those at unaligned slice ends.
+fn gather_selected(
+    valid: &BitBuffer,
+    selected: &BitBuffer,
+    mut base: usize,
+    codes: &mut BufferMut<u32>,
+    validity: &mut BitBufferMut,
+    mut read: impl FnMut(usize) -> VortexResult<u32>,
+) -> VortexResult<()> {
+    let words = valid.chunks();
+    let keep = selected.chunks();
+    for (bits, mut rows) in words.iter_padded().zip(keep.iter_padded()) {
+        while rows != 0 {
+            let bit = rows & rows.wrapping_neg();
+            let present = bits & bit != 0;
+            let code = if present {
+                read(base + (bits & (bit - 1)).count_ones() as usize)?
             } else {
-                codes.push(0);
-                out_valid.append(false);
+                0
+            };
+            codes.push(code);
+            validity.append(present);
+            rows &= rows - 1;
+        }
+        base += bits.count_ones() as usize;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_codes_rank_across_unaligned_words() {
+        for len in [1, 63, 64, 65, 191, 256] {
+            let valid = BitBuffer::collect_bool(len + 5, |i| i % 3 != 0).slice(5..len + 5);
+            let keep = BitBuffer::collect_bool(len + 7, |i| i % 5 != 0).slice(7..len + 7);
+            let mut codes = BufferMut::empty();
+            let mut out = BitBufferMut::with_capacity(len);
+            let mut rank = 17;
+            let mut expected = vec![];
+            for (present, selected) in valid.iter().zip(keep.iter()) {
+                if selected {
+                    expected.push((if present { rank } else { 0 }, present));
+                }
+                rank += u32::from(present);
             }
-            Ok(())
-        };
-        match mask {
-            None => (slice_offset..slice_offset + slice_len).try_for_each(&mut visit),
-            Some(mask) => mask
-                .to_bit_buffer()
-                .set_indices()
-                .try_for_each(|i| visit(slice_offset + i)),
+            gather_selected(&valid, &keep, 17, &mut codes, &mut out, |i| Ok(i as u32)).unwrap();
+            assert_eq!(codes.len(), expected.len());
+            assert_eq!(
+                codes
+                    .as_slice()
+                    .iter()
+                    .copied()
+                    .zip(out.freeze().iter())
+                    .collect::<Vec<_>>(),
+                expected
+            );
         }
     }
 }

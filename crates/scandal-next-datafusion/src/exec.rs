@@ -2,6 +2,7 @@
 
 mod reduce;
 pub(crate) mod topk;
+pub(crate) mod probe;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};

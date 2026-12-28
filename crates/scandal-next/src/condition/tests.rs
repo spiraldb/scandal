@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicI32, Ordering as Atomic};
 
 use scandal::ArrayExprExt;
 use vortex_array::arrays::struct_::StructArrayExt;
-use vortex_array::arrays::{PrimitiveArray, StructArray, VarBinViewArray};
+use vortex_array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
 use vortex_array::dtype::{FieldNames, Nullability, PType, StructFields};
 use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar_fn::builtin::operators::{CompareMode, CompareOperator, FloatOrder};
@@ -1214,6 +1214,36 @@ fn a_dictionary_is_evaluated_once_per_conjunct_whatever_the_zones() -> VortexRes
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn dictionary_test_distinguishes_null_codes_and_unreferenced_values() -> VortexResult<()> {
+    let session = scandal::session::new_scan_session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let dtype = root_dtype(Nullability::NonNullable);
+    let codes = PrimitiveArray::from_option_iter([Some(1u32), None, Some(2), Some(1)]);
+    let values = PrimitiveArray::from_option_iter([Some(0i32), Some(3), None]);
+    let dict = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
+    let greater =
+        |x| compare_with_mode(CompareOperator::Gt, CompareMode::TOTAL_ORDER, x, lit(2i32));
+    for (expr, expected) in [
+        (is_null(col("a")), vec![1, 2]),
+        (greater(col("a")), vec![0, 3]),
+        // Division by the unused zero would fail.
+        (
+            greater(binary(NumericOperator::Div, lit(12i32), col("a"))),
+            vec![0, 3],
+        ),
+    ] {
+        let filter = expr.bind(&dtype)?;
+        let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+        let c = conditions.get(ConditionId(0));
+        assert_eq!(
+            c.filter_column(&dict, &mut ctx)?,
+            Mask::from_indices(4, expected)
+        );
     }
     Ok(())
 }

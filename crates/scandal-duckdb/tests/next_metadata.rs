@@ -179,3 +179,34 @@ fn later_files_share_their_own_versioned_footers() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn join_bitmap_skips_the_hole_between_build_keys() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let file = dir.path().join("probe.parquet");
+    let path = file.display();
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=1")?;
+    conn.query(&format!(
+        "COPY (SELECT i AS k FROM range(589824) t(i)) TO '{path}'
+         (FORMAT parquet, ROW_GROUP_SIZE 2048)"
+    ))?;
+    // Neither build endpoint excludes any probe row group by itself.
+    conn.query("CREATE TABLE build AS SELECT CASE WHEN i<128 THEN i ELSE i+589568 END k FROM range(256) t(i)")?;
+    let start = IO.file_bytes.load(Relaxed);
+    let sql = format!("SELECT p.k FROM next_parquet('{path}') p JOIN build b ON p.k=b.k ORDER BY p.k");
+    let mut found = vec![];
+    for chunk in conn.query(&sql)? {
+        for row in 0..chunk.len() {
+            let value = chunk.get_vector(0).get_value(row, chunk.len()).unwrap();
+            let ExtractedValue::BigInt(v) = value.extract() else {panic!("expected BIGINT")};
+            found.push(v);
+        }
+    }
+    assert_eq!(found, (0..128).chain(589696..589824).collect::<Vec<_>>());
+    let bytes = IO.file_bytes.load(Relaxed) - start;
+    assert!(bytes < file.metadata()?.len() / 2, "read {bytes}");
+    Ok(())
+}
