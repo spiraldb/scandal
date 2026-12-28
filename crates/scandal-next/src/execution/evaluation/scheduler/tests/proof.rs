@@ -698,6 +698,23 @@ fn cold_independent_filters_share_an_exposed_trip() {
 }
 
 #[test]
+fn two_predicates_on_one_page_leave_a_seat_for_another_column() {
+    let plan = table(vec![
+        ints(0..4, &[4], 0),
+        ints(0..4, &[4], 100),
+        ints(0..4, &[4], 200),
+    ]);
+    let repeated = vortex_expr::and(
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(3i64)),
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::col("a")),
+    );
+    let other = vortex_expr::lt(vortex_expr::col("c"), vortex_expr::lit(3i64));
+    let mut wave = first_wave(remote(plan, vortex_expr::and(repeated, other), 3));
+    wave.sort_unstable();
+    assert_eq!(wave, [0, 100, 200]);
+}
+
+#[test]
 fn pulling_does_not_multiply_the_first_trip() {
     let files: Vec<_> = (0..100)
         .map(|i| table(vec![ints([0], &[1], i * 100)]))
