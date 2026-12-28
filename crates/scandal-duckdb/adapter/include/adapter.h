@@ -161,25 +161,26 @@ duckdb_vx_scan_status duckdb_table_scan_scan(const void *global,
 extern duckdb_vx_data duckdb_table_take_init(duckdb_vx_error *error);
 
 extern
-void duckdb_table_take(const void *table,
-                       duckdb_client_context context,
-                       void *state,
-                       const size_t *fields,
-                       size_t nfields,
-                       uint64_t id,
-                       const uint64_t *ids,
-                       size_t count,
-                       duckdb_data_chunk chunk,
-                       uint32_t *keep,
-                       size_t previous,
-                       duckdb_vx_error *error);
+size_t duckdb_table_take(const void *table,
+                         duckdb_client_context context,
+                         void *state,
+                         const size_t *fields,
+                         size_t nfields,
+                         uint64_t id,
+                         const uint64_t *ids,
+                         size_t count,
+                         duckdb_data_chunk chunk,
+                         uint32_t *keep,
+                         size_t previous,
+                         duckdb_vx_error *error);
 
 extern bool duckdb_position_expression(void *bind, duckdb_vx_expr expr);
 
 extern
 void duckdb_position_revision(duckdb_client_context context,
                               const void *table,
-                              duckdb_vx_string_map map,
+                              void *result,
+                              void (*assign)(void*, const uint8_t*, size_t),
                               duckdb_vx_error *error);
 
 #ifdef __cplusplus
