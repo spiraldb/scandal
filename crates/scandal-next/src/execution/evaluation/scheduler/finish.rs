@@ -80,10 +80,11 @@ impl Test {
             for j in (0..groups.len()).rev() {
                 if group.shares(&groups[j].1) || test.guarded && j == 0 {
                     let (id, mut before) = groups.remove(j);
-                    // The group buys its inputs once. Within it only row
-                    // evaluation remains, so order by CPU per row removed.
+                    // Compare what each member alone adds. Identical
+                    // inputs leave only CPU, a partial overlap leaves I/O.
                     let (a, b) = (&tests[head], &tests[id]);
-                    if !a.guarded && a.cpu * b.cut < b.cpu * a.cut {
+                    let extra = |x: &Test, y| (x.cost() - x.common(y)).max(0.);
+                    if !a.guarded && extra(a, b) * b.cut < extra(b, a) * a.cut {
                         group.include(&before);
                     } else {
                         before.include(&group);
@@ -187,6 +188,9 @@ mod tests {
             test(0, 1000., 5., 0., 0.99),
         ];
         assert_eq!(Test::first(&steps), Some(1));
+        steps[1].inputs.push((1, 500.));
+        assert_eq!(Test::first(&steps), Some(0));
+        steps[1].inputs.pop();
         steps[1].guarded = true;
         assert_eq!(Test::first(&steps), Some(0));
     }
