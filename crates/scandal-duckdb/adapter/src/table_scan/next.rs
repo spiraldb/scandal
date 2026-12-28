@@ -407,7 +407,12 @@ impl Files {
             session: &self.session,
             remote: self.remote,
         };
-        (self.open)(input, index, len, &|sidecar| context.sidecar_size(sidecar))
+        let tail = if self.remote {
+            Span::first(index, len, self.list.locations.len(), LinkEstimate::OBJECT_STORE)
+        } else {
+            Span::trailer(index, len)
+        };
+        (self.open)(input, tail, &|sidecar| context.sidecar_size(sidecar))
     }
 
     fn check(&self, index: usize, context: &ClientContextPtr) -> VortexResult<()> {
@@ -448,7 +453,7 @@ impl File {
             impl Drop for Drain { fn drop(&mut self) {self.0.drain()} }
             let pool = Drain(pool);
             let mut load = Load::new(cell,&self.files.session,&[]);
-            let file = Arc::new(File{files:Arc::clone(&self.files),context:ClientContextPtr(self.context.0),allocator:self.allocator.clone()});
+            let file = Arc::new(File{handles:Vec::new(),files:Arc::clone(&self.files),context:ClientContextPtr(self.context.0),allocator:self.allocator.clone()});
             loop {
                 if let Some(result) = load.step()? {return Ok(result)}
                 let (tx,rx) = std::sync::mpsc::channel();

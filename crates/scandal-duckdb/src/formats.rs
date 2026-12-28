@@ -67,15 +67,15 @@ impl ScandalFormat {
         let scan = TableScan::next(
             self.extension(),
             self.arguments().len(),
-            move |input, object, len, size| {
+            move |input, tail, size| {
                 Ok(match self {
-                    Self::Vortex => scandal_next_vortex::open(object, len, input.session),
-                    Self::Parquet => scandal_next_parquet::open(object, len, input.session),
+                    Self::Vortex => scandal_next_vortex::open_tail(tail, input.session),
+                    Self::Parquet => scandal_next_parquet::open_tail(tail, input.session),
                     Self::DuckDb => {
                         for wal in scandal_next_duckdb::wal_paths(&input.paths[0]) {
                             scandal_next_duckdb::ensure_checkpointed(&wal, size(&wal)?)?;
                         }
-                        scandal_next_duckdb::open(object, &input.args[0], input.session)
+                        scandal_next_duckdb::open(tail.object, &input.args[0], input.session)
                     }
                 })
             },
