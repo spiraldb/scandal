@@ -264,8 +264,9 @@ pub(crate) fn bind_output(
     let mut tree = init_input.extracts();
     while let Some((&[index, count], rest)) = tree.split_first() {
         tree = rest;
-        let field = columns.to_mut().get_mut(usize::try_from(index)?)
-            .ok_or_else(|| vortex_error::vortex_err!("invalid DuckDB projection column"))?;
+        let Some(field) = columns.to_mut().get_mut(usize::try_from(index)?) else {
+            vortex_bail!("invalid DuckDB projection column")
+        };
         field.projection_expr = Some(project_children(
             field.expression(),
             &field.dtype,
