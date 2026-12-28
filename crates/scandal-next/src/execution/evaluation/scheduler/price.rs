@@ -74,20 +74,10 @@ impl Price {
 // width the bitmap itself is the coverage. Count rising edges in words.
 fn coverage(span: &Range<u64>, live: &RowSet, width: u64) -> (u64, u64) {
     let n = span.end - span.start;
-    if live.is_bitmap() {
-        if width == 1
-            && let Some(bits) = live.bounds().and_then(|r| live.slice_to_mask(r))
-            && let vortex_mask::AllOr::Some(bits) = bits.bit_buffer()
-        {
-            let mut previous = 0;
-            let mut runs = 0;
-            for word in bits.chunks().iter_padded() {
-                runs += u64::from((word & !((word << 1) | previous)).count_ones());
-                previous = word >> 63;
-            }
-            return (live.len(), runs);
-        }
-        if n.div_ceil(width) < live.len() {
+    if width == 1 {
+        return (live.len(), live.run_count());
+    }
+    if live.is_bitmap() && n.div_ceil(width) < live.len() {
             let (mut covered, mut runs, mut last) = (0, 0, false);
             let mut start = span.start;
             while start < span.end {
@@ -101,7 +91,6 @@ fn coverage(span: &Range<u64>, live: &RowSet, width: u64) -> (u64, u64) {
                 start = end;
             }
             return (covered, runs);
-        }
     }
     let (mut through, mut covered, mut runs) = (0, 0, 0u64);
     live.visit_runs(|run| {
