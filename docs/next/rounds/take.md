@@ -25,9 +25,6 @@ The sequential scan starts with plans open and has no scatter.
 Fixed-width medians of three pairs cost 188 and 169 ns/row end to end.
 The last column subtracts the sequential scan. The string mix costs 531 and
 484 ns/row (one pair). These include different codecs and writers.
-Every local delivery checks 32 pinned paths, 16,384 checks per epoch.
-With validation only at end, fixed-width take measured 60 / 54 ms, 77 / 80
-extra ns per row. That control can return stale rows under LIMIT.
 
 A piece is a batch × column × file, 49,152 per epoch. Hardware counters
 are disabled. Timestamp counter ticks and allocator calls per piece on
@@ -81,9 +78,9 @@ DuckDB exposes `select revision from next_revision_parquet('a.parquet')`.
 Pass `revision='…'` alongside position on the scan and take. DataFusion exposes
 `table.position_revision().await?` and `table.at_revision(&saved).await?`
 before with_position or take. The token covers names and validators in order.
-Reordered or changed files fail binding. Local files are checked before
-delivery. Remote versions are checked when opening the stream and on its
-reads. Cached rows belong to that pinned snapshot. Unstable validators preclude saving.
+A table captures its state at opening, with open handles retaining replaced
+files and stored values keyed by revision, so overwriting in place is unsupported.
+Scan and take check local files at the start and end. Unstable validators preclude saving.
 
 ## Position joins on the lookup fixtures
 

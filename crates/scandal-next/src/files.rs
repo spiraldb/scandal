@@ -67,7 +67,7 @@ impl<L, V: Eq> Files<L, V> {
     /// its first file. Empty validators only identify a single live binding.
     pub fn position_revision(&self, revision: impl Fn(&V) -> Vec<u8>) -> VortexResult<String> {
         if self.objects.is_empty() {
-            vortex_bail!("empty position directory has no revision")
+            return Ok("empty".into());
         }
         let mut key = String::new();
         for (i, object) in self.objects.iter().enumerate() {

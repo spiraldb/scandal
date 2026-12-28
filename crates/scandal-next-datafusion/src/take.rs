@@ -161,6 +161,7 @@ impl Take {
                 return Poll::Ready(result);
             }
             match self.gather.pop().map_err(to_df)? {
+                Poll::Ready(Some(item)) => return Poll::Ready(Ok(Some(item))),
                 Poll::Ready(item) => {
                     let files = Arc::clone(&self.table.0.files);
                     self.check = Some(

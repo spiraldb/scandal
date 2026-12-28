@@ -183,7 +183,11 @@ async fn sql_positions() -> Result<()> {
             .collect();
         assert_eq!(got, expected, "{sql}");
     }
-    std::fs::write(&paths[1], b"replaced")?;
+    let replacement = paths[1].with_extension("new");
+    std::fs::write(&replacement, b"replaced")?;
+    std::fs::rename(replacement, &paths[1])?;
+    client.end();
+    assert!(client.try_next().await?.is_some());
     assert!(client.try_next().await.is_err());
     assert!(client.try_next().await?.is_none());
     assert!(

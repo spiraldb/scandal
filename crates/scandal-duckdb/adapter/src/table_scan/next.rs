@@ -1079,7 +1079,9 @@ impl super::TableBindState {
             }
             if let std::task::Poll::Ready(delivery) = gather.pop()? {
                 let batch = delivery.ok_or_else(|| vortex_err!("missing position batch"))?;
-                files.validate(&file.context)?;
+                if ids.is_empty() {
+                    files.validate(&file.context)?;
+                }
                 let mut missing = batch.missing().iter().copied().peekable();
                 let live = (0..keep.len() as u32).filter(|i| missing.next_if_eq(i).is_none());
                 for (out, i) in keep.iter_mut().zip(live) {
