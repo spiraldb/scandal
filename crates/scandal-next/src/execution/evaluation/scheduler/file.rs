@@ -540,7 +540,10 @@ impl File {
     ) -> VortexResult<()> {
         let (program, goal) = (&d.program, Goal::Visible(0));
         let tests = &program.query.conditions;
-        let more = if d.speculative {
+        // A hint can shrink a selection, but the ordinary admission
+        // window already bounds that risk. Only an ordered cutoff
+        // can make the next stretch unnecessary by position alone.
+        let more = if d.prefix || d.top.is_some() {
             1
         } else {
             d.refill(false).max(1)
