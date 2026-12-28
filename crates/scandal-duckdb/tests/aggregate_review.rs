@@ -58,7 +58,19 @@ fn check_decimals(conn: &ConnectionRef, seed: usize, files: &[PathBuf]) -> usize
         let plan = run(conn, &format!("explain (format json) {actual}")).unwrap();
         let plan = plan.1[0].join("");
         assert!(plan.contains("decimal_sum"), "seed {seed}: {actual} {plan}");
-        if !cases::compare(seed, sql, run(conn, &query("read")), run(conn, &actual)) {
+        let expected = run(conn, &query("read"));
+        let got = run(conn, &actual);
+        if let Err(error) = &expected {
+            let kind = ["Overflow in HUGEINT addition", "Overflow in SUM of DECIMAL"]
+                .into_iter()
+                .find(|kind| error.contains(kind))
+                .unwrap_or_else(|| panic!("unexpected native error for {sql}: {error}"));
+            assert!(
+                got.as_ref().is_err_and(|e| e.contains(kind)),
+                "seed {seed} {actual}: expected {error}, got {got:?}"
+            );
+        }
+        if !cases::compare(seed, sql, expected, got) {
             failures += 1;
         }
     }
@@ -87,6 +99,27 @@ fn decimal_prefixes() -> VortexResult<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn checked_prefix_spans_output_vectors() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=4")?;
+    let dir = tempdir()?;
+    let path = dir.path().join("vectors.parquet");
+    // One native row group, four DuckDB vectors. Combining the first
+    // vector with the third before the second would hide the overflow.
+    let amount = 9 * 10i128.pow(37);
+    conn.query(&format!(
+        "COPY (SELECT 1 k, CASE WHEN i IN (0,2048) THEN '{amount}'::DECIMAL(38,0)
+             WHEN i IN (4096,6144) THEN '-{amount}'::DECIMAL(38,0) END d
+             FROM range(8192) t(i)) TO '{}' (FORMAT PARQUET)",
+        path.display()
+    ))?;
+    assert_eq!(check_decimals(&conn, 0, &[path]), 0);
     Ok(())
 }
 

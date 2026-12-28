@@ -34,6 +34,17 @@ pub struct Query {
     pub wanted: Wanted,
 }
 
+impl Query {
+    /// A checked merge must see one continuous stream. Hosts that merge
+    /// output independently per worker must use a single consumer for it.
+    pub fn requires_ordered_merge(&self) -> bool {
+        self.emit
+            .aggregates()
+            .iter()
+            .any(|req| req.needs_decimal_order())
+    }
+}
+
 /// Which of the rows that pass the filter the host needs.
 pub enum Wanted {
     TopN(TopN),
@@ -393,12 +404,7 @@ impl ScanState {
 }
 impl Scan {
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        let ordered = query.ordered
-            || query
-                .emit
-                .aggregates()
-                .iter()
-                .any(|req| req.needs_decimal_order());
+        let ordered = query.ordered || query.requires_ordered_merge();
         let mut program = Program::new(plan, query, config.session.clone())?;
         program.batch = config.batch_rows.max(1) as u64;
         let state = program.drive(config, ordered)?;

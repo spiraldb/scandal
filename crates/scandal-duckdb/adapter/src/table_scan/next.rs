@@ -504,7 +504,14 @@ impl Bound {
             Output::Rows(row_number)
         };
 
-        let mut config = self.config(&files, context, input.max_threads());
+        // DuckDB merges worker-local states in arbitrary order. An ordered
+        // queue alone cannot keep two consumers from splitting a prefix.
+        let workers = if query.requires_ordered_merge() {
+            1
+        } else {
+            input.max_threads()
+        };
+        let mut config = self.config(&files, context, workers);
         // ArrayExporter drains a projection over as many DataChunks as it
         // takes. Only bound the scan handoff when the next vector can
         // change which rows are needed, or when delivering aggregate states.

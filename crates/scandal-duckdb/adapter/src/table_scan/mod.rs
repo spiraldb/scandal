@@ -325,10 +325,10 @@ pub(crate) fn table_scan_init_global(
         BoundSource::Next(file) => {
             let engine = file.start(init_input, output, output_limit)?;
             return Ok(TableGlobalState {
-                max_threads: if matches!(engine, Engine::Metadata(_)) {
-                    1
-                } else {
-                    init_input.max_threads() as u64
+                max_threads: match &engine {
+                    Engine::Next(host) => host.reading.bells.0.len() as u64,
+                    Engine::Metadata(_) => 1,
+                    Engine::Legacy { .. } => unreachable!(),
                 },
                 engine,
                 cache: Arc::default(),
