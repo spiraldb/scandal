@@ -1,33 +1,59 @@
 # Reads by need
 
-## Before implementation
+## Plan before implementation
 
-The deciding worker has the live selection, ordered tests and installed input keys.
-It publishes a strip’s steps in visit order. One step contains the unpaid inputs of
-one test or the whole projection. Pay a shared key at first use. Multiply page
-survival after each answer, including an outstanding proof. A prefix or provisional
-bound discounts later visits. The first dependency stays owed. Only a fact can
-make survival zero or one. No early read owns a decode or a decision.
+The worker publishes the strip in test order. Pay an input at first use.
+A unit is a test or the whole projection. Multiply survival after each answer.
+A prefix or provisional bound discounts later visits. The first stays owed.
+The existing queue owns one exposed offer per visit, ordered by need then visit.
+On replace, withdrawal and purchase update Σpb and Σlog(1−p). Divide the first
+by −expm1 of the second for conditional W under independence. Forecast missing
+layouts from observed offers. Expose the successor before the next comparison.
+A pull reads host time, outstanding transfers and the link. Cap the preceding
+answer’s remaining wait and sampled CPU by the time to fetch the candidate.
+With no owed read and room, buy when p d B exceeds (1−p) W. A stale weak offer
+can waste a read. An actual subscription joins or creates a maker independently.
+No cross-file lock or scan of strips for W.
 
-Under the existing read queue lock, keep one next offer per visit, ordered by
-need then visit. Maintain sum(p bytes) and sum(log(1-p)) on replace, withdrawal
-and purchase. Divide the first by minus expm1 of the second. That gives exact W
-for published heads under the model’s independence assumption. Forecast missing
-layouts with the observed first offers and the scheduler’s file and layout counts.
-No cheaper substitute for conditional W. Remove a purchase and expose its successor
-before the next comparison, even when issued reads have yet to land.
+## Stop at 5414f8d1b against f476891ba
 
-The pull sees the queue, host time, link estimate and outstanding transfers.
-Use the preceding answer’s remaining transfer, startup and sampled CPU for d,
-capped by the candidate’s transfer plus startup. Keep existing physical admission,
-range joining, splitting, memory credit and the urgent borrower. When owed work
-runs out and the link has room, compare p d B with (1-p) W. Charge the whole
-unit even if it needs several physical requests. A skipped offer may go stale.
-Use weak slot references. A later actual subscription must always join or create
-a maker independently. Promote the earliest required dependency on progress.
-A racing pull can waste bytes. It cannot withdraw a real continuation.
+Early decisions went from seven (pick, Trip::rides, spare, ride, spanning page,
+Ranking::overlap and pull preference) to Ahead::buy. Ranking publishes estimates.
+The eight files went from 4,275 to 4,062 production lines (−213). Outside
+them +304, mostly paths and the visit index in Reads. Net +91.
+Missing files use mean first offers scaled by layout width. Pull tests highest
+need first. Limit survival uses one minus expected earlier survivors over rows
+left, bounded inside (0,1). Top N uses N/(N+earlier rows) once a bound is possible.
+A provisional winner competes with remaining stretches at equal odds. The last
+landing reopens deferred makers to the borrower. Only subscriptions feed refill.
+Counting 22 passive ranges as turns stalled worker seed 516.
 
-Before, pick, Trip::rides, spare, ride, the spanning-page hint, Ranking::overlap
-and the pull’s continuation preference all influence early reads. Admission and
-geometry are outside this count. Baseline in the eight files is 4,289 production
-lines including the scheduler after the test-only import. Target at most 4,089.
+Fuzz passed scan, workers, unnest and Gather ×2,000 and parking ×50,000.
+Loom passed 20 core models and the reader model. No whole gate.
+The thousand-file fixture now requires 11 MB (observed 40 → 11). One file
+hides the wait at 1 GB/s and buys none of ten columns at 100 MB/s. Ten files
+buy none in wave one. Thousand-key test uses io.outstanding after wrapper removal.
+Removed tests of deleted wait, spare and rides arithmetic only.
+Scheduler plus queue 129 passed, one ignored, ten behaviour failures retained.
+Shared proof and cold probe buy extra pages. Passive map and large saving
+lose the unchosen map. Adjacent prefix splits, thousand keys queue one before
+pull, survivors lose joining, wide output makes nine pieces versus eight.
+Cold independent tests also buy delivery. Eight files at p=½ have W=4.016 B
+against 8 B of latency. Early deliveries occupy seats before later filters exist.
+
+Six ab.py pairs, new/old CPU wall bytes. Old/old six pairs per query.
+DF C6 1.017 .999 1.037, C21 .982 .948 1, C23 1.020 1.071 1.021,
+C41 .971 .945 1, T6 .999 .984 1, T17 1.012 .993 1.
+Duck C23 1.016 1.048 1.033, T17 1.013 1.016 1. Only DF C23 wall
+exceeds 1.05, inside control .848–1.200. All answers matched.
+30 ms, 100 MiB/s, one run, old→new ms, requests, decimal MB
+C21 1466→1461 163→163 147.68 unchanged. C41 236→309 337→337 15.15 unchanged.
+C23 2128→6276 169→246 209.56→300.76. T6 544→502 215→200 48.06 (−1501 B).
+T17 936→907 223→220 78.33 (+425 B). T3 1003→854 221→203 65.56 (+79 B).
+A small N discounts later keys heavily. Buying provisional output commits a
+whole delivery before eviction. The counts alone cannot apportion C23’s loss.
+All 27 distant lookups2 rows ran. Parquet and Vortex k1 fell from two waits
+to one. Vortex u1 rose from one to two (36→66 ms, 3.06→3.90 MB), dict u1
+likewise (53→69 ms, 3.10→3.80 MB). Each reads as much as u10000 for one hit.
+Parquet u1 +3% bytes. Lance train 13→14 trips and +3.5% bytes. Train time
+ratios Parquet 1.116, Vortex 1.135, Lance 1.053. No tuning or fallback.
