@@ -168,8 +168,13 @@ fn values(
     })
 }
 
-pub fn positions(object: u32, size: u64, count: u64, session: &VortexSession) -> Positions {
-    let file = scandal_next_parquet::open(object, size, session);
+pub fn positions(
+    object: u32,
+    size: u64,
+    count: u64,
+    session: &VortexSession,
+) -> VortexResult<Positions> {
+    let file = scandal_next_parquet::FORMAT.open(Span::trailer(object, size), session);
     let session = session.clone();
     let columns = Cell::read(file.clone(), move |plan| {
         vortex_ensure!(plan.rows() == count, "position delete count mismatch");
@@ -214,7 +219,7 @@ pub fn positions(object: u32, size: u64, count: u64, session: &VortexSession) ->
             columns.len() * size_of::<Arc<Column>>(),
         ))
     });
-    Positions { file, index }
+    Ok(Positions { file, index })
 }
 
 impl Page {
@@ -365,10 +370,12 @@ impl Positions {
 
 pub fn for_file(
     data: &DataFile,
+    dense: bool,
     positions: Vec<Positions>,
     object: &impl Fn(&str) -> VortexResult<u32>,
     session: &VortexSession,
 ) -> VortexResult<Arc<ColumnPlan>> {
+    // A manifest count cannot account for overlap with deletes inside the file.
     let rows = data.row_count;
     if let Some(dv) = &data.dv {
         let span = Span {
@@ -390,11 +397,16 @@ pub fn for_file(
             );
             Ok(Step::Ready(set.as_ref().clone(), 0))
         });
-        return delete_flags::flags(rows, set, Some(deleted), session).map(Arc::new);
+        return delete_flags::flags(rows, set, dense.then_some(deleted), session).map(Arc::new);
     }
     if positions.is_empty() {
-        return delete_flags::flags(rows, Cell::ready(RowSet::empty()), Some(0), session)
-            .map(Arc::new);
+        return delete_flags::flags(
+            rows,
+            Cell::ready(RowSet::empty()),
+            dense.then_some(0),
+            session,
+        )
+        .map(Arc::new);
     }
     let path: Arc<str> = data.path.clone().into();
     let flags = ColumnPlan::selected_flags(rows, move |live| {

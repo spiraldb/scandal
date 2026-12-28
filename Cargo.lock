@@ -6708,11 +6708,10 @@ dependencies = [
  "scandal",
  "scandal-datafusion",
  "scandal-next",
- "scandal-next-duckdb",
+ "scandal-next-formats",
  "scandal-next-iceberg",
  "scandal-next-lance-table",
- "scandal-next-parquet",
- "scandal-next-vortex",
+ "scandal-next-tablet",
  "scandal-tokio",
  "tempfile",
  "tokio",
@@ -6754,27 +6753,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-formats"
+version = "0.1.0"
+dependencies = [
+ "scandal-next",
+ "scandal-next-arrow",
+ "scandal-next-duckdb",
+ "scandal-next-lance",
+ "scandal-next-parquet",
+ "scandal-next-vortex",
+ "vortex-error",
+]
+
+[[package]]
 name = "scandal-next-iceberg"
 version = "0.1.0"
 dependencies = [
  "apache-avro",
+ "arrow 58.4.2",
  "arrow-array 60.2.0",
+ "arrow-ipc 60.2.0",
  "arrow-schema 60.2.0",
  "chrono",
+ "lance-core",
+ "lance-file",
+ "lance-io",
  "murmur3",
  "parquet",
  "roaring",
  "scandal",
  "scandal-iceberg",
  "scandal-next",
+ "scandal-next-arrow",
+ "scandal-next-lance",
  "scandal-next-parquet",
+ "scandal-next-tablet",
+ "scandal-next-vortex",
  "serde_json",
+ "tokio",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
+ "vortex-file",
  "vortex-functions",
+ "vortex-io",
+ "vortex-layout",
  "vortex-session",
 ]
 
@@ -6830,7 +6855,9 @@ dependencies = [
  "scandal",
  "scandal-lance-file",
  "scandal-next",
+ "scandal-next-arrow",
  "scandal-next-lance",
+ "scandal-next-tablet",
  "tempfile",
  "tokio",
  "vortex-array",

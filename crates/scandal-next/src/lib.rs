@@ -9,6 +9,7 @@ mod decode;
 mod execution;
 pub mod fields;
 pub mod files;
+pub mod format;
 #[cfg(feature = "gather")]
 pub mod gather;
 mod ledger;

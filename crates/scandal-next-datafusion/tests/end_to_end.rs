@@ -843,7 +843,7 @@ async fn sources_directory_and_glob() {
     write(&dir, 3, 15);
     let path = dir.path().display();
     let ctx = SessionContext::new();
-    scandal_next_datafusion::register_table_functions(&ctx);
+    scandal_next_datafusion::register_table_functions(&ctx).unwrap();
     ctx.register_parquet("native", path.to_string(), Default::default())
         .await
         .unwrap();
@@ -872,7 +872,7 @@ async fn sources_directory_and_glob() {
 async fn sources_union_by_name() {
     let dir = TempDir::new().unwrap();
     let ctx = SessionContext::new();
-    scandal_next_datafusion::register_table_functions(&ctx);
+    scandal_next_datafusion::register_table_functions(&ctx).unwrap();
     let base = dir.path().display();
     for (i, select) in [
         "42::int AS id, 'a' AS v",
@@ -921,7 +921,7 @@ async fn sources_sql_formats() {
         .unwrap()
         .push(Arc::new(VortexFormatFactory::new_with_session(session)));
     let ctx = SessionContext::new_with_state(builder.build());
-    scandal_next_datafusion::register_table_functions(&ctx);
+    scandal_next_datafusion::register_table_functions(&ctx).unwrap();
     let path = dir.path().join("t.vortex");
     ctx.sql(&format!(
         "copy (select 42 as id) to '{}' stored as vortex",
@@ -1025,7 +1025,7 @@ async fn sources_partition_shadows_exact_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn iceberg_address() {
     let ctx = SessionContext::new();
-    scandal_next_datafusion::register_table_functions(&ctx);
+    scandal_next_datafusion::register_table_functions(&ctx).unwrap();
     let base = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../scandal-next-iceberg/tests/data/address"

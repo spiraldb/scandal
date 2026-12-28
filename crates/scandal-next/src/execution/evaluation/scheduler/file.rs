@@ -29,6 +29,7 @@ struct Table {
     col: usize,
     kind: Kind,
     index: Option<(ConditionId, u64)>,
+    owner: Option<(Arc<Scope>, u64)>,
     cell: Arc<dyn AnyCell>,
     args: Mutex<Args>,
     buyer: Mutex<std::sync::Weak<Purchase>>,
@@ -182,7 +183,7 @@ impl Scheduler {
             }
             return Ok(());
         }
-        let (file, Range { start: base, end }, at, parent) = self.groups[g].clone();
+        let (file, Range { start: base, end }, at, catalog) = self.groups[g].clone();
         let request = |args: &Args| {
             let mut pending = vec![];
             io::fetch(
@@ -206,9 +207,9 @@ impl Scheduler {
             None => (None, plan::Tables::default()),
         };
         let skip = selected_rows.as_ref().is_some_and(RowSet::is_empty)
-            || self.catalog.excludes(program, base..end, &mut tables)?;
+            || catalog.excludes(program, base..end, &mut tables)?;
         if !skip {
-            for key in parent.orders() {
+            for key in catalog.scope.orders() {
                 tables.declare(program, 0..end - base, key);
             }
         }
@@ -219,16 +220,20 @@ impl Scheduler {
                 if !skip {
                     Event::files_opened.add(1);
                 }
-                let child = match program.plan.shape() {
+                let child = match file {
                     // Never ask a format for what is excluded.
                     _ if skip => program.plan.clone(),
-                    Shape::Concat { .. } => program.plan.get(file)?,
-                    _ => program.plan.clone(),
+                    Some(i) => catalog.plan.get(i)?,
+                    None => catalog.plan.clone(),
                 };
                 if g + 1 < self.groups.len() {
                     expose(g + 1, Goal::Describe, 0, at + end - base)
                 }
-                (child, vec![], Scope::below(&parent))
+                let mut scope = Scope::below(&catalog.scope);
+                if !skip {
+                    scope.list(child.objects());
+                }
+                (child, vec![], scope)
             }
         };
         let mut considered = 0;
@@ -236,7 +241,6 @@ impl Scheduler {
         if !skip {
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
             let read = |s: &Address| io::bytes(&args, s);
-            scope.list(root.objects());
             let mut seen = Arrived::new(&read, &program.ctx, &scope);
             let mut partial = None;
             loop {
@@ -414,21 +418,42 @@ impl Scheduler {
                 .collect();
         }
         let mut indexes = Vec::new();
-        for (range, index) in std::mem::take(&mut tables.indexes) {
+        let inherited = catalog
+            .ancestors()
+            .filter(|c| rows > 0 && matches!(c.plan.shape(), Shape::Concat { .. }))
+            .flat_map(|c| {
+                c.plan.evidence().iter().filter_map(move |e| match e {
+                    crate::plan::Evidence::Index(index) => Some((0..rows, index.clone(), Some(c))),
+                    _ => None,
+                })
+            });
+        for (range, index, parent) in tables
+            .indexes
+            .drain(..)
+            .map(|(r, i)| (r, i, None))
+            .chain(inherited)
+        {
             if let Some(test) = program.query.conditions.iter().find(|c| index.matches(c))
                 && let Some(&col) = test.input.columns.first()
             {
+                let owner = parent.map(|p| (p.scope.clone(), p.local(&(base..end)).start));
+                let at = parent.map_or(&scope, |p| p.scope.as_ref());
                 vortex_ensure!(
                     !index.snapshot.revision.is_empty()
-                        && matches!(scope.names.source(index.object), scope::Source::Named(pin, _) if *pin == index.snapshot),
+                        && matches!(at.names.source(index.object), scope::Source::Named(pin, _) if *pin == index.snapshot),
                     "index snapshot mismatch for object {}",
                     index.object
                 );
-                let cell = index.answer.erase();
+                let cell = match parent {
+                    Some(c) => index
+                        .within(c.local(&(base..base + rows)), c.plan.rows())
+                        .erase(),
+                    None => index.answer.erase(),
+                };
                 let mut spans = vec![];
                 crate::decode::needs(
                     &[crate::plan::Need::Value(cell.clone())],
-                    &scope,
+                    at,
                     &mut spans,
                     &mut vec![],
                 );
@@ -439,17 +464,38 @@ impl Scheduler {
                     cell,
                     spans,
                     Some((test.id(), index.cost_ns)),
+                    owner,
                 ));
+            }
+        }
+        if rows > 0 {
+            for parent in catalog.ancestors() {
+                for (i, kind, cell, spans) in &parent.cold {
+                    let owner = (parent.scope.clone(), parent.local(&(base..end)).start);
+                    indexes.push((
+                        0..rows,
+                        *i,
+                        *kind,
+                        cell.clone(),
+                        spans.clone(),
+                        None,
+                        Some(owner),
+                    ));
+                }
             }
         }
         let cold = cold
             .into_iter()
             // An already polled cell can have asked for More. Price
             // that wave, not the (possibly empty) initial declaration.
-            .map(|(r, i, k, c, (_, spans))| (r, i, k, c, spans, None))
+            .map(|(r, i, k, c, (_, spans))| (r, i, k, c, spans, None, None))
             .chain(indexes)
-            .map(|(range, i, kind, cell, spans, index)| {
-                let inputs = scope.keyed(spans).0;
+            .map(|(range, i, kind, cell, spans, index, owner)| {
+                let inputs = owner
+                    .as_ref()
+                    .map_or(&scope, |(s, _)| s.as_ref())
+                    .keyed(spans)
+                    .0;
                 Table {
                     left: AtomicUsize::new(
                         strips.partition_point(|s| s.start < range.end)
@@ -458,6 +504,7 @@ impl Scheduler {
                     range,
                     col: i,
                     index,
+                    owner,
                     kind,
                     cell,
                     args: Mutex::new(inputs),

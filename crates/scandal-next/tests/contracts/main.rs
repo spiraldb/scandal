@@ -7,7 +7,7 @@ use scandal::kernel::RowSet;
 use scandal::plan::Emit;
 use scandal_next::condition::{Advice, Membership, Zone, ZoneTable};
 use scandal_next::fields::Path;
-use scandal_next::plan::{Cell, Children, ColumnPlan, Evidence, Plan};
+use scandal_next::plan::{Cell, Children, ColumnPlan, Evidence, Object, Plan};
 use scandal_next::scan::{LinkEstimate, Query, Wanted};
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::arrays::{BoolArray, PrimitiveArray, StructArray};
@@ -189,13 +189,23 @@ fn file_bloom_can_exclude_all_groups_before_describing_them() {
     .unwrap()
     .with_membership(SevenAbsent);
     let bloom = Cell::ready(table);
-    let plan = Plan::groups(schema, [10, 30].into(), |_| {
+    let file = Plan::groups(schema.clone(), [10, 30].into(), |_| {
         panic!("visited an excluded group")
     })
     .unwrap()
-    .with_evidence(Evidence::Membership(Arc::new(move |path| {
-        (path == [FieldOrdinal(1)]).then(|| bloom.clone())
-    })));
+    .with_objects([(
+        0,
+        Object {
+            name: vec![1],
+            revision: vec![1],
+        },
+    )])
+    .unwrap();
+    let plan = Plan::concat(schema.clone(), vec![Arc::new(file)])
+        .unwrap()
+        .with_evidence(Evidence::Membership(Arc::new(move |path| {
+            (path == [FieldOrdinal(1)]).then(|| bloom.clone())
+        })));
     let emit = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
     let filter = compare_with_mode(
         CompareOperator::Eq,
@@ -203,6 +213,9 @@ fn file_bloom_can_exclude_all_groups_before_describing_them() {
         col("b"),
         lit(7i64),
     );
-    let (rows, reads) = run(Arc::new(plan), emit, Some(filter), Wanted::All);
-    assert!(rows.is_empty() && reads.is_empty());
+    let before = group(vec![ints([99]), ints([7])]);
+    let nested = Plan::concat(schema, vec![before, Arc::new(plan)]).unwrap();
+    let (rows, reads) = run(Arc::new(nested), emit, Some(filter), Wanted::All);
+    assert_eq!(rows, vec![vec![Scalar::from(99i64)]]);
+    assert!(reads.is_empty());
 }

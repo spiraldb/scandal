@@ -6,12 +6,13 @@ use lance_table::format::Manifest;
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::deletion::relative_deletion_file_path;
 use scandal_next::files::Pins;
+use scandal_next::format::Formats;
 use scandal_next::plan::{Cell, Plan, Span, Step};
 use scandal_next::scan::LinkEstimate;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::{Table, immutable, valid_data_path};
+use crate::{Table, data_format, immutable, valid_data_path};
 
 pub fn select(
     paths: impl Iterator<Item = String>,
@@ -48,13 +49,14 @@ pub fn manifest(size: u64, version: u64) -> VortexResult<Cell<Manifest>> {
 
 pub struct Snapshot<'a> {
     root: &'a str,
+    formats: Formats,
     manifest: &'a Manifest,
     pub files: Vec<(String, Option<u64>)>,
     pub rows: Option<u64>,
 }
 
 impl<'a> Snapshot<'a> {
-    pub fn new(path: &'a str, manifest: &'a Manifest) -> VortexResult<Self> {
+    pub fn new(path: &'a str, manifest: &'a Manifest, formats: Formats) -> VortexResult<Self> {
         let (root, _) = path
             .rsplit_once("/_versions/")
             .ok_or_else(|| vortex_err!("invalid Lance manifest path"))?;
@@ -66,6 +68,9 @@ impl<'a> Snapshot<'a> {
                     data.base_id.is_none() && valid_data_path(&data.path),
                     "invalid Lance data path"
                 );
+                if !data_format(&formats, &data.path)?.dense {
+                    rows = None;
+                }
                 let size = data.file_size_bytes.get().map(|x| x.get());
                 files.push((format!("{root}/data/{}", data.path), size));
             }
@@ -85,6 +90,7 @@ impl<'a> Snapshot<'a> {
         }
         Ok(Self {
             root,
+            formats,
             manifest,
             files,
             rows,
@@ -113,6 +119,14 @@ impl<'a> Snapshot<'a> {
                 .copied()
                 .ok_or_else(|| vortex_err!("missing Lance object {path}"))
         };
-        Ok(Table::with_link(self.manifest, self.root, lookup, session, link)?.plan)
+        Ok(Table::with_formats(
+            self.manifest,
+            self.root,
+            lookup,
+            session,
+            link,
+            self.formats,
+        )?
+        .plan)
     }
 }

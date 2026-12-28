@@ -6,6 +6,7 @@ members = [
     "crates/scandal-lance-bench",
     "crates/scandal",
     "crates/scandal-next",
+    "crates/scandal-next-formats",
     "crates/scandal-next-tablet",
     "crates/scandal-next-toy",
     "crates/scandal-next-core",

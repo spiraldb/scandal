@@ -25,39 +25,10 @@ use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    Parquet,
-    Vortex,
-    DuckDb,
-}
-
-impl Format {
-    pub fn of(path: &Path) -> Option<Self> {
-        match path.extension()?.to_str()? {
-            "parquet" => Some(Self::Parquet),
-            "duckdb" => Some(Self::DuckDb),
-            "vortex" => Some(Self::Vortex),
-            _ => None,
-        }
-    }
-
-    fn open(self, tail: Span, session: &VortexSession, table: &str) -> Cell<Arc<Plan>> {
-        match self {
-            Self::DuckDb => scandal_next_duckdb::open(tail.object, table, session),
-            Self::Parquet => scandal_next_parquet::open_tail(tail, session),
-            Self::Vortex => scandal_next_vortex::open_tail(tail, session),
-        }
-    }
-
-    /// Vortex copies buffers that are not aligned, and a read of the engine does not say what it needs.
-    fn alignment(self) -> Alignment {
-        match self {
-            Self::Parquet | Self::DuckDb => Alignment::none(),
-            Self::Vortex => scandal_next_vortex::ALIGNMENT,
-        }
-    }
-}
+#[cfg(test)]
+use crate::defaults;
+use crate::{Format, Formats};
+use scandal_next_formats::duckdb;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Version {
@@ -133,13 +104,14 @@ impl Location {
         ))
     }
 
-    pub(crate) fn format(&self) -> VortexResult<Format> {
+    pub(crate) fn format(&self, formats: &Formats) -> VortexResult<Format> {
         let path = match self {
             Self::Path(path) => path.as_path(),
             Self::Object(_, url) => Path::new(url.prefix().as_ref()),
         };
-        Format::of(path)
-            .ok_or_else(|| vortex_err!("{} is neither .parquet nor .vortex", path.display()))
+        formats
+            .of(path)
+            .ok_or_else(|| vortex_err!("no registered format for {}", path.display()))
     }
 }
 
@@ -157,7 +129,7 @@ pub(crate) type LocalReader = Reader<Local>;
 impl FileOps for Local {
     type Location = Location;
     type Version = Version;
-    type Context = ();
+    type Context = Files;
 
     fn version(&self, _: &Location) -> VortexResult<Version> {
         Version::local(self.file.metadata()?)
@@ -176,16 +148,14 @@ impl FileOps for Local {
         None
     }
 
-    fn open(_: &(), location: &Location) -> VortexResult<(Self, Version)> {
+    fn open(files: &Self::Context, location: &Location) -> VortexResult<(Self, Version)> {
         let Location::Path(path) = location else {
             vortex_bail!("not a local file")
         };
         let file = File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
         let version = Version::local(file.metadata()?)?;
         let handle = Self {
-            alignment: location
-                .format()
-                .map_or(Alignment::none(), Format::alignment),
+            alignment: files.alignment(location),
             // Only ext4 and XFS can use this inline metadata check.
             #[cfg(target_os = "linux")]
             eligible: rustix::fs::fstatfs(&file)
@@ -197,7 +167,12 @@ impl FileOps for Local {
         Ok((handle, version))
     }
 
-    fn read(&mut self, _: &(), span: Span, wait: bool) -> VortexResult<Option<ByteBuffer>> {
+    fn read(
+        &mut self,
+        _: &Self::Context,
+        span: Span,
+        wait: bool,
+    ) -> VortexResult<Option<ByteBuffer>> {
         let len = span.len as usize;
         #[cfg(target_os = "linux")]
         if !wait {
@@ -291,6 +266,8 @@ pub struct Files(
     pub(crate) Arc<Link>,
     Option<String>,
     bool, // May a pull require blocking I/O?
+    pub(crate) Formats,
+    Option<Alignment>, // A manifest can override file extensions.
 );
 
 impl Files {
@@ -307,7 +284,7 @@ impl Files {
 
     #[cfg(test)]
     pub(crate) async fn open(places: Vec<Location>) -> VortexResult<Arc<Self>> {
-        let files = Self::new(places, Store::new(usize::MAX), None)?;
+        let files = Self::new(places, Store::new(usize::MAX), None, defaults())?;
         files
             .read(Span {
                 object: 0,
@@ -322,18 +299,30 @@ impl Files {
         places: Vec<Location>,
         store: Arc<Store>,
         table: Option<String>,
+        formats: Formats,
     ) -> VortexResult<Arc<Self>> {
         if places.is_empty() {
             vortex_bail!("a table needs a file")
         }
-        Ok(Self::snapshot(places, store, table))
+        Ok(Self::build(places, store, table, formats, None))
     }
 
     // A bound snapshot can have no data objects. Its manifest has already been read.
     pub(crate) fn snapshot(
         places: Vec<Location>,
         store: Arc<Store>,
+        formats: Formats,
+    ) -> Arc<Self> {
+        let alignment = formats.max_alignment();
+        Self::build(places, store, None, formats, Some(alignment))
+    }
+
+    fn build(
+        places: Vec<Location>,
+        store: Arc<Store>,
         table: Option<String>,
+        formats: Formats,
+        alignment: Option<Alignment>,
     ) -> Arc<Self> {
         let link = if places.iter().all(|p| matches!(p, Location::Path(_))) {
             LinkEstimate::LOCAL_DISK
@@ -354,6 +343,8 @@ impl Files {
             Arc::new(Link::new(link)),
             table,
             blocking,
+            formats,
+            alignment,
         ))
     }
 
@@ -378,11 +369,21 @@ impl Files {
                 Span::first(object, version.len(), self.len(), self.2.estimate())
             }
         });
-        Some(self.0.locations[i].format().ok()?.open(
-            tail,
-            session,
-            self.3.as_deref().unwrap_or_default(),
-        ))
+        Some(match &self.3 {
+            Some(table) => duckdb::open(object, table, session),
+            None => self.0.locations[i]
+                .format(&self.5)
+                .ok()?
+                .open(tail, session),
+        })
+    }
+
+    fn alignment(&self, location: &Location) -> Alignment {
+        self.6.unwrap_or_else(|| {
+            location
+                .format(&self.5)
+                .map_or(Alignment::none(), |f| f.alignment)
+        })
     }
 
     pub(crate) fn are_local(&self) -> bool {
@@ -407,7 +408,7 @@ impl Files {
         reader: &mut LocalReader,
         wait: bool,
     ) -> VortexResult<Option<ByteBuffer>> {
-        reader.read(&self.0, &(), span, wait)
+        reader.read(&self.0, self, span, wait)
     }
 
     pub(crate) async fn pin_positions(self: &Arc<Self>) -> VortexResult<()> {
@@ -450,9 +451,7 @@ impl Files {
         let Location::Object(store, url) = location else {
             return self.read_local(span, &mut LocalReader::default());
         };
-        let alignment = location
-            .format()
-            .map_or(Alignment::none(), Format::alignment);
+        let alignment = self.alignment(location);
         // When the plan already knows the range, the response itself
         // pins the version. Only a discovery request needs a HEAD.
         if span.len == 0 {
@@ -536,7 +535,7 @@ impl Files {
             Ok((
                 span,
                 if suffix {
-                    bytes.aligned(location.format()?.alignment())
+                    bytes.aligned(files.alignment(location))
                 } else {
                     bytes
                 },
@@ -920,13 +919,13 @@ async fn a_short_inline_read_resumes_on_the_same_descriptor() {
     assert!(files.try_local(span, &mut reader, false).unwrap().is_none());
     assert!(reader.lend().is_none());
     files.read_local(span, &mut reader).unwrap();
-    let mut buf = ByteBufferMut::zeroed_aligned(2, Format::Parquet.alignment());
+    let mut buf = ByteBufferMut::zeroed_aligned(2, Alignment::none());
     // Distinguish a resumed prefix from a repeated read.
     buf.as_mut_slice()[..2].copy_from_slice(b"AB");
-    let (mut local, _) = Local::open(&(), &files.0.locations[0]).unwrap();
+    let (mut local, _) = Local::open(&files, &files.0.locations[0]).unwrap();
     local.partial = Some((span, buf.clone()));
     assert_eq!(
-        local.read(&(), span, true).unwrap().unwrap().as_slice(),
+        local.read(&files, span, true).unwrap().unwrap().as_slice(),
         b"ABcd"
     );
     local.partial = Some((span, buf));
@@ -936,7 +935,7 @@ async fn a_short_inline_read_resumes_on_the_same_descriptor() {
         ..span
     };
     assert_eq!(
-        local.read(&(), other, true).unwrap().unwrap().as_slice(),
+        local.read(&files, other, true).unwrap().unwrap().as_slice(),
         b"bcd"
     );
     if let Some(mut inline) = reader.lend() {
@@ -1145,6 +1144,7 @@ fn positions_do_not_cross_tables_in_one_file() {
             vec![Location::Path("one.duckdb".into())],
             Store::new(usize::MAX),
             Some(name.into()),
+            defaults(),
         )
         .unwrap();
         files

@@ -166,6 +166,33 @@ fn explicit_mapping_resolves_missing_ids_without_overriding_embedded_ids()
         [Some(8), Some(14)]
     );
     assert!(NameMapping::physical_ids(None, &dtype, None, |_| false).is_err());
+    // A native zero-based ID sequence would shift every column by one.
+    assert!(
+        NameMapping::physical_ids(Some(mapping), &dtype, Some(vec![Some(0), Some(1)]), |_| {
+            false
+        })
+        .is_err()
+    );
+    let mut changed = json.clone();
+    let mut previous = changed["schemas"][1].clone();
+    previous["schema-id"] = json!(124);
+    previous["fields"][0]["type"] = json!({"type":"list","element":"int","element-id":10});
+    changed["schemas"][1]["fields"][0]["type"] =
+        json!({"type":"list","element":"int","element-id":11});
+    changed["schemas"]
+        .as_array_mut()
+        .ok_or("missing schemas")?
+        .push(previous);
+    let snapshot =
+        TableMetadata::parse(&serde_json::to_vec(&changed)?)?.select(SnapshotSelector::Current)?;
+    let id = snapshot.schema.fields[0].id;
+    assert!(
+        snapshot
+            .file_mapping
+            .check_children(id, &[Some(10)])
+            .is_err()
+    );
+    snapshot.file_mapping.check_children(id, &[Some(11)])?;
     let ignored = NameMapping::parse(r#"[{"names":["legacy","n"]}]"#)?;
     assert_eq!(
         NameMapping::physical_ids(Some(&ignored), &dtype, None, |_| false)?,

@@ -28,7 +28,7 @@ use vortex::array::arrays::{PrimitiveArray, StructArray};
 use vortex::array::memory::MemorySessionExt;
 use vortex::array::scalar::Scalar;
 use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
-use vortex::buffer::{Alignment, BufferAllocatorRef, ByteBuffer};
+use vortex::buffer::{BufferAllocatorRef, ByteBuffer};
 use vortex::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex::error::{VortexResult, vortex_bail, vortex_err};
 use vortex::session::VortexSession;
@@ -42,10 +42,10 @@ use crate::native_io::{
     ClientContextPtr, FsFile, IoWait, Latch, NATIVE_IO_STATS, Polled, SharedLocalFsFile, Snapshot,
     Waiting, WorkerWaitState,
 };
-use crate::registration::NextOpen;
 use crate::scan_request::FileRows;
 use crate::table_function::{ColumnAggregate, accepts_parallel, bind_output, write_aggregates};
 use crate::{BindInput, DuckDbAllocator, cpp};
+use scandal_next_formats::{Format, Formats, duckdb};
 
 pub(super) struct Bound {
     iceberg: Option<Arc<Table>>,
@@ -92,14 +92,14 @@ impl Bound {
 
     pub fn bind(
         extension: &str,
-        open: &Arc<NextOpen>,
+        (format, formats): (Option<Format>, &Formats),
         cache: Option<&OnceLock<Arc<Store>>>,
         result: &BindResultRef,
         input: BindInput<'_>,
         context: cpp::duckdb_client_context,
         allow_statistics: bool,
     ) -> VortexResult<Self> {
-        let iceberg = extension == "iceberg";
+        let iceberg = format.is_none() && extension == "iceberg";
         let session = input.session.clone();
         let current = super::files::Query::current(context);
 
@@ -113,13 +113,14 @@ impl Bound {
                         if iceberg { &[] } else { input.args },
                     )
                 }),
-                open: Arc::clone(open),
+                format,
+                formats: formats.clone(),
                 session: session.clone(),
                 args: input.args.to_vec(),
                 remote: input.remote,
             })
         };
-        let manifest = if extension == "lance" {
+        let manifest = if format.is_none() && extension == "lance" {
             let version = input
                 .args
                 .first()
@@ -211,7 +212,7 @@ impl Bound {
         };
         if let Some((version, path)) = manifest {
             let manifest = file.load(&lance::manifest(file.size()?, version)?)?;
-            let mut snapshot = lance::Snapshot::new(&path, &manifest)?;
+            let mut snapshot = lance::Snapshot::new(&path, &manifest, formats.clone())?;
             let mut paths = Vec::new();
             for (name, len) in &mut snapshot.files {
                 if len.is_none() {
@@ -347,7 +348,8 @@ impl Bound {
                         p.as_bytes().to_vec()
                     }),
                     footers: vec![],
-                    open: Arc::clone(&files.open),
+                    format: files.format,
+                    formats: files.formats.clone(),
                     session: self.files.session.clone(),
                     args: vec![],
                     remote: files.remote,
@@ -365,6 +367,7 @@ impl Bound {
                 predicate,
                 &self.files.session,
                 link,
+                files.formats.clone(),
             )?)?;
             let manifests = file(listing.paths.clone());
             plan = Arc::unwrap_or_clone(manifests.load(&listing.directory)?);
@@ -544,7 +547,8 @@ struct Files {
     connection: Option<u64>,
     list: scandal_next::files::Files<String, Snapshot>,
     footers: Vec<OnceLock<Cell<Arc<Plan>>>>,
-    open: Arc<NextOpen>,
+    format: Option<Format>,
+    formats: Formats,
     session: VortexSession,
     args: Vec<String>,
     remote: bool,
@@ -572,11 +576,14 @@ impl Files {
                 .unwrap_or_default(),
         );
         let path = &self.list.locations[i];
-        let input = BindInput {
-            paths: std::slice::from_ref(path),
-            args: &self.args,
-            session: &self.session,
-            remote: self.remote,
+        let Some(format) = self.format else {
+            let [table] = self.args.as_slice() else {
+                vortex_bail!("expected a DuckDB table name");
+            };
+            for sidecar in duckdb::wal_paths(path) {
+                duckdb::ensure_checkpointed(&sidecar, context.sidecar_size(&sidecar)?)?;
+            }
+            return Ok(duckdb::open(index, table, &self.session));
         };
         let tail = if self.remote {
             Span::first(
@@ -588,7 +595,7 @@ impl Files {
         } else {
             Span::trailer(index, len)
         };
-        (self.open)(input, tail, &|sidecar| context.sidecar_size(sidecar))
+        Ok(format.open(tail, &self.session))
     }
 
     fn check(&self, index: usize, context: &ClientContextPtr) -> VortexResult<()> {
@@ -732,7 +739,10 @@ impl File {
         let request = ByteRead::Range {
             byte_offset: span.offset,
             len_bytes: span.len,
-            alignment: Alignment::new(64),
+            alignment: self
+                .files
+                .format
+                .map_or_else(|| self.files.formats.max_alignment(), |f| f.alignment),
         };
         file.range(&self.files.session, &self.allocator, request)
             .map(|r| r.bytes.unwrap_host())

@@ -204,61 +204,28 @@ fn footer<T: Send + Sync + 'static>(
 
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
-    footer(
-        Span::trailer(object, len),
-        session,
-        move |file, start, tail| {
-            let (rows, dtype) = (file.rows, file.dtype.clone());
-            let fields = Children::new(move |field| file.field(field, None).map(Arc::new));
-            Ok(Arc::new(
-                Plan::group(rows, dtype, fields)?.holding_bytes(object, start, tail),
-            ))
-        },
-    )
+    open_tail(Span::trailer(object, len), session)
 }
 
-/// Table manifests address columns by physical index, even after a rename or drop.
-pub type Columns = (
-    u64,
-    Arc<dyn Fn(usize, &DType) -> VortexResult<Arc<Plan<false>>> + Send + Sync>,
-);
-
-pub fn open_columns(object: u32, len: u64, session: &VortexSession) -> Cell<Columns> {
-    columns_from_tail(Span::trailer(object, len), session)
-}
-
-pub fn columns_from_tail(tail: Span, session: &VortexSession) -> Cell<Columns> {
+pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
     let object = tail.object;
-    footer(
-        tail,
-        session,
-        move |file, start, tail| -> VortexResult<Columns> {
-            let mut fields = vec![None; file.metadata.len()];
-            for (field, root) in file.schema.fields.iter().enumerate() {
-                if let Some(column) = file.columns.get(&root.id) {
-                    let slot = fields
-                        .get_mut(*column)
-                        .ok_or_else(|| vortex_err!("missing column {column}"))?;
-                    vortex_ensure!(slot.replace(field).is_none(), "duplicate column {column}");
-                }
+    footer(tail, session, move |file, start, tail| {
+        let (rows, dtype) = (file.rows, file.dtype.clone());
+        let mut columns = Vec::new();
+        for root in &file.schema.fields {
+            let column = file.columns.get(&root.id).copied();
+            if let Some(index) = column {
+                vortex_ensure!(index < file.metadata.len(), "missing column {index}");
             }
-            Ok((
-                file.rows,
-                Arc::new(move |column: usize, target: &DType| {
-                    let field = fields
-                        .get(column)
-                        .copied()
-                        .flatten()
-                        .ok_or_else(|| vortex_err!("no flat Lance field at column {column}"))?;
-                    Ok(Arc::new(file.field(field, Some(target))?.holding_bytes(
-                        object,
-                        start,
-                        tail.clone(),
-                    )))
-                }),
-            ))
-        },
-    )
+            columns.push(column);
+        }
+        let fields = Children::typed(move |field, target| file.field(field, target).map(Arc::new));
+        Ok(Arc::new(
+            Plan::group(rows, dtype, fields)?
+                .with_physical_columns(columns)?
+                .holding_bytes(object, start, tail),
+        ))
+    })
 }
 
 impl File {

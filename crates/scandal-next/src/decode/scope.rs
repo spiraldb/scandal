@@ -10,7 +10,7 @@ use std::sync::{OnceLock, Weak};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Source {
-    Named(Arc<Object>, u32),
+    Named(Arc<Object>, usize),
     Number(u32),
     Missing(u32),
 }
@@ -57,7 +57,7 @@ impl std::hash::Hash for Address {
 pub enum Sources {
     #[default]
     Numbered,
-    Listed(Arc<FxHashMap<u32, Arc<Object>>>),
+    Listed(Arc<FxHashMap<u32, Arc<Object>>>, crate::files::Pins),
     Pinned(crate::files::Pins),
 }
 
@@ -81,31 +81,42 @@ impl Sources {
         if objects.peek().is_none() {
             return;
         }
-        if !matches!(self, Self::Listed(_)) {
-            *self = Self::Listed(Default::default())
+        if !matches!(self, Self::Listed(..)) {
+            let pins = match std::mem::take(self) {
+                Self::Pinned(pins) => pins,
+                _ => Default::default(),
+            };
+            *self = Self::Listed(Default::default(), pins);
         }
-        let Self::Listed(names) = self else {
+        let Self::Listed(names, _) = self else {
             unreachable!()
         };
         Arc::make_mut(names).extend(objects.map(|(n, o)| (n, Arc::new(o))));
     }
 
     pub(crate) fn source(&self, id: u32) -> Source {
-        let object = match self {
+        self.resolve(id, false)
+    }
+
+    fn resolve(&self, id: u32, discovery: bool) -> Source {
+        let pins = match self {
             Self::Numbered => return Source::Number(id),
-            Self::Pinned(pins) => match pins.get(id as usize) {
-                Some(slot) => match slot.get() {
-                    Some(pin) => pin,
-                    None => return Source::Number(id),
-                },
-                None => return Source::Missing(id),
-            },
-            Self::Listed(names) => match names.get(&id) {
-                Some(object) => object,
-                None => return Source::Missing(id),
-            },
+            Self::Listed(names, pins) => {
+                if let Some(object) = names.get(&id) {
+                    return Source::named(object, Arc::as_ptr(object) as usize);
+                }
+                pins
+            }
+            Self::Pinned(pins) => pins,
         };
-        Source::named(object.clone(), id)
+        let Some(slot) = pins.get(id as usize) else {
+            return Source::Missing(id);
+        };
+        // Discovery opens the handle by ordinal, even for the same path twice.
+        match slot.get() {
+            Some(pin) if !discovery => Source::named(pin, std::ptr::from_ref(slot) as usize),
+            _ => Source::Number(id),
+        }
     }
 }
 
@@ -181,7 +192,7 @@ impl<W> Scope<W> {
         link: Arc<scandal_next_core::Link>,
     ) -> Self {
         let store = config.store.take().or_else(|| {
-            (!plan.objects().is_empty())
+            (plan.has_objects() || !matches!(config.objects, Sources::Numbered))
                 .then(|| crate::values::Store::with_workers(config.memory, config.workers))
         });
         let mut scope = Self {
@@ -250,13 +261,7 @@ impl<W> Scope<W> {
             shared: false,
             record: false,
             span,
-            // Discovery opens a handle for this ordinal, even for the
-            // same path twice. Only subsequent byte ranges use its pin.
-            source: if span.len == 0 && matches!(self.names, Sources::Pinned(_)) {
-                Source::Number(span.object)
-            } else {
-                self.names.source(span.object)
-            },
+            source: self.names.resolve(span.object, span.len == 0),
         }
     }
 
@@ -534,10 +539,10 @@ impl<W> Scope<W> {
 }
 
 impl Source {
-    fn named(object: Arc<Object>, id: u32) -> Self {
+    fn named(object: &Arc<Object>, id: usize) -> Self {
         // A path without a revision only identifies this open handle.
         let handle = if object.revision.is_empty() { id } else { 0 };
-        Self::Named(object, handle)
+        Self::Named(object.clone(), handle)
     }
 }
 
@@ -581,7 +586,8 @@ fn distinct_handles_share_ranges_and_decodes_only_with_a_revision() {
 mod tests {
     use super::*;
     use crate::plan::{Cell, Step};
-    use crate::values::Store;
+    use crate::scan::Config;
+    use vortex_array::dtype::DType;
 
     #[test]
     fn a_declared_block_survives_the_page_that_only_fetched_it() {
@@ -608,16 +614,22 @@ mod tests {
 
     #[test]
     fn planned_hit_survives_eviction() {
-        let store = Store::new(1024);
-        let scope = Scope::<()> {
-            names: vec![Object {
-                name: vec![1],
-                revision: vec![2],
-            }]
-            .into(),
-            store: Some(store.clone()),
-            ..Default::default()
+        let object = Object {
+            name: vec![1],
+            revision: vec![2],
         };
+        let file = Plan::concat(DType::Null, vec![])
+            .unwrap()
+            .with_objects([(0, object)])
+            .unwrap();
+        let plan = Plan::concat(DType::Null, vec![Arc::new(file)]).unwrap();
+        let mut config = Config::new(scandal::session::new_scan_session());
+        config.memory = 1024;
+        let (_, link) = config.resources();
+        let root = Arc::new(Scope::<()>::execution(&mut config, &plan, link));
+        let mut scope = Scope::below(&root);
+        scope.list(plan.get(0).unwrap().objects());
+        let store = root.store.as_ref().unwrap();
         let span = Span {
             object: 0,
             offset: 1,

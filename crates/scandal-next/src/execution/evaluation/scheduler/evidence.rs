@@ -350,6 +350,7 @@ impl File {
             cell,
             args,
             installed,
+            owner,
             ..
         } = &self.cold[index];
         let id = ConditionId(buy.index as u32);
@@ -367,7 +368,8 @@ impl File {
                 let before = self.undecided(range, tests, id);
                 let inputs = std::mem::take(&mut *args.lock());
                 let read = |s: &Address| io::bytes(&inputs, s);
-                let at = Arrived::new(&read, &program.ctx, &self.scope);
+                let scope = owner.as_ref().map_or(&self.scope, |(s, _)| s.as_ref());
+                let at = Arrived::new(&read, &program.ctx, scope);
                 let (mut decided, mut rejected) = (0, 0);
                 let next = if *kind == Kind::Index {
                     if let Some(value) = at.value(cell)? {
@@ -382,17 +384,35 @@ impl File {
                         None
                     }
                 } else if let Some(table) = program.table(cell, &at) {
-                    tables
-                        .bounds
-                        .push((range.clone(), vec![(*col, table, *kind)]));
-                    Some(program.judge_in(&mut tables, before.bounds())?)
+                    if let Some((_, offset)) = owner {
+                        // Catalog zones and membership remain in their original
+                        // coordinates, even for a file that fills only part of a zone.
+                        let test = program.query.conditions.get(id);
+                        let zones = [(&program.query.columns[*col].path, table.as_ref())];
+                        let proof = test.prove_in(
+                            0,
+                            *offset..*offset + self.rows,
+                            &zones,
+                            &mut program.ctx.clone(),
+                        )?;
+                        let (_, accept, reject) =
+                            &mut Arc::make_mut(&mut tables.answers).1[id.0 as usize];
+                        *accept = accept.union(&proof.accept.shifted_back(*offset));
+                        *reject = reject.union(&proof.reject.shifted_back(*offset));
+                        Some(tables.answers.clone())
+                    } else {
+                        tables
+                            .bounds
+                            .push((range.clone(), vec![(*col, table, *kind)]));
+                        Some(program.judge_in(&mut tables, before.bounds())?)
+                    }
                 } else {
                     None
                 };
                 let more = at.missing.take();
                 if !more.is_empty() {
                     let mut wave = inputs.clone();
-                    wave.extend(self.scope.keyed(more).0);
+                    wave.extend(scope.keyed(more).0);
                     *args.lock() = wave.clone();
                     fields
                         .wants

@@ -732,7 +732,7 @@ async fn lance_snapshot() {
     let dir = TempDir::new().unwrap();
     lance_fixture::stage(dir.path()).unwrap();
     let ctx = SessionContext::new();
-    crate::register_table_functions(&ctx);
+    crate::register_table_functions(&ctx).unwrap();
     let source = format!("next_lance('{}')", dir.path().display());
     let sql = format!("SELECT derived FROM {source} ORDER BY key_id");
     let pinned = ctx.sql(&sql).await.unwrap();
@@ -777,7 +777,7 @@ async fn lance_snapshot_without_extent() {
     let dir = TempDir::new().unwrap();
     lance_fixture::stage(dir.path()).unwrap();
     let ctx = SessionContext::new();
-    crate::register_table_functions(&ctx);
+    crate::register_table_functions(&ctx).unwrap();
     let path = dir.path().to_str().unwrap();
     lance_fixture::replace(dir.path(), "legacy").unwrap();
     let table = NextTable::lance(&ctx.state(), path, None).await.unwrap();
@@ -791,7 +791,7 @@ async fn lance_snapshot_empty_survives_pruning() {
     lance_fixture::stage(dir.path()).unwrap();
     lance_fixture::replace(dir.path(), "empty").unwrap();
     let ctx = SessionContext::new();
-    crate::register_table_functions(&ctx);
+    crate::register_table_functions(&ctx).unwrap();
     let sql = format!("SELECT key_id FROM next_lance('{}')", dir.path().display());
     let pinned = ctx.sql(&sql).await.unwrap();
     std::fs::remove_file(dir.path().join("_versions/18446744073709551611.manifest")).unwrap();

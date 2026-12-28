@@ -4,12 +4,15 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
 use parquet::arrow::{ProjectionMask, parquet_to_arrow_schema_by_columns};
+use parquet::basic::Repetition;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::schema::types::Type;
 use scandal::compile::MembershipClause;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::{Membership, ZoneColumns, ZoneTable};
 use scandal_next::plan::{
-    Cell, Children, Evidence, FieldPath, FloatOrder, NullsOrder, Plan, SortDirection, SortKey, Step,
+    Cell, Children, Evidence, FieldPath, FloatOrder, IcebergField, NullsOrder, Plan, SortDirection,
+    SortKey, Step,
 };
 use scandal_parquet::ParquetBloom;
 use scandal_parquet::ParquetStatsExtractor;
@@ -78,6 +81,20 @@ impl Projection {
     }
 }
 
+// The repeated wrappers around a list element or map entry are storage
+// details. Only the logical fields have Iceberg identities.
+fn child_ids(field: &Type, ids: &mut Vec<Option<i32>>) {
+    if field.is_group() {
+        for child in field.get_fields() {
+            let info = child.get_basic_info();
+            if info.repetition() != Repetition::REPEATED || info.has_id() {
+                ids.push(info.has_id().then(|| info.id()));
+            }
+            child_ids(child, ids);
+        }
+    }
+}
+
 /// Only flat fields of the root have evidence.
 fn root_field(path: &FieldPath) -> Option<FieldOrdinal> {
     if let [field] = path {
@@ -137,6 +154,25 @@ impl File {
         let groups = Arc::clone(&self);
         let children = move |group| groups.group(group);
         let plan = Plan::groups(self.dtype.clone(), Arc::clone(&self.row_ends), children)?;
+        let schema = self.metadata().file_metadata().schema_descr().root_schema();
+        let fields = schema.get_fields();
+        let plan = if fields.iter().any(|f| f.get_basic_info().has_id()) {
+            let identities = (0..self.dtype.as_struct_fields().nfields())
+                .map(|i| {
+                    let root = self.projection.as_ref().map_or(i, |p| p.roots[i]);
+                    let info = fields[root].get_basic_info();
+                    let mut children = Vec::new();
+                    child_ids(&fields[root], &mut children);
+                    IcebergField {
+                        id: info.has_id().then(|| info.id()),
+                        child_ids: children,
+                    }
+                })
+                .collect();
+            plan.with_iceberg_ids(identities)?
+        } else {
+            plan
+        };
         Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
             if self.groups.is_empty() {
                 return None;
@@ -223,7 +259,8 @@ impl File {
 
     fn group(self: &Arc<Self>, group: usize) -> VortexResult<(Children, Vec<Evidence>)> {
         let file = Arc::clone(self);
-        let fields = Children::new(move |field| file.column(group, FieldOrdinal(field), None));
+        let fields =
+            Children::typed(move |field, target| file.column(group, FieldOrdinal(field), target));
         // A parent concat can prune, but only here is delete visibility known.
         let file = Arc::clone(self);
         let zones = Evidence::Zones(Arc::new(move |path| {

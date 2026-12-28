@@ -1,5 +1,5 @@
 //! Condition-specific evidence in physical coordinates.
-use super::{Cell, Object};
+use super::{Cell, Object, Step};
 use crate::condition::Condition;
 use scandal::kernel::RowSet;
 use std::ops::Range;
@@ -16,19 +16,22 @@ pub struct Candidates {
 }
 
 impl Candidates {
+    fn validate(&self, rows: u64) -> VortexResult<()> {
+        vortex_ensure!(
+            self.coverage.bounds().is_none_or(|r| r.end <= rows)
+                && self.rows.difference(&self.coverage).is_empty(),
+            "index answer outside its coverage or node"
+        );
+        Ok(())
+    }
+
     pub(crate) fn apply(
         &self,
         range: &Range<u64>,
         accept: &mut RowSet,
         reject: &mut RowSet,
     ) -> VortexResult<()> {
-        vortex_ensure!(
-            self.coverage
-                .bounds()
-                .is_none_or(|r| r.end <= range.end - range.start)
-                && self.rows.difference(&self.coverage).is_empty(),
-            "index answer outside its coverage or node"
-        );
+        self.validate(range.end - range.start)?;
         let misses = self.coverage.difference(&self.rows);
         *reject = reject.union(&misses.shifted_forward(range.start)?);
         if self.exact {
@@ -99,6 +102,24 @@ impl Index {
             cost_ns,
             answer,
         }
+    }
+
+    /// A directory proof is in directory coordinates. Intersect its
+    /// coverage with this file before translating the hits to file rows.
+    pub(crate) fn within(&self, rows: Range<u64>, total: u64) -> Cell<Candidates> {
+        Cell::read(self.answer.clone(), move |answer| {
+            answer.validate(total)?;
+            let part = RowSet::from_range(rows.clone());
+            let local = |set: &RowSet| set.intersect(&part).shifted_back(rows.start);
+            Ok(Step::Ready(
+                Candidates {
+                    coverage: local(&answer.coverage),
+                    rows: local(&answer.rows),
+                    exact: answer.exact,
+                },
+                0,
+            ))
+        })
     }
 
     pub(crate) fn matches(&self, test: &Condition) -> bool {

@@ -20,6 +20,19 @@ vortex-error.workspace = true
 vortex-session.workspace = true
 
 [dev-dependencies]
+arrow58.workspace = true
+arrow-ipc.workspace = true
+lance-io.workspace = true
+lance-core.workspace = true
+lance-file.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+scandal-next-lance = { path = "../scandal-next-lance" }
+scandal-next-arrow = { path = "../scandal-next-arrow" }
+scandal-next-tablet = { path = "../scandal-next-tablet" }
+scandal-next-vortex = { path = "../scandal-next-vortex" }
+vortex-file.workspace = true
+vortex-layout.workspace = true
+vortex-io.workspace = true
 arrow-array.workspace = true
 parquet.workspace = true
 scandal-next = { path = "../scandal-next", features = ["gather"] }

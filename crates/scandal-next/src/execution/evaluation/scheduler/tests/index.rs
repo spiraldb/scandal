@@ -61,8 +61,16 @@ fn run_case(mut seed: u64, stale: bool, cost: u64) -> VortexResult<(Vec<u64>, Ve
         },
     );
     let index = Index::new(0, object.clone(), filter.clone(), cost, answer);
-    let plan =
-        Plan::deleting(plan, Cell::ready(deleted))?.with_evidence(Evidence::Index(Arc::new(index)));
+    let dtype = plan.dtype().clone();
+    let mut plan = Plan::deleting(plan, Cell::ready(deleted))?;
+    let nested = flip();
+    if nested {
+        plan = Plan::concat(dtype.clone(), vec![Arc::new(plan)])?;
+    }
+    plan = plan.with_evidence(Evidence::Index(Arc::new(index)));
+    if nested {
+        plan = Plan::concat(dtype, vec![Arc::new(plan)])?;
+    }
     let query = Query {
         rows: None,
         filter: Some(filter),

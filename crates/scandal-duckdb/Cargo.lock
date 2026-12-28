@@ -479,6 +479,7 @@ dependencies = [
  "arrow-schema 60.2.0",
  "arrow-select 60.2.0",
  "flatbuffers",
+ "lz4_flex 0.14.2",
  "zstd 0.14.5",
 ]
 
@@ -5190,9 +5191,7 @@ dependencies = [
  "scandal-duckdb",
  "scandal-duckdb-adapter",
  "scandal-duckdb-format",
- "scandal-next-duckdb",
- "scandal-next-parquet",
- "scandal-next-vortex",
+ "scandal-next-tablet",
  "scandal-parquet",
  "scandal-vortex",
  "static_assertions",
@@ -5236,6 +5235,7 @@ dependencies = [
  "scandal",
  "scandal-next",
  "scandal-next-core",
+ "scandal-next-formats",
  "scandal-next-iceberg",
  "scandal-next-lance-table",
  "static_assertions",
@@ -5354,6 +5354,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "scandal-next-arrow"
+version = "0.1.0"
+dependencies = [
+ "arrow-array 60.2.0",
+ "arrow-buffer 60.2.0",
+ "arrow-data 60.2.0",
+ "arrow-ipc 60.2.0",
+ "arrow-schema 60.2.0",
+ "arrow-select 60.2.0",
+ "hashbrown 0.17.2",
+ "lz4_flex 0.14.2",
+ "scandal-next",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-error",
+ "vortex-session",
+ "zstd 0.14.5",
+]
+
+[[package]]
 name = "scandal-next-core"
 version = "0.1.0"
 dependencies = [
@@ -5374,6 +5394,19 @@ dependencies = [
  "vortex-error",
  "vortex-session",
  "zstd 0.14.5",
+]
+
+[[package]]
+name = "scandal-next-formats"
+version = "0.1.0"
+dependencies = [
+ "scandal-next",
+ "scandal-next-arrow",
+ "scandal-next-duckdb",
+ "scandal-next-lance",
+ "scandal-next-parquet",
+ "scandal-next-vortex",
+ "vortex-error",
 ]
 
 [[package]]
@@ -5462,6 +5495,19 @@ dependencies = [
  "vortex-error",
  "vortex-mask",
  "vortex-session",
+]
+
+[[package]]
+name = "scandal-next-tablet"
+version = "0.1.0"
+dependencies = [
+ "hashbrown 0.17.2",
+ "scandal",
+ "scandal-next",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
 ]
 
 [[package]]

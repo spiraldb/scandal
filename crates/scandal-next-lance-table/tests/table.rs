@@ -28,6 +28,7 @@ use lance_table::format::{DeletionFileType, Manifest};
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::deletion::relative_deletion_file_path;
 use scandal::session::new_scan_session;
+use scandal_next::format::Formats;
 use scandal_next::plan::Plan;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next_lance_table::Table;
@@ -55,6 +56,14 @@ fn object(root: &Path, path: &str) -> scandal_next::plan::Object {
     }
 }
 
+fn formats() -> vortex_error::VortexResult<Formats> {
+    Formats::new([
+        scandal_next_lance::FORMAT,
+        scandal_next_arrow::FORMAT,
+        scandal_next_tablet::FORMAT,
+    ])
+}
+
 fn listing(
     root: &Path,
     manifest: &Manifest,
@@ -70,7 +79,7 @@ fn listing(
             paths.push(path);
         }
     }
-    let table = Table::with_link(
+    let table = Table::with_formats(
         manifest,
         root.to_str().unwrap(),
         move |path| {
@@ -81,6 +90,7 @@ fn listing(
         },
         session,
         LinkEstimate::OBJECT_STORE,
+        formats()?,
     )?;
     Ok((table, paths))
 }
@@ -183,7 +193,10 @@ fn scan_with(
                 }
                 return Ok(output);
             }
-            Progress::Idle => panic!("no outstanding reads"),
+            Progress::Idle => panic!(
+                "no outstanding reads for {project:?}, issued {:?}",
+                output.reads
+            ),
         }
     }
 }
@@ -518,6 +531,86 @@ async fn nullability_changes_without_rewriting_data() -> Result<()> {
     let mut invalid = manifest.clone();
     invalid.schema.fields[2].nullable = false;
     assert!(scan(&root, &invalid, &[empty], None).is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fragment_combines_arrow_with_lance_by_manifest_index() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let keys = [1, 2, 3, 4, 5, 6];
+    let mut manifest = write(root, &keys, keys.len(), 2).await?;
+    let project = [1, 2, 3];
+    let expected = scan(root, &manifest, &project, Some((1, 1)))?;
+    let fragment = &mut Arc::make_mut(&mut manifest.fragments)[0];
+    let file = &mut fragment.files[0];
+    file.path = "foreign.arrow".into();
+    let batch = arrow_array::RecordBatch::try_from_iter([
+        (
+            "unused",
+            Arc::new(Int64Array::from(vec![42; keys.len()])) as arrow_array::ArrayRef,
+        ),
+        ("old", Arc::new(Int64Array::from(keys.to_vec()))),
+        (
+            "second",
+            Arc::new(Int64Array::from_iter_values(keys.map(|k| k + 7))),
+        ),
+    ])?;
+    let mut writer = arrow_ipc::writer::FileWriter::try_new(
+        File::create(root.join("data").join(&file.path))?,
+        &batch.schema(),
+    )?;
+    writer.write(&batch)?;
+    writer.finish()?;
+    fragment.physical_rows = None;
+    let actual = scan(root, &manifest, &project, Some((1, 1)))?;
+    assert_eq!(actual.columns, expected.columns);
+    assert_eq!(actual.columns[0], [Some(3), Some(5)]);
+    assert!(actual.reads.contains_key("data/foreign.arrow"));
+    Ok(())
+}
+
+#[path = "../../scandal-next-tablet/tests/fixture/mod.rs"]
+mod tablet;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fragment_deletes_reach_sibling_files_and_counts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let keys = [1, 2, 3, 4, 5, 6];
+    let mut manifest = write(root, &keys, keys.len(), 2).await?;
+    let rows = keys.map(|id| tablet::Row {
+        id,
+        city: None,
+        price: 0.,
+        tags: vec![],
+    });
+    let bytes = tablet::write(
+        &[rows[..3].to_vec(), rows[3..].to_vec()],
+        &[None, Some(vec![true, true, false])],
+    );
+    let file = &mut Arc::make_mut(&mut manifest.fragments)[0].files[0];
+    file.path = "keys.tablet".into();
+    file.fields = [manifest.schema.fields[0].id].into();
+    file.column_indices = [0].into();
+    fs::write(root.join("data").join(&file.path), bytes)?;
+    let snapshot = scandal_next_lance_table::open::Snapshot::new(
+        "test/_versions/1.manifest",
+        &manifest,
+        formats()?,
+    )?;
+    assert_eq!(snapshot.rows, None);
+    // Lance deletes the even keys. Tablet deletes 4 and 5 in the second group.
+    let [key, derived] = [manifest.schema.fields[0].id, manifest.schema.fields[2].id];
+    assert_eq!(scan(root, &manifest, &[], None)?.count, 2);
+    assert_eq!(
+        scan(root, &manifest, &[derived], None)?.columns[0],
+        [Some(3), Some(9)]
+    );
+    assert_eq!(
+        scan(root, &manifest, &[key], None)?.columns[0],
+        [Some(1), Some(3)]
+    );
     Ok(())
 }
 

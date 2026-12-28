@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-const TABLE: &[u8] = br#"{
+pub const TABLE: &[u8] = br#"{
     "format-version":3,"table-uuid":"test","next-row-id":100000,
     "current-schema-id":1,"current-snapshot-id":10,
     "snapshots":[{"snapshot-id":10,"manifest-list":"list","schema-id":1,"sequence-number":3}],
@@ -60,7 +60,11 @@ fn avro(schema: &str, rows: Vec<Value>) -> Vec<u8> {
     writer.into_inner().unwrap()
 }
 
-fn parquet(columns: Vec<(&str, Option<i32>, ArrayRef)>, group: usize, delta: bool) -> Vec<u8> {
+pub(crate) fn parquet(
+    columns: Vec<(&str, Option<i32>, ArrayRef)>,
+    group: usize,
+    delta: bool,
+) -> Vec<u8> {
     let mut fields = vec![];
     let mut arrays = vec![];
     for (name, id, array) in columns {
@@ -186,7 +190,15 @@ impl Table {
     }
 
     pub fn snapshot(&self, session: &VortexSession, id: u64) -> VortexResult<Arc<Plan>> {
-        let mut metadata: Value = serde_json::from_slice(TABLE).unwrap();
+        self.with_metadata(session, id, serde_json::from_slice(TABLE).unwrap())
+    }
+
+    pub fn with_metadata(
+        &self,
+        session: &VortexSession,
+        id: u64,
+        mut metadata: Value,
+    ) -> VortexResult<Arc<Plan>> {
         if self.bucket {
             metadata["partition-specs"][0]["fields"][0]["source-id"] = json!(1);
             metadata["partition-specs"][0]["fields"][0]["transform"] = json!("bucket[37]");
@@ -211,11 +223,18 @@ impl Table {
             .rev()
             .map(|(m, bytes)| m.decode(&bytes))
             .collect::<VortexResult<_>>()?;
-        scandal_next_iceberg::plan(
+        scandal_next_iceberg::plan_with_formats(
             selected,
             manifests,
             |path| Ok(path.parse().unwrap()),
             session,
+            &scandal_next::format::Formats::new([
+                scandal_next_parquet::FORMAT,
+                scandal_next_vortex::FORMAT,
+                scandal_next_arrow::FORMAT,
+                scandal_next_lance::FORMAT,
+                scandal_next_tablet::FORMAT,
+            ])?,
         )
     }
 }

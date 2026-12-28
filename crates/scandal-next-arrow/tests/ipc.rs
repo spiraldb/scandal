@@ -15,11 +15,11 @@ use std::sync::Arc;
 use arrow_array::types::Int8Type;
 use arrow_array::{DictionaryArray, Int8Array, Int64Array, RecordBatch, StructArray};
 use arrow_cast::cast;
-use arrow_ipc::writer::FileWriter;
+use arrow_ipc::{root_as_footer, writer::FileWriter};
 use arrow_schema::DataType;
 use scandal::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::plan::Directory;
+use scandal_next::plan::{Directory, Span};
 use scandal_next::scan::{Query as ScanQuery, Wanted};
 use scandal_next::seam::Object;
 use vortex_array::VortexSessionExecute;
@@ -49,6 +49,17 @@ fn run(column: arrow_array::ArrayRef) {
     }
     writer.finish().unwrap();
     drop(writer);
+    let trailer = bytes.len() - 10;
+    let len = u32::from_le_bytes(bytes[trailer..trailer + 4].try_into().unwrap()) as usize;
+    let footer = root_as_footer(&bytes[trailer - len..trailer]).unwrap();
+    let header = footer.recordBatches().unwrap().get(1).offset() as usize;
+    // Split the input inside the footer and inside a record header.
+    for start in [trailer, trailer - len / 2, header + 1, 0] {
+        scan_suffix(&bytes, &batch, start);
+    }
+}
+
+fn scan_suffix(bytes: &[u8], batch: &RecordBatch, start: usize) {
     let session = scandal::session::new_scan_session();
     let dtype = session.arrow().from_arrow_schema(&batch.schema()).unwrap();
     let scan = ScanQuery {
@@ -58,7 +69,12 @@ fn run(column: arrow_array::ArrayRef) {
         ordered: true,
         wanted: Wanted::First(3),
     };
-    let file = scandal_next_arrow::open(0, bytes.len() as u64, session.clone()).unwrap();
+    let tail = Span {
+        object: 0,
+        offset: start as u64,
+        len: (bytes.len() - start) as u32,
+    };
+    let file = scandal_next_arrow::FORMAT.open(tail, &session);
     let plan = Arc::new(Directory::plan(dtype, vec![file]));
     let sources = vec![Object {
         name: b"file".to_vec(),
@@ -69,7 +85,14 @@ fn run(column: arrow_array::ArrayRef) {
         pick: Some(&mut |n| n - 1),
         ..Default::default()
     };
+    let mut first = true;
     let result = image::scan(plan, scan, &session, setup, |name, s| {
+        if first {
+            assert_eq!(s, tail.offset..bytes.len() as u64);
+            first = false;
+        } else {
+            assert!(s.end <= tail.offset, "reread {s:?} of {tail:?}");
+        }
         assert_eq!(
             (name.name.as_slice(), name.revision.as_slice()),
             (&b"file"[..], &b"1"[..])

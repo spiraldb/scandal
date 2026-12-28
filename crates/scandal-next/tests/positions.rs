@@ -83,3 +83,30 @@ fn one_opening_for_a_delete_plan_over_two_groups() {
     assert_eq!(runs, [0, 1, 2, 3]);
     assert_eq!(reads, 1);
 }
+
+#[test]
+fn fragment_visibility_keeps_the_bytes_held_by_each_file_group() {
+    let dtype = group().dtype().clone();
+    let fragment = Arc::new(Plan::concat(dtype.clone(), vec![group(), group()]).unwrap());
+    let groups = (0..2)
+        .map(|offset| {
+            let span = Span {
+                object: 0,
+                offset,
+                len: 1,
+            };
+            let positions = Cell::read(span, |b| {
+                let i = u64::from(b[0]);
+                Ok(Step::Ready(RowSet::from_range(i..i + 1), 0))
+            });
+            Arc::new(Plan::deleting(group(), positions).unwrap().holding_bytes(
+                0,
+                offset,
+                vec![offset as u8].into(),
+            ))
+        })
+        .collect();
+    let file = Plan::concat(dtype, groups).unwrap();
+    let plan = fragment.with_file_deletes(&file).unwrap();
+    assert_eq!(run(plan, None), (vec![1, 2], 0));
+}

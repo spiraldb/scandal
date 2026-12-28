@@ -23,3 +23,7 @@ mod stats;
 
 pub use file::File;
 pub use footer::{open, open_projected, open_tail, open_tail_with, open_with};
+
+use scandal_next::format::Format;
+
+pub const FORMAT: Format = Format::new("parquet", &["parquet"], open_tail).dense();

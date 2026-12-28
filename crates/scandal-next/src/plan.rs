@@ -25,7 +25,9 @@ use crate::ledger::Kind;
 
 mod deletes;
 mod directory;
+mod file;
 pub use directory::Names;
+pub use file::IcebergField;
 mod index;
 mod list;
 pub use index::{Candidates, Index};
@@ -347,6 +349,7 @@ pub struct Plan<const ROWS: bool = true> {
     evidence: Vec<Evidence>,
     held: Vec<Arc<dyn AnyCell>>,
     objects: Arc<[(u32, Object)]>,
+    file_fields: Option<Box<file::FileFields>>,
     origin: &'static Location<'static>,
 }
 
@@ -391,16 +394,19 @@ pub enum Shape<const ROWS: bool> {
     Packed(Cell<Arc<ColumnPlan>>),
 }
 
+type TypedField<const R: bool> =
+    dyn Fn(usize, Option<&DType>) -> VortexResult<Arc<Plan<R>>> + Send + Sync;
+
 /// A lazy child costs nothing until visited. The engine shares one visit across a cut.
 #[derive(Clone)]
 pub enum Children<const ROWS: bool = false> {
     Resident(Arc<[Arc<Plan<ROWS>>]>),
-    Lazy(Arc<dyn Fn(usize) -> VortexResult<Arc<Plan<ROWS>>> + Send + Sync>),
+    Lazy(Arc<TypedField<ROWS>>),
 }
 
 impl<const R: bool> Children<R> {
     pub fn new(get: impl Fn(usize) -> VortexResult<Arc<Plan<R>>> + Send + Sync + 'static) -> Self {
-        Self::Lazy(Arc::new(get))
+        Self::Lazy(Arc::new(move |i, _| get(i)))
     }
     pub fn resident(children: Vec<Arc<Plan<R>>>) -> Self {
         Self::Resident(children.into())
@@ -411,8 +417,17 @@ impl<const R: bool> Children<R> {
                 .get(i)
                 .cloned()
                 .ok_or_else(|| vortex_err!("missing child {i}")),
-            Self::Lazy(get) => get(i),
+            Self::Lazy(get) => get(i, None),
         }
+    }
+}
+
+impl Children {
+    /// A reader that can decode directly into the table's target type.
+    pub fn typed(
+        get: impl Fn(usize, Option<&DType>) -> VortexResult<Arc<ColumnPlan>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::Lazy(Arc::new(get))
     }
 }
 
@@ -713,6 +728,7 @@ impl<const R: bool> Plan<R> {
             evidence: vec![],
             held: vec![],
             objects: Arc::default(),
+            file_fields: None,
             origin: Location::caller(),
         }
     }
@@ -994,13 +1010,18 @@ impl Plan {
     /// A bound for arithmetic on the input cardinality. Even without
     /// catalog evidence each address contributes at most one row.
     pub fn row_bound(&self) -> u64 {
-        self.evidence
-            .iter()
-            .fold(self.rows, |n, offer| match offer {
-                Evidence::RowBound(bound) => n.min(*bound),
-                Evidence::FileRows { ends, .. } => n.min(ends.last().copied().unwrap_or(0)),
-                _ => n,
-            })
+        let bound = match &self.shape {
+            Shape::Concat {
+                children: Children::Resident(parts),
+                ..
+            } => parts.iter().map(|p| p.row_bound()).sum(),
+            _ => self.rows,
+        };
+        self.evidence.iter().fold(bound, |n, offer| match offer {
+            Evidence::RowBound(bound) => n.min(*bound),
+            Evidence::FileRows { ends, .. } => n.min(ends.last().copied().unwrap_or(0)),
+            _ => n,
+        })
     }
 
     /// Every address exists and no descendant can hide it.

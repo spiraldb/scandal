@@ -76,6 +76,7 @@ duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
                                            const char *extension,
                                            duckdb_vx_data registration,
                                            idx_t extra_args,
+                                           bool next,
                                            bool replayable);
 
 typedef struct duckdb_vx_agg_input_ *duckdb_vx_agg_input;

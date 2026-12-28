@@ -40,9 +40,6 @@ num-traits = "0.2.19"
 object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
 parking_lot = "0.12.5"
 scandal = { path = "../scandal", default-features = false, features = ["probe", "merge", "vortex-io"] }
-scandal-next-duckdb = { path = "../scandal-next-duckdb" }
-scandal-next-parquet = { path = "../scandal-next-parquet" }
-scandal-next-vortex = { path = "../scandal-next-vortex" }
 scandal-duckdb-format = { path = "../scandal-duckdb-format" }
 scandal-parquet = { path = "../scandal-parquet", default-features = false }
 scandal-vortex = { path = "../scandal-vortex", default-features = false, features = ["probe", "merge"] }
@@ -76,6 +73,7 @@ opendal = ["vortex/opendal"]
 static-extensions = ["scandal-duckdb-adapter/static-extensions"]
 
 [dev-dependencies]
+scandal-next-tablet = { path = "../scandal-next-tablet" }
 anyhow = "1.0.100"
 arrow-array = "60.2"
 arrow-schema = "60.2"

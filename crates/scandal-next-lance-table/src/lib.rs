@@ -7,6 +7,7 @@ mod deletes;
 pub mod open;
 
 use hashbrown::{HashMap, HashSet};
+use std::path::Path as FilePath;
 use std::sync::Arc;
 
 use bytes::Buf;
@@ -17,8 +18,8 @@ use prost::Message;
 use scandal::plan::FieldOrdinal;
 use scandal_lance_file::schema_dtype;
 use scandal_next::fields::Path;
+use scandal_next::format::{Format, Formats};
 use scandal_next::plan::{Cell, Children, ColumnPlan, Directory, Object, Plan, Span, Step};
-use scandal_next_lance::{Columns, columns_from_tail};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -74,15 +75,23 @@ impl Table {
         object: impl Fn(&str) -> VortexResult<(u32, u64)> + Send + Sync + 'static,
         session: &VortexSession,
     ) -> VortexResult<Self> {
-        Self::with_link(manifest, dataset, object, session, Default::default())
+        Self::with_formats(
+            manifest,
+            dataset,
+            object,
+            session,
+            Default::default(),
+            Formats::new([scandal_next_lance::FORMAT])?,
+        )
     }
 
-    pub fn with_link(
+    pub fn with_formats(
         manifest: &Manifest,
         dataset: &str,
         object: impl Fn(&str) -> VortexResult<(u32, u64)> + Send + Sync + 'static,
         session: &VortexSession,
         link: scandal_next::scan::LinkEstimate,
+        formats: Formats,
     ) -> VortexResult<Self> {
         ensure_can_read_manifest(manifest).map_err(|e| vortex_err!("Lance manifest: {e}"))?;
         let fragments = Arc::clone(&manifest.fragments);
@@ -135,15 +144,14 @@ impl Table {
                 ends.push(total);
             }
             Plan::lazy(dtype.clone(), ends.into(), move |i| {
-                let rows = fragments[i].physical_rows.unwrap_or(0) as u64;
                 let plan = fragment(
                     &fragments[i],
-                    rows,
                     None,
                     Arc::clone(&fields),
                     &dtype,
                     &object,
                     &session,
+                    &formats,
                 )?;
                 Ok(Arc::new(plan))
             })?
@@ -156,6 +164,7 @@ impl Table {
                     dtype.clone(),
                     Arc::clone(&object),
                     session.clone(),
+                    formats.clone(),
                 )
                 .map(Arc::new)
             })?
@@ -203,12 +212,26 @@ fn valid_data_path(path: &str) -> bool {
     !path.contains('\\') && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+// Lance manifests declare column positions and use the file suffix for
+// storage. A path without a suffix denotes a native Lance data file.
+fn data_format(formats: &Formats, path: &str) -> VortexResult<Format> {
+    let path = FilePath::new(path);
+    if path.extension().is_none() {
+        formats.named("lance")
+    } else {
+        formats
+            .of(path)
+            .ok_or_else(|| vortex_err!("unregistered Lance data file {}", path.display()))
+    }
+}
+
 fn unopened_fragment(
     frag: &Fragment,
     ids: Arc<[i32]>,
     dtype: DType,
     object: ObjectLookup,
     session: VortexSession,
+    formats: Formats,
 ) -> VortexResult<Plan> {
     let known = frag.physical_rows.filter(|&n| n > 0);
     let mut sources = vec![];
@@ -226,22 +249,19 @@ fn unopened_fragment(
         let path = format!("data/{}", first.path);
         let (tail, source) = object(&path)?;
         sources.push((tail.object, source));
-        Some(columns_from_tail(tail, &session))
+        Some(data_format(&formats, &path)?.open(tail, &session))
     };
     let frag = frag.clone();
     let schema = dtype.clone();
     let refine = Cell::read(probe, move |probed| {
-        let rows = probed
-            .as_ref()
-            .map_or(known.unwrap_or_default() as u64, |p| p.0);
         let plan = fragment(
             &frag,
-            rows,
-            probed.map(|p| Cell::ready(p.as_ref().clone())),
+            probed.map(|p| Arc::clone(p.as_ref())),
             Arc::clone(&ids),
             &schema,
             &object,
             &session,
+            &formats,
         )?;
         Ok(Step::Ready(Arc::new(plan), 0))
     });
@@ -250,17 +270,22 @@ fn unopened_fragment(
 
 fn fragment(
     fragment: &Fragment,
-    rows: u64,
-    mut probe: Option<Cell<Columns>>,
+    mut probe: Option<Arc<Plan>>,
     ids: Arc<[i32]>,
     dtype: &DType,
     object: &ObjectLookup,
     session: &VortexSession,
+    formats: &Formats,
 ) -> VortexResult<Plan> {
+    let rows = probe.as_ref().map_or_else(
+        || fragment.physical_rows.unwrap_or_default() as u64,
+        |p| p.rows(),
+    );
     vortex_ensure!(fragment.overlays.is_empty(), "Lance overlays unsupported");
     vortex_ensure!(rows <= Directory::STRIDE, "too many fragment rows");
     let mut owners = HashMap::new();
     let mut held = vec![];
+    let mut visibility = vec![];
     // The files found here, by the numbers their spans use: a device reads them by name.
     let mut listed = vec![];
     let mut object = |path: String| -> VortexResult<Span> {
@@ -278,9 +303,13 @@ fn fragment(
             "missing Lance column indices"
         );
         let tail = object(format!("data/{}", data.path))?;
+        let format = data_format(formats, &data.path)?;
         let footer = probe
             .take()
-            .unwrap_or_else(|| columns_from_tail(tail, session));
+            .map_or_else(|| format.open(tail, session), Cell::ready);
+        if !format.dense {
+            visibility.push(footer.clone());
+        }
         for (&id, &index) in data.fields.iter().zip(data.column_indices.iter()) {
             if id >= 0 && index != -1 {
                 vortex_ensure!(
@@ -323,10 +352,10 @@ fn fragment(
             let target = ty.clone();
             let refine = Cell::read(footer.clone(), move |columns| {
                 vortex_ensure!(
-                    columns.0 == rows,
+                    columns.rows() == rows,
                     "Lance fragment and file row counts differ"
                 );
-                Ok(Step::Ready((columns.1)(index, &target)?, 0))
+                Ok(Step::Ready(columns.physical_column(index, &target)?, 0))
             });
             Plan::unopened(rows, ty, refine)
         } else {
@@ -344,5 +373,18 @@ fn fragment(
         Some(flags) => Plan::deletes(Arc::new(plan), Arc::new(flags))?,
         None => plan,
     };
-    plan.with_objects(listed)
+    if visibility.is_empty() {
+        return plan.with_objects(listed);
+    }
+    // A file-local tombstone hides the row in all sibling files, including
+    // when the query uses no value from the file carrying the tombstone.
+    let plan = Arc::new(plan);
+    let refine = Cell::read(visibility, move |files| {
+        let mut group = Arc::clone(&plan);
+        for file in files {
+            group = group.with_file_deletes(&file)?;
+        }
+        Ok(Step::Ready(group, 0))
+    });
+    Plan::unopened(rows, dtype.clone(), refine).with_objects(listed)
 }

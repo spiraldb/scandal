@@ -140,12 +140,11 @@ impl Column {
             return Self::table(file, &child(layout, 0)?);
         }
         if layout.is::<Chunked>() && layout.dtype().is_struct() {
-            let (file, chunks) = (Arc::clone(file), Arc::clone(layout));
-            return scandal_next::plan::Plan::lazy(
-                layout.dtype().clone(),
-                Self::ends(layout),
-                move |i| Self::table(&file, &child(&chunks, i)?).map(Arc::new),
-            );
+            // Only table boundaries are needed to prove density. Columns remain lazy.
+            let chunks = (0..layout.as_::<Chunked>().nchildren())
+                .map(|i| Self::table(file, &child(layout, i)?).map(Arc::new))
+                .collect::<VortexResult<_>>()?;
+            return scandal_next::plan::Plan::concat(layout.dtype().clone(), chunks);
         }
         vortex_bail!(
             "expected a Vortex table, got {} ({})",

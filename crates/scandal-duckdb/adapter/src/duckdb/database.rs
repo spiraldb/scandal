@@ -139,6 +139,7 @@ impl DatabaseRef {
             .map(CString::new)
             .transpose()
             .map_err(|_| vortex_err!("Invalid extension for {name}"))?;
+        let next = matches!(scan.source, crate::registration::Source::Next { .. });
         let arguments = scan.arguments;
         let replayable = scan.replayable;
         let registration = Data::from(Box::new(scan));
@@ -150,6 +151,7 @@ impl DatabaseRef {
                     extension.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                     registration.into_ptr(),
                     arguments as cpp::idx_t,
+                    next,
                     replayable,
                 )
             },
