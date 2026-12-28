@@ -15,8 +15,8 @@ use vortex_array::{
 
 #[derive(Default)]
 struct Column {
-    parts: Vec<ArrayRef>,
-    lanes: Vec<(u32, u64)>,
+    parts: Arc<Vec<ArrayRef>>,
+    lanes: Arc<Vec<(u32, u64)>>,
 }
 
 pub(crate) struct Batch {
@@ -95,13 +95,14 @@ impl Batch {
     ) {
         let mut dest = self.columns[col].lock();
         let part = dest.parts.len() as u32;
-        if dest.lanes.is_empty() {
-            dest.lanes.resize(self.positions.len(), (0, 0));
+        let lanes = Arc::make_mut(&mut dest.lanes);
+        if lanes.is_empty() {
+            lanes.resize(self.positions.len(), (0, 0));
         }
         for hit in hits {
-            dest.lanes[hit.ordinal as usize] = (part, offset(hit.lane));
+            lanes[hit.ordinal as usize] = (part, offset(hit.lane));
         }
-        dest.parts.push(value.clone());
+        Arc::make_mut(&mut dest.parts).push(value.clone());
     }
 
     // The last block builds the output. A stalled consumer need only
@@ -130,7 +131,7 @@ impl Batch {
             // The last subscriber owns this column. Borrow the block
             // owners once and leave them intact for a possible retry.
             let column = std::mem::take(&mut *col.lock());
-            let parts = &column.parts;
+            let parts = column.parts.as_ref();
             // Keep the common lane walk exact-sized. Missing ordinals
             // are sparse and the original map must survive a credit retry.
             let live;
@@ -293,5 +294,76 @@ impl Batch {
         });
         (g.notify)();
         Ok(())
+    }
+}
+
+// Resolve an announcement against the already paid blocks before opening
+// children again. Only complete, aligned ranges can share an ordinal map.
+impl Gather {
+    pub(super) fn resident(&self) -> (Vec<(u64, u64)>, Vec<Arc<Vec<ArrayRef>>>) {
+        let Some(&first) = self.columns.first() else {
+            return Default::default();
+        };
+        let held = self.recent.lock();
+        if self.deletes.load(Acquire) {
+            return Default::default();
+        }
+        let mut ranges = held.keys().filter_map(|&(col,start,end)| {
+            (col==first && self.columns.iter().all(|&field| matches!(
+                held.get(&(field,start,end)), Some(((Held::Column(_,rows),_),_)) if rows.len()==end-start
+            ))).then_some((start,end))
+        }).collect::<Vec<_>>();
+        if ranges.is_empty() {
+            return Default::default();
+        }
+        ranges.sort_unstable();
+        let parts = self
+            .columns
+            .iter()
+            .map(|&field| {
+                Arc::new(
+                    ranges
+                        .iter()
+                        .map(|&(start, end)| {
+                            let Held::Column(a, _) = &held[&(field, start, end)].0.0 else {
+                                unreachable!()
+                            };
+                            a.clone()
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        (ranges, parts)
+    }
+}
+
+impl Batch {
+    pub(super) fn route(
+        self: &Arc<Self>,
+        g: &Gather,
+        ranges: &[(u64, u64)],
+        parts: &[Arc<Vec<ArrayRef>>],
+    ) -> bool {
+        if ranges.is_empty() || ranges.len() > u32::MAX as usize {
+            return false;
+        }
+        let mut lanes = Vec::with_capacity(self.positions.len());
+        for &row in self.positions.iter() {
+            let i = ranges.partition_point(|r| r.1 <= row);
+            if i == ranges.len() || row < ranges[i].0 {
+                return false;
+            }
+            lanes.push((i as u32, row - ranges[i].0));
+        }
+        let lanes = Arc::new(lanes);
+        for (col, source) in self.columns.iter().zip(parts) {
+            *col.lock() = Column {
+                parts: source.clone(),
+                lanes: lanes.clone(),
+            };
+        }
+        self.complete(g, self.positions.len() * self.columns.len());
+        true
     }
 }

@@ -78,6 +78,8 @@ impl Block {
             }
             Shape::Unopened(_) => Self::schedule(g, users, &scope, Target::Open(plan), hits),
             Shape::Deletes { child, deleted } => {
+                // A decoded block can include speculative deleted lanes.
+                g.deletes.store(true, Release);
                 let rows = RowSet::from_indices(hits.iter().map(|h| h.lane).collect())?;
                 let flags = deleted.for_selection(&rows);
                 let target = Target::Deletes(

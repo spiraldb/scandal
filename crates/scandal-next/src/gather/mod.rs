@@ -78,6 +78,7 @@ enum Ready {
 
 pub struct Gather {
     recent: Mutex<Recent>,
+    deletes: AtomicBool,
     inputs: SegQueue<Paid>,
     active: AtomicBool,
     head: std::sync::atomic::AtomicPtr<Batch>,
@@ -178,6 +179,7 @@ impl Gather {
                 active: false.into(),
                 head: Default::default(),
                 recent: Default::default(),
+                deletes: false.into(),
                 inputs: Default::default(),
                 scope: Arc::new(scope),
                 ctx: ExecutionCtx::new(config.session),
@@ -405,12 +407,17 @@ impl Gather {
             return Ok(false);
         }
         let users: Arc<[_]> = users.into();
+        let (ranges, parts) = self.resident();
         for (i, user) in users.iter().enumerate() {
             let Some(batch) = user.upgrade() else {
                 continue;
             };
             if batch.positions.is_empty() {
                 batch.publish(self)?;
+                continue;
+            }
+            if batch.route(self, &ranges, &parts) {
+                continue;
             }
             for (j, &row) in batch.positions.iter().enumerate() {
                 if row >= self.plan.rows() {
