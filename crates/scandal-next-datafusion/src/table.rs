@@ -208,12 +208,11 @@ impl NextTable {
         let union =
             columns.is_empty() && inputs.len() > 1 && inputs.iter().any(|(_, meta)| meta.is_some());
         let (places, metadata): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
-        if table.is_none()
-            && places
-                .iter()
-                .any(|p| matches!(p.format(), Ok(crate::Format::DuckDb)))
-        {
-            return datafusion::common::plan_err!("use next_duckdb(path, table)");
+        for place in &places {
+            let format = place.format().map_err(to_df)?;
+            if format.database.is_some() != table.is_some() {
+                return datafusion::common::plan_err!("use next_{}(path, table)", format.name);
+            }
         }
         let files = Files::new(places, store, table).map_err(to_df)?;
         for (i, meta) in metadata.into_iter().enumerate() {

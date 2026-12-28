@@ -49,8 +49,19 @@ pub fn schema() -> DType {
 /// The whole table, ready for `Scan::open`.
 pub fn plan(object: u32, len: u64) -> VortexResult<Plan> {
     vortex_ensure!(len >= TRAILER as u64, "missing trailer");
+    Ok(Plan::unopened(
+        u64::MAX,
+        schema(),
+        open_tail(Span::trailer(object, len)),
+    ))
+}
+
+fn open_tail(tail: Span) -> Cell<Arc<Plan>> {
+    let object = tail.object;
+    let len = tail.offset + u64::from(tail.len);
     let file = File { object, len };
-    let footer = Cell::trailer(object, len, move |(tail, prefix)| {
+    Cell::read((tail, None::<Span>), move |(tail, prefix)| {
+        vortex_ensure!(tail.len() >= TRAILER, "missing trailer");
         let end = tail.len() - TRAILER;
         let size = footer_len(&tail[end..])?;
         let offset = (len - TRAILER as u64)
@@ -70,8 +81,7 @@ pub fn plan(object: u32, len: u64) -> VortexResult<Plan> {
         let table =
             table(file, &groups)?.holding_bytes(object, len - tail.len() as u64, tail.clone());
         Ok(Step::Ready(Arc::new(table), usize::try_from(size)?))
-    });
-    Ok(Plan::unopened(u64::MAX, schema(), footer))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -282,3 +292,7 @@ fn strings(b: &[u8]) -> VortexResult<Vec<String>> {
     }
     Ok(out)
 }
+
+use scandal_next::format::{Format, register};
+
+register! { Format::new("tablet", &["tablet"], |tail, _, _| open_tail(tail)) }

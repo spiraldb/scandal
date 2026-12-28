@@ -20,7 +20,7 @@ pub(crate) type Input = (Location, Option<ObjectMeta>);
 pub(crate) async fn expand(
     state: &dyn Session,
     patterns: impl IntoIterator<Item = impl AsRef<str>>,
-    format: Option<Format>,
+    format: Option<&'static Format>,
 ) -> Result<Vec<Input>> {
     let mut inputs = Vec::new();
     for pattern in patterns {
@@ -37,7 +37,9 @@ pub(crate) async fn expand(
         let mut files = Vec::new();
         if !url.is_collection()
             && url.get_glob().is_none()
-            && Format::of(Path::new(url.prefix().as_ref())).is_some()
+            && Format::of(Path::new(url.prefix().as_ref()))
+                .map_err(to_df)?
+                .is_some()
         {
             files.push((Location::parse(state, pattern)?, None));
         } else {
@@ -67,10 +69,13 @@ pub(crate) async fn expand(
                         continue;
                     }
                 }
-                let Some(kind) = Format::of(Path::new(meta.location.as_ref())) else {
+                let Some(kind) = Format::of(Path::new(meta.location.as_ref())).map_err(to_df)?
+                else {
                     continue;
                 };
-                if format.map_or(kind != Format::DuckDb, |expected| expected == kind) {
+                if format.map_or(kind.database.is_none(), |expected| {
+                    expected.name == kind.name
+                }) {
                     entries.push(meta);
                 }
             }
@@ -89,15 +94,17 @@ pub(crate) async fn expand(
         }
         for (place, meta) in files {
             let kind = place.format().map_err(to_df)?;
-            if format.is_some_and(|f| f != kind) || (format.is_none() && kind == Format::DuckDb) {
+            if format.is_some_and(|f| f.name != kind.name)
+                || (format.is_none() && kind.database.is_some())
+            {
                 return plan_err!("unexpected format for {pattern}");
             }
-            if kind == Format::DuckDb {
+            if let Some(sidecars) = kind.database {
                 let name = match &place {
                     Location::Path(path) => path.to_string_lossy().into_owned(),
                     Location::Object(_, url) => url.prefix().to_string(),
                 };
-                for wal in scandal_next_duckdb::wal_paths(&name) {
+                for wal in sidecars(&name) {
                     let size = match &place {
                         Location::Path(_) => match std::fs::metadata(&wal) {
                             Ok(m) => m.len(),
@@ -110,7 +117,7 @@ pub(crate) async fn expand(
                             Err(e) => return Err(e.into()),
                         },
                     };
-                    scandal_next_duckdb::ensure_checkpointed(&wal, size).map_err(to_df)?;
+                    kind.check_sidecar(&wal, size).map_err(to_df)?;
                 }
             }
             inputs.push((place, meta));
@@ -121,7 +128,7 @@ pub(crate) async fn expand(
 
 #[derive(Debug)]
 enum Function {
-    Files(&'static str, Format),
+    Files(String, &'static Format),
     Lance,
 }
 
@@ -146,8 +153,8 @@ impl TableFunctionImpl for Function {
                     let path = string_literal("next_lance", path)?;
                     NextTable::lance(args.session(), &path, version).await
                 }
-                Self::Files(name, kind) => {
-                    let expected = if kind == Format::DuckDb { 2 } else { 1 };
+                Self::Files(ref name, kind) => {
+                    let expected = 1 + usize::from(kind.database.is_some());
                     if args.exprs().len() != expected {
                         return plan_err!("{name} expects {expected} arguments");
                     }
@@ -172,11 +179,8 @@ impl TableFunctionImpl for Function {
 pub fn register_table_functions(ctx: &SessionContext) {
     ctx.register_udtf("next_iceberg", Arc::new(crate::iceberg::Iceberg));
     ctx.register_udtf("next_lance", Arc::new(Function::Lance));
-    for (name, kind) in [
-        ("next_parquet", Format::Parquet),
-        ("next_vortex", Format::Vortex),
-        ("next_duckdb", Format::DuckDb),
-    ] {
-        ctx.register_udtf(name, Arc::new(Function::Files(name, kind)));
+    for format in Format::all() {
+        let name = format.function();
+        ctx.register_udtf(&name, Arc::new(Function::Files(name.clone(), format)));
     }
 }

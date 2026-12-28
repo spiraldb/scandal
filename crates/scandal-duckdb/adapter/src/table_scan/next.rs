@@ -28,7 +28,7 @@ use vortex::array::arrays::{PrimitiveArray, StructArray};
 use vortex::array::memory::MemorySessionExt;
 use vortex::array::scalar::Scalar;
 use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
-use vortex::buffer::{Alignment, BufferAllocatorRef, ByteBuffer};
+use vortex::buffer::{BufferAllocatorRef, ByteBuffer};
 use vortex::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex::error::{VortexResult, vortex_bail, vortex_err};
 use vortex::session::VortexSession;
@@ -42,10 +42,10 @@ use crate::native_io::{
     ClientContextPtr, FsFile, IoWait, Latch, NATIVE_IO_STATS, Polled, SharedLocalFsFile, Snapshot,
     Waiting, WorkerWaitState,
 };
-use crate::registration::NextOpen;
 use crate::scan_request::FileRows;
 use crate::table_function::{ColumnAggregate, accepts_parallel, bind_output, write_aggregates};
 use crate::{BindInput, DuckDbAllocator, cpp};
+use scandal_next_formats::Format;
 
 pub(super) struct Bound {
     iceberg: Option<Arc<Table>>,
@@ -82,14 +82,14 @@ impl Bound {
 
     pub fn bind(
         extension: &str,
-        open: &Arc<NextOpen>,
+        format: Option<&'static Format>,
         cache: Option<&OnceLock<Arc<Store>>>,
         result: &BindResultRef,
         input: BindInput<'_>,
         context: cpp::duckdb_client_context,
         allow_statistics: bool,
     ) -> VortexResult<Self> {
-        let iceberg = extension == "iceberg";
+        let iceberg = format.is_none() && extension == "iceberg";
         let session = input.session.clone();
         let current = super::files::Query::current(context);
 
@@ -103,13 +103,13 @@ impl Bound {
                         if iceberg { &[] } else { input.args },
                     )
                 }),
-                open: Arc::clone(open),
+                format,
                 session: session.clone(),
                 args: input.args.to_vec(),
                 remote: input.remote,
             })
         };
-        let manifest = if extension == "lance" {
+        let manifest = if format.is_none() && extension == "lance" {
             let version = input
                 .args
                 .first()
@@ -337,7 +337,7 @@ impl Bound {
                         p.as_bytes().to_vec()
                     }),
                     footers: vec![],
-                    open: Arc::clone(&files.open),
+                    format: files.format,
                     session: self.files.session.clone(),
                     args: vec![],
                     remote: files.remote,
@@ -534,7 +534,7 @@ struct Files {
     connection: Option<u64>,
     list: scandal_next::files::Files<String, Snapshot>,
     footers: Vec<OnceLock<Cell<Arc<Plan>>>>,
-    open: Arc<NextOpen>,
+    format: Option<&'static Format>,
     session: VortexSession,
     args: Vec<String>,
     remote: bool,
@@ -562,12 +562,14 @@ impl Files {
                 .unwrap_or_default(),
         );
         let path = &self.list.locations[i];
-        let input = BindInput {
-            paths: std::slice::from_ref(path),
-            args: &self.args,
-            session: &self.session,
-            remote: self.remote,
-        };
+        let format = self
+            .format
+            .ok_or_else(|| vortex_err!("snapshot has no file reader"))?;
+        if let Some(sidecars) = format.database {
+            for sidecar in sidecars(path) {
+                format.check_sidecar(&sidecar, context.sidecar_size(&sidecar)?)?;
+            }
+        }
         let tail = if self.remote {
             Span::first(
                 index,
@@ -578,7 +580,11 @@ impl Files {
         } else {
             Span::trailer(index, len)
         };
-        (self.open)(input, tail, &|sidecar| context.sidecar_size(sidecar))
+        Ok((format.open)(
+            tail,
+            &self.session,
+            self.args.first().map_or("", String::as_str),
+        ))
     }
 
     fn check(&self, index: usize, context: &ClientContextPtr) -> VortexResult<()> {
@@ -722,7 +728,7 @@ impl File {
         let request = ByteRead::Range {
             byte_offset: span.offset,
             len_bytes: span.len,
-            alignment: Alignment::new(64),
+            alignment: Format::alignment(),
         };
         file.range(&self.files.session, &self.allocator, request)
             .map(|r| r.bytes.unwrap_host())

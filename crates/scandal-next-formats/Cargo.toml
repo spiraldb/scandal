@@ -1,0 +1,17 @@
+[package]
+name = "scandal-next-formats"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+scandal-next = { path = "../scandal-next" }
+scandal-next-arrow = { path = "../scandal-next-arrow" }
+scandal-next-duckdb = { path = "../scandal-next-duckdb" }
+scandal-next-lance = { path = "../scandal-next-lance" }
+scandal-next-parquet = { path = "../scandal-next-parquet" }
+scandal-next-vortex = { path = "../scandal-next-vortex" }
+
+[lints]
+workspace = true

@@ -25,39 +25,7 @@ use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format {
-    Parquet,
-    Vortex,
-    DuckDb,
-}
-
-impl Format {
-    pub fn of(path: &Path) -> Option<Self> {
-        match path.extension()?.to_str()? {
-            "parquet" => Some(Self::Parquet),
-            "duckdb" => Some(Self::DuckDb),
-            "vortex" => Some(Self::Vortex),
-            _ => None,
-        }
-    }
-
-    fn open(self, tail: Span, session: &VortexSession, table: &str) -> Cell<Arc<Plan>> {
-        match self {
-            Self::DuckDb => scandal_next_duckdb::open(tail.object, table, session),
-            Self::Parquet => scandal_next_parquet::open_tail(tail, session),
-            Self::Vortex => scandal_next_vortex::open_tail(tail, session),
-        }
-    }
-
-    /// Vortex copies buffers that are not aligned, and a read of the engine does not say what it needs.
-    fn alignment(self) -> Alignment {
-        match self {
-            Self::Parquet | Self::DuckDb => Alignment::none(),
-            Self::Vortex => scandal_next_vortex::ALIGNMENT,
-        }
-    }
-}
+use crate::Format;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Version {
@@ -133,13 +101,12 @@ impl Location {
         ))
     }
 
-    pub(crate) fn format(&self) -> VortexResult<Format> {
+    pub(crate) fn format(&self) -> VortexResult<&'static Format> {
         let path = match self {
             Self::Path(path) => path.as_path(),
             Self::Object(_, url) => Path::new(url.prefix().as_ref()),
         };
-        Format::of(path)
-            .ok_or_else(|| vortex_err!("{} is neither .parquet nor .vortex", path.display()))
+        Format::of(path)?.ok_or_else(|| vortex_err!("no registered format for {}", path.display()))
     }
 }
 
@@ -183,9 +150,7 @@ impl FileOps for Local {
         let file = File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
         let version = Version::local(file.metadata()?)?;
         let handle = Self {
-            alignment: location
-                .format()
-                .map_or(Alignment::none(), Format::alignment),
+            alignment: Format::alignment(),
             // Only ext4 and XFS can use this inline metadata check.
             #[cfg(target_os = "linux")]
             eligible: rustix::fs::fstatfs(&file)
@@ -378,7 +343,7 @@ impl Files {
                 Span::first(object, version.len(), self.len(), self.2.estimate())
             }
         });
-        Some(self.0.locations[i].format().ok()?.open(
+        Some((self.0.locations[i].format().ok()?.open)(
             tail,
             session,
             self.3.as_deref().unwrap_or_default(),
@@ -450,9 +415,7 @@ impl Files {
         let Location::Object(store, url) = location else {
             return self.read_local(span, &mut LocalReader::default());
         };
-        let alignment = location
-            .format()
-            .map_or(Alignment::none(), Format::alignment);
+        let alignment = Format::alignment();
         // When the plan already knows the range, the response itself
         // pins the version. Only a discovery request needs a HEAD.
         if span.len == 0 {
@@ -536,7 +499,7 @@ impl Files {
             Ok((
                 span,
                 if suffix {
-                    bytes.aligned(location.format()?.alignment())
+                    bytes.aligned(location.format()?.alignment)
                 } else {
                     bytes
                 },
@@ -920,7 +883,7 @@ async fn a_short_inline_read_resumes_on_the_same_descriptor() {
     assert!(files.try_local(span, &mut reader, false).unwrap().is_none());
     assert!(reader.lend().is_none());
     files.read_local(span, &mut reader).unwrap();
-    let mut buf = ByteBufferMut::zeroed_aligned(2, Format::Parquet.alignment());
+    let mut buf = ByteBufferMut::zeroed_aligned(2, Alignment::none());
     // Distinguish a resumed prefix from a repeated read.
     buf.as_mut_slice()[..2].copy_from_slice(b"AB");
     let (mut local, _) = Local::open(&(), &files.0.locations[0]).unwrap();

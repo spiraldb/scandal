@@ -13,6 +13,7 @@ use vortex::session::VortexSession;
 use crate::ObjectReader;
 use crate::table_scan::LastFooter;
 use scandal_next::values::Store;
+use scandal_next_formats::Format;
 use std::sync::OnceLock;
 
 /// One DuckDB bind. Arguments exclude the leading file path or path list.
@@ -96,18 +97,10 @@ impl PlanBinding {
 
 type Factory<T> = Box<dyn Fn(BindInput<'_>) -> VortexResult<T> + Send + Sync>;
 
-pub(crate) type NextOpen = dyn Fn(
-        BindInput<'_>,
-        scandal_next::plan::Span,
-        &dyn Fn(&str) -> VortexResult<u64>,
-    ) -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>>
-    + Send
-    + Sync;
-
 pub(crate) enum Source {
     Next {
         extension: String,
-        open: Arc<NextOpen>,
+        format: Option<&'static Format>,
         plans: Option<OnceLock<Arc<Store>>>,
     },
     Files {
@@ -153,25 +146,12 @@ impl TableScan {
         Self::new(arguments, Source::Plan(Box::new(bind)))
     }
 
-    /// Called once per file with its path, object index, length and a sidecar
-    /// size lookup through DuckDB (zero for a missing file).
-    pub fn next(
-        extension: &str,
-        arguments: usize,
-        open: impl Fn(
-            BindInput<'_>,
-            scandal_next::plan::Span,
-            &dyn Fn(&str) -> VortexResult<u64>,
-        ) -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
+    fn next(extension: &str, format: Option<&'static Format>) -> Self {
         Self::new(
-            arguments,
+            usize::from(format.is_some_and(|f| f.database.is_some())),
             Source::Next {
                 extension: extension.into(),
-                open: Arc::new(open),
+                format,
                 plans: None,
             },
         )
@@ -243,5 +223,25 @@ impl TableScan {
             Source::Next { extension, .. } | Source::Files { extension, .. } => Some(extension),
             Source::Plan(_) => None,
         }
+    }
+}
+
+impl crate::DatabaseRef {
+    /// Install the snapshot readers and every file reader linked into this host.
+    pub fn register_next_formats(&self, session: VortexSession) -> VortexResult<()> {
+        let snapshot = |kind| TableScan::next(kind, None).with_session(session.clone());
+        self.register_table_scan("next_iceberg", snapshot("iceberg"))?;
+        self.register_table_scan("next_lance", snapshot("lance").with_file_replay())?;
+        for format in Format::all() {
+            let extension = format.extensions.first().copied().unwrap_or_default();
+            let mut scan = TableScan::next(extension, Some(format))
+                .with_session(session.clone())
+                .with_file_replay();
+            if format.database.is_none() {
+                scan = scan.with_remote_footer_reuse();
+            }
+            self.register_table_scan(&format.function(), scan)?;
+        }
+        Ok(())
     }
 }

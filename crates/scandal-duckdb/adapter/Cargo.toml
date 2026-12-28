@@ -30,6 +30,7 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
+scandal-next-formats = { path = "../../scandal-next-formats" }
 allocator-api2 = "0.2.21"
 arc-swap = "1.9"
 bitvec = "1.0.1"

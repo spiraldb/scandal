@@ -39,7 +39,8 @@ pub use take::{Take, TakeBatch};
 mod tests;
 #[doc(hidden)]
 pub use exec::NextExec;
-pub use files::{Files, Format};
+pub use files::Files;
+pub use scandal_next_formats::Format;
 pub use table::NextTable;
 
 fn to_df(error: vortex_error::VortexError) -> datafusion::common::DataFusionError {

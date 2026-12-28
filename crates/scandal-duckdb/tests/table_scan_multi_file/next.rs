@@ -917,3 +917,37 @@ fn lance_snapshot_empty_survives_pruning() -> VortexResult<()> {
     assert!(rows(&conn, &sql)?.is_empty());
     Ok(())
 }
+
+#[path = "../../../scandal-next-tablet/tests/fixture/mod.rs"]
+mod tablet;
+
+#[test]
+fn linked_tablet_reader() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for id in [1, 4] {
+        let rows = (id..id + 3)
+            .map(|id| tablet::Row {
+                id,
+                city: None,
+                price: 1.,
+                tags: vec![],
+            })
+            .collect();
+        let path = dir.path().join(format!("p={id}"));
+        std::fs::create_dir(&path)?;
+        std::fs::write(path.join("data.tablet"), tablet::write(&[rows], &[None]))?;
+    }
+    let sql = format!(
+        "select id from next_tablet('{}/*/*.tablet', hive_partitioning=true) where p=4 and id > 4 order by id",
+        dir.path().display()
+    );
+    check_rows(
+        &[vec![BigInt(5)], vec![BigInt(6)]],
+        &rows(&conn, &sql)?,
+        &sql,
+    );
+    Ok(())
+}

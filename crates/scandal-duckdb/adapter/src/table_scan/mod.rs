@@ -138,13 +138,13 @@ pub(crate) fn table_scan_bind(
     };
     let (source, dtype, rows, is_remote) = match &registration.source {
         Source::Next {
-            open,
+            format,
             plans,
             extension,
         } => {
             let mut file = next::Bound::bind(
                 extension,
-                open,
+                *format,
                 plans.as_ref(),
                 result,
                 input,

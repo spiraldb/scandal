@@ -6597,6 +6597,7 @@ dependencies = [
  "bytes",
  "crossbeam-queue",
  "futures",
+ "inventory",
  "loom",
  "once_cell",
  "parking_lot 0.12.5",
@@ -6708,11 +6709,10 @@ dependencies = [
  "scandal",
  "scandal-datafusion",
  "scandal-next",
- "scandal-next-duckdb",
+ "scandal-next-formats",
  "scandal-next-iceberg",
  "scandal-next-lance-table",
- "scandal-next-parquet",
- "scandal-next-vortex",
+ "scandal-next-tablet",
  "scandal-tokio",
  "tempfile",
  "tokio",
@@ -6751,6 +6751,18 @@ dependencies = [
  "vortex-expr",
  "vortex-session",
  "zstd 0.14.5",
+]
+
+[[package]]
+name = "scandal-next-formats"
+version = "0.1.0"
+dependencies = [
+ "scandal-next",
+ "scandal-next-arrow",
+ "scandal-next-duckdb",
+ "scandal-next-lance",
+ "scandal-next-parquet",
+ "scandal-next-vortex",
 ]
 
 [[package]]

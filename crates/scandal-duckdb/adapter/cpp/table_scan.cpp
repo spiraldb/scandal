@@ -45,6 +45,10 @@ struct TableScanInfo final : TableFunctionInfo {
           extension(extension_p ? extension_p : ""), registration(std::move(registration_p)) {
     }
 
+    bool HasPositions() const {
+        return lists_files && StringUtil::StartsWith(name, "next_") && name != "next_lance";
+    }
+
     string name;
     bool lists_files;
     string extension;
@@ -291,7 +295,7 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
         for (const auto &file : list->GetAllFiles()) {
             files.push_back(file.path);
         }
-        if ((info.name == "next_parquet" || info.name == "next_vortex") && !files.empty()) {
+        if (info.HasPositions() && info.name != "next_duckdb" && !files.empty()) {
             options.AutoDetectHivePartitioning(*list, context);
             if (options.filename) {
                 constants.emplace_back(options.filename_column);
@@ -865,8 +869,7 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
         arguments.emplace_back(LogicalType::VARCHAR);
     }
     TableFunction fn(Identifier(info->name), std::move(arguments), TableScanFunction, TableScanBind);
-    if (info->name == "next_duckdb" || info->name == "next_iceberg" ||
-        info->name == "next_parquet" || info->name == "next_vortex") {
+    if (info->HasPositions()) {
         PositionOptions(fn, info);
     } else if (info->name == "next_lance") {
         fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
@@ -946,8 +949,7 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
         auto transaction = CatalogTransaction::GetSystemTransaction(db);
         CreateTableFunctionInfo create(std::move(functions));
         catalog.CreateFunction(transaction, create);
-        if (info->name == "next_parquet" || info->name == "next_vortex" ||
-            info->name == "next_iceberg" || info->name == "next_duckdb") {
+        if (info->HasPositions()) {
             vector<LogicalType> args {info->name == "next_iceberg" ? LogicalType::VARCHAR : LogicalType::ANY};
             args.insert(args.end(), extra_args, LogicalType::VARCHAR);
             Identifier rev_name("next_revision_" + info->name.substr(5));

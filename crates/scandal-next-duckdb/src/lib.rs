@@ -14,3 +14,7 @@ mod zstd;
 
 pub use scandal_duckdb_format::{ensure_checkpointed, wal_paths};
 pub use table::open;
+
+use scandal_next::format::{Format, register};
+
+register! { Format { database: Some(|path| wal_paths(path).into()), ..Format::new("duckdb", &["duckdb"], |tail, session, table| open(tail.object, table, session)) } }
