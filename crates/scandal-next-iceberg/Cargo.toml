@@ -20,6 +20,7 @@ vortex-error.workspace = true
 vortex-session.workspace = true
 
 [dev-dependencies]
+scandal-next-tablet = { path = "../scandal-next-tablet" }
 scandal-next-vortex = { path = "../scandal-next-vortex" }
 vortex-file.workspace = true
 vortex-layout.workspace = true

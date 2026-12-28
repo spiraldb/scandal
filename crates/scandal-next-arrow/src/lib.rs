@@ -23,9 +23,12 @@ use codec::Column;
 use layout::{Batch, Dictionaries, Layout, Position};
 
 register! {
-    Format::new("arrow", &["arrow", "ipc", "feather"], |tail, session, _| {
-        footer(tail.object, tail.offset + u64::from(tail.len), session.clone())
-    })
+    Format {
+        dense: true,
+        ..Format::new("arrow", &["arrow", "ipc", "feather"], |tail, session, _| {
+            footer(tail.object, tail.offset + u64::from(tail.len), session.clone())
+        })
+    }
 }
 
 pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell<Arc<Plan>>> {

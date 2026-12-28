@@ -272,3 +272,60 @@ fn current_names_require_an_unambiguous_history() -> VortexResult<()> {
     assert_eq!(result.rows.iter().map(|r| r.0).collect::<Vec<_>>(), [7, 9]);
     Ok(())
 }
+
+#[path = "../../../scandal-next-tablet/tests/fixture/mod.rs"]
+mod tablet;
+
+#[test]
+fn embedded_and_table_deletes_share_physical_positions() -> VortexResult<()> {
+    let session = session();
+    let mut table = Table::default();
+    let values = [1, 2, 3, 4];
+    table.data(&values.map(|id| (id, None, 13, 2)), 4, false, true, false);
+    let rows = values.map(|id| tablet::Row {
+        id,
+        city: None,
+        price: 0.,
+        tags: vec![],
+    });
+    let bytes = tablet::write(&[rows.into()], &[Some(vec![false, true, false, false])]);
+    table.data[0]["data_file"]["file_format"] = json!("tablet");
+    table.data[0]["data_file"]["file_size_in_bytes"] = json!(bytes.len());
+    table.objects[0] = bytes;
+    let mut meta: serde_json::Value = serde_json::from_slice(super::common::TABLE).unwrap();
+    meta["properties"]["schema.name-mapping.default"] = json!(
+        json!([
+            {"field-id":1, "names":["id"]}, {"names":["city","price","tags"]}
+        ])
+        .to_string()
+    );
+    for expected in [vec![1, 3, 4], vec![1, 4]] {
+        let plan = table.with_metadata(&session, 10, meta.clone())?;
+        let result = run_plan(
+            &table,
+            plan.clone(),
+            session.clone(),
+            None,
+            true,
+            false,
+            None,
+        )?;
+        assert_eq!(
+            result.rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            expected
+        );
+        let (states, _) = image::reduce(
+            plan,
+            &session,
+            &table.objects,
+            object,
+            vec![AggRequest::row_count()],
+            None,
+        );
+        assert_eq!(states, vec![(expected.len() as u64).into()]);
+        if table.deletes.is_empty() {
+            table.vector(0, 2, &[1, 2]);
+        }
+    }
+    Ok(())
+}

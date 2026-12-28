@@ -19,7 +19,9 @@ of the suffix is the file length. Use cells to express prerequisites and
 return a plan with the physical schema and row count. Scandal decides which
 optional work to do, read sizes and concurrency. A reader needing aligned
 buffers sets `alignment` with struct update syntax. A database reader sets
-`database` to supply sidecar paths and check their lengths.
+`database` to supply sidecar paths and check their lengths. Set
+`dense: true` only when the file has no holes or internal deletes. This
+lets a table prove row counts from its own manifest and delete counts.
 
 When the file carries field identities or uses nonordinal column addresses,
 attach one `FileField { id, column }` per root with `Plan::with_file_fields`.

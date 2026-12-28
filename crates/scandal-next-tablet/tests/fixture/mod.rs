@@ -117,18 +117,12 @@ pub fn write(groups: &[Vec<Row>], deletes: &[Option<Vec<bool>>]) -> Vec<u8> {
             None => (out.len() as u64, 0),
         };
         put64(&mut footer, rows.len() as u64);
-        {
-            let (a, b) = id_r;
-            put64(&mut footer, a);
-            put64(&mut footer, b);
-        }
+        put64(&mut footer, id_r.0);
+        put64(&mut footer, id_r.1);
         put64(&mut footer, rows.iter().map(|r| r.id).min().unwrap() as u64);
         put64(&mut footer, rows.iter().map(|r| r.id).max().unwrap() as u64);
-        {
-            let (a, b) = dict_r;
-            put64(&mut footer, a);
-            put64(&mut footer, b);
-        }
+        put64(&mut footer, dict_r.0);
+        put64(&mut footer, dict_r.1);
         put64(&mut footer, dict.len() as u64);
         for (a, b) in [codes_r, cix_r, present_r, price_r, pix_r, off_r, el_r] {
             put64(&mut footer, a);

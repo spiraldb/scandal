@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! The distribution does not depend on the tablet reader.
 #[path = "../../scandal-next-tablet/tests/fixture/mod.rs"]
 mod fixture;

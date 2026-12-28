@@ -26,4 +26,9 @@ pub use footer::{open, open_projected, open_tail, open_tail_with, open_with};
 
 use scandal_next::format::{Format, register};
 
-register! { Format::new("parquet", &["parquet"], |tail, session, _| open_tail(tail, session)) }
+register! {
+    Format {
+        dense: true,
+        ..Format::new("parquet", &["parquet"], |tail, session, _| open_tail(tail, session))
+    }
+}

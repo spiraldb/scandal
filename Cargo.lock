@@ -6781,6 +6781,7 @@ dependencies = [
  "scandal-iceberg",
  "scandal-next",
  "scandal-next-parquet",
+ "scandal-next-tablet",
  "scandal-next-vortex",
  "serde_json",
  "vortex-array",

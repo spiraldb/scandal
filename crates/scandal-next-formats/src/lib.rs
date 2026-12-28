@@ -6,13 +6,13 @@ use scandal_next_lance as _;
 use scandal_next_parquet as _;
 use scandal_next_vortex as _;
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use vortex_error::{VortexResult, vortex_ensure};
 
 /// Reserve snapshot functions and their position helpers before registering
 /// anything. A duplicate must not silently replace a SQL function.
 pub fn functions() -> VortexResult<Vec<(String, &'static Format)>> {
-    let mut names = HashSet::new();
+    let mut names = BTreeSet::new();
     Format::all()
         .map(|format| {
             let name = format.name.to_ascii_lowercase();

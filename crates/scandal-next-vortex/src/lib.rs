@@ -18,6 +18,7 @@ use scandal_next::format::{Format, register};
 
 register! {
     Format {
+        dense: true,
         alignment: ALIGNMENT,
         ..Format::new("vortex", &["vortex"], |tail, session, _| open_tail(tail, session))
     }

@@ -1,8 +1,8 @@
 //! Bind a table field to a physical file column without reading it.
 use std::sync::Arc;
 
+use rustc_hash::FxHashSet;
 use scandal::plan::SchemaEvolution;
-use std::collections::HashSet;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -18,7 +18,7 @@ impl Plan {
                 .is_some_and(|f| f.nfields() == fields.len()),
             "file field count mismatch"
         );
-        let mut columns = HashSet::new();
+        let mut columns = FxHashSet::default();
         for index in fields.iter().filter_map(|f| f.column) {
             vortex_ensure!(columns.insert(index), "duplicate physical column {index}");
         }

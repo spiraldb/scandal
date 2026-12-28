@@ -27,7 +27,12 @@ use vortex_error::{VortexError, vortex_err};
 pub use file::{open, open_tail};
 use scandal_next::format::{Format, register};
 
-register! { Format::new("lance", &["lance"], |tail, session, _| open_tail(tail, session)) }
+register! {
+    Format {
+        dense: true,
+        ..Format::new("lance", &["lance"], |tail, session, _| open_tail(tail, session))
+    }
+}
 
 fn external(error: impl std::fmt::Display) -> VortexError {
     vortex_err!("Lance: {error}")

@@ -104,7 +104,7 @@ fn plan_at(
                 || data.null_counts.contains_key(&id)
                 || data.nan_counts.contains_key(&id);
         }
-        let deletes = deletes::for_file(data, positions, &object, session)?;
+        let deletes = deletes::for_file(data, format.dense, positions, &object, session)?;
         files.push((
             object(&data.path)?,
             data.file_size,

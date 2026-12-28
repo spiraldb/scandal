@@ -21,6 +21,8 @@ pub struct Format {
     pub extensions: &'static [&'static str],
     pub alignment: Alignment,
     pub open: Open,
+    /// Every physical position names a visible row before any table deletes.
+    pub dense: bool,
     /// Database files need a table name and may require absent or empty sidecars.
     pub database: Option<Sidecars>,
 }
@@ -34,6 +36,7 @@ impl Format {
             extensions,
             alignment: Alignment::none(),
             open,
+            dense: false,
             database: None,
         }
     }
