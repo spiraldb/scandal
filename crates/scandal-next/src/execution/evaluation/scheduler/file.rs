@@ -301,7 +301,12 @@ impl Scheduler {
             .into_iter()
             .map(|(range, i, kind, cell)| {
                 let mut spans = vec![];
-                crate::decode::needs(&[crate::plan::Need::Value(cell.clone())], &scope, &mut spans, &mut vec![]);
+                crate::decode::needs(
+                    &[crate::plan::Need::Value(cell.clone())],
+                    &scope,
+                    &mut spans,
+                    &mut vec![],
+                );
                 let inputs = scope.keyed(spans).0;
                 Table {
                     left: AtomicUsize::new(
@@ -441,7 +446,7 @@ impl File {
         }
     }
 
-    fn page_input(&self, col: usize, j: usize) -> VortexResult<Inputs> {
+    fn page_input(&self, col: usize, j: usize, selected: Option<&RowSet>) -> VortexResult<Inputs> {
         let column = &self.cols[col];
         let page = &column.2[j];
         // One outer slot can stand for a whole chunk in a file of many groups.
@@ -449,7 +454,12 @@ impl File {
             Shape::Concat { .. } => (page.rows.start, column.1.get(j)?),
             _ => (0, column.1.clone()),
         };
-        let rows = RowSet::from_range(page.rows.start - base..page.rows.end - base);
+        let mut rows = RowSet::from_range(page.rows.start - base..page.rows.end - base);
+        if let Some(selected) = selected {
+            rows = selected
+                .intersect(&RowSet::from_range(page.rows.clone()))
+                .shifted_back(base);
+        }
         Inputs::new(node, base, &rows, &self.scope)
     }
     fn install(&self, d: &Scheduler, i: usize) -> VortexResult<usize> {
@@ -457,6 +467,9 @@ impl File {
         let cols = &self.cols;
         let mut charge = 0;
         for (col, column) in cols.iter().enumerate() {
+            if d.program.winner_only(col) {
+                continue;
+            }
             let [read, made] = d.grown[col].each_ref().map(|n| n.load(Relaxed) as usize);
             for j in covering(column, span) {
                 let page = &column.2[j];
@@ -465,7 +478,7 @@ impl File {
                 }
                 let mut input = self.inputs[col][j].lock();
                 if input.is_none() {
-                    *input = Some(self.page_input(col, j)?);
+                    *input = Some(self.page_input(col, j, None)?);
                 }
                 let new_bytes = input.as_ref().unwrap().new_bytes;
                 charge +=
@@ -764,7 +777,7 @@ impl File {
                                     .next()
                                     .is_some_and(|k| self.strips[k].1.get().is_none())
                             {
-                                *slot = Some(self.page_input(col, near)?);
+                                *slot = Some(self.page_input(col, near, None)?);
                             }
                             if let Some(other) = slot.as_mut() {
                                 other.held.extend(edge_cells.iter().cloned());

@@ -210,10 +210,15 @@ fn a_supplied_suffix_pays_memory_but_only_the_original_trip() -> VortexResult<()
     let bank = Memory::new(1);
     let link = Arc::new(Link::new(Estimate::OBJECT_STORE));
     link.land(2, 1, 30_000_001);
-    let mut load = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), || {})
-        .with_link(None, link.clone(), || panic!("unexpected trip"), Default::default());
+    let mut load = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), || {}).with_link(
+        None,
+        link.clone(),
+        || panic!("unexpected trip"),
+        Default::default(),
+    );
     load.supply(suffix, vec![3, 4].into(), futures::future::pending)
-        .now_or_never().unwrap();
+        .now_or_never()
+        .unwrap();
     let view = load.run(|_| unreachable!(), || unreachable!())?;
     assert_eq!(view.as_slice(), &[3, 4]);
     assert_eq!(link.mean_ns(), 30_000_000);
@@ -360,8 +365,12 @@ fn pinned_load_issues_the_revision_it_uses_for_reuse() -> VortexResult<()> {
     let files = crate::files::Files::<_, ()>::new(vec![1], |_| vec![1]);
     files.publish(0, vec![7]);
     let root = Cell::read(part(0, 0, 1), |_| Ok(Step::Ready((), 0)));
-    let mut load = Load::new(&root, &new_scan_session(), &[])
-        .with_store(None, Estimate::LOCAL_DISK, || 0, files.pinned.clone());
+    let mut load = Load::new(&root, &new_scan_session(), &[]).with_store(
+        None,
+        Estimate::LOCAL_DISK,
+        || 0,
+        files.pinned.clone(),
+    );
     assert!(load.step()?.is_none());
     let read = load.next_read().unwrap();
     assert_eq!(read.object().unwrap().revision, [7]);

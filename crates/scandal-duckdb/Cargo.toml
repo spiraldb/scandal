@@ -173,6 +173,11 @@ incremental = false
 [profile.ci.package."*"]
 debug = false
 
+[profile.fuzz]
+inherits = "release"
+debug-assertions = true
+lto = false
+
 [profile.samply]
 inherits = "release"
 codegen-units = 16

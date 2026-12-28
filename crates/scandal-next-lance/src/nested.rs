@@ -227,7 +227,7 @@ mod tests {
         };
         let cell = constant::nested(&data, &page, &layout)?;
         let parts = load(&cell, &data.session, |_| {
-            Ok(vortex_buffer::ByteBuffer::copy_from(&[
+            Ok(vortex_buffer::ByteBuffer::copy_from([
                 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
             ]))
         })?;

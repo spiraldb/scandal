@@ -314,7 +314,9 @@ impl<W> Scope<W> {
         } else {
             let value = self.store.as_ref()?.get(&self.key(cell)?)?;
             let slot = found.unwrap_or_else(|| self.intern(cell.clone()));
-            let Ok(_) = slot.1.try_make(|| Ok::<_, std::convert::Infallible>(Some(value)));
+            let Ok(_) = slot
+                .1
+                .try_make(|| Ok::<_, std::convert::Infallible>(Some(value)));
             slot
         };
         // A plan priced without these inputs must survive eviction and
@@ -572,17 +574,33 @@ mod tests {
 
     #[test]
     fn planned_hit_survives_eviction() {
-        let mut scope = Scope::<()>::default();
-        scope.names = vec![Object { name: vec![1], revision: vec![2] }].into();
         let store = Store::new(1024);
-        scope.store = Some(store.clone());
-        let span = Span { object: 0, offset: 1, len: 1 };
+        let scope = Scope::<()> {
+            names: vec![Object {
+                name: vec![1],
+                revision: vec![2],
+            }]
+            .into(),
+            store: Some(store.clone()),
+            ..Default::default()
+        };
+        let span = Span {
+            object: 0,
+            offset: 1,
+            len: 1,
+        };
         let cell = Cell::read(span, |_| Ok(Step::Ready(42usize, 1)))
-            .keyed_range::<()>(span, 0).erase();
+            .keyed_range::<()>(span, 0)
+            .erase();
         let key = scope.key(&cell).unwrap();
         store.insert(key.clone(), Arc::new(42usize), 600, 1.);
         let mut spans = vec![];
-        crate::decode::needs(&[Need::Value(cell.clone())], &scope, &mut spans, &mut vec![]);
+        crate::decode::needs(
+            &[Need::Value(cell.clone())],
+            &scope,
+            &mut spans,
+            &mut vec![],
+        );
         assert!(spans.is_empty());
         let mut other = key.clone();
         other.1.offset += 1;

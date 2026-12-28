@@ -116,6 +116,14 @@ impl Inputs {
 }
 
 impl File {
+    pub(super) fn live_rows(&self, page: &Page) -> RowSet {
+        let range = RowSet::from_range(page.rows.clone());
+        RowSet::union_all(
+            self.users(page)
+                .map(|k| self.strip(k).state.lock().0.intersect(&range)),
+        )
+    }
+
     pub(in crate::execution::evaluation::scheduler) fn offer(
         &self,
         d: &Scheduler,
@@ -177,13 +185,7 @@ impl File {
             let cell = cell.clone();
             drop(guard);
             let page = &self.cols[col].2[i];
-            let live = RowSet::union_all(self.users(page).map(|k| {
-                self.strip(k)
-                    .state
-                    .lock()
-                    .0
-                    .intersect(&RowSet::from_range(page.rows.clone()))
-            }));
+            let live = self.live_rows(page);
             guard = slot.lock();
             let input = guard.as_mut().unwrap();
             let n = page.rows.end - page.rows.start;
@@ -191,7 +193,12 @@ impl File {
             if !live.is_empty() && live.len() < n {
                 let mut spans = SmallVec::<[Address; 4]>::new();
                 let mut cells = SmallVec::<[Arc<dyn AnyCell>; 4]>::new();
-                crate::decode::needs(&[crate::plan::Need::Value(cell.erase())], &self.scope, &mut spans, &mut cells);
+                crate::decode::needs(
+                    &[crate::plan::Need::Value(cell.erase())],
+                    &self.scope,
+                    &mut spans,
+                    &mut cells,
+                );
                 let index = spans.iter().filter_map(|a| self.scope.unpaid(a));
                 if input.refinement_pays(d, key, &page.rows, &live, index) {
                     input.direct = 0;

@@ -186,14 +186,29 @@ impl<T: Send + Sync + 'static> Load<T> {
         }
     }
 
-    pub fn with_store(self, store: Option<Arc<crate::values::Store>>,
-        link: scandal_next_core::Estimate, clock: fn() -> u64, pinned: crate::files::Pins) -> Self {
-        self.with_link(store, Arc::new(scandal_next_core::Link::new(link)), clock, pinned)
+    pub fn with_store(
+        self,
+        store: Option<Arc<crate::values::Store>>,
+        link: scandal_next_core::Estimate,
+        clock: fn() -> u64,
+        pinned: crate::files::Pins,
+    ) -> Self {
+        self.with_link(
+            store,
+            Arc::new(scandal_next_core::Link::new(link)),
+            clock,
+            pinned,
+        )
     }
 
     /// Keep the observations from discovery available to the host.
-    pub fn with_link(mut self, store: Option<Arc<crate::values::Store>>,
-        link: Arc<scandal_next_core::Link>, clock: fn() -> u64, pinned: crate::files::Pins) -> Self {
+    pub fn with_link(
+        mut self,
+        store: Option<Arc<crate::values::Store>>,
+        link: Arc<scandal_next_core::Link>,
+        clock: fn() -> u64,
+        pinned: crate::files::Pins,
+    ) -> Self {
         self.scope.store = store;
         self.scope.link = Some(link);
         self.scope.clock = clock;
@@ -206,7 +221,10 @@ impl<T: Send + Sync + 'static> Load<T> {
     /// Bytes already fetched to identify the object. Keep the original
     /// transfer sample instead of timing a second, in-memory delivery.
     pub async fn supply<W: Future<Output = ()>>(
-        &mut self, span: Span, bytes: ByteBuffer, mut wait: impl FnMut() -> W,
+        &mut self,
+        span: Span,
+        bytes: ByteBuffer,
+        mut wait: impl FnMut() -> W,
     ) {
         let credit = loop {
             match self.bank.take(bytes.len(), true, &self.wake) {
@@ -217,7 +235,10 @@ impl<T: Send + Sync + 'static> Load<T> {
                 }
             }
         };
-        self.io.lock().completed.push((span, Ok(paid(bytes, credit))));
+        self.io
+            .lock()
+            .completed
+            .push((span, Ok(paid(bytes, credit))));
     }
 
     /// Parses what has landed. Without a value there is a read to ask for or one to wait for.
@@ -270,8 +291,8 @@ impl<T: Send + Sync + 'static> Load<T> {
                 .map_err(|_| vortex_err!("wrong bind result type"));
         }
         if let Some(span) = missing
-                .iter()
-                .find(|span| matches!(self.scope.names.source(span.object), Source::Missing(_)))
+            .iter()
+            .find(|span| matches!(self.scope.names.source(span.object), Source::Missing(_)))
         {
             vortex_bail!("unknown object {}", span.object)
         }
@@ -395,12 +416,10 @@ impl<T: Send + Sync + 'static> Load<T> {
     }
 
     fn named(&self, object: Option<u32>, place: &str, e: VortexError) -> VortexError {
-        let name = object
-            .and_then(|i| self.object(i))
-            .map_or_else(
-                || "bind".into(),
-                |o| String::from_utf8_lossy(&o.name).into_owned(),
-            );
+        let name = object.and_then(|i| self.object(i)).map_or_else(
+            || "bind".into(),
+            |o| String::from_utf8_lossy(&o.name).into_owned(),
+        );
         vortex_err!("{name}{place}: {e}")
     }
 }

@@ -563,6 +563,9 @@ impl Proofs {
         if !self.is_usable {
             return Ok(Mask::new_true(rows.len()));
         }
+        if let Some(mask) = scandal::kernel::dict_filter::compare_columns(rows, &self.expr) {
+            return Ok(mask);
+        }
         crate::recipes::apply(rows, &self.expr, ctx)?
             .execute::<BoolArray>(ctx)?
             .to_mask_fill_null_false(ctx)

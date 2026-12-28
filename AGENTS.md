@@ -23,3 +23,33 @@
    - Formats describe physical structure, dependencies, available evidence, legal boundaries and decoding capabilities. Scandal decides which optional work to perform, when to perform it and how much to run concurrently. Hosts supply resources and drive progress. Keeping metadata across scans must never imply fetching optional metadata.
    - For every read or scheduling decision, ask whether another operation could eliminate it or Scandal could schedule it independently. Expose those dependencies to the planner. Keep snapshot, coordinate and decoding prerequisites explicit.
    - Recover eager performance through scheduling, coalescing and caching. Remove superseded paths. Require independent architectural review, correctness tests and paired measurements of physical work and performance. Document measured justification for exceptions.
+8. **What the engine owns and what a host owns**
+   - Hosts supply CPU, perform the I/O they are asked for, lower expressions, export batches and push down everything they can. Scandal makes every decision, the same way for all hosts. An adapter holds no price, threshold or strategy. Where a host's planner doesn't push something down, add an optimizer rule that recognizes the shape and hands it over whole.
+   - Scandal spawns no threads, tasks or runtimes, helper crates included. Hosts pull reads when they can start one, so joining and dropping reads happens as late as possible. Scandal still decides how many reads are outstanding, which, and how large.
+   - Float comparison, pruning, min/max and sums follow the host's float order. Tests draw the order per case.
+   - No global lock. Workers keep steady roles, guided by queue lengths and drain speeds.
+   - **No tuned numbers.** Thread counts, sizes and factors are found while running. A constant may only be a definition, a limit stated by the host, or a first guess that measurement soon replaces. The result must hold with that guess ten times too small or too large. Never fit code to one machine, benchmark or query.
+   - Memory limits are soft for now. Avoid deadlock and careless waste, but build nothing just to make a limit exact.
+9. **Simplicity and correctness by design**
+   - Count concepts, states and special cases, not lines. Prefer the change that removes one. Consolidate what is the same, and expose a difference only where a format or host needs it.
+   - When bugs of one family recur, stop patching. Change the ownership or the API so the mistake can't be written.
+   - A surprising result means the model is wrong somewhere. Find the false assumption before changing code.
+   - Common formats and queries come first. Damaged files, exotic types and upstream changes come later. Judge a feature by the workloads that need it, including index lookups and shuffled training reads, not only by TPC-H and ClickBench.
+   - Documentation describes the current state only: no history, renames or comparisons with earlier versions.
+10. **Measure the hot path, not the suite**
+    - Count first: reads, bytes, rows, evaluations, allocations. That often settles the question without timing.
+    - Then compare two builds on the smallest real work that contains the changed path with `benchmarks/ab.py`. It alternates both on the same cores, so the CPU ratio is good to about 1–2% on a busy machine. Take the path from a profile.
+    - Then run one real query that contains it, to see that the gain arrives. Stop when the answer is clear. Treat differences under about 3% as none.
+    - Never wait for a quiet machine, and don't sweep queries, formats, hosts and worker counts to look for problems. The full comparison runs once, on the merged branch, with repeats only where the difference is over 10%.
+    - Measure from one worker up to the core count, never beyond it.
+    - Judge remote storage by reads, bytes and the number of waits in sequence.
+11. **Working with several agents**
+    - The orchestrator decides, checks claims against code and data, and integrates. Before accepting a design, compare it line by line with `docs/next/owner.md` where that page exists. Departing from it is a question for the owner.
+    - Give each task to the agent that suits it: reading and review to one that needs no cores, small bounded changes to a cheap one, scheduling, memory and pricing to the strongest. Cores are the scarce resource, so limit how many jobs build at once.
+    - A brief states the goal, what must stay right and when to stop. It asks for no measurement matrices. Agents commit the first working state early and run targeted tests plus the one generator that covers the change.
+    - One independent review per risky change, at its first working commit. Full suites, clippy and the query comparison run once, on the merged branch.
+    - When a design keeps needing repairs, set up a small experiment with the known failing cases, get independent proposals and let them attack each other. A request to explore an idea means reading and design, not a prototype.
+    - Check regularly where agents spend their time. Remove queues and waits before adding agents.
+    - Report often and briefly, good and bad news alike. Say what was run, what wasn't and what doesn't work.
+12. **Keeping this file current**
+    - When the owner gives guidance that should last, the orchestrator adds it here in the same piece of work, as a short rule in its own words. Replace a rule that has changed instead of adding a second one. Leave out anything private: accounts, usage limits, machine paths and quotes.

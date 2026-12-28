@@ -12,6 +12,25 @@ const WINDOW: usize = 4096;
 const FRAGMENTS: usize = 32;
 
 impl RowSet {
+    /// Count maximal contiguous runs without enumerating bitmap positions.
+    #[must_use]
+    pub fn run_count(&self) -> u64 {
+        let mut runs = 0;
+        if let Self(RowSetRepr::Bitmap { mask, .. }) = self
+            && let AllOr::Some(bits) = mask.bit_buffer()
+        {
+            let mut previous = 0;
+            for word in bits.chunks().iter_padded() {
+                let starts = word & !((word << 1) | previous);
+                runs += u64::from(starts.count_ones());
+                previous = word >> 63;
+            }
+        } else {
+            self.visit_runs(|_| runs += 1);
+        }
+        runs
+    }
+
     /// A single hole may span many empty partitions. Preserve exact
     /// candidate intervals on small masks and skip unoccupied windows on large ones.
     pub(crate) fn needs_candidate_spans(&self) -> bool {
@@ -469,6 +488,17 @@ mod tests {
                     oracle_subset_positional_mask(sup, sub)
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn word_transitions_match_run_enumeration_on_sliced_masks() {
+    let bits = BitBuffer::collect_bool(513, |i| i % 7 < 4 || (61..130).contains(&i));
+    for offset in 0..64 {
+        for n in [1, 63, 64, 65, 129, 316] {
+            let rows = RowSet::from_mask(17, Mask::from(bits.slice(offset..offset + n))).unwrap();
+            assert_eq!(rows.run_count(), rows.to_runs_vec().len() as u64);
         }
     }
 }

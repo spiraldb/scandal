@@ -369,6 +369,12 @@ impl File {
                     }
                     continue;
                 }
+                if d.program.winner_only(col) {
+                    // Borrow any provisional slots before releasing the hint.
+                    let input = self.page_input(col, j, Some(&self.live_rows(page)))?;
+                    let previous = self.inputs[col][j].lock().replace(input);
+                    drop(previous);
+                }
                 self.payload(push, fields, col, j, used);
             }
         }

@@ -252,7 +252,10 @@ fn store_keeps_the_parsed_layout_but_releases_the_session() -> VortexResult<()> 
             assert_eq!(plan.rows(), 32);
             let fields = plan.dtype().as_struct_fields().names().clone();
             let first = schema.get_or_insert_with(|| fields.clone());
-            assert!(std::ptr::eq(&first[0], &fields[0]), "footer schema was parsed again");
+            assert!(
+                std::ptr::eq(&first[0], &fields[0]),
+                "footer schema was parsed again"
+            );
             let _ = plan.resident_zones(scandal::plan::FieldOrdinal(0), &session);
         }
         assert_eq!(Arc::strong_count(&token), 1);
