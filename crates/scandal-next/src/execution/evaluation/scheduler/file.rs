@@ -190,7 +190,11 @@ impl Scheduler {
                 if g + 1 < self.groups.len() {
                     expose(g + 1, Goal::Describe, 0, at + end - base)
                 }
-                (child, vec![], Scope::below(&parent))
+                let mut scope = Scope::below(&parent);
+                if !skip {
+                    scope.list(child.objects());
+                }
+                (child, vec![], scope)
             }
         };
         let mut considered = 0;
@@ -198,7 +202,6 @@ impl Scheduler {
         if !skip {
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
             let read = |s: &Address| io::bytes(&args, s);
-            scope.list(root.objects());
             let mut seen = Arrived::new(&read, &program.ctx, &scope);
             let mut partial = None;
             loop {

@@ -1303,3 +1303,78 @@ fn adjacent_inputs_only_split_for_exposed_transfer() {
         assert_eq!(scan.stats().reads, reads, "rate {rate}");
     }
 }
+
+#[test]
+fn concurrent_parts_keep_their_handles_and_inherit_host_pins() -> VortexResult<()> {
+    let live = Object {
+        name: b"live".to_vec(),
+        revision: vec![],
+    };
+    let pin = Object {
+        name: b"pinned".to_vec(),
+        revision: vec![1],
+    };
+    let part = || -> VortexResult<_> {
+        let column = |object| {
+            let span = Span {
+                object,
+                offset: 0,
+                len: 1,
+            };
+            let cell = Cell::read(span, |b| Ok(Step::Ready(i64::from(b[0]), 8)))
+                .keyed_range::<()>(span, 0);
+            let col = ColumnPlan::array(1, DType::from(PType::I64), cell.clone(), |n| {
+                Ok(PrimitiveArray::from_iter([*n]).into_array())
+            });
+            (Arc::new(col), cell)
+        };
+        let (a, first) = column(0);
+        let (b, second) = column(1);
+        let group = Arc::into_inner(table(vec![a, b])).unwrap();
+        Ok(Arc::new(
+            group
+                .holding(&first)
+                .holding(&second)
+                .with_objects([(0, live.clone())])?,
+        ))
+    };
+    let parts = vec![part()?, part()?];
+    let dtype = parts[0].dtype().clone();
+    let query = Query {
+        emit: Path::project(&dtype, vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()])?,
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::All,
+    };
+    let pins = Arc::from([OnceLock::new(), OnceLock::from(Arc::new(pin.clone()))]);
+    let mut config = config();
+    config.objects = scan::Sources::Pinned(pins);
+    let mut ctx = ExecutionCtx::new(config.session.clone());
+    let scan = scan::Scan::open(Arc::new(Plan::concat(dtype, parts)?), query, config)?;
+    let mut worker = scan.worker();
+    let mut output = vec![];
+    let mut n = 0;
+    loop {
+        match advance(&mut worker)? {
+            Progress::Done => break,
+            Progress::Output(b) => output.extend(values(&b.array, &mut ctx)),
+            Progress::Idle => {
+                for read in reads(&scan) {
+                    let byte = if read.object() == Some(&pin) {
+                        42
+                    } else {
+                        assert_eq!(read.object(), Some(&live));
+                        n += 1;
+                        n
+                    };
+                    read.complete(1, Ok(vec![byte].into()));
+                }
+            }
+            Progress::Continue => unreachable!(),
+        }
+    }
+    output.sort();
+    assert_eq!(output, [vec![Some(1), Some(42)], vec![Some(2), Some(42)]]);
+    Ok(())
+}

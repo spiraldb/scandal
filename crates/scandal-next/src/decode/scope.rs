@@ -10,7 +10,7 @@ use std::sync::{OnceLock, Weak};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Source {
-    Named(Arc<Object>, u32),
+    Named(Arc<Object>, usize),
     Number(u32),
     Missing(u32),
 }
@@ -57,7 +57,7 @@ impl std::hash::Hash for Address {
 pub enum Sources {
     #[default]
     Numbered,
-    Listed(Arc<FxHashMap<u32, Arc<Object>>>),
+    Listed(Arc<FxHashMap<u32, Arc<Object>>>, crate::files::Pins),
     Pinned(crate::files::Pins),
 }
 
@@ -81,31 +81,42 @@ impl Sources {
         if objects.peek().is_none() {
             return;
         }
-        if !matches!(self, Self::Listed(_)) {
-            *self = Self::Listed(Default::default())
+        if !matches!(self, Self::Listed(..)) {
+            let pins = match std::mem::take(self) {
+                Self::Pinned(pins) => pins,
+                _ => Default::default(),
+            };
+            *self = Self::Listed(Default::default(), pins);
         }
-        let Self::Listed(names) = self else {
+        let Self::Listed(names, _) = self else {
             unreachable!()
         };
         Arc::make_mut(names).extend(objects.map(|(n, o)| (n, Arc::new(o))));
     }
 
     pub(crate) fn source(&self, id: u32) -> Source {
-        let object = match self {
+        self.resolve(id, false)
+    }
+
+    fn resolve(&self, id: u32, discovery: bool) -> Source {
+        let pins = match self {
             Self::Numbered => return Source::Number(id),
-            Self::Pinned(pins) => match pins.get(id as usize) {
-                Some(slot) => match slot.get() {
-                    Some(pin) => pin,
-                    None => return Source::Number(id),
-                },
-                None => return Source::Missing(id),
-            },
-            Self::Listed(names) => match names.get(&id) {
-                Some(object) => object,
-                None => return Source::Missing(id),
-            },
+            Self::Listed(names, pins) => {
+                if let Some(object) = names.get(&id) {
+                    return Source::named(object, Arc::as_ptr(object) as usize);
+                }
+                pins
+            }
+            Self::Pinned(pins) => pins,
         };
-        Source::named(object.clone(), id)
+        let Some(slot) = pins.get(id as usize) else {
+            return Source::Missing(id);
+        };
+        // Discovery opens the handle by ordinal, even for the same path twice.
+        match slot.get() {
+            Some(pin) if !discovery => Source::named(pin, std::ptr::from_ref(slot) as usize),
+            _ => Source::Number(id),
+        }
     }
 }
 
@@ -250,13 +261,7 @@ impl<W> Scope<W> {
             shared: false,
             record: false,
             span,
-            // Discovery opens a handle for this ordinal, even for the
-            // same path twice. Only subsequent byte ranges use its pin.
-            source: if span.len == 0 && matches!(self.names, Sources::Pinned(_)) {
-                Source::Number(span.object)
-            } else {
-                self.names.source(span.object)
-            },
+            source: self.names.resolve(span.object, span.len == 0),
         }
     }
 
@@ -534,10 +539,10 @@ impl<W> Scope<W> {
 }
 
 impl Source {
-    fn named(object: Arc<Object>, id: u32) -> Self {
+    fn named(object: &Arc<Object>, id: usize) -> Self {
         // A path without a revision only identifies this open handle.
         let handle = if object.revision.is_empty() { id } else { 0 };
-        Self::Named(object, handle)
+        Self::Named(object.clone(), handle)
     }
 }
 
