@@ -103,6 +103,8 @@ fn overlapping_batches_reverse_landings_and_cancel() {
         assert_eq!(values(&got, &g), want);
     }
     assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
+    // Duplicate lanes and subscribers share the three decoded pages.
+    assert_eq!(g.stats().pages_decoded, 3);
     assert_eq!(g.io.memory.drawn(), 0);
 }
 
