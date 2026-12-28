@@ -303,6 +303,35 @@ impl Program {
                 .iter()
                 .any(|c| c.input.columns.contains(&i))
         };
+        let membership = |i| {
+            self.query
+                .conditions
+                .iter()
+                .any(|c| c.input.columns.contains(&i) && c.membership().is_some())
+        };
+        // Ask the footer before constructing any group or column. Keep
+        // these same cells for synthesis and for the ordinary evidence pass.
+        let mut header = vec![];
+        for (i, field) in fields[..data].iter().enumerate() {
+            if tested(i) && !self.winner_only(i) {
+                header.extend(
+                    plan.zone_cells(&field.path, membership(i))
+                        .map(|(kind, cell)| (i, kind, cell)),
+                );
+            }
+        }
+        let resident: Vec<_> = header
+            .iter()
+            .filter(|(_, _, cell)| cell.inputs().is_empty())
+            .cloned()
+            .collect();
+        if !resident.is_empty()
+            && self
+                .zone_inputs(plan.rows(), vec![(0..plan.rows(), resident)], at, true, tables)?
+                .is_none()
+        {
+            return Ok(Some(Default::default()));
+        }
         let mut nodes = vec![];
         visit(plan, 0, &mut nodes)?;
         for (_, node) in &nodes {
@@ -322,14 +351,18 @@ impl Program {
                     tables.declare(self, *start..start + node.rows(), *key);
                 }
             }
-            let mut cells = vec![];
+            let mut cells = std::mem::take(&mut header);
             // Columns below one field share the cells of a single visit.
             let mut tops = FxHashMap::<usize, Arc<ColumnPlan>>::default();
             for (i, field) in fields[..data].iter().enumerate() {
                 if self.winner_only(i) {
                     continue;
                 }
-                let mut zones: Vec<_> = node.zone_cells(&field.path, true).collect();
+                let mut zones = if Arc::ptr_eq(node, plan) && tested(i) {
+                    vec![]
+                } else {
+                    node.zone_cells(&field.path, true).collect()
+                };
                 if matches!(node.shape(), Shape::Struct { .. }) {
                     let (top, rest) = field.path.split_first().expect("column of the root");
                     if let std::collections::hash_map::Entry::Vacant(slot) = tops.entry(top.0) {
@@ -407,16 +440,10 @@ impl Program {
                     };
                     parts[i].push(part);
                 }
-                let membership = || {
-                    self.query
-                        .conditions
-                        .iter()
-                        .any(|c| c.input.columns.contains(&i) && c.membership().is_some())
-                };
                 cells.extend(
                     zones
                         .into_iter()
-                        .filter(|(kind, _)| *kind != Kind::Membership || membership())
+                        .filter(|(kind, _)| *kind != Kind::Membership || membership(i))
                         .map(|(kind, cell)| (i, kind, cell)),
                 );
             }
