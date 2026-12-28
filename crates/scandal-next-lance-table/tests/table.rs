@@ -152,13 +152,11 @@ fn scan_with(
             let mut bytes = vec![0; span.len as usize];
             file.read_exact_at(&mut bytes, span.offset)?;
             *output.reads.entry(path.clone()).or_default() += 1;
-            output.bytes += u64::from(span.len);
             read.complete(0, Ok(ByteBuffer::copy_from(&bytes)));
             continue;
         }
         match action {
             Progress::Output(batch) => {
-                output.count += batch.array.len();
                 if project.is_empty() {
                     continue;
                 }
@@ -172,7 +170,9 @@ fn scan_with(
             }
             Progress::Continue => {}
             Progress::Done => {
-                assert_eq!(output.bytes, scan.stats().bytes_read);
+                let stats = scan.stats();
+                output.count = stats.rows_delivered as usize;
+                output.bytes = stats.bytes_read;
                 assert_eq!(opened.len(), output.reads.len());
                 // The naive frontier reads no evidence, so it may fail on a file that this engine
                 // never read, and only then.

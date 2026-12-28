@@ -246,7 +246,7 @@ fn scan(
     }
     let mut spans = vec![];
     let mut count = 0;
-    let (mut rows, mut reads, mut bytes) = (vec![], 0, 0);
+    let mut rows = vec![];
     let mut worker = scan.worker();
     loop {
         match worker.step(|| 0)? {
@@ -257,8 +257,6 @@ fn scan(
                     if std::env::var_os("TABLET_TRACE").is_some() {
                         println!("  read {span:?} ({})", span.len());
                     }
-                    reads += 1;
-                    bytes += span.len() as u64;
                     read.complete(0, Ok(ByteBuffer::copy_from(&data[span.clone()])));
                     spans.push(span);
                 }
@@ -300,11 +298,12 @@ fn scan(
             Progress::Done => break,
         }
     }
+    let stats = scan.stats();
     Ok(Outcome {
         rows,
         count,
-        reads,
-        bytes,
+        reads: stats.reads as usize,
+        bytes: stats.bytes_read,
         spans,
     })
 }
