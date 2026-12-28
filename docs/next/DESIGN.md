@@ -16,7 +16,7 @@ The execution program holds bound fields, predicates, aggregate requests, observ
 
 A `Stretch` covers a row range whose decision can settle independently. A `Slot` has one maker and can have many subscribers. Intersections connect each stretch to the pages it needs. A shared projection page can open once its users have settled. The rows to decode are the union of their selections. A page used in a filter can supply the output too. A settled, unshared primitive page can shed rejected rows while other fields arrive.
 
-A step costs its bytes at the link rate, its CPU divided among the workers that have spans to work on, and its remaining wait shared among undelivered strips. At layout installation the scan intersects the initial selection with resident evidence. It counts strips that still have candidates until delivery and forecasts each missing layout from the file being priced. After a limit fills, only the ranked prefix awaiting delivery counts. Gather estimates parallel work from its ready queue.
+A step costs its bytes at the link rate, its CPU divided among the workers that have spans to work on, and its remaining wait shared among undelivered strips. At layout installation the scan intersects the initial selection with resident evidence. It counts strips that still have candidates until delivery and forecasts each missing layout from the file being priced. After a limit fills, only the ranked prefix awaiting delivery counts. Gather shares the wait over unfinished blocks. Each block holds one reference while running, ready or parked. Completion and cancellation drop that reference even if an old read is still flying.
 
 The strip order ends in delivery. Charge each shared input at its first use. The chance of a nonempty page weights fixed work and the surviving fraction of rows weights row work. With disjoint inputs and equal row and page survival, sort by cost per cut. Otherwise insert each test at the cheapest legal position, keeping fallible evaluations behind their guards. Insert measured advice only when the order gets cheaper or a trial earns a place. Commit the first action and reconsider as answers arrive.
 
@@ -40,9 +40,17 @@ For a footer, `seam::Load` exposes the same read token and charges physical byte
 
 ## Memory and measurements
 
-Scans can share the bank of a host pool. Decode admission estimates new bytes. Actual buffers take the credit they retain. Views share backing credit. Queued output counts until handoff. Splitting credit cannot increase the charge. Only dependencies of the earliest unfinished delivery can overdraw, with one borrower per bank. A shortfall goes through the same admission check. On refusal the worker discards the result and retries from its inputs after a refund or promotion. Optional compaction can simply keep the original page.
+Scans can share the bank of a host pool. Decode admission estimates new bytes. Actual buffers take the credit they retain. Views share backing credit. Queued output counts until handoff. Splitting credit cannot increase the charge. Each client can overdraw for its earliest unfinished delivery and its dependencies. A paused client cannot hold another client’s right to borrow. A shortfall goes through the same admission check. On refusal the worker discards the result and retries from its inputs after a refund or promotion. Optional compaction can simply keep the original page.
 
 Read counts and bytes include issued reads that later failed or were dropped. Joined gaps, overlapping bytes, withdrawn needs, bytes in flight and pending bytes have separate counters. Abandoned bytes count completions after teardown. Snapshot pressure includes the shared bank's peak and debt. The link starts with the host estimate and learns from completions. Page decodes and files visited count physical work. The counters feature adds per-column, advice and reduction detail.
+
+## Physical positions
+
+A position names a file and a physical row in the directory bound at opening. Deletes leave holes. A saved position requires the same ordered file names and revisions. Open handles can keep replaced files alive. Overwriting files in place is unsupported.
+
+SQL exposes a position column only by request. Literal position restrictions select scan rows. DataFusion can use Gather for a bare inner equality on this column. DuckDB accepts a table of positions through its take functions. Ordinary keys still use filter evidence.
+
+Gather shares reads and decodes across announced batches. Complete aligned resident columns share a scatter map. Gaps, partial coverage and deletes go through the plan. Deliveries preserve repeats and report missing input ordinals. DataFusion’s Take drives Gather reads while the caller polls for the next Arrow batch.
 
 ## Host bindings
 
