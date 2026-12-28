@@ -95,7 +95,9 @@ impl Driver for Scheduler {
         Some(Resume::hint(at))
     }
     fn unopened(&self) -> usize {
-        if self.until.load(Acquire) < u64::MAX { return 0; }
+        if self.until.load(Acquire) < u64::MAX {
+            return 0;
+        }
         self.groups.len() - self.layouts.load(Acquire)
     }
     fn visit(&self, piece: &std::sync::Weak<Slot<VortexResult<Bytes>, Self::User>>) -> (u64, f64) {
@@ -107,14 +109,18 @@ impl Driver for Scheduler {
             });
         }
         if self.prefix || self.top.is_some() {
-            let first = self.history.lock().first_key_value().map_or(at, |(&f, _)| f);
+            let first = self.history.lock().first_key_value().map_or(at, |(&f, end)| {
+                if at < end.load(Acquire) { at } else { f }
+            });
             let rows = at.saturating_sub(first);
             let left = self.needed.load(Acquire);
             if self.prefix && left > 0 && rows >= left {
                 let p = 1. - rows as f64 * self.survival() / left as f64;
                 return (at, p.clamp(f64::EPSILON, 1. - f64::EPSILON));
             }
-            if let Some(top) = &self.program.query.top && rows >= top.request.limit && rows > 0 {
+            if let Some(top) = &self.program.query.top
+                && rows >= top.request.limit.max(1)
+            {
                 let n = top.request.limit.max(1) as f64;
                 return (at, n / (n + rows as f64));
             }
@@ -178,9 +184,6 @@ impl Driver for Scheduler {
             u.waiting()
                 .is_some_and(|&((op, _), i)| self.urgent(&path, op, i))
         }
-    }
-    fn constrained(&self) -> bool {
-        self.heap()
     }
     fn track(&self) -> bool {
         self.prefix && self.until.load(Acquire) == u64::MAX

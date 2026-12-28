@@ -376,9 +376,15 @@ pub(crate) trait Driver: Sized {
     fn reads(&self) -> &Reads<Self::User>;
     fn landed(user: Self::User);
     fn more(&self) -> usize;
-    fn visit(&self, _piece: &Piece<Self::User>) -> (u64, f64) { (0, 1.) }
-    fn unopened(&self) -> usize { 0 }
-    fn hint(_at: u64) -> Option<Self::User> { None }
+    fn visit(&self, _piece: &Piece<Self::User>) -> (u64, f64) {
+        (0, 1.)
+    }
+    fn unopened(&self) -> usize {
+        0
+    }
+    fn hint(_at: u64) -> Option<Self::User> {
+        None
+    }
     fn gap_limit(&self) -> impl Fn(&Address) -> u64;
     fn borrower(&self) -> impl Fn(&Self::User) -> bool;
     fn scattered(&self) -> bool;
@@ -390,9 +396,6 @@ pub(crate) trait Driver: Sized {
     }
     fn decode_room(&self) -> usize {
         self.reads().traffic.flying.load(Relaxed)
-    }
-    fn constrained(&self) -> bool {
-        false
     }
     fn settled(&self) {}
     fn remember(&self, _span: Span, _source: &scope::Source, _bytes: &ByteBuffer) {}
@@ -484,7 +487,9 @@ pub(crate) trait Driver: Sized {
         }
         let io = self.reads();
         let flying = io.traffic.flying.load(Acquire) != 0;
-        if queue.pending.is_empty() || !flying && queue.ahead.required() {
+        if queue.pending.is_empty()
+            || !flying && io.blocked.load(Acquire) && queue.ahead.required()
+        {
             let link = io.link.estimate();
             let room = !flying || (io.traffic.flying.load(Relaxed) as u64) < link.round_trip_bytes();
             io.ready.store(false, Release);
@@ -528,7 +533,7 @@ pub(crate) trait Driver: Sized {
         let urgent = self.borrower();
         let room = self.reads().memory.available();
         let mut required = false;
-        if self.constrained() || self.reads().bytes.load(Acquire) >= room as u64 {
+        if self.reads().bytes.load(Acquire) >= room as u64 {
             if let Some((key, _)) = queue.pending.iter().find(|(_, (_, slots))| {
                 slots
                     .iter()
@@ -680,7 +685,7 @@ pub(crate) trait Driver: Sized {
         }
         let link = io.link.estimate();
         let start = now.saturating_add(link.latency_ns);
-        let start = if io.link.flying() == 0 { start } else { start.max(queue.ahead.due) };
+        let start = if flying { start.max(queue.ahead.due) } else { start };
         queue.ahead.due = start.saturating_add(link.cost_ns(len as f64, 0., 0, 0.) as u64);
         self.reads().link.issue();
         self.reads().traffic.issue(len, bridged);

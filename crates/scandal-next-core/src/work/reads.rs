@@ -25,7 +25,10 @@ impl<T> Resume<T> {
         }
     }
 
-    pub fn position(&self) -> u64 { self.from }
+    /// Visit that still needs the bytes, in the same coordinates as pruning.
+    pub fn position(&self) -> u64 {
+        self.from
+    }
 
     pub fn waiting(&self) -> Option<&(T, usize)> {
         self.action.as_ref()?;
