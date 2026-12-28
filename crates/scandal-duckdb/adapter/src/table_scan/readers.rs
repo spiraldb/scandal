@@ -156,7 +156,7 @@ impl Reading {
         self.pool.is_some()
     }
 
-    /// Does the read that the scan wants most now, if it wants one.
+    /// A worker without an async pool pulls only when it has no decode ready.
     pub fn read_one(&self, reader: &mut FileReader<FsFile>) -> bool {
         let Some(read) = self.scan.next_read(now()) else {
             return false;
@@ -164,10 +164,7 @@ impl Reading {
         if cfg!(any(test, feature = "_test-harness")) {
             NATIVE_IO_STATS.inline_reads.fetch_add(1, Relaxed);
         }
-        // Tasks are kept coming by the caller.
-        if !self.has_tasks() {
-            self.bells.pass(self.scan.more_reads());
-        }
+        self.bells.pass(self.scan.more_reads());
         self.complete(read, reader);
         true
     }

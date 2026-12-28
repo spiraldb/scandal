@@ -371,7 +371,6 @@ pub(super) enum Output {
 pub(super) struct Host {
     pub output: Output,
     pub reading: Readers,
-    local: bool,
     validated: OnceLock<VortexResult<()>>,
 }
 
@@ -409,16 +408,10 @@ impl Host {
         let mut pool = None;
         if remote {
             config.link = LinkEstimate::OBJECT_STORE;
-        }
-        // Reproduce the local trial without changing the device estimate or the production path.
-        let trial = cfg!(feature = "_test-harness")
-            && !remote
-            && std::env::var_os("SCANDAL_TEST_LOCAL_ASYNC").is_some();
-        if remote || trial {
             // SAFETY: DuckDB destroys the global state that holds this host before it releases the context.
             if let Some((tasks, threads)) = unsafe { AsyncPool::new(context) } {
                 pool = Some(tasks);
-                config.reads = threads + if trial { config.workers } else { 0 };
+                config.reads = threads;
             }
         }
         let bells = Arc::new(Bells::new(config.workers.max(1)));
@@ -437,7 +430,6 @@ impl Host {
             config.reader = Arc::new(move || more.ring_one());
         }
         Ok(Self {
-            local: !remote,
             reading: Readers::new(Reading::new(open(config)?, file, bells, pool)),
             output,
             validated: OnceLock::new(),
@@ -495,17 +487,11 @@ impl Host {
                             break 'drive Some(batch);
                         }
                         Ok(Progress::Idle) => {
-                            let leaves = !self.local && self.reading.has_tasks()
-                                && matches!(waiting, Waiting::Park(_));
-                            if leaves || !self.reading.read_one(&mut reader) {
+                            if self.reading.has_tasks() || !self.reading.read_one(&mut reader) {
                                 break epoch;
                             }
                         }
-                        Ok(Progress::Continue) => {
-                            if self.local || !self.reading.has_tasks() {
-                                self.reading.read_one(&mut reader);
-                            }
-                        }
+                        Ok(Progress::Continue) => {}
                     }
                 }
             };
