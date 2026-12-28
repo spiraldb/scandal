@@ -133,7 +133,11 @@ impl Catalog {
                     }
                     continue;
                 }
-            } else if self.versions.get(i) == Some(&generation) {
+            } else if self.versions.get(i) == Some(&generation)
+                // The catalog judged the zones, but a membership index can
+                // cover this group without covering the whole catalog.
+                && !c.fields().any(|path| self.facts.indexes(path, &rows).next().is_some())
+            {
                 continue;
             }
             if c.judge(&self.facts, rows.clone(), false, &mut ctx)?

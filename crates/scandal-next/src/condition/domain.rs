@@ -459,7 +459,7 @@ impl Facts {
         true
     }
 
-    pub(super) fn indexes(
+    pub(crate) fn indexes(
         &self,
         path: &Path,
         rows: &Range<u64>,
