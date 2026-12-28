@@ -1,7 +1,6 @@
 //! Until a slot is required, the coarse spans are a price, not a subscription.
 use super::*;
 use crate::plan::Cell;
-use smallvec::SmallVec;
 
 pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) plan: Arc<ColumnPlan>,
@@ -81,13 +80,10 @@ impl Inputs {
         let read = |s: &Address| io::bytes(&args, s);
         let at = Arrived::new(&read, &d.program.ctx, scope);
         let local = rows.shifted_back(self.base);
-        let coarse = |input: &mut Self| {
-            *input = Self::new(input.plan.clone(), input.base, &local, scope)?;
-            input.finer = None;
-            Ok(())
-        };
         let Some(fine) = at.plan(&cell).ok().flatten() else {
-            return coarse(self);
+            *self = Self::new(self.plan.clone(), self.base, &local, scope)?;
+            self.finer = None;
+            return Ok(());
         };
         let (stream, mask) = match self.plan.shape() {
             Shape::Validity { child, valid } => (child, Some(valid)),
@@ -104,9 +100,6 @@ impl Inputs {
                 .record_width(fine.rows().div_ceil(pages as u64));
         }
         let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
-        if records && d.io.whole(stream, self.base, rows) {
-            return coarse(self);
-        }
         let fine = match mask {
             Some(valid) => Arc::new(ColumnPlan::nullable(fine, valid.clone())?),
             None => fine,
@@ -179,18 +172,14 @@ impl File {
                 let input = guard.as_mut().unwrap();
                 let n = page.rows.end - page.rows.start;
                 if !live.is_empty() && live.len() < n {
-                    let mut spans = SmallVec::<[Address; 4]>::new();
-                    let mut cells = SmallVec::<[Arc<dyn AnyCell>; 4]>::new();
-                    crate::decode::needs(
-                        &[crate::plan::Need::Value(cell.erase())],
-                        &self.scope,
-                        &mut spans,
-                        &mut cells,
-                    );
-                    let index = spans.iter().filter_map(|a| self.scope.unpaid(a));
-                    if input.refinement_pays(d, key, &page.rows, &live, index, fields.at) {
+                    let mut spans = vec![];
+                    crate::decode::needs(&[crate::plan::Need::Value(cell.erase())], &self.scope, &mut spans, &mut vec![]);
+                    let index = self.scope.keyed(spans).0;
+                    let h = d.program.rates[&Work(Goal::Field(key))].get(0);
+                    if Price::new(d).finer(&input.args[..input.direct], &index, page.rows.clone(),
+                        &live, (h.width.unwrap_or(1), h.recipe()), fields.at) {
                         input.direct = 0;
-                        input.args = self.scope.keyed(spans.into_vec()).0;
+                        input.args = index;
                         goal = Goal::Field(key);
                     }
                 }

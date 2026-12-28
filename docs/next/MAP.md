@@ -48,8 +48,8 @@ Approximate code lines excluding tests, blanks and comments. Entries overlap. S 
 | Column, PageData, Layout | Install page grids, share decoded arrays and evaluations, start stretches on the coarsest tested grid. | evaluation/pages, mod | 805 |
 | File, Strip, Decision | File owns inputs, pages and tables. Each strip tracks live rows, remaining tests, versions, pending error and settlement. | S/file | 905 |
 | Table, Inputs | The map turn names its table. An entries turn carries its purchase. Install each proof once and refine a payload after selection. | S/evidence | 455 |
-| Question, Ledger, History, Purchase, Probe | Index samples by work or evidence. Count pending purchases as misses. Hold map reservations over parser restarts and release on drop. | execution, ledger | 185 |
-| Price, Trip, Offer, companions | Scan and Gather compare optional inputs with remaining work plus exposed wait. Scan companions can use slack on a winning trip. | S/price, io | 995 |
+| Question, Ledger, History, Purchase | Index samples by work or evidence. Count pending purchases as misses. Work owns the reservation through parser restarts. A sample settles it and dropping the last user withdraws it. | execution, ledger | 185 |
+| Price, Trip, Offer, companions | Scan and Gather price layouts by covered runs, setup and exposed wait. Gather learns only block width. Scan companions can use slack on a winning trip. | S/price, io | 995 |
 | Finish, Term, Bill, Proof | Compare continuations, discounting CPU by surviving rows and shared inputs by first use. | S/finish | 150 |
 | Rank and output gates | Join prefix decisions, cut later reads, settle page users, recheck late advice and separately order handoff. | S/decide, advice | 560 |
 | Visit, Order, Cut, Best, Ranking | Visit promising ranges first. Local winners tighten advice. Final merge determines payload rows and ties. | S/order, winners, execution/topn, rank | 800 |
@@ -59,3 +59,22 @@ Approximate code lines excluding tests, blanks and comments. Entries overlap. S 
 | Hit, Block, Delivery | Route physical lanes through files and deletes. Scatter by original ordinal, preserving repeats and reporting holes. | gather/block, output | 880 |
 | Load, Bind, Landed | A parser names missing inputs. Each host pull subtracts delivered and flying bytes, joins one range and takes credit. Only started calls can wait. | seam/load | 370 |
 | Traffic, Records, Event, Stats | Read bills, seat-local totals and optional operator counters for the host and cost feedback. | scan/profile, S/records | 225 |
+
+## Where a choice remains
+
+* A speculative page spanning several strips can preempt refinement. Defer it if its bytes cost more than the trip it might hide.
+* Ask for dictionary entries alone only if the gap to the codes would split the read. Otherwise buying them first adds a trip.
+* A companion spends the winner’s remaining wait and a read slot. Unopened files share the payload allowance. Charge a refinable page its entire transfer as possible waste, since even a survivor may need only a fraction. Admission checks bytes and slots again because concurrent turns can spend the same slack.
+* Gather expands only to codec blocks wanted by announced users, within available credit. For freely selectable rows it takes the whole leaf only on full coverage. This limits retained decoded memory.
+
+## Five concepts to leave for a second reading
+
+The costs of omitting them are predictions, not timings.
+
+| Concept | Cost of doing without it |
+|---|---|
+| Keys, Search, Layer | Unordered membership tests visit the entire candidate domain instead of searching the ordered subrange. |
+| RangeProof | A rejected range needs exact tests and their column reads. No change where the host supplies no proof. |
+| Recipe, Store | Reopening a file pays again for parsing and fetching shared metadata. A cold scan gains nothing from reuse. |
+| live::Index | An overlapping request under another address can repeat a transfer even while its bytes are live. |
+| Recent in Gather | Scattered batches can decode one block per batch instead of once across all announced users. Single visits cost the same. |

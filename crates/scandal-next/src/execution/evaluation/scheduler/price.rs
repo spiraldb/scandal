@@ -6,10 +6,6 @@ use smallvec::SmallVec;
 
 type Piece = (Address, Input<VortexResult<Bytes>, Op>);
 
-fn unpaid<W>((_, slot): &scope::Arg<W>) -> bool {
-    slot.get().is_none() && !slot.any_waiter(|_| true)
-}
-
 /// Scan nanoseconds. A trip exposes one remaining wait, regardless of
 /// the input count. Wire and setup still cost work under cover.
 #[derive(Clone, Copy, Default)]
@@ -204,82 +200,22 @@ fn coverage(span: &Range<u64>, live: &RowSet, width: u64) -> (u64, u64) {
     (covered, runs)
 }
 
-impl Inputs {
-    // Here the selection is already known. Predict the fine continuation
-    // by the covered runs of pages. Adjacent pages take one request.
-    pub(super) fn refinement_pays(
-        &self,
-        d: &Scheduler,
-        key: usize,
-        span: &Range<u64>,
-        live: &RowSet,
-        index: impl Iterator<Item = u32>,
-        now: u64,
-    ) -> bool {
-        let price = Price::new(d);
-        let book = &d.program.rates;
-        let mut step = Trip::default();
-        for size in index {
-            step.add(price.transfer(size.into(), 1), 1.);
-        }
-        price.finer(
-            &self.args[..self.direct],
-            step,
-            book[&Work(Goal::Field(key))].get(0),
-            span,
-            live,
-            now,
-        )
-    }
-}
-
 impl Price {
-    #[cfg(feature = "gather")]
-    pub(crate) fn layout<W>(
-        &self,
-        at: &crate::decode::Arrived<'_, W>,
-        plan: &Arc<ColumnPlan>,
-        rows: &RowSet,
-        rate: &Ledger,
-    ) -> bool {
-        let mut spans = vec![];
-        if crate::decode::page_inputs(plan, rows, at.scope, &mut spans, &mut vec![], &mut vec![])
-            .is_err()
-        {
-            // No comparable whole representation.
-            return true;
-        }
-        let now = (at.scope.clock)();
-        let step = self.inputs(&at.scope.keyed(at.missing.borrow().clone()).0, now);
-        self.finer(
-            &at.scope.keyed(spans).0,
-            step,
-            rate.get(0),
-            &(0..plan.rows()),
-            rows,
-            now,
-        )
-    }
-
-    fn finer<W>(
-        &self,
-        args: &[scope::Arg<W>],
-        mut step: Trip,
-        history: History,
-        span: &Range<u64>,
-        live: &RowSet,
-        now: u64,
+    // Price the predicted union in runs of pages. An in-flight index
+    // still exposes its remaining wait before the payload can start.
+    pub(crate) fn finer<W>(
+        &self, args: &[scope::Arg<W>], index: &[scope::Arg<W>],
+        span: Range<u64>, live: &RowSet, (width, cpu): (u64, f64), now: u64,
     ) -> bool {
         let n = span.end - span.start;
-        let (covered, runs) = coverage(span, live, history.width.unwrap_or(1));
-        let bytes = args
-            .iter()
-            .filter(|p| unpaid(p))
-            .map(|p| f64::from(p.0.span.len))
-            .sum::<f64>();
+        let (covered, runs) = coverage(&span, live, width);
         let coarse = self.inputs(args, now);
-        step.work += history.recipe() / self.workers;
-        let fine = self.transfer(bytes * covered as f64 / n as f64, runs as usize);
+        // Only transfer scales with coverage. Pay setup per resulting run.
+        let wire = coarse.work - self.piece * coarse.slots as f64;
+        let mut step = self.inputs(index, now);
+        step.work += cpu / self.workers;
+        let mut fine = self.transfer(0., runs as usize);
+        fine.work += wire.max(0.) * covered as f64 / n as f64;
         let proof = self.offer(step, fine, 1., 1., (0., 0.));
         proof.step + proof.residual < coarse.cost(1.)
     }

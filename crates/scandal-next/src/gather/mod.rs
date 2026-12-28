@@ -83,7 +83,7 @@ pub struct Gather {
     head: std::sync::atomic::AtomicPtr<Batch>,
     plan: Arc<Plan>,
     columns: Vec<usize>,
-    layouts: Vec<crate::ledger::Ledger>,
+    widths: Vec<AtomicU64>,
     projection: Option<Vec<usize>>,
     ctx: ExecutionCtx,
     scope: Arc<Scope<User>>,
@@ -177,7 +177,7 @@ impl Gather {
             scope.resident = Some(io.loans(scope.names.clone(), scope.resident.take()));
             Self {
                 plan,
-                layouts: columns.iter().map(|_| Default::default()).collect(),
+                widths: columns.iter().map(|_| AtomicU64::new(1)).collect(),
                 columns,
                 projection,
                 active: false.into(),

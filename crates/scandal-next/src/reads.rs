@@ -1,10 +1,9 @@
 //! Subscription, pulling and landing. Only a pull chooses a physical extent.
 mod live;
 use crate::decode::scope::{self, Address, Args};
-use crate::plan::{ColumnPlan, Need, Object, Shape, Span};
+use crate::plan::{Object, Span};
 use crate::seam::Bytes;
 use parking_lot::Mutex;
-use scandal::kernel::RowSet;
 use scandal_next_core::Link;
 use scandal_next_core::work::{Ask, Charge, Memory, Slot};
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -106,33 +105,6 @@ impl<W> Reads<W> {
 
     pub(crate) fn outstanding(&self) -> u64 {
         self.bytes.load(Relaxed) + self.traffic.flying.load(Relaxed) as u64
-    }
-
-    /// Avoid making per-record slots only to join them back together.
-    /// The leading and trailing holes count against the same price.
-    pub fn whole(&self, stream: &ColumnPlan, base: u64, rows: &RowSet) -> bool {
-        let Shape::Leaf(leaf) = stream.shape() else {
-            return false;
-        };
-        let [Need::Bytes(span)] = leaf.inputs() else {
-            return false;
-        };
-        let Some(stride) = stream.dtype().element_size() else {
-            return false;
-        };
-        if (stride as u64).checked_mul(stream.rows()) != Some(u64::from(span.len))
-            || span.len as usize + rows.len() as usize * stride > self.memory.available()
-        {
-            return false;
-        }
-        let mut end = base;
-        let mut gap = 0;
-        rows.visit_runs(|run| {
-            gap = gap.max(run.start.saturating_sub(end));
-            end = run.end;
-        });
-        gap = gap.max((base + stream.rows()).saturating_sub(end));
-        gap * stride as u64 <= self.pull_gap()
     }
 
     /// This pull shares a trip with the reads already under way. A host

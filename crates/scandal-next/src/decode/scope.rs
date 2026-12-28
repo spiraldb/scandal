@@ -477,19 +477,6 @@ impl<W> Scope<W> {
         }
     }
 
-    pub(crate) fn unpaid(&self, addr: &Address) -> Option<u32> {
-        let addr = self.short(addr);
-        let slot = self.registry(&addr).get(&addr).and_then(RangeOwner::get);
-        if slot.map_or_else(
-            || self.lend(&addr).is_some(),
-            |s| s.get().is_some() || s.any_waiter(|_| true),
-        ) {
-            None
-        } else {
-            Some(addr.span.len)
-        }
-    }
-
     pub(crate) fn keyed(&self, spans: Vec<Address>) -> (Args<W>, usize) {
         let mut new_bytes = 0;
         // A host loan can call back into the execution. Ask before
@@ -616,7 +603,7 @@ mod tests {
         drop(args);
         drop(first);
         let next = Scope::below(&file);
-        assert_eq!(next.unpaid(&next.bind(span)), None);
+        assert!(next.keyed(vec![next.bind(span)]).0[0].1.get().is_some());
     }
 
     #[test]
