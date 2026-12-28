@@ -29,6 +29,8 @@ mod sources;
 pub use sources::register_table_functions;
 mod stats;
 mod table;
+mod take;
+pub use take::Take;
 #[cfg(test)]
 mod tests;
 #[doc(hidden)]

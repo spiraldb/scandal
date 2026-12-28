@@ -95,26 +95,14 @@ that conjunct. Retest possible hits and uncovered rows. Apply deletes independen
 Skip stale or unversioned offers and scan normally. An attached mismatch fails
 (N/execution/evaluation/scheduler/file.rs:319). Never cache answers by file alone.
 
-## Training without SQL
-
-Neither scan accepts announced batches. Open one projected Gather per pinned epoch.
-Feed the caller's seeded permutation via announce(id, positions) within batch_rows.
-Allow lookahead under backpressure. Hosts drive turn, next_read and pop (N/gather/mod.rs:120,215,479,508,700).
-Rust yields Delivery in announcement order with missing ordinals (N/gather/output.rs:45).
-Expose the same pull as an Arrow stream with request ordinals and buffers held until release.
-End and drain, cancel individual batches or abort on drop.
-
 ## Build order
 
 Lines cover both hosts. Figures measure component potential on warm fixtures. SQL gains remain unmeasured.
 
 | Step | Lines | Measured signal |
 |---|---:|---|
-| 1. Rust and Arrow take stream | 300 | [lookups2](lookups2.md) shuffled Parquet with eight announced batches visits 96 blocks vs 49,152 with one. Budget for decoded retention. |
 | 2. SQL positions and shared fetch | 550 | [lookups](lookups.md) 100 Vortex positions cost 10.5 vs 36.4 CPU ms for RandomProbe. |
 | 3. Typed key API and complete build sets | 200 | [lookups2](lookups2.md) 100 sorted Parquet keys need two trips, 93 ms vs 97 ms native. Expect parity when IN already reaches Scan. |
 | 4. Optional indexes | 350 + 200 per kind | [index](index.md) one local Parquet key uses 13 vs 34 pages, paired CPU ratio 0.91 (0.76–1.01). At 30 ms the picker skips every sidecar. |
 | 5. Host-selected payload experiment | 450 | [Q23](../probes.md) ten winners saved 211 MB, a limit of 1,024 cost 120 MB extra. Measure against Next ranking first. |
 | Skip a general index join and unconditional late fetch | 0 | [Probes](../probes.md) live semi within 0.05 MB of sorted probe. Star survivors touch all 636 pages. |
-
-Should SQL expose snapshot-scoped addresses by default or only on explicit registration?

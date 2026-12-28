@@ -101,6 +101,34 @@ pub(crate) fn memory_limit(limit: MemoryLimit) -> usize {
 }
 
 impl Host {
+    pub(crate) fn config(
+        files: &Files,
+        session: &VortexSession,
+        task: &TaskContext,
+        workers: usize,
+        notify: Arc<dyn Fn() + Send + Sync>,
+    ) -> Config {
+        let mut config = Config {
+            notify,
+            workers,
+            store: Some(Arc::clone(&files.1)),
+            objects: scandal_next::scan::Sources::Pinned(Arc::clone(&files.0.pinned)),
+            clock: now,
+            ..Config::new(session.clone())
+        };
+        // Metadata prefetch is a planning option. Neither transport
+        // advertises a hard read limit. The scan measures demand.
+        config.reads = usize::MAX;
+        if !files.are_local() {
+            config.link = files.2.estimate()
+        }
+        let pool = task.memory_pool();
+        config.memory = memory_limit(pool.memory_limit());
+        let id = Arc::as_ptr(pool).cast::<()>() as usize;
+        config.bank = Some(scandal_next::scan::Memory::shared(id, config.memory));
+        config
+    }
+
     /// `workers` is how many partitions step the scan at a time.
     pub fn start(
         files: Arc<Files>,
@@ -113,25 +141,8 @@ impl Host {
         let waiting = Arc::clone(&progress);
         let notify = Arc::new(move || waiting.notify_waiters());
         let readers = Readers::default();
-        let mut config = Config {
-            notify,
-            workers,
-            store: Some(Arc::clone(&files.1)),
-            objects: scandal_next::scan::Sources::Pinned(Arc::clone(&files.0.pinned)),
-            clock: now,
-            ..Config::new(session.clone())
-        };
-        // Metadata prefetch is a planning option. Neither transport
-        // advertises a hard read limit. The scan measures demand.
-        config.reads = usize::MAX;
         let local = files.are_local();
-        if !local {
-            config.link = files.2.estimate()
-        }
-        let pool = task.memory_pool();
-        config.memory = memory_limit(pool.memory_limit());
-        let id = Arc::as_ptr(pool).cast::<()>() as usize;
-        config.bank = Some(scandal_next::scan::Memory::shared(id, config.memory));
+        let config = Self::config(&files, session, task, workers, notify);
         let scan = open(config)?;
         // Any partition must be able to finish a check, even if the
         // partition that first polled it never gets another turn.

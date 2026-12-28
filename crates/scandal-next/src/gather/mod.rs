@@ -218,10 +218,6 @@ impl Gather {
 
     fn enqueue(&self, id: u64, positions: Arc<[u64]>) -> VortexResult<()> {
         vortex_ensure!(
-            positions.iter().all(|&r| r < self.plan.rows()),
-            "position outside file"
-        );
-        vortex_ensure!(
             positions.len() <= self.batch_rows.min(u32::MAX as usize),
             "batch too large"
         );
@@ -420,6 +416,10 @@ impl Gather {
                 batch.publish(self)?;
             }
             for (j, &row) in batch.positions.iter().enumerate() {
+                if row >= self.plan.rows() {
+                    batch.exclude(self, j as u32);
+                    continue;
+                }
                 let (group, lane) = match self.plan.shape() {
                     Shape::Concat { row_ends, .. } => locate(row_ends, row),
                     _ => (0, row),
