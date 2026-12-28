@@ -58,11 +58,57 @@ Parquet k10000 wall crossed the native time on repeat (88 vs 110 ms).
 |vortex|u100|158|66|5|2|V 82|
 |vortex|u10000|172|83|5|2|V 154|
 
-DataFusion 30 ms, eight workers, same hashes. Successive waits from the
-request intervals, including open, and wall ms on the shared machine.
+DataFusion 30 ms, eight workers, same hashes. Median of three runs,
+successive waits from request intervals including open, and wall ms.
+T9 wall rose 3–4% despite fewer waits. No wall parity established there.
 
 |Query|Parquet trips|ms|Vortex trips|ms|
 |---|---|---|---|---|
-|T9|23→20|1385→1391|18→17|1067→1137|
-|T20|21→20|978→964|20→18|788→770|
-|C41|6→4|240→171|6→5|254→218|
+|T9|23→22|1408→1457|19→17|1133→1175|
+|T20|21→20|1017→995|18→18|806→770|
+|C41|5→4|233→185|6→6|275→252|
+
+## Shuffled epoch
+
+Gather compares one leaf traversal with the sum of spans touched in
+announced batches. It only widens a selection inside a leaf. A whole
+detached column can join the same eviction queue as paid reads if its
+bytes fit. The weak index uses output column and absolute physical range
+within the pinned Gather. The cross-scan Store needs a stable object
+revision and physical recipe, which these logical ranges do not supply.
+Unannounced work alone never triggers widening. A retained block can
+serve subsequent waves until eviction or end. Spans approximate work
+on codecs that can skip holes. Memory limits remain soft.
+
+Eight batches of 1,024. Rates in thousands of rows/s, amplification
+against 76 bytes per row and RSS in MiB. Controls from the first table.
+
+|File|Place|Merged blocks|Next blocks|Allocations|Next rate|Control|Read/used|Peak|
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+|Parquet|local|6336|96|315699|1627|R 557|0.028|97|
+|Parquet|30 ms|6336|96|315703|1474|R 406|0.028|96|
+|Vortex|local|6528|96|234494|1592|R 869|0.098|95|
+|Vortex|30 ms|6528|96|234499|1436|R 700|0.098|94|
+|Lance|local|47226|1184|1369897|376|L 224|0.253|106|
+|Lance|30 ms|47226|1184|1370009|515|L 113|0.278|107|
+
+ab.py CPU ratios were 0.215 and 0.271 against merged Parquet and Lance,
+0.476 against R on Parquet and 0.189 against L on Lance. Lance splitting
+walks the size table alongside the buffers, saving about 3,900 allocations
+on one 10,000-position take. Most of the epoch saving comes from avoiding
+repeated visits. Local peaks rose by 44–48 MiB for the decoded working set.
+
+|Batches announced|2|4|8|16|32|
+|---|---:|---:|---:|---:|---:|
+|Parquet blocks|96|96|96|96|96|
+|Vortex blocks|96|96|96|96|96|
+|Lance blocks|103337|13641|1184|800|719|
+
+One batch gives 49,152 Parquet blocks. Plain Scan takes 96 on each format,
+including Lance where Gather addresses smaller chunks. Two batches suffice
+for Parquet and Vortex decode counts here. Lance approaches one pass over
+its chunks around 32. No window tested gets close to sequential CPU
+(52, 27, 55 ms respectively). Scattering and materializing shuffled rows
+still cost work. Scandal cannot predict unseen positions. The host can
+observe pages_decoded per delivered row as it extends the window. No
+fixed lookahead or new host interface.

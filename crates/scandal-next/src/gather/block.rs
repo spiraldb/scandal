@@ -248,12 +248,33 @@ impl Work {
         before != self.hits.len()
     }
 
+    // The pinned plan and output ordinal fix the field, including
+    // any parent validity. Lanes are relative to the current block.
+    fn start(&self) -> Option<u64> {
+        self.hits.iter().find_map(|h| {
+            let b = self.users[h.batch as usize].upgrade()?;
+            Some(b.positions[h.ordinal as usize] - h.lane)
+        })
+    }
+
     fn attempt(
         &mut self,
         g: &Arc<Gather>,
         bill: &Bill<'_>,
         short: &Cell<bool>,
     ) -> VortexResult<Option<Args<User>>> {
+        if let Target::Field(col, plan, _) = &self.target
+            && g.cached.load(Relaxed) != 0
+            && let Some(start) = self.start()
+        {
+            let key = (*col, start, start + plan.rows());
+            let paid = g.pages_by_row.lock().get(&key).and_then(Weak::upgrade);
+            if let Some(entry) = paid
+                && let Held::Column(_, array) = &entry.0
+            {
+                return self.distribute(g, *col, array).map(|()| None);
+            }
+        }
         // A fixed record can be a legal leaf. Resolve a sparse run by
         // address, without a linear search in its inputs for each record.
         let read = crate::reads::indexed(&self.args);
@@ -438,7 +459,13 @@ impl Work {
             return Ok(None);
         }
 
-        let selected = selected.map_or_else(selection, Ok)?;
+        let mut selected = selected.map_or_else(selection, Ok)?;
+        if validity.is_none()
+            && matches!(plan.shape(), Shape::Leaf(_))
+            && self.share_whole(g, &plan, &selected)
+        {
+            selected = RowSet::from_range(0..plan.rows());
+        }
         let wanted = vec![FieldMask::All].into();
         let mut ctx = g.ctx.clone();
         let mut array = at.chunk(&plan, 0, &selected, &wanted, &mut ctx)?;
@@ -450,6 +477,42 @@ impl Work {
                 .transpose()?;
         }
         Ok(array.map(|a| (a, selected)))
+    }
+
+    // Compare one whole traversal with the spans of separate takes.
+    // A span estimates decoder work, even for codecs that skip holes.
+    // Only widen within an already selected leaf, never into another read.
+    fn share_whole(&self, g: &Gather, plan: &ColumnPlan, selected: &RowSet) -> bool {
+        let future = g.future.load();
+        if future.is_empty() {
+            return false;
+        }
+        let Some(start) = self.start() else {
+            return false;
+        };
+        let Some(bounds) = selected.bounds() else {
+            return false;
+        };
+        let rows = plan.rows();
+        if let Some(width) = plan.dtype().element_size()
+            && rows.saturating_mul(width as u64) > g.io.memory.available() as u64
+        {
+            return false;
+        }
+        let mut extra = rows - (bounds.end - bounds.start);
+        let range = start..start + rows;
+        for batch in future.iter().filter_map(Weak::upgrade) {
+            let (mut lo, mut hi) = (range.end, start);
+            for &r in batch.positions.iter().filter(|r| range.contains(r)) {
+                lo = lo.min(r);
+                hi = hi.max(r + 1);
+                if hi - lo >= extra {
+                    return true;
+                }
+            }
+            extra -= hi.saturating_sub(lo);
+        }
+        false
     }
 
     fn scatter(&mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {
@@ -466,12 +529,7 @@ impl Work {
         // and keep its entire page alive through the last batch.
         let mut ctx = g.ctx.clone();
         let array = compact(array, &mut ctx)?;
-        // A sparse result cannot answer a different selection. Retain
-        // its paid inputs only when a later subscriber names this block.
-        if let Some(start) = self.hits.iter().find_map(|h| {
-            let b = self.users[h.batch as usize].upgrade()?;
-            Some(b.positions[h.ordinal as usize] - h.lane)
-        }) {
+        if let Some(start) = self.start() {
             let range = start..start + plan.rows();
             let future = g.future.load();
             let touches = |b: &Weak<Batch>| {
@@ -480,7 +538,9 @@ impl Work {
             };
             if let Some(next) = future.iter().position(touches) {
                 g.covered.fetch_add(plan.rows(), Relaxed);
-                if g.ended.load(Acquire) && self.args.len() == 1 {
+                if selected.len() == plan.rows() && array.len() as u64 == plan.rows() {
+                    g.retain(Held::Column(*column, array.clone()), next, Some(range));
+                } else if g.ended.load(Acquire) && self.args.len() == 1 {
                     let (addr, slot) = &self.args[0];
                     if addr.source == g.scope.bind(addr.span).source
                         && let Some(Ok(bytes)) = slot.get()
@@ -504,9 +564,13 @@ impl Work {
         for hit in &mut self.hits {
             hit.lane = ranks.before(hit.lane);
         }
+        self.distribute(g, *column, &value)
+    }
+
+    fn distribute(&self, g: &Gather, column: usize, value: &ArrayRef) -> VortexResult<()> {
         for hits in self.hits.chunk_by(|a, b| a.batch == b.batch) {
             if let Some(batch) = self.users[hits[0].batch as usize].upgrade() {
-                batch.put(*column, &value, hits);
+                batch.put(column, value, hits);
                 if batch.left.fetch_sub(hits.len(), AcqRel) == hits.len() {
                     if self.users.len() == 1 {
                         batch.publish(g)?;
