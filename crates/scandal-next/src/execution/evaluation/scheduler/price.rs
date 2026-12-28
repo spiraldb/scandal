@@ -94,39 +94,9 @@ impl Price {
     }
 }
 
-// Price the same union whichever side is shorter to walk. At unit
-// width the bitmap itself is the coverage. Count rising edges in words.
+// Count disjoint runs after rounding survivors out to page boundaries.
 fn coverage(span: &Range<u64>, live: &RowSet, width: u64) -> (u64, u64) {
     let n = span.end - span.start;
-    if live.is_bitmap() {
-        if width == 1
-            && let Some(bits) = live.bounds().and_then(|r| live.slice_to_mask(r))
-            && let vortex_mask::AllOr::Some(bits) = bits.bit_buffer()
-        {
-            let mut previous = 0;
-            let mut runs = 0;
-            for word in bits.chunks().iter_padded() {
-                runs += u64::from((word & !((word << 1) | previous)).count_ones());
-                previous = word >> 63;
-            }
-            return (live.len(), runs);
-        }
-        if n.div_ceil(width) < live.len() {
-            let (mut covered, mut runs, mut last) = (0, 0, false);
-            let mut start = span.start;
-            while start < span.end {
-                let end = start.saturating_add(width).min(span.end);
-                let hit = live.overlaps_range(start..end);
-                if hit {
-                    covered += end - start;
-                    runs += u64::from(!last);
-                }
-                last = hit;
-                start = end;
-            }
-            return (covered, runs);
-        }
-    }
     let (mut through, mut covered, mut runs) = (0, 0, 0u64);
     live.visit_runs(|run| {
         let first = (run.start - span.start) / width * width;
@@ -200,12 +170,7 @@ impl File {
         // A stream pays one exposed wait across its unvisited stretches.
         // A prefix or an explicit selection promises no subsequent visit.
         let stream = !d.prefix && self.selected.is_none();
-        let visits = 1.
-            + if stream {
-                self.unvisited.load(Relaxed) as f64
-            } else {
-                0.
-            };
+        let visits = if stream { 1. + self.unvisited.load(Relaxed) as f64 } else { 1. };
         let first = state.1.iter().map(|c| c.0).min().unwrap();
         let required = state.1.iter().any(|&id| {
             let t = tests.get(id);
@@ -470,14 +435,7 @@ impl File {
 }
 
 impl Proof {
-    fn bid(
-        self,
-        plan: &Finish,
-        k: usize,
-        history: History,
-        batches: u64,
-        joined: bool,
-    ) -> Option<f64> {
+    fn bid(self, plan: &Finish, k: usize, history: History, batches: u64, joined: bool) -> Option<f64> {
         let base = plan.base().1;
         let step = self.step;
         if step > base {
