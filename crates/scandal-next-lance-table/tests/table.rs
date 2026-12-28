@@ -30,6 +30,7 @@ use lance_table::io::deletion::relative_deletion_file_path;
 use scandal::session::new_scan_session;
 use scandal_next::plan::Plan;
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
+use scandal_next_arrow as _;
 use scandal_next_lance_table::Table;
 use vortex_array::VortexSessionExecute;
 use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
@@ -518,6 +519,42 @@ async fn nullability_changes_without_rewriting_data() -> Result<()> {
     let mut invalid = manifest.clone();
     invalid.schema.fields[2].nullable = false;
     assert!(scan(&root, &invalid, &[empty], None).is_err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fragment_combines_arrow_with_lance_by_manifest_index() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let keys = [1, 2, 3, 4, 5, 6];
+    let mut manifest = write(root, &keys, keys.len(), 2).await?;
+    let project = [1, 2, 3];
+    let expected = scan(root, &manifest, &project, Some((1, 1)))?;
+    let fragment = &mut Arc::make_mut(&mut manifest.fragments)[0];
+    let file = &mut fragment.files[0];
+    file.path = "foreign.arrow".into();
+    let batch = arrow_array::RecordBatch::try_from_iter([
+        (
+            "unused",
+            Arc::new(Int64Array::from(vec![42; keys.len()])) as arrow_array::ArrayRef,
+        ),
+        ("old", Arc::new(Int64Array::from(keys.to_vec()))),
+        (
+            "second",
+            Arc::new(Int64Array::from_iter_values(keys.map(|k| k + 7))),
+        ),
+    ])?;
+    let mut writer = arrow_ipc::writer::FileWriter::try_new(
+        File::create(root.join("data").join(&file.path))?,
+        &batch.schema(),
+    )?;
+    writer.write(&batch)?;
+    writer.finish()?;
+    fragment.physical_rows = None;
+    let actual = scan(root, &manifest, &project, Some((1, 1)))?;
+    assert_eq!(actual.columns, expected.columns);
+    assert_eq!(actual.columns[0], [Some(3), Some(5)]);
+    assert!(actual.reads.contains_key("data/foreign.arrow"));
     Ok(())
 }
 

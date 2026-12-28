@@ -211,16 +211,11 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
     let object = tail.object;
     footer(tail, session, move |file, start, tail| {
         let (rows, dtype) = (file.rows, file.dtype.clone());
-        let mut seen = vec![false; file.metadata.len()];
         let mut identities = Vec::new();
         for root in &file.schema.fields {
             let column = file.columns.get(&root.id).copied();
             if let Some(index) = column {
-                let slot = seen
-                    .get_mut(index)
-                    .ok_or_else(|| vortex_err!("missing column {index}"))?;
-                vortex_ensure!(!*slot, "duplicate column {index}");
-                *slot = true;
+                vortex_ensure!(index < file.metadata.len(), "missing column {index}");
             }
             identities.push(FileField {
                 id: Some(root.id),

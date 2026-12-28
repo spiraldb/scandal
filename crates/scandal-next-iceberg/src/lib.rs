@@ -130,10 +130,7 @@ fn plan_at(
         table.clone(),
         Arc::clone(&files),
     ));
-    let mapping = snapshot
-        .snapshot
-        .name_mapping
-        .unwrap_or(snapshot.snapshot.current_names);
+    let mapping = snapshot.snapshot.file_mapping;
     let footer_session = session.clone();
     let plan_session = session.clone();
     let table_dtype = table.table_dtype().clone();

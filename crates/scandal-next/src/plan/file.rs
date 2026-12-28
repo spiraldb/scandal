@@ -2,6 +2,7 @@
 use std::sync::Arc;
 
 use scandal::plan::SchemaEvolution;
+use std::collections::HashSet;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -17,6 +18,10 @@ impl Plan {
                 .is_some_and(|f| f.nfields() == fields.len()),
             "file field count mismatch"
         );
+        let mut columns = HashSet::new();
+        for index in fields.iter().filter_map(|f| f.column) {
+            vortex_ensure!(columns.insert(index), "duplicate physical column {index}");
+        }
         self.file_fields = Some(fields.into());
         Ok(self)
     }

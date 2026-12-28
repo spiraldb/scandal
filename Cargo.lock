@@ -6847,6 +6847,7 @@ dependencies = [
  "scandal",
  "scandal-lance-file",
  "scandal-next",
+ "scandal-next-arrow",
  "scandal-next-lance",
  "tempfile",
  "tokio",

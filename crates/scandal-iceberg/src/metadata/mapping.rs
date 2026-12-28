@@ -36,6 +36,7 @@ struct MappedField {
 #[derive(Clone, Debug, Default)]
 pub struct NameMapping {
     names: BTreeMap<String, Arc<Binding>>,
+    changed_children: BTreeSet<i32>,
 }
 
 #[derive(Debug)]
@@ -45,9 +46,33 @@ struct Binding {
 }
 
 impl NameMapping {
+    // A file plan supplies root IDs. If a child was dropped and another took
+    // its name and type, an identical DType cannot establish its identity.
+    pub(super) fn for_files(
+        explicit: Option<&Arc<Self>>,
+        schema: &super::Schema,
+        schemas: &[super::Schema],
+    ) -> Arc<Self> {
+        let mut mapping = explicit
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Self::current(schema, schemas)));
+        for field in schema.fields.iter().filter(|f| f.field_type.is_object()) {
+            if schemas
+                .iter()
+                .flat_map(|s| &s.fields)
+                .any(|old| old.id == field.id && old.field_type != field.field_type)
+            {
+                Arc::make_mut(&mut mapping)
+                    .changed_children
+                    .insert(field.id);
+            }
+        }
+        mapping
+    }
+
     // A reused name cannot identify an ID-less file. Omit it, like an old
     // name lost to a rename, so physical_ids requires an explicit mapping.
-    pub(super) fn current(schema: &super::Schema, schemas: &[super::Schema]) -> Self {
+    fn current(schema: &super::Schema, schemas: &[super::Schema]) -> Self {
         let mut ids = BTreeMap::new();
         for field in schemas.iter().flat_map(|s| &s.fields) {
             let id = ids.entry(&field.name).or_insert(Some(field.id));
@@ -69,7 +94,10 @@ impl NameMapping {
                 ))
             })
             .collect();
-        Self { names }
+        Self {
+            names,
+            ..Self::default()
+        }
     }
 
     /// Parse the JSON array stored in `schema.name-mapping.default`.
@@ -125,7 +153,19 @@ impl NameMapping {
             vortex_bail!("Iceberg physical field ID count mismatch");
         }
         for (i, id) in ids.iter_mut().enumerate() {
-            if id.is_some() {
+            if let Some(embedded) = *id {
+                if embedded <= 0 {
+                    vortex_bail!(
+                        "invalid embedded Iceberg field ID {embedded} for {}",
+                        fields.names()[i]
+                    );
+                }
+                if mapping.is_some_and(|m| m.changed_children.contains(&embedded)) {
+                    vortex_bail!(
+                        "cannot establish evolved nested Iceberg field IDs for {}",
+                        fields.names()[i]
+                    );
+                }
                 continue;
             }
             let name = &fields.names()[i];
