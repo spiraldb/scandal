@@ -281,7 +281,7 @@ impl File {
         let plan = Finish::new(&terms, if shared { &bills } else { &[] }, wait);
         let (head, mut best) = plan.base();
         let mut winner = None;
-        for (k, work) in streams {
+        for &(k, work) in &streams {
             let id = state.1[k];
             let test = tests.get(id);
             for &col in &test.input.columns {
@@ -384,6 +384,35 @@ impl File {
             history,
         }) = winner
         else {
+            // A second required test normally waits for the first to
+            // leave survivors. Spend at most that expected exposed wait
+            // on independent inputs, even charging all their bytes as
+            // waste. Decoding and errors still follow the exact masks.
+            if !d.speculative
+                && !program.query.deletes
+                && streams.len() > 1
+                && streams.iter().any(|&(k, _)| k == head)
+                && let Some(fields) = fields
+            {
+                let mut left = (1. - terms[head].reject) * wait;
+                for (k, work) in streams {
+                    if k == head || terms[k].guarded {
+                        continue;
+                    }
+                    let cost = link.cost_ns(work.bytes, 0., 0, request);
+                    if cost >= left {
+                        continue;
+                    }
+                    left -= cost;
+                    for &col in &tests.get(state.1[k]).input.columns {
+                        for j in covering(&self.cols[col], &bounds) {
+                            if state.0.overlaps_range(self.cols[col].2[j].rows.clone()) {
+                                fields.push(Want::Page(col, j, false));
+                            }
+                        }
+                    }
+                }
+            }
             return Some(head);
         };
         if !joined && !d.learning[&key].reserve(history) {

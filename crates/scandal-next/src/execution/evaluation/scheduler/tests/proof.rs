@@ -349,3 +349,16 @@ fn surviving_tests_read_their_neighbours_together() {
     assert_eq!(rows, 12);
     assert!(joined > 0);
 }
+
+#[test]
+fn cold_independent_filters_share_an_exposed_trip() {
+    let plan = table(vec![
+        ints(0..4, &[4], 0),
+        ints(0..4, &[4], 100),
+        ints(0..4, &[4], 200),
+    ]);
+    let lt = |name| vortex_expr::lt(vortex_expr::col(name), vortex_expr::lit(3i64));
+    let mut wave = first_wave(remote(plan, vortex_expr::and(lt("b"), lt("c")), 3));
+    wave.sort_unstable();
+    assert_eq!(wave, [100, 200]);
+}
