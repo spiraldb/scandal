@@ -310,7 +310,8 @@ impl Program {
             if keys.len() == 1
                 && requests.is_empty()
                 && zone.null_count == Some(0)
-                && let Shape::Dict { values, .. } = cols[col].1.shape()
+                && let Some((_, column, ..)) = cols.get(col)
+                && let Shape::Dict { values, .. } = column.shape()
                 && let Some(count) = zone.distinct_count
                 && let Some(dict) = at
                     .value(&values.entries().erase())

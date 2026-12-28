@@ -215,7 +215,32 @@ impl Scheduler {
             }
             let layout = if partial.is_none() && seen.missing.borrow().is_empty() && root.rows() > 0
             {
-                program.columns_of(&root, &seen, &self.records, &mut tables)?
+                // A footer can settle the file before any field layout is needed.
+                // Only ask for direct facts. Recipes with inputs belong to the layout.
+                let mut facts = vec![];
+                let data = program.query.columns.len() - usize::from(program.query.deletes);
+                for (i, field) in program.query.columns[..data].iter().enumerate() {
+                    if program.query.conditions.iter().any(|c| c.input.columns.contains(&i))
+                        || program.query.uses_zone(i)
+                    {
+                        facts.extend(root.zone_cells(&field.path, false)
+                            .filter(|(_, cell)| cell.inputs().is_empty())
+                            .map(|(kind, cell)| (i, kind, cell)));
+                    }
+                }
+                let n = root.rows();
+                let live = facts.is_empty()
+                    || program.zone_inputs(n, vec![(0..n, facts)], &seen, true, &mut tables)?.is_some();
+                if live && !self.prefix && selected_rows.is_none() && root.is_dense()
+                    && !tables.bounds.is_empty()
+                {
+                    partial = program.answer(n, &mut tables, &[], &seen)?;
+                }
+                if live && partial.is_none() {
+                    program.columns_of(&root, &seen, &self.records, &mut tables)?
+                } else {
+                    None
+                }
             } else {
                 None
             };
