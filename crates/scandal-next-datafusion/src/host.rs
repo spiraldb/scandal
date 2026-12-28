@@ -395,6 +395,7 @@ impl Partition {
             host.keep_reading()?;
             match done {
                 Progress::Output(batch) => {
+                    worker.handoff(None);
                     if !host.delivered.load(SeqCst) {
                         host.delivered.store(true, SeqCst);
                     }

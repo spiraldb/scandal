@@ -34,7 +34,7 @@ struct Table {
     col: usize,
     kind: Kind,
     cell: Arc<dyn AnyCell>,
-    args: Args,
+    args: Mutex<Args>,
     buyer: OnceLock<Purchase>,
     left: AtomicUsize,
     installed: AtomicBool,
@@ -104,7 +104,7 @@ impl Scheduler {
         {
             if let Some(credit) = self.output_credit(op, &answer, &[], || after.delay(op, 0)) {
                 self.scan.partition().finish();
-                self.enqueue(0, RowSet::empty(), answer, credit);
+                self.enqueue(0, 0., RowSet::empty(), answer, credit);
             }
             return Ok(());
         }
@@ -291,7 +291,7 @@ impl Scheduler {
                 }) else {
                     return Ok(());
                 };
-                self.enqueue(base, RowSet::empty(), answer, credit);
+                self.enqueue(base, 0., RowSet::empty(), answer, credit);
             }
         }
         if program.query.conditions.is_empty() {
@@ -317,7 +317,7 @@ impl Scheduler {
                     col: i,
                     kind,
                     cell,
-                    args: inputs,
+                    args: Mutex::new(inputs),
                     buyer: OnceLock::new(),
                     installed: AtomicBool::new(false),
                 }
@@ -514,11 +514,6 @@ impl File {
             room = room.saturating_sub(self.install(d, i)?);
             // Planning walks each stretch once, including on a reordered visit.
             self.unvisited.fetch_sub(1, Relaxed);
-            for t in &self.cold {
-                if span.start < t.range.end && t.range.start < span.end {
-                    t.left.fetch_sub(1, Relaxed);
-                }
-            }
             let pos = self.position(i);
             let strip = self.strip(i);
             {
@@ -664,7 +659,7 @@ impl File {
                         let start = now();
                         input.refine(d, col, &rows, &self.scope)?;
                         seat.2.push((
-                            goal,
+                            (goal, 0),
                             rows.len(),
                             0,
                             rows.len(),
@@ -672,7 +667,7 @@ impl File {
                             now().saturating_sub(start),
                         ));
                         *self.inputs[col][i].lock() = Some(input);
-                        fields.push(Want::Page(col, i, true));
+                        fields.wants.push(Want::Page(col, i, true));
                         continue;
                     }
                     let n = rows.len();
@@ -715,7 +710,7 @@ impl File {
                         drop(read);
                         input.args.extend(self.scope.keyed(missing).0);
                         *self.inputs[col][i].lock() = Some(input);
-                        fields.push(Want::Page(col, i, true));
+                        fields.wants.push(Want::Page(col, i, true));
                         continue;
                     };
                     let elapsed = now().saturating_sub(start);
@@ -758,7 +753,7 @@ impl File {
                     }
                     d.records.page(program, col, n, &decoded, elapsed);
                     if !tests.is_empty() {
-                        seat.2.push((goal, n, 0, n, 1, elapsed))
+                        seat.2.push(((goal, 0), n, 0, n, 1, elapsed))
                     }
                     page.land(decoded, |user| self.resume(push, user, col));
                     // Elements at the edge of a page belong to its neighbour too.
@@ -826,6 +821,10 @@ impl File {
                         }
                         hits => hits?,
                     };
+                    // A successful hint can leave no output to publish its sample.
+                    if c.is_advice() {
+                        program.publish_samples(&mut seat.2);
+                    }
                     let before =
                         std::mem::replace(&mut state.lock().2[id.0 as usize].generation, version);
                     if c.is_advice()
@@ -897,3 +896,10 @@ impl File {
 #[cfg(test)]
 #[path = "tests/cost.rs"]
 mod cost;
+
+#[cfg(test)]
+impl File {
+    pub(super) fn released_map_inputs(&self) -> bool {
+        self.cold.iter().all(|t| t.args.lock().is_empty())
+    }
+}

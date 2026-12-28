@@ -807,6 +807,41 @@ fn successful_key_reads_expand_the_window_before_any_output() {
 }
 
 #[test]
+fn the_full_bound_is_only_evaluated_by_ranking() {
+    let ends = (1..=32).collect::<Vec<_>>();
+    let plan = table(vec![ints([1; 32], &ends, 0), ints(0..32, &ends, 100)]);
+    let wanted = Wanted::TopN(TopN {
+        keys: ["a", "b"].map(|name| OrderKey {
+            expr: col(name).bind(plan.dtype()).unwrap(), descending: false, nulls_first: false,
+        }).into(),
+        limit: 1, offset: 0, complete: true, float_order: FloatOrder::TotalOrder,
+    });
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap();
+    FULL.set(0);
+    let out = Ask { workers: 1, plan, wanted, rows: None, filter: None, emit: Some(emit) }
+        .output().unwrap();
+    assert_eq!(out, [vec![Some(0)]]);
+    assert_eq!(FULL.get(), 0);
+}
+
+#[test]
+fn dense_winners_release_the_discarded_suffix() {
+    let plan = table(vec![ints(0..8192, &[8192], 0), ints(0..8192, &[8192], 20000)]);
+    let wanted = top(plan.dtype(), "a", false, 5000);
+    let emit = Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap();
+    let batches = Ask { workers: 1, plan, wanted, rows: None, filter: None, emit: Some(emit) }
+        .batches().unwrap();
+    assert_eq!(batches.iter().map(|b| b.rows.len()).sum::<u64>(), 5000);
+    for batch in batches {
+        for node in batch.array.depth_first_traversal() {
+            for buffer in node.buffers() {
+                assert!(buffer.backing_capacity() < 8192 * 8, "held {}", buffer.backing_capacity());
+            }
+        }
+    }
+}
+
+#[test]
 fn a_ranked_file_rejected_by_its_filter_never_opens_the_payload_layout() {
     let source = table(vec![ints([1, 2], &[2], 0), ints([3, 4], &[2], 100)]);
     let dtype = source.dtype().clone();

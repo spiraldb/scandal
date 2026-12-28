@@ -493,7 +493,10 @@ impl Host {
                     match progress {
                         Err(error) => return Polled::Ready(Some(Err(error))),
                         Ok(Progress::Done) => break 'drive None,
-                        Ok(Progress::Output(batch)) => break 'drive Some(batch),
+                        Ok(Progress::Output(batch)) => {
+                            local.worker.handoff(Some(file.now()));
+                            break 'drive Some(batch);
+                        }
                         Ok(Progress::Idle) => {
                             let leaves = !self.local && self.reading.has_tasks()
                                 && matches!(waiting, Waiting::Park(_));

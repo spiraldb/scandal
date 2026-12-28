@@ -205,6 +205,11 @@ pub(crate) struct Flight<D: Driver> {
 }
 
 impl<D: Driver> Flight<D> {
+    #[cfg(test)]
+    pub(crate) fn waiting(&self, needs: impl Fn(&D::User) -> bool) -> bool {
+        self.pieces.iter().filter_map(|(_, p)| p.upgrade()).any(|s| s.any_waiter(&needs))
+    }
+
     pub fn span(&self) -> Span {
         self.span
     }
@@ -321,7 +326,10 @@ impl<D: Driver> Flight<D> {
             return;
         };
         drop(self.credit);
-        d.add(false, self.pieces.into_iter());
+        for (_, slot) in &self.pieces {
+            if let Some(slot) = slot.upgrade() { slot.issued.store(0, Relaxed); }
+        }
+        d.add(false, |_| self.pieces.into_iter());
         d.settle()
     }
 }
@@ -359,7 +367,7 @@ pub(crate) trait Driver: Sized {
         true
     }
 
-    fn add(&self, first: bool, args: impl Iterator<Item = Instance<Self::User>>) {
+    fn add<I: Iterator<Item = Instance<Self::User>>>(&self, first: bool, args: impl FnOnce(usize) -> I) {
         let io = self.reads();
         let mut cancelled = vec![];
         let mut queue = io.queue.lock();
@@ -370,7 +378,7 @@ pub(crate) trait Driver: Sized {
                 .retain(|p| p.upgrade().is_some_and(|s| s.get().is_none()));
         }
         let mut added = 0;
-        for (key, piece) in args {
+        for (key, piece) in args(queue.pending.len()) {
             if !self.wanted(&piece, &mut cancelled) {
                 continue;
             }
@@ -388,7 +396,7 @@ pub(crate) trait Driver: Sized {
     fn subscribe(&self, args: Args<Self::User>) {
         self.add(
             true,
-            args.into_iter()
+            |_| args.into_iter()
                 .map(|(addr, slot)| (addr, Arc::downgrade(&slot))),
         );
         self.changed()
@@ -606,6 +614,9 @@ pub(crate) trait Driver: Sized {
         if pieces.is_empty() {
             drop(queue);
             return None;
+        }
+        for (_, slot) in &pieces {
+            if let Some(slot) = slot.upgrade() { slot.issued.store(now.saturating_add(1), Relaxed); }
         }
         self.reads().link.issue();
         self.reads().traffic.issue(len, bridged);
