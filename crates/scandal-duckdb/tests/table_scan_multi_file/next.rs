@@ -526,7 +526,7 @@ fn snapshots_outlive_handle_eviction() -> VortexResult<()> {
 }
 
 #[test]
-fn bind_opens_only_the_schema_file() -> VortexResult<()> {
+fn bind_opens_only_the_listing_ends() -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
     scandal_duckdb::initialize(&db)?;
@@ -556,8 +556,8 @@ fn bind_opens_only_the_schema_file() -> VortexResult<()> {
         start.elapsed().as_millis()
     );
     result?;
-    assert_eq!(peak, 1);
-    assert_eq!(IO.file_reads.load(Ordering::Relaxed) - reads, 1);
+    assert!((1..=2).contains(&peak), "{peak} open files");
+    assert_eq!(IO.file_reads.load(Ordering::Relaxed) - reads, 2);
     Ok(())
 }
 
@@ -763,9 +763,8 @@ fn explain_scan_work() -> VortexResult<()> {
         let Varchar(plan) = &result[0][1] else {
             panic!()
         };
-        // Each uncompressed i64 page has a 23-byte header. The second
-        // file also needs discovery and the shared trailer window,
-        // sized for the largest Vortex terminal record.
+        // Both footers are resident from bind. Each uncompressed i64
+        // page has a 23-byte header.
         let plan = plan.as_str();
         // The optional index cuts the first group in half.
         let indexed = plan.contains("zones_index:");
@@ -780,8 +779,8 @@ fn explain_scan_work() -> VortexResult<()> {
                 ("zones_stats", 3),
                 ("rows_considered", 65536),
                 ("rows_delivered", 100),
-                ("reads", 3),
-                ("bytes_read", pages * 65559 + u64::from(u16::MAX)),
+                ("reads", 1),
+                ("bytes_read", pages * 65559),
             ]
         } else {
             [

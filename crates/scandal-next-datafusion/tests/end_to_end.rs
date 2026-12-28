@@ -357,9 +357,9 @@ async fn a_filter_guards_the_next() {
 }
 
 #[tokio::test]
-async fn planning_reads_only_the_schema_footer() {
+async fn planning_reads_only_the_listing_ends() {
     let dir = TempDir::new().unwrap();
-    let (paths, batches) = write(&dir, 2, 20_001);
+    let (paths, batches) = write(&dir, 3, 20_001);
     let single = NextTable::open(&paths[..1]).await.unwrap();
     let schema_io = single.files().io();
     drop(single);
@@ -377,8 +377,8 @@ async fn planning_reads_only_the_schema_footer() {
     let stats = StatisticsContext::new()
         .compute(plan.as_ref(), &StatisticsArgs::new())
         .unwrap();
-    assert_eq!(before, schema_io);
-    assert_eq!(stats.num_rows, Precision::Inexact(40_002));
+    assert_eq!(before.0, 2 * schema_io.0);
+    assert_eq!(stats.num_rows, Precision::Inexact(60_003));
     assert_eq!(stats.column_statistics[0].null_count, Precision::Absent);
     assert_eq!(stats.column_statistics[1].max_value, Precision::Absent);
     for sql in ["SELECT a FROM t WHERE a > 100", "SELECT a FROM t LIMIT 5"] {
@@ -742,9 +742,9 @@ async fn a_local_heap_can_reject_the_rest_of_its_first_group() {
 }
 
 #[tokio::test]
-async fn later_files_are_pinned_only_when_requested() {
+async fn middle_files_are_pinned_only_when_requested() {
     let dir = TempDir::new().unwrap();
-    let (paths, _) = write(&dir, 2, 100);
+    let (paths, _) = write(&dir, 3, 100);
     let saved = dir.path().join("saved");
     std::fs::rename(&paths[1], &saved).unwrap();
     let table = NextTable::open(&paths).await.unwrap();
@@ -762,7 +762,7 @@ async fn later_files_are_pinned_only_when_requested() {
     let batches = collect(plan, ctx.task_ctx()).await.unwrap();
     assert_eq!(
         batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-        200
+        300
     );
     std::fs::write(&paths[1], []).unwrap();
     let result = ctx.sql(sql).await.unwrap().collect().await.unwrap_err();
@@ -1261,4 +1261,32 @@ async fn partition_statistics_need_no_sibling_footer() {
     assert_eq!(table.files().io(), before);
     let batches = collect(plan, ctx.task_ctx()).await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
+}
+
+#[tokio::test]
+async fn a_listing_shows_a_column_of_any_file() {
+    let dir = TempDir::new().unwrap();
+    for i in 0..3 {
+        let value = Arc::new(Int64Array::from(vec![i])) as ArrayRef;
+        let mut columns = vec![("id", Arc::clone(&value))];
+        if i == 1 {
+            columns.push(("middle_only", value));
+        }
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let file = std::fs::File::create(dir.path().join(format!("{i}.parquet"))).unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    let table = NextTable::open([dir.path()]).await.unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    let batches = ctx
+        .sql("SELECT id, middle_only FROM t WHERE middle_only IS NOT NULL")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 }

@@ -13,7 +13,7 @@
 #[allow(dead_code)]
 mod common;
 
-use arrow_array::{ArrayRef, Int64Array, ListArray, RecordBatch, types::Int64Type};
+use arrow_array::{ArrayRef, Int64Array, ListArray, RecordBatch, StringArray, types::Int64Type};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::{
@@ -22,6 +22,7 @@ use parquet::file::metadata::{
 use parquet::file::page_index::index_reader::decode_offset_index;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::kernel::RowSet;
+use scandal::operator::scan::Cardinality;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Evidence, NullsOrder, Plan, SortDirection};
@@ -29,6 +30,7 @@ use scandal_next::scan::{Config, Query, Scan, Wanted};
 use scandal_next_parquet::{open, open_projected};
 use std::ops::Range;
 use std::sync::Arc;
+use vortex_array::VortexSessionExecute;
 use vortex_expr::{col, eq, lit};
 
 const GROUP: usize = 600_000;
@@ -541,4 +543,32 @@ fn nested_repeat_reads_only_the_selected_page() {
     assert!(cold.len() > warm.len(), "{cold:?} {warm:?}");
     assert_eq!(warm.len(), 1);
     assert!(cold.contains(&warm[0]));
+}
+
+#[test]
+fn packed_codes_suggest_a_domain_but_long_runs_hide_the_width() {
+    let rows = 25 * 4096;
+    let strings = |key: fn(u32) -> u32| {
+        Arc::new(StringArray::from_iter_values(
+            (0..rows).map(|i| format!("category-{:02}", key(i))),
+        )) as ArrayRef
+    };
+    let batch = RecordBatch::try_from_iter([
+        ("packed", strings(|i| i % 25)),
+        ("runs", strings(|i| i / 4096)),
+    ])
+    .unwrap();
+    let mut bytes = vec![];
+    let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+
+    let session = scandal::session::new_scan_session();
+    let plan = common::load(&mut common::Rng(1), open, &bytes.into(), &session).unwrap();
+    let domain = |i| {
+        plan.column_facts(FieldOrdinal(i), &mut session.create_execution_ctx())
+            .distinct(Cardinality::Exact(u64::from(rows)))
+    };
+    assert_eq!(domain(0), Some(Cardinality::Estimate(24)));
+    assert_eq!(domain(1), None);
 }

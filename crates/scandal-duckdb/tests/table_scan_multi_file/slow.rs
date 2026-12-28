@@ -251,3 +251,35 @@ fn parked_pipeline_leaves_only_the_read_in_progress_open() -> VortexResult<()> {
     assert_eq!(IO.open_files.load(SeqCst), handles);
     Ok(())
 }
+
+#[test]
+fn listing_footers_overlap_on_duckdb_workers() -> VortexResult<()> {
+    let Some(slow) = slow()? else { return Ok(()) };
+    let conn = slow.db.connect()?;
+    let conn: &ConnectionRef = &conn;
+    conn.query("SET async_threads=1")?;
+    let other = FileServer::start(slow.dir.path().to_owned())?;
+    let sql = format!(
+        "EXPLAIN SELECT id FROM next_parquet(['http://{}/t.parquet', 'http://{}/t.parquet'])",
+        slow.server.addr, other.addr
+    );
+    let gates = [&slow.server.gate, &other.gate];
+    for gate in gates {
+        *gate.held.lock().map_err(|_| vortex_err!("gate poisoned"))? = 0..usize::MAX;
+    }
+    thread::scope(|scope| {
+        let query = scope.spawn(|| rows(conn, &sql).map(|_| ()));
+        let start = Instant::now();
+        let together = || gates.iter().all(|gate| gate.blocked.load(SeqCst) != 0);
+        while !together() && !query.is_finished() && start.elapsed() < PATIENCE {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let overlapped = together();
+        for gate in gates {
+            *gate.held.lock().expect("gate poisoned") = 0..0;
+        }
+        query.join().expect("bind panicked")?;
+        assert!(overlapped, "both GETs must start before either completes");
+        Ok(())
+    })
+}

@@ -369,21 +369,8 @@ async fn discovery_reads_the_suffix_or_validates_a_shared_footer() {
 }
 
 #[tokio::test]
-async fn a_second_object_needs_no_head_until_the_scan_visits_it() {
+async fn listing_ends_overlap_and_the_middle_waits_for_the_scan() {
     let (gate, ctx, _) = gated(1, 1).await;
-    gate.free();
-    let table = NextTable::open_in_with_store(
-        &ctx.state(),
-        ["gate://disk/t.parquet", "gate://disk/later.parquet"],
-        // Exercise a new GET after deletion. The pinned snapshot can
-        // otherwise be served entirely from resident values.
-        Store::new(0),
-    )
-    .await
-    .unwrap();
-    assert!(table.files().bytes_total().is_none());
-    ctx.register_table("both_files", Arc::new(table.clone()))
-        .unwrap();
     let bytes = gate
         .inner
         .get(&"t.parquet".into())
@@ -391,6 +378,36 @@ async fn a_second_object_needs_no_head_until_the_scan_visits_it() {
         .unwrap()
         .bytes()
         .await
+        .unwrap();
+    gate.put(&"last.parquet".into(), bytes.clone().into())
+        .await
+        .unwrap();
+    let state = ctx.state();
+    let bind = NextTable::open_in_with_store(
+        &state,
+        [
+            "gate://disk/t.parquet",
+            "gate://disk/later.parquet",
+            "gate://disk/last.parquet",
+        ],
+        // Exercise a new GET after deletion. The pinned snapshot can
+        // otherwise be served entirely from resident values.
+        Store::new(0),
+    );
+    let allow = async {
+        while gate.live.load(SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+        gate.free();
+    };
+    let (table, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(bind, allow) })
+            .await
+            .unwrap();
+    let table = table.unwrap();
+    assert_eq!(gate.asked.load(SeqCst), 2);
+    assert!(table.files().bytes_total().is_none());
+    ctx.register_table("both_files", Arc::new(table.clone()))
         .unwrap();
     gate.put(&"later.parquet".into(), bytes.clone().into())
         .await
@@ -406,9 +423,9 @@ async fn a_second_object_needs_no_head_until_the_scan_visits_it() {
     let batches = collect(plan, ctx.task_ctx()).await.unwrap();
     assert_eq!(
         batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-        2 * ROWS
+        3 * ROWS
     );
-    assert_eq!(table.files().bytes_total(), Some(2 * bytes.len() as u64));
+    assert_eq!(table.files().bytes_total(), Some(3 * bytes.len() as u64));
     gate.delete(&"later.parquet".into()).await.unwrap();
     let error = ctx
         .sql("SELECT b FROM both_files")
@@ -432,7 +449,7 @@ async fn a_late_partition_replaces_aborted_reads() {
 }
 
 #[tokio::test]
-async fn sources_prefix_uses_one_listing_and_one_footer() {
+async fn sources_prefix_uses_one_listing_and_two_footers() {
     let (gate, ctx, _) = gated(1, 1).await;
     gate.free();
     let batch =
@@ -459,7 +476,7 @@ async fn sources_prefix_uses_one_listing_and_one_footer() {
             .await
             .unwrap();
     assert_eq!(table.files().len(), 10_000);
-    assert_eq!(counts(), (1, 0, 1));
+    assert_eq!(counts(), (1, 0, 2));
     ctx.register_parquet("native", "gate://disk/many/", Default::default())
         .await
         .unwrap();

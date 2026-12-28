@@ -9,14 +9,14 @@ use super::Cardinality::{Estimate, Exact};
 use super::ColumnFacts;
 use crate::plan::FieldOrdinal;
 
-fn bounds(lo: i128, hi: i128) -> ColumnFacts {
+pub(super) fn bounds(lo: i128, hi: i128) -> ColumnFacts {
     ColumnFacts {
         bounds: Some((lo, hi)),
         ..Default::default()
     }
 }
 
-fn schema() -> DType {
+pub(super) fn schema() -> DType {
     DType::Struct(
         StructFields::new(
             FieldNames::from(["x", "y"]),
@@ -274,13 +274,13 @@ fn disjoint_files_require_complete_coverage_for_each_fact() {
         nulls: Some(0),
         bounds: Some((1, 10)),
         exact_extrema: true,
-        strings: None,
+        ..Default::default()
     };
     let other = ColumnFacts {
         nulls: Some(0),
         bounds: Some((11, 20)),
         exact_extrema: true,
-        strings: None,
+        ..Default::default()
     };
     assert_eq!(
         first.clone().concat(other.clone()).non_null_extrema(),
@@ -455,4 +455,69 @@ fn disjoint_conjunctions_retain_the_limiting_field() {
             Estimate(count as u64)
         );
     }
+}
+
+#[test]
+fn hinted_dictionary_intersections_match_a_cartesian_product() -> vortex_error::VortexResult<()> {
+    let ty = DType::Utf8(Nullability::NonNullable);
+    let dtype = DType::Struct(
+        StructFields::new(FieldNames::from(["x", "y"]), vec![ty.clone(), ty.clone()]),
+        Nullability::NonNullable,
+    );
+    let left = ["a", "b", "c", "d"];
+    let right = ["e", "f", "g"];
+    let hint = |field: FieldOrdinal| {
+        let (n, lo, hi) = if field.0 == 0 {
+            (4, "a", "d")
+        } else {
+            (3, "e", "g")
+        };
+        ColumnFacts::from_counted_zones(
+            &ty,
+            Some(0),
+            [(None, Some(n), Some((lo.into(), hi.into())))],
+        )
+    };
+    for mask in 1..16 {
+        let keys = left
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, k)| k)
+            .collect::<Vec<_>>();
+        let predicate = in_list_of(
+            col("x"),
+            ty.clone(),
+            keys.iter()
+                .copied()
+                .chain([keys[0], "outside"])
+                .map(Scalar::from)
+                .collect(),
+        )?;
+        let disjunction = keys
+            .iter()
+            .map(|&key| eq(col("x"), lit(key)))
+            .reduce(or)
+            .unwrap();
+        let y = eq(col("y"), lit("e"));
+        let expected = left
+            .iter()
+            .flat_map(|x| right.iter().map(move |y| (x, y)))
+            .filter(|(x, y)| keys.contains(x) && **y == "e")
+            .count() as u64;
+        for x in [predicate, disjunction] {
+            let scan = Exact(12).estimate(&dtype, [&x, &y, &y], hint);
+            assert_eq!(scan.cardinality(), Estimate(expected));
+            assert_eq!(
+                scan.distinct(FieldOrdinal(0), &hint(FieldOrdinal(0)), None),
+                Some(Estimate(expected))
+            );
+        }
+    }
+    let sparse = bounds(0, 99).sample(bounds(100, 199), 2);
+    assert_eq!(
+        Exact(10).filtered(&schema(), [&eq(col("x"), lit(2_i64))], |_| sparse.clone()),
+        Estimate(2)
+    );
+    Ok(())
 }

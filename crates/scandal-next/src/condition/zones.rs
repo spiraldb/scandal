@@ -32,6 +32,8 @@ pub struct ZoneTable {
     max_exact: Mask,
     sum: Option<ArrayRef>,
     distinct_count: Option<Arc<[Option<u64>]>>,
+    /// Estimated non-null domain, for planning only.
+    estimated_distinct: Option<Arc<[Option<u64>]>>,
     pub(super) min: Option<ArrayRef>,
     pub(super) max: Option<ArrayRef>,
     null_count: Option<Arc<[Option<u64>]>>,
@@ -59,6 +61,8 @@ pub struct ZoneColumns {
     /// Exact sums only. Null for overflow, rounding or unavailable values.
     pub sum: Option<ArrayRef>,
     pub distinct_count: Option<ArrayRef>,
+    /// Estimated non-null domain, for planning only.
+    pub estimated_distinct: Option<ArrayRef>,
 }
 
 /// Statistics of one zone, for formats that hold scalars.
@@ -74,6 +78,8 @@ pub struct Zone {
     /// Exact sum in its accumulator type, never rounded or wrapped.
     pub sum: Option<Scalar>,
     pub distinct_count: Option<u64>,
+    /// Estimated non-null domain, for planning only.
+    pub estimated_distinct: Option<u64>,
 }
 
 impl Zone {
@@ -128,6 +134,7 @@ impl ZoneTable {
                 .iter()
                 .chain(&self.nan_count)
                 .chain(&self.distinct_count)
+                .chain(&self.estimated_distinct)
                 .map(|v| size_of_val(&**v))
                 .sum::<usize>()
             + [&self.min_exact, &self.max_exact]
@@ -163,6 +170,7 @@ impl ZoneTable {
             upper: max.map(InclusiveUpper),
             sum: bound(&self.sum)?,
             distinct_count: self.distinct_count.as_ref().and_then(|c| c[i]),
+            estimated_distinct: self.estimated_distinct.as_ref().and_then(|c| c[i]),
             null_count: self.null_count.as_ref().and_then(|c| c[i]),
             nan_count,
         })
@@ -196,6 +204,7 @@ impl ZoneTable {
             max_exact,
             sum,
             distinct_count,
+            estimated_distinct,
         } = columns;
         let mut min_exact = min_exact.unwrap_or_else(|| Mask::new_false(zones));
         let mut max_exact = max_exact.unwrap_or_else(|| Mask::new_false(zones));
@@ -204,9 +213,17 @@ impl ZoneTable {
             "one precision bit per bound"
         );
         let max = upper.map(|InclusiveUpper(value)| value);
-        for column in [&min, &max, &null_count, &nan_count, &sum, &distinct_count]
-            .into_iter()
-            .flatten()
+        for column in [
+            &min,
+            &max,
+            &null_count,
+            &nan_count,
+            &sum,
+            &distinct_count,
+            &estimated_distinct,
+        ]
+        .into_iter()
+        .flatten()
         {
             vortex_ensure!(column.len() == zones, "one statistic per zone");
         }
@@ -237,6 +254,9 @@ impl ZoneTable {
             vortex_ensure!(compatible, "invalid sum of {} for {dtype}", sum.dtype());
         }
         let distinct_count = distinct_count.map(|c| read_counts(c, ctx)).transpose()?;
+        let estimated_distinct = estimated_distinct
+            .map(|c| read_counts(c, ctx))
+            .transpose()?;
         let nan_count = nan_count.map(|c| read_counts(c, ctx)).transpose()?;
         let mut start = 0;
         for (i, &end) in row_ends.iter().enumerate() {
@@ -270,6 +290,7 @@ impl ZoneTable {
             max_exact,
             sum,
             distinct_count,
+            estimated_distinct,
         })
     }
 
@@ -320,6 +341,10 @@ impl ZoneTable {
             nan_count: Some(counts(|z| z.nan_count)),
             min_exact: Some(zones.iter().map(|z| z.min_exact).collect()),
             max_exact: Some(zones.iter().map(|z| z.max_exact).collect()),
+            estimated_distinct: zones
+                .iter()
+                .any(|z| z.estimated_distinct.is_some())
+                .then(|| counts(|z| z.estimated_distinct)),
             distinct_count: zones
                 .iter()
                 .any(|z| z.distinct_count.is_some())
@@ -396,18 +421,51 @@ impl ZoneTable {
         let nulls = self
             .null_counts()
             .and_then(|counts| counts.iter().try_fold(0_u64, |sum, &n| sum.checked_add(n?)));
-        let zones = (0..self.row_ends.len())
-            .filter(|&i| self.null_counts().and_then(|counts| counts[i]) != Some(self.zone_len(i)));
-        ColumnFacts::from_zones(
-            dtype,
-            nulls,
-            zones.map(|i| {
-                Some((
-                    self.min.as_ref()?.execute_scalar(i, ctx).ok()?,
-                    self.max.as_ref()?.execute_scalar(i, ctx).ok()?,
-                ))
-            }),
-        )
+        let zones = self.endpoints(ctx);
+        if [&self.distinct_count, &self.estimated_distinct]
+            .into_iter()
+            .flatten()
+            .any(|counts| counts.iter().any(Option::is_some))
+        {
+            return ColumnFacts::from_counted_zones(
+                dtype,
+                nulls,
+                zones.map(|(i, rows, pair)| {
+                    let measured = self.distinct_count.as_ref().and_then(|counts| counts[i]);
+                    let hint = self
+                        .estimated_distinct
+                        .as_ref()
+                        .and_then(|counts| counts[i])
+                        .map(|n| n.min(rows));
+                    (measured, hint, pair)
+                }),
+            );
+        }
+        ColumnFacts::from_zones(dtype, nulls, zones.map(|(_, _, pair)| pair))
+    }
+
+    fn endpoints(
+        &self,
+        ctx: &mut ExecutionCtx,
+    ) -> impl Iterator<Item = (usize, u64, Option<(Scalar, Scalar)>)> {
+        (0..self.row_ends.len()).filter_map(move |i| {
+            let rows =
+                self.zone_len(i) - self.null_counts().and_then(|counts| counts[i]).unwrap_or(0);
+            if rows == 0 {
+                return None;
+            }
+            let bounds = self
+                .min
+                .as_ref()
+                .zip(self.max.as_ref())
+                .and_then(|(min, max)| {
+                    Some((
+                        min.execute_scalar(i, ctx).ok()?,
+                        max.execute_scalar(i, ctx).ok()?,
+                    ))
+                });
+            Some((i, rows, bounds))
+        })
     }
 
     /// Bounds certified by the format, with missing entries for unknown values.

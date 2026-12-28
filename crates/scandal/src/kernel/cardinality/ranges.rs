@@ -20,7 +20,7 @@ const MAX_SPANS: usize = 64;
 #[derive(Debug)]
 enum Values {
     Ranges(Vec<Range<i256>>),
-    Typical { negated: bool },
+    Typical { negated: bool, singleton: bool },
 }
 
 fn universe() -> Range<i256> {
@@ -81,7 +81,20 @@ impl Selection {
 
     pub fn typical(negated: bool) -> Self {
         Self {
-            values: Values::Typical { negated },
+            values: Values::Typical {
+                negated,
+                singleton: false,
+            },
+            nulls: false,
+        }
+    }
+
+    pub fn opaque_comparison(op: CompareOperator) -> Self {
+        Self {
+            values: Values::Typical {
+                negated: op == CompareOperator::NotEq,
+                singleton: op == CompareOperator::Eq,
+            },
             nulls: false,
         }
     }
@@ -112,20 +125,100 @@ impl Selection {
                 let budget = MAX_SPANS.max(left.len()).max(right.len());
                 combine_ranges(left, right, union);
                 if left.len() > budget {
-                    self.values = Values::Typical { negated: false };
+                    self.values = Values::Typical {
+                        negated: false,
+                        singleton: false,
+                    };
                 }
             }
-            (Values::Typical { negated: a }, Values::Typical { negated: b }) => {
+            (
+                Values::Typical {
+                    negated: a,
+                    singleton,
+                },
+                Values::Typical {
+                    negated: b,
+                    singleton: other,
+                },
+            ) => {
+                *singleton = !union && (*singleton || other);
                 *a = if union { *a || b } else { *a && b };
             }
-            _ => self.values = Values::Typical { negated: false },
+            _ => {
+                self.values = Values::Typical {
+                    negated: false,
+                    singleton: false,
+                }
+            }
+        }
+    }
+
+    /// Count equality and IN keys, excluding impossible numeric literals.
+    /// A partial range is still priced from its coordinates.
+    pub fn counted_keys(&self, facts: &ColumnFacts) -> Option<(u64, u64)> {
+        let n = facts.distinct?.rows();
+        let Values::Ranges(spans) = &self.values else {
+            return None;
+        };
+        if n == 0
+            || self.nulls
+            || spans.is_empty()
+            || !spans.iter().all(|r| r.end == r.start + i256::ONE)
+        {
+            return None;
+        }
+        let selected = spans
+            .iter()
+            .filter(|r| {
+                facts.bounds.is_none_or(|(lo, hi)| {
+                    i256::from_i128(lo) <= r.start && r.start <= i256::from_i128(hi)
+                })
+            })
+            .count() as u64;
+        Some((selected.min(n), n))
+    }
+
+    pub fn distinct(&self, before: Option<u64>, facts: &ColumnFacts) -> Option<u64> {
+        if let Some((keys, _)) = self.counted_keys(facts) {
+            return Some(keys);
+        }
+        if matches!(
+            self.values,
+            Values::Typical {
+                singleton: true,
+                ..
+            }
+        ) {
+            return Some(before.unwrap_or(1).min(1));
+        }
+        if let Some(n) = before
+            && facts.bounds.is_some()
+        {
+            return Some(self.values.estimate(n, facts));
+        }
+        // Equality and IN still constrain keys when no endpoints are known.
+        let Values::Ranges(spans) = &self.values else {
+            return before;
+        };
+        let width = spans
+            .iter()
+            .fold(i256::ZERO, |sum, r| sum + r.end - r.start);
+        let cap = width.maybe_i128().and_then(|v| u64::try_from(v).ok());
+        match (before, cap) {
+            (Some(n), Some(k)) => Some(n.min(k)),
+            _ => before.or(cap),
         }
     }
 
     pub fn estimate(&self, rows: u64, facts: &ColumnFacts) -> u64 {
         let known = facts.nulls.filter(|&n| n <= rows);
         let non_null = rows - known.unwrap_or(0);
-        let count = self.values.estimate(non_null, facts);
+        let count = if let Some((keys, n)) = self.counted_keys(facts) {
+            u64::try_from((u128::from(non_null) * u128::from(keys)).div_ceil(u128::from(n)))
+                .unwrap_or(non_null)
+        } else {
+            self.values.estimate(non_null, facts)
+        };
         if self.nulls {
             count
                 .saturating_add(known.unwrap_or_else(|| super::unknown(rows)))
@@ -158,7 +251,7 @@ impl Values {
             }
         };
         let spans = match self {
-            Self::Typical { negated } => return fallback(*negated),
+            Self::Typical { negated, .. } => return fallback(*negated),
             Self::Ranges(spans) => spans,
         };
         let Some((lo, hi)) = facts.bounds else {
@@ -188,7 +281,8 @@ fn combine_ranges(left: &mut Vec<Range<i256>>, right: Vec<Range<i256>>, union: b
         left.extend(right);
         left.sort_unstable_by_key(|r| r.start);
         left.dedup_by(|later, earlier| {
-            if earlier.end < later.start {
+            // Adjacent equalities retain their identity when priced by key count.
+            if earlier.end <= later.start {
                 return false;
             }
             earlier.end = earlier.end.max(later.end);

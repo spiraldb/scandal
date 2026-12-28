@@ -9,6 +9,7 @@ use vortex_array::dtype::session::DTypeSession;
 use vortex_array::session::ArraySession;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_file::{DeserializeStep, Footer};
+use vortex_layout::layouts::file_stats::AggregateStats;
 use vortex_layout::segments::SegmentId;
 use vortex_layout::session::LayoutSession;
 use vortex_session::{SessionExt, VortexSession};
@@ -69,9 +70,6 @@ impl File {
         let root = file.footer.layout();
         let plan = Column::table(&file, root)?;
         // One zone for the whole file, from the footer.
-        if file.parsed.columns.is_none() {
-            return Ok(plan);
-        }
         let order = Arc::clone(&file);
         let plan = plan.with_evidence(Evidence::FieldOrder(Arc::new(move |field| {
             let columns = order.parsed.columns.as_ref()?;
@@ -95,17 +93,24 @@ impl File {
                     file.footer.dtype(),
                     &file.session,
                 )?;
-                return stats::file(&file, &values, &dtype).ok().map(Cell::ready);
+                return stats::file(&file, &values, &dtype, None)
+                    .ok()
+                    .map(Cell::ready);
             };
             let dtype = file
                 .footer
                 .dtype()
                 .as_struct_fields()
                 .field_by_index(field.0)?;
-            file.parsed
+            if file
+                .parsed
                 .columns
-                .as_ref()?
-                .get(field.0, &dtype, &file.session)?;
+                .as_ref()
+                .and_then(|c| c.get(field.0, &dtype, &file.session))
+                .is_none()
+            {
+                Column::dictionary_entries(file.footer.layout(), field.0, false)?;
+            }
             let slots = file
                 .parsed
                 .zones
@@ -116,9 +121,13 @@ impl File {
                     .parsed
                     .columns
                     .as_ref()
-                    .and_then(|c| c.get(field.0, &dtype, &file.session))
-                    .ok_or_else(|| vortex_err!("missing file statistics"))?;
-                stats::file(&file, stats, &dtype)
+                    .and_then(|c| c.get(field.0, &dtype, &file.session));
+                stats::file(
+                    &file,
+                    stats.unwrap_or(&AggregateStats::default()),
+                    &dtype,
+                    Some(field.0),
+                )
             }))
         }));
         Ok(plan.with_evidence(evidence))

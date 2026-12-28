@@ -288,3 +288,54 @@ fn iceberg_summary_without_opening_the_manifest_list() -> Result<(), Box<dyn std
     assert!(format!("{plan:?}").contains("~100 rows"), "{plan:?}");
     Ok(())
 }
+
+#[test]
+fn absorbed_filter_keeps_the_join_key_domain() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let path = dir.path().display();
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query(&format!(
+        "COPY (SELECT i k, i%10 flag FROM range(100) t(i)) TO '{path}/dim.parquet'"
+    ))?;
+    for part in 0..2 {
+        conn.query(&format!(
+            "COPY (SELECT i%100 fk FROM range(1000) t(i)) TO '{path}/fact{part}.parquet'"
+        ))?;
+    }
+    let sql = format!(
+        "SELECT fk FROM next_parquet('{path}/fact*.parquet')
+         JOIN next_parquet('{path}/dim.parquet') ON fk=k WHERE flag=3"
+    );
+    let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {sql}"))?);
+    assert!(
+        plan.contains("~10 rows") && plan.contains("~200 rows"),
+        "{plan}"
+    );
+    assert_eq!(rows(&conn, &sql)?.len(), 200);
+    Ok(())
+}
+
+#[test]
+fn listing_estimate_uses_the_ends_without_pruning_the_middle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let path = dir.path().display();
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for (part, count) in [10, 1000, 30].into_iter().enumerate() {
+        conn.query(&format!(
+            "COPY (SELECT i FROM range({count}) t(i)) TO '{path}/{part}.parquet'"
+        ))?;
+    }
+    let sql = format!("SELECT i FROM next_parquet('{path}/*.parquet')");
+    for readers in [0, 1] {
+        conn.query(&format!("SET async_threads={readers}"))?;
+        let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {sql}"))?);
+        assert!(plan.contains("~60 rows"), "{plan}");
+        assert_eq!(rows(&conn, &format!("{sql} WHERE i=501"))?.len(), 1);
+    }
+    Ok(())
+}

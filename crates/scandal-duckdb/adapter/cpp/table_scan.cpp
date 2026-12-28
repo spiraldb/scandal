@@ -688,14 +688,13 @@ unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &, const FunctionDa
     }
     const auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), column);
     const auto &type = bind.source->types[column];
-    if (!facts.has_bounds && !facts.no_nulls && !facts.low) {
+    if (!facts.has_bounds && !facts.no_nulls && !facts.low && !facts.distinct) {
         return nullptr;
     }
     auto stats = BaseStatistics::CreateUnknown(type);
     if (facts.no_nulls) {
         stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
     }
-    // A range is not an observed distinct count. Let DuckDB infer the domain.
     if (facts.has_bounds) {
         const auto bound = [&](int64_t n) {
             if (type.id() == LogicalTypeId::DECIMAL) {
@@ -724,6 +723,11 @@ unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &, const FunctionDa
         }
     }
 
+    // Join estimation needs the input domain even when this scan
+    // already reports the output population of an absorbed filter.
+    if (facts.distinct) {
+        stats.SetDistinctCount(facts.distinct);
+    }
     return stats.ToUnique();
 }
 

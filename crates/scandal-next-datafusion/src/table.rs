@@ -14,6 +14,7 @@ use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt, stream};
+use scandal::operator::scan::ColumnFacts;
 use scandal_datafusion::expr::is_infallible;
 use scandal_datafusion::{TranslatedFilter, default_scandal_session, translate_logical_expr};
 use scandal_next::plan::{Directory, Plan};
@@ -42,6 +43,7 @@ pub(crate) struct Inner {
     pub session: VortexSession,
     pub known_rows: Option<usize>,
     pub columns: Vec<OnceLock<ColumnStatistics>>,
+    pub facts: Vec<OnceLock<ColumnFacts>>,
 }
 
 impl fmt::Debug for NextTable {
@@ -249,20 +251,23 @@ impl NextTable {
             }
         }
         let mut ctx = ExecutionCtx::new(session.clone());
+        let load = |i| files.load(i, &session, Arc::clone(&bank));
         let plan = if union {
             let plans = stream::iter(0..files.len())
-                .map(|i| files.load(i, &session, Arc::clone(&bank)))
+                .map(load)
                 .buffered(concurrency.max(1))
                 .try_collect()
                 .await
                 .map_err(to_df)?;
             Directory::union(plans, columns, &mut ctx, scandal_next::plan::Names::Exact)
         } else {
-            let first = files.load(0, &session, bank).await.map_err(to_df)?;
+            let sample = futures::future::try_join_all(Directory::sample(files.len()).map(load))
+                .await
+                .map_err(to_df)?;
             let directory = Arc::clone(&files);
             let recipes = session.clone();
             Directory::with_columns(
-                first,
+                sample,
                 files.len(),
                 move |i| directory.footer(i, &recipes),
                 columns,
@@ -295,6 +300,7 @@ impl NextTable {
                 positions: Default::default(),
                 files,
                 plan,
+                facts: vec![OnceLock::new(); schema.fields().len()],
                 schema,
                 session,
                 columns,

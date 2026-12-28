@@ -93,8 +93,8 @@ impl AsyncPool {
         }
     }
 
-    pub(super) fn manifest(&self, task: impl FnOnce() + Send + 'static) -> VortexResult<()> {
-        self.schedule(Reader::Manifest(Box::new(task)))
+    pub(super) fn metadata(&self, task: impl FnOnce() + Send + 'static) -> VortexResult<()> {
+        self.schedule(Reader::Metadata(Box::new(task)))
     }
 
     pub(super) fn drain(&self) {
@@ -239,14 +239,14 @@ impl Reading {
 /// A queued task owns no file. DuckDB executes it once or drops it during cancellation.
 pub(crate) enum Reader {
     Scan(Weak<Reading>, QueuedReader),
-    Manifest(Box<dyn FnOnce() + Send>),
+    Metadata(Box<dyn FnOnce() + Send>),
 }
 
 impl Reader {
     pub(crate) fn execute(self) {
         let (reading, queued) = match self {
             Self::Scan(reading, queued) => (reading, queued),
-            Self::Manifest(task) => return task(),
+            Self::Metadata(task) => return task(),
         };
         let Some(reading) = reading.upgrade() else {
             return;

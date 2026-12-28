@@ -1,6 +1,7 @@
 //! Comparable coordinates for one input field. Dates retain their storage
 //! unit and decimals their unscaled coefficient. Never compare across units.
 
+use super::Cardinality;
 use std::sync::Arc;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -9,6 +10,7 @@ use vortex_temporal::datetime::{Date, Timestamp};
 #[derive(Clone, Debug, Default)]
 /// Resident facts about live rows. Nulls and endpoints can be known independently.
 pub struct ColumnFacts {
+    pub(crate) distinct: Option<Cardinality>,
     pub(crate) nulls: Option<u64>,
     pub(crate) bounds: Option<(i128, i128)>,
     pub(crate) exact_extrema: bool,
@@ -73,16 +75,37 @@ impl ColumnFacts {
         Self {
             nulls,
             strings: None,
+            distinct: None,
             bounds: Self::supports(dtype).then(bounds).flatten(),
             exact_extrema: false,
         }
+    }
+
+    pub(super) fn disjoint(&self, other: &Self) -> bool {
+        self.bounds
+            .zip(other.bounds)
+            .is_some_and(|((a, b), (c, d))| b < c || d < a)
+            || self
+                .string_bounds()
+                .zip(other.string_bounds())
+                .is_some_and(|((a, b), (c, d))| b < c || d < a)
     }
 
     /// Combine the same column from disjoint inputs. Missing facts in one
     /// input must never be filled in from a different input.
     #[must_use]
     pub fn concat(self, other: Self) -> Self {
+        let disjoint = self.disjoint(&other);
         Self {
+            distinct: self.distinct.zip(other.distinct).map(|(a, b)| {
+                if disjoint {
+                    a.concat(b)
+                } else {
+                    // A recurring dictionary is observed in several zones.
+                    // Without a proof of disjointness do not count it twice.
+                    Cardinality::Estimate(a.rows().max(b.rows()))
+                }
+            }),
             nulls: self
                 .nulls
                 .zip(other.nulls)
@@ -120,19 +143,6 @@ impl ColumnFacts {
     pub fn integer_bounds(&self) -> Option<(i64, i64)> {
         let (lo, hi) = self.bounds?;
         Some((i64::try_from(lo).ok()?, i64::try_from(hi).ok()?))
-    }
-
-    /// Estimate distinct integer keys by the population of a contiguous
-    /// domain. This also covers the dimension side of a join, where there
-    /// can be one row per key. If the range cannot be populated, leave the
-    /// estimate unknown. Clamping a sparse range to the number of rows
-    /// would suggest uniqueness. This estimate never proves uniqueness.
-    #[must_use]
-    pub fn estimated_integer_distinct(&self, rows: u64) -> Option<u64> {
-        let (lo, hi) = self.integer_bounds()?;
-        let span = u64::try_from(i128::from(hi) - i128::from(lo) + 1).ok()?;
-        let values = rows.checked_sub(self.nulls.unwrap_or(0))?;
-        (span != 0 && span <= values).then_some(span)
     }
 
     /// Only exact extrema on a non-null column can supply both host extrema

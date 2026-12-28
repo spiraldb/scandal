@@ -381,9 +381,11 @@ async fn a_new_bind_reuses_only_unchanged_files() -> Result<()> {
         .write(true)
         .open(&second)?
         .set_len(0)?;
-    let table = Arc::new(NextTable::open_with_store([first, second], store).await?);
-    let ctx = SessionContext::new();
-    ctx.register_table("t", table)?;
-    assert!(ctx.sql("SELECT b FROM t").await?.collect().await.is_err());
+    // Planning reads the last footer of a listing.
+    assert!(
+        NextTable::open_with_store([first, second], store)
+            .await
+            .is_err()
+    );
     Ok(())
 }

@@ -1,10 +1,12 @@
 //! Planning cardinality in live rows. These estimates never authorize pruning,
 //! change a physical row domain or consume execution-time selectivity samples.
 
+mod domain;
 mod facts;
 mod group_by;
 mod ranges;
 
+pub use domain::ScanEstimate;
 pub use facts::ColumnFacts;
 pub use group_by::AtomicGroupByCardinalityPolicy;
 #[cfg(test)]
@@ -96,22 +98,58 @@ impl Cardinality {
         predicates: impl IntoIterator<Item = &'a Expression>,
         facts: impl FnMut(FieldOrdinal) -> ColumnFacts,
     ) -> Self {
+        self.estimate(dtype, predicates, facts).cardinality()
+    }
+
+    /// Cost the predicates once, retaining the restrictions on projected
+    /// keys as well as the surviving population.
+    #[must_use]
+    pub fn estimate<'a>(
+        self,
+        dtype: &DType,
+        predicates: impl IntoIterator<Item = &'a Expression>,
+        facts: impl FnMut(FieldOrdinal) -> ColumnFacts,
+    ) -> ScanEstimate {
         let mut predicates = predicates.into_iter().peekable();
-        if predicates.peek().is_none() || self == Self::Exact(0) {
-            return self;
-        }
         let mut estimator = Estimator {
             rows: self.rows(),
             dtype,
             lookup: facts,
             cache: FxHashMap::default(),
+            symbols: FxHashMap::default(),
         };
         let mut group = Group::default();
-        for predicate in predicates {
-            estimator.collect(predicate, false, &mut group);
+        let mut output = self;
+        if predicates.peek().is_some() && self != Self::Exact(0) {
+            for predicate in predicates {
+                estimator.collect(predicate, false, &mut group);
+            }
+            let mut rows = group.other.unwrap_or(self.rows());
+            // Repeated predicates on a key have already been combined.
+            // For distinct fields with explicit population evidence model
+            // independent draws. Unpriced predicates retain the tightest
+            // marginal, so missing evidence cannot multiply discounts.
+            let mut draws = self.rows();
+            for (&field, set) in &group.fields {
+                let facts = estimator.facts(field);
+                let marginal = set.estimate(self.rows(), facts);
+                if set.counted_keys(facts).is_some() && self.rows() > 0 {
+                    draws = u64::try_from(
+                        (u128::from(draws) * u128::from(marginal))
+                            .div_ceil(u128::from(self.rows())),
+                    )
+                    .unwrap_or(draws);
+                }
+                rows = rows.min(marginal);
+            }
+            rows = rows.min(draws);
+            output = Self::Estimate(rows.max(1));
         }
-        let result = estimator.finish(group);
-        Self::Estimate(estimator.count(result).max(1))
+        ScanEstimate {
+            input: self,
+            output,
+            fields: group.fields,
+        }
     }
 }
 
@@ -125,6 +163,7 @@ struct Estimator<'a, F> {
     dtype: &'a DType,
     lookup: F,
     cache: FxHashMap<FieldOrdinal, ColumnFacts>,
+    symbols: FxHashMap<String, i128>,
 }
 
 // Keep comparisons in field coordinates until we have combined overlapping
@@ -176,15 +215,11 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
             {
                 facts.nulls = Some(0);
             }
+            if facts.distinct.is_some() {
+                facts.distinct = facts.distinct(Cardinality::Estimate(self.rows));
+            }
             facts
         })
-    }
-
-    fn count(&mut self, term: Term) -> u64 {
-        match term {
-            Term::Rows(n) => n,
-            Term::Field(field, set) => set.estimate(self.rows, self.facts(field)),
-        }
     }
 
     fn finish(&mut self, mut group: Group) -> Term {
@@ -246,6 +281,13 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
                 }
             },
         }
+    }
+
+    // Intern equality literals for this estimate only. The coordinates
+    // have no lexical order and never participate in range comparisons.
+    fn symbol(&mut self, text: &str) -> i128 {
+        let id = self.symbols.len() as i128;
+        *self.symbols.entry(text.to_owned()).or_insert(id)
     }
 
     fn atomic(&mut self, expr: &Expression, negated: bool) -> Option<Term> {
@@ -321,11 +363,21 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
             if negated && values.iter().any(|v| v.is_null()) {
                 return Some(Term::Rows(0));
             }
-            let keys = values
-                .iter()
-                .filter(|v| !v.is_null())
-                .map(|v| ColumnFacts::coordinate(&dtype, v))
-                .collect::<Option<Vec<_>>>()?;
+            let mut keys = Vec::with_capacity(values.len());
+            for value in values.iter().filter(|v| !v.is_null()) {
+                if matches!(dtype, DType::Utf8(_)) {
+                    let text = value.as_utf8_opt()?.value()?;
+                    if self
+                        .facts(field)
+                        .string_bounds()
+                        .is_none_or(|(lo, hi)| lo <= text.as_str() && text.as_str() <= hi)
+                    {
+                        keys.push(self.symbol(text.as_str()));
+                    }
+                } else {
+                    keys.push(ColumnFacts::coordinate(&dtype, value)?);
+                }
+            }
             return Some(Term::Field(field, Selection::membership(keys, negated)));
         }
         let [lhs, rhs] = expr.children() else {
@@ -340,6 +392,22 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
         };
         if rhs.as_opt::<Literal>().is_some_and(|v| v.is_null()) {
             return Some(Term::Rows(0));
+        }
+        if matches!(op, CompareOperator::Eq | CompareOperator::NotEq)
+            && let Some(text) = rhs.as_opt::<Literal>().and_then(|s| s.as_utf8_opt())
+            && self.facts(field).distinct.is_some()
+        {
+            let text = text.value()?;
+            if self
+                .facts(field)
+                .string_bounds()
+                .is_none_or(|(lo, hi)| lo < hi && lo <= text.as_str() && text.as_str() <= hi)
+            {
+                return Some(Term::Field(
+                    field,
+                    Selection::comparison(op, self.symbol(text.as_str())),
+                ));
+            }
         }
         if let Some(text) = rhs.as_opt::<Literal>().and_then(|s| s.as_utf8_opt())
             && let Some((lo, hi)) = self.facts(field).string_bounds()
@@ -356,10 +424,7 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
                 CompareOperator::Gt if lo > v || hi <= v => lo > v,
                 CompareOperator::Gte if lo >= v || hi < v => lo >= v,
                 _ => {
-                    return Some(Term::Field(
-                        field,
-                        Selection::typical(op == CompareOperator::NotEq),
-                    ));
+                    return Some(Term::Field(field, Selection::opaque_comparison(op)));
                 }
             };
             return Some(if all {
@@ -372,9 +437,7 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
             field,
             match literal(field, rhs) {
                 Some(value) => Selection::comparison(op, value),
-                None if rhs.as_opt::<Literal>().is_some() => {
-                    Selection::typical(op == CompareOperator::NotEq)
-                }
+                None if rhs.as_opt::<Literal>().is_some() => Selection::opaque_comparison(op),
                 None => return None,
             },
         ))
