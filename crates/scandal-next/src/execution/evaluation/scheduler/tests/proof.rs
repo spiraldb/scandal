@@ -445,10 +445,10 @@ fn only_sustained_host_work_pays_for_a_partial_cut() {
 }
 
 #[test]
-fn an_independent_zone_map_can_ride_the_first_test() {
+fn a_passive_map_retires_when_the_first_test_rejects() {
     // If a survives, b's map can save its whole page. Even a miss
     // adds only a byte to the first flight, not a second round trip.
-    let a = ints([0], &[1], 0);
+    let a = ints([2], &[1], 0);
     let b = ColumnPlan::array(
         1,
         DType::Primitive(PType::I64, NonNullable),
@@ -460,9 +460,29 @@ fn an_independent_zone_map_can_ride_the_first_test() {
         small_keys(),
         vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
     );
-    let mut first = first_wave(remote(plan, filter, 2));
-    first.sort_unstable();
-    assert_eq!(first, [0, 100]);
+    let query = Query {
+        rows: None, ordered: false, wanted: Wanted::All,
+        filter: Some(filter.bind(plan.dtype()).unwrap()),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let session = scandal::session::new_scan_session();
+    let config = Config { reads: 2, workers: 2, link: LinkEstimate::OBJECT_STORE, ..Config::new(session.clone()) };
+    let scan = Program::new(plan, query, session).unwrap().drive(config, false).unwrap();
+    let mut worker = scan.driver().unwrap();
+    while !matches!(scan.step(&mut worker, &|| 1).unwrap(), Progress::Idle) {}
+    let root = scan.root.load_full().unwrap();
+    let d = root.as_ref().as_ref().unwrap();
+    let file = d.active[0].load_full().unwrap();
+    let mut wave = [scan.next_read(2).unwrap(), scan.next_read(2).unwrap()];
+    wave.sort_by_key(|read| read.span().offset);
+    let [test, map] = wave;
+    assert_eq!((test.span().offset, map.span().offset), (0, 100));
+    assert!(!map.waiting(|w| w.waiting().is_some()));
+    map.land(3, Ok(vec![0].into()));
+    assert!(!file.released_map_inputs());
+    test.land(4, Ok(vec![0].into()));
+    while matches!(scan.step(&mut worker, &|| 5).unwrap(), Progress::Continue) {}
+    assert!(file.released_map_inputs());
 }
 
 #[test]
