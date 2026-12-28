@@ -233,11 +233,32 @@ unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundT
     return bind;
 }
 
+// Preorder pairs of field ordinal and child count. A leaf asks for the whole value.
+static void AppendProjection(const ColumnIndex &column, const LogicalType &type, vector<idx_t> &out) {
+    out.push_back(column.GetPrimaryIndex());
+    if (type.id() != LogicalTypeId::STRUCT) {
+        out.push_back(0);
+        return;
+    }
+    out.push_back(column.ChildIndexCount());
+    for (const auto &child : column.GetChildIndexes()) {
+        AppendProjection(child, StructType::GetChildType(type, child.GetPrimaryIndex()), out);
+    }
+}
+
 unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
                                                          TableFunctionInitInput &input) {
     const TableScanBindData &bind = input.bind_data->Cast<TableScanBindData>();
 
     vector<idx_t> column_ids(input.column_ids.begin(), input.column_ids.end());
+    vector<idx_t> extracts;
+    if (duckdb_vx_next_rows(bind.ffi_bind)) {
+        for (const auto &column : input.column_indexes) {
+            if (column.HasChildren() && !column.IsVirtualColumn()) {
+                AppendProjection(column, bind.source->types.at(column.GetPrimaryIndex()), extracts);
+            }
+        }
+    }
     duckdb_vx_tfunc_init_input ffi_input = {
         .bind_data = bind.ffi_bind,
         .column_ids = column_ids.data(),
@@ -247,6 +268,8 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
         .filters = reinterpret_cast<duckdb_vx_table_filter_set>(input.filters.get()),
         .client_context = reinterpret_cast<duckdb_client_context>(&context),
         .max_threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads()),
+        .extracts = extracts.data(),
+        .extracts_len = extracts.size(),
     };
 
     duckdb_vx_error error = nullptr;
@@ -436,6 +459,9 @@ bool TableScanPushdownProjectionExpression(ClientContext &,
         }
     }
 
+    if (input.get.GetColumnIds()[input.column_index].HasChildren()) {
+        return false;
+    }
     const auto column = input.get.GetColumnIds()[input.column_index].GetPrimaryIndex();
     auto ffi_expr = reinterpret_cast<duckdb_vx_expr>(const_cast<Expression *>(&input.expr));
     duckdb_vx_error error = nullptr;

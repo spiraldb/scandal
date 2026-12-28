@@ -210,6 +210,46 @@ fn build_unnest_elem_projection_expr(
     Some(pack(packed_fields, elem_dtype.nullability()))
 }
 
+// DuckDB still extracts by ordinal from a full-width vector. Materialize
+// only the requested branches. GetItem propagates nulls down each path.
+fn project_children(
+    expr: Expression,
+    dtype: &DType,
+    count: u64,
+    tree: &mut &[[u64; 2]],
+) -> VortexResult<Expression> {
+    if count == 0 {
+        return Ok(expr);
+    }
+    let Some(fields) = dtype.as_struct_fields_opt() else {
+        vortex_bail!("expected struct in DuckDB projection")
+    };
+    let mut children = fields
+        .names()
+        .iter()
+        .cloned()
+        .zip(
+            fields
+                .fields()
+                .map(|ty| lit(Scalar::null(ty.as_nullable()))),
+        )
+        .collect::<Vec<_>>();
+    for _ in 0..count {
+        let Some((&[index, n], rest)) = tree.split_first() else {
+            vortex_bail!("incomplete DuckDB projection")
+        };
+        *tree = rest;
+        let Some((name, output)) = children.get_mut(index as usize) else {
+            vortex_bail!("invalid DuckDB child index")
+        };
+        let child = fields
+            .field_by_index(index as usize)
+            .vortex_expect("checked index");
+        *output = project_children(get_item(name.clone(), expr.clone()), &child, n, tree)?;
+    }
+    Ok(pack(children, dtype.nullability()))
+}
+
 /// DuckDB's output slots and filters bind before the choice of scan engine.
 pub(crate) fn bind_output(
     init_input: &TableInitInput,
@@ -220,6 +260,17 @@ pub(crate) fn bind_output(
     let bind_data = init_input.bind_data();
     let rows = !bind_data.has_reduction();
     let mut columns = Cow::Borrowed(&bind_data.columns);
+    let mut tree = init_input.extracts();
+    while let Some((&[index, count], rest)) = tree.split_first() {
+        tree = rest;
+        let field = &mut columns.to_mut()[index as usize];
+        field.projection_expr = Some(project_children(
+            field.expression(),
+            &field.dtype,
+            count,
+            &mut tree,
+        )?);
+    }
     let expansion = if let Some(unnest) = &bind_data.unnest {
         let path = FieldPath::from_name(unnest.list_col.as_str());
         let element = UnnestSpec::elem_dtype(&bind_data.dtype, &path)?;

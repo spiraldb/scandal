@@ -625,3 +625,29 @@ fn explain_scan_work() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn separate_slots_for_struct_extracts() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().join("events.parquet");
+    let path = path.display();
+    conn.query(&format!(
+        "COPY (SELECT CASE WHEN i%4<>0 THEN struct_pack(
+           x:=i, nested:=struct_pack(x:=CASE WHEN i%3<>0 THEN -i END)) END ev
+         FROM range(64) t(i)) TO '{path}' (FORMAT parquet)"
+    ))?;
+    for query in [
+        "SELECT ev.x, ev.nested.x FROM @ ORDER BY ALL",
+        "SELECT ev.nested.x FROM @ WHERE ev.x>5 ORDER BY ALL",
+        "SELECT count(ev.nested.x), sum(ev.x) FROM @",
+        "SELECT ev.x::INT FROM @ WHERE ev.nested.x IS NULL ORDER BY ALL",
+    ] {
+        let native = query.replace('@', &format!("read_parquet('{path}')"));
+        let next = query.replace('@', &format!("next_parquet('{path}')"));
+        check_rows(&rows(&conn, &native)?, &rows(&conn, &next)?, query);
+    }
+    Ok(())
+}
