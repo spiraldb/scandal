@@ -9,7 +9,7 @@ mod footer;
 mod flat;
 mod stats;
 
-pub use file::open;
+pub use file::{open, open_tail};
 
 /// Where the writer puts buffers. One that lies elsewhere in memory is copied when it is decoded.
 pub const ALIGNMENT: vortex_buffer::Alignment = vortex_buffer::Alignment::new(64);

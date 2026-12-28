@@ -451,6 +451,7 @@ impl Scheduler {
         let tests = &self.program.query.conditions;
         if !self.speculative
             && ahead >= self.workers
+            && !(self.io.link.flying() > 0 && self.need() > 0)
             && tests.len() > usize::from(self.program.query.deletes)
             && self.program.query.projected > 0
             && !self.first_trip(self.io.link.flying())
@@ -508,7 +509,7 @@ impl Scheduler {
             && !self.speculative
             && self.io.landed.load(Relaxed) == 0
             && self.scan.stock() < self.workers
-            && self.backlog() < self.io.link.estimate().round_trip_bytes()
+            && self.outstanding() < self.io.link.estimate().round_trip_bytes()
     }
 
     fn need(&self) -> usize {

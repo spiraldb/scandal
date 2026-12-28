@@ -141,6 +141,9 @@ fn read_resolved(
 /// Counts of what the native DuckDB I/O path did in this process, for tests and diagnostics.
 #[derive(Default)]
 pub struct NativeIoStats {
+    #[cfg(feature = "_test-harness")]
+    /// First registration in a single-database benchmark process.
+    pub first_store: std::sync::OnceLock<std::sync::Weak<scandal_next::values::Store>>,
     /// Requests reaching FileHandle::Read, including bind and pinned handles.
     pub file_reads: AtomicU64,
     pub file_bytes: AtomicU64,

@@ -144,6 +144,8 @@ impl Bound {
                 )
             }))
         });
+        #[cfg(feature = "_test-harness")]
+        if let Some(values) = &store { NATIVE_IO_STATS.first_store.get_or_init(|| Arc::downgrade(values)); }
         let link = if files.remote {
             LinkEstimate::OBJECT_STORE
         } else {
@@ -405,7 +407,12 @@ impl Files {
             session: &self.session,
             remote: self.remote,
         };
-        (self.open)(input, index, len, &|sidecar| context.sidecar_size(sidecar))
+        let tail = if self.remote {
+            Span::first(index, len, self.list.locations.len(), LinkEstimate::OBJECT_STORE)
+        } else {
+            Span::trailer(index, len)
+        };
+        (self.open)(input, tail, &|sidecar| context.sidecar_size(sidecar))
     }
 
     fn check(&self, index: usize, context: &ClientContextPtr) -> VortexResult<()> {

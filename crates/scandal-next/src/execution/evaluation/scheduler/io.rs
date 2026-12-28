@@ -40,6 +40,13 @@ impl Scheduler {
     pub(super) fn ride(&self, companions: Vec<(u64, Args)>) {
         self.add(true, |queued| {
             let mut makers = vec![];
+            // Concurrent turns can have priced against the same slack.
+            let mut left = self
+                .io
+                .link
+                .estimate()
+                .round_trip_bytes()
+                .saturating_sub(self.outstanding());
             for (from, args) in &companions {
                 if *from >= self.until.load(Acquire) {
                     continue;
@@ -48,12 +55,20 @@ impl Scheduler {
                     if spare(self.reads, self.io.link.flying(), queued, makers.len()) == 0 {
                         break;
                     }
+                    let bytes = u64::from(addr.span.len);
+                    if bytes > left {
+                        continue;
+                    }
+                    let before = makers.len();
                     slot.require(
                         Resume::hint(*from),
                         &mut makers,
                         &(addr.clone(), Arc::downgrade(slot)),
                         drop,
                     );
+                    if makers.len() > before {
+                        left -= bytes;
+                    }
                 }
             }
             makers.into_iter()
@@ -88,18 +103,6 @@ impl Scheduler {
         self.io.bytes.load(Relaxed) + self.io.traffic.flying.load(Relaxed) as u64
     }
 
-    // Before the first completion the host rate describes one transfer.
-    // Concurrent transfers overlap. Once we measure the aggregate drain,
-    // price all the bytes against it.
-    pub(super) fn backlog(&self) -> u64 {
-        let bytes = self.outstanding();
-        if self.io.landed.load(Relaxed) == 0 {
-            bytes / self.io.link.flying().max(1) as u64
-        } else {
-            bytes
-        }
-    }
-
     // Only the queue left after one trip can hide a dependent wave.
     pub(super) fn after_wave(outstanding: u64, link: scandal_next_core::Estimate) -> u64 {
         outstanding.saturating_sub(link.round_trip_bytes())
@@ -127,6 +130,15 @@ impl Driver for Scheduler {
     fn demand(&self) -> usize {
         if self.scan.ended() {
             return 0;
+        }
+        // Independent requests share the wait, but transfer at the
+        // aggregate rate. Pulling queued work never creates more room.
+        if self.io.landed.load(Relaxed) == 0 {
+            let flying = self.io.link.flying();
+            let bytes = self.io.traffic.flying.load(Relaxed) as u64;
+            if flying > 0 && bytes >= self.io.link.estimate().round_trip_bytes() {
+                return 0;
+            }
         }
         if self.scattered() && self.program.query.conditions.is_empty() && !self.speculative {
             let flying = self.io.link.flying();

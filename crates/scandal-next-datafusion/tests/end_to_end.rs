@@ -1020,3 +1020,48 @@ async fn iceberg_address() {
         assert_eq!(text(&ctx,&query.replace('@',base)).await, text(&ctx,answer).await, "{query}");
     }
 }
+
+/// Independent plans sharing both the runtime and the versioned object store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generated_streams() {
+    let cases = std::env::var("SCANDAL_CASE_COUNT")
+        .map(|s| s.parse::<usize>().unwrap())
+        .unwrap_or(32);
+    let dir = TempDir::new().unwrap();
+    let (paths, _) = write(&dir, 4, 512);
+    // Local revisions are eligible for sharing after a whole second.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let store = scandal_next::values::Store::with_workers(1 << 20, 4);
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    let jobs: Vec<_> = (0..8).map(|client| {
+        let ctx = ctx.clone();
+        let store = store.clone();
+        let paths = paths.clone();
+        tokio::spawn(async move {
+            let table = NextTable::open_in_with_store(
+                &ctx.state(), paths.into_iter().map(|p| p.display().to_string()), store,
+            ).await.unwrap();
+            ctx.register_table(format!("t{client}"), Arc::new(table)).unwrap();
+            for case in (client..cases).step_by(8) {
+                let seed = (case as u64).wrapping_mul(6364136223846793005).wrapping_add(1);
+                let lo = (seed >> 32) % 2048;
+                let hi = lo + seed % 1024;
+                let cutoff = (seed >> 16) % 1001;
+                let sql = format!("select a from t{client} where a between {lo} and {hi} and (b is null or b < {cutoff})");
+                let mut actual = vec![];
+                for batch in ctx.sql(&sql).await.unwrap().collect().await.unwrap() {
+                    actual.extend_from_slice(batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values());
+                }
+                actual.sort_unstable();
+                let expected:Vec<i64> = (lo..=hi.min(2047))
+                    .filter(|x| x%11 == 0 || x*7919%1000 < cutoff)
+                    .map(|x| x as i64).collect();
+                assert_eq!(actual, expected, "case {case}");
+            }
+        })
+    }).collect();
+    for job in jobs {
+        job.await.unwrap();
+    }
+    assert!(store.hits() > 0);
+}
