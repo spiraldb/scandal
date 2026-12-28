@@ -26,6 +26,8 @@ impl Drop for Finish<'_> {
 #[derive(Debug)]
 struct CountingObjectStore {
     inner: local::LocalFileSystem,
+    delay: Duration,
+    rate: f64,
     until: Mutex<Instant>,
     counts: Arc<Counts>,
 }
@@ -66,7 +68,7 @@ impl ObjectStore for CountingObjectStore {
         c.peak.fetch_max(c.live.fetch_add(1, Relaxed) + 1, Relaxed);
         let _finish = Finish(c);
         c.calls.fetch_add(1, Relaxed);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(self.delay).await;
         let head = options.head;
         let result = self.inner.get_opts(location, options).await?;
         if !head {
@@ -75,7 +77,7 @@ impl ObjectStore for CountingObjectStore {
             let until = {
                 let mut end = self.until.lock().unwrap();
                 *end =
-                    (*end).max(Instant::now()) + Duration::from_secs_f64(len as f64 / 104857600.);
+                    (*end).max(Instant::now()) + Duration::from_secs_f64(len as f64 / self.rate);
                 *end
             };
             tokio::time::sleep_until(until.into()).await;
@@ -117,11 +119,15 @@ pub(super) async fn run(args: Args, n: usize) -> Result<()> {
     let store = Store::with_workers(256 << 20, 8);
     let counts = Arc::new(Counts::default());
     let root = std::env::var_os("DELAY_ROOT");
+    let delay = std::env::var("LINK_MS").map_or(30, |v| v.parse().unwrap());
+    let rate = std::env::var("LINK_RATE").map_or(104857600., |v| v.parse().unwrap());
     let contexts = futures::future::try_join_all((0..n).map(|_| {
         let server = root.as_ref().map(|r| {
             Arc::new(CountingObjectStore {
                 inner: local::LocalFileSystem::new_with_prefix(r).unwrap(),
                 counts: counts.clone(),
+                delay: Duration::from_millis(delay),
+                rate,
                 until: Mutex::new(Instant::now()),
             })
         });

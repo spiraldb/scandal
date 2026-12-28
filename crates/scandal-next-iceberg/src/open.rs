@@ -174,6 +174,16 @@ impl Table {
         filter: Option<&BoundExpression>,
         session: &VortexSession,
     ) -> VortexResult<Cell<Listing>> {
+        self.manifests_with_link(size, filter, session, Default::default())
+    }
+
+    pub fn manifests_with_link(
+        &self,
+        size: u64,
+        filter: Option<&BoundExpression>,
+        session: &VortexSession,
+        link: scandal_next::scan::LinkEstimate,
+    ) -> VortexResult<Cell<Listing>> {
         let snapshot = self
             .selected
             .clone()
@@ -216,6 +226,7 @@ impl Table {
                     },
                     |path| resolve(&base, path),
                     &session,
+                    link,
                 )?;
                 Ok(Step::Ready(plan, 0))
             });

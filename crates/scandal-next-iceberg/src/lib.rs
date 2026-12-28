@@ -24,7 +24,7 @@ pub fn plan(
     object: impl Fn(&str) -> VortexResult<u32>,
     session: &VortexSession,
 ) -> VortexResult<Arc<Plan>> {
-    plan_at(selected, manifests, object, |p| Ok(p.to_owned()), session)
+    plan_at(selected, manifests, object, |p| Ok(p.to_owned()), session, Default::default())
 }
 
 fn plan_at(
@@ -33,6 +33,7 @@ fn plan_at(
     object: impl Fn(&str) -> VortexResult<u32>,
     resolve: impl Fn(&str) -> VortexResult<String>,
     session: &VortexSession,
+    link: scandal_next::scan::LinkEstimate,
 ) -> VortexResult<Arc<Plan>> {
     let (snapshot, positions) = ResolvedSnapshot::resolve_with_positions(selected, manifests)?;
     // The files of the snapshot, by the numbers their spans use: a device reads them by name. A
@@ -129,7 +130,8 @@ fn plan_at(
         let (object, size, rows, evolution, deletes) = files[i].clone();
         let mapping = mapping.clone();
         let bind_session = plan_session.clone();
-        let footer = scandal_next_parquet::open_with(object, size, &footer_session, move |file| {
+        let tail = Span::first(object, size, count, link);
+        let footer = scandal_next_parquet::open_tail_with(tail, &footer_session, move |file| {
             vortex_ensure!(
                 file.row_ends().last().copied().unwrap_or(0) == rows,
                 "manifest and footer disagree on row count"

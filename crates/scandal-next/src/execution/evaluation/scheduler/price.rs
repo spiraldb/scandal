@@ -623,7 +623,6 @@ impl File {
                         let j = page_at(&self.cols[col], bounds.start);
                         if column[j].get().is_none()
                             && let Some(input) = self.inputs[col][j].lock().as_ref()
-                            && input.finer.is_none()
                         {
                             let page = price.inputs(&input.args, now);
                             if page.slots > 0 {
@@ -634,6 +633,10 @@ impl File {
                 }
                 // All companions share the same exposed wait.
                 let mut left = trip.wait;
+                // Leave the same opportunity to the unopened files. A
+                // speculative projection must not crowd their tests out.
+                let peers = d.groups.len().saturating_sub(self.g).max(1) as f64;
+                let mut payload = (left / peers - trip.work).max(0.);
                 let mut survive = live;
                 let mut next = 0;
                 for (k, col, j, mut page) in pages {
@@ -651,8 +654,13 @@ impl File {
                         page.exclude(a.trip);
                     }
                     if page.slots <= room
+                        && (k != streams.len() || page.work <= payload)
                         && page.rides(survive, left)
                         && let Some(input) = self.inputs[col][j].lock().as_ref()
+                        // A finer address could save every byte but still
+                        // needs a trip. Charge the entire coarse read as
+                        // possible waste, even on a hit.
+                        && (input.finer.is_none() || page.work < survive * left)
                     {
                         let args = if dict.is_some() {
                             &input.args[..input.direct]
@@ -661,6 +669,7 @@ impl File {
                         };
                         out.companions.push((from, args.to_vec()));
                         left = (left - page.work).max(0.);
+                        payload = (payload - page.work).max(0.);
                         room -= page.slots;
                     }
                 }

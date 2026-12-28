@@ -636,6 +636,11 @@ fn resident_file_rejection_needs_no_column_layout() {
 
 #[test]
 fn one_worker_can_fill_the_first_trip_from_independent_files() {
+    first_trip(8, false);
+    first_trip(16, true);
+}
+
+fn first_trip(bytes: u64, payload: bool) {
     let files: Vec<_> = (0..8)
         .map(|i| {
             table(vec![
@@ -655,7 +660,7 @@ fn one_worker_can_fill_the_first_trip_from_independent_files() {
     let config = Config {
         workers: 1,
         reads: 16,
-        link: LinkEstimate::OBJECT_STORE,
+        link: LinkEstimate { latency_ns: 1_000_000, bytes_per_s: bytes * 1000 },
         ..Config::new(scandal::session::new_scan_session())
     };
     let scan = scan::Scan::open(plan, query, config).unwrap();
@@ -673,7 +678,7 @@ fn one_worker_can_fill_the_first_trip_from_independent_files() {
     for i in 0..8 {
         assert!(offsets.contains(&(i * 100)));
     }
-    assert!(offsets.contains(&710), "a cheap projection shares the trip");
+    assert_eq!(offsets.contains(&710), payload);
 }
 
 #[test]

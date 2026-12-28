@@ -263,7 +263,10 @@ impl Bound {
                 allocator:DuckDbAllocator::for_read(bind.session.allocator()),
             };
             let list = file(vec![list.clone()]);
-            let listing = list.load(&table.manifests(list.size()?,filter.filter.as_ref(),&bind.session)?)?;
+            let link = if files.remote { LinkEstimate::OBJECT_STORE } else { Default::default() };
+            let listing = list.load(&table.manifests_with_link(
+                list.size()?, filter.filter.as_ref(), &bind.session, link,
+            )?)?;
             let manifests = file(listing.paths.clone());
             plan = Arc::unwrap_or_clone(manifests.load(&listing.directory)?);
             let paths = plan.objects().iter().map(|(_,o)| String::from_utf8_lossy(&o.name).into_owned()).collect();
