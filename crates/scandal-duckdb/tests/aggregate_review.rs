@@ -9,9 +9,111 @@
 #[path = "../../scandal-next/tests/support/host_aggregates.rs"]
 mod cases;
 
-use scandal_duckdb::{Database, ExtractedValue};
+use scandal_duckdb::{ConnectionRef, Database, ExtractedValue};
+use std::path::PathBuf;
 use tempfile::tempdir;
-use vortex_error::VortexResult;
+use vortex_error::{VortexResult, vortex_err};
+
+fn run(conn: &ConnectionRef, sql: &str) -> cases::Answer {
+    let result = conn.query(sql).map_err(|e| e.to_string())?;
+    let n = result.column_count() as usize;
+    let types = (0..n)
+        .map(|i| format!("{:?}", result.column_type(i)))
+        .collect::<Vec<_>>();
+    let mut rows = vec![];
+    for chunk in result {
+        for row in 0..chunk.len() {
+            rows.push(
+                (0..n)
+                    .map(|col| {
+                        match chunk
+                            .get_vector(col)
+                            .get_value(row, chunk.len())
+                            .unwrap()
+                            .extract()
+                        {
+                            ExtractedValue::Double(0.) => "0".to_string(),
+                            ExtractedValue::Double(x) if !sql.contains("avg(d") => {
+                                format!("{x:.12e}")
+                            }
+                            value => format!("{value:?}"),
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+    rows.sort();
+    Ok((types.join(","), rows))
+}
+
+/// DuckDB adds unscaled DECIMAL(38, s) values in signed HUGEINT
+/// (-2^127..=2^127-1). A partial or final DECIMAL must additionally
+/// have absolute value below 10^38. Different addition orders may hit
+/// either boundary before cancellation. Successful results must agree.
+fn compare(id: usize, sql: &str, native: cases::Answer, next: cases::Answer) -> bool {
+    if let (Err(error), Ok(_)) | (Ok(_), Err(error)) = (&native, &next)
+        && (sql.contains("sum(d") || sql.contains("avg(d"))
+        && (error.contains("Overflow in HUGEINT addition")
+            || error.contains("AVG sum overflow")
+            || error.contains("does not fit in precision of decimal(38,"))
+    {
+        return true;
+    }
+    cases::compare(id, sql, native, next)
+}
+
+fn check_decimals(conn: &ConnectionRef, seed: usize, files: &[PathBuf]) -> usize {
+    let mut failures = 0;
+    let paths = files
+        .iter()
+        .map(|p| format!("'{}'", p.display()))
+        .collect::<Vec<_>>()
+        .join(",");
+    for sql in cases::DECIMAL_QUERIES {
+        let query = |reader| sql.replace("from t", &format!("from {reader}_parquet([{paths}])"));
+        let actual = query("next");
+        let plan = run(conn, &format!("explain (format json) {actual}")).unwrap();
+        let plan = plan.1[0].join("");
+        assert!(
+            plan.contains("Grouped Measures") || plan.contains("Aggregations"),
+            "seed {seed}: {actual} {plan}"
+        );
+        if !compare(seed, sql, run(conn, &query("read")), run(conn, &actual)) {
+            failures += 1;
+        }
+    }
+    failures
+}
+
+#[test]
+fn decimal_totals() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for workers in [1, 4] {
+        conn.query(&format!("SET threads={workers}"))?;
+        for parts in [1, 2, 4] {
+            for scenario in 0..4 {
+                let dir = tempdir()?;
+                let (_, files) = cases::overflow(dir.path(), scenario, parts);
+                if parts == 1 && scenario == 0 {
+                    // The native reader can fail on the second value. Check
+                    // cancellation independently while the total is still one state.
+                    let sql = format!("select sum(d) from next_parquet('{}')", files[0].display());
+                    let (_, rows) = run(&conn, &sql).map_err(|e| vortex_err!("{e}"))?;
+                    assert_eq!(rows, [["Decimal(38, 2, 0)"]]);
+                }
+                assert_eq!(
+                    check_decimals(&conn, scenario, &files),
+                    0,
+                    "parts {parts}, workers {workers}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn generated_aggregates() -> VortexResult<()> {
@@ -20,36 +122,6 @@ fn generated_aggregates() -> VortexResult<()> {
     scandal_duckdb::initialize(&db)?;
     let conn = db.connect()?;
     conn.query("SET threads=1")?;
-    let run = |sql: &str| -> cases::Answer {
-        let result = conn.query(sql).map_err(|e| e.to_string())?;
-        let n = result.column_count() as usize;
-        let types = (0..n)
-            .map(|i| format!("{:?}", result.column_type(i)))
-            .collect::<Vec<_>>();
-        let mut rows = vec![];
-        for chunk in result {
-            for row in 0..chunk.len() {
-                rows.push(
-                    (0..n)
-                        .map(|col| {
-                            match chunk
-                                .get_vector(col)
-                                .get_value(row, chunk.len())
-                                .unwrap()
-                                .extract()
-                            {
-                                ExtractedValue::Double(0.) => "0".to_string(),
-                                ExtractedValue::Double(x) => format!("{x:.12e}"),
-                                value => format!("{value:?}"),
-                            }
-                        })
-                        .collect::<Vec<_>>(),
-                );
-            }
-        }
-        rows.sort();
-        Ok((types.join(","), rows))
-    };
     let mut failures = 0;
     let mut errors = 0;
     let seeds = cases::seeds();
@@ -57,6 +129,9 @@ fn generated_aggregates() -> VortexResult<()> {
     for seed in seeds {
         let path = dir.path().join(format!("{seed}-a.parquet"));
         drop(cases::input(seed, &path));
+        let (_, files) = cases::files(seed, dir.path());
+        failures += check_decimals(&conn, seed, &files);
+        comparisons += cases::DECIMAL_QUERIES.len();
         let first = path.display();
         let other = dir.path().join(format!("{seed}-b.parquet"));
         conn.query(&format!(
@@ -78,11 +153,11 @@ fn generated_aggregates() -> VortexResult<()> {
                         &format!("from {reader}_parquet(['{first}', '{}'])", other.display()),
                     )
             };
-            let native = run(&query("read"));
-            let next = run(&query("next"));
+            let native = run(&conn, &query("read"));
+            let next = run(&conn, &query("next"));
             comparisons += 1;
             errors += usize::from(native.is_err() && next.is_err());
-            if !cases::compare(seed * queries.len() + j, sql, native, next) {
+            if !compare(seed * queries.len() + j, sql, native, next) {
                 failures += 1;
             }
         }
