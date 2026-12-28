@@ -29,8 +29,7 @@ There is no region, no owner of a tail, no cut, no request to divide.
 
 ## How far ahead
 
-`owner.md` 10 to 12 is the rule: "we explore just enough to keep I/O fed, and I/O is just enough work so we never stall waiting for I/O",
-"keep queue sizes small but always populated", by queue lengths and drain speeds. It is one rule, with no case for a kind of scan:
+`owner.md` 10 to 12 is the rule: explore just enough to keep I/O fed and issue just enough I/O to avoid stalling on I/O, keeping queues small and populated from live queue lengths and drain speeds. It is one rule, with no case for a kind of scan:
 
 - **Three queues**, each measured in time to drain at the rate it drains now: bytes wanted and not taken; reads in flight and landed work;
   finished work the host hasn't taken. A worker takes the role whose queue is furthest below its mark (`Marks`, `Role::choose`, as they are).

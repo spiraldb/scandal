@@ -1,6 +1,6 @@
 # Brief: a core in which these bugs can't be written
 
-The owner's instruction: "If you keep finding errors like lost wake ups etc, you need to think of the architecture and APIs rather than fiddly fixes that will have a really long tail. Make it harder, ideally impossible, to be wrong in the first place."
+The requirement from the owner: when errors such as lost wake-ups keep recurring, fix the architecture and APIs rather than adding long-tail patches, so writing the mistake becomes hard or impossible in the first place.
 
 Reviews found dozens of defects of few families: lost or empty waits, failures nobody hears, demand counted wrongly, reads issued for work that is gone or not yet published, memory charged twice or never. D48 answered with a better protocol (waiters, epochs, inboxes, failure lists, a gate at dispatch) and a Loom model to prove it. The model and two critics kept finding holes. That protocol is stopped.
 

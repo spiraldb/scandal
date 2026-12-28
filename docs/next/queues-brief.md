@@ -1,14 +1,14 @@
 # Brief: queues, adaptive workers and keyed work
 
-## The owner's design, in their words
+## Requirements from `owner.md`
 
-- "we explore just enough to keep I/O fed, and I/O is just enough work so we never stall waiting for I/O, but not so far ahead that we do work we may have realised we didn't need. [...] Everything is like adaptive queues and workers deciding whether to explore the frontier, do CPU work, do I/O work etc."
-- "workers choosing which frontiers to push should all be based on adaptive queuing theory to keep queue sizes small but always populated."
-- "workers assuming the same role in consecutive loops. So we may have 2 I/O workers, 1 frontier worker, 8 CPU workers for example. Ideally we end up in steady state like this to minimize work stealing and contention." (BtrBlocks/AnyBlob section 4, Umbra)
-- "workers being adaptive to queue lengths and drain speeds"
-- "idempotency keys for byte ranges and decode work to allow for reuse"
-- "I'm ok with formats working out the keys. And also scopes, so engine can drop cached values."
-- "Make it harder, ideally impossible, to be wrong in the first place." "No futures in the core." "The API design and architecture itself prevents bugs." "Format APIs should be very simple." "Focus on happy paths."
+- Explore just enough to keep I/O fed, and issue just enough I/O that execution never stalls waiting for I/O, without working so far ahead that work is done before pruning or limits show it was unneeded. Model execution as adaptive queues where workers choose between exploring the frontier, CPU work and I/O work.
+- Base worker stage selection on adaptive queuing theory to keep queues small while always populated.
+- Workers keep the same role across consecutive turns (for example, 2 I/O workers, 1 frontier worker and 8 CPU workers in steady state) to minimize work stealing and contention (BtrBlocks/AnyBlob section 4, Umbra).
+- Adapt worker choices to live queue lengths and drain speeds.
+- Give byte ranges and decode work idempotency keys so work can be reused.
+- Formats may supply both keys and scopes so the engine can drop cached values by scope.
+- Design the API and architecture so bugs are hard or impossible to write; keep futures out of the core; keep format APIs simple; focus on happy paths first.
 
 These are requirements. A design may say what one costs; it may not drop one.
 
@@ -17,7 +17,7 @@ These are requirements. A design may say what one costs; it may not drop one.
 - One owner behind one lock with a fixed order of choice (output, room, reads, work, exploring) and constants (`ahead` batches, packet size). Correct: 58 scenarios, every order of small scans, 20,000 random scans. Slow: at 32 workers it keeps 41 to 43% (large batches), 49 to 51% (small), 31 to 35% (dictionary) of the same work without a scheduler, and 17 to 34% when a device thread lands the reads. The lock is held 55 to 79% of the time. At one worker it keeps 93 to 97%.
 - Before it, locks per slot and registry with counted wakes: some thirty defects of one family (lost wakes, counts that disagree with states).
 - An experiment with sticky roles inside that registry lost (`rounds/roles.md`). It had no queues with lengths and drain rates; roles were a preference in the choice under one lock. It says little about this design.
-- Keys written by hand by formats gave one identity to different values in three readers (`reviews/codex-keys.md`). They were global and spelled out by hand. Keys by formats are accepted (see the owner's words); what has to change is that a mistake is hard to make and is caught.
+- Keys written by hand by formats gave one identity to different values in three readers (`reviews/codex-keys.md`). They were global and spelled out by hand. Keys by formats are accepted (see `owner.md`); what has to change is that a mistake is hard to make and is caught.
 
 ## A direction to attack
 
