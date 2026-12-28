@@ -113,8 +113,8 @@ pub struct Link {
         reason = "Use the same lock and poison recovery as the Loom model."
     )]
     totals: Mutex<Totals>,
-    // Setup, mean size, busy throughput, mean duration and fitted speed.
-    told: [AtomicU64; 5],
+    // Setup, mean size, busy throughput, mean duration, fitted speed and aggregate delivery.
+    told: [AtomicU64; 6],
     out: AtomicU64,
 }
 
@@ -182,10 +182,16 @@ impl Link {
         t.to = t.to.max(landed);
         let (begun, rate) = t.reads.link(self.prior, t.weight);
         let drain = t.reads.size * t.reads.n / t.busy;
+        // Overlapping transfers expose setup once. Subtract at most
+        // one fitted wait from busy time. Never count a transfer as
+        // faster than all completed samples running in parallel.
+        let shared = begun.min(self.prior.latency_ns as f64);
+        let transfer = (t.busy - shared).max(t.reads.size / rate.max(drain));
+        let delivery = t.reads.size * t.reads.n / transfer;
         for (told, now) in
             self.told
                 .iter()
-                .zip([begun, t.reads.size, drain, t.reads.ns, rate.max(drain)])
+                .zip([begun, t.reads.size, drain, t.reads.ns, rate.max(drain), delivery])
         {
             told.store(now.to_bits(), Relaxed);
         }
@@ -204,6 +210,14 @@ impl Link {
     /// Use the same fitted latency and throughput as evidence pricing.
     pub fn scatter_gap(&self, depth: usize) -> u64 {
         self.estimate().round_trip_bytes() / depth.max(1) as u64
+    }
+
+    /// Transfer capacity observed across streams. Only landings can
+    /// increase it. Individual reads still pay the fitted wire price.
+    pub fn capacity(&self) -> Estimate {
+        let mut link = self.estimate();
+        link.bytes_per_s = link.bytes_per_s.max((self.told(5) * 1e9).round() as u64);
+        link
     }
 
     /// Mean bytes in the same sample as the issue-to-landing time.
@@ -308,6 +322,24 @@ mod tests {
                     link.estimate()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn delivery_grows_only_after_concurrent_transfers_land() {
+        let link = Link::new(STORE);
+        let initial = STORE.round_trip_bytes();
+        for _ in 0..8 {
+            link.issue();
+        }
+        assert_eq!(link.capacity().round_trip_bytes(), initial);
+        let serial = Link::new(STORE);
+        for n in 1..=8 {
+            serial.land(1_000_000, 0, STORE.latency_ns + n * 1_000_000);
+            assert_eq!(serial.capacity().bytes_per_s, STORE.bytes_per_s);
+            link.land(1_000_000, 0, STORE.latency_ns + 1_000_000);
+            link.settle();
+            assert!(link.capacity().round_trip_bytes().abs_diff(initial * n) < n + 1);
         }
     }
 
