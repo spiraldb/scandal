@@ -431,8 +431,11 @@ impl File {
             });
             let chain = order.iter().copied()
                 .filter(|&k| !self.ranked || k != state.1.len())
-                .map(|k| (1. - steps[k].reject, steps[k].cpu * workers, std::mem::take(&mut streams[k].1)));
-            d.io.predict(self.position(i), proof.into_iter().chain(chain));
+                .map(|k| {
+                    let args = std::mem::take(&mut streams[k].1);
+                    (1. - steps[k].reject, steps[k].cpu * workers, args)
+                });
+            d.io.predict(self.position(i), self.strips.len(), proof.into_iter().chain(chain));
         }
         let Some(Offer { map, args, .. }) = winner else {
             return Some((head, ticket));

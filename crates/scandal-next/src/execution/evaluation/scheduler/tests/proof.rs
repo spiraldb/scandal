@@ -756,22 +756,24 @@ fn pulling_does_not_multiply_the_first_trip() {
 }
 #[test]
 fn one_hit_in_a_thousand_wide_files() {
-    let (bytes, _) = wide(1000);
-    assert!(bytes <= 11_000_000 + LinkEstimate::OBJECT_STORE.round_trip_bytes());
+    let (bytes, _) = wide(1000, 1_000_000_000);
+    assert_eq!(bytes, 11_000_000);
 }
 
 #[test]
 fn ten_outputs_share_one_wait() {
-    assert_eq!(wide(1).1, 10_001_000);
+    assert_eq!(wide(1, 1_000_000_000).1, 10_001_000);
+    // Any one output would fit with this rate. The delivery cannot.
+    assert_eq!(wide(1, 100_000_000).1, 1_000);
 }
 
 #[test]
 fn wide_table_counts_unopened_files() {
     // Conditional demand for ten 10 MB deliveries exceeds a trip.
-    assert_eq!(wide(10).1, 10_000);
+    assert_eq!(wide(10, 1_000_000_000).1, 10_000);
 }
 
-fn wide(files: u64) -> (u64, u64) {
+fn wide(files: u64, bytes_per_s: u64) -> (u64, u64) {
     let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let schema = DType::Struct(
@@ -807,7 +809,7 @@ fn wide(files: u64) -> (u64, u64) {
     let config = Config {
         workers: 8,
         reads: usize::MAX,
-        link: LinkEstimate::OBJECT_STORE,
+        link: LinkEstimate { bytes_per_s, ..LinkEstimate::OBJECT_STORE },
         ..Config::new(scandal::session::new_scan_session())
     };
     let scan = scan::Scan::open(

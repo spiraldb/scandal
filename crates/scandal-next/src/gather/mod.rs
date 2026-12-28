@@ -761,8 +761,7 @@ impl Driver for Gather {
     }
     fn more(&self) -> usize {
         let count = self.io.available();
-        if count == 0 {return 0}
-        if self.failure.get().is_some() {
+        if count == 0 || self.failure.get().is_some() {
             return 0;
         }
         let flying = self.io.link.flying();
@@ -781,7 +780,8 @@ impl Driver for Gather {
         self.depth
             .saturating_sub(flying)
             .saturating_sub(self.ready.len().saturating_sub(self.workers))
-            .min((free / mean).max(usize::from(flying == 0))).min(count)
+            .min((free / mean).max(usize::from(flying == 0)))
+            .min(count)
     }
     fn gap_limit(&self) -> impl Fn(&crate::decode::scope::Address) -> u64 {
         // Blocks release their inputs independently. Price gaps against

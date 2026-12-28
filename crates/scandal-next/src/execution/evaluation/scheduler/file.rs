@@ -109,15 +109,7 @@ impl Scheduler {
         let (file, Range { start: base, end }, at, parent) = self.groups[g].clone();
         let request = |args: &Args| {
             let mut pending = vec![];
-            io::fetch(
-                self,
-                at,
-                after,
-                &mut pending,
-                Some(((g, Goal::Describe), None)),
-                0,
-                args,
-            );
+            io::fetch(self, at, after, &mut pending, (op, None), 0, args);
             self.offer(pending);
         };
         let selected_rows = program.query.rows.as_ref().map(|set| {

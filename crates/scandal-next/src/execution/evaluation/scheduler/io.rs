@@ -1,4 +1,4 @@
-//! Scan-specific subscriptions and priority for the shared read queue.
+//! Scan-specific subscriptions and admission for the shared read queue.
 use super::*;
 pub(super) use crate::reads::bytes;
 pub(super) type Arg = scope::Arg<Resume<Op>>;
@@ -9,14 +9,14 @@ pub(super) fn fetch(
     from: u64,
     after: &scandal_next_core::work::Await<'_, Op, Seat, vortex_error::VortexError>,
     wants: &mut Args,
-    op: Option<Op>,
+    op: Op,
     i: usize,
     args: &Args,
 ) {
     if from >= d.until.load(Acquire) {
         return;
     }
-    after.after(op, i, from, args, wants);
+    after.after(Some(op), i, from, args, wants);
     // Rank may have passed while we joined an existing maker.
     let end = d.until.load(Acquire);
     if from >= end {
@@ -95,11 +95,8 @@ impl Driver for Scheduler {
         Some(Resume::hint(at))
     }
     fn unopened(&self) -> usize {
-        if self.until.load(Acquire) == u64::MAX {
-            self.groups.len() - self.layouts.load(Acquire)
-        } else {
-            0
-        }
+        if self.until.load(Acquire) < u64::MAX { return 0; }
+        self.groups.len() - self.layouts.load(Acquire)
     }
     fn visit(&self, piece: &std::sync::Weak<Slot<VortexResult<Bytes>, Self::User>>) -> (u64, f64) {
         let mut at = u64::MAX;
@@ -112,12 +109,14 @@ impl Driver for Scheduler {
         if self.prefix || self.top.is_some() {
             let first = self.history.lock().first_key_value().map_or(at, |(&f, _)| f);
             let rows = at.saturating_sub(first);
-            let left = self.needed.load(Acquire).max(1);
-            if self.prefix && rows >= left {
-                return (at, (1. - rows as f64 * self.survival() / left as f64).clamp(f64::EPSILON, 1. - f64::EPSILON));
+            let left = self.needed.load(Acquire);
+            if self.prefix && left > 0 && rows >= left {
+                let p = 1. - rows as f64 * self.survival() / left as f64;
+                return (at, p.clamp(f64::EPSILON, 1. - f64::EPSILON));
             }
-            if rows > 0 && self.top.is_some() {
-                return (at, 1. / (1. + rows as f64 / left as f64));
+            if let Some(top) = &self.program.query.top && rows >= top.request.limit && rows > 0 {
+                let n = top.request.limit.max(1) as f64;
+                return (at, n / (n + rows as f64));
             }
         }
         (at, 1.)
@@ -145,7 +144,9 @@ impl Driver for Scheduler {
         }
         // Before CPU per landing is known, independent inputs of
         // turns already planned can travel together.
-        if self.io.count.load(Acquire) == 0 || self.io.landed.load(Relaxed) == 0 && self.scan.stock() < self.workers {
+        if self.io.count.load(Acquire) == 0
+            || self.io.landed.load(Relaxed) == 0 && self.scan.stock() < self.workers
+        {
             return count.min(self.reads.saturating_sub(self.io.link.flying()));
         }
         count.min(self.need())

@@ -1,14 +1,13 @@
 //! Subscription, pulling and landing. Only a pull chooses a physical extent.
-mod live;
 mod ahead;
-use std::collections::BTreeSet;
+mod live;
 use crate::decode::scope::{self, Address, Args};
 use crate::plan::{Object, Span};
 use crate::seam::Bytes;
 use parking_lot::Mutex;
 use scandal_next_core::Link;
 use scandal_next_core::work::{Ask, Charge, Memory, Slot};
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Weak};
 use vortex_buffer::ByteBuffer;
@@ -105,9 +104,15 @@ impl<W> Queue<W> {
 
 impl<W> Reads<W> {
     pub(crate) fn available(&self) -> usize {
-        if self.blocked.load(Acquire) { return 0 }
-        self.count.load(Acquire).max(usize::from(self.ready.load(Acquire)
-            || self.deferred.load(Acquire) && self.link.flying() == 0))
+        // Even when a request was refused credit, the last landing
+        // must let the next real dependency reach the borrower.
+        if self.deferred.load(Acquire) && self.traffic.flying.load(Acquire) == 0 {
+            return self.count.load(Acquire).max(1);
+        }
+        if self.blocked.load(Acquire) {
+            return 0;
+        }
+        self.count.load(Acquire).max(usize::from(self.ready.load(Acquire)))
     }
 
     pub fn new(
@@ -126,12 +131,14 @@ impl<W> Reads<W> {
             count: Default::default(),
             bytes: Default::default(),
             blocked: Default::default(),
-            ready: Default::default(), deferred: Default::default(),
+            ready: Default::default(),
+            deferred: Default::default(),
             landed: Default::default(),
             live: Arc::default(),
             queue: Mutex::new(Queue {
                 pending: BTreeMap::new(),
-                order: Default::default(), ahead: Default::default(),
+                order: Default::default(),
+                ahead: Default::default(),
                 subscriptions: vec![],
             }),
         }
@@ -178,11 +185,16 @@ impl<W> Reads<W> {
             }
         }
         let mut bytes = 0;
+        queue.ahead.retain(&mut keep);
+        self.deferred.store(queue.ahead.required(), Release);
+        self.ready.store(queue.ahead.any(), Release);
         let queue = &mut *queue;
         queue.pending.retain(|key, (at, pieces)| {
             pieces.retain(|piece| piece.upgrade().is_some_and(|s| keep(&s, false)));
             bytes += pieces.len() as u64 * u64::from(key.span.len);
-            if pieces.is_empty() { queue.order.remove(&(*at,key.clone())); }
+            if pieces.is_empty() {
+                queue.order.remove(&(*at, key.clone()));
+            }
             !pieces.is_empty()
         });
         self.traffic.withdrawn.fetch_add(
@@ -345,7 +357,7 @@ impl<D: Driver> Flight<D> {
                 slot.issued.store(0, Relaxed);
             }
         }
-        d.add(false, |_| self.pieces.into_iter());
+        d.add(false, self.pieces);
         d.settle()
     }
 }
@@ -388,11 +400,7 @@ pub(crate) trait Driver: Sized {
         true
     }
 
-    fn add<I: Iterator<Item = Instance<Self::User>>>(
-        &self,
-        first: bool,
-        args: impl FnOnce(usize) -> I,
-    ) {
+    fn add(&self, first: bool, args: impl IntoIterator<Item = Instance<Self::User>>) {
         let io = self.reads();
         let mut cancelled = vec![];
         let mut queue = io.queue.lock();
@@ -403,7 +411,7 @@ pub(crate) trait Driver: Sized {
                 .retain(|p| p.upgrade().is_some_and(|s| s.get().is_none()));
         }
         let mut added = 0;
-        for (key, piece) in args(queue.pending.len()) {
+        for (key, piece) in args {
             if !self.wanted(&piece, &mut cancelled) {
                 continue;
             }
@@ -414,22 +422,21 @@ pub(crate) trait Driver: Sized {
             if first && p < 1. {
                 queue.ahead.defer(at, p, (key, piece));
                 io.deferred.store(true, Release);
-                io.ready.store(true, Release);
             } else {
                 added += u64::from(key.span.len);
                 queue.push(at, key, piece);
             }
         }
         io.blocked.store(false, Release);
+        if queue.ahead.any() {
+            io.ready.store(true, Release);
+        }
         io.bytes.fetch_add(added, AcqRel);
         io.count.store(queue.pending.len(), Release);
     }
 
     fn subscribe(&self, args: Args<Self::User>) {
-        self.add(true, |_| {
-            args.into_iter()
-                .map(|(addr, slot)| (addr, Arc::downgrade(&slot)))
-        });
+        self.add(true, args.into_iter().map(|(addr, slot)| (addr, Arc::downgrade(&slot))));
         self.changed()
     }
 
@@ -462,7 +469,7 @@ pub(crate) trait Driver: Sized {
         }
     }
 
-    // 6. Only a pull takes spans, in object and offset order, discarding those past the limit.
+    // Take the first visit, then extend its range in physical order.
     fn form(self: &Arc<Self>, now: u64) -> Option<Flight<Self>> {
         let mut cancelled = vec![];
         let gap = self.gap_limit();
@@ -473,12 +480,14 @@ pub(crate) trait Driver: Sized {
             return None;
         }
         let io = self.reads();
-        if queue.pending.is_empty() {
+        let flying = io.traffic.flying.load(Acquire) != 0;
+        if queue.pending.is_empty() || !flying && queue.ahead.required() {
             let link = io.link.estimate();
-            let flying = io.link.flying() != 0;
             let room = !flying || (io.traffic.flying.load(Relaxed) as u64) < link.round_trip_bytes();
             io.ready.store(false, Release);
-            if !room { return None }
+            if !room || !queue.ahead.required() && io.memory.available() == 0 {
+                return None;
+            }
             let (at, real, pieces) = queue.ahead.buy(link, now, flying, self.unopened())?;
             io.deferred.store(queue.ahead.required(), Release);
             io.ready.store(queue.ahead.any(), Release);
@@ -487,10 +496,16 @@ pub(crate) trait Driver: Sized {
                     let Some(slot) = piece.upgrade() else { continue };
                     let mut makers = vec![];
                     slot.require(Self::hint(at).unwrap(), &mut makers, &(), Self::landed);
-                    if makers.is_empty() { continue }
+                    if makers.is_empty() {
+                        continue;
+                    }
                 }
-                if !self.wanted(&piece, &mut cancelled) { continue }
-                if !real && self.track() { queue.subscriptions.push(piece.clone()); }
+                if !self.wanted(&piece, &mut cancelled) {
+                    continue;
+                }
+                if !real && self.track() {
+                    queue.subscriptions.push(piece.clone());
+                }
                 io.bytes.fetch_add(u64::from(key.span.len), AcqRel);
                 queue.push(at, key, piece);
             }
@@ -501,7 +516,7 @@ pub(crate) trait Driver: Sized {
             .is_some_and(|(_, (_, v))| v.iter().all(|p| p.strong_count() == 0))
         {
             let (addr, (at, slots)) = queue.pending.pop_first().unwrap();
-            queue.order.remove(&(at,addr.clone()));
+            queue.order.remove(&(at, addr.clone()));
             self.reads()
                 .bytes
                 .fetch_sub(slots.len() as u64 * u64::from(addr.span.len), AcqRel);
@@ -605,7 +620,7 @@ pub(crate) trait Driver: Sized {
                 break;
             }
             let (address, (at, slots)) = next.remove_entry();
-            queue.order.remove(&(at,address.clone()));
+            queue.order.remove(&(at, address.clone()));
             bytes += slots.len() as u64 * u64::from(span.len);
             if !useful {
                 continue;

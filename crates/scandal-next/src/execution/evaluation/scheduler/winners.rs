@@ -25,6 +25,7 @@ impl Ranking {
     // Withdraw unpulled hints when the snapshot changes. A required
     // subscriber sharing the same slot always keeps its read.
     fn withdraw(&self, d: &Scheduler) {
+        self.offered.store(false, Release);
         for at in self.pending.lock().drain(..) {
             d.io.forget(at);
         }
@@ -78,7 +79,7 @@ impl Ranking {
             if !wants.is_empty() {
                 let at = file.position(i);
                 let p = 1. / (1. + left as f64);
-                d.io.predict(at, [(p, 0., vec![]), (1., 0., wants)]);
+                d.io.predict(at, file.strips.len(), [(p, 0., vec![]), (1., 0., wants)]);
                 self.pending.lock().push(at);
             }
         }

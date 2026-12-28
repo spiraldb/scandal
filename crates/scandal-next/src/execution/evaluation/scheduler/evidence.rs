@@ -136,15 +136,8 @@ impl File {
             let (col, i) = match want {
                 Want::Page(col, i) => (col, i),
                 Want::Evidence(i, goal, args, buy) => {
-                    io::fetch(
-                        d,
-                        self.position(i),
-                        after,
-                        &mut pending,
-                        Some(((self.g, goal), Some(buy))),
-                        i,
-                        &args,
-                    );
+                    let op = ((self.g, goal), Some(buy));
+                    io::fetch(d, self.position(i), after, &mut pending, op, i, &args);
                     continue;
                 }
             };
@@ -189,15 +182,12 @@ impl File {
                     input.finer = None
                 }
             }
-            io::fetch(
-                d,
-                self.position(self.users(page).next().unwrap()),
-                after,
-                &mut pending,
-                Some(((self.g, goal), None)),
-                i,
-                &guard.as_ref().unwrap().args,
+            let from = self.visits.get().map_or_else(
+                || self.at + page.rows.start,
+                |_| self.position(self.users(page).next().unwrap()),
             );
+            let args = &guard.as_ref().unwrap().args;
+            io::fetch(d, from, after, &mut pending, ((self.g, goal), None), i, args);
         }
         pending
     }
