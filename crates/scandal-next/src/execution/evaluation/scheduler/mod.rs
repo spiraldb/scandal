@@ -191,14 +191,13 @@ type Expose<'a> = dyn Fn(usize, Goal, usize, u64) + 'a;
 type SendWork<'a> = Push<'a, Op>;
 #[derive(Clone)]
 enum Want {
-    Page(usize, usize, bool),
+    Page(usize, usize),
     Evidence(usize, Goal, Args, Arc<Purchase>),
 }
 #[derive(Default)]
 struct Fields {
     at: u64,
     wants: Vec<Want>,
-    companions: Vec<(u64, Args)>,
 }
 
 fn halfway(mean: u64, ns: u64) -> u64 {
@@ -461,6 +460,13 @@ impl Scheduler {
     fn heap(&self) -> bool {
         !self.program.order.is_empty() && !self.ordered && !self.prefix
     }
+    fn survival(&self) -> f64 {
+        self.program.query.conditions.iter()
+            .map(|c| self.program.rates[&Work(Goal::Test(c.id()))].get(c.generation()).filter())
+            .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
+            .map(|(_, cut, _)| 1. - cut)
+            .product()
+    }
     fn admit(&self, start: u64, file: Option<usize>) -> bool {
         let path = self.history.lock();
         let (head, ahead) = Self::exposure(&path, start);
@@ -502,16 +508,7 @@ impl Scheduler {
         }
         if self.prefix {
             let from = first.unwrap_or(self.groups[row_file].2);
-            let book = &self.program.rates;
-            let survive = self
-                .program
-                .query
-                .conditions
-                .iter()
-                .map(|c| book[&Work(Goal::Test(c.id()))].get(c.generation()).filter())
-                .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
-                .map(|(_, cut, _)| 1. - cut)
-                .product::<f64>();
+            let survive = self.survival();
             if start.saturating_sub(from) as f64 * survive >= self.needed.load(Acquire) as f64 {
                 return false;
             }
@@ -538,7 +535,7 @@ impl Scheduler {
             && !self.speculative
             && self.io.landed.load(Relaxed) == 0
             && self.scan.stock() < self.workers
-            && self.outstanding() < self.io.link.estimate().round_trip_bytes()
+            && self.io.outstanding() < self.io.link.estimate().round_trip_bytes()
     }
 
     fn need(&self) -> usize {
@@ -793,12 +790,8 @@ impl Scheduler {
                     seat,
                     now,
                 )?;
-                let companions = std::mem::take(&mut fields.companions);
                 if !fields.wants.is_empty() {
                     self.offer(file.offer(self, fields, after))
-                }
-                if !companions.is_empty() {
-                    self.ride(companions)
                 }
             }
             // The reads include file descriptions, so their work

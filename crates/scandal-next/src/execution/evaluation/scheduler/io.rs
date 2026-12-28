@@ -35,47 +35,6 @@ impl Scheduler {
         )
     }
 
-    // Only passive subscriptions here. Count all makers from this and
-    // concurrent turns under the same queue lock that admits the slots.
-    pub(super) fn ride(&self, companions: Vec<(u64, Args)>) {
-        self.add(true, |queued| {
-            let mut makers = vec![];
-            // Concurrent turns can have priced against the same slack.
-            let mut left = self
-                .io
-                .link
-                .estimate()
-                .round_trip_bytes()
-                .saturating_sub(self.outstanding());
-            for (from, args) in &companions {
-                if *from >= self.until.load(Acquire) {
-                    continue;
-                }
-                for (addr, slot) in args {
-                    if spare(self.reads, self.io.link.flying(), queued, makers.len()) == 0 {
-                        break;
-                    }
-                    let bytes = u64::from(addr.span.len);
-                    if bytes > left {
-                        continue;
-                    }
-                    let before = makers.len();
-                    slot.require(
-                        Resume::hint(*from),
-                        &mut makers,
-                        &(addr.clone(), Arc::downgrade(slot)),
-                        drop,
-                    );
-                    if makers.len() > before {
-                        left -= bytes;
-                    }
-                }
-            }
-            makers.into_iter()
-        });
-        self.changed();
-    }
-
     pub(super) fn offer(&self, args: Args) {
         // Joining an existing maker can make its read urgent. Recheck
         // once after the whole turn. New wants already do this in add.
@@ -96,11 +55,6 @@ impl Scheduler {
             return;
         }
         self.subscribe(args)
-    }
-
-    // Independent transfers can cover a wait until they land.
-    pub(super) fn outstanding(&self) -> u64 {
-        self.io.outstanding()
     }
 
     pub(super) fn gap(&self) -> u64 {
@@ -137,8 +91,40 @@ impl Driver for Scheduler {
             .max(self.cover().0);
         link.round_trip_bytes()
     }
-    fn demand(&self) -> usize {
-        if self.scan.ended() {
+    fn hint(at: u64) -> Option<Self::User> {
+        Some(Resume::hint(at))
+    }
+    fn unopened(&self) -> usize {
+        if self.until.load(Acquire) == u64::MAX {
+            self.groups.len() - self.layouts.load(Acquire)
+        } else {
+            0
+        }
+    }
+    fn visit(&self, piece: &std::sync::Weak<Slot<VortexResult<Bytes>, Self::User>>) -> (u64, f64) {
+        let mut at = u64::MAX;
+        if let Some(slot) = piece.upgrade() {
+            slot.any_waiter(|r| {
+                at = at.min(r.position());
+                false
+            });
+        }
+        if self.prefix || self.top.is_some() {
+            let first = self.history.lock().first_key_value().map_or(at, |(&f, _)| f);
+            let rows = at.saturating_sub(first);
+            let left = self.needed.load(Acquire).max(1);
+            if self.prefix && rows >= left {
+                return (at, (1. - rows as f64 * self.survival() / left as f64).clamp(f64::EPSILON, 1. - f64::EPSILON));
+            }
+            if rows > 0 && self.top.is_some() {
+                return (at, 1. / (1. + rows as f64 / left as f64));
+            }
+        }
+        (at, 1.)
+    }
+    fn more(&self) -> usize {
+        let count = self.io.available();
+        if count == 0 || self.scan.ended() {
             return 0;
         }
         // Independent requests share the wait, but transfer at the
@@ -155,14 +141,14 @@ impl Driver for Scheduler {
             if flying != 0 && self.io.traffic.flying.load(Relaxed) >= self.io.memory.available() {
                 return 0;
             }
-            return self.reads.saturating_sub(flying);
+            return count.min(self.reads.saturating_sub(flying));
         }
         // Before CPU per landing is known, independent inputs of
         // turns already planned can travel together.
-        if self.io.landed.load(Relaxed) == 0 && self.scan.stock() < self.workers {
-            return self.reads.saturating_sub(self.io.link.flying());
+        if self.io.count.load(Acquire) == 0 || self.io.landed.load(Relaxed) == 0 && self.scan.stock() < self.workers {
+            return count.min(self.reads.saturating_sub(self.io.link.flying()));
         }
-        self.need()
+        count.min(self.need())
     }
     fn gap_limit(&self) -> impl Fn(&scope::Address) -> u64 {
         let scatter = self.scattered();
@@ -185,14 +171,13 @@ impl Driver for Scheduler {
             }
         }
     }
-    fn priority(&self) -> impl Fn(&Self::User) -> bool {
+    fn borrower(&self) -> impl Fn(&Self::User) -> bool {
         let path = self.history.lock();
         move |u| {
             u.waiting()
                 .is_some_and(|&((op, _), i)| self.urgent(&path, op, i))
         }
     }
-    const CONTINUATION: Option<fn(&Self::User) -> bool> = Some(|user| user.waiting().is_some());
     fn constrained(&self) -> bool {
         self.heap()
     }
@@ -217,8 +202,4 @@ impl Driver for Scheduler {
             self.scan.nudge()
         }
     }
-}
-
-pub(super) fn spare(limit: usize, flying: usize, queued: usize, pending: usize) -> usize {
-    limit.saturating_sub(flying + queued + pending)
 }

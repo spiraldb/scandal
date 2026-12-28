@@ -303,17 +303,17 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
     let root = scan.root.load_full().unwrap();
     let d = root.as_ref().as_ref().unwrap();
     let held = d.active[0].load_full().unwrap();
-    let mut outstanding = d.outstanding();
+    let mut outstanding = d.io.outstanding();
     assert_eq!(outstanding, 2);
     while let Some(read) = scan.next_read(now()) {
         assert_eq!(
-            d.outstanding(),
+            d.io.outstanding(),
             outstanding,
             "pulling does not drain the link"
         );
         read.land(now(), Ok(vec![0].into()));
         outstanding -= 1;
-        assert_eq!(d.outstanding(), outstanding);
+        assert_eq!(d.io.outstanding(), outstanding);
     }
     loop {
         match scan.step(&mut worker, &now).unwrap() {
@@ -756,13 +756,29 @@ fn pulling_does_not_multiply_the_first_trip() {
 }
 #[test]
 fn one_hit_in_a_thousand_wide_files() {
+    let (bytes, _) = wide(1000);
+    assert!(bytes <= 11_000_000 + LinkEstimate::OBJECT_STORE.round_trip_bytes());
+}
+
+#[test]
+fn ten_outputs_share_one_wait() {
+    assert_eq!(wide(1).1, 10_001_000);
+}
+
+#[test]
+fn wide_table_counts_unopened_files() {
+    // Conditional demand for ten 10 MB deliveries exceeds a trip.
+    assert_eq!(wide(10).1, 10_000);
+}
+
+fn wide(files: u64) -> (u64, u64) {
     let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let schema = DType::Struct(
         StructFields::new(names.into(), vec![dtype.clone(); 11]),
         NonNullable,
     );
-    let files = (0..1000)
+    let files = (0..files)
         .map(|i| {
             let columns = (0..11)
                 .map(|j| {
@@ -802,6 +818,7 @@ fn one_hit_in_a_thousand_wide_files() {
     .unwrap();
     let mut worker = scan.worker();
     let (mut bytes, mut rows, mut now) = (0u64, 0, 1);
+    let mut first = 0;
     let mut pending = vec![];
     loop {
         let step = worker.step(|| now).unwrap();
@@ -812,6 +829,9 @@ fn one_hit_in_a_thousand_wide_files() {
             Progress::Done => break,
             Progress::Idle => {
                 assert!(!pending.is_empty());
+                if bytes == 0 {
+                    first = pending.iter().map(|r| u64::from(r.span().len)).sum();
+                }
                 now += 30_000_000;
                 for r in pending.drain(..) {
                     let n = r.span().len as usize;
@@ -824,7 +844,7 @@ fn one_hit_in_a_thousand_wide_files() {
     }
     assert_eq!(rows, 1);
     eprintln!("wide lookup {bytes} bytes");
-    assert!(bytes <= 11_000_000 + LinkEstimate::OBJECT_STORE.round_trip_bytes());
+    (bytes, first)
 }
 
 #[test]

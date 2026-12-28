@@ -10,28 +10,14 @@ type Piece = (Address, Input<VortexResult<Bytes>, Op>);
 /// the input count. Wire and setup still cost work under cover.
 #[derive(Clone, Copy, Default)]
 struct Trip {
-    wait: f64,
     delay: f64,
     work: f64,
     slots: usize,
 }
 
 impl Trip {
-    fn exclude(&mut self, paid: Self) {
-        self.work = (self.work - paid.work).max(0.);
-        self.slots = self.slots.saturating_sub(paid.slots);
-        if self.slots == 0 {
-            self.wait = 0.;
-        }
-    }
-
-    fn rides(self, live: f64, paid: f64) -> bool {
-        live * paid.min(self.wait) > (1. - live) * self.work
-    }
-
     fn add(&mut self, other: Self) {
         self.work += other.work;
-        self.wait = self.wait.max(other.wait);
         self.delay = self.delay.max(other.delay);
         self.slots += other.slots;
     }
@@ -40,7 +26,6 @@ impl Trip {
 pub(crate) struct Price {
     link: Estimate,
     spans: f64,
-    queued: u64,
     piece: f64,
     workers: f64,
 }
@@ -56,24 +41,19 @@ impl Price {
         Self {
             spans,
             link: io.link.estimate(),
-            queued: io.outstanding(),
             piece: io.traffic.piece_ns() / workers,
             workers,
         }
     }
 
     // A fresh transfer pays one shared startup. A subscriber pays only
-    // the time left on its maker. Keep the exposed wait for companions.
+    // the time left on its maker.
     fn latency(&self, trip: Trip) -> f64 {
         trip.delay / self.spans
     }
 
     fn cost(&self, trip: Trip) -> f64 {
         trip.work + self.latency(trip)
-    }
-
-    fn wait(&self, queued: u64, age: u64) -> f64 {
-        (self.link.cost_ns(0., 1., queued, 0.) - age as f64).max(0.)
     }
 
     fn transfer(&self, bytes: f64, slots: usize) -> Trip {
@@ -84,7 +64,6 @@ impl Price {
             slots,
             delay: self.link.latency_ns as f64,
             work: self.link.cost_ns(bytes, 0., 0, self.piece * slots as f64),
-            wait: self.wait(self.queued, 0),
         }
     }
 
@@ -101,7 +80,6 @@ impl Price {
             .checked_sub(1)
             .map_or(0, |t| now.saturating_sub(t));
         Trip {
-            wait: self.wait(self.queued, age),
             delay: self.link.latency_ns.saturating_sub(age) as f64,
             ..Default::default()
         }
@@ -216,14 +194,10 @@ impl Price {
 }
 
 struct Offer {
-    k: usize,
     map: Option<usize>,
     args: Args,
     key: (ConditionId, usize, Kind),
-    rate: (History, u64, bool),
-    cost: f64,
-    count: f64,
-    trip: Trip,
+    history: History,
 }
 
 fn unopened(pages: &[Page]) -> impl Iterator<Item = usize> + '_ {
@@ -260,13 +234,14 @@ impl File {
         let bounds = state.0.bounds().unwrap();
         let cpu = |goal| book[&Work(goal)].get(0).recipe() / workers;
         let mut steps = SmallVec::<[Test; 8]>::new();
-        let mut streams = SmallVec::<[Trip; 8]>::new();
+        let mut streams = SmallVec::<[(usize, Args); 8]>::new();
         let host = book[&Work(Goal::Host)].get(0).filter().0;
         let mut optional = SmallVec::<[(usize, History); 4]>::new();
         let mut owed = Order::new();
         let mut rates = SmallVec::<[History; 8]>::new();
         let charge = |columns: &[usize], step: &mut Test| {
             let mut work = Trip::default();
+            let mut args = vec![];
             for &col in columns {
                 let column = &self.cols[col];
                 let first = page_at(column, bounds.start);
@@ -293,6 +268,9 @@ impl File {
                         }
                         if trip.slots != 0 || trip.delay > 0. {
                             work.add(trip);
+                            if fields.is_some() {
+                                args.push(arg.clone());
+                            }
                             step.inputs.push((key, trip.work));
                         }
                     }
@@ -302,7 +280,7 @@ impl File {
                 }
             }
             step.wait = price.latency(work);
-            work
+            (work.slots, args)
         };
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
@@ -327,7 +305,7 @@ impl File {
             let work = charge(&test.input.columns, &mut step);
             if advice && priced {
                 optional.push((k, rate));
-            } else if !(test.is_advice() && required && work.slots > 0) {
+            } else if !(test.is_advice() && required && work.0 > 0) {
                 owed.push(k);
             }
             rates.push(rate);
@@ -339,7 +317,7 @@ impl File {
             ..Test::default()
         };
         let columns = (0..self.known.len()).collect::<SmallVec<[usize; 8]>>();
-        charge(&columns, &mut delivery);
+        streams.push(charge(&columns, &mut delivery));
         steps.push(delivery);
         let mut order = rank(&steps, owed);
         let mut probes = SmallVec::<[(usize, History); 4]>::new();
@@ -362,12 +340,10 @@ impl File {
         }
         let mut head = order[0];
         let (mut best, mut winner) = (0., None);
-        let mut offers = Vec::new();
-        let mut pages = SmallVec::<[(usize, usize, usize, Trip); 4]>::new();
-        for (k, &work) in streams.iter().enumerate() {
+        for (k, &(slots, _)) in streams[..state.1.len()].iter().enumerate() {
             let id = state.1[k];
             let test = tests.get(id);
-            if fields.is_none() || test.can_fail() || (work.slots == 0 && self.cold.is_empty()) {
+            if fields.is_none() || test.can_fail() || (slots == 0 && self.cold.is_empty()) {
                 continue;
             }
             for &col in &test.input.columns {
@@ -375,16 +351,6 @@ impl File {
                 let j = page_at(column, bounds.start);
                 let slot = self.inputs[col][j].lock();
                 let Some(input) = slot.as_ref() else { continue };
-                let page = if input.finer.is_none() && order.contains(&k) {
-                    price.inputs(&input.args, now)
-                } else {
-                    Trip::default()
-                };
-                // Distinct predicates bid for proofs, but their common
-                // page needs a seat only on its first use.
-                if page.slots > 0 && !pages.iter().any(|&(_, c, ..)| c == col) {
-                    pages.push((k, col, j, page));
-                }
                 let mut offer = |map: Option<usize>, kind, args: &[Piece], count: f64| {
                     let key = (id, col, kind);
                     let history =
@@ -402,18 +368,8 @@ impl File {
                     let saving = gain(&steps, &order, &[], &prepaid, k, rate, cost);
                     if saving > best {
                         best = saving;
-                        winner = Some(offers.len());
+                        winner = Some(Offer { map, args: args.to_vec(), key, history });
                     }
-                    offers.push(Offer {
-                        k,
-                        map,
-                        args: args.to_vec(),
-                        key,
-                        rate,
-                        cost,
-                        count,
-                        trip,
-                    });
                 };
                 if program.dictionary_column(id) == Some(col)
                     && let Some(entries) = input.entries(d)
@@ -441,10 +397,8 @@ impl File {
                 }
             }
         }
-        let mut fields = fields;
-        let mut ticket = winner.and_then(|w| {
-            let a = &offers[w];
-            let reserve = || book[&ProofRate(a.key)].reserve(a.rate.0, a.key.0.0 as usize);
+        let mut ticket = winner.as_ref().and_then(|a| {
+            let reserve = || book[&ProofRate(a.key)].reserve(a.history, a.key.0.0 as usize);
             let Some(m) = a.map else { return reserve() };
             let mut owner = self.cold[m].buyer.lock();
             owner.upgrade().or_else(|| {
@@ -454,8 +408,7 @@ impl File {
             })
         });
         let winner = winner.filter(|_| ticket.is_some());
-        let chosen = winner.map(|w| &offers[w]);
-        if chosen.is_none() {
+        if winner.is_none() {
             while let Some(&(_, h)) = probes.iter().find(|(k, _)| *k == head) {
                 ticket = book[&Work(Goal::Test(state.1[head]))].reserve(h, head);
                 if ticket.is_some() {
@@ -472,127 +425,18 @@ impl File {
                 return Some((head, ticket));
             }
         }
-        let trip = chosen.map_or_else(|| streams[head], |a| a.trip);
-        if let Some(out) = &mut fields
-            && trip.wait > 0.
-            && chosen.is_none_or(|a| !a.rate.2)
-        {
-            let mut room = io::spare(
-                d.reads,
-                d.io.link.flying(),
-                d.io.count.load(Acquire),
-                out.wants.len() + out.companions.len() + trip.slots,
-            );
-            let live = 1. - chosen.map_or(steps[head].reject, |a| a.rate.0.proof(true).1);
-            if room > 0 && live > 0. {
-                let from = self.position(i);
-                // A passive map cannot stop the committed test. On a miss
-                // of an active proof the exact test is still outstanding.
-                let committed = |k| chosen.map_or(k == head, |a| a.k == k);
-                for a in &offers {
-                    if a.trip.slots == 0
-                        || a.trip.slots > room
-                        || a.rate.2
-                        || a.map.is_none()
-                        || committed(a.k)
-                    {
-                        continue;
-                    }
-                    let cost = (a.cost - trip.wait.min(a.trip.wait) / price.spans / a.count)
-                        .max(0.)
-                        / live;
-                    let paid = steps[head].inputs.iter().map(|x| x.0).collect::<Order>();
-                    let (tail, keys) = if chosen.is_none() {
-                        (&order[1..], paid.as_slice())
-                    } else {
-                        (order.as_slice(), &[][..])
-                    };
-                    if gain(&steps, tail, keys, &[], a.k, a.rate, cost) > 0. {
-                        out.companions.push((from, a.args.clone()));
-                        room -= a.trip.slots;
-                    }
-                }
-                // Projection follows the last test. When independent reads
-                // already share a trip, price those pages on the same flight.
-                if chosen.is_none()
-                    && (d.io.link.flying() > 0 || rates[head].trials > 0)
-                    && !d.speculative
-                    && room > 0
-                    && rates.iter().all(|r| r.filter().2 != Some(1.))
-                {
-                    for (col, column) in self.known.iter().enumerate() {
-                        if state
-                            .1
-                            .iter()
-                            .any(|&id| tests.get(id).input.columns.contains(&col))
-                        {
-                            continue;
-                        }
-                        let j = page_at(&self.cols[col], bounds.start);
-                        if column[j].get().is_none()
-                            && let Some(input) = self.inputs[col][j].lock().as_ref()
-                        {
-                            let page = price.inputs(&input.args, now);
-                            if page.slots > 0 {
-                                pages.push((streams.len(), col, j, page));
-                            }
-                        }
-                    }
-                }
-                // All companions share the same exposed wait.
-                let mut left = trip.wait;
-                // Reserve a payload share for peers still opening.
-                let peers = if d.io.landed.load(Relaxed) == 0 {
-                    d.groups.len() - self.g
-                } else {
-                    1 + d
-                        .groups
-                        .len()
-                        .saturating_sub(d.records.files.load(Relaxed) as usize)
-                } as f64;
-                let mut payload = (left / peers - trip.work).max(0.);
-                let mut survive = live;
-                let mut next = 0;
-                for (k, col, j, mut page) in pages {
-                    if room == 0
-                        || chosen.is_none() && tests.get(state.1[head]).input.columns.contains(&col)
-                    {
-                        continue;
-                    }
-                    while next < k {
-                        if !committed(next) && order.contains(&next) {
-                            survive *= 1. - steps[next].reject;
-                        }
-                        next += 1;
-                    }
-                    let dict = chosen.filter(|a| a.map.is_none() && a.key.1 == col);
-                    if let Some(a) = dict {
-                        page.exclude(a.trip);
-                    }
-                    if page.slots <= room
-                        && (k != streams.len() || page.work <= payload)
-                        && page.rides(survive, left)
-                        && let Some(input) = self.inputs[col][j].lock().as_ref()
-                        // A coarse companion risks its full size even on a hit.
-                        && (input.finer.is_none() || page.work < survive * left)
-                    {
-                        let args = if dict.is_some() {
-                            &input.args[..input.direct]
-                        } else {
-                            &input.args
-                        };
-                        out.companions.push((from, args.to_vec()));
-                        left = (left - page.work).max(0.);
-                        payload = (payload - page.work).max(0.);
-                        room -= page.slots;
-                    }
-                }
-            }
+        if fields.is_some() {
+            let proof = winner.as_ref().map(|a| {
+                (1. - a.history.proof(true).1, a.history.recipe(), a.args.clone())
+            });
+            let chain = order.iter().copied()
+                .filter(|&k| !self.ranked || k != state.1.len())
+                .map(|k| (1. - steps[k].reject, steps[k].cpu * workers, std::mem::take(&mut streams[k].1)));
+            d.io.predict(self.position(i), proof.into_iter().chain(chain));
         }
-        let Some(w) = winner else {
+        let Some(Offer { map, args, .. }) = winner else {
             return Some((head, ticket));
         };
-        let Offer { map, args, .. } = offers.swap_remove(w);
         let goal = map.map_or(Goal::Entries, Goal::Map);
         fields
             .unwrap()
@@ -633,7 +477,6 @@ mod tests {
         let price = Price {
             link: Estimate::OBJECT_STORE,
             spans: 100.,
-            queued: 0,
             workers: 1.,
             piece: 0.,
         };
@@ -650,37 +493,6 @@ mod tests {
         assert_eq!(unopened(&pages).collect::<Vec<_>>(), [1]);
     }
 
-    #[test]
-    fn a_flight_can_hide_only_its_remaining_wait() {
-        let price = Price {
-            link: Estimate {
-                latency_ns: 30,
-                bytes_per_s: 1_000_000_000,
-            },
-            queued: 10,
-            spans: 1.,
-            piece: 0.,
-            workers: 1.,
-        };
-        assert_eq!(price.wait(10, 15), 5.);
-        assert_eq!(price.wait(10, 25), 0.);
-    }
-    #[test]
-    fn companions_share_capacity_with_pending_and_queued_work() {
-        assert_eq!(io::spare(4, 1, 1, 2), 0);
-    }
-
-    #[test]
-    fn a_companion_pays_for_one_page_on_one_flight() {
-        let page = Trip {
-            delay: 30e6,
-            work: 5e5,
-            wait: 30e6,
-            slots: 1,
-        };
-        assert!(page.rides(0.5, 30e6));
-        assert!(page.rides(0.5, 1e6));
-    }
 }
 #[cfg(test)]
 mod review {
@@ -689,7 +501,6 @@ mod review {
     fn review_started_wait() {
         let price = Price {
             link: Estimate::OBJECT_STORE,
-            queued: 100_000_000,
             spans: 10.,
             piece: 0.,
             workers: 1.,

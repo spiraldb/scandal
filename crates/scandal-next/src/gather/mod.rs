@@ -759,7 +759,9 @@ impl Driver for Gather {
     fn decode_room(&self) -> usize {
         self.headroom()
     }
-    fn demand(&self) -> usize {
+    fn more(&self) -> usize {
+        let count = self.io.available();
+        if count == 0 {return 0}
         if self.failure.get().is_some() {
             return 0;
         }
@@ -779,7 +781,7 @@ impl Driver for Gather {
         self.depth
             .saturating_sub(flying)
             .saturating_sub(self.ready.len().saturating_sub(self.workers))
-            .min((free / mean).max(usize::from(flying == 0)))
+            .min((free / mean).max(usize::from(flying == 0))).min(count)
     }
     fn gap_limit(&self) -> impl Fn(&crate::decode::scope::Address) -> u64 {
         // Blocks release their inputs independently. Price gaps against
@@ -787,7 +789,7 @@ impl Driver for Gather {
         let limit = self.io.pull_gap();
         move |_| limit
     }
-    fn priority(&self) -> impl Fn(&User) -> bool {
+    fn borrower(&self) -> impl Fn(&User) -> bool {
         // Identity only. Each weak subscriber pins its address.
         let head = self.head.load(Acquire).cast_const();
         move |u| u.2.iter().any(|&i| u.1[i as usize].as_ptr() == head)

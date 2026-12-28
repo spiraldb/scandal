@@ -133,8 +133,8 @@ impl File {
     ) -> Args {
         let mut pending = vec![];
         for want in fields.wants {
-            let (col, i, open) = match want {
-                Want::Page(col, i, open) => (col, i, open),
+            let (col, i) = match want {
+                Want::Page(col, i) => (col, i),
                 Want::Evidence(i, goal, args, buy) => {
                     io::fetch(
                         d,
@@ -153,18 +153,9 @@ impl File {
             let page = &column.2[i];
             let slot = &self.inputs[col][i];
             let mut guard = slot.lock();
-            let Some(input) = guard.as_ref() else {
-                assert!(!open);
-                continue;
-            };
+            let input = guard.as_ref().unwrap();
             let mut goal = Goal::Open(key);
-            if let Some(cell) = input.finer.as_ref().filter(|_| {
-                open || input.new_bytes as u64 > d.io.link.estimate().round_trip_bytes()
-            }) {
-                // Never speculate across an unresolved choice. Take stretch locks before inputs.
-                if !open {
-                    continue;
-                }
+            if let Some(cell) = input.finer.as_ref() {
                 let cell = cell.clone();
                 drop(guard);
                 let live = self.live_rows(page);
@@ -200,10 +191,10 @@ impl File {
             }
             io::fetch(
                 d,
-                self.at + page.rows.start,
+                self.position(self.users(page).next().unwrap()),
                 after,
                 &mut pending,
-                open.then_some(((self.g, goal), None)),
+                Some(((self.g, goal), None)),
                 i,
                 &guard.as_ref().unwrap().args,
             );

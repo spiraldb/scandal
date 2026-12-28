@@ -8,7 +8,7 @@ pub(in crate::execution::evaluation::scheduler) struct Ranking {
     pub(super) left: AtomicUsize,
     seats: Vec<Mutex<Best>>,
     offered: AtomicBool,
-    pending: AtomicBool,
+    pending: Mutex<Vec<u64>>,
 }
 
 impl Ranking {
@@ -18,15 +18,15 @@ impl Ranking {
             left: AtomicUsize::new(files),
             seats: (0..workers).map(|_| Mutex::default()).collect(),
             offered: AtomicBool::new(false),
-            pending: AtomicBool::new(false),
+            pending: Mutex::default(),
         }
     }
 
     // Withdraw unpulled hints when the snapshot changes. A required
     // subscriber sharing the same slot always keeps its read.
     fn withdraw(&self, d: &Scheduler) {
-        if self.pending.swap(false, AcqRel) {
-            d.io.retain(|| {}, |s, flying| s.prune(u64::MAX, flying, &mut vec![]));
+        for at in self.pending.lock().drain(..) {
+            d.io.forget(at);
         }
     }
 
@@ -34,12 +34,7 @@ impl Ranking {
         &self,
         d: &Scheduler,
     ) -> VortexResult<()> {
-        if self.requesting.load(Acquire) != 0
-            || d.io.count.load(Acquire) != 0
-            || d.io.link.flying() == 0
-            || d.demand() == 0
-            || d.io.memory.available() == 0
-        {
+        if self.requesting.load(Acquire) != 0 {
             return Ok(());
         }
         let left = self.left.load(Acquire);
@@ -48,7 +43,6 @@ impl Ranking {
         }
         let order = d.program.query.top.as_ref().unwrap();
         let winners = Best::merge(order, self.seats.iter().map(|seat| seat.lock().clone()))?;
-        let mut wants = vec![];
         for ((g, i), rows) in winners {
             if rows.is_empty() {
                 continue;
@@ -56,6 +50,7 @@ impl Ranking {
             let Some(file) = d.active[g].load_full() else {
                 continue;
             };
+            let mut wants = vec![];
             for (col, c) in file.cols[..file.known.len()].iter().enumerate() {
                 for j in covering(c, &file.strips[i].0) {
                     if !rows.overlaps_range(c.2[j].rows.clone()) {
@@ -76,21 +71,21 @@ impl Ranking {
                     let guard = slot.lock();
                     // A refinement still needs the final rows to choose its inputs.
                     if let Some(input) = guard.as_ref().filter(|p| p.finer.is_none()) {
-                        for arg in &input.args {
-                            arg.1
-                                .require(Resume::hint(u64::MAX), &mut wants, arg, Resume::landed);
-                        }
+                        wants.extend(input.args.iter().cloned());
                     }
                 }
             }
-        }
-        if !wants.is_empty() {
-            d.offer(wants);
-            self.pending.store(true, Release);
-            if self.left.load(Acquire) != left {
-                self.withdraw(d);
+            if !wants.is_empty() {
+                let at = file.position(i);
+                let p = 1. / (1. + left as f64);
+                d.io.predict(at, [(p, 0., vec![]), (1., 0., wants)]);
+                self.pending.lock().push(at);
             }
         }
+        if self.left.load(Acquire) != left {
+            self.withdraw(d);
+        }
+        d.changed();
         Ok(())
     }
 }

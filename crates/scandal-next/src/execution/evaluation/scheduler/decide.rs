@@ -148,7 +148,7 @@ impl File {
             cols[col].2[j].require(
                 (Some(goal), i, ticket.clone()),
                 &mut fields.wants,
-                &Want::Page(col, j, true),
+                &Want::Page(col, j),
                 |u| self.resume(push, u, col),
             );
         }
@@ -225,6 +225,9 @@ impl File {
         state: parking_lot::MutexGuard<'_, Facts>,
     ) -> VortexResult<()> {
         let mut cancelled = vec![];
+        if !d.program.query.conditions.is_empty() {
+            d.io.forget(self.position(i));
+        }
         let mut replaced = vec![];
         let mut state = state;
         let (cols, projected, strip) = (&self.cols, self.known.len(), &self.strip(i).decision);
@@ -318,20 +321,6 @@ impl File {
         self.strip(i)
             .mark
             .store(self.position(i) + (required - strip.rows.start), Release);
-        if !self.ranked && !state.0.is_empty() {
-            for (col, c) in cols[..projected].iter().enumerate() {
-                if early && !d.advice[col] {
-                    continue;
-                }
-                for j in covering(c, &strip.rows) {
-                    if c.2[j].rows.end > strip.rows.end
-                        && state.0.overlaps_range(c.2[j].rows.clone())
-                    {
-                        fields.wants.push(Want::Page(col, j, false));
-                    }
-                }
-            }
-        }
         drop(state);
         drop(cancelled);
         drop(replaced);
@@ -403,7 +392,7 @@ impl File {
             self.cols[col].2[j].require(
                 (None, j, None),
                 &mut fields.wants,
-                &Want::Page(col, j, true),
+                &Want::Page(col, j),
                 |u| self.resume(push, u, col),
             )
         } else {

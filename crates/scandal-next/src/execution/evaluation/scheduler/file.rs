@@ -753,7 +753,7 @@ impl File {
                             now().saturating_sub(start),
                         ));
                         *self.inputs[col][i].lock() = Some(input);
-                        fields.wants.push(Want::Page(col, i, true));
+                        fields.wants.push(Want::Page(col, i));
                         continue;
                     }
                     let n = rows.len();
@@ -804,7 +804,7 @@ impl File {
                         drop(read);
                         input.args.extend(self.scope.keyed(missing).0);
                         *self.inputs[col][i].lock() = Some(input);
-                        fields.wants.push(Want::Page(col, i, true));
+                        fields.wants.push(Want::Page(col, i));
                         continue;
                     };
                     let elapsed = now().saturating_sub(start);
