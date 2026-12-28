@@ -5,7 +5,7 @@ pub(crate) mod topn;
 
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
+use crate::ledger::Ledger;
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
@@ -18,7 +18,7 @@ use crate::scan;
 use crate::seam::Object;
 use crate::seam::{Bytes, ScanTypes};
 
-type Book = crate::ledger::Rates<Goal>;
+type Book = rustc_hash::FxHashMap<Goal, Ledger>;
 
 /// One kind of work of a cursor, and the key of its price. A number is a column, a strip or a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -55,7 +55,7 @@ pub struct Program {
     order: Vec<VisitKey>,
     // Clone the pristine kernel snapshot for each planner turn.
     ctx: ExecutionCtx,
-    rates: ArcSwap<Book>,
+    rates: Book,
     /// Most rows of a projected batch.
     pub batch: u64,
 }
@@ -66,6 +66,7 @@ impl Program {
         let membership = evaluation::Membership::bind(&query, &session);
         let extrema = evaluation::extrema(&query, limit);
         Ok(Self {
+            rates: query.conditions.iter().map(|t| (Goal::Test(t.id()), Ledger::default())).collect(),
             plan,
             query,
             membership,
@@ -73,7 +74,7 @@ impl Program {
             limit,
             order: vec![],
             ctx: ExecutionCtx::new(session),
-            rates: Default::default(),
+
             batch: u64::MAX,
         })
     }

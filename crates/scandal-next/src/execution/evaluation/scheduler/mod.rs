@@ -115,9 +115,7 @@ type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
 mod catalog;
 
-mod learn;
-use crate::ledger::Kind;
-use learn::{Learn, Purchase};
+use crate::ledger::{History, Kind, Ledger, Purchase};
 use rustc_hash::FxHashMap;
 use scandal_next_core::work::Input;
 mod file;
@@ -177,7 +175,7 @@ pub(crate) struct Scheduler {
     /// What is wanted, how many reads the host says it can have under way, and those that are.
     io: Reads<Resume<Op>>,
     reads: usize,
-    learning: FxHashMap<(ConditionId, usize, Kind), Learn>,
+    learning: FxHashMap<(ConditionId, usize, Kind), Ledger>,
     spent: [AtomicU64; 2],
     grown: Vec<[AtomicU64; 2]>,
     movement: AtomicU64,
@@ -261,6 +259,11 @@ impl Program {
         let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
         let records = Arc::new(Records::new(program.query.columns.len()));
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
+        for goal in [Goal::Host, Goal::Groups].into_iter().chain(
+            (0..program.query.columns.len()).flat_map(|i| [Goal::Field(i), Goal::Open(i)])
+        ).chain(tests.iter().map(|t| Goal::Test(t.id()))) {
+            program.rates.entry(goal).or_default();
+        }
         let mut learning = FxHashMap::default();
         for test in tests.iter() {
             for &col in &test.input.columns {
@@ -271,7 +274,7 @@ impl Program {
                     Kind::Dictionary,
                     Kind::Refinement,
                 ] {
-                    learning.insert((test.id(), col, kind), Learn::default());
+                    learning.insert((test.id(), col, kind), Ledger::default());
                 }
             }
         }
@@ -419,13 +422,13 @@ impl Scheduler {
         }
         if self.prefix {
             let from = first.unwrap_or(self.groups[row_file].2);
-            let book = self.program.rates.load();
+            let book = &self.program.rates;
             let survive = self
                 .program
                 .query
                 .conditions
                 .iter()
-                .map(|c| book.at(Goal::Test(c.id()), c.generation()).filter())
+                .map(|c| book[&Goal::Test(c.id())].get(c.generation()).filter())
                 .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
                 .map(|(_, cut, _)| 1. - cut)
                 .product::<f64>();
@@ -633,11 +636,7 @@ impl Scheduler {
             let ns = now().saturating_sub(t);
             self.host.store(halfway(self.host.load(Relaxed), ns), Relaxed);
             if self.speculative && self.top.is_none() && !self.prefix {
-                self.program.rates.rcu(|old| {
-                    let mut book = Book::clone(old);
-                    book.sample((Goal::Host, 0), rows, 0, rows, rows, ns);
-                    Arc::new(book)
-                });
+                self.program.rates[&Goal::Host].sample(0, rows, 0, rows, rows, ns);
             }
         }
         if let Some(out) = self.output.pop() {

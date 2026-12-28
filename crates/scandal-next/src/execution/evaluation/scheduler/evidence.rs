@@ -82,11 +82,7 @@ impl Inputs {
         };
         // A single block gives no spacing between internal boundaries.
         if pages > 1 {
-            d.program.rates.rcu(|old| {
-                let mut book = Book::clone(old);
-                book.record_width(col, fine.rows().div_ceil(pages as u64));
-                Arc::new(book)
-            });
+            d.program.rates[&Goal::Field(col)].record_width(fine.rows().div_ceil(pages as u64));
         }
         let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
         if records && d.io.whole(stream, self.base, rows) {
@@ -296,7 +292,7 @@ impl File {
                     hit,
                     hit,
                     now().saturating_sub(start),
-                    d.program.rates.load().at(Goal::Test(buy.id), buy.version).opportunities,
+                    d.program.rates[&Goal::Test(buy.id)].get(buy.version).opportunities,
                 );
                 return self.choose(d, push, fields, Goal::Entries, i, None);
             }
@@ -347,7 +343,7 @@ impl File {
                         decided as f64 / rows,
                         rejected as f64 / rows,
                         elapsed,
-                        program.rates.load().at(Goal::Test(id), buy.version).opportunities,
+                        program.rates[&Goal::Test(id)].get(buy.version).opportunities,
                     );
                 } else {
                     history.withdraw(buy);

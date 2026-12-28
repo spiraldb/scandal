@@ -1675,6 +1675,41 @@ fn tightening_replaces_the_old_selectivity() -> VortexResult<()> {
     program.publish_samples(&mut vec![((goal, test.generation()), 100, 99, 100, 100, 1)]);
     // A previous worker can finish after the new generation.
     program.publish_samples(&mut vec![((goal, before), 100, 0, 100, 100, 1)]);
-    assert!(program.rates.load().at(goal, test.generation()).rejection().0 > 0.95);
+    assert!(program.rates[&goal].get(test.generation()).rejection().0 > 0.95);
+    Ok(())
+}
+
+#[test]
+fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
+    let plan = table(vec![ints(0..100, &[100], 0)]);
+    let bound = Arc::new(AtomicI64::new(102));
+    let read = bound.clone();
+    let hint = dynamic(CompareOperator::Lt, move || Some(read.load(Relaxed).into()),
+        DType::Primitive(PType::I64, NonNullable), true, vortex_expr::col("a"));
+    let query = Query {
+        rows: None, ordered: false, filter: None,
+        wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    let session = scandal::session::new_scan_session();
+    let scan = Program::new(plan, query, session.clone())?.drive(Config::new(session), false)?;
+    let mut driver = scan.driver().unwrap();
+    while !matches!(scan.step(&mut driver, &|| 1)?, Progress::Idle) {}
+    let root = scan.root.load_full().unwrap();
+    let d = root.as_ref().as_ref().unwrap();
+    let file = d.active[0].load_full().unwrap();
+    let id = ConditionId(0);
+    let c = d.program.query.conditions.get(id);
+    let mut state = (RowSet::from_range(0..100), vec![id],
+        vec![Seen { generation: c.generation(), entries: false }], None);
+    bound.store(101, Relaxed);
+    let version = c.generation();
+    assert_ne!(version, state.2[0].generation);
+    let goal = Goal::Test(id);
+    d.program.publish_samples(&mut vec![((goal, version), 100, 0, 100, 100, 100)]);
+    file.pick(d, 0, &mut state, None);
+    assert!(state.1.is_empty());
+    assert_eq!(d.program.rates[&goal].get(version).opportunities, 2);
+    assert_eq!(state.2[0].generation, version);
     Ok(())
 }

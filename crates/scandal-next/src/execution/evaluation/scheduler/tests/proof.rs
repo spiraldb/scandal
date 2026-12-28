@@ -321,7 +321,7 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
             _ => panic!("the map excludes every row"),
         }
     }
-    assert!(d.learning.values().any(|s| s.get(0).cpu >= 50_000.));
+    assert!(d.learning.values().any(|s| s.get(0).recipe() >= 50_000.));
 }
 
 // The host will check a again. Its page is needed either way. Only
@@ -377,9 +377,9 @@ fn advisory_scan(change: u64) -> (u64, u64) {
     output.sort_unstable();
     assert!(output.starts_with(&(0..change).collect::<Vec<_>>()));
     let root = book.unwrap();
-    let rate = root.as_ref().as_ref().unwrap().program.rates.load().at(Goal::Test(ConditionId(0)), 0);
+    let rate = root.as_ref().as_ref().unwrap().program.rates[&Goal::Test(ConditionId(0))].get(0);
     assert_eq!(rate.opportunities, 256);
-    (rate.history.trials, output.len() as u64)
+    (rate.trials, output.len() as u64)
 }
 
 #[test]

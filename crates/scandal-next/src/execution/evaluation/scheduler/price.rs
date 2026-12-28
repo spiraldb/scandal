@@ -126,13 +126,13 @@ impl Inputs {
         index: impl Iterator<Item = u32>,
     ) -> bool {
         let price = Price::new(d);
-        let book = d.program.rates.load();
-        let width = book.width(key).unwrap_or(1);
+        let book = &d.program.rates;
+        let width = book[&Goal::Field(key)].get(0).width.unwrap_or(1);
         let n = span.end - span.start;
         let (covered, runs) = coverage(span, live, width);
         let coarse = price.inputs(self.args[..self.direct].iter().filter(|a| unpaid(a)).map(|a| a.0.span.len));
         let mut step = price.inputs(index);
-        step.cpu_ns += book.at(Goal::Field(key), 0).recipe() / price.workers;
+        step.cpu_ns += book[&Goal::Field(key)].get(0).recipe() / price.workers;
         let fine = Remaining {
             bytes: coarse.bytes * covered as f64 / n as f64,
             cpu_ns: coarse.cpu_ns * runs as f64,
@@ -148,7 +148,7 @@ struct Offer {
     map: Option<usize>,
     args: Args,
     key: (ConditionId, usize, Kind),
-    history: learn::History,
+    history: History,
     joined: bool,
     proof: Proof,
     count: f64,
@@ -167,7 +167,7 @@ fn per_visit(work: Remaining, link: Estimate, queued: u64, visits: f64, wave: f6
 }
 
 impl File {
-    pub(super) fn pick(
+    pub(in crate::execution::evaluation::scheduler) fn pick(
         &self,
         d: &Scheduler,
         i: usize,
@@ -175,7 +175,7 @@ impl File {
         fields: Option<&mut Fields>,
     ) -> Option<usize> {
         let program = &d.program;
-        let book = program.rates.load();
+        let book = &program.rates;
         let price = Price::new(d);
         let Price {
             link,
@@ -199,7 +199,7 @@ impl File {
             !t.is_advice() && !t.must_follow().contains(&first)
         });
         let bounds = state.0.bounds().unwrap();
-        let cpu = |goal| book.at(goal, 0).recipe() / workers;
+        let cpu = |goal| book[&goal].get(0).recipe() / workers;
         let mut terms = SmallVec::<[Term; 8]>::new();
         let mut streams = SmallVec::<[(usize, Remaining); 8]>::new();
         let mut bills = SmallVec::<[Bill; 8]>::new();
@@ -207,8 +207,8 @@ impl File {
         let mut shared = false;
         // A worker can be descheduled between polls. Use the cheaper
         // measured batches, just as for the scan's own handoff.
-        let host = book.at(Goal::Host, 0).filter().0;
-        let mut optional = SmallVec::<[(usize, crate::ledger::Filter); 4]>::new();
+        let host = book[&Goal::Host].get(0).filter().0;
+        let mut optional = SmallVec::<[(usize, History); 4]>::new();
         // A handoff has the same inputs and shared bill as any other
         // continuation. Charge both sides of the handoff per survivor.
         let mut charge = |columns: &[usize], mut term: Term, defer: bool| {
@@ -266,10 +266,11 @@ impl File {
         };
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
-            let rate = book.at(Goal::Test(id), test.generation());
+            let rate = book[&Goal::Test(id)].get(test.generation());
+            state.2[id.0 as usize].generation = rate.version;
             // Until both sides have a price, keep trying the test.
             // A measured zero cut cannot save even an unknown host cost.
-            let priced = rate.history.trials > 0 && (host.is_some() || rate.observed().0 == 0.);
+            let priced = rate.trials > 0 && (host.is_some() || rate.observed().0 == 0.);
             let omitted = test.is_advice() && !self.ranked && priced;
             let (cut, reject) = if omitted {
                 optional.push((k, rate));
@@ -306,14 +307,14 @@ impl File {
             let quote = |cut, reject| plan.changed(k, Term { cut, reject, omitted: false, ..t });
             let expected = quote(t.cut, t.reject);
             let trial = expected >= plan.base().1;
-            if trial && rate.history.buyers != 0 {
+            if trial && rate.buyers != 0 {
                 continue;
             }
-            if let Some(q) = rate.history.bid(
+            if let Some(q) = rate.bid(
                 plan.base().1, t.total(), rate.opportunities, false, expected, |p| quote(p, p),
             ) && q <= best {
                 (head, best) = (k, q);
-                probe = trial.then_some(rate.history);
+                probe = trial.then_some(rate);
             }
         }
         let mut offers = Vec::new();
@@ -333,22 +334,22 @@ impl File {
                 }
                 let mut offer = |map: Option<usize>, kind, args: &[Piece], count: f64| {
                     let key = (id, col, kind);
-                    let history = d.learning[&key].get(test.generation());
+                    let history = d.learning[&key].get(state.2[id.0 as usize].generation);
                     let joined = map.is_some_and(|m| self.cold[m].buyer.get().is_some());
                     let mut step = Remaining::default();
                     let mut rest = work;
                     if !joined {
                         step = price.inputs(args.iter().filter(|a| unpaid(a)).map(|a| a.0.span.len));
-                        step.cpu_ns += history.cpu / workers;
+                        step.cpu_ns += history.recipe() / workers;
                         if map.is_none() {
                             rest = rest.after(step.bytes);
-                            rest.cpu_ns -= step.cpu_ns - history.cpu / workers;
+                            rest.cpu_ns -= step.cpu_ns - history.recipe() / workers;
                         }
                     }
                     if work.bytes == 0. && step.bytes > 0. { return }
                     let proof = price.offer(step, rest, visits, count, history.rates());
                     let ready = joined && bills[head].is_empty();
-                    let age = book.at(Goal::Test(id), history.version).opportunities;
+                    let age = book[&Goal::Test(id)].get(history.version).opportunities;
                     if let Some(q) = proof.bid(&plan, k, history, age, ready, joined)
                         && (q < best || q == best && winner.is_none())
                     {
@@ -413,7 +414,7 @@ impl File {
                     proof.step = sunk + cost;
                     proof.residual = (proof.residual - sunk).max(0.);
                 }
-                let age = book.at(Goal::Test(a.key.0), a.history.version).opportunities;
+                let age = book[&Goal::Test(a.key.0)].get(a.history.version).opportunities;
                 if proof.bid(&plan, a.k, a.history, age, false, false).is_some() {
                     if prepaid {
                         winner = Some(index);
@@ -439,24 +440,14 @@ impl File {
             // Several stretches can see the same credit before the
             // first result. A lost reservation leaves the original plan.
             if let Some(history) = probe {
-                let mut won = false;
-                program.rates.rcu(|old| {
-                    let mut rates = Book::clone(old);
-                    won = rates.reserve(Goal::Test(state.1[head]), history);
-                    Arc::new(rates)
-                });
-                if !won {
+                if !book[&Goal::Test(state.1[head])].reserve(history) {
                     head = plan.base().0;
                 }
             }
             if head == state.1.len() {
-                program.rates.rcu(|old| {
-                    let mut rates = Book::clone(old);
-                    for &id in &state.1 {
-                        rates.skip(Goal::Test(id), state.2[id.0 as usize].generation);
-                    }
-                    Arc::new(rates)
-                });
+                for &id in &state.1 {
+                    book[&Goal::Test(id)].skip(state.2[id.0 as usize].generation);
+                }
                 state.1.clear();
             }
             Some(head)
@@ -485,7 +476,7 @@ impl Proof {
         self,
         plan: &Finish,
         k: usize,
-        history: learn::History,
+        history: History,
         batches: u64,
         ready: bool,
         joined: bool,
@@ -509,7 +500,7 @@ impl Proof {
     }
 }
 
-impl learn::History {
+impl History {
     fn bid(self, base: f64, step: f64, opportunities: u64, joined: bool,
         expected: f64, probe: impl Fn(f64) -> f64) -> Option<f64> {
         if expected < base {
@@ -598,7 +589,7 @@ mod tests {
 
     #[test]
     fn even_an_expensive_probe_can_return() {
-        let h = Learn::default();
+        let h = Ledger::default();
         let buy = Purchase {
             id: ConditionId(0),
             version: 0,
@@ -624,7 +615,7 @@ mod tests {
     #[test]
     fn a_free_miss_cannot_lock_the_map_out() {
         let id = ConditionId(0);
-        let h = Learn::default();
+        let h = Ledger::default();
         let terms = [Term {
             cost: 10.,
             ..Default::default()

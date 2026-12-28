@@ -1,5 +1,5 @@
-use rustc_hash::FxHashMap;
-use std::hash::Hash;
+use parking_lot::Mutex;
+use crate::condition::ConditionId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -10,40 +10,101 @@ pub enum Kind {
     Refinement,
 }
 
-impl<K> Default for Rates<K> {
-    fn default() -> Self {
-        Self {
-            filters: FxHashMap::default(),
-            pages: FxHashMap::default(),
-        }
+#[derive(Clone, Copy)]
+pub(crate) struct Purchase {
+    pub id: ConditionId,
+    pub version: u64,
+}
+
+
+/// One independent entry per question. Never hold the lock while pricing.
+#[derive(Default)]
+pub(crate) struct Ledger(Mutex<History>);
+
+impl Ledger {
+    pub fn get(&self, version: u64) -> History {
+        let h = self.0.lock();
+        if h.version == version { *h } else { History { version, ..Default::default() } }
     }
+
+    fn update(&self, version: u64, f: impl FnOnce(&mut History)) {
+        let mut h = self.0.lock();
+        if version < h.version { return }
+        if version > h.version { *h = History { version, ..Default::default() } }
+        f(&mut h);
+    }
+
+    pub fn reserve(&self, priced: History) -> bool {
+        let mut won = false;
+        self.update(priced.version, |h| {
+            won = *h == priced;
+            h.buyers += u64::from(won);
+        });
+        won
+    }
+
+    pub fn withdraw(&self, buy: Purchase) {
+        self.update(buy.version, |h| h.buyers -= 1);
+    }
+
+    pub fn skip(&self, version: u64) {
+        self.update(version, |h| h.opportunities += 1);
+    }
+
+    pub fn observe(&self, buy: Purchase, hit: f64, rejected: f64, cpu: u64, age: u64) {
+        self.update(buy.version, |h| {
+            h.rejects += rejected;
+            h.record(hit, cpu, 1, age);
+        });
+    }
+
+    pub fn sample(&self, version: u64, rows: u64, cut: u64, full: u64, units: u64, ns: u64) {
+        self.update(version, |h| {
+            h.opportunities += 1;
+            h.record(cut as f64 / rows.max(1) as f64, ns, units, h.opportunities);
+            h.rows += rows;
+            h.rejected += cut;
+            if rows == cut {
+                h.empty += 1;
+                h.cleared += rows as f64 / full.max(1) as f64;
+            }
+        });
+    }
+
+    pub fn record_width(&self, width: u64) { self.0.lock().width = Some(width.max(1)); }
 }
 
-#[derive(Clone)]
-pub(crate) struct Rates<K> {
-    filters: FxHashMap<K, Filter>,
-    /// First child width of the last refinement, for estimating page coverage.
-    pages: FxHashMap<usize, u64>,
-}
-
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct History {
     pub version: u64,
-    pub hits: f64,
-    pub rejects: f64,
     pub trials: u64,
     pub buyers: u64,
-    pub last: u64,
-    pub cpu: f64,
+    hits: f64,
+    rejects: f64,
+    last: u64,
+    pub width: Option<u64>,
+    pub opportunities: u64,
+    cleared: f64,
+    rows: u64,
+    rejected: u64,
+    empty: u64,
+    rate: Option<f64>,
+    units: u64,
+    elapsed: u64,
 }
 
 impl History {
-    pub fn reserve(&mut self, priced: Self) -> bool {
-        if *self != priced {
-            return false;
+    fn record(&mut self, hit: f64, ns: u64, units: u64, age: u64) {
+        self.buyers = self.buyers.saturating_sub(1);
+        self.trials += 1;
+        self.hits += hit;
+        self.last = self.last.max(age);
+        if units > 0 {
+            self.elapsed += ns;
+            self.units += units;
+            let rate = ns as f64 / units as f64;
+            self.rate = Some(self.rate.unwrap_or(rate).min(rate));
         }
-        self.buyers += 1;
-        true
     }
 
     // Until a buyer answers it contributes one miss.
@@ -70,95 +131,6 @@ impl History {
         // More opportunities can eventually fund even a costly miss.
         (credit >= debt).then_some(credit / (credit + debt))
     }
-}
-
-#[derive(Default, Clone, Copy)]
-pub(crate) struct Filter {
-    pub history: History,
-    pub opportunities: u64,
-    cleared: f64,
-    rows: u64,
-    rejected: u64,
-    empty: u64,
-    rate: Option<f64>,
-    units: u64,
-    elapsed: u64,
-}
-
-impl<K: Eq + Hash + Copy> Rates<K> {
-    pub(crate) fn at(&self, goal: K, version: u64) -> Filter {
-        self.filters.get(&goal)
-            .filter(|f| f.history.version == version)
-            .copied()
-            .unwrap_or_else(|| {
-                let mut f = Filter::default();
-                f.history.version = version;
-                f
-            })
-    }
-
-    fn entry(&mut self, goal: K, version: u64) -> Option<&mut Filter> {
-        let f = self.filters.entry(goal).or_default();
-        if version < f.history.version {
-            return None;
-        }
-        if version > f.history.version {
-            *f = Filter::default();
-            f.history.version = version;
-        }
-        Some(f)
-    }
-
-    pub fn skip(&mut self, goal: K, version: u64) {
-        if let Some(f) = self.entry(goal, version) {
-            f.opportunities += 1;
-        }
-    }
-
-    pub fn reserve(&mut self, goal: K, priced: History) -> bool {
-        self.entry(goal, priced.version).is_some_and(|f| f.history.reserve(priced))
-    }
-
-    // Selectivity describes live rows. Work can cover a whole page, or
-    // no rows at all when a neighbouring stretch already made the mask.
-    pub(crate) fn sample(
-        &mut self,
-        (goal, version): (K, u64),
-        rows: u64,
-        cut: u64,
-        full: u64,
-        units: u64,
-        ns: u64,
-    ) {
-        let Some(f) = self.entry(goal, version) else { return };
-        f.opportunities += 1;
-        f.history.buyers = 0;
-        f.history.trials += 1;
-        f.history.last = f.opportunities;
-        f.history.hits += cut as f64 / rows.max(1) as f64;
-        f.rows += rows;
-        f.rejected += cut;
-        if rows == cut {
-            f.empty += 1;
-            f.cleared += rows as f64 / full.max(1) as f64;
-        }
-        if units > 0 && ns > 0 {
-            f.units += units;
-            f.elapsed += ns;
-            let rate = ns as f64 / units as f64;
-            f.rate = Some(f.rate.unwrap_or(rate).min(rate));
-        }
-    }
-
-    pub(crate) fn width(&self, col: usize) -> Option<u64> {
-        self.pages.get(&col).copied()
-    }
-    pub(crate) fn record_width(&mut self, col: usize, width: u64) {
-        self.pages.insert(col, width.max(1));
-    }
-}
-
-impl Filter {
     // A short residual supplies real row observations even if it
     // says little about clearing a page. Only required tests use a
     // prior. For optional work the probe budget funds exploration.
@@ -173,7 +145,7 @@ impl Filter {
     fn estimate(&self, prior: f64) -> (f64, f64) {
         let fraction = |n: f64, total: f64| (n + prior / 2.) / (total + prior).max(1.);
         let cut = fraction(self.rejected as f64, self.rows as f64);
-        let empty = fraction(self.cleared, self.cleared + (self.history.trials - self.empty) as f64);
+        let empty = fraction(self.cleared, self.cleared + (self.trials - self.empty) as f64);
         (cut, empty.min(cut))
     }
 
@@ -182,7 +154,7 @@ impl Filter {
     }
 
     pub(crate) fn filter(&self) -> (Option<f64>, f64, Option<f64>) {
-        let settled = (self.history.trials > 0).then(|| self.empty as f64 / self.history.trials as f64);
+        let settled = (self.trials > 0).then(|| self.empty as f64 / self.trials as f64);
         (self.rate, self.rejection().0, settled)
     }
 }
@@ -193,26 +165,54 @@ mod tests {
 
     #[test]
     fn whole_page_work_and_cached_masks_leave_selectivity_on_live_rows() {
-        let mut book = Rates::default();
-        book.sample((0, 0), 9800, 4900, 65536, 65536, 65536);
-        book.sample((0, 0), 9810, 4905, 65536, 0, 100);
-        assert_eq!(book.at(0, 0).recipe(), 1.);
-        assert_eq!(book.at(0, 0).rejection().0, 0.5);
+        let book: [Ledger; 4] = Default::default();
+        book[0].sample(0, 9800, 4900, 65536, 65536, 65536);
+        book[0].sample(0, 9810, 4905, 65536, 0, 100);
+        assert_eq!(book[0].get(0).recipe(), 1.);
+        assert_eq!(book[0].get(0).rejection().0, 0.5);
     }
 
     #[test]
     fn empty_on_a_residual_only_counts_for_the_rows_it_saw() {
-        let mut book = Rates::default();
-        book.sample((0, 0), 65536, 65535, 65536, 1, 1);
-        book.sample((1, 0), 1, 1, 65536, 1, 1);
-        book.sample((2, 0), 100, 0, 65536, 1, 1);
-        let (cut, empty) = book.at(2, 0).rejection();
+        let book: [Ledger; 4] = Default::default();
+        book[0].sample(0, 65536, 65535, 65536, 1, 1);
+        book[1].sample(0, 1, 1, 65536, 1, 1);
+        book[2].sample(0, 100, 0, 65536, 1, 1);
+        let (cut, empty) = book[2].get(0).rejection();
         assert!(cut < 0.01 && empty <= cut);
-        let a = book.at(0, 0).rejection().1;
-        let b = book.at(1, 0).rejection().1;
+        let a = book[0].get(0).rejection().1;
+        let b = book[1].get(0).rejection().1;
         assert_eq!(a, 0.25);
-        book.sample((3, 0), 100, 90, 65536, 1, 1);
-        assert_eq!(book.at(3, 0).rejection().1, a);
+        book[3].sample(0, 100, 90, 65536, 1, 1);
+        assert_eq!(book[3].get(0).rejection().1, a);
         assert!(a > b / 10. && (0.5..0.501).contains(&b));
+    }
+    #[test]
+    fn a_probe_spends_once_and_new_opportunities_fund_recovery() {
+        let s = Ledger::default();
+        let b = Purchase {
+            id: ConditionId(0),
+            version: 0,
+        };
+        let initial = s.get(0);
+        assert!(initial.probe(0, 1., 10.).is_some());
+        assert!(s.reserve(initial));
+        assert!(!s.reserve(initial));
+        assert!(s.get(0).probe(500, 1., 1.).is_none());
+        s.withdraw(b);
+        assert!(s.reserve(initial));
+        s.observe(b, 0., 0., 100, 1);
+        let miss = s.get(0);
+        assert_eq!(miss.rates(), (0., 0.));
+        assert!(miss.probe(2, 1e9, 1.).is_none());
+        assert!(miss.probe(7, 1., 1.).is_some());
+        assert!(s.reserve(miss));
+        s.observe(b, 1., 0.5, 200, 7);
+        assert_eq!(s.get(0).rates(), (0.5, 0.25));
+        assert!(s.reserve(s.get(0)));
+        assert_eq!(s.get(0).rates(), (1. / 3., 0.5 / 3.));
+        assert!(s.reserve(s.get(1)));
+        s.observe(b, 1., 1., 0, 8);
+        assert_eq!(s.get(1).rates(), (0., 0.));
     }
 }

@@ -32,17 +32,9 @@ impl Program {
     }
 
     pub(super) fn publish_samples(&self, samples: &mut Vec<Sample>) {
-        if samples.is_empty() {
-            return;
+        for ((goal, version), n, cut, full, units, elapsed) in samples.drain(..) {
+            self.rates[&goal].sample(version, n, cut, full, units, elapsed);
         }
-        self.rates.rcu(|old| {
-            let mut rates = Book::clone(old);
-            for &(goal, n, cut, full, units, elapsed) in samples.iter() {
-                rates.sample(goal, n, cut, full, units, elapsed);
-            }
-            Arc::new(rates)
-        });
-        samples.clear();
     }
 }
 

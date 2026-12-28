@@ -67,14 +67,14 @@ impl File {
             if !state.2[id.0 as usize].entries {
                 self.dictionary(d, i, id, &mut state.0)?;
             }
-            let book = program.rates.load();
+            let book = &program.rates;
             if matches!(goal, Goal::Visible(_))
                 && self.cold.is_empty()
                 && !d.speculative
                 && state
                     .1
                     .iter()
-                    .all(|&id| book.at(Goal::Test(id), program.query.conditions.get(id).generation()).filter().2 == Some(0.))
+                    .all(|&id| book[&Goal::Test(id)].get(program.query.conditions.get(id).generation()).filter().2 == Some(0.))
             {
                 // Every test has always left survivors. Offer the handoff
                 // together, but page counts still gate decoding.
