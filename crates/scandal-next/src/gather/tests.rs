@@ -1531,3 +1531,35 @@ fn a_speculative_lane_cannot_fail_the_head() {
     assert_eq!(codec.0.load(Relaxed), 2);
     g.cancel(1);
 }
+
+#[test]
+fn a_stream_hands_off_blocks_until_demand_moves() {
+    let (g, _) = fixture(1 << 20);
+    for id in 0..24 {
+        g.announce(id, Arc::from([0, 1, 2])).unwrap();
+        if id >= 7 {
+            first_wave(&g);
+            let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+            assert_eq!(out.id, id - 7);
+            assert_eq!(values(&out, &g), [0, 1, 2]);
+        }
+    }
+    assert_eq!(g.stats().pages_decoded, 1);
+    for id in 17..24 {
+        g.cancel(id);
+    }
+    assert!(g.recent.lock().is_empty());
+}
+
+#[test]
+fn variable_width_views_must_fit_before_speculation() {
+    let data = VarBinViewArray::from_iter_str(std::iter::repeat_n("long string value", 1024));
+    let mut config = Config::new(scandal::session::new_scan_session());
+    config.memory = 4096;
+    let g = one_column(ColumnPlan::resident(data.into_array()), config);
+    g.announce(0, Arc::from([0, 1023])).unwrap();
+    g.announce(1, (1..1023).collect::<Vec<_>>().into()).unwrap();
+    first_wave(&g);
+    assert!(g.packed.load(Relaxed) < 4096);
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(Some(_))));
+}

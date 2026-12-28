@@ -16,6 +16,7 @@ use output::Batch;
 pub use output::Delivery;
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+use scandal::kernel::RowSet;
 use scandal_next_core::work::Charge;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -36,14 +37,22 @@ type User = Arc<(Weak<Block>, Arc<[Weak<Batch>]>, Box<[u32]>)>;
 // number and absolute physical rows within this Gather, across waves.
 enum Held {
     Input(ByteBuffer),
-    Column(vortex_array::ArrayRef),
+    Column(vortex_array::ArrayRef, RowSet),
 }
 
 impl Held {
+    fn wanted(&self, batch: &Batch, (_, start, end): Key) -> bool {
+        if let Self::Column(_, lanes) = self && lanes.len() != end - start {
+            batch.positions.iter().any(|&r| r >= start && lanes.contains(r - start))
+        } else {
+            batch.touches(start..end)
+        }
+    }
+
     fn bytes(&self) -> u64 {
         match self {
             Self::Input(b) => b.len() as u64,
-            Self::Column(a) => a.nbytes(),
+            Self::Column(a, rows) => a.nbytes() + rows.memory_bytes() as u64,
         }
     }
 }
@@ -547,7 +556,7 @@ impl Gather {
         let mut credit = self.io.memory.empty();
         let weight = match &value {
             Held::Input(_) => 0, // Already charged at pull.
-            Held::Column(a) => a.nbytes() as usize,
+            Held::Column(..) => value.bytes() as usize,
         };
         if !credit.extend(weight.saturating_add(size_of::<Paid>())) {
             return;
@@ -558,8 +567,9 @@ impl Gather {
             return;
         };
         let q = self.order.lock();
-        let Some(last) = q.iter().rev()
-            .find(|b| b.touches(key)) else { return };
+        let Some(last) = q.iter().rev().find(|b| value.wanted(b, key)) else {
+            return;
+        };
         self.cached.fetch_add(value.bytes(), Relaxed);
         let old = self.recent.lock().insert(key, ((value, credit), Arc::downgrade(last)));
         drop(q);
@@ -572,11 +582,11 @@ impl Gather {
         if self.cached.load(Relaxed) == 0 {
             return vec![];
         }
-        self.recent.lock().extract_if(|&key, (_, last)| {
+        self.recent.lock().extract_if(|&key, ((value, _), last)| {
             if last.as_ptr() != Arc::as_ptr(gone) {
                 return false;
             }
-            if let Some(batch) = q.iter().rev().find(|b| b.touches(key)) {
+            if let Some(batch) = q.iter().rev().find(|b| value.wanted(b, key)) {
                 *last = Arc::downgrade(batch);
                 return false;
             }
@@ -610,9 +620,13 @@ impl Gather {
             let old = {
                 let q = self.order.lock();
                 let mut recent = self.recent.lock();
-                let Some(&key) = recent.keys().max_by_key(|&&key| {
-                    q.iter().position(|b| b.left.load(Acquire) != 0 && b.touches(key)).unwrap_or(usize::MAX)
-                }) else { break };
+                let Some((&key, _)) = recent.iter().max_by_key(|&(&key, ((value, _), _))| {
+                    q.iter()
+                        .position(|b| b.left.load(Acquire) != 0 && value.wanted(b, key))
+                        .unwrap_or(usize::MAX)
+                }) else {
+                    break;
+                };
                 recent.remove(&key).unwrap().0
             };
             self.release(old);
