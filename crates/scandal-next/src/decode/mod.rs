@@ -258,10 +258,10 @@ impl<'a, W> Arrived<'a, W> {
                         && let Some((store, key)) = cache
                         && let Some(link) = &owner.link
                     {
-                        let remake = link
-                            .estimate()
-                            .cost_ns(own.0 as f64, own.1, 0, own.2 as f64);
-                        store.insert(key, value.clone(), weight, remake);
+                        let estimate = link.estimate();
+                        let remake = estimate.cost_ns(own.0 as f64, own.1, 0, own.2 as f64);
+                        let shared_wait = (own.0 == 0).then(|| estimate.round_trip_bytes());
+                        store.insert(key, value.clone(), weight, remake, shared_wait);
                     }
                     return Ok(Some(value.clone()));
                 }

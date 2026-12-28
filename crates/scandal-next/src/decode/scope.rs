@@ -593,7 +593,7 @@ mod tests {
             .keyed_range::<()>(span, 0)
             .erase();
         let key = scope.key(&cell).unwrap();
-        store.insert(key.clone(), Arc::new(42usize), 600, 1.);
+        store.insert(key.clone(), Arc::new(42usize), 600, 1., None);
         let mut spans = vec![];
         crate::decode::needs(
             &[Need::Value(cell.clone())],
@@ -604,7 +604,7 @@ mod tests {
         assert!(spans.is_empty());
         let mut other = key.clone();
         other.1.offset += 1;
-        store.insert(other, Arc::new(0usize), 600, 100.);
+        store.insert(other, Arc::new(0usize), 600, 100., None);
         assert!(store.get(&key).is_none());
         assert!(scope.find(&cell).unwrap().1.1.get().is_some());
     }
