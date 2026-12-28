@@ -32,6 +32,7 @@
    - Memory limits are soft for now. Avoid deadlock and careless waste, but build nothing just to make a limit exact.
 9. **Simplicity and correctness by design**
    - Count concepts, states and special cases, not lines. Prefer the change that removes one. Consolidate what is the same, and expose a difference only where a format or host needs it.
+   - When a subsystem keeps gaining rules, don't trim them one by one. Look for one model from which they follow, and judge it by how many mechanisms it explains or makes unnecessary. A fix for a single slow query that adds a rule is a sign the model is missing something.
    - When bugs of one family recur, stop patching. Change the ownership or the API so the mistake can't be written.
    - A surprising result means the model is wrong somewhere. Find the false assumption before changing code.
    - Common formats and queries come first. Damaged files, exotic types and upstream changes come later. Judge a feature by the workloads that need it, including index lookups and shuffled training reads, not only by TPC-H and ClickBench.
