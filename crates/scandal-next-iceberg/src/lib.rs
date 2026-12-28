@@ -104,6 +104,9 @@ fn plan_at(
             deletes,
         ));
     }
+    // File count and per-file rows are bounded by the directory above.
+    // Each footer must agree with its manifest before it can supply rows.
+    let rows = snapshot.files.iter().map(|file| file.row_count).sum();
     let files = Arc::new(files);
     let metrics = Cell::ready((
         snapshot.files,
@@ -133,6 +136,7 @@ fn plan_at(
             Ok(scandal_next::plan::Step::Ready(Arc::new(plan), 0))
         })
     });
+    directory = directory.with_evidence(Evidence::RowBound(rows));
     for cell in shared {
         directory = directory.holding(&cell);
     }

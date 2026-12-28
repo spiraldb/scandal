@@ -670,6 +670,9 @@ pub struct SortKey {
 #[non_exhaustive]
 #[derive(Clone)]
 pub enum Evidence {
+    /// Maximum rows present across the address space, including any
+    /// rows that deletes might remove. Does not certify a dense prefix.
+    RowBound(u64),
     /// An ordered run. Separate declarations are independent orders.
     /// Only a leading prefix orders rows without further constraints.
     Sorted(Arc<[SortKey]>),
@@ -984,6 +987,15 @@ impl ColumnPlan {
 }
 
 impl Plan {
+    /// A bound for arithmetic on the input cardinality. Even without
+    /// catalog evidence each address contributes at most one row.
+    pub fn row_bound(&self) -> u64 {
+        self.evidence.iter().fold(self.rows, |n, offer| match offer {
+            Evidence::RowBound(bound) => n.min(*bound),
+            _ => n,
+        })
+    }
+
     /// Every address exists and no descendant can hide it.
     pub fn is_dense(&self) -> bool {
         self.dense
@@ -1284,7 +1296,7 @@ impl<const R: bool> Plan<R> {
             Evidence::Membership(get) if membership => {
                 get(path).map(|t| (Kind::Membership, t.erase()))
             }
-            Evidence::Membership(_) | Evidence::Sorted(_) => None,
+            Evidence::Membership(_) | Evidence::Sorted(_) | Evidence::RowBound(_) => None,
         })
     }
 }
