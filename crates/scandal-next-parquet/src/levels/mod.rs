@@ -77,6 +77,10 @@ pub struct Layer {
 impl Layer {
     /// Join consecutive pieces of the same layer and selection.
     pub fn append(&mut self, next: Self) {
+        if self.valid.is_empty() && self.offsets == [0] {
+            *self = next;
+            return;
+        }
         self.valid.extend(next.valid);
         if let Some(last) = self.offsets.pop() {
             self.offsets
@@ -157,6 +161,58 @@ impl Path {
         let mut hit = start != 0 && keep.contains(start - 1);
         if counts.rows.is_some() && left != 0 {
             carry.previous = 0;
+        }
+        // With one repeated level and all definitions present the root
+        // starts are the offsets themselves. Consume repetition runs once,
+        // without producing and counting a selection word per ancestor.
+        if left != 0
+            && max_rep == 1
+            && dense.start == 0
+            && dense.end.saturating_sub(start) >= left as u64
+        {
+            defs.fill()?;
+            if defs.len == left && defs.ge(self.max_def).trailing_ones() as usize >= left.min(64) {
+                let depth = self
+                    .steps
+                    .iter()
+                    .position(|s| s.repeated)
+                    .ok_or("missing list")?;
+                let offsets = &mut layers[depth].offsets;
+                offsets.clear();
+                while left != 0 {
+                    reps.fill()?;
+                    let n = reps.len;
+                    let word = reps.ge(1);
+                    if physical == 0 && word & 1 != 0 && carry.previous <= self.lists[0] {
+                        return Err("repetition without open list");
+                    }
+                    if word == 0 {
+                        offsets.extend((physical as u64)..(physical + n) as u64);
+                    } else {
+                        let mut roots = !word & (u64::MAX >> (64 - n.min(64)));
+                        while roots != 0 {
+                            offsets.push((physical + roots.trailing_zeros() as usize) as u64);
+                            roots &= roots - 1;
+                        }
+                    }
+                    reps.advance(n);
+                    physical += n;
+                    left -= n;
+                }
+                let parents = offsets.len();
+                // The first offset is also the continuation count for the
+                // parent's tail on the previous page.
+                offsets.push(physical as u64);
+                for (i, layer) in layers.iter_mut().enumerate() {
+                    layer
+                        .valid
+                        .resize(if i <= depth { parents } else { physical }, true);
+                }
+                defs.advance(physical);
+                carry.next = start.checked_add(parents as u64).ok_or("row overflow")?;
+                carry.previous = self.max_def;
+                values.push(0..physical);
+            }
         }
         while left != 0 {
             reps.fill()?;
