@@ -1,4 +1,5 @@
 //! A pinned Iceberg snapshot as a directory of unopened Parquet files.
+pub mod open;
 mod deletes;
 mod file;
 
@@ -22,6 +23,16 @@ pub fn plan(
     object: impl Fn(&str) -> VortexResult<u32>,
     session: &VortexSession,
 ) -> VortexResult<Arc<Plan>> {
+    plan_at(selected, manifests, object, str::to_owned, session)
+}
+
+fn plan_at(
+    selected: SelectedSnapshot,
+    manifests: Vec<DecodedManifest>,
+    object: impl Fn(&str) -> VortexResult<u32>,
+    resolve: impl Fn(&str) -> String,
+    session: &VortexSession,
+) -> VortexResult<Arc<Plan>> {
     let (snapshot, positions) = ResolvedSnapshot::resolve_with_positions(selected, manifests)?;
     // The files of the snapshot, by the numbers their spans use: a device reads them by name. A
     // file of an Iceberg table is written once, so its path is its revision too.
@@ -29,7 +40,7 @@ pub fn plan(
     let object = |path: &str| -> VortexResult<u32> {
         let number = object(path)?;
         let named = Object {
-            name: path.as_bytes().to_vec(),
+            name: resolve(path).into_bytes(),
             revision: b"iceberg-immutable".to_vec(),
         };
         let same = *listed

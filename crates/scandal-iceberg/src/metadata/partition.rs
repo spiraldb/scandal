@@ -51,6 +51,11 @@ pub(super) fn physical_ids(schema: &Schema) -> VortexResult<BTreeMap<i32, String
 }
 
 impl SelectedSnapshot {
+    pub fn identity_sources(&self, spec: i32) -> Option<Vec<Option<i32>>> {
+        let spec = self.partition_specs.iter().find(|s| s.spec_id == spec)?;
+        Some(spec.fields.iter().map(|f| if f.transform == "identity" { f.source_id } else { None }).collect())
+    }
+
     pub(super) fn identity_fields(
         &self,
         id: i32,

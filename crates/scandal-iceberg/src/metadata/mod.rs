@@ -39,6 +39,8 @@ pub struct TableMetadata {
     #[serde(default)]
     snapshots: Vec<Snapshot>,
     #[serde(default)]
+    snapshot_log: Vec<LogEntry>,
+    #[serde(default)]
     refs: BTreeMap<String, Reference>,
 }
 
@@ -55,6 +57,13 @@ struct Reference {
 enum ReferenceKind {
     Branch,
     Tag,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct LogEntry {
+    timestamp_ms: i64,
+    snapshot_id: i64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -105,11 +114,19 @@ pub struct SelectedSnapshot {
     pub first_row_id: Option<i64>,
     pub added_rows: Option<i64>,
     next_row_id: i64,
+    pruned: bool,
     expected: Option<Vec<Manifest>>,
     partition_specs: Vec<partition::PartitionSpec>,
 }
 
 impl TableMetadata {
+    /// Use the log of the main branch, excluding staged and rolled-back commits.
+    pub fn as_of(&self, millis: i64) -> VortexResult<SelectedSnapshot> {
+        let entry = self.snapshot_log.iter().rev().find(|e| e.timestamp_ms <= millis)
+            .ok_or_else(|| vortex_err!("no Iceberg snapshot at {millis}"))?;
+        self.select(SnapshotSelector::Id(entry.snapshot_id))
+    }
+
     pub fn has_current_snapshot(&self) -> bool {
         self.current_snapshot_id.is_some_and(|id| id >= 0)
     }
@@ -233,6 +250,7 @@ impl TableMetadata {
             first_row_id: snapshot.first_row_id,
             added_rows: snapshot.added_rows,
             next_row_id: self.next_row_id,
+            pruned: false,
             expected: None,
             partition_specs: self.partition_specs.clone(),
         })

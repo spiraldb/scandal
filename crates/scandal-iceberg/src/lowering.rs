@@ -396,7 +396,7 @@ fn decode_decimal_be(bytes: &[u8]) -> Option<i128> {
     Some(i128::from_be_bytes(buf))
 }
 
-fn decode_bound(dtype: &DType, bytes: &[u8], allow_binary: bool) -> Option<Scalar> {
+pub fn decode_bound(dtype: &DType, bytes: &[u8], allow_binary: bool) -> Option<Scalar> {
     let scalar = match dtype {
         DType::Bool(_) if matches!(bytes, [0] | [1]) => Scalar::from(bytes == [1]),
         DType::Primitive(PType::I32, _) => Scalar::from(i32::from_le_bytes(bytes.try_into().ok()?)),

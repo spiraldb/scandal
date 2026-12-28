@@ -352,7 +352,7 @@ impl ResolvedSnapshot {
                 file.dv = Some(dv);
             }
         }
-        if !deletes.is_empty() {
+        if !snapshot.pruned && !deletes.is_empty() {
             vortex_bail!("orphan Iceberg deletion vector");
         }
         let mut resolved = Vec::with_capacity(positions.len());

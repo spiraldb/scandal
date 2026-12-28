@@ -1,0 +1,152 @@
+//! The three layers above a data directory. Only metadata is needed for binding.
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use scandal_iceberg::decode_bound;
+use scandal_next::condition::{Conditions, InclusiveUpper, Zone, ZoneTable};
+use scandal_next::plan::{Cell, Plan, Span, Step};
+use vortex_array::ExecutionCtx;
+use vortex_array::dtype::DType;
+use vortex_array::expr::BoundExpression;
+use vortex_error::{VortexResult, vortex_bail, vortex_err};
+use vortex_session::VortexSession;
+
+use crate::metadata::{Manifest, SelectedSnapshot, SnapshotSelector, TableMetadata};
+
+/// Numeric Hadoop or UUID metadata names. Never choose between competing
+/// commits of the same version by UUID order.
+pub fn latest(paths: impl IntoIterator<Item=String>) -> VortexResult<String> {
+    let mut versions = BTreeMap::new();
+    for path in paths {
+        let name = path.rsplit('/').next().unwrap();
+        let Some(stem) = name.trim_end_matches(".gz").strip_suffix(".metadata.json") else { continue };
+        let number = stem.trim_end_matches(".gz").split('-').next().unwrap();
+        if let Ok(v) = number.trim_start_matches('v').parse::<u64>() {
+            versions.entry(v).and_modify(|x| *x = None).or_insert(Some(path));
+        }
+    }
+    versions.pop_last().and_then(|(_, path)| path).ok_or_else(|| vortex_err!("no unique latest Iceberg metadata file"))
+}
+
+#[derive(Clone, Default)]
+pub enum Selector {
+    #[default]
+    Current,
+    Id(i64),
+    Ref(String),
+    Timestamp(i64),
+}
+
+impl Selector {
+    pub fn parse(kind: &str, value: &str) -> VortexResult<Self> {
+        Ok(match kind {
+            "snapshot_id" => Self::Id(value.parse().map_err(|_| vortex_err!("invalid snapshot_id"))?),
+            "ref" => Self::Ref(value.to_owned()),
+            "timestamp" => Self::Timestamp(value.parse().map_err(|_| vortex_err!("expected timestamp in milliseconds"))?),
+            _ => vortex_bail!("expected snapshot_id, ref or timestamp"),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Table {
+    pub dtype: DType,
+    pub list: Option<String>,
+    selected: Option<SelectedSnapshot>,
+    base: String,
+}
+
+fn resolve(base: &str, path: &str) -> String {
+    if base.is_empty() || path.starts_with('/') || path.contains("://") { path.into() }
+    else { format!("{base}/{path}") }
+}
+
+fn span(i: usize, size: u64) -> VortexResult<Span> {
+    Ok(Span { object: i.try_into()?, offset: 0, len: size.try_into()? })
+}
+
+pub fn metadata(path: &str, size: u64, selector: Selector, session: &VortexSession) -> VortexResult<Cell<Table>> {
+    let base = path.rsplit_once('/').map_or("", |(base,_)| base).to_owned();
+    let session = session.clone();
+    Ok(Cell::read(span(0,size)?, move |bytes| {
+        let meta = TableMetadata::parse(bytes)?;
+        let selected = match &selector {
+            Selector::Current if !meta.has_current_snapshot() => None,
+            Selector::Current => Some(meta.select(SnapshotSelector::Current)?),
+            Selector::Id(id) => Some(meta.select(SnapshotSelector::Id(*id))?),
+            Selector::Ref(name) => Some(meta.select(SnapshotSelector::Ref(name))?),
+            Selector::Timestamp(ms) => Some(meta.as_of(*ms)?),
+        };
+        let schema = match &selected {Some(s) => &s.schema, None => meta.current_schema()?};
+        let dtype = schema.evolution(&session)?.table_dtype().clone();
+        let list = selected.as_ref().map(|s| resolve(&base,&s.manifest_list));
+        Ok(Step::Ready(Table { dtype, list, selected, base: base.clone() }, bytes.len()))
+    }))
+}
+
+pub struct Listing {
+    pub paths: Vec<String>,
+    pub directory: Cell<Arc<Plan>>,
+}
+
+impl Table {
+    pub fn manifests(&self, size: u64, filter: Option<&BoundExpression>, session: &VortexSession) -> VortexResult<Cell<Listing>> {
+        let snapshot = self.selected.clone().ok_or_else(|| vortex_err!("no snapshot"))?;
+        let conditions = Conditions::compile(&self.dtype, filter, &[], session)?;
+        let base = self.base.clone();
+        let session = session.clone();
+        Ok(Cell::read(span(0,size)?, move |bytes| {
+            let mut selected = snapshot.clone();
+            let mut ctx = ExecutionCtx::new(session.clone());
+            let manifests = selected.matching_manifests(bytes, |m| {
+                !excluded(&snapshot,m,&conditions,&mut ctx).unwrap_or(false)
+            })?;
+            let paths = manifests.iter().map(|m| resolve(&base, &m.manifest_path)).collect();
+            let requests = manifests.iter().enumerate().map(|(i,m)| span(i,m.manifest_length as u64)).collect::<VortexResult<Vec<_>>>()?;
+            let session = session.clone();
+            let base = base.clone();
+            let directory = Cell::read(requests, move |inputs| {
+                let decoded = manifests.iter().zip(inputs).map(|(m,b)| m.decode(b)).collect::<VortexResult<_>>()?;
+                let numbers = RefCell::new(BTreeMap::new());
+                let plan = crate::plan_at(selected.clone(),decoded,|name| {
+                    let mut map = numbers.borrow_mut();
+                    let next = u32::try_from(map.len())?;
+                    Ok(*map.entry(name.to_owned()).or_insert(next))
+                }, |path| resolve(&base,path), &session)?;
+                Ok(Step::Ready(plan,0))
+            });
+            Ok(Step::Ready(Listing{paths,directory},bytes.len()))
+        }))
+    }
+}
+
+fn excluded(snapshot: &SelectedSnapshot, manifest: &Manifest, conditions: &Conditions, ctx: &mut ExecutionCtx) -> VortexResult<bool> {
+    let Some(summaries) = &manifest.partitions else {return Ok(false)};
+    let Some(ids) = snapshot.identity_sources(manifest.partition_spec_id) else {return Ok(false)};
+    if ids.len()!=summaries.len() || conditions.is_empty() {return Ok(false)}
+    let schema = snapshot.schema.evolution(ctx.session())?;
+    for c in conditions.iter() {
+        if c.can_fail() {break}
+        let mut zones = Vec::new();
+        for path in c.fields() {
+            let [field] = &path[..] else {continue};
+            let id = snapshot.schema.fields[field.0].id;
+            let Some(i) = ids.iter().position(|source| *source==Some(id)) else {continue};
+            let summary = &summaries[i];
+            let dtype = &schema.fields()[field.0].dtype;
+            let decode = |bytes: &[u8]| decode_bound(dtype, bytes, true);
+            let zone = Zone {
+                min: summary.lower_bound.as_ref().and_then(|b| decode(b)),
+                upper: summary.upper_bound.as_ref().and_then(|b| decode(b)).map(InclusiveUpper),
+                null_count: (!summary.contains_null).then_some(0),
+                nan_count: (summary.contains_nan==Some(false)).then_some(0),
+                ..Zone::default()
+            };
+            zones.push((path, ZoneTable::from_zones(dtype.clone(), Arc::from([1]), &[zone], ctx)?));
+        }
+        let refs = zones.iter().map(|(path,z)| (*path,z)).collect::<Vec<_>>();
+        if !c.prove(0..1,&refs,ctx)?.permits(0,true) {return Ok(true)}
+    }
+    Ok(false)
+}
