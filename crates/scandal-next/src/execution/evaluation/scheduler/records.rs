@@ -88,7 +88,13 @@ impl Records {
     pub(super) fn snapshot(&self) -> Stats {
         let stats = Stats {
             pages_decoded: self.pages_decoded.load(Relaxed),
-            filter_order: self.order.iter().rev().map(|id| id.load(Relaxed)).filter(|&id| id != 0).collect(),
+            filter_order: self
+                .order
+                .iter()
+                .rev()
+                .map(|id| id.load(Relaxed))
+                .filter(|&id| id != 0)
+                .collect(),
             files_visited: self.files.load(Relaxed),
             ..self.traffic.snapshot()
         };

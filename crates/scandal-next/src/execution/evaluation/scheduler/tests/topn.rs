@@ -401,6 +401,7 @@ fn catalog_order_and_pruning_use_the_seat_bound() {
     }
     assert_eq!(positions, [7]);
     assert_eq!(seen, [700]);
+    assert_eq!(scan.stats().zones_top, 7);
 }
 
 #[test]

@@ -331,15 +331,10 @@ impl Scheduler {
             .collect();
         let answers = program.judge(&mut tables)?;
         Event::rows_considered.add(considered);
-        if skip || (considered > 0 && rows == 0 && answers.1.iter().any(|(_, _, reject)| !reject.is_empty())
-            && answers.1.iter().fold(RowSet::from_range(0..considered), |s, (_, _, r)| s.difference(r)).is_empty()) {
-            if program.plan.is_dense() && self.groups.len() > 1 {
-                if skip {
-                    Event::zones_stats.add(1);
-                }
-            } else {
-                Event::files_excluded.add(1);
-            }
+        if (skip || (considered > 0 && tables.excluded.len() == considered))
+            && !(program.plan.is_dense() && self.groups.len() > 1)
+        {
+            Event::files_excluded.add(1);
         }
         let proofs = ArcSwapOption::from(Some(answers));
         let strips: planning::Layout = strips.into_iter().map(|r| (r, OnceLock::new())).collect();

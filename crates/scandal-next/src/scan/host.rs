@@ -342,8 +342,10 @@ pub struct Stats {
     pub decode_ns: u64,
     /// Values evaluated by exact column tests, including repeated work.
     pub values_tested: u64,
-    /// Whole zone rejections by evidence. Counts proofs, so independent
-    /// conditions and new generations can rule out the same zone.
+    /// Worker ns installing optional maps and applying their proofs.
+    pub map_ns: u64,
+    /// Whole zones newly rejected by map proofs on their finest grid.
+    /// The first proof gets credit when several conditions reject the same rows.
     pub zones_stats: u64,
     pub zones_index: u64,
     pub zones_bloom: u64,

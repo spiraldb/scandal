@@ -1,8 +1,8 @@
 //! Drive cursor work through the host scheduler. A group owns its column
 //! slots. Its last row handoff drops the directory for the whole group.
 use super::*;
-use planning::overlaps;
 use crate::scan::profile::{Event, WorkerTotals};
+use planning::overlaps;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -296,7 +296,11 @@ impl Program {
                 }
             }
         }
-        let files = if program.plan.is_dense() { 1 } else { groups.len() as u64 };
+        let files = if program.plan.is_dense() {
+            1
+        } else {
+            groups.len() as u64
+        };
         let scheduler = Arc::new_cyclic(|weak: &std::sync::Weak<Scheduler>| Scheduler {
             grouping: Default::default(),
             needed: AtomicU64::new(program.limit),

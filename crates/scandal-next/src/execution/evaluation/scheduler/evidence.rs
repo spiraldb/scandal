@@ -298,7 +298,9 @@ impl File {
                 let at = Arrived::new(&read, &program.ctx, &self.scope);
                 let (mut decided, mut rejected) = (0, 0);
                 if let Some(table) = program.table(cell, &at) {
-                    tables.bounds.push((range.clone(), vec![(*col, table, *kind)]));
+                    tables
+                        .bounds
+                        .push((range.clone(), vec![(*col, table, *kind)]));
                     let next = program.judge_in(&mut tables, before.bounds())?;
                     let (_, accept, reject) = &next.1[id.0 as usize];
                     rejected = before.intersect(reject).len();
@@ -308,6 +310,7 @@ impl File {
                 installed.store(true, Release);
                 drop(tables);
                 let elapsed = now().saturating_sub(started);
+                Event::map_ns.add(elapsed);
                 let history = &d.learning[&(id, *col, *kind)];
                 if !before.is_empty() {
                     let rows = before.len() as f64;

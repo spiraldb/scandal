@@ -24,6 +24,7 @@ counters!(
     bytes_decoded,
     store_hits,
     decode_ns,
+    map_ns,
     zones_stats,
     zones_index,
     zones_bloom,
@@ -87,6 +88,7 @@ impl Stats {
         .chain(
             [
                 ("bytes_abandoned", self.bytes_abandoned),
+                ("map_ns", self.map_ns),
                 ("pages_decoded", self.pages_decoded),
                 ("zones_stats", self.zones_stats),
                 ("zones_index", self.zones_index),

@@ -1,5 +1,5 @@
-pub(crate) mod profile;
 mod host;
+pub(crate) mod profile;
 mod readers;
 pub use host::*;
 pub use readers::{QueuedReader, ReadSource, ReaderQueue};

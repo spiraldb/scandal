@@ -314,9 +314,10 @@ impl<W> Scope<W> {
         } else {
             let value = self.store.as_ref()?.get(&self.key(cell)?)?;
             let slot = found.unwrap_or_else(|| self.intern(cell.clone()));
-            let Ok(_) = slot
-                .1
-                .try_make(|| { crate::scan::profile::Event::store_hits.add(1); Ok::<_, std::convert::Infallible>(Some(value)) });
+            let Ok(_) = slot.1.try_make(|| {
+                crate::scan::profile::Event::store_hits.add(1);
+                Ok::<_, std::convert::Infallible>(Some(value))
+            });
             slot
         };
         // A plan priced without these inputs must survive eviction and

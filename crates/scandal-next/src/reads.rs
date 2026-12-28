@@ -237,7 +237,9 @@ impl<D: Driver> Flight<D> {
         self.records
             .flying
             .fetch_sub(self.span.len as usize, Relaxed);
-        self.records.read_ns.fetch_add(now.saturating_sub(self.start), Relaxed);
+        self.records
+            .read_ns
+            .fetch_add(now.saturating_sub(self.start), Relaxed);
         // Of a scan that has ended nothing is left but the bytes.
         let Some(d) = self.scheduler.upgrade() else {
             self.records

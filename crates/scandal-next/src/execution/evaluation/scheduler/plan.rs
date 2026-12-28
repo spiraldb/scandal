@@ -23,6 +23,7 @@ type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
 #[derive(Default)]
 pub(in crate::execution::evaluation) struct Tables {
     pub(super) bounds: Vec<Bounds>,
+    pub(super) excluded: RowSet,
     through: Vec<(u64, usize)>,
     pub(super) answers: Arc<Answers>,
     pub(super) catalog_versions: Vec<u64>,
@@ -420,6 +421,21 @@ impl Program {
         ))
     }
 
+    pub(super) fn cause(&self, c: &crate::condition::Condition, kind: Kind) -> Event {
+        if c.is_advice() {
+            return if self.query.top.is_some() {
+                Event::zones_top
+            } else {
+                Event::zones_join
+            };
+        }
+        match kind {
+            Kind::Membership => Event::zones_bloom,
+            Kind::Refinement => Event::zones_index,
+            _ => Event::zones_stats,
+        }
+    }
+
     pub(super) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<Answers>> {
         self.judge_in(tables, None)
     }
@@ -482,31 +498,28 @@ impl Program {
                         c.prove_in(0, span, &zones, &mut ctx)?
                     }
                 };
-                if !proof.reject.is_empty() {
+                let rejected = proof.reject.shifted_forward(range.start)?;
+                if !rejected.is_empty() {
                     // A fine proof may accompany a coarser table. Charge the
                     // joint conclusion to its finest participating grid.
-                    let (_, table, kind) = group.iter()
+                    let (_, table, kind) = group
+                        .iter()
                         .filter(|(i, _, _)| c.input.columns.contains(i))
-                        .max_by_key(|(_, t, _)| t.row_ends().len()).unwrap();
-                    let cause = if c.is_advice() {
-                        if self.query.top.is_some() { Event::zones_top } else { Event::zones_join }
-                    } else {
-                        match kind {
-                            Kind::Membership => Event::zones_bloom,
-                            Kind::Refinement => Event::zones_index,
-                            _ => Event::zones_stats,
-                        }
-                    };
+                        .max_by_key(|(_, t, _)| t.row_ends().len())
+                        .unwrap();
+                    let cause = self.cause(c, *kind);
                     let ends = table.row_ends();
-                    proof.reject.visit_runs(|r| {
-                        let first = ends.partition_point(|&end| end < r.start)
-                            + usize::from(r.start != 0);
+                    rejected.difference(&tables.excluded).visit_runs(|r| {
+                        let r = r.start - range.start..r.end - range.start;
+                        let first =
+                            ends.partition_point(|&end| end < r.start) + usize::from(r.start != 0);
                         let last = ends.partition_point(|&end| end <= r.end);
                         cause.add(last.saturating_sub(first) as u64);
                     });
+                    tables.excluded = tables.excluded.union(&rejected);
                 }
                 *accept = accept.union(&proof.accept.shifted_forward(range.start)?);
-                *reject = reject.union(&proof.reject.shifted_forward(range.start)?);
+                *reject = reject.union(&rejected);
             }
             *through = tables.bounds.len();
         }
