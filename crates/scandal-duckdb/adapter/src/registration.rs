@@ -7,13 +7,13 @@ use scandal::format::FileFormat;
 use scandal::io::{IoScheduler, ObjectBinding, ObjectSpec};
 use scandal::plan::Plan;
 use vortex::dtype::DType;
-use vortex::error::VortexResult;
+use vortex::error::{VortexResult, vortex_ensure};
 use vortex::session::VortexSession;
 
 use crate::ObjectReader;
 use crate::table_scan::LastFooter;
 use scandal_next::values::Store;
-use scandal_next_formats::Format;
+use scandal_next_formats::{Format, Formats, defaults};
 use std::sync::OnceLock;
 
 /// One DuckDB bind. Arguments exclude the leading file path or path list.
@@ -100,7 +100,8 @@ type Factory<T> = Box<dyn Fn(BindInput<'_>) -> VortexResult<T> + Send + Sync>;
 pub(crate) enum Source {
     Next {
         extension: String,
-        format: Option<&'static Format>,
+        format: Option<Format>,
+        formats: Formats,
         plans: Option<OnceLock<Arc<Store>>>,
     },
     Files {
@@ -146,12 +147,13 @@ impl TableScan {
         Self::new(arguments, Source::Plan(Box::new(bind)))
     }
 
-    fn next(extension: &str, format: Option<&'static Format>) -> Self {
+    fn next(extension: &str, format: Option<Format>, formats: &Formats) -> Self {
         Self::new(
-            usize::from(format.is_some_and(|f| f.database.is_some())),
+            usize::from(format.is_none() && extension == "duckdb"),
             Source::Next {
                 extension: extension.into(),
                 format,
+                formats: formats.clone(),
                 plans: None,
             },
         )
@@ -227,20 +229,33 @@ impl TableScan {
 }
 
 impl crate::DatabaseRef {
-    /// Install the snapshot readers and every file reader linked into this host.
+    /// Install the snapshot readers and the shipped file readers.
     pub fn register_next_formats(&self, session: VortexSession) -> VortexResult<()> {
-        let functions = scandal_next_formats::functions()?;
-        let snapshot = |kind| TableScan::next(kind, None).with_session(session.clone());
-        self.register_table_scan("next_iceberg", snapshot("iceberg"))?;
-        self.register_table_scan("next_lance", snapshot("lance").with_file_replay())?;
+        self.register_next_formats_with(session, defaults())
+    }
+
+    pub fn register_next_formats_with(
+        &self,
+        session: VortexSession,
+        formats: Formats,
+    ) -> VortexResult<()> {
+        let functions = scandal_next_formats::functions(&formats)?;
+        for (name, _) in &functions {
+            vortex_ensure!(
+                !name.starts_with("next_take_") && !name.starts_with("next_revision_"),
+                "reserved DuckDB function {name}"
+            );
+        }
+        let table = |kind| TableScan::next(kind, None, &formats).with_session(session.clone());
+        self.register_table_scan("next_iceberg", table("iceberg"))?;
+        self.register_table_scan("next_lance", table("lance").with_file_replay())?;
+        self.register_table_scan("next_duckdb", table("duckdb").with_file_replay())?;
         for (name, format) in functions {
             let extension = format.extensions.first().copied().unwrap_or_default();
-            let mut scan = TableScan::next(extension, Some(format))
+            let scan = TableScan::next(extension, Some(format), &formats)
                 .with_session(session.clone())
-                .with_file_replay();
-            if format.database.is_none() {
-                scan = scan.with_remote_footer_reuse();
-            }
+                .with_file_replay()
+                .with_remote_footer_reuse();
             self.register_table_scan(&name, scan)?;
         }
         Ok(())

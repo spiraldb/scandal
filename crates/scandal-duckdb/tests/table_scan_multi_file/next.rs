@@ -922,10 +922,11 @@ fn lance_snapshot_empty_survives_pruning() -> VortexResult<()> {
 mod tablet;
 
 #[test]
-fn linked_tablet_reader() -> VortexResult<()> {
+fn explicit_tablet_reader() -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
-    scandal_duckdb::initialize(&db)?;
+    let formats = scandal_duckdb_adapter::defaults().with(scandal_next_tablet::FORMAT)?;
+    db.register_next_formats_with(scandal::session::new_scan_session(), formats)?;
     let conn = db.connect()?;
     for id in [1, 4] {
         let rows = (id..id + 3)

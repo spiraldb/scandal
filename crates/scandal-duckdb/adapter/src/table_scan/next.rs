@@ -45,7 +45,7 @@ use crate::native_io::{
 use crate::scan_request::FileRows;
 use crate::table_function::{ColumnAggregate, accepts_parallel, bind_output, write_aggregates};
 use crate::{BindInput, DuckDbAllocator, cpp};
-use scandal_next_formats::Format;
+use scandal_next_formats::{Format, Formats, duckdb};
 
 pub(super) struct Bound {
     iceberg: Option<Arc<Table>>,
@@ -82,7 +82,7 @@ impl Bound {
 
     pub fn bind(
         extension: &str,
-        format: Option<&'static Format>,
+        (format, formats): (Option<Format>, &Formats),
         cache: Option<&OnceLock<Arc<Store>>>,
         result: &BindResultRef,
         input: BindInput<'_>,
@@ -104,6 +104,7 @@ impl Bound {
                     )
                 }),
                 format,
+                formats: formats.clone(),
                 session: session.clone(),
                 args: input.args.to_vec(),
                 remote: input.remote,
@@ -201,7 +202,7 @@ impl Bound {
         };
         if let Some((version, path)) = manifest {
             let manifest = file.load(&lance::manifest(file.size()?, version)?)?;
-            let mut snapshot = lance::Snapshot::new(&path, &manifest)?;
+            let mut snapshot = lance::Snapshot::new(&path, &manifest, formats.clone())?;
             let mut paths = Vec::new();
             for (name, len) in &mut snapshot.files {
                 if len.is_none() {
@@ -338,6 +339,7 @@ impl Bound {
                     }),
                     footers: vec![],
                     format: files.format,
+                    formats: files.formats.clone(),
                     session: self.files.session.clone(),
                     args: vec![],
                     remote: files.remote,
@@ -355,6 +357,7 @@ impl Bound {
                 predicate,
                 &self.files.session,
                 link,
+                files.formats.clone(),
             )?)?;
             let manifests = file(listing.paths.clone());
             plan = Arc::unwrap_or_clone(manifests.load(&listing.directory)?);
@@ -534,7 +537,8 @@ struct Files {
     connection: Option<u64>,
     list: scandal_next::files::Files<String, Snapshot>,
     footers: Vec<OnceLock<Cell<Arc<Plan>>>>,
-    format: Option<&'static Format>,
+    format: Option<Format>,
+    formats: Formats,
     session: VortexSession,
     args: Vec<String>,
     remote: bool,
@@ -562,14 +566,15 @@ impl Files {
                 .unwrap_or_default(),
         );
         let path = &self.list.locations[i];
-        let format = self
-            .format
-            .ok_or_else(|| vortex_err!("snapshot has no file reader"))?;
-        if let Some((sidecars, check)) = format.database {
-            for sidecar in sidecars(path) {
-                check(&sidecar, context.sidecar_size(&sidecar)?)?;
+        let Some(format) = self.format else {
+            let [table] = self.args.as_slice() else {
+                vortex_bail!("expected a DuckDB table name");
+            };
+            for sidecar in duckdb::wal_paths(path) {
+                duckdb::ensure_checkpointed(&sidecar, context.sidecar_size(&sidecar)?)?;
             }
-        }
+            return Ok(duckdb::open(index, table, &self.session));
+        };
         let tail = if self.remote {
             Span::first(
                 index,
@@ -580,11 +585,7 @@ impl Files {
         } else {
             Span::trailer(index, len)
         };
-        Ok((format.open)(
-            tail,
-            &self.session,
-            self.args.first().map_or("", String::as_str),
-        ))
+        Ok(format.open(tail, &self.session))
     }
 
     fn check(&self, index: usize, context: &ClientContextPtr) -> VortexResult<()> {
@@ -731,7 +732,7 @@ impl File {
             alignment: self
                 .files
                 .format
-                .map_or_else(Format::max_alignment, |f| f.alignment),
+                .map_or_else(|| self.files.formats.max_alignment(), |f| f.alignment),
         };
         file.range(&self.files.session, &self.allocator, request)
             .map(|r| r.bytes.unwrap_host())
