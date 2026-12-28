@@ -88,7 +88,7 @@ impl Checked {
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
-        if self.0.active.fetch_sub(1, SeqCst) == 1 {
+        if self.0.active.fetch_sub(1, SeqCst) == 1 && self.0.file.load().is_some() {
             self.0.file.store(None);
         }
     }
@@ -176,11 +176,14 @@ impl Host {
 
     /// One batch after each step and completion, including the last step before waiting.
     fn keep_reading(self: &Arc<Self>, budget: Option<&mut usize>) -> VortexResult<()> {
+        if self.scan.more_reads() == 0 {
+            return Ok(());
+        }
         // Pull on the same checked file while this turn lasts. A short
         // read moves with its buffer to the blocking pool.
         let mut resume = None;
         if let Some(left) = budget
-            && *left != 0 && self.local && self.scan.more_reads() != 0
+            && *left != 0 && self.local
             && let Some(mut file) = self.readers.checked.file.load().as_ref().and_then(|r| r.lend())
         {
             while *left > 0 && let Some(read) = self.scan.next_read(now()) {
