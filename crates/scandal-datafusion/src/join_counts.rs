@@ -6,10 +6,11 @@ use datafusion::common::tree_node::Transformed;
 use datafusion::common::{
     Column, ExprSchema, JoinConstraint, JoinType, NullEquality, Result, TableReference,
 };
+use datafusion::datasource::{TableProvider, source_as_provider};
 use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::expr_fn::sum;
-use datafusion::logical_expr::{Expr, Join, LogicalPlan, LogicalPlanBuilder};
+use datafusion::logical_expr::{Expr, Join, LogicalPlan, LogicalPlanBuilder, TableScan};
 use datafusion::optimizer::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::prelude::lit;
 
@@ -19,7 +20,30 @@ use crate::dimensions::{plain_columns, scandal_scan};
 /// distributions where the counted side contains many rows per key.
 /// The final SUM accounts for repeated keys in the preserved input.
 #[derive(Debug)]
-pub struct PreaggregateJoinCounts;
+pub struct PreaggregateJoinCounts {
+    accepts: fn(&TableScan) -> bool,
+}
+
+/// The original rule for Scandal tables.
+#[allow(
+    non_upper_case_globals,
+    reason = "Preserve the unit constructor for callers."
+)]
+pub const PreaggregateJoinCounts: PreaggregateJoinCounts = PreaggregateJoinCounts {
+    accepts: scandal_scan,
+};
+
+impl PreaggregateJoinCounts {
+    /// Restrict the counted input to a provider supporting grouped counts.
+    pub const fn for_provider<T: TableProvider + 'static>() -> Self {
+        Self {
+            accepts: |scan| {
+                source_as_provider(&scan.source)
+                    .is_ok_and(|provider| provider.downcast_ref::<T>().is_some())
+            },
+        }
+    }
+}
 
 impl OptimizerRule for PreaggregateJoinCounts {
     fn name(&self) -> &str {
@@ -35,14 +59,18 @@ impl OptimizerRule for PreaggregateJoinCounts {
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        Ok(match reduce(&plan, config) {
+        Ok(match reduce(&plan, config, self.accepts) {
             Some(next) => Transformed::yes(next),
             None => Transformed::no(plan),
         })
     }
 }
 
-fn reduce(plan: &LogicalPlan, config: &dyn OptimizerConfig) -> Option<LogicalPlan> {
+fn reduce(
+    plan: &LogicalPlan,
+    config: &dyn OptimizerConfig,
+    accepts: fn(&TableScan) -> bool,
+) -> Option<LogicalPlan> {
     let LogicalPlan::Aggregate(agg) = plan else {
         return None;
     };
@@ -90,7 +118,7 @@ fn reduce(plan: &LogicalPlan, config: &dyn OptimizerConfig) -> Option<LogicalPla
         || join.left.schema().has_column(value)
         || !right_type.is_integer()
         || join.left.schema().field_from_column(left).ok()?.data_type() != right_type
-        || !scan_input(&join.right)
+        || !scan_input(&join.right, accepts)
     {
         return None;
     }
@@ -144,13 +172,15 @@ fn reduce(plan: &LogicalPlan, config: &dyn OptimizerConfig) -> Option<LogicalPla
     .then_some(result)
 }
 
-fn scan_input(mut plan: &LogicalPlan) -> bool {
+fn scan_input(mut plan: &LogicalPlan, accepts: fn(&TableScan) -> bool) -> bool {
     loop {
         plan = match plan {
             LogicalPlan::Projection(p) if plain_columns(p) => &p.input,
             LogicalPlan::Filter(f) => &f.input,
             LogicalPlan::SubqueryAlias(a) => &a.input,
-            LogicalPlan::TableScan(scan) => return scandal_scan(scan),
+            LogicalPlan::TableScan(scan) => {
+                return scan.fetch.is_none() && scan.skip.is_none() && accepts(scan);
+            }
             _ => return false,
         };
     }

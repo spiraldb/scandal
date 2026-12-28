@@ -338,3 +338,53 @@ async fn wrapping_sum() {
         assert_eq!(pushed, 1, "{sql}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generated_join_counts() {
+    let dir = tempdir().unwrap();
+    for seed in cases::seeds() {
+        let path = dir.path().join(format!("{seed}.parquet"));
+        let batch = cases::input(seed, &path);
+        let config = SessionConfig::new().with_target_partitions(2);
+        let native = SessionContext::new_with_config(config.clone());
+        native
+            .register_table(
+                "t",
+                Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap()),
+            )
+            .unwrap();
+        let next = SessionContext::new_with_state(
+            register_rules(
+                SessionStateBuilder::new()
+                    .with_config(config)
+                    .with_default_features(),
+            )
+            .build(),
+        );
+        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
+            .unwrap();
+        let join = ["left", "left", "left", "full", "inner"][seed % 5];
+        let value = if seed.is_multiple_of(7) {
+            "distinct b.v"
+        } else {
+            "b.v"
+        };
+        let sql = format!(
+            "select a.k, count({value}) from (select k from t where i < {}) a
+             {join} join (select k,v from t where i < {}) b on a.k=b.k group by a.k",
+            seed % 47,
+            seed % 29
+        );
+        let plan = next.sql(&sql).await.unwrap().into_optimized_plan().unwrap();
+        assert_eq!(
+            plan.display_indent()
+                .to_string()
+                .contains("__scandal_counts"),
+            join == "left" && value == "b.v",
+            "{seed}: {plan:?}"
+        );
+        let expected = query(&native, &sql, &mut 0).await.unwrap();
+        let actual = query(&next, &sql, &mut 0).await.unwrap();
+        assert_eq!(expected, actual, "{seed}: {sql}");
+    }
+}
