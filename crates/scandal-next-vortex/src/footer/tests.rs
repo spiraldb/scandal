@@ -70,21 +70,21 @@ fn projected_stats_match_the_file_reader() -> VortexResult<()> {
             .with_size(len)
             .deserialize()?
         else {
-            panic!()
+            return Err(vortex_err!("missing full footer"));
         };
         let (DeserializeStep::Done(projected), Some(columns), _) =
             read(&bytes, len, session.clone())?
         else {
-            panic!()
+            return Err(vortex_err!("missing projected statistics"));
         };
         assert!(columns.fields.iter().all(|f| f.get().is_none()));
         assert_eq!(full.dtype(), projected.dtype());
         for i in [2, 0] {
             let (expected, ty) =
                 full.statistics()
-                    .unwrap()
+                    .ok_or_else(|| vortex_err!("missing statistics"))?
                     .get(if nested && i == 2 { 3 } else { i });
-            let got = columns.get(i, ty, &session).unwrap();
+            let got = columns.get(i, ty, &session).ok_or_else(|| vortex_err!("missing column {i}"))?;
             assert_eq!(expected.iter().count(), got.iter().count());
             for (a, b) in expected.iter().zip(got.iter()) {
                 assert_eq!(a.aggregate_fn(), b.aggregate_fn());

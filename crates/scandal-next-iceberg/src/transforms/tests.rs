@@ -1,3 +1,9 @@
+#![expect(
+    clippy::unwrap_used,
+    clippy::cast_possible_truncation,
+    reason = "Generated fixtures use bounded values and known valid encodings."
+)]
+
 use super::*;
 use chrono::{DateTime, Datelike};
 use scandal::session::new_scan_session;
