@@ -11,6 +11,7 @@ join-counts = ["scandal-next/counters"]
 
 [dependencies]
 flatbuffers.workspace = true
+prost.workspace = true
 scandal = { workspace = true }
 scandal-next = { path = "../scandal-next" }
 scandal-vortex = { workspace = true }

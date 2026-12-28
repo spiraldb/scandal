@@ -2,12 +2,9 @@
 
 use std::sync::{Arc, OnceLock};
 
-use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Evidence, FloatOrder, Plan, SortDirection, SortKey, Span, Step};
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
-use vortex_array::dtype::Field;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::session::ArraySession;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -79,90 +76,48 @@ impl File {
         let file = Arc::new(self);
         let plan = Column::structure(&file, &root)?;
         // One zone for the whole file, from the footer.
-        let stats = file.footer.statistics();
-        if stats.is_none() && file.parsed.columns.is_none() {
+        if file.parsed.columns.is_none() {
             return Ok(plan);
-        };
-        let mut plan = plan;
-        let fields = root.dtype().as_struct_fields();
-        let mut positions = vec![None; fields.names().len()];
-        let sorted = |plan: Plan, i| {
-            plan.with_evidence(Evidence::Sorted(
-                [SortKey {
-                    field: FieldOrdinal(i),
+        }
+        let order = file.clone();
+        let plan = plan.with_evidence(Evidence::FieldOrder(Arc::new(move |field| {
+            let columns = order.parsed.columns.as_ref()?;
+            columns
+                .sorted(field.0, order.footer.dtype(), &order.session)
+                .then_some(SortKey {
+                    field,
                     direction: SortDirection::Ascending,
                     nulls: None,
                     comparator: FloatOrder::TotalOrder,
-                }]
-                .into(),
-            ))
-        };
-        if let Some(columns) = &file.parsed.columns {
-            for i in columns.sorted() {
-                plan = sorted(plan, i);
-            }
+                })
+        })));
+        if root.dtype().is_nullable() {
+            return Ok(plan);
         }
-        if let Some(stats) = stats {
-            for (index, path) in stats.paths().iter().enumerate() {
-                let [Field::Name(name)] = path.parts() else {
-                    continue;
-                };
-                let Some(i) = fields.find(name) else { continue };
-                let (column, dtype) = stats.get(index);
-                if !root.dtype().is_nullable() {
-                    positions[i] = Some(index);
-                }
-                // Both strict and non-strict sortedness imply ascending order.
-                // Inspect the stored functions without binding a pair per field.
-                if column.iter().any(|entry| {
-                    entry.aggregate_fn().is::<IsSorted>()
-                        && entry
-                            .value()
-                            .as_ref()
-                            .as_exact()
-                            .and_then(|v| v.as_bool_opt()?.value())
-                            == Some(true)
-                }) && fields.field_by_index(i).as_ref() == Some(dtype)
-                {
-                    plan = sorted(plan, i);
-                }
-            }
-        }
-
+        let count = root.dtype().as_struct_fields().nfields();
         let evidence = Evidence::Zones(Arc::new(move |path| {
             let &[field] = path else { return None };
-            let dtype = file.footer.dtype();
-            if dtype.is_nullable() {
-                return None;
-            }
-            let dtype = dtype.as_struct_fields().field_by_index(field.0)?;
-            let index = if let Some(columns) = &file.parsed.columns {
-                columns.get(field.0, &dtype, &file.session)?;
-                field.0
-            } else {
-                let index = (*positions.get(field.0)?)?;
-                if &dtype != file.footer.statistics()?.get(index).1 {
-                    return None;
-                }
-                index
-            };
+            let dtype = file
+                .footer
+                .dtype()
+                .as_struct_fields()
+                .field_by_index(field.0)?;
+            file.parsed
+                .columns
+                .as_ref()?
+                .get(field.0, &dtype, &file.session)?;
             let slots = file
                 .parsed
                 .zones
-                .get_or_init(|| vec![OnceLock::new(); positions.len()].into());
+                .get_or_init(|| vec![OnceLock::new(); count].into());
             let file = Arc::clone(&file);
             Some(Cell::derived(Arc::clone(slots), field.0, move || {
-                let stats = if let Some(columns) = &file.parsed.columns {
-                    columns
-                        .get(index, &dtype, &file.session)
-                        .ok_or_else(|| vortex_err!("missing file statistics"))?
-                } else {
-                    file.footer
-                        .statistics()
-                        .ok_or_else(|| vortex_err!("missing file statistics"))?
-                        .get(index)
-                        .0
-                };
+                let stats = file
+                    .parsed
+                    .columns
+                    .as_ref()
+                    .and_then(|c| c.get(field.0, &dtype, &file.session))
+                    .ok_or_else(|| vortex_err!("missing file statistics"))?;
                 stats::file(&file, stats, &dtype)
             }))
         }));

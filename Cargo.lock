@@ -6910,6 +6910,7 @@ dependencies = [
  "flatbuffers",
  "futures",
  "object_store 0.14.2",
+ "prost",
  "rustix",
  "scandal",
  "scandal-next",

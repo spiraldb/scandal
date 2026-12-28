@@ -28,40 +28,49 @@ fn projected_stats_match_the_file_reader() -> VortexResult<()> {
         false,
     );
     let array = session.arrow().from_arrow_array(Arc::new(batch), &schema)?;
-    let mut out = ByteBufferMut::empty();
-    block_on(|handle| async {
-        session
-            .clone()
-            .with_handle(handle)
-            .write_options()
-            .disable_editions()
-            .write(&mut out, array.to_array_stream())
-            .await
-    })?;
-    let bytes = out.freeze();
-    let len = bytes.len() as u64;
-    let DeserializeStep::Done(full) = Footer::deserializer(bytes.clone(), session.clone())
-        .with_size(len)
-        .deserialize()?
-    else {
-        panic!()
-    };
-    let (DeserializeStep::Done(projected), Some(columns), _) = read(&bytes, len, session.clone())?
-    else {
-        panic!()
-    };
-    assert!(columns.fields.iter().all(|f| f.get().is_none()));
-    assert_eq!(full.dtype(), projected.dtype());
-    for i in [1, 0] {
-        let (expected, ty) = full.statistics().unwrap().get(i);
-        let got = columns.get(i, ty, &session).unwrap();
-        assert_eq!(expected.iter().count(), got.iter().count());
-        for (a, b) in expected.iter().zip(got.iter()) {
-            assert_eq!(a.aggregate_fn(), b.aggregate_fn());
-            assert_eq!(a.value(), b.value());
-        }
-        if i == 1 {
-            assert!(columns.fields[0].get().is_none());
+    for nested in [false, true] {
+        let mut out = ByteBufferMut::empty();
+        block_on(|handle| async {
+            let options = session
+                .clone()
+                .with_handle(handle)
+                .write_options()
+                .disable_editions();
+            let options = if nested {
+                options
+                    .include_nested_statistics()
+                    .exclude_legacy_statistics()
+            } else {
+                options
+            };
+            options.write(&mut out, array.to_array_stream()).await
+        })?;
+        let bytes = out.freeze();
+        let len = bytes.len() as u64;
+        let DeserializeStep::Done(full) = Footer::deserializer(bytes.clone(), session.clone())
+            .with_size(len)
+            .deserialize()?
+        else {
+            panic!()
+        };
+        let (DeserializeStep::Done(projected), Some(columns), _) =
+            read(&bytes, len, session.clone())?
+        else {
+            panic!()
+        };
+        assert!(columns.fields.iter().all(|f| f.get().is_none()));
+        assert_eq!(full.dtype(), projected.dtype());
+        for i in [1, 0] {
+            let (expected, ty) = full.statistics().unwrap().get(i);
+            let got = columns.get(i, ty, &session).unwrap();
+            assert_eq!(expected.iter().count(), got.iter().count());
+            for (a, b) in expected.iter().zip(got.iter()) {
+                assert_eq!(a.aggregate_fn(), b.aggregate_fn());
+                assert_eq!(a.value(), b.value());
+            }
+            if i == 1 {
+                assert!(columns.fields[0].get().is_none());
+            }
         }
     }
     Ok(())

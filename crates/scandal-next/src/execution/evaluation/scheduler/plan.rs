@@ -60,7 +60,7 @@ impl Program {
         let mut keys = vec![None; self.order.len()];
         // A catalog over one file or directory adds no rows of its own.
         while let Shape::Concat { row_ends, .. } = self.plan.shape() {
-            scope.inherit(&self.plan);
+            self.each_order(&self.plan, |key| scope.inherit(key));
             scope.list(self.plan.objects());
             scope.hold(self.plan.held().to_vec());
             let tested = |i: &usize| {
@@ -120,7 +120,7 @@ impl Program {
                 match node.shape() {
                     Shape::Concat { row_ends, .. } if !node.is_dense() => {
                         let mut parent = Scope::below(&root);
-                        parent.inherit(node);
+                        self.each_order(node, |key| parent.inherit(key));
                         parent.list(node.objects());
                         parent.hold(node.held().to_vec());
                         parents.extend(std::iter::repeat_n(Arc::new(parent), row_ends.len()));

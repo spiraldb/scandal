@@ -674,6 +674,8 @@ pub enum Evidence {
     /// An ordered run. Separate declarations are independent orders.
     /// Only a leading prefix orders rows without further constraints.
     Sorted(Arc<[SortKey]>),
+    /// Independent orders stored with each field's statistics.
+    FieldOrder(Arc<dyn Fn(FieldOrdinal) -> Option<SortKey> + Send + Sync>),
     /// Whole-column exclusion for a necessary equality or set membership.
     Membership(FieldZones),
     Zones(FieldZones),
@@ -1294,7 +1296,7 @@ impl<const R: bool> Plan<R> {
             Evidence::Membership(get) if membership => {
                 get(path).map(|t| (Kind::Membership, t.erase()))
             }
-            Evidence::Membership(_) | Evidence::Sorted(_) | Evidence::RowBound(_) => None,
+            Evidence::Membership(_) | Evidence::Sorted(_) | Evidence::FieldOrder(_) | Evidence::RowBound(_) => None,
         })
     }
 }

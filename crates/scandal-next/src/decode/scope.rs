@@ -2,7 +2,7 @@
 //! while the byte registry and the queue see the revision named by the declaring scope.
 use super::*;
 use crate::plan::Object;
-use crate::plan::{AnyCell, Evidence, Need, Retained, SortKey};
+use crate::plan::{AnyCell, Need, Retained, SortKey};
 use crate::values::{Mutex as MapLock, lock};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -203,12 +203,8 @@ impl<W> Scope<W> {
 
     // A child is a contiguous part of every enclosing sorted run, even
     // when a single-child catalog is flattened before we open the file.
-    pub(crate) fn inherit(&mut self, plan: &Plan) {
-        self.orders
-            .extend(plan.evidence().iter().filter_map(|e| match e {
-                Evidence::Sorted(keys) => keys.first().copied(),
-                _ => None,
-            }));
+    pub(crate) fn inherit(&mut self, key: SortKey) {
+        self.orders.push(key);
     }
 
     pub(crate) fn orders(&self) -> impl Iterator<Item = SortKey> + '_ {

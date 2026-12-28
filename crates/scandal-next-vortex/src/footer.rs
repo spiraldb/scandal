@@ -1,5 +1,6 @@
 //! Keep positional file statistics in their verified buffer. The upstream
 //! footer constructor otherwise resolves every field type to read them.
+mod partials;
 use std::sync::{Arc, OnceLock};
 
 use vortex_array::ArrayId;
@@ -10,9 +11,7 @@ use vortex_array::stats::StatsSet;
 use vortex_buffer::{Alignment, ByteBuffer};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_file::flatbuffers::footer as fb;
-use vortex_file::{
-    DeserializeStep, EOF_SIZE, FileStatistics, Footer, MAGIC_BYTES, SegmentSpec, VERSION,
-};
+use vortex_file::{DeserializeStep, EOF_SIZE, Footer, MAGIC_BYTES, SegmentSpec, VERSION};
 use vortex_layout::layouts::file_stats::{AggregateStat, AggregateStats};
 use vortex_layout::{LayoutId, layout_from_flatbuffer_with_options};
 use vortex_session::VortexSession;
@@ -20,6 +19,7 @@ use vortex_session::registry::ReadContext;
 
 pub(super) struct Columns {
     bytes: ByteBuffer,
+    partials: Option<partials::Partials>,
     fields: Box<[OnceLock<Option<AggregateStats>>]>,
 }
 
@@ -30,14 +30,30 @@ impl Columns {
         unsafe { flatbuffers::root_unchecked::<fb::FileStatistics>(&self.bytes) }
     }
 
-    pub fn sorted(&self) -> impl Iterator<Item = usize> + '_ {
-        self.table()
-            .field_stats()
-            .into_iter()
-            .flat_map(|fields| fields.iter())
-            .enumerate()
-            .filter_map(|(i, f)| {
-                (f.is_sorted() == Some(true) || f.is_strict_sorted() == Some(true)).then_some(i)
+    pub fn sorted(&self, i: usize, dtype: &DType, session: &VortexSession) -> bool {
+        if i >= self.fields.len() {
+            return false;
+        }
+        if self.partials.is_none() {
+            return self.table().field_stats().is_some_and(|fields| {
+                let f = fields.get(i);
+                f.is_sorted() == Some(true) || f.is_strict_sorted() == Some(true)
+            });
+        }
+        dtype
+            .as_struct_fields()
+            .field_by_index(i)
+            .and_then(|ty| self.get(i, &ty, session))
+            .is_some_and(|a| {
+                a.iter().any(|e| {
+                    e.aggregate_fn()
+                        .is::<vortex_array::aggregate_fn::fns::is_sorted::IsSorted>()
+                        && e.value()
+                            .as_ref()
+                            .as_exact()
+                            .and_then(|v| v.as_bool_opt()?.value())
+                            == Some(true)
+                })
             })
     }
 
@@ -45,6 +61,9 @@ impl Columns {
         self.fields
             .get(i)?
             .get_or_init(|| {
+                if let Some(p) = &self.partials {
+                    return p.decode(self.table(), i, dtype, session);
+                }
                 let field = self.table().field_stats()?.get(i);
                 let set = StatsSet::from_flatbuffer(&field, dtype, session).ok()?;
                 Some(AggregateStats::new(
@@ -83,16 +102,27 @@ pub(super) fn read(
         .checked_sub(u16::from_le_bytes([eof[2], eof[3]]) as usize)
         .ok_or_else(|| vortex_err!("short postscript"))?;
     let ps = flatbuffers::root::<fb::Postscript>(&tail[start..end])?;
-    // The upstream reader validates user-defined metadata keys and ranges.
-    if ps.metadata().is_some_and(|m| !m.is_empty()) {
-        let step = Footer::deserializer(tail.clone(), session)
-            .with_size(len)
-            .deserialize()?;
-        let weight = match &step {
-            DeserializeStep::Done(f) => f.approx_byte_size().unwrap_or_default(),
-            _ => 0,
-        };
-        return Ok((step, None, weight));
+    // The scan does not expose user metadata. Still enforce the V1 key,
+    // alignment and segment bounds checks before accepting the file.
+    if let Some(meta) = ps.metadata() {
+        vortex_ensure!(meta.len() <= 16, "too many metadata entries");
+        for (i, m) in meta.iter().enumerate() {
+            let key = m.key();
+            vortex_ensure!(
+                (1..=64).contains(&key.len()) && meta.iter().take(i).all(|p| p.key() != key),
+                "invalid metadata key"
+            );
+            let seg = m.segment();
+            let align = Alignment::try_from_untrusted_exponent(seg.alignment_exponent())?;
+            vortex_ensure!(
+                align.is_offset_aligned(usize::try_from(seg.offset())?)
+                    && seg
+                        .offset()
+                        .checked_add(u64::from(seg.length()))
+                        .is_some_and(|e| e <= len),
+                "invalid metadata segment"
+            );
+        }
     }
     let dtype = ps.dtype().ok_or_else(|| vortex_err!("missing dtype"))?;
     let layout = ps.layout().ok_or_else(|| vortex_err!("missing layout"))?;
@@ -126,7 +156,8 @@ pub(super) fn read(
             .ok_or_else(|| vortex_err!("segment outside file"))?;
         Ok(tail.slice_unaligned(start..end))
     };
-    let dtype = DType::from_flatbuffer(FlatBuffer::align_from(bytes(dtype)?), &session)?;
+    let schema = FlatBuffer::align_from(bytes(dtype)?);
+    let dtype = DType::from_flatbuffer(schema.clone(), &session)?;
     let raw = bytes(footer)?;
     let fb = flatbuffers::root::<fb::Footer>(&raw)?;
     let arrays = ReadContext::new(
@@ -163,26 +194,30 @@ pub(super) fn read(
         segments.is_sorted_by_key(|s| s.offset),
         "unordered segments"
     );
-    let mut columns = None;
-    let stats = ps.statistics().and_then(|s| {
+    let columns = ps.statistics().and_then(|s| {
         let data = bytes(s).ok()?;
         let table = flatbuffers::root::<fb::FileStatistics>(&data).ok()?;
-        if table.entry_sets().is_none()
-            && let DType::Struct(fields, _) = &dtype
-        {
-            let n = table.field_stats()?.len();
-            if n == fields.nfields() {
-                columns = Some(Columns {
-                    bytes: data,
-                    fields: (0..n).map(|_| OnceLock::new()).collect(),
-                });
+        let n = dtype.as_struct_fields_opt()?.nfields();
+        let partials = if table.entry_sets().is_some() {
+            // SAFETY: DType::from_flatbuffer verified this same immutable schema.
+            let view = unsafe {
+                flatbuffers::root_unchecked::<vortex_array::flatbuffers::dtype::DType>(&schema)
+            };
+            Some(partials::Partials::index(table, view, &session)?)
+        } else {
+            if table.field_stats()?.len() != n {
+                return None;
             }
-            return None;
-        }
-        FileStatistics::from_flatbuffer(&table, &dtype, &session).ok()
+            None
+        };
+        Some(Columns {
+            bytes: data,
+            partials,
+            fields: (0..n).map(|_| OnceLock::new()).collect(),
+        })
     });
     Ok((
-        DeserializeStep::Done(Footer::new(root, segments.into(), stats, arrays)),
+        DeserializeStep::Done(Footer::new(root, segments.into(), None, arrays)),
         columns,
         weight,
     ))
