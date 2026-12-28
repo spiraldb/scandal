@@ -1,0 +1,132 @@
+//! Resolve collections once, preserving explicit input order and sorting each listing.
+use std::path::Path;
+use std::sync::Arc;
+
+use datafusion::catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
+use datafusion::common::{Result, plan_err};
+use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::prelude::SessionContext;
+use futures::TryStreamExt;
+use object_store::{ObjectMeta, ObjectStoreExt};
+use scandal_datafusion::table_function::string_literal;
+use tokio::runtime::{Handle, RuntimeFlavor};
+
+use crate::files::Location;
+use crate::{Format, NextTable, to_df};
+
+pub(crate) type Input = (Location, Option<ObjectMeta>);
+
+pub(crate) async fn expand(
+    state: &dyn Session, patterns: impl IntoIterator<Item = impl AsRef<str>>, format: Option<Format>,
+) -> Result<Vec<Input>> {
+    let mut inputs = Vec::new();
+    for pattern in patterns {
+        let pattern = pattern.as_ref();
+        let url = if pattern.contains("://")
+            && let Some(i) = pattern.find(['*', '?', '['])
+            && let Some(base) = pattern[..i].rfind('/')
+        {
+            ListingTableUrl::parse(&pattern[..=base])?.with_glob(&pattern[base+1..])?
+        } else {
+            ListingTableUrl::parse(pattern)?
+        };
+        let store = state.runtime_env().object_store(url.object_store())?;
+        let mut files = Vec::new();
+        if !url.is_collection() && url.get_glob().is_none()
+            && Format::of(Path::new(url.prefix().as_ref())).is_some()
+        {
+            files.push((Location::parse(state, pattern)?, None));
+        } else {
+            // ListingTableUrl::contains removes Hive components before glob matching.
+            // An explicit glob here names physical directories, including key=value.
+            let glob = url.get_glob();
+            let base = ListingTableUrl::try_new(url.get_url().clone(), None)?;
+            let mut config = state.config().clone();
+            config.options_mut().execution.listing_table_ignore_subdirectory = false;
+            let listing = datafusion::execution::SessionStateBuilder::new().with_config(config)
+                .with_runtime_env(Arc::clone(state.runtime_env())).build();
+            let mut list = base.list_all_files(&listing, store.as_ref(), "").await?;
+            let mut entries = Vec::new();
+            while let Some(meta) = list.try_next().await? {
+                if let Some(glob) = glob {
+                    let relative = meta.location.as_ref().strip_prefix(base.prefix().as_ref()).unwrap_or_default();
+                    if !glob.matches(relative.trim_start_matches('/')) { continue }
+                }
+                let Some(kind) = Format::of(Path::new(meta.location.as_ref())) else { continue };
+                if format.map_or(kind != Format::DuckDb, |expected| expected == kind) {
+                    entries.push(meta);
+                }
+            }
+            entries.sort_unstable_by(|a,b| a.location.cmp(&b.location));
+            for meta in entries {
+                let mut file = url.get_url().clone();
+                file.path_segments_mut().map_err(|_| datafusion::common::DataFusionError::Plan(pattern.into()))?
+                    .clear().extend(meta.location.parts().map(|p| p.as_ref().to_owned()));
+                files.push((Location::parse(state, file.as_str())?, Some(meta)));
+            }
+        }
+        if files.is_empty() {
+            return plan_err!("no matching files for {pattern}");
+        }
+        for (place, meta) in files {
+            let kind = place.format().map_err(to_df)?;
+            if format.is_some_and(|f| f != kind) || (format.is_none() && kind == Format::DuckDb) {
+                return plan_err!("unexpected format for {pattern}");
+            }
+            if kind == Format::DuckDb {
+                let name = match &place {
+                    Location::Path(path) => path.to_string_lossy().into_owned(),
+                    Location::Object(_, url) => url.prefix().to_string(),
+                };
+                for wal in scandal_next_duckdb::wal_paths(&name) {
+                    let size = match &place {
+                        Location::Path(_) => match std::fs::metadata(&wal) {
+                            Ok(m) => m.len(),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                        },
+                        Location::Object(store, _) => match store.head(&wal.clone().into()).await {
+                            Ok(m) => m.size,
+                            Err(object_store::Error::NotFound { .. }) => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    };
+                    scandal_next_duckdb::ensure_checkpointed(&wal, size).map_err(to_df)?;
+                }
+            }
+            inputs.push((place, meta));
+        }
+    }
+    Ok(inputs)
+}
+
+#[derive(Debug)]
+struct Function(&'static str, Format);
+
+impl TableFunctionImpl for Function {
+    fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+        let expected = if self.1 == Format::DuckDb { 2 } else { 1 };
+        if args.exprs().len() != expected {
+            return plan_err!("{} expects {expected} arguments", self.0);
+        }
+        let path = string_literal(self.0, &args.exprs()[0])?;
+        let table = args.exprs().get(1).map(|e| string_literal(self.0, e)).transpose()?;
+        let Ok(handle) = Handle::try_current() else { return plan_err!("{} needs Tokio", self.0) };
+        if handle.runtime_flavor() == RuntimeFlavor::CurrentThread {
+            return plan_err!("{} needs a multi-thread Tokio runtime", self.0);
+        }
+        let bind = async {
+            let files = expand(args.session(), [path], Some(self.1)).await?;
+            NextTable::bind(args.session(), files, None, table).await
+        };
+        Ok(Arc::new(tokio::task::block_in_place(|| handle.block_on(bind))?))
+    }
+}
+
+/// Install path-first SQL functions in this session.
+pub fn register_table_functions(ctx: &SessionContext) {
+    for (name, kind) in [("next_parquet", Format::Parquet), ("next_vortex", Format::Vortex),
+                         ("next_duckdb", Format::DuckDb)] {
+        ctx.register_udtf(name, Arc::new(Function(name, kind)));
+    }
+}

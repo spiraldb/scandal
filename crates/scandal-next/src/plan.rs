@@ -23,6 +23,7 @@ use crate::condition::ZoneTable;
 use crate::ledger::Kind;
 
 mod deletes;
+mod directory;
 mod list;
 mod objects;
 pub use objects::Object;

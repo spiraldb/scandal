@@ -24,6 +24,7 @@ use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::collect;
+use datafusion::physical_plan::filter_pushdown::{ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -559,4 +560,46 @@ async fn a_manifest_bound_proves_decimal_sums_without_dense_addresses() {
         }).collect::<Vec<_>>();
         assert_eq!(sums, [Some(600)]);
     }
+}
+
+#[tokio::test]
+async fn sources_partition_zones_precede_discovery() {
+    let dir = TempDir::new().unwrap();
+    export_table(&dir).await;
+    let source = dir.path().join("t.parquet");
+    for i in 0..100 {
+        let folder = dir.path().join(format!("part={i}"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::hard_link(&source, folder.join("part.parquet")).unwrap();
+    }
+    let ctx = SessionContext::new();
+    let pattern = format!("{}/*/*.parquet", dir.path().display());
+    let table = NextTable::open_partitioned(&ctx.state(), [pattern],
+        &[("part".into(), arrow_schema::DataType::Int64)], Some("path")).await.unwrap();
+    let files = Arc::clone(&table.0.files);
+    let scan: Arc<dyn ExecutionPlan> = Arc::new(
+        NextExec::try_new(table.clone(), vec![0, 1], vec![], None, 1).unwrap()
+    );
+    let schema = scan.schema();
+    let part = col("part", &schema).unwrap();
+    let hint = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&part)],
+        binary(part, Operator::Eq, lit(0i64), &schema).unwrap(),
+    ));
+    let pushed = scan.handle_child_pushdown_result(FilterPushdownPhase::Post,
+        ChildPushdownResult {
+            parent_filters: vec![ChildFilterPushdownResult { filter: hint.clone(), child_results: vec![] }],
+            self_filters: vec![],
+        }, &ConfigOptions::default()).unwrap().updated_node.unwrap();
+    let pushed = Arc::new(FilterExecBuilder::new(hint, pushed).build().unwrap());
+    let rows = collect(pushed, ctx.task_ctx()).await.unwrap();
+    assert_eq!(rows.iter().map(|r| r.num_rows()).sum::<usize>(), 70000);
+    assert_eq!((0..100).filter(|&i| files.0.version(i).is_some()).count(), 1);
+    ctx.register_table("parts", Arc::new(table)).unwrap();
+    let rows = ctx.sql("select part, path, b from parts where part = 0").await.unwrap().collect().await.unwrap();
+    assert_eq!(rows.iter().map(|r| r.num_rows()).sum::<usize>(), 70000);
+    let joined = ctx.sql("select part, path, b from parts join (values (0)) as k(part) using (part)")
+        .await.unwrap().collect().await.unwrap();
+    assert_eq!(joined.iter().map(|r| r.num_rows()).sum::<usize>(), 70000);
+    assert_eq!((0..100).filter(|&i| files.0.version(i).is_some()).count(), 1);
 }

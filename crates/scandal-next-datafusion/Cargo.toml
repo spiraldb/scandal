@@ -24,6 +24,7 @@ scandal = { workspace = true }
 scandal-datafusion = { workspace = true }
 scandal-next = { path = "../scandal-next" }
 scandal-next-parquet = { path = "../scandal-next-parquet" }
+scandal-next-duckdb = { path = "../scandal-next-duckdb" }
 scandal-next-vortex = { path = "../scandal-next-vortex" }
 # Only its conversion of batches.
 scandal-tokio = { workspace = true, features = ["arrow"] }

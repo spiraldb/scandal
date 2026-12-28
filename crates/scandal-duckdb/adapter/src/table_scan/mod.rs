@@ -136,6 +136,7 @@ pub(crate) fn table_scan_bind(
             let file = next::Bound::bind(
                 open,
                 plans.as_ref(),
+                result,
                 input,
                 client_context,
                 allow_statistics,

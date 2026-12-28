@@ -24,6 +24,8 @@ use scandal_datafusion::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnne
 mod exec;
 mod files;
 mod host;
+mod sources;
+pub use sources::register_table_functions;
 mod stats;
 mod table;
 #[cfg(test)]

@@ -499,6 +499,10 @@ fn bind_opens_only_the_schema_file() -> VortexResult<()> {
         std::fs::hard_link(dir.path().join("seed.parquet"), dir.path().join(format!("{i}.parquet")))?;
     }
     let sql = format!("EXPLAIN SELECT id FROM next_parquet('{base}/*.parquet')");
+    eprintln!("native bind begins");
+    conn.query(&sql.replace("next_parquet", "read_parquet"))?;
+    eprintln!("next bind begins");
+    let reads = IO.file_reads.load(Ordering::Relaxed);
     let before = IO.open_files.load(Ordering::Relaxed);
     IO.peak_open_files.store(before, Ordering::Relaxed);
     let start = std::time::Instant::now();
@@ -507,6 +511,7 @@ fn bind_opens_only_the_schema_file() -> VortexResult<()> {
     eprintln!("10,000 paths, EXPLAIN {} ms, peak {peak} handles", start.elapsed().as_millis());
     result?;
     assert_eq!(peak, 1);
+    assert_eq!(IO.file_reads.load(Ordering::Relaxed) - reads, 1);
     Ok(())
 }
 
@@ -546,6 +551,51 @@ fn merge_partial_filters_distinct_and_empty_groups() -> VortexResult<()> {
             assert!(scalar || plan.contains("scandal_merge_avg"), "{plan}");
             assert!(!plan.contains("struct_extract"), "{plan}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn sources_path_columns() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for format in ["parquet", "vortex"] {
+        let base = dir.path().join(format);
+        std::fs::create_dir(&base)?;
+        for year in [2022, 2023] {
+            let path = base.join(format!("yr={year}"));
+            std::fs::create_dir(&path)?;
+            conn.query(&format!("COPY (SELECT {year}::BIGINT id) TO '{}/part.{format}' (FORMAT {format})", path.display()))?;
+        }
+        let pattern = format!("{}/*/*.{}", base.display(), format);
+        for options in ["filename='src'", "filename='src', hive_partitioning=true"] {
+            let sql = format!("SELECT yr, src, id FROM @('{pattern}', {options}) WHERE yr=2023");
+            let expected = rows(&conn, &sql.replace('@', &format!("read_{format}")))?;
+            let actual = rows(&conn, &sql.replace('@', &format!("next_{format}")))?;
+            check_rows(&expected, &actual, &sql);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sources_empty_and_union() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().display();
+    for format in ["parquet", "vortex"] {
+        let empty = format!("SELECT empty FROM next_{format}('{path}/*.{format}', allow_empty=true)");
+        assert!(rows(&conn, &empty)?.is_empty());
+        for (i, select) in ["42::INTEGER AS id, 'a' AS v", "'b' AS v, 9000000000::BIGINT AS id, 3 AS n"].iter().enumerate() {
+            conn.query(&format!("COPY (SELECT {select}) TO '{path}/{i}.{format}' (FORMAT {format})"))?;
+        }
+        let sql = format!("SELECT id, v, n FROM next_{format}('{path}/*.{format}', union_by_name=true) ORDER BY id");
+        let native = format!("SELECT id, v, n FROM read_parquet('{path}/*.parquet', union_by_name=true) ORDER BY id");
+        check_rows(&rows(&conn, &native)?, &rows(&conn, &sql)?, &sql);
     }
     Ok(())
 }
