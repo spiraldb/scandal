@@ -226,3 +226,40 @@ fn guarded_measure(
     }
     Ok(())
 }
+#[test]
+fn directory_bounds_cover_all_partition_values() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for y in 1998..=2000 {
+        let path = dir.path().join(format!("year={y}"));
+        std::fs::create_dir(&path)?;
+        conn.query(&format!(
+            "COPY (SELECT i FROM range(100) t(i)) TO '{}/a.parquet' (FORMAT PARQUET)",
+            path.display()
+        ))?;
+    }
+    let source = format!(
+        "next_parquet('{}/*/*.parquet', hive_partitioning=true, filename='src')",
+        dir.path().display()
+    );
+    let explain = |suffix: &str| {
+        rows(&conn, &format!("EXPLAIN SELECT i FROM {source} {suffix}")).map(|r| format!("{r:?}"))
+    };
+    let plan = explain("WHERE year=1999")?;
+    assert!(plan.contains("~100 rows"), "{plan}");
+    for year in [1997, 2001] {
+        let outside = dir.path().join(format!("{year}.parquet"));
+        conn.query(&format!(
+            "COPY (SELECT {year}::BIGINT AS y) TO '{}' (FORMAT PARQUET)",
+            outside.display()
+        ))?;
+        let plan = explain(&format!(
+            "JOIN read_parquet('{}') ON year=y",
+            outside.display()
+        ))?;
+        assert!(plan.contains("Empty Result"), "{plan}");
+    }
+    Ok(())
+}
