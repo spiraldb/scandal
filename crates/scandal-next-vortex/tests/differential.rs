@@ -649,3 +649,15 @@ fn exact_extremes_and_repeated_file() {
         (plan, file.to_vec())
     });
 }
+
+#[path = "../../scandal-next-parquet/tests/common/nested_stats.rs"]
+mod nested_stats;
+
+#[test]
+fn footer_requires_valid_ancestors_for_leaf_statistics() {
+    let session = session();
+    for nullable in [false, true] {
+        let file = with_statistics(&nested_stats::batch(nullable), &session, None);
+        nested_stats::check(open, file, &session, nullable, !nullable);
+    }
+}

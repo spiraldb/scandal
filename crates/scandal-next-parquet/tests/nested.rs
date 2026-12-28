@@ -287,3 +287,15 @@ fn nested_null_test_never_opens_the_v2_value_suffix() {
     assert_eq!(concat(out, &want, &session).as_ref(), want.as_ref());
     assert!(scan(&mut Rng(2), open, &damaged, None, &[1], &session).is_err());
 }
+
+#[path = "common/nested_stats.rs"]
+mod nested_stats;
+
+#[test]
+fn footer_includes_null_structs_in_leaf_statistics() {
+    let session = scandal::session::new_scan_session();
+    let batch = nested_stats::batch(true);
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    nested_stats::check(open, writer.into_inner().unwrap().into(), &session, true, true);
+}
