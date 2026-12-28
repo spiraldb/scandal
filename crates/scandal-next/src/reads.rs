@@ -433,9 +433,14 @@ pub(crate) trait Driver: Sized {
     /// The host can start a read now, and has one more to come if it was told of several.
     fn next_read(self: &Arc<Self>, now: u64) -> Option<Flight<Self>> {
         loop {
-            let flight = self.form(now);
-            if flight.is_some() {
-                return flight;
+            if self.more() != 0 {
+                let flight = self.form(now);
+                // Even a pull without a flight may drain dead requests,
+                // reuse live bytes or block on the bank.
+                self.settled();
+                if flight.is_some() {
+                    return flight;
+                }
             }
             if self.reads().ask.arm(|| self.more()) == 0 {
                 return None;
@@ -445,9 +450,6 @@ pub(crate) trait Driver: Sized {
 
     // 6. Only a pull takes spans, in object and offset order, discarding those past the limit.
     fn form(self: &Arc<Self>, now: u64) -> Option<Flight<Self>> {
-        if self.more() == 0 {
-            return None;
-        }
         let gap = self.gap_limit();
         let mut queue = self.reads().queue.lock();
         // Others may have taken what was left, or the last flight.

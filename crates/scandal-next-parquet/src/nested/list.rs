@@ -7,41 +7,39 @@ use vortex_error::VortexExpect;
 
 use arrow_schema::DataType;
 use bytes::Bytes;
-use parquet::column::page::Page;
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::offset_index::PageLocation;
-use scandal::kernel::RowSet;
 use scandal_next::plan::{Buffer, Cell, Children, ColumnPlan as Plan, Step};
-use scandal_parquet::pages::{PageValidity, SparseChunkReader};
-use scandal_parquet::shredded_pack::nested_pages;
-use vortex_array::arrays::{BoolArray, PrimitiveArray};
+use vortex_array::IntoArray;
+use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType};
-use vortex_array::{ArrayRef, IntoArray};
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_err};
 
-use super::{
-    Pack, Window,
-    values::{Payload, Values},
-};
+use super::{Pack, Window, streams::Column, values::Values};
 use crate::dictionary::Dictionary;
-use crate::levels::{Carry, Layer, Node, Path};
+use crate::levels::{Node, Path};
 
 impl Pack {
-    fn path(&self, i: usize) -> Option<(Path, Values)> {
-        let (DataType::List(item) | DataType::LargeList(item), DType::List(element, _)) =
-            (self.field.data_type(), &self.dtype)
-        else {
-            return None;
-        };
+    pub(super) fn path(&self, i: usize) -> Option<(Path, Values)> {
         let mut nodes = self.ancestors.clone();
-        nodes.push(Node::List(self.field.is_nullable()));
-        let (field, dtype) = match (item.data_type(), element.as_ref()) {
-            (DataType::Struct(children), DType::Struct(fields, _)) => {
-                nodes.push(Node::Struct(item.is_nullable()));
-                (Arc::clone(children.get(i)?), fields.field_by_index(i)?)
-            }
-            _ => (Arc::clone(item), element.as_ref().clone()),
-        };
+        let (field, dtype) =
+            if let (DataType::List(item) | DataType::LargeList(item), DType::List(element, _)) =
+                (self.field.data_type(), &self.dtype)
+            {
+                nodes.push(Node::List(self.field.is_nullable()));
+                match (item.data_type(), element.as_ref()) {
+                    (DataType::Struct(children), DType::Struct(fields, _)) => {
+                        nodes.push(Node::Struct(item.is_nullable()));
+                        (Arc::clone(children.get(i)?), fields.field_by_index(i)?)
+                    }
+                    _ => (Arc::clone(item), element.as_ref().clone()),
+                }
+            } else {
+                (
+                    Arc::new(self.field.as_ref().clone().with_nullable(false)),
+                    self.dtype.as_nonnullable(),
+                )
+            };
         // Other physical conversions stay with the general Arrow reader.
         if !matches!(
             field.data_type(),
@@ -59,23 +57,31 @@ impl Pack {
         ) {
             return None;
         }
-        nodes.push(Node::Leaf(field.is_nullable()));
+        nodes.push(Node::Leaf(if self.dtype.is_list() {
+            field.is_nullable()
+        } else {
+            self.field.is_nullable()
+        }));
         let column = self
             .footer
             .metadata
             .row_group(self.group)
             .column(self.leaves[i])
             .column_descr_ptr();
-        let defined = 1 + nodes
-            .iter()
-            .filter(|node| {
-                matches!(
-                    node,
-                    Node::Struct(true) | Node::List(true) | Node::Leaf(true)
-                )
-            })
-            .count();
-        if column.max_rep_level() != 1 || column.max_def_level() != i16::try_from(defined).ok()? {
+        let repeated = self.dtype.is_list();
+        let defined = usize::from(repeated)
+            + nodes
+                .iter()
+                .filter(|node| {
+                    matches!(
+                        node,
+                        Node::Struct(true) | Node::List(true) | Node::Leaf(true)
+                    )
+                })
+                .count();
+        if column.max_rep_level() != i16::from(repeated)
+            || column.max_def_level() != i16::try_from(defined).ok()?
+        {
             return None;
         }
         Some((
@@ -147,6 +153,20 @@ impl Window {
         let dtype = pack.dtype.clone();
         let index = pack.anchor;
         let anchor = paths[index].clone();
+        if !pack.dtype.is_list() {
+            let values = Cell::read(anchor.clone(), |column| {
+                Ok(Step::Ready(Arc::clone(&column.values), 0))
+            });
+            let child = Plan::packed(rows, dtype.as_nonnullable(), values);
+            let plan = if dtype.is_nullable() {
+                let valid = Column::flags(anchor.clone(), pack.ancestors.len(), rows);
+                Plan::nullable(Arc::new(child), Arc::new(valid))
+                    .vortex_expect("matching level stream")
+            } else {
+                child
+            };
+            return (plan, anchor);
+        }
         let lists = Cell::read(anchor.clone(), move |first| {
             let DType::List(element, _) = &dtype else {
                 unreachable!()
@@ -193,124 +213,6 @@ impl Window {
         });
         (Plan::packed(rows, pack.dtype.clone(), lists), anchor)
     }
-
-    fn column(
-        &self,
-        i: usize,
-        slices: &[(Range<u64>, Bytes)],
-        mut dictionary: Option<Dictionary>,
-    ) -> VortexResult<(Column, usize)> {
-        let pack = &self.pack;
-        let leaf = pack.leaves[i];
-        let (path, values) = pack.path(i).ok_or_else(|| vortex_err!("no element path"))?;
-        let values = Arc::new(values);
-        let reader = Arc::new(SparseChunkReader::from_slices(pack.footer.len, slices)?);
-        let mut chunks = nested_pages(
-            reader,
-            Arc::clone(&pack.footer.metadata),
-            pack.group,
-            leaf,
-            self.indexes.get(i),
-            self.rows.clone(),
-        )
-        .map_err(|e| vortex_err!("{e}"))?;
-        let mut pages = chunks
-            .next()
-            .transpose()
-            .map_err(|e| vortex_err!("{e}"))?
-            .ok_or_else(|| vortex_err!("missing nested pages"))?;
-        let rows = self.rows.end - self.rows.start;
-        let keep = RowSet::from_range(0..rows);
-        let mut carry = Carry::default();
-        let mut lists = Layer {
-            valid: vec![],
-            offsets: vec![0],
-        };
-        let mut parents = vec![Vec::new(); pack.ancestors.len()];
-        let mut flags = None::<Vec<bool>>;
-        let mut parts = Vec::new();
-        let mut weight = 0;
-        while let Some(page) = pages.get_next_page().map_err(|e| vortex_err!("{e}"))? {
-            weight += page.buffer().len();
-            if matches!(page, Page::DictionaryPage { .. }) {
-                let meta = pack.footer.metadata.row_group(pack.group).column(leaf);
-                dictionary = Some(Dictionary::from_page(
-                    Cell::ready(page),
-                    meta,
-                    &values.dtype,
-                    &values.dtype,
-                ));
-                continue;
-            }
-            let mut piece = path
-                .decode(&page, carry, &keep)
-                .map_err(|e| vortex_err!("Parquet levels: {e}"))?;
-            carry = piece.carry;
-            let present = piece
-                .layers
-                .pop()
-                .vortex_expect("repeated field has a list layer")
-                .valid;
-            for (bits, layer) in parents
-                .iter_mut()
-                .zip(piece.layers.drain(..pack.ancestors.len()))
-            {
-                bits.extend(layer.valid);
-            }
-            lists.append(piece.layers.remove(0));
-            if let Some(layer) = piece.layers.pop() {
-                flags.get_or_insert_default().extend(layer.valid)
-            }
-            if !present.is_empty() {
-                let data = page.buffer().slice_ref(piece.data);
-                let present_count = present.iter().filter(|&&b| b).count();
-                let validity = if present_count == present.len() {
-                    PageValidity::AllValid(present_count)
-                } else {
-                    PageValidity::Nullable {
-                        valid: present.into_iter().collect(),
-                        present_count,
-                    }
-                };
-                parts.push(Payload {
-                    encoding: page.encoding(),
-                    bytes: data,
-                    validity,
-                });
-            }
-        }
-        let values = values.plan(&parts, dictionary.as_ref())?;
-        vortex_ensure!(
-            carry.next_row() == rows && lists.offsets.last() == Some(&values.rows()),
-            "inconsistent Parquet levels"
-        );
-        weight += lists.offsets.len() * 8 + lists.valid.len() + flags.as_ref().map_or(0, Vec::len);
-        let valid = |bits| Plan::resident(BoolArray::from_iter(bits).into_array());
-        weight += parents.iter().map(Vec::len).sum::<usize>();
-        let column = Column {
-            parents: parents
-                .into_iter()
-                .map(|bits| BoolArray::from_iter(bits).into_array())
-                .collect(),
-            lists,
-            struct_valid: flags.map(valid),
-            values,
-        };
-        Ok((column, weight))
-    }
-}
-
-pub(super) struct Column {
-    pub(super) parents: Vec<ArrayRef>,
-    lists: Layer,
-    struct_valid: Option<Arc<Plan>>,
-    values: Arc<Plan>,
-}
-
-impl Column {
-    fn valid(&self) -> vortex_array::ArrayRef {
-        BoolArray::from_iter(self.lists.valid.iter().copied()).into_array()
-    }
 }
 
 impl Pack {
@@ -322,7 +224,7 @@ impl Pack {
         columns: &[Arc<ColumnIndexMetaData>],
     ) -> VortexResult<Option<Plan>> {
         let DType::List(element, _) = &self.dtype else {
-            unreachable!()
+            return Ok(None);
         };
         let threshold = 1
             + usize::from(self.field.is_nullable())

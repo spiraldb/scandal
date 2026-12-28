@@ -6,6 +6,7 @@ pub enum Kind {
     TreeZones,
     ColumnZones,
     Membership,
+    Index,
     Dictionary,
     Refinement,
 }

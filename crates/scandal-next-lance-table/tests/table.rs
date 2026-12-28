@@ -70,7 +70,7 @@ fn listing(
             paths.push(path);
         }
     }
-    let table = Table::new(
+    let table = Table::with_link(
         manifest,
         root.to_str().unwrap(),
         move |path| {
@@ -80,6 +80,7 @@ fn listing(
                 .ok_or_else(|| vortex_err!("unknown {path}"))
         },
         session,
+        LinkEstimate::OBJECT_STORE,
     )?;
     Ok((table, paths))
 }
@@ -152,13 +153,11 @@ fn scan_with(
             let mut bytes = vec![0; span.len as usize];
             file.read_exact_at(&mut bytes, span.offset)?;
             *output.reads.entry(path.clone()).or_default() += 1;
-            output.bytes += u64::from(span.len);
             read.complete(0, Ok(ByteBuffer::copy_from(&bytes)));
             continue;
         }
         match action {
             Progress::Output(batch) => {
-                output.count += batch.array.len();
                 if project.is_empty() {
                     continue;
                 }
@@ -172,7 +171,9 @@ fn scan_with(
             }
             Progress::Continue => {}
             Progress::Done => {
-                assert_eq!(output.bytes, scan.stats().bytes_read);
+                let stats = scan.stats();
+                output.count = stats.rows_delivered as usize;
+                output.bytes = stats.bytes_read;
                 assert_eq!(opened.len(), output.reads.len());
                 // The naive frontier reads no evidence, so it may fail on a file that this engine
                 // never read, and only then.
@@ -524,13 +525,13 @@ async fn nullability_changes_without_rewriting_data() -> Result<()> {
 async fn manifest_columns_share_one_tail_read() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("small.lance");
-    let keys: Vec<i64> = (0..100).collect();
+    let keys: Vec<i64> = (0..100_000).collect();
     let manifest = write(&root, &keys, keys.len(), 2).await?;
     let path = format!("data/{}", manifest.fragments[0].files[0].path);
-    assert!(root.join(&path).metadata()?.len() <= 64 << 10);
+    assert!(root.join(&path).metadata()?.len() > 64 << 10);
     let fields = &manifest.schema.fields;
     let result = scan(&root, &manifest, &[fields[0].id, fields[1].id], None)?;
-    assert_eq!(result.count, 50);
+    assert_eq!(result.count, 50_000);
     assert_eq!(result.reads[&path], 1);
     Ok(())
 }

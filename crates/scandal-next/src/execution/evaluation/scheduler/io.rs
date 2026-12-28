@@ -40,6 +40,13 @@ impl Scheduler {
     pub(super) fn ride(&self, companions: Vec<(u64, Args)>) {
         self.add(true, |queued| {
             let mut makers = vec![];
+            // Concurrent turns can have priced against the same slack.
+            let mut left = self
+                .io
+                .link
+                .estimate()
+                .round_trip_bytes()
+                .saturating_sub(self.outstanding());
             for (from, args) in &companions {
                 if *from >= self.until.load(Acquire) {
                     continue;
@@ -48,12 +55,20 @@ impl Scheduler {
                     if spare(self.reads, self.io.link.flying(), queued, makers.len()) == 0 {
                         break;
                     }
+                    let bytes = u64::from(addr.span.len);
+                    if bytes > left {
+                        continue;
+                    }
+                    let before = makers.len();
                     slot.require(
                         Resume::hint(*from),
                         &mut makers,
                         &(addr.clone(), Arc::downgrade(slot)),
                         drop,
                     );
+                    if makers.len() > before {
+                        left -= bytes;
+                    }
                 }
             }
             makers.into_iter()
@@ -116,6 +131,15 @@ impl Driver for Scheduler {
         if self.scan.ended() {
             return 0;
         }
+        // Independent requests share the wait, but transfer at the
+        // aggregate rate. Pulling queued work never creates more room.
+        if self.io.landed.load(Relaxed) == 0 {
+            let flying = self.io.link.flying();
+            let bytes = self.io.traffic.flying.load(Relaxed) as u64;
+            if flying > 0 && bytes >= self.io.link.estimate().round_trip_bytes() {
+                return 0;
+            }
+        }
         if self.scattered() && self.program.query.conditions.is_empty() && !self.speculative {
             let flying = self.io.link.flying();
             if flying != 0 && self.io.traffic.flying.load(Relaxed) >= self.io.memory.available() {
@@ -177,7 +201,9 @@ impl Driver for Scheduler {
                 .is_some_and(|s| s.prune(end, false, cancelled))
     }
     fn settled(&self) {
-        if !self.front.is_empty() && self.need() > self.io.count.load(Acquire) {
+        // CPU turns, reader pulls, landings and bank refunds all
+        // change admission. Never sample the window to suppress a wake.
+        if !self.front.is_empty() {
             self.scan.nudge()
         }
     }

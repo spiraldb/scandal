@@ -35,6 +35,6 @@ bool IsBuiltinAggregate(const BoundAggregateExpression &bound_aggr);
 
 bool InlineProjectionRefs(unique_ptr<Expression> &expr,
                           const LogicalProjection *proj,
-                          const LogicalGet &get);
+                          const LogicalGet &get, bool allow_struct = false);
 
 } // namespace duckdb

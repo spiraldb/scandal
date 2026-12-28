@@ -311,9 +311,19 @@ impl Runs {
         table: &ZoneTable,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Self> {
+        Self::zones_in(path, base, table, base..u64::MAX, ctx)
+    }
+
+    pub(super) fn zones_in(
+        path: Path,
+        base: u64,
+        table: &ZoneTable,
+        rows: Range<u64>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Self> {
         Ok(Self {
             membership: Self::indexes(base, table),
-            ..Self::materialized(path, Self::claims(base, table, ctx)?)
+            ..Self::materialized(path, Self::claims(base, table, rows, ctx)?)
         })
     }
 
@@ -328,9 +338,14 @@ impl Runs {
     fn claims(
         base: u64,
         table: &ZoneTable,
+        rows: Range<u64>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Vec<(u64, Domain)>> {
-        let indices = 0..table.row_ends().len();
+        // Keep the original zone coordinates and counts at both cut edges.
+        let ends = table.row_ends();
+        let first = ends.partition_point(|&end| end <= rows.start.saturating_sub(base));
+        let last = ends.partition_point(|&end| end < rows.end.saturating_sub(base));
+        let indices = first..ends.len().min(last + 1);
         let mut runs = Vec::with_capacity(indices.len());
         for i in indices {
             // Null and NaN counts refer to the original zone, even
@@ -440,14 +455,13 @@ impl Facts {
         &self,
         path: &Path,
         rows: &Range<u64>,
-    ) -> impl Iterator<Item = &Arc<dyn super::Membership>> {
+    ) -> impl Iterator<Item = (&Arc<dyn super::Membership>, Range<u64>)> {
         self.fields
             .iter()
             .filter(move |r| r.path == *path)
             .flat_map(|r| &r.membership)
-            .filter_map(move |(span, index)| {
-                (span.start <= rows.start && rows.end <= span.end).then_some(index)
-            })
+            .filter(move |(span, _)| span.start <= rows.start && rows.end <= span.end)
+            .map(move |(span, index)| (index, rows.start - span.start..rows.end - span.start))
     }
 
     pub(crate) fn get(

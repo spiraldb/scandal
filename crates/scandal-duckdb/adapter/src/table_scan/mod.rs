@@ -84,7 +84,7 @@ enum BoundSource {
 pub(crate) struct TableBindState {
     pub bind: BindState,
     source: Arc<BoundSource>,
-    file_count: u64,
+    pub(crate) file_count: u64,
     cleanup: Option<fn()>,
 }
 
@@ -132,8 +132,13 @@ pub(crate) fn table_scan_bind(
         remote,
     };
     let (source, dtype, rows, is_remote) = match &registration.source {
-        Source::Next { open, plans, .. } => {
+        Source::Next {
+            open,
+            plans,
+            extension,
+        } => {
             let file = next::Bound::bind(
+                extension == "iceberg",
                 open,
                 plans.as_ref(),
                 result,
@@ -174,6 +179,22 @@ pub(crate) fn table_scan_bind(
     let mut bind = BindState::from_dtype(dtype, rows, session.clone(), is_remote, result)?;
     bind.pinned_reader = matches!(source, BoundSource::Next(_));
     bind.multi_file = paths.len() > 1;
+    if registration.replayable {
+        // A lazy directory has no validator for its unopened siblings.
+        // Copies share their binding, independent opens must stay separate.
+        static UNVERSIONED: AtomicU64 = AtomicU64::new(0);
+        let revision = match &source {
+            BoundSource::Next(file) if !bind.multi_file => file.revision(),
+            BoundSource::Files(files) => files.revision(),
+            _ => None,
+        };
+        bind.revision = revision.filter(|r| !r.is_empty()).unwrap_or_else(|| {
+            UNVERSIONED
+                .fetch_add(1, Ordering::Relaxed)
+                .to_le_bytes()
+                .to_vec()
+        });
+    }
     Ok(TableBindState {
         bind,
         source: Arc::new(source),
@@ -222,6 +243,13 @@ impl TableGlobalState {
     /// Maximum concurrent DuckDB threads for this table scan.
     pub(crate) fn max_threads(&self) -> u64 {
         self.max_threads
+    }
+
+    pub(crate) fn stats(&self) -> Option<scandal_next::scan::Stats> {
+        match &self.engine {
+            Engine::Next(host) => Some(host.reading.scan.stats()),
+            _ => None,
+        }
     }
 
     /// Approximate progress percentage (`0.0..=100.0`).

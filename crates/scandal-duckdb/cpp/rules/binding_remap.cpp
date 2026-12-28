@@ -41,7 +41,7 @@ bool IsBuiltinAggregate(const BoundAggregateExpression &bound_aggr) {
 
 bool InlineProjectionRefs(unique_ptr<Expression> &expr,
                           const LogicalProjection *proj,
-                          const LogicalGet &get) {
+                          const LogicalGet &get, bool allow_struct) {
     if (expr->IsVolatile()) { return false; }
     if (expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
         auto &col = expr->Cast<BoundColumnRefExpression>();
@@ -66,24 +66,30 @@ bool InlineProjectionRefs(unique_ptr<Expression> &expr,
             }
             const auto *next = input->type == LogicalOperatorType::LOGICAL_PROJECTION
                                    ? &input->Cast<LogicalProjection>() : nullptr;
-            return InlineProjectionRefs(expr, next, get);
+            return InlineProjectionRefs(expr, next, get, allow_struct);
         }
         const auto &columns = get.GetColumnIds();
         if (binding.table_index != get.table_index || binding.column_index >= columns.size() ||
             !columns[binding.column_index].HasPrimaryIndex() ||
-            columns[binding.column_index].HasChildren() ||
             IsVirtualColumn(columns[binding.column_index].GetPrimaryIndex())) {
             return false;
         }
         // Rewrite alias to the physical column name so Rust's try_from_bound_expression
         // resolves it against bind_data.columns.
         const idx_t storage_idx = columns[binding.column_index].GetPrimaryIndex();
+        // Child indexes can describe a projection mask on the original struct.
+        // Only rebind that case, never an extracted or retyped reference.
+        if (columns[binding.column_index].HasChildren() &&
+            (!allow_struct || col.GetReturnType().id() != LogicalTypeId::STRUCT ||
+             col.GetReturnType() != get.returned_types[storage_idx])) {
+            return false;
+        }
         col.SetAlias(get.names[storage_idx]);
         return true;
     }
     bool ok = true;
     ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
-        if (ok && !InlineProjectionRefs(child, proj, get)) {
+        if (ok && !InlineProjectionRefs(child, proj, get, allow_struct)) {
             ok = false;
         }
     });

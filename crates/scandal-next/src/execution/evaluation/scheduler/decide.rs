@@ -43,7 +43,7 @@ impl File {
         i: usize,
         hits: Option<RowSet>,
     ) -> VortexResult<()> {
-        let (program, cols) = (&d.program, &self.cols);
+        let program = &d.program;
         let Strip {
             decision: strip,
             state,
@@ -67,27 +67,8 @@ impl File {
             if !state.2[id.0 as usize].entries {
                 self.dictionary(d, i, id, &mut state.0)?;
             }
-            let book = &program.rates;
-            if matches!(goal, Goal::Visible(_))
-                && self.cold.is_empty()
-                && !d.speculative
-                && state.1.iter().all(|&id| {
-                    book[&Goal::Test(id)]
-                        .get(program.query.conditions.get(id).generation())
-                        .filter()
-                        .2
-                        == Some(0.)
-                })
-            {
-                // Every test has always left survivors. Offer the handoff
-                // together, but page counts still gate decoding.
-                for (col, c) in cols.iter().enumerate() {
-                    for j in covering(c, &strip.rows) {
-                        if state.0.overlaps_range(c.2[j].rows.clone()) {
-                            fields.wants.push(Want::Page(col, j, false))
-                        }
-                    }
-                }
+            if self.g == 0 && i == 0 {
+                d.records.order[state.1.len() - 1].store(id.0 as usize + 1, Relaxed);
             }
             state.1.remove(best);
             let test = program.query.conditions.get(id);

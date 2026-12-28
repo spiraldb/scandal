@@ -50,6 +50,10 @@ impl Delivery {
 }
 
 impl Batch {
+    pub(super) fn touches(&self, rows: std::ops::Range<u64>) -> bool {
+        self.positions.iter().any(|r| rows.contains(r))
+    }
+
     pub fn new(id: u64, positions: Arc<[u64]>, g: &Gather) -> Self {
         let columns = g.columns.len();
         let size = size_of::<Self>() + columns * size_of::<Mutex<Column>>();
@@ -78,14 +82,20 @@ impl Batch {
         }
     }
 
-    pub(super) fn put(&self, col: usize, value: &ArrayRef, hits: &[Hit]) {
+    pub(super) fn put(
+        &self,
+        col: usize,
+        value: &ArrayRef,
+        hits: &[Hit],
+        offset: impl Fn(u64) -> u64,
+    ) {
         let mut dest = self.columns[col].lock();
         let part = dest.parts.len() as u32;
         if dest.lanes.is_empty() {
             dest.lanes.resize(self.positions.len(), (0, 0));
         }
         for hit in hits {
-            dest.lanes[hit.ordinal as usize] = (part, hit.lane);
+            dest.lanes[hit.ordinal as usize] = (part, offset(hit.lane));
         }
         dest.parts.push(value.clone());
     }
@@ -205,6 +215,10 @@ impl Batch {
             };
             *col.lock() = column;
             arrays.push(array);
+        }
+        if let Some(projection) = &g.projection {
+            names = projection.iter().map(|&i| names[i].clone()).collect();
+            arrays = projection.iter().map(|&i| arrays[i].clone()).collect();
         }
         let array = StructArray::try_new(
             names.into(),

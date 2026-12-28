@@ -164,6 +164,24 @@ mod models {
     }
 
     #[test]
+    fn loom_a_refund_reopens_admission() {
+        check(|| {
+            let bank = Memory::new(1);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = calls.clone();
+            let owner: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                called.fetch_add(1, Relaxed);
+            });
+            let charge = bank.take(1, false, &owner).unwrap();
+            let t = thread::spawn(move || drop(charge));
+            let got = bank.available_or_wait(&owner);
+            t.join().unwrap();
+            assert_eq!(usize::from(got) + calls.load(Relaxed), 1);
+            assert_eq!(bank.peak(), 1);
+        })
+    }
+
+    #[test]
     fn loom_a_second_taker_cannot_hide_a_parking_waiter() {
         check(|| {
             let bank = Memory::new(3);
@@ -406,34 +424,52 @@ mod models {
         });
     }
 
-    // A poll already armed its seat. While checking admission it hides
-    // the only gate from the retiring worker. Neither may assume the
-    // other will drive the scan again after this turn.
+    // Both polls have armed. One is still inside its final admission
+    // check while a reader consumes the last want without a flight.
+    // A nudge can hit that same seat. Its owner may leave after the poll.
     #[test]
-    fn loom_retire_during_admission() {
+    fn loom_last_pull_during_a_departing_poll() {
         check(|| {
+            let rings = Arc::new(AtomicUsize::new(0));
+            let seen = rings.clone();
+            let scan = Arc::new(Cursor::<_, _, Toy>::new(
+                vec![(), ()],
+                move |i| {
+                    seen.fetch_or(1 << i, Relaxed);
+                },
+                (),
+                0..1,
+                1,
+                0,
+            ));
+            let _parent = scan.pop().unwrap();
+            let mut leaver = scan.seat().unwrap();
+            let mut waiter = scan.seat().unwrap();
+            for seat in [&mut leaver, &mut waiter] {
+                assert!(seat.run_io(|_, _, _, _, _| Ok(()), |_, _| {}).is_pending());
+            }
             let gate = Arc::new(loom::sync::Mutex::new(true));
-            let eligible = Arc::new(loom::sync::Mutex::new(false));
-            let rung = Arc::new(AtomicUsize::new(0));
-            let retire = {
-                let (g, e, r) = (gate.clone(), eligible.clone(), rung.clone());
+            let eligible = Arc::new(AtomicUsize::new(0));
+            let reader = {
+                let (g, e, s) = (gate.clone(), eligible.clone(), scan.clone());
                 thread::spawn(move || {
-                    *e.lock().unwrap() = true;
+                    e.store(1, std::sync::atomic::Ordering::Release);
                     if *g.lock().unwrap() {
-                        r.fetch_add(1, Relaxed);
+                        s.nudge();
                     }
                 })
             };
             *gate.lock().unwrap() = false;
-            let took = *eligible.lock().unwrap();
+            let took = eligible.load(Acquire) != 0;
             if !took {
                 *gate.lock().unwrap() = true;
-                if *eligible.lock().unwrap() {
-                    rung.fetch_add(1, Relaxed);
+                if eligible.load(Acquire) != 0 {
+                    scan.nudge();
                 }
             }
-            retire.join().unwrap();
-            assert!(took || rung.load(Acquire) > 0);
+            drop(leaver);
+            reader.join().unwrap();
+            assert!(took || rings.load(Acquire) & (1 << waiter.id()) != 0);
         });
     }
 

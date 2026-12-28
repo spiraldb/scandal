@@ -33,6 +33,7 @@ struct Table {
     range: Range<u64>,
     col: usize,
     kind: Kind,
+    index: Option<(ConditionId, u64)>,
     cell: Arc<dyn AnyCell>,
     args: Mutex<Args>,
     buyer: OnceLock<Purchase>,
@@ -103,6 +104,7 @@ impl Scheduler {
                 .scalar_partial(requests, &mut program.ctx.clone())
         {
             if let Some(credit) = self.output_credit(op, &answer, &[], || after.delay(op, 0)) {
+                Event::rows_considered.add(program.plan.rows());
                 self.scan.partition().finish();
                 self.enqueue(0, 0., RowSet::empty(), answer, credit);
             }
@@ -142,6 +144,9 @@ impl Scheduler {
             Some(turn) => turn,
             None => {
                 self.records.file();
+                if !skip {
+                    Event::files_opened.add(1);
+                }
                 let child = match program.plan.shape() {
                     // Never ask a format for what is excluded.
                     _ if skip => program.plan.clone(),
@@ -154,6 +159,7 @@ impl Scheduler {
                 (child, vec![], Scope::below(&parent))
             }
         };
+        let mut considered = 0;
         let (mut rows, mut cols, mut strips, mut cold) = (0, vec![], vec![0..0], vec![]);
         if !skip {
             // The footer, then the layouts of the columns. Each turn asks for all it lacks.
@@ -167,16 +173,20 @@ impl Scheduler {
                     && program.query.conditions.len() == usize::from(program.query.deletes)
                     && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
                     && keys.is_empty()
-                    && requests.iter().all(scandal::plan::AggRequest::is_row_count)
-                    && let Some(a) = root.scalar_partial(requests, &mut program.ctx.clone())
+                    && let Some(mut state) = root.scalar_state(requests, &mut program.ctx.clone())
                 {
-                    partial = Some(a);
+                    // A footer contributes to the same reduction as decoded
+                    // rows. Its attained extrema can settle later groups.
+                    program.publish_extrema(&state);
+                    partial = Some(state.flush_partials(group_by_field_names(0, requests.len()))?);
                     break;
                 }
                 if let Shape::Unopened(cell) = root.shape()
                     && let Some(v) = seen.value(&cell.erase())?
                 {
-                    root = root.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                    let opened = root.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                    tables.indexes(&root, 0..opened.rows());
+                    root = opened;
                     if !root.objects().is_empty() {
                         drop(seen);
                         scope.list(root.objects());
@@ -187,6 +197,8 @@ impl Scheduler {
                     && let Some(v) = seen.value(&cell.erase())?
                 {
                     let inner = child.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                    tables.indexes(&root, 0..inner.rows());
+                    tables.indexes(child, 0..inner.rows());
                     root = Arc::new(Plan::deletes(inner, deleted.clone())?);
                 } else {
                     break;
@@ -279,6 +291,7 @@ impl Scheduler {
                 return Ok(());
             }
             scope.hold(held);
+            considered = root.rows();
             if let Some(answer) = partial {
                 let Some(credit) = self.output_credit(op, &answer, &[], || {
                     *self.opening[g].lock() = Some((
@@ -297,9 +310,31 @@ impl Scheduler {
         if program.query.conditions.is_empty() {
             cold.clear()
         }
+        let mut indexes = Vec::new();
+        for (range, index) in std::mem::take(&mut tables.indexes) {
+            if let Some(test) = program.query.conditions.iter().find(|c| index.matches(c))
+                && let Some(&col) = test.input.columns.first()
+            {
+                vortex_ensure!(
+                    !index.snapshot.revision.is_empty()
+                        && matches!(scope.names.source(index.object), scope::Source::Named(pin, _) if *pin == index.snapshot),
+                    "index snapshot mismatch for object {}",
+                    index.object
+                );
+                indexes.push((
+                    range,
+                    col,
+                    Kind::Index,
+                    index.answer.erase(),
+                    Some((test.id(), index.cost_ns)),
+                ));
+            }
+        }
         let cold = cold
             .into_iter()
-            .map(|(range, i, kind, cell)| {
+            .map(|(r, i, k, c)| (r, i, k, c, None))
+            .chain(indexes)
+            .map(|(range, i, kind, cell, index)| {
                 let mut spans = vec![];
                 crate::decode::needs(
                     &[crate::plan::Need::Value(cell.clone())],
@@ -315,6 +350,7 @@ impl Scheduler {
                     ),
                     range,
                     col: i,
+                    index,
                     kind,
                     cell,
                     args: Mutex::new(inputs),
@@ -323,7 +359,14 @@ impl Scheduler {
                 }
             })
             .collect();
-        let proofs = ArcSwapOption::from(Some(program.judge(&mut tables)?));
+        let answers = program.judge(&mut tables)?;
+        Event::rows_considered.add(considered);
+        if (skip || (considered > 0 && tables.excluded.len() == considered))
+            && !(program.plan.is_dense() && self.groups.len() > 1)
+        {
+            Event::files_excluded.add(1);
+        }
+        let proofs = ArcSwapOption::from(Some(answers));
         let strips: planning::Layout = strips.into_iter().map(|r| (r, OnceLock::new())).collect();
         let through = AtomicUsize::new(strips.len());
         let known: Arc<[_]> = cols
@@ -746,6 +789,8 @@ impl File {
                             continue;
                         };
                         *held = buffers;
+                        Event::bytes_decoded.add(array.nbytes());
+                        Event::decode_ns.add(elapsed);
                         made as u64
                     };
                     for (sum, n) in d.grown[col].iter().zip([bytes, made]) {

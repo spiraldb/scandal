@@ -1414,6 +1414,49 @@ impl<M: Borrow<ColumnChunkMetaData>> FastSequentialPageReader<M> {
 }
 
 impl FastPageDecompressor {
+    /// Borrow just the uncompressed repetition and definition streams of a V2
+    /// page. The returned page has no values. Check the CRC before using its
+    /// levels, even when no surviving row needs the compressed suffix.
+    pub fn v2_levels(raw: &Bytes) -> VortexResult<Option<Page>> {
+        let Some(h) = Self::parse_header(raw) else {
+            return Ok(None);
+        };
+        let ParsedSubHeader::DataV2 {
+            num_values,
+            num_nulls,
+            num_rows,
+            encoding,
+            def_levels_byte_len,
+            rep_levels_byte_len,
+            is_compressed,
+        } = h.sub
+        else {
+            return Ok(None);
+        };
+        let len = usize::try_from(u64::from(def_levels_byte_len) + u64::from(rep_levels_byte_len))?;
+        vortex_ensure!(
+            h.page_len() == Some(raw.len()) && len <= h.comp_len && len <= h.uncomp_len,
+            "invalid V2 page extent"
+        );
+        if let Some(crc) = h.crc {
+            vortex_ensure!(
+                crc32fast::hash(&raw[h.header_len..]) == crc,
+                "invalid V2 page checksum"
+            );
+        }
+        Ok(Some(Page::DataPageV2 {
+            buf: raw.slice(h.header_len..h.header_len + len),
+            num_values,
+            num_nulls,
+            num_rows,
+            encoding,
+            def_levels_byte_len,
+            rep_levels_byte_len,
+            is_compressed,
+            statistics: None,
+        }))
+    }
+
     /// Attempts fast Compact-Thrift header decode + pooled decompression of a single `OffsetIndex`
     /// page slice. Checks the CRC of the compressed payload before decoding.
     /// Unsupported headers return `Ok(None)` for the parquet-rs fallback.

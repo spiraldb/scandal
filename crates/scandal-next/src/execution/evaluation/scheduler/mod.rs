@@ -1,6 +1,7 @@
 //! Drive cursor work through the host scheduler. A group owns its column
 //! slots. Its last row handoff drops the directory for the whole group.
 use super::*;
+use crate::scan::profile::{Event, WorkerTotals};
 use planning::overlaps;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,8 @@ impl WorkerState {
 /// The scan may still be cancelled after the last take, while the host drains output.
 /// Only the first terminal result survives the scheduler.
 pub(crate) struct ScanState {
+    totals: Vec<WorkerTotals>,
+    files: u64,
     scan: Arc<WorkCursor>,
     root: ArcSwapOption<VortexResult<Arc<Scheduler>>>,
     records: Arc<Records>,
@@ -80,14 +83,21 @@ impl ScanState {
             .as_deref()
             .and_then(|r| r.as_ref().ok())
             .map_or(0, |d| d.io.bytes.load(Acquire) as usize);
+        let mut stats = self.records.snapshot();
+        for worker in &self.totals {
+            worker.collect(&mut stats);
+        }
+        stats.files_opened = stats.files_opened.min(self.files);
         Stats {
+            files: self.files,
+            read_ns: self.link.elapsed_ns(),
             link_bytes_per_s: link.bytes_per_s,
             link_latency_ns: link.latency_ns,
             queued_bytes,
             ready: self.scan.stock(),
             peak_bytes: self.bank.peak(),
             debt_bytes: self.bank.debt(),
-            ..self.records.snapshot()
+            ..stats
         }
     }
     #[cfg(test)]
@@ -108,7 +118,7 @@ use crossbeam_queue::SegQueue;
 use scandal::kernel::group_by::AtomicGroupByCardinalityPolicy;
 use scandal_next_core::work::{Await, Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use vortex_error::{VortexError, VortexResult, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 
 mod io;
 use crate::reads::{Driver, Reads};
@@ -223,9 +233,11 @@ impl Program {
         if !program.plan.is_dense() {
             program.query.drop_deleted()?
         }
-        program
-            .query
-            .unnest(&program.plan.dtype().clone(), &mut program.ctx.clone())?;
+        program.query.unnest(
+            &program.plan.dtype().clone(),
+            program.limit != u64::MAX,
+            &mut program.ctx.clone(),
+        )?;
 
         let grown = program
             .query
@@ -269,7 +281,7 @@ impl Program {
             program.plan.rows(),
         );
         let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
-        let records = Arc::new(Records::new(program.query.columns.len()));
+        let records = Arc::new(Records::new(program.query.columns.len(), tests.len()));
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
         for goal in [Goal::Host, Goal::Groups]
             .into_iter()
@@ -285,6 +297,7 @@ impl Program {
                     Kind::TreeZones,
                     Kind::ColumnZones,
                     Kind::Membership,
+                    Kind::Index,
                     Kind::Dictionary,
                     Kind::Refinement,
                 ] {
@@ -292,6 +305,11 @@ impl Program {
                 }
             }
         }
+        let files = if program.plan.is_dense() {
+            1
+        } else {
+            groups.len() as u64
+        };
         let scheduler = Arc::new_cyclic(|weak: &std::sync::Weak<Scheduler>| Scheduler {
             grouping: Default::default(),
             needed: AtomicU64::new(program.limit),
@@ -346,6 +364,8 @@ impl Program {
             host: Default::default(),
         });
         Ok(Arc::new(ScanState {
+            totals: (0..workers).map(|_| WorkerTotals::default()).collect(),
+            files,
             scan: scheduler.scan.clone(),
             root: ArcSwapOption::new(Some(Arc::new(Ok(scheduler)))),
             bank,
@@ -372,7 +392,13 @@ impl ScanState {
                 Some(Err(e)) => return Err(e.clone()),
                 Some(Ok(scheduler)) => scheduler,
             };
-            match scheduler.poll(driver, now) {
+            match self.totals[driver.seat()].during(|| {
+                let result = scheduler.poll(driver, now);
+                if let Ok(Progress::Output(batch)) = &result {
+                    Event::rows_delivered.add(batch.array.len() as u64);
+                }
+                result
+            }) {
                 Ok(Progress::Done) => self.close(None),
                 Err(e) => self.cancel(e),
                 step => return step,
@@ -421,9 +447,28 @@ impl Scheduler {
         if start >= self.until.load(Acquire) || head && lead == 0 {
             return true;
         }
+        // Until the first filter result, a deep queue separates every
+        // test read from its neighbours. Give each worker a stretch, then
+        // let the observed survival rate decide the next handoff.
+        let tests = &self.program.query.conditions;
+        if !self.speculative
+            && ahead >= self.workers
+            && !(self.io.link.flying() > 0 && self.need() > 0)
+            && tests.len() > usize::from(self.program.query.deletes)
+            && self.program.query.projected > 0
+            && !self.first_trip(self.io.link.flying())
+            && tests.iter().all(|t| {
+                self.program.rates[&Goal::Test(t.id())]
+                    .get(t.generation())
+                    .trials
+                    == 0
+            })
+        {
+            return false;
+        }
         // A refund can lift a read refusal while the head still owes memory.
         // Only grow its dependency chain until there is room for other work.
-        if self.io.memory.available() == 0 {
+        if !self.io.memory.available_or_wait(&self.io.wake) {
             return false;
         }
         // Without catalog evidence a heap still needs the descriptions
@@ -461,7 +506,22 @@ impl Scheduler {
         (unit, read)
     }
 
+    fn first_trip(&self, flying: usize) -> bool {
+        // Before the first landing there is no CPU sample per read.
+        // An idle worker can still fill the exposed trip with independent
+        // work. Recheck queued and in-flight bytes after each turn.
+        flying > 0
+            && !self.speculative
+            && self.io.landed.load(Relaxed) == 0
+            && self.scan.stock() < self.workers
+            && self.outstanding() < self.io.link.estimate().round_trip_bytes()
+    }
+
     fn need(&self) -> usize {
+        let flying = self.io.link.flying();
+        if self.first_trip(flying) {
+            return self.reads.saturating_sub(flying);
+        }
         self.refill(true)
     }
 
@@ -487,7 +547,7 @@ impl Scheduler {
             // During the uncovered wait a read needs both reader
             // bandwidth and a share of the workers. The slower limits
             // the refill, even when almost no CPU work has landed yet.
-            let link = self.io.link.estimate();
+            let link = self.io.link.capacity();
             let transfer = link.cost_ns(self.io.link.mean_bytes(), 0., 0, 0.);
             let interval = read.max((transfer * self.workers as f64) as u64);
             uncovered.div_ceil(interval) as usize
@@ -749,7 +809,12 @@ impl Scheduler {
                 Ok(Progress::Idle)
             }
             Poll::Ready(Err(_)) => Ok(Progress::Done),
-            Poll::Ready(Ok(true)) => Ok(Progress::Continue),
+            Poll::Ready(Ok(true)) => {
+                // A turn may retire a strip, promote a dependency, advance
+                // planning, change the window or withdraw queued reads.
+                self.settled();
+                Ok(Progress::Continue)
+            }
             Poll::Ready(Ok(false)) => self.finish(),
         }
     }

@@ -101,35 +101,48 @@ impl Decoder {
     /// A header with the number of levels and the size of each buffer, then the buffers. All are aligned.
     fn split(&self, chunk: &LanceBuffer) -> VortexResult<DecodedChunk> {
         let mut at = 0;
-        let mut word = |large: bool| {
+        let word = |cursor: &mut usize, large: bool| {
+            let at = *cursor;
             let width = if large { 4 } else { 2 };
             let word = chunk
                 .get(at..at + width)
                 .ok_or_else(|| vortex_err!("a truncated Lance chunk"))?;
-            at += width;
+            *cursor += width;
             VortexResult::Ok(
                 word.iter()
                     .rev()
                     .fold(0, |sum, &byte| sum << 8 | usize::from(byte)),
             )
         };
-        let count = word(false)? as u64;
-        let rep = self.repetition.as_ref().map(|_| word(false)).transpose()?;
-        let nulls = self.levels.as_ref().map(|_| word(false)).transpose()?;
-        let sizes = (0..self.buffers)
-            .map(|_| word(self.large))
-            .collect::<VortexResult<Vec<_>>>()?;
+        let count = word(&mut at, false)? as u64;
+        let rep = self
+            .repetition
+            .as_ref()
+            .map(|_| word(&mut at, false))
+            .transpose()?;
+        let nulls = self
+            .levels
+            .as_ref()
+            .map(|_| word(&mut at, false))
+            .transpose()?;
+        // The size table ends where the aligned payload begins. Walk
+        // the two cursors together instead of allocating a sizes vector.
+        let width = if self.large { 4 } else { 2 };
+        vortex_ensure!(
+            self.buffers <= (chunk.len() - at) / width,
+            "a truncated Lance header"
+        );
+        let mut payload = at + self.buffers * width;
         let mut next = |len: usize| {
-            let start = at.next_multiple_of(ALIGN);
+            let start = payload.next_multiple_of(ALIGN);
             vortex_ensure!(start + len <= chunk.len(), "a truncated Lance chunk");
-            at = start + len;
+            payload = start + len;
             VortexResult::Ok(chunk.slice_with_length(start, len))
         };
         let rep = rep.map(&mut next).transpose()?;
         let nulls = nulls.map(&mut next).transpose()?;
-        let buffers = sizes
-            .into_iter()
-            .map(next)
+        let buffers = (0..self.buffers)
+            .map(|_| next(word(&mut at, self.large)?))
             .collect::<VortexResult<Vec<_>>>()?;
         let stream = |encoding: &Option<Box<dyn BlockDecompressor>>, bytes| {
             encoding
@@ -177,6 +190,19 @@ struct Block {
 impl Codec for Chunks {
     type Inputs = (Span, Option<Cell<Index>>);
     type Opened = Block;
+
+    fn block_end(&self, part: u32, row: u64) -> Option<u64> {
+        let Some((index, ends)) = &self.runs else {
+            // Without the index, assume every row can be skipped.
+            return Some(row + 1);
+        };
+        let first = (part as usize).checked_sub(1).map_or(0, |i| ends[i]);
+        let base = index.start(first).0;
+        let chunks = &index.0[first..ends[part as usize]];
+        let i = chunks.partition_point(|&(end, _)| end <= base + row);
+        Some(chunks[i].0 - base)
+    }
+
     fn dtype(&self) -> DType {
         if let Some(ptype) = self.codes {
             DType::Primitive(ptype, self.pages.dtype.nullability())

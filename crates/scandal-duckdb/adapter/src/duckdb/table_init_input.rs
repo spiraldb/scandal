@@ -47,6 +47,16 @@ impl<'a> TableInitInput<'a> {
         unsafe { std::slice::from_raw_parts(self.input.column_ids, self.input.column_ids_count) }
     }
 
+    pub fn extracts(&self) -> &[[u64; 2]] {
+        if self.input.extracts_len == 0 {
+            return &[];
+        }
+        // The C++ init callback keeps these pairs alive with the column IDs.
+        unsafe {
+            std::slice::from_raw_parts(self.input.extracts.cast(), self.input.extracts_len / 2)
+        }
+    }
+
     pub fn projection_ids(&self) -> &[u64] {
         if self.input.projection_ids_count == 0 {
             // from_raw_parts requires a non-null pointer. C++'s empty vector

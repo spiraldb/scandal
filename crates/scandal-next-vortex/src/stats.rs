@@ -12,7 +12,7 @@ use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::stats::Stat;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::zoned::Zoned;
 
@@ -21,12 +21,11 @@ use crate::file::File;
 use crate::flat;
 
 /// The whole file as one zone.
-pub(crate) fn file(file: &File, index: usize) -> VortexResult<ZoneTable> {
-    let (stats, dtype) = file
-        .footer
-        .statistics()
-        .ok_or_else(|| vortex_err!("no statistics"))?
-        .get(index);
+pub(crate) fn file(
+    file: &File,
+    stats: &vortex_layout::layouts::file_stats::AggregateStats,
+    dtype: &DType,
+) -> VortexResult<ZoneTable> {
     let exact = |stat: Stat| stats.get(&stat.aggregate_fn()?).as_exact();
     let Some(bounds) = VortexFileZoneSource::physical_column_stats(stats, dtype) else {
         vortex_error::vortex_bail!("missing column statistics");

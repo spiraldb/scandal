@@ -303,20 +303,23 @@ async fn the_last_stream_cancels_the_scan() {
 #[tokio::test]
 async fn work_moves_into_the_scan() {
     let (_dir, ctx, _) = contexts(1, 1_000, 1).await;
-    for (sql, scan, above) in [
+    for (sql, projection, predicate, above) in [
         (
             "SELECT b FROM t WHERE a > 5 AND s = 's1' LIMIT 3",
-            r#"projection=[b], filters=[($.a > 5i64), ($.s = "s1")], limit=3"#,
+            "[b]",
+            r#"filters=[($.a > 5i64), ($.s = "s1")], limit=3"#,
             None,
         ),
         (
             "SELECT b FROM t WHERE a > 5 AND md5(s) < '8' LIMIT 3",
-            "projection=[b, s], filters=[($.a > 5i64)]",
+            "[b, s]",
+            "filters=[($.a > 5i64)]",
             Some("FilterExec: md5"),
         ),
         (
             "SELECT b FROM t ORDER BY a DESC LIMIT 3",
-            "projection=[a, b], dynamic=[DynamicFilter [ empty ]]",
+            "[a, b]",
+            "dynamic=[DynamicFilter [ empty ]]",
             Some("TopK(fetch=3)"),
         ),
     ] {
@@ -328,11 +331,15 @@ async fn work_moves_into_the_scan() {
             .await
             .unwrap();
         let text = displayable(plan.as_ref()).indent(false).to_string();
-        assert!(
-            text.trim_end()
-                .ends_with(&format!("NextExec: partitions=1, {scan}")),
-            "{text}"
-        );
+        let scan = text.lines().last().unwrap().trim();
+        assert!(scan.starts_with("NextExec:"), "{text}");
+        for detail in [
+            "partitions=1",
+            &format!("projection={projection}"),
+            predicate,
+        ] {
+            assert!(scan.contains(detail), "missing {detail} in {text}");
+        }
         assert_eq!(
             above.is_some(),
             text.contains("FilterExec") || text.contains("SortExec"),
@@ -988,4 +995,113 @@ async fn sources_first_schema_resolves_later_fields_lazily() {
         text(&ctx, "select id,n,v from files order by id").await,
         expected
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sources_partition_shadows_exact_name() {
+    let dir = TempDir::new().unwrap();
+    let ctx = SessionContext::new();
+    let base = dir.path().display();
+    std::fs::create_dir(dir.path().join("yr=24")).unwrap();
+    ctx.sql(&format!(r#"copy (select 1 as yr, 2 as "YR", 3 as x) to '{base}/yr=24/one.parquet' stored as parquet"#))
+        .await.unwrap().collect().await.unwrap();
+    let keys = vec![("yr".to_string(), arrow_schema::DataType::Int64)];
+    ctx.register_parquet(
+        "native",
+        base.to_string(),
+        datafusion::prelude::ParquetReadOptions::default().table_partition_cols(keys.clone()),
+    )
+    .await
+    .unwrap();
+    let ours = NextTable::open_partitioned(&ctx.state(), [base.to_string()], &keys, None)
+        .await
+        .unwrap();
+    ctx.register_table("ours", Arc::new(ours)).unwrap();
+    assert_eq!(
+        text(&ctx, "select * from ours").await,
+        text(&ctx, "select * from native").await
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iceberg_address() {
+    let ctx = SessionContext::new();
+    scandal_next_datafusion::register_table_functions(&ctx);
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../scandal-next-iceberg/tests/data/address"
+    );
+    for (query, answer) in [
+        (
+            "select x,z,part from next_iceberg('@')",
+            "select 14::bigint x,13 z,7 part",
+        ),
+        (
+            "select old from next_iceberg('@/metadata/v2.metadata.json',9) order by old",
+            "select * from (values (12),(14)) t(old)",
+        ),
+        (
+            "select sum(old) as n from next_iceberg('@','prior')",
+            "select 26::bigint n",
+        ),
+        (
+            "select sum(old) as n from next_iceberg('@','timestamp',150)",
+            "select 26::bigint n",
+        ),
+        (
+            "select count(*) as n from next_iceberg('@') where part=8",
+            "select 0::bigint n",
+        ),
+    ] {
+        assert_eq!(
+            text(&ctx, &query.replace('@', base)).await,
+            text(&ctx, answer).await,
+            "{query}"
+        );
+    }
+}
+
+/// Independent plans sharing both the runtime and the versioned object store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generated_streams() {
+    let cases = std::env::var("SCANDAL_CASE_COUNT")
+        .map(|s| s.parse::<usize>().unwrap())
+        .unwrap_or(32);
+    let dir = TempDir::new().unwrap();
+    let (paths, _) = write(&dir, 4, 512);
+    // Local revisions are eligible for sharing after a whole second.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let store = scandal_next::values::Store::with_workers(1 << 20, 4);
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+    let jobs: Vec<_> = (0..8).map(|client| {
+        let ctx = ctx.clone();
+        let store = store.clone();
+        let paths = paths.clone();
+        tokio::spawn(async move {
+            let table = NextTable::open_in_with_store(
+                &ctx.state(), paths.into_iter().map(|p| p.display().to_string()), store,
+            ).await.unwrap();
+            ctx.register_table(format!("t{client}"), Arc::new(table)).unwrap();
+            for case in (client..cases).step_by(8) {
+                let seed = (case as u64).wrapping_mul(6364136223846793005).wrapping_add(1);
+                let lo = (seed >> 32) % 2048;
+                let hi = lo + seed % 1024;
+                let cutoff = (seed >> 16) % 1001;
+                let sql = format!("select a from t{client} where a between {lo} and {hi} and (b is null or b < {cutoff})");
+                let mut actual = vec![];
+                for batch in ctx.sql(&sql).await.unwrap().collect().await.unwrap() {
+                    actual.extend_from_slice(batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values());
+                }
+                actual.sort_unstable();
+                let expected:Vec<i64> = (lo..=hi.min(2047))
+                    .filter(|x| x%11 == 0 || x*7919%1000 < cutoff)
+                    .map(|x| x as i64).collect();
+                assert_eq!(actual, expected, "case {case}");
+            }
+        })
+    }).collect();
+    for job in jobs {
+        job.await.unwrap();
+    }
+    assert!(store.hits() > 0);
 }

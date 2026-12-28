@@ -5,6 +5,10 @@ use std::sync::Arc;
 /// A negative answer rules out the entire domain. A possible hit proves nothing.
 pub trait Membership: std::fmt::Debug + Send + Sync {
     fn excludes(&self, clause: &MembershipClause) -> bool;
+    /// Rows relative to the start of this index.
+    fn excludes_range(&self, clause: &MembershipClause, _rows: std::ops::Range<u64>) -> bool {
+        self.excludes(clause)
+    }
 }
 
 use scandal::operator::scan::ColumnFacts;

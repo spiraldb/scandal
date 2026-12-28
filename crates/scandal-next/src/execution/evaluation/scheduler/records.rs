@@ -11,7 +11,10 @@ pub(crate) fn add(_c: &Counts, _i: usize, _n: u64) {
 #[derive(Default)]
 pub(crate) struct Records {
     pub(crate) traffic: Arc<crate::reads::Traffic>,
-    files: AtomicU64,
+    pub(super) files: AtomicU64,
+    // The first stretch has a single decision owner. Sample its actual
+    // choices, including changes after each test, without tracing the scan.
+    pub(super) order: Vec<AtomicUsize>,
     pages_decoded: AtomicU64,
     #[cfg(any(test, feature = "counters"))]
     pages: Vec<Counts>,
@@ -19,8 +22,9 @@ pub(crate) struct Records {
     work: [AtomicU64; 12],
 }
 impl Records {
-    pub(super) fn new(_n: usize) -> Self {
+    pub(super) fn new(_n: usize, tests: usize) -> Self {
         Self {
+            order: (0..tests).map(|_| AtomicUsize::default()).collect(),
             #[cfg(any(test, feature = "counters"))]
             pages: (0.._n).map(|_| Arc::default()).collect(),
             ..Self::default()
@@ -84,6 +88,13 @@ impl Records {
     pub(super) fn snapshot(&self) -> Stats {
         let stats = Stats {
             pages_decoded: self.pages_decoded.load(Relaxed),
+            filter_order: self
+                .order
+                .iter()
+                .rev()
+                .map(|id| id.load(Relaxed))
+                .filter(|&id| id != 0)
+                .collect(),
             files_visited: self.files.load(Relaxed),
             ..self.traffic.snapshot()
         };

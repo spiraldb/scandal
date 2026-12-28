@@ -227,12 +227,19 @@ fn check_files(before: u64, after: u64) -> VortexResult<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "upstream"))]
+#[path = "../../../benchmarks/arms/streams/duck.rs"]
+mod streams;
 #[expect(
     clippy::cognitive_complexity,
     reason = "Keep the ordering of the benchmark arms explicit."
 )]
 fn main() -> VortexResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(not(feature = "upstream"))]
+    if args.first().is_some_and(|s| s == "streams") {
+        return streams::streams(&args[1..]);
+    }
     let [suite, threads, reps, path, filter @ ..] = args.as_slice() else {
         vortex_bail!("expected suite threads repetitions path [queries...]")
     };

@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use arrow_array::builder::{Int32Builder, ListBuilder, MapBuilder, StructBuilder};
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int32Type;
+use arrow_array::types::{Float32Type, Int32Type};
 use arrow_array::{ArrayRef, BooleanArray, Int32Array, RecordBatch};
+use arrow_array::{ListArray, StringArray, StructArray};
 use arrow_schema::{DataType, Field};
 use arrow_select::filter::filter_record_batch;
 use bytes::Bytes;
@@ -112,6 +113,33 @@ fn check_nested(seeds: std::ops::Range<u64>) -> usize {
         let mut rng = Rng(seed);
         let rows = rng.pick(&[1, 47, 193]);
         let batch = table(&mut rng, rows);
+        // As in COPY exports, every vector has the same length, with
+        // ordinary Parquet LIST levels. Keep long strings below a struct.
+        let extended = seed % 2 == 0;
+        let batch = if extended {
+            let text = StringArray::from_iter(
+                (0..rows).map(|i| (i % 5 != 0).then(|| format!("event {i} λ").repeat(128))),
+            );
+            let event = StructArray::from(vec![(
+                Arc::new(Field::new("body", DataType::Utf8, true)),
+                Arc::new(text) as ArrayRef,
+            )]);
+            let vectors = ListArray::from_iter_primitive::<Float32Type, _, _>(
+                (0..rows).map(|i| Some((0..128).map(move |j| Some((i + j) as f32)))),
+            );
+            let mut fields = batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .zip(batch.columns().iter().cloned())
+                .collect::<Vec<_>>();
+            fields.push(("event".into(), Arc::new(event)));
+            fields.push(("vector".into(), Arc::new(vectors)));
+            RecordBatch::try_from_iter(fields).unwrap()
+        } else {
+            batch
+        };
         let props = WriterProperties::builder()
             .set_dictionary_enabled(rng.below(2) == 0)
             .set_compression(rng.pick(&[Compression::SNAPPY, Compression::UNCOMPRESSED]))
@@ -140,6 +168,9 @@ fn check_nested(seeds: std::ops::Range<u64>) -> usize {
         }
         if leaves.len() == 1 || rng.below(2) == 0 {
             leaves.extend([6, 7]);
+        }
+        if extended {
+            leaves.extend([8, 9]);
         }
         let builder = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap();
         let mask = ProjectionMask::leaves(builder.parquet_schema(), leaves.iter().copied());

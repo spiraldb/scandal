@@ -204,6 +204,10 @@ fn ordered(dtype: &DType, mode: FloatOrder) -> bool {
         | DType::Utf8(_)
         | DType::Binary(_)
         | DType::Bool(_) => true,
+        DType::Extension(ext) => matches!(
+            ext.id().as_ref(),
+            "vortex.date" | "vortex.time" | "vortex.timestamp"
+        ),
         _ => false,
     }
 }

@@ -20,12 +20,13 @@ use vortex_array::dtype::{
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::{ExecutionCtx, IntoArray};
+use vortex_error::VortexExpect;
 use vortex_error::vortex_err;
 use vortex_expr::col;
 
 pub(crate) struct Unnest {
     pub column: usize,
-    pub test: ConditionId,
+    pub test: Option<ConditionId>,
     pub masks: Vec<FieldMask>,
     pub keep: Option<Keep>,
 }
@@ -70,7 +71,12 @@ pub(crate) fn places(
 }
 
 impl BoundQuery {
-    pub(super) fn unnest(&mut self, root: &DType, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+    pub(super) fn unnest(
+        &mut self,
+        root: &DType,
+        limited: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<()> {
         let Some((input, Output::Unnest(program))) = &self.projection else {
             return Ok(());
         };
@@ -189,7 +195,13 @@ impl BoundQuery {
                 });
             }
         }
-        let test = self.conditions.expand(input, program, fallible)?;
+        // Empty lists disappear during projection. Counting their occurrences
+        // first only pays when a predicate can discard rows or a limit needs
+        // the exact output boundary. Otherwise keep the list out of the tests
+        // so parent predicates can settle before any elements are decoded.
+        let test = (limited || spec.element_filter.is_some() || spec.post_filter.is_some())
+            .then(|| self.conditions.expand(input, program, fallible))
+            .transpose()?;
         self.unnest = Some(Unnest {
             column: own,
             test,
@@ -218,7 +230,10 @@ impl Program {
         let Some(unnest) = &self.query.unnest else {
             return Ok(None);
         };
-        let test = self.query.conditions.get(unnest.test);
+        let test = self
+            .query
+            .conditions
+            .get(unnest.test.vortex_expect("limited expansion"));
         let batch = test
             .input
             .build(rows.len() as usize, |col| selected(&cols[col], span, rows))?;

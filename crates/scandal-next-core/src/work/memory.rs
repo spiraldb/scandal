@@ -116,6 +116,33 @@ impl Memory {
         self.capacity().saturating_sub(self.drawn())
     }
 
+    /// A gate needs room before it knows the size of the next operation.
+    /// Subscribe once per caller, with the same refund handshake as take.
+    pub fn available_or_wait(&self, owner: &Arc<Wake>) -> bool {
+        if self.available() != 0 {
+            return true;
+        }
+        let mut b = self.book.lock().unwrap();
+        self.slow.store(true, Release);
+        self.drawn.fetch_add(0, AcqRel);
+        if self.available() != 0 {
+            self.update(&b);
+            return true;
+        }
+        let id = Arc::downgrade(owner);
+        if !b
+            .waiting
+            .iter()
+            .any(|w| w.owner.ptr_eq(&id) && w.ready.load(Acquire))
+        {
+            b.waiting.push(Waiter {
+                owner: id,
+                ready: Arc::new(AtomicBool::new(true)),
+            });
+        }
+        false
+    }
+
     pub fn empty(self: &Arc<Self>) -> Charge {
         Charge {
             bank: Arc::clone(self),

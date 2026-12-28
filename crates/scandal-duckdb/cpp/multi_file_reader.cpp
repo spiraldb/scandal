@@ -191,6 +191,8 @@ VortexReaderInterface::InitializeGlobalState(ClientContext &context,
         .filters = reinterpret_cast<duckdb_vx_table_filter_set>(input.filters.get()),
         .client_context = reinterpret_cast<duckdb_client_context>(&context),
         .max_threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads()),
+        .extracts = nullptr,
+        .extracts_len = 0,
     };
 
     duckdb_vx_error error_out = nullptr;

@@ -64,7 +64,8 @@ use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
 pub(crate) use self::file_system::{
-    ClientContextPtr, DuckDbFileSystem, FsFile, LocalFileIdentity, Snapshot, SnapshotReader,
+    ClientContextPtr, DuckDbFileSystem, FsFile, LocalFileIdentity, SharedLocalFsFile, Snapshot,
+    SnapshotReader,
 };
 use crate::cpp;
 use crate::scan_v3::is_remote_path;
@@ -141,6 +142,9 @@ fn read_resolved(
 /// Counts of what the native DuckDB I/O path did in this process, for tests and diagnostics.
 #[derive(Default)]
 pub struct NativeIoStats {
+    #[cfg(feature = "_test-harness")]
+    /// First registration in a single-database benchmark process.
+    pub first_store: std::sync::OnceLock<std::sync::Weak<scandal_next::values::Store>>,
     /// Requests reaching FileHandle::Read, including bind and pinned handles.
     pub file_reads: AtomicU64,
     pub file_bytes: AtomicU64,

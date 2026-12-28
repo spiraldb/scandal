@@ -24,7 +24,10 @@ use crate::ledger::Kind;
 
 mod deletes;
 mod directory;
+pub use directory::Names;
+mod index;
 mod list;
+pub use index::{Candidates, Index};
 mod objects;
 pub use objects::Object;
 mod dict;
@@ -441,6 +444,9 @@ pub trait ErasedCodec: Any + Send + Sync {
         None
     }
     fn output_type(&self) -> DType;
+    fn block_end(&self, _part: u32, _row: u64) -> Option<u64> {
+        None
+    }
     fn cuts(&self, _part: u32, _opened: Option<&Opened>) -> Cuts {
         Cuts::Whole
     }
@@ -478,6 +484,11 @@ pub trait Codec: Send + Sync + 'static {
     /// declared metadata is available. The default needs the whole page.
     fn cuts(&self, _part: u32, _opened: Option<&Self::Opened>) -> Cuts {
         Cuts::Whole
+    }
+    /// Exclusive end of an independently skippable block, in leaf rows.
+    /// None uses the leaf's ordinary cut granularity.
+    fn block_end(&self, _part: u32, _row: u64) -> Option<u64> {
+        None
     }
     fn open(&self, part: u32, inputs: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>>;
     fn decode(&self, run: Run<'_, Self::Opened>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
@@ -527,6 +538,9 @@ impl<'a, T: 'static> Run<'a, T> {
 }
 
 impl<C: Codec> ErasedCodec for C {
+    fn block_end(&self, part: u32, row: u64) -> Option<u64> {
+        Codec::block_end(self, part, row)
+    }
     fn output_type(&self) -> DType {
         self.dtype()
     }
@@ -675,8 +689,12 @@ pub enum Evidence {
     /// An ordered run. Separate declarations are independent orders.
     /// Only a leading prefix orders rows without further constraints.
     Sorted(Arc<[SortKey]>),
+    /// Independent orders stored with each field's statistics.
+    FieldOrder(Arc<dyn Fn(FieldOrdinal) -> Option<SortKey> + Send + Sync>),
     /// Whole-column exclusion for a necessary equality or set membership.
     Membership(FieldZones),
+    /// A row proof for one bound condition.
+    Index(Arc<Index>),
     Zones(FieldZones),
 }
 
@@ -873,7 +891,7 @@ impl<const R: bool> Plan<R> {
         vortex_ensure!(
             matches!(
                 self.shape,
-                Shape::Leaf(_) | Shape::Packed(_) | Shape::Dict { .. }
+                Shape::Leaf(_) | Shape::Packed(_) | Shape::Dict { .. } | Shape::Validity { .. }
             ),
             "no coarse alternative at {}",
             self.origin
@@ -1213,11 +1231,19 @@ impl Plan {
         field: FieldOrdinal,
         session: &VortexSession,
     ) -> Option<Arc<ZoneTable>> {
+        self.resident_path(&[field], session)
+    }
+
+    pub(crate) fn resident_path(
+        &self,
+        path: &FieldPath,
+        session: &VortexSession,
+    ) -> Option<Arc<ZoneTable>> {
         self.evidence().iter().find_map(|offer| {
             let Evidence::Zones(get) = offer else {
                 return None;
             };
-            let cell = get(&[field])?;
+            let cell = get(path)?;
             let table = crate::seam::Load::new(&cell, session, &[])
                 .run(
                     |_| Err(vortex_err!("nonresident statistics")),
@@ -1297,7 +1323,11 @@ impl<const R: bool> Plan<R> {
             Evidence::Membership(get) if membership => {
                 get(path).map(|t| (Kind::Membership, t.erase()))
             }
-            Evidence::Membership(_) | Evidence::Sorted(_) | Evidence::RowBound(_) => None,
+            Evidence::Index(_)
+            | Evidence::Membership(_)
+            | Evidence::Sorted(_)
+            | Evidence::FieldOrder(_)
+            | Evidence::RowBound(_) => None,
         })
     }
 }

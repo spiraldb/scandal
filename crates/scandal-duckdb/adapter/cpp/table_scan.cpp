@@ -20,11 +20,13 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
+#include "duckdb/main/profiler/profiling_node.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/planner/binder.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
@@ -169,7 +171,34 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
     vector<string> files;
     vector<Value> constants;
     bool union_by_name = false;
-    if (info.lists_files) {
+    vector<string> arg_values;
+    if (info.name == "next_iceberg") {
+        if (input.named_parameters.size() > 1) {
+            throw BinderException("Choose one Iceberg snapshot selector");
+        }
+        for (auto &kv : input.named_parameters) {
+            arg_values.push_back(kv.first.GetIdentifierName());
+            arg_values.push_back(kv.second.ToString());
+        }
+        auto path = StringValue::Get(input.inputs.at(0));
+        if (StringUtil::EndsWith(path, ".json") || StringUtil::EndsWith(path, ".json.gz")) {
+            files.push_back(path);
+        } else {
+            auto reader = MultiFileReader::CreateDefault(info.name);
+            auto list = reader->CreateFileList(context, Value(path + "/metadata/*"),
+                                               FileGlobInput(FileGlobOptions::DISALLOW_EMPTY, "json"));
+            for (const auto &file : list->GetAllFiles()) {
+                if (StringUtil::EndsWith(file.path, "/version-hint.text") ||
+                    StringUtil::EndsWith(file.path, ".metadata.json") ||
+                    StringUtil::EndsWith(file.path, ".metadata.json.gz")) {
+                    files.push_back(file.path);
+                }
+            }
+            if (files.empty()) {
+                throw BinderException("No Iceberg metadata at %s", path);
+            }
+        }
+    } else if (info.lists_files) {
         auto reader = MultiFileReader::CreateDefault(info.name);
         MultiFileOptions options;
         for (auto &kv : input.named_parameters) {
@@ -205,7 +234,6 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
             }
         }
     }
-    vector<string> arg_values;
     for (idx_t idx = info.lists_files ? 1 : 0; idx < input.inputs.size(); idx++) {
         if (input.inputs[idx].IsNull()) {
             throw BinderException("%s: argument %llu must not be NULL", info.name, idx + 1);
@@ -269,11 +297,32 @@ unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundT
     return bind;
 }
 
+// Preorder pairs of field ordinal and child count. A leaf asks for the whole value.
+static void AppendProjection(const ColumnIndex &column, const LogicalType &type, vector<idx_t> &out) {
+    out.push_back(column.GetPrimaryIndex());
+    if (type.id() != LogicalTypeId::STRUCT) {
+        out.push_back(0);
+        return;
+    }
+    out.push_back(column.ChildIndexCount());
+    for (const auto &child : column.GetChildIndexes()) {
+        AppendProjection(child, StructType::GetChildType(type, child.GetPrimaryIndex()), out);
+    }
+}
+
 unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
                                                          TableFunctionInitInput &input) {
     const TableScanBindData &bind = input.bind_data->Cast<TableScanBindData>();
 
     vector<idx_t> column_ids(input.column_ids.begin(), input.column_ids.end());
+    vector<idx_t> extracts;
+    if (duckdb_vx_next_rows(bind.ffi_bind)) {
+        for (const auto &column : input.column_indexes) {
+            if (column.HasChildren() && !column.IsVirtualColumn()) {
+                AppendProjection(column, bind.source->types.at(column.GetPrimaryIndex()), extracts);
+            }
+        }
+    }
     duckdb_vx_tfunc_init_input ffi_input = {
         .bind_data = bind.ffi_bind,
         .column_ids = column_ids.data(),
@@ -283,6 +332,8 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
         .filters = reinterpret_cast<duckdb_vx_table_filter_set>(input.filters.get()),
         .client_context = reinterpret_cast<duckdb_client_context>(&context),
         .max_threads = static_cast<size_t>(TaskScheduler::GetScheduler(context).NumberOfThreads()),
+        .extracts = extracts.data(),
+        .extracts_len = extracts.size(),
     };
 
     duckdb_vx_error error = nullptr;
@@ -371,35 +422,52 @@ void TableScanFunction(ClientContext &, TableFunctionInput &input, DataChunk &ou
     }
 }
 
-// Keep simple integer equalities visible for DuckDB's distinct-count
-// estimate. It sends them back as table filters for Scandal to execute.
-bool IsIntegerEquality(const Expression &expr) {
+// Keep contradictions visible to DuckDB so it can eliminate the whole
+// subtree. For other equalities the scan needs the predicate at bind time
+// to estimate the surviving domain of *other* keys used in joins.
+bool OutsideDomain(const LogicalGet &get, const TableScanBindData &bind, const Expression &expr) {
     if (expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
         return false;
     }
-    const auto &comparison = expr.Cast<BoundFunctionExpression>();
-    const auto &left = BoundComparisonExpression::Left(comparison);
-    const auto &right = BoundComparisonExpression::Right(comparison);
-    const auto a = left.GetExpressionClass();
-    const auto b = right.GetExpressionClass();
-    return left.GetReturnType().IsIntegral() && left.GetReturnType() == right.GetReturnType() &&
-           ((a == ExpressionClass::BOUND_COLUMN_REF && b == ExpressionClass::BOUND_CONSTANT) ||
-            (b == ExpressionClass::BOUND_COLUMN_REF && a == ExpressionClass::BOUND_CONSTANT));
+    const auto &cmp = expr.Cast<BoundFunctionExpression>();
+    auto left = &BoundComparisonExpression::Left(cmp);
+    auto right = &BoundComparisonExpression::Right(cmp);
+    if (left->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        std::swap(left, right);
+    }
+    if (left->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        right->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+        !left->GetReturnType().IsIntegral() || left->GetReturnType() != right->GetReturnType()) {
+        return false;
+    }
+    const auto &column = left->Cast<BoundColumnRefExpression>().Binding();
+    const auto &ids = get.GetColumnIds();
+    if (column.table_index != get.table_index || column.column_index >= ids.size() ||
+        ids[column.column_index].HasChildren()) {
+        return false;
+    }
+    const auto index = ids[column.column_index].GetPrimaryIndex();
+    if (index >= bind.source->types.size() || bind.source->types[index] != left->GetReturnType()) {
+        return false;
+    }
+    const auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), index);
+    const auto &v = right->Cast<BoundConstantExpression>().GetValue();
+    return facts.has_bounds && !v.IsNull() &&
+           (v < Value::Numeric(v.type(), facts.minimum) || v > Value::Numeric(v.type(), facts.maximum));
 }
 
 void TableScanPushdownComplexFilter(ClientContext &,
                                     LogicalGet &get,
                                     FunctionData *bind_data,
                                     vector<unique_ptr<Expression>> &filters) {
-    // Avoid applying the selectivity fallback twice for mixed predicates.
-    if (!get.table_filters.HasFilters() &&
-        std::all_of(filters.begin(), filters.end(), [](const auto &f) { return IsIntegerEquality(*f); })) {
-        return;
-    }
     const auto &bind = bind_data->Cast<TableScanBindData>();
     void *const ffi_bind = GetFfiBind(bind_data);
     duckdb_vx_error error = nullptr;
     for (auto iter = filters.begin(); iter != filters.end();) {
+        if (OutsideDomain(get, bind, **iter)) {
+            ++iter;
+            continue;
+        }
         // Leave single-column IS [NOT] NULL in DuckDB's filters when
         // TableScanStatistics proves `no_nulls` (single-file `null_count == 0`
         // or multi-file non-nullable schema). DuckDB knows exact selectivity
@@ -455,6 +523,9 @@ bool TableScanPushdownProjectionExpression(ClientContext &,
         }
     }
 
+    if (input.get.GetColumnIds()[input.column_index].HasChildren()) {
+        return false;
+    }
     const auto column = input.get.GetColumnIds()[input.column_index].GetPrimaryIndex();
     auto ffi_expr = reinterpret_cast<duckdb_vx_expr>(const_cast<Expression *>(&input.expr));
     duckdb_vx_error error = nullptr;
@@ -508,12 +579,26 @@ TableScanProgress(ClientContext &, const FunctionData *, const GlobalTableFuncti
     return duckdb_table_scan_progress(global.ffi_global->DataPtr());
 }
 
+void TableScanMetrics(TableFunctionGetMetricsInput &input) {
+    if (!input.global_state) {
+        return;
+    }
+    const auto &global = input.global_state->Cast<TableScanGlobalState>();
+    InsertionOrderPreservingMap<string> result;
+    duckdb_table_scan_metrics(global.ffi_global->DataPtr(), reinterpret_cast<duckdb_vx_string_map>(&result));
+    for (const auto &entry : result) {
+        input.operator_metrics.AddExtraInfo(entry.first, entry.second);
+    }
+}
+
 InsertionOrderPreservingMap<string> TableScanToString(TableFunctionToStringInput &input) {
     InsertionOrderPreservingMap<string> result;
     duckdb_table_function_to_string(GetFfiBind(input.bind_data.get()),
                                     reinterpret_cast<duckdb_vx_string_map>(&result));
     result["Function"] = input.table_function.function_info->Cast<TableScanInfo>().name;
-    const auto limit = input.bind_data->Cast<TableScanBindData>().output_limit;
+    const auto &bind = input.bind_data->Cast<TableScanBindData>();
+    result["files"] = std::to_string(duckdb_table_scan_files(bind.ffi_table->DataPtr()));
+    const auto limit = bind.output_limit;
     if (limit != DConstants::INVALID_INDEX) {
         result["Scan Limit"] = std::to_string(limit);
     }
@@ -536,6 +621,12 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
         arguments.emplace_back(LogicalType::VARCHAR);
     }
     TableFunction fn(Identifier(info->name), std::move(arguments), TableScanFunction, TableScanBind);
+    if (info->name == "next_iceberg") {
+        fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
+            options.Add("snapshot_id", LogicalType::BIGINT).Add("ref", LogicalType::VARCHAR)
+                .Add("timestamp", LogicalType::BIGINT);
+        });
+    }
     if (info->name == "next_parquet" || info->name == "next_vortex") {
         fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
             options.Add("filename", LogicalType::ANY).Add("hive_partitioning", LogicalType::BOOLEAN)
@@ -560,6 +651,7 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     fn.statistics = TableScanStatistics;
     fn.table_scan_progress = TableScanProgress;
     fn.to_string = TableScanToString;
+    fn.get_metrics = TableScanMetrics;
     if (replayable) {
         fn.serialize = TableScanSerialize;
         fn.deserialize = TableScanDeserialize;

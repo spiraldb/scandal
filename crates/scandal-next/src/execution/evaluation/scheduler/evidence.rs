@@ -15,6 +15,20 @@ pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) finer: Option<Cell<Arc<ColumnPlan>>>,
 }
 
+impl Table {
+    pub(super) fn applies(&self, test: &crate::condition::Condition) -> bool {
+        self.index.is_none_or(|(id, _)| id == test.id())
+            && (self.kind != Kind::Membership || test.membership().is_some())
+    }
+
+    pub(super) fn initial_cost(&self, history: History) -> f64 {
+        match self.index {
+            Some((_, cost)) if history.trials == 0 => cost as f64,
+            _ => 0.,
+        }
+    }
+}
+
 impl Inputs {
     pub(super) fn new(
         node: Arc<ColumnPlan>,
@@ -148,7 +162,9 @@ impl File {
                 continue;
             };
             let mut goal = Goal::Open(key);
-            if let Some(cell) = &input.finer {
+            if let Some(cell) = input.finer.as_ref().filter(|_| {
+                open || input.new_bytes as u64 > d.io.link.estimate().round_trip_bytes()
+            }) {
                 // Never speculate across an unresolved choice. Take stretch locks before inputs.
                 if !open {
                     continue;
@@ -250,6 +266,9 @@ impl File {
                     continue;
                 }
                 tried += page.end - page.start;
+                if proof.reject.len() == page.end - page.start {
+                    Event::zones_dict.add(1);
+                }
                 saved += proof.reject.len();
                 *live = live.difference(&proof.reject);
             }
@@ -328,9 +347,27 @@ impl File {
                 let read = |s: &Address| io::bytes(&inputs, s);
                 let at = Arrived::new(&read, &program.ctx, &self.scope);
                 let (mut decided, mut rejected) = (0, 0);
-                if let Some(table) = program.table(cell, &at) {
-                    tables.bounds.push((range.clone(), vec![(*col, table)]));
-                    let next = program.judge(&mut tables)?;
+                let next = if *kind == Kind::Index {
+                    if let Some(value) = at.value(cell)? {
+                        let answer = value
+                            .downcast_ref::<crate::plan::Candidates>()
+                            .ok_or_else(|| vortex_err!("unexpected index result type"))?;
+                        let answers = &mut Arc::make_mut(&mut tables.answers).1;
+                        let (_, accept, reject) = &mut answers[id.0 as usize];
+                        answer.apply(range, accept, reject)?;
+                        Some(tables.answers.clone())
+                    } else {
+                        None
+                    }
+                } else if let Some(table) = program.table(cell, &at) {
+                    tables
+                        .bounds
+                        .push((range.clone(), vec![(*col, table, *kind)]));
+                    Some(program.judge_in(&mut tables, before.bounds())?)
+                } else {
+                    None
+                };
+                if let Some(next) = next {
                     let (_, accept, reject) = &next.1[id.0 as usize];
                     rejected = before.intersect(reject).len();
                     decided = before.len() - before.difference(reject).difference(accept).len();
@@ -339,6 +376,7 @@ impl File {
                 installed.store(true, Release);
                 drop(tables);
                 let elapsed = now().saturating_sub(started);
+                Event::map_ns.add(elapsed);
                 let history = &d.learning[&(id, *col, *kind)];
                 if !before.is_empty() {
                     let rows = before.len() as f64;

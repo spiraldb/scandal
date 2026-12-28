@@ -1,0 +1,95 @@
+{
+  "current-schema-id": 1,
+  "current-snapshot-id": 10,
+  "format-version": 2,
+  "partition-specs": [
+    {
+      "fields": [
+        {
+          "field-id": 1000,
+          "name": "p",
+          "source-id": 4,
+          "transform": "identity"
+        }
+      ],
+      "spec-id": 0
+    }
+  ],
+  "properties": {
+    "schema.name-mapping.default": "[{\"field-id\":1,\"names\":[\"old\"]}]"
+  },
+  "refs": {
+    "prior": {
+      "snapshot-id": 9,
+      "type": "tag"
+    }
+  },
+  "schemas": [
+    {
+      "fields": [
+        {
+          "id": 1,
+          "name": "x",
+          "required": true,
+          "type": "long"
+        },
+        {
+          "id": 2,
+          "name": "y",
+          "required": false,
+          "type": "int"
+        },
+        {
+          "id": 3,
+          "initial-default": 13,
+          "name": "z",
+          "required": true,
+          "type": "int"
+        },
+        {
+          "id": 4,
+          "name": "part",
+          "required": true,
+          "type": "int"
+        }
+      ],
+      "schema-id": 1
+    },
+    {
+      "fields": [
+        {
+          "id": 1,
+          "name": "old",
+          "required": true,
+          "type": "int"
+        }
+      ],
+      "schema-id": 0
+    }
+  ],
+  "snapshot-log": [
+    {
+      "snapshot-id": 9,
+      "timestamp-ms": 100
+    },
+    {
+      "snapshot-id": 10,
+      "timestamp-ms": 200
+    }
+  ],
+  "snapshots": [
+    {
+      "manifest-list": "list",
+      "schema-id": 1,
+      "sequence-number": 3,
+      "snapshot-id": 10
+    },
+    {
+      "manifest-list": "old.list",
+      "schema-id": 0,
+      "sequence-number": 2,
+      "snapshot-id": 9
+    }
+  ],
+  "table-uuid": "test"
+}

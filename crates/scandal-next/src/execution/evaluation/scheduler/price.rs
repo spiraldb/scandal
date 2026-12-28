@@ -400,7 +400,7 @@ impl File {
         }
         let mut offers = Vec::new();
         let mut winner = None;
-        let mut pages = SmallVec::<[_; 4]>::new();
+        let mut pages = SmallVec::<[(usize, usize, usize, Trip); 4]>::new();
         for (k, &work) in streams.iter().enumerate() {
             let id = state.1[k];
             let test = tests.get(id);
@@ -417,14 +417,17 @@ impl File {
                 } else {
                     Trip::default()
                 };
-                if page.slots > 0 {
+                // Distinct predicates bid for proofs, but their common
+                // page needs a seat only on its first use.
+                if page.slots > 0 && !pages.iter().any(|&(_, c, ..)| c == col) {
                     pages.push((k, col, j, page));
                 }
                 let mut offer = |map: Option<usize>, kind, args: &[Piece], count: f64| {
                     let key = (id, col, kind);
                     let history = d.learning[&key].get(state.2[id.0 as usize].generation);
                     let joined = map.is_some_and(|m| self.cold[m].buyer.get().is_some());
-                    let trip = price.inputs(args, now);
+                    let mut trip = price.inputs(args, now);
+                    trip.work += map.map_or(0., |m| self.cold[m].initial_cost(history)) / workers;
                     if work.slots == 0 && trip.slots > 0 {
                         return;
                     }
@@ -507,7 +510,7 @@ impl File {
                 for (index, table) in self.cold.iter().enumerate() {
                     if table.col == col
                         && !table.installed.load(Acquire)
-                        && (table.kind != Kind::Membership || test.membership().is_some())
+                        && table.applies(test)
                         && state.0.overlaps_range(table.range.clone())
                     {
                         let count = if stream {
@@ -596,10 +599,62 @@ impl File {
                         room -= a.trip.slots;
                     }
                 }
+                // Projection follows the last test. When independent reads
+                // already share a trip, price those pages on the same flight.
+                if chosen.is_none()
+                    && (d.io.link.flying() > 0
+                        || book[&Goal::Test(state.1[head])]
+                            .get(tests.get(state.1[head]).generation())
+                            .trials
+                            > 0)
+                    && !d.speculative
+                    && room > 0
+                    && state.1.iter().all(|&id| {
+                        let test = tests.get(id);
+                        book[&Goal::Test(id)].get(test.generation()).filter().2 != Some(1.)
+                    })
+                {
+                    for (col, column) in self.known.iter().enumerate() {
+                        if state
+                            .1
+                            .iter()
+                            .any(|&id| tests.get(id).input.columns.contains(&col))
+                        {
+                            continue;
+                        }
+                        let j = page_at(&self.cols[col], bounds.start);
+                        if column[j].get().is_none()
+                            && let Some(input) = self.inputs[col][j].lock().as_ref()
+                        {
+                            let page = price.inputs(&input.args, now);
+                            if page.slots > 0 {
+                                pages.push((streams.len(), col, j, page));
+                            }
+                        }
+                    }
+                }
+                // All companions share the same exposed wait.
+                let mut left = trip.wait;
+                // Leave the same opportunity to the unopened files. A
+                // speculative projection must not crowd their tests out.
+                // Before a landing even a ready plan still owes its
+                // first test. Once reads overlap, count opens already
+                // paid for even if planning visits files out of order.
+                let peers = if d.io.landed.load(Relaxed) == 0 {
+                    d.groups.len() - self.g
+                } else {
+                    1 + d
+                        .groups
+                        .len()
+                        .saturating_sub(d.records.files.load(Relaxed) as usize)
+                } as f64;
+                let mut payload = (left / peers - trip.work).max(0.);
                 let mut survive = live;
                 let mut next = 0;
                 for (k, col, j, mut page) in pages {
-                    if room == 0 || chosen.is_none() && k == head {
+                    if room == 0
+                        || chosen.is_none() && tests.get(state.1[head]).input.columns.contains(&col)
+                    {
                         continue;
                     }
                     while next < k {
@@ -608,13 +663,18 @@ impl File {
                         }
                         next += 1;
                     }
-                    let dict = chosen.filter(|a| a.map.is_none() && a.k == k && a.key.1 == col);
+                    let dict = chosen.filter(|a| a.map.is_none() && a.key.1 == col);
                     if let Some(a) = dict {
                         page.exclude(a.trip);
                     }
                     if page.slots <= room
-                        && page.rides(survive, trip.wait)
+                        && (k != streams.len() || page.work <= payload)
+                        && page.rides(survive, left)
                         && let Some(input) = self.inputs[col][j].lock().as_ref()
+                        // A finer address could save every byte but still
+                        // needs a trip. Charge the entire coarse read as
+                        // possible waste, even on a hit.
+                        && (input.finer.is_none() || page.work < survive * left)
                     {
                         let args = if dict.is_some() {
                             &input.args[..input.direct]
@@ -622,6 +682,8 @@ impl File {
                             &input.args
                         };
                         out.companions.push((from, args.to_vec()));
+                        left = (left - page.work).max(0.);
+                        payload = (payload - page.work).max(0.);
                         room -= page.slots;
                     }
                 }

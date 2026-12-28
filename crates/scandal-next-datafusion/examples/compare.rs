@@ -18,6 +18,7 @@
 mod pairs;
 #[path = "compare/rows.rs"]
 mod rows;
+use object_store::ObjectStoreExt;
 use rows::rows;
 
 use std::collections::BTreeMap;
@@ -150,15 +151,13 @@ fn counters(plan: &dyn ExecutionPlan) {
     }
 }
 
-async fn run(
-    engine: &str,
-    sql: &str,
+async fn context(
     args: &Args,
-    show_plan: bool,
-    timed: bool,
-) -> Result<(Vec<RecordBatch>, [u64; 5])> {
-    let before = pairs::io();
-    let clock = timed.then(|| (cpu_ns(), Instant::now()));
+    engine: &str,
+    sql: Option<&str>,
+    store: Option<Arc<scandal_next::values::Store>>,
+    remote: Option<Arc<dyn object_store::ObjectStore>>,
+) -> Result<SessionContext> {
     let mut config = SessionConfig::new().with_target_partitions(args.partitions);
     config.options_mut().execution.parquet.pushdown_filters = true;
     let builder = SessionStateBuilder::new()
@@ -177,10 +176,16 @@ async fn run(
         }
     };
     let ctx = SessionContext::new_with_state(state.build());
+    if let Some(server) = &remote {
+        ctx.register_object_store(
+            ListingTableUrl::parse("test://tables/")?.get_url(),
+            Arc::clone(server),
+        );
+    }
     for (name, paths) in args
         .tables
         .iter()
-        .filter(|(name, _)| sql.contains(name.as_str()))
+        .filter(|(name, _)| sql.is_none_or(|q| q.contains(name.as_str())))
     {
         let vortex = paths[0].extension().is_some_and(|e| e == "vortex");
         match engine {
@@ -223,22 +228,59 @@ async fn run(
                 } else {
                     ScandalFormat::Parquet
                 };
-                let table = ScandalTableProvider::try_from_local_paths(
-                    format,
-                    paths.clone(),
-                    ScandalTableConfig::default(),
-                )
-                .await?;
+                let table = if let Some(server) = &remote {
+                    let key = object_store::path::Path::from(
+                        paths[0].file_name().unwrap().to_str().unwrap(),
+                    );
+                    let object = server.head(&key).await?;
+                    ScandalTableProvider::try_from_object_store(
+                        format,
+                        Arc::clone(server),
+                        [object],
+                        Default::default(),
+                    )
+                    .await?
+                } else {
+                    ScandalTableProvider::try_from_local_paths(
+                        format,
+                        paths.clone(),
+                        ScandalTableConfig::default(),
+                    )
+                    .await?
+                };
                 ctx.register_table(name.as_str(), Arc::new(table))?;
             }
             _ => {
                 ctx.register_table(
                     name.as_str(),
-                    Arc::new(NextTable::open(paths.clone()).await?),
+                    Arc::new(if let Some(store) = &store {
+                        NextTable::open_in_with_store(
+                            &ctx.state(),
+                            paths.iter().map(|p| p.display().to_string()),
+                            Arc::clone(store),
+                        )
+                        .await?
+                    } else {
+                        NextTable::open(paths.clone()).await?
+                    }),
                 )?;
             }
         }
     }
+
+    Ok(ctx)
+}
+
+async fn run(
+    engine: &str,
+    sql: &str,
+    args: &Args,
+    show_plan: bool,
+    timed: bool,
+) -> Result<(Vec<RecordBatch>, [u64; 5])> {
+    let before = pairs::io();
+    let clock = timed.then(|| (cpu_ns(), Instant::now()));
+    let ctx = context(args, engine, Some(sql), None, None).await?;
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
     let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
     let (elapsed, cpu) = clock.map_or((0, 0), |(cpu, start)| {
@@ -283,9 +325,14 @@ fn median(samples: &mut [[u64; 5]], column: usize) -> u64 {
     samples[mid][column].midpoint(samples[(samples.len() - 1) / 2][column])
 }
 
+#[path = "../../../benchmarks/arms/streams/df.rs"]
+mod streams;
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = args();
+    if let Ok(n) = std::env::var("STREAMS") {
+        return streams::run(args, n.parse().unwrap()).await;
+    }
     if let Some(path) = std::env::var_os("SCANDAL_ANSWER") {
         let [engine] = args.engines.as_slice() else {
             panic!("one engine per sample")

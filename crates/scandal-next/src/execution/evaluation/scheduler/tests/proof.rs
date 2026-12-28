@@ -575,3 +575,248 @@ fn a_second_page_must_earn_its_bytes_from_the_shared_wait() {
     assert_eq!(ask(LinkEstimate::LOCAL_DISK), [0]);
     assert_eq!(ask(LinkEstimate::OBJECT_STORE), [0, 1_000]);
 }
+
+#[test]
+fn surviving_tests_read_their_neighbours_together() {
+    let ends = (1..=12).collect::<Vec<_>>();
+    let plan = table(vec![ints(0..12, &ends, 0), ints(0..12, &ends, 1)]);
+    let filter = vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(12i64));
+    let scan = remote_with_workers(plan, filter, 12, 1);
+    let mut worker = scan.worker();
+    let mut joined = 0;
+    let mut rows = 0;
+    loop {
+        match advance(&mut worker).unwrap() {
+            Progress::Output(batch) => rows += batch.positions().len(),
+            Progress::Done => break,
+            Progress::Idle => {
+                let wave = reads(&scan);
+                assert!(!wave.is_empty());
+                for read in wave {
+                    let n = read.span().len as usize;
+                    joined += usize::from(n > 1);
+                    read.complete(LinkEstimate::OBJECT_STORE.latency_ns, Ok(vec![0; n].into()));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(rows, 12);
+    assert!(joined > 0);
+}
+
+#[test]
+fn resident_file_rejection_needs_no_column_layout() {
+    let schema = table(vec![ints([10], &[1], 0)]).dtype().clone();
+    let zone = Zone {
+        min: Some(10i64.into()),
+        upper: Some(InclusiveUpper(12i64.into())),
+        ..Default::default()
+    };
+    let zones = ZoneTable::from_zones(
+        DType::Primitive(PType::I64, NonNullable),
+        [3].into(),
+        &[zone],
+        &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+    )
+    .unwrap();
+    let file = Plan::group(
+        3,
+        schema.clone(),
+        Children::new(|_| panic!("excluded file")),
+    )
+    .unwrap()
+    .with_evidence(Evidence::Zones(Arc::new(move |_| {
+        Some(Cell::ready(zones.clone()))
+    })));
+    let other = table(vec![ints([0], &[1], 55)]);
+    let plan = Plan::concat(schema, vec![Arc::new(file), other]).unwrap();
+    assert_eq!(first_wave(remote(Arc::new(plan), small_keys(), 2)), [55]);
+}
+
+#[test]
+fn one_worker_can_fill_the_first_trip_from_independent_files() {
+    first_trip(8, false);
+    first_trip(16, true);
+}
+
+fn first_trip(bytes: u64, payload: bool) {
+    let files: Vec<_> = (0..8)
+        .map(|i| {
+            table(vec![
+                ints([0], &[1], i * 100),
+                ints([1], &[1], i * 100 + 10),
+            ])
+        })
+        .collect();
+    let plan = Arc::new(Plan::concat(files[0].dtype().clone(), files).unwrap());
+    let query = Query {
+        rows: None,
+        filter: Some(small_keys().bind(plan.dtype()).unwrap()),
+        ordered: false,
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
+    };
+    let config = Config {
+        workers: 1,
+        reads: 16,
+        link: LinkEstimate {
+            latency_ns: 1_000_000,
+            bytes_per_s: bytes * 1000,
+        },
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(plan, query, config).unwrap();
+    let mut worker = scan.worker();
+    let mut pending = vec![];
+    loop {
+        let step = worker.step(|| 1).unwrap();
+        pending.extend(std::iter::from_fn(|| scan.next_read(1)));
+        if matches!(step, Progress::Idle) {
+            break;
+        }
+        assert!(matches!(step, Progress::Continue));
+    }
+    let offsets: Vec<_> = pending.iter().map(|read| read.span().offset).collect();
+    for i in 0..8 {
+        assert!(offsets.contains(&(i * 100)));
+    }
+    assert_eq!(offsets.contains(&710), payload);
+}
+
+#[test]
+fn cold_independent_filters_share_an_exposed_trip() {
+    let plan = table(vec![
+        ints(0..4, &[4], 0),
+        ints(0..4, &[4], 100),
+        ints(0..4, &[4], 200),
+    ]);
+    let lt = |name| vortex_expr::lt(vortex_expr::col(name), vortex_expr::lit(3i64));
+    let mut wave = first_wave(remote(plan, vortex_expr::and(lt("b"), lt("c")), 3));
+    wave.sort_unstable();
+    assert_eq!(wave, [100, 200]);
+}
+
+#[test]
+fn two_predicates_on_one_page_leave_a_seat_for_another_column() {
+    let plan = table(vec![
+        ints(0..4, &[4], 0),
+        ints(0..4, &[4], 100),
+        ints(0..4, &[4], 200),
+    ]);
+    let repeated = vortex_expr::and(
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(3i64)),
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::col("a")),
+    );
+    let other = vortex_expr::lt(vortex_expr::col("c"), vortex_expr::lit(3i64));
+    let mut wave = first_wave(remote(plan, vortex_expr::and(repeated, other), 3));
+    wave.sort_unstable();
+    assert_eq!(wave, [0, 100, 200]);
+}
+
+#[test]
+fn pulling_does_not_multiply_the_first_trip() {
+    let files: Vec<_> = (0..100)
+        .map(|i| table(vec![ints([0], &[1], i * 100)]))
+        .collect();
+    let plan = Plan::concat(files[0].dtype().clone(), files).unwrap();
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let config = Config {
+        workers: 1,
+        reads: usize::MAX,
+        link: LinkEstimate {
+            latency_ns: 1_000_000,
+            bytes_per_s: 8000,
+        },
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
+    let mut worker = scan.worker();
+    let mut pending = vec![];
+    loop {
+        let step = worker.step(|| 1).unwrap();
+        pending.extend(reads(&scan));
+        if matches!(step, Progress::Idle) {
+            break;
+        }
+    }
+    assert_eq!(pending.len(), 8);
+}
+#[test]
+fn one_hit_in_a_thousand_wide_files() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
+    let dtype = DType::Primitive(PType::I64, NonNullable);
+    let schema = DType::Struct(
+        StructFields::new(names.into(), vec![dtype.clone(); 11]),
+        NonNullable,
+    );
+    let files = (0..1000)
+        .map(|i| {
+            let columns = (0..11)
+                .map(|j| {
+                    Arc::new(ColumnPlan::array(
+                        1,
+                        dtype.clone(),
+                        Span {
+                            object: 0,
+                            offset: (i * 11 + j) * 10_000_000,
+                            len: if j == 0 { 1000 } else { 1_000_000 },
+                        },
+                        move |_| Ok(PrimitiveArray::from_iter([i as i64]).into_array()),
+                    ))
+                })
+                .collect();
+            Arc::new(Plan::group(1, schema.clone(), Children::resident(columns)).unwrap())
+        })
+        .collect();
+    let query = Query {
+        rows: None,
+        filter: Some(small_keys().bind(&schema).unwrap()),
+        ordered: false,
+        wanted: Wanted::All,
+        emit: Path::project(&schema, (1..11).map(|j| FieldOrdinal(j).into()).collect()).unwrap(),
+    };
+    let config = Config {
+        workers: 8,
+        reads: usize::MAX,
+        link: LinkEstimate::OBJECT_STORE,
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(
+        Arc::new(Plan::concat(schema, files).unwrap()),
+        query,
+        config,
+    )
+    .unwrap();
+    let mut worker = scan.worker();
+    let (mut bytes, mut rows, mut now) = (0u64, 0, 1);
+    let mut pending = vec![];
+    loop {
+        let step = worker.step(|| now).unwrap();
+        pending.extend(std::iter::from_fn(|| scan.next_read(now)));
+        match step {
+            Progress::Continue => (),
+            Progress::Output(batch) => rows += batch.positions().len(),
+            Progress::Done => break,
+            Progress::Idle => {
+                assert!(!pending.is_empty());
+                now += 30_000_000;
+                for r in pending.drain(..) {
+                    let n = r.span().len as usize;
+                    bytes += n as u64;
+                    now += n as u64;
+                    r.complete(now, Ok(vec![0; n].into()));
+                }
+            }
+        }
+    }
+    assert_eq!(rows, 1);
+    eprintln!("wide lookup {bytes} bytes");
+    assert!(bytes <= 11_000_000 + LinkEstimate::OBJECT_STORE.round_trip_bytes());
+}

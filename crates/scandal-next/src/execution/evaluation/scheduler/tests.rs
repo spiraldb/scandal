@@ -17,6 +17,8 @@ use vortex_functions::expr::dynamic;
 thread_local!(pub(super) static PIECES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static FULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+mod index;
+mod parking;
 mod proof;
 mod pull;
 mod topn;
@@ -1638,11 +1640,13 @@ fn a_moving_bound_does_not_repeat_the_set_proof() -> VortexResult<()> {
     )?);
     tables
         .bounds
-        .push((0..2, vec![(column(0), coarse.clone())]));
+        .push((0..2, vec![(column(0), coarse.clone(), Kind::TreeZones)]));
     let before = ZONES.get();
     let first = program.judge(&mut tables)?;
     assert_eq!(ZONES.get() - before, 1);
-    tables.bounds.push((0..2, vec![(column(1), coarse)]));
+    tables
+        .bounds
+        .push((0..2, vec![(column(1), coarse, Kind::TreeZones)]));
     program.judge(&mut tables)?;
     assert_eq!(ZONES.get() - before, 2);
     bound.store(2, Relaxed);

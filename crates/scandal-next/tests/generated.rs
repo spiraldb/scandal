@@ -691,3 +691,56 @@ fn mixed() {
     }
     assert_eq!(failed, 0, "of {n} cases");
 }
+
+#[test]
+fn rejected_groups_never_describe_columns() {
+    let a = Arc::new(ColumnPlan::constant(1, 1i64.into()));
+    let dtype = schema(&["a"], std::slice::from_ref(&a), Nullability::NonNullable);
+    let zones = [8, 7, 1, 9].map(|v| Zone {
+        min: Some(i64::from(v).into()),
+        ..Zone::default()
+    });
+    let ends: Arc<[u64]> = [1, 2, 3, 4].into();
+    let table = ZoneTable::from_zones(
+        a.dtype().clone(),
+        ends.clone(),
+        &zones,
+        &mut ExecutionCtx::new(SESSION.clone()),
+    )
+    .unwrap();
+    let child = dtype.clone();
+    let file = Plan::lazy(dtype.clone(), ends, move |i| {
+        let a = a.clone();
+        Ok(Arc::new(Plan::group(
+            1,
+            child.clone(),
+            Children::new(move |_| {
+                assert_eq!(i, 2);
+                Ok(a.clone())
+            }),
+        )?))
+    })
+    .unwrap()
+    .with_evidence(Evidence::Zones(Arc::new(move |_| {
+        Some(Cell::ready(table.clone()))
+    })));
+    let file = Arc::new(file);
+    let root =
+        scandal_next::plan::Directory::lazy(dtype.clone(), 1, move |_| Cell::ready(file.clone()));
+    let q = Query {
+        rows: None,
+        filter: Some(lt(col("a"), lit(3i64)).bind(&dtype).unwrap()),
+        emit: Path::project(&dtype, vec![FieldOrdinal(0).into()]).unwrap(),
+        ordered: true,
+        wanted: Wanted::All,
+    };
+    let out = image::scan(
+        Arc::new(root),
+        q,
+        &SESSION,
+        Default::default(),
+        |_, _| unreachable!(),
+    )
+    .unwrap();
+    assert_eq!(out.batches[0].positions(), [2]);
+}

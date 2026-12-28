@@ -1,7 +1,7 @@
 use scandal::compile::ZoneStats;
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
-use scandal::plan::{AggRequest, IntegerSum, TotalOrderFloatExtremum};
+use scandal::plan::{AggRequest, FieldOrdinal, IntegerSum, TotalOrderFloatExtremum};
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, sum::Sum, sum_v2::SumV2};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -13,14 +13,19 @@ use crate::condition::Zone;
 use crate::plan::Plan;
 use crate::query::{BoundQuery, Output};
 use crate::scan::{Query, Wanted};
+fn count_or_extremum(req: &AggRequest) -> bool {
+    let func = req.func();
+    func.is::<Count>()
+        || func.is::<Min>()
+        || func.is::<Max>()
+        || func.is::<TotalOrderFloatExtremum>()
+}
+
 pub(crate) fn uses_stats(req: &AggRequest) -> bool {
     let func = req.func();
     req.pure_field_path()
         .is_some_and(|path| path.parts().len() == 1)
-        && (func.is::<Count>()
-            || func.is::<Min>()
-            || func.is::<Max>()
-            || func.is::<TotalOrderFloatExtremum>()
+        && (count_or_extremum(req)
             || func.is::<IntegerSum>()
             || ((func.is::<Sum>()
                 || func.is::<SumV2>()
@@ -163,6 +168,16 @@ impl Plan {
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> Option<ArrayRef> {
+        self.scalar_state(requests, ctx)?
+            .flush_partials(group_by_field_names(0, requests.len()))
+            .ok()
+    }
+
+    pub(crate) fn scalar_state(
+        &self,
+        requests: &[AggRequest],
+        ctx: &mut ExecutionCtx,
+    ) -> Option<AccumulatorSet> {
         let rows = if self.is_dense() {
             self.rows()
         } else if requests.iter().all(AggRequest::is_row_count) {
@@ -178,15 +193,30 @@ impl Plan {
                 continue;
             }
             if !req.permits_reordered_partials()
-                || !uses_stats(req)
+                || !(count_or_extremum(req) || uses_stats(req))
                 || !req.input()?.is_root_bound_to(self.dtype())
             {
                 return None;
             }
-            let field = req.top_field_ordinal()?;
+            // Only root evidence describes the entire logical path. Never
+            // substitute statistics on a child below a nullable struct.
+            let mut dtype = self.dtype().clone();
+            let mut path = Vec::new();
+            for part in req.pure_field_path()?.parts() {
+                let vortex_array::dtype::Field::Name(name) = part else {
+                    return None;
+                };
+                let children = dtype.as_struct_fields_opt()?;
+                let i = children.find(name)?;
+                path.push(FieldOrdinal(i));
+                dtype = children.field_by_index(i)?;
+            }
+            if path.is_empty() {
+                return None;
+            }
             let table = fields
-                .entry(field.0)
-                .or_insert_with(|| self.resident_zones(field, ctx.session()))
+                .entry(path)
+                .or_insert_with_key(|path| self.resident_path(path, ctx.session()))
                 .as_ref()?
                 .as_ref();
             if !table.dtype().eq_ignore_nullability(&req.input_dtype()) {
@@ -206,9 +236,7 @@ impl Plan {
                 state.merge_partial(slot, &value).ok()?;
             }
         }
-        state
-            .flush_partials(group_by_field_names(0, requests.len()))
-            .ok()
+        Some(state)
     }
 }
 

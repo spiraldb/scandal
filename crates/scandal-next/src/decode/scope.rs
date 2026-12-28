@@ -2,7 +2,7 @@
 //! while the byte registry and the queue see the revision named by the declaring scope.
 use super::*;
 use crate::plan::Object;
-use crate::plan::{AnyCell, Evidence, Need, Retained, SortKey};
+use crate::plan::{AnyCell, Need, Retained, SortKey};
 use crate::values::{Mutex as MapLock, lock};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
@@ -139,8 +139,10 @@ enum Id {
 
 type Slots = MapLock<FxHashMap<Id, Weak<Shared>>>;
 
+pub(crate) type Loan = Arc<dyn Fn(Span) -> Option<Bytes> + Send + Sync>;
+
 pub(crate) struct Scope<W> {
-    pub(crate) resident: Option<crate::scan::Lend>,
+    pub(crate) resident: Option<Loan>,
     pub(crate) names: Sources,
     pub(crate) store: Option<Arc<crate::values::Store>>,
     pub(crate) link: Option<Arc<scandal_next_core::Link>>,
@@ -186,7 +188,10 @@ impl<W> Scope<W> {
             store,
             clock: config.clock,
             link: Some(link),
-            resident: config.resident.take(),
+            resident: config
+                .resident
+                .take()
+                .map(|host| Arc::new(move |span| host(span).map(|b| Bytes::new(b, 0.))) as Loan),
             names: std::mem::take(&mut config.objects),
             ..Self::default()
         };
@@ -220,12 +225,8 @@ impl<W> Scope<W> {
 
     // A child is a contiguous part of every enclosing sorted run, even
     // when a single-child catalog is flattened before we open the file.
-    pub(crate) fn inherit(&mut self, plan: &Plan) {
-        self.orders
-            .extend(plan.evidence().iter().filter_map(|e| match e {
-                Evidence::Sorted(keys) => keys.first().copied(),
-                _ => None,
-            }));
+    pub(crate) fn inherit(&mut self, key: SortKey) {
+        self.orders.push(key);
     }
 
     pub(crate) fn orders(&self) -> impl Iterator<Item = SortKey> + '_ {
@@ -334,9 +335,10 @@ impl<W> Scope<W> {
         } else {
             let value = self.store.as_ref()?.get(&self.key(cell)?)?;
             let slot = found.unwrap_or_else(|| self.intern(cell.clone()));
-            let Ok(_) = slot
-                .1
-                .try_make(|| Ok::<_, std::convert::Infallible>(Some(value)));
+            let Ok(_) = slot.1.try_make(|| {
+                crate::scan::profile::Event::store_hits.add(1);
+                Ok::<_, std::convert::Infallible>(Some(value))
+            });
             slot
         };
         // A plan priced without these inputs must survive eviction and
@@ -404,14 +406,12 @@ impl<W> Scope<W> {
         if self.names.source(addr.span.object) == addr.source
             && let Some(bytes) = self.lent.iter().find_map(|r| r.lend(addr.span))
         {
-            return Some(Bytes(bytes, 0.));
+            return Some(Bytes::new(bytes, 0.));
         }
         if let Some(lend) = &self.resident
             && self.names.source(addr.span.object) == addr.source
         {
-            return lend(addr.span)
-                .filter(|b| b.len() == addr.span.len as usize)
-                .map(|b| Bytes(b, 0.));
+            return lend(addr.span).filter(|b| b.0.len() == addr.span.len as usize);
         }
         self.above.as_ref()?.lend(addr)
     }
@@ -452,7 +452,7 @@ impl<W> Scope<W> {
         suffix.span.len -= head.span.len;
         let tail = self.lend(&suffix)?;
         Some(read(&head)?.map(|head| {
-            Bytes(
+            Bytes::new(
                 [head.0.as_slice(), tail.0.as_slice()].concat().into(),
                 head.1,
             )
@@ -616,7 +616,7 @@ mod tests {
         let (args, _) = first.keyed(vec![first.bind(span)]);
         args[0]
             .1
-            .land(Ok(Bytes(vec![1].into(), 0.)), |_| unreachable!());
+            .land(Ok(Bytes::new(vec![1].into(), 0.)), |_| unreachable!());
         drop(args);
         drop(first);
         let next = Scope::below(&file);

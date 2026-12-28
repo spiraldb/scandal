@@ -29,14 +29,17 @@ use arrow_array::types::Int32Type;
 use arrow_array::{Array, Int32Array, ListArray, RecordBatch};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
+use parquet::basic::Compression;
 use parquet::file::metadata::{KeyValue, ParquetMetaDataReader};
+use parquet::file::properties::WriterVersion;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::Span;
 use scandal_next::scan::{Stats, Wanted};
 use scandal_next_parquet::{open, open_projected};
 use vortex_error::VortexResult;
-use vortex_expr::{Expression, col, lit, lt};
+use vortex_expr::{Expression, col, get_item, lit, lt};
+use vortex_functions::expr::is_null;
 use vortex_session::VortexSession;
 
 use common::{Rng, concat, expected, scan};
@@ -242,7 +245,7 @@ fn split_points_against_arrow() {
         writer.write(&batch).unwrap();
         let bytes = Bytes::from(writer.into_inner().unwrap());
         oracle::projections(
-            scandal_next_parquet::open_apart,
+            scandal_next_parquet::open,
             &bytes,
             &batch,
             &session,
@@ -251,4 +254,54 @@ fn split_points_against_arrow() {
             false,
         );
     }
+}
+
+#[test]
+fn nested_null_test_never_opens_the_v2_value_suffix() {
+    let session = scandal::session::new_scan_session();
+    let batch = random::table(&mut Rng(55), 200).project(&[0, 1]).unwrap();
+    let props = WriterProperties::builder()
+        .set_writer_version(WriterVersion::PARQUET_2_0)
+        .set_compression(Compression::SNAPPY)
+        .set_dictionary_enabled(false)
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let file = Bytes::from(writer.into_inner().unwrap());
+    let meta = ParquetMetaDataReader::new()
+        .parse_and_finish(&file)
+        .unwrap();
+    let (start, len) = meta.row_group(0).column(2).byte_range();
+    let raw = file.slice(start as usize..(start + len) as usize);
+    let page = scandal_parquet::pages::decompress::FastPageDecompressor::v2_levels(&raw)
+        .unwrap()
+        .unwrap();
+    // Keep both level streams intact but make the encoded values unreadable.
+    let at = page.buffer().as_ptr() as usize - file.as_ptr() as usize + page.buffer().len();
+    let mut bytes = file.to_vec();
+    bytes[at..(start + len) as usize].fill(0xff);
+    let damaged = Bytes::from(bytes);
+    let filter = is_null(get_item("y", col("s")));
+    let want = expected(&batch, Some(&filter), &[0], &session);
+    let (out, _) = scan(&mut Rng(2), open, &damaged, Some(&filter), &[0], &session).unwrap();
+    assert_eq!(concat(out, &want, &session).as_ref(), want.as_ref());
+    assert!(scan(&mut Rng(2), open, &damaged, None, &[1], &session).is_err());
+}
+
+#[path = "common/nested_stats.rs"]
+mod nested_stats;
+
+#[test]
+fn footer_includes_null_structs_in_leaf_statistics() {
+    let session = scandal::session::new_scan_session();
+    let batch = nested_stats::batch(true);
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    nested_stats::check(
+        open,
+        writer.into_inner().unwrap().into(),
+        &session,
+        true,
+        true,
+    );
 }

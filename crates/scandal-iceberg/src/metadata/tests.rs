@@ -322,6 +322,7 @@ fn identity_partition_lowerer_handles_temporal_and_primitive_types() -> VortexRe
         snapshot_id: 1,
         partition_spec_id: 0,
         partition: BTreeMap::new(),
+        transforms: Default::default(),
         identity_partitions,
         lower_bounds: BTreeMap::new(),
         upper_bounds: BTreeMap::new(),
@@ -385,5 +386,93 @@ fn multiple_source_partition_transforms_do_not_supply_identity_values()
             .identity_fields(4, &BTreeMap::new())
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn v2_sequence_inheritance_and_deletes() -> Result<(), Box<dyn std::error::Error>> {
+    let table = json!({
+        "format-version":2,"table-uuid":"test","schemas":[{"schema-id":1,"fields":[]}],
+        "current-schema-id":1,"current-snapshot-id":10,
+        "snapshots":[{"snapshot-id":10,"manifest-list":"list","schema-id":1,"sequence-number":3}]
+    });
+    let table = TableMetadata::parse(&serde_json::to_vec(&table)?)?;
+    let mut schema: Value = serde_json::from_str(MANIFEST)?;
+    let fields = schema["fields"]
+        .as_array_mut()
+        .ok_or("missing fixture fields")?;
+    fields[1]["type"]["fields"]
+        .as_array_mut()
+        .ok_or("missing fixture fields")?
+        .retain(|f| {
+            !matches!(
+                f["name"].as_str(),
+                Some(
+                    "first_row_id"
+                        | "referenced_data_file"
+                        | "content_offset"
+                        | "content_size_in_bytes"
+                )
+            )
+        });
+    for name in ["sequence_number", "file_sequence_number", "snapshot_id"] {
+        fields.push(json!({"name":name,"type":["null","long"]}));
+    }
+    let mut list: Value = serde_json::from_str(LIST)?;
+    list["fields"]
+        .as_array_mut()
+        .ok_or("missing fixture fields")?
+        .pop();
+    let file = |content, path, seq: Option<i64>| {
+        json!({
+            "status":if seq.is_some(){0}else{1},"snapshot_id":seq,"sequence_number":seq,"file_sequence_number":seq,
+            "data_file":{"content":content,"file_format":"PARQUET","file_path":path,
+            "record_count":4,"file_size_in_bytes":100,"lower_bounds":null}
+        })
+    };
+    for content in [1, 2] {
+        let data = avro(
+            &schema.to_string(),
+            vec![file(0, "prior", Some(1)), file(0, "new", None)],
+        )?;
+        let deletes = avro(&schema.to_string(), vec![file(content, "delete", None)])?;
+        let bytes = avro(
+            &list.to_string(),
+            vec![
+                json!({"manifest_path":"d","manifest_length":data.len(),"partition_spec_id":0,
+                "content":0,"sequence_number":3,"added_snapshot_id":10}),
+                json!({"manifest_path":"p","manifest_length":deletes.len(),"partition_spec_id":0,
+                "content":1,"sequence_number":2,"added_snapshot_id":9}),
+            ],
+        )?;
+        let mut selected = table.select(SnapshotSelector::Current)?;
+        let manifests = selected.manifests(&bytes)?;
+        let result = ResolvedSnapshot::resolve_with_positions(
+            selected,
+            vec![manifests[0].decode(&data)?, manifests[1].decode(&deletes)?],
+        );
+        if content == 2 {
+            assert!(
+                result
+                    .err()
+                    .ok_or("accepted equality deletes")?
+                    .to_string()
+                    .contains("equality deletes")
+            );
+            continue;
+        }
+        let (snapshot, positions) = result?;
+        assert_eq!(positions[0].targets, vec![0]);
+        let f = &snapshot.files[1];
+        assert_eq!(
+            (
+                f.sequence_number,
+                f.file_sequence_number,
+                f.snapshot_id,
+                f.first_row_id
+            ),
+            (3, 3, 10, None)
+        );
+    }
     Ok(())
 }

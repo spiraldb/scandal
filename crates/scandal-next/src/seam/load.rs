@@ -2,9 +2,11 @@
 //! A host steps it, asks for each read when it can start one, and hands over what lands. Nothing
 //! here waits or runs on its own.
 
-use crate::scan::{Memory, Read, paid};
-use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use super::Bytes;
+use crate::scan::{Memory, Read};
+use futures::{StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
+use scandal_next_core::seam::Buffer;
 use scandal_next_core::work::Charge;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -50,7 +52,7 @@ pub struct Load<T> {
 struct Requests {
     wanted: Vec<Span>,
     flying: Vec<Span>,
-    completed: Vec<(Span, VortexResult<ByteBuffer>)>,
+    completed: Vec<(Span, VortexResult<Bytes>)>,
 }
 
 type Timing = (Arc<scandal_next_core::Link>, fn() -> u64, u64);
@@ -74,7 +76,7 @@ impl Bind {
         io.flying.retain(|s| *s != span);
         match result {
             Some(Ok(bytes)) => {
-                let bytes = paid(bytes, self.credit);
+                let bytes = Bytes::charged(bytes, self.credit);
                 io.completed.push((span, Ok(bytes)));
             }
             Some(Err(error)) => io.completed.push((span, Err(error))),
@@ -85,14 +87,14 @@ impl Bind {
 
 /// What has landed, without overlaps.
 #[derive(Default)]
-struct Landed(Vec<(Span, ByteBuffer)>);
+struct Landed(Vec<(Span, Bytes)>);
 
 fn end(span: &Span) -> u64 {
     span.offset + u64::from(span.len)
 }
 
 impl Landed {
-    fn get(&self, span: Span) -> Option<ByteBuffer> {
+    fn get(&self, span: Span) -> Option<Bytes> {
         let mut parts = vec![];
         let mut at = span.offset;
         while at < end(&span) {
@@ -101,20 +103,10 @@ impl Landed {
                 .iter()
                 .find(|(s, _)| s.object == span.object && (s.offset..end(s)).contains(&at))?;
             let stop = end(piece).min(end(&span));
-            parts.push(
-                bytes.slice_unaligned((at - piece.offset) as usize..(stop - piece.offset) as usize),
-            );
+            parts.push(bytes.slice((at - piece.offset) as usize..(stop - piece.offset) as usize));
             at = stop;
         }
-        if parts.len() == 1 {
-            return parts.pop();
-        }
-        Some(ByteBuffer::from(
-            parts
-                .iter()
-                .flat_map(|part| part.iter().copied())
-                .collect::<Vec<_>>(),
-        ))
+        Some(Bytes::concat(&parts))
     }
 }
 
@@ -238,7 +230,7 @@ impl<T: Send + Sync + 'static> Load<T> {
         self.io
             .lock()
             .completed
-            .push((span, Ok(paid(bytes, credit))));
+            .push((span, Ok(Bytes::charged(bytes, credit))));
     }
 
     /// Parses what has landed. Without a value there is a read to ask for or one to wait for.
@@ -258,7 +250,7 @@ impl<T: Send + Sync + 'static> Load<T> {
         }
         let read = |address: &crate::execution::evaluation::Address| {
             let span = address.span;
-            let bytes = self.landed.get(span)?;
+            let mut bytes = self.landed.get(span)?;
             let trips = self
                 .landed
                 .0
@@ -271,7 +263,8 @@ impl<T: Send + Sync + 'static> Load<T> {
                         / s.len as f64
                 })
                 .sum();
-            Some(Ok(super::Bytes(bytes, trips)))
+            bytes.1 = trips;
+            Some(Ok(bytes))
         };
         let seen = Arrived::new(&read, &self.ctx, &self.scope);
         let root = catch_unwind(AssertUnwindSafe(|| seen.value(&self.root)))
@@ -356,9 +349,12 @@ impl<T: Send + Sync + 'static> Load<T> {
         mut read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
         mut wait: impl FnMut() -> VortexResult<()>,
     ) -> VortexResult<Arc<T>> {
-        self.drive(async |load| {
+        loop {
+            if let Some(value) = self.step()? {
+                return Ok(value);
+            }
             let mut progress = false;
-            while let Some(request) = load.next_read() {
+            while let Some(request) = self.next_read() {
                 progress = true;
                 let result = read(request.span());
                 let failed = result.is_err();
@@ -367,10 +363,10 @@ impl<T: Send + Sync + 'static> Load<T> {
                     break;
                 }
             }
-            if progress { Ok(()) } else { wait() }
-        })
-        .now_or_never()
-        .expect("synchronous load")
+            if !progress {
+                wait()?
+            }
+        }
     }
 
     pub async fn run_async<R, W>(
@@ -383,28 +379,17 @@ impl<T: Send + Sync + 'static> Load<T> {
         W: Future<Output = ()>,
     {
         let mut reads = FuturesUnordered::new();
-        self.drive(async |load| {
-            while let Some(request) = load.next_read() {
+        loop {
+            if let Some(value) = self.step()? {
+                return Ok(value);
+            }
+            while let Some(request) = self.next_read() {
                 let future = read(request.span());
                 reads.push(async move { request.complete(0, future.await) });
             }
             if reads.next().await.is_none() {
                 wait().await;
             }
-            Ok(())
-        })
-        .await
-    }
-
-    async fn drive(
-        &mut self,
-        mut advance: impl AsyncFnMut(&mut Self) -> VortexResult<()>,
-    ) -> VortexResult<Arc<T>> {
-        loop {
-            if let Some(value) = self.step()? {
-                return Ok(value);
-            }
-            advance(self).await?;
         }
     }
 

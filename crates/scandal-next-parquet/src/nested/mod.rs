@@ -3,6 +3,7 @@
 
 mod list;
 mod pages;
+mod streams;
 mod values;
 
 use std::ops::Range;
@@ -40,21 +41,19 @@ fn descend(batch: &RecordBatch, depth: usize) -> &ArrowArray {
     array
 }
 
-/// With `apart`, lists of plain values are their offsets and their elements.
+/// Expose offsets and independent element fields whenever their levels are supported.
 pub(super) fn plan(
     footer: &Arc<Footer>,
     group: usize,
     field: FieldRef,
     dtype: DType,
     leaves: &[usize],
-    apart: bool,
 ) -> VortexResult<Plan> {
     let rows = u64::try_from(footer.metadata.row_group(group).num_rows())?;
     let root = Nested {
         footer,
         group,
         rows,
-        apart,
     };
     Ok(root.lower(field, dtype, leaves, &[], false)?.0)
 }
@@ -63,14 +62,13 @@ struct Nested<'a> {
     footer: &'a Arc<Footer>,
     group: usize,
     rows: u64,
-    apart: bool,
 }
 
 /// The exact same cell must be held above the struct and used by both
 /// the projected value and every nullable ancestor on this path.
 enum Anchor {
     Batch(Cell<RecordBatch>),
-    Levels(Cell<list::Column>),
+    Levels(Cell<streams::Column>),
 }
 
 impl Anchor {
@@ -81,9 +79,7 @@ impl Anchor {
                 let array = descend(&batch, depth);
                 Ok(BoolArray::from_iter((0..array.len()).map(|i| array.is_valid(i))).into_array())
             }),
-            Self::Levels(cell) => Plan::array(rows, dtype, cell.clone(), move |path| {
-                Ok(path.parents[depth].clone())
-            }),
+            Self::Levels(cell) => streams::Column::flags(cell.clone(), depth, rows),
         }
     }
 
@@ -186,7 +182,7 @@ impl Nested<'_> {
             chunks,
             apart: false,
         };
-        pack.apart = self.apart && pack.splittable();
+        pack.apart = pack.splittable();
         let pack = Arc::new(pack);
         let whole = Window {
             pack: Arc::clone(&pack),

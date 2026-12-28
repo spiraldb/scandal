@@ -29,8 +29,6 @@ pub struct File {
     footer: Arc<Footer>,
     dtype: DType,
     projection: Option<Projection>,
-    /// Whether lists of plain values are planned as their offsets and their elements.
-    apart: bool,
     /// Row groups that have rows.
     groups: Arc<[usize]>,
     zones: Vec<OnceLock<Cell<ZoneTable>>>,
@@ -90,11 +88,7 @@ fn root_field(path: &FieldPath) -> Option<FieldOrdinal> {
 }
 
 impl File {
-    pub(crate) fn new(
-        footer: Arc<Footer>,
-        selected: Option<&[usize]>,
-        apart: bool,
-    ) -> VortexResult<Arc<Self>> {
+    pub(crate) fn new(footer: Arc<Footer>, selected: Option<&[usize]>) -> VortexResult<Arc<Self>> {
         let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
         let count = footer.index.as_ref().map_or_else(
             || footer.metadata.num_row_groups(),
@@ -126,7 +120,6 @@ impl File {
             row_ends,
             dtype,
             projection,
-            apart,
         }))
     }
 
@@ -145,7 +138,56 @@ impl File {
         let children = move |group| groups.group(group);
         let plan = Plan::groups(self.dtype.clone(), Arc::clone(&self.row_ends), children)?;
         Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
-            self.zones(root_field(path)?)
+            if self.groups.is_empty() {
+                return None;
+            }
+            if let [field] = path {
+                return self.zones(*field);
+            }
+            // Each non-repeated leaf has exactly one definition per root
+            // row. Missing ancestors count as nulls and supply no extrema.
+            let (top, rest) = path.split_first()?;
+            let schema = self
+                .projection
+                .as_ref()
+                .map_or_else(|| self.footer.schema.arrow_schema(), |p| &p.schema);
+            let mut field = schema.fields().get(top.0)?;
+            let mut dtype = self.dtype.as_struct_fields().field_by_index(top.0)?;
+            let mut offset = 0;
+            for part in rest {
+                let arrow_schema::DataType::Struct(fields) = field.data_type() else {
+                    return None;
+                };
+                offset += fields
+                    .iter()
+                    .take(part.0)
+                    .map(|f| scandal_parquet::shredded_pack::count_arrow_leaves(f.data_type()))
+                    .sum::<usize>();
+                field = fields.get(part.0)?;
+                let child = dtype.as_struct_fields_opt()?.field_by_index(part.0)?;
+                dtype = if dtype.is_nullable() {
+                    child.as_nullable()
+                } else {
+                    child
+                };
+            }
+            if field.data_type().is_nested() {
+                return None;
+            }
+            let leaf = match &self.projection {
+                Some(p) => *p.leaves.get(top.0)?.get(offset)?,
+                None => self.footer.schema.leaf_range(*top)?.nth(offset)?,
+            };
+            let column = stats::Column::at(&self.footer, field, dtype, leaf).ok()?;
+            Some(Cell::ready(
+                stats::group_table(
+                    &self.footer,
+                    column,
+                    Arc::clone(&self.row_ends),
+                    &self.groups,
+                )
+                .ok()?,
+            ))
         }))))
     }
 
@@ -296,7 +338,6 @@ impl File {
                     Arc::clone(&p.schema.fields()[field]),
                     dtype,
                     &p.leaves[field],
-                    self.apart,
                 ),
                 None => nested::plan(
                     &self.footer,
@@ -304,7 +345,6 @@ impl File {
                     Arc::clone(arrow),
                     dtype,
                     &leaves.collect::<Vec<_>>(),
-                    self.apart,
                 ),
             }
             .map(Arc::new);

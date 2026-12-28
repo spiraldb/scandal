@@ -91,6 +91,7 @@ impl Work {
 
 #[derive(Default)]
 struct Totals {
+    elapsed_ns: u64,
     reads: Work,
     weight: f64,
     /// Time with a read under way: the closed intervals, and the last one with the end of that before it.
@@ -112,8 +113,8 @@ pub struct Link {
         reason = "Use the same lock and poison recovery as the Loom model."
     )]
     totals: Mutex<Totals>,
-    // Setup, mean size, busy throughput, mean duration and fitted speed.
-    told: [AtomicU64; 5],
+    // Setup, mean size, busy throughput, mean duration, fitted speed and aggregate delivery.
+    told: [AtomicU64; 6],
     out: AtomicU64,
 }
 
@@ -143,11 +144,24 @@ impl Link {
         self.out.fetch_sub(1, Release);
     }
 
+    /// Sum of flight durations. Unlike the throughput estimate this retains
+    /// past waves and counts simultaneous transfers separately.
+    pub fn elapsed_ns(&self) -> u64 {
+        self.totals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed_ns
+    }
+
     pub fn land(&self, bytes: u64, started: u64, landed: u64) {
-        if bytes == 0 || landed <= started {
+        if landed <= started {
             return;
         }
         let mut t = self.totals.lock().unwrap_or_else(|e| e.into_inner());
+        t.elapsed_ns = t.elapsed_ns.saturating_add(landed - started);
+        if bytes == 0 {
+            return;
+        }
         if started >= t.wave {
             // Stop ageing when the weight reaches the precision of a unit observation.
             t.weight = (if t.reads.n == 0. { 0.5 } else { t.weight / 2. }).max(f64::EPSILON);
@@ -171,11 +185,20 @@ impl Link {
         t.to = t.to.max(landed);
         let (begun, rate) = t.reads.link(self.prior, t.weight);
         let drain = t.reads.size * t.reads.n / t.busy;
-        for (told, now) in
-            self.told
-                .iter()
-                .zip([begun, t.reads.size, drain, t.reads.ns, rate.max(drain)])
-        {
+        // Overlapping transfers expose setup once. Subtract at most
+        // one fitted wait from busy time. Never count a transfer as
+        // faster than all completed samples running in parallel.
+        let shared = begun.min(self.prior.latency_ns as f64);
+        let transfer = (t.busy - shared).max(t.reads.size / rate.max(drain));
+        let delivery = t.reads.size * t.reads.n / transfer;
+        for (told, now) in self.told.iter().zip([
+            begun,
+            t.reads.size,
+            drain,
+            t.reads.ns,
+            rate.max(drain),
+            delivery,
+        ]) {
             told.store(now.to_bits(), Relaxed);
         }
     }
@@ -193,6 +216,14 @@ impl Link {
     /// Use the same fitted latency and throughput as evidence pricing.
     pub fn scatter_gap(&self, depth: usize) -> u64 {
         self.estimate().round_trip_bytes() / depth.max(1) as u64
+    }
+
+    /// Transfer capacity observed across streams. Only landings can
+    /// increase it. Individual reads still pay the fitted wire price.
+    pub fn capacity(&self) -> Estimate {
+        let mut link = self.estimate();
+        link.bytes_per_s = link.bytes_per_s.max((self.told(5) * 1e9).round() as u64);
+        link
     }
 
     /// Mean bytes in the same sample as the issue-to-landing time.
@@ -301,6 +332,24 @@ mod tests {
     }
 
     #[test]
+    fn delivery_grows_only_after_concurrent_transfers_land() {
+        let link = Link::new(STORE);
+        let initial = STORE.round_trip_bytes();
+        for _ in 0..8 {
+            link.issue();
+        }
+        assert_eq!(link.capacity().round_trip_bytes(), initial);
+        let serial = Link::new(STORE);
+        for n in 1..=8 {
+            serial.land(1_000_000, 0, STORE.latency_ns + n * 1_000_000);
+            assert_eq!(serial.capacity().bytes_per_s, STORE.bytes_per_s);
+            link.land(1_000_000, 0, STORE.latency_ns + 1_000_000);
+            link.settle();
+            assert!(link.capacity().round_trip_bytes().abs_diff(initial * n) < n + 1);
+        }
+    }
+
+    #[test]
     fn continuously_refilled_streams_do_not_divide_the_rate() {
         for streams in [2, 8, 32] {
             let link = Link::default();
@@ -329,6 +378,7 @@ mod tests {
         for (start, end) in [(0, 10), (0, 10), (5, 20), (100, 110), (15, 120), (102, 130)] {
             link.land(1000, start, end);
         }
+        assert_eq!(link.elapsed_ns(), 10 + 10 + 15 + 10 + 105 + 28);
         // Busy from 0 to 130. The sums halved at 5, which began a wave, and at 100.
         let t = link.totals.lock().unwrap();
         assert_eq!((t.from, t.to, t.before), (20, 130, 20));

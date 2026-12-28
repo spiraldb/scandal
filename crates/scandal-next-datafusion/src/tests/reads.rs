@@ -288,6 +288,9 @@ fn the_last_partition_to_leave_cancels_the_reads() {
             (gate.live.load(SeqCst), gate.asked.load(SeqCst)),
             (0, asked)
         );
+        let stats = plan.downcast_ref::<NextExec>().unwrap().stats().unwrap();
+        assert!(stats.reads >= asked as u64 && stats.bytes_read > 0);
+        assert_eq!((stats.bytes_in_flight, stats.rows_delivered), (0, 0));
     });
 }
 
@@ -369,9 +372,12 @@ async fn discovery_reads_the_suffix_or_validates_a_shared_footer() {
 async fn a_second_object_needs_no_head_until_the_scan_visits_it() {
     let (gate, ctx, _) = gated(1, 1).await;
     gate.free();
-    let table = NextTable::open_in(
+    let table = NextTable::open_in_with_store(
         &ctx.state(),
         ["gate://disk/t.parquet", "gate://disk/later.parquet"],
+        // Exercise a new GET after deletion. The pinned snapshot can
+        // otherwise be served entirely from resident values.
+        Store::new(0),
     )
     .await
     .unwrap();

@@ -395,6 +395,11 @@ impl BoundFiles {
         ))
     }
 
+    pub(super) fn revision(&self) -> Option<Vec<u8>> {
+        let snapshot = self.snapshot.as_ref()?;
+        snapshot.reader.revision(snapshot.query.connection)
+    }
+
     pub(super) fn snapshot(&self) -> Option<&dyn LazyNode> {
         self.snapshot.as_ref().map(|file| file.metadata.as_ref())
     }

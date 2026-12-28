@@ -1,6 +1,8 @@
 //! A pinned Iceberg snapshot as a directory of unopened Parquet files.
 mod deletes;
 mod file;
+pub mod open;
+mod transforms;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -22,6 +24,24 @@ pub fn plan(
     object: impl Fn(&str) -> VortexResult<u32>,
     session: &VortexSession,
 ) -> VortexResult<Arc<Plan>> {
+    plan_at(
+        selected,
+        manifests,
+        object,
+        |p| Ok(p.to_owned()),
+        session,
+        Default::default(),
+    )
+}
+
+fn plan_at(
+    selected: SelectedSnapshot,
+    manifests: Vec<DecodedManifest>,
+    object: impl Fn(&str) -> VortexResult<u32>,
+    resolve: impl Fn(&str) -> VortexResult<String>,
+    session: &VortexSession,
+    link: scandal_next::scan::LinkEstimate,
+) -> VortexResult<Arc<Plan>> {
     let (snapshot, positions) = ResolvedSnapshot::resolve_with_positions(selected, manifests)?;
     // The files of the snapshot, by the numbers their spans use: a device reads them by name. A
     // file of an Iceberg table is written once, so its path is its revision too.
@@ -29,7 +49,7 @@ pub fn plan(
     let object = |path: &str| -> VortexResult<u32> {
         let number = object(path)?;
         let named = Object {
-            name: path.as_bytes().to_vec(),
+            name: resolve(path)?.into_bytes(),
             revision: b"iceberg-immutable".to_vec(),
         };
         let same = *listed
@@ -97,6 +117,12 @@ pub fn plan(
     // Each footer must agree with its manifest before it can supply rows.
     let rows = snapshot.files.iter().map(|file| file.row_count).sum();
     let files = Arc::new(files);
+    let mut transformed = std::collections::BTreeSet::new();
+    for data in &snapshot.files {
+        for (id, t, _) in data.transforms.iter() {
+            transformed.insert((*id, t.clone()));
+        }
+    }
     let metrics = Cell::ready((
         snapshot.files,
         snapshot.snapshot.schema,
@@ -111,7 +137,8 @@ pub fn plan(
         let (object, size, rows, evolution, deletes) = files[i].clone();
         let mapping = mapping.clone();
         let bind_session = plan_session.clone();
-        let footer = scandal_next_parquet::open_with(object, size, &footer_session, move |file| {
+        let tail = Span::first(object, size, count, link);
+        let footer = scandal_next_parquet::open_tail_with(tail, &footer_session, move |file| {
             vortex_ensure!(
                 file.row_ends().last().copied().unwrap_or(0) == rows,
                 "manifest and footer disagree on row count"
@@ -130,6 +157,32 @@ pub fn plan(
         directory = directory.holding(&cell);
     }
     let mut directory = directory.with_objects(listed.into_inner())?;
+    for (id, transform) in transformed {
+        let Some(i) = table.fields().iter().position(|f| f.field_id == Some(id)) else {
+            continue;
+        };
+        let session = session.clone();
+        let zones = Cell::zones(metrics.clone(), move |(data, schema, table, _)| {
+            let kind = schema.fields[i].field_type.as_str().unwrap_or_default();
+            let values = data.iter().map(|d| {
+                let (_, t, name) = d
+                    .transforms
+                    .iter()
+                    .find(|(source, t, _)| *source == id && *t == transform)?;
+                Some((t.as_str(), d.partition.get(name)?))
+            });
+            transforms::files(
+                kind,
+                &table.fields()[i].dtype,
+                Directory::row_ends(count),
+                values,
+                &mut ExecutionCtx::new(session.clone()),
+            )
+        });
+        directory = directory.with_evidence(Evidence::Zones(Arc::new(move |path| {
+            (path == [FieldOrdinal(i)]).then(|| zones.clone())
+        })));
+    }
     if available.contains(&true) {
         let ends = Directory::row_ends(count);
         let zones = available

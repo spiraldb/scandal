@@ -292,7 +292,7 @@ fn only_a_pinned_value_crosses_binds_and_leaves_its_read_credit_behind() -> Vort
         (None, 0, 5),
     ] {
         let root = Cell::read(part(0, 0, 10), |b| {
-            Ok(Step::Ready(ByteBuffer::copy_from(&b[2..3]), 10))
+            Ok(Step::Ready(b.slice_unaligned(2..3), 10))
         })
         .keyed::<Trailer>(0, 10, part_id);
         let objects = [Object {

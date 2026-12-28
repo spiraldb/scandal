@@ -443,10 +443,10 @@ impl ClientContextPtr {
 /// concrete, uncompressed, on-disk handle opened with `FILE_FLAGS_PARALLEL_ACCESS`, whose
 /// positional `Read(buffer, nr_bytes, location)` (`pread` / `OVERLAPPED`) and `GetFileSize()` are
 /// stateless and safe to invoke concurrently across threads.
-struct SharedLocalFsFile(FsFile);
+pub(crate) struct SharedLocalFsFile(FsFile);
 
 /// The cache, footer recipe and reads all use this same observation.
-/// No descriptor is kept for an idle local file.
+/// The version survives eviction of a scan handle.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Snapshot(FooterVersion, Option<(i64, i64)>);
 
@@ -557,6 +557,25 @@ pub(crate) enum SnapshotReader {
 }
 
 impl SnapshotReader {
+    pub(crate) fn revision(&self, connection: u64) -> Option<Vec<u8>> {
+        match self {
+            Self::Pinned(reader) => {
+                let id = reader.file.local_stats().ok()??;
+                cacheable_local_version(id)?;
+                Some(
+                    format!(
+                        "pinned:{connection}:{:?}",
+                        (id.dev, id.ino, id.len, id.mtime_us)
+                    )
+                    .into_bytes(),
+                )
+            }
+            Self::Version(_, _, revision, len) => Some(
+                Snapshot(FooterVersion::Remote(revision.clone(), *len), None).revision(connection),
+            ),
+        }
+    }
+
     /// # Safety
     /// The execution's client context must outlive the returned reader.
     pub(crate) unsafe fn for_execution(
@@ -633,7 +652,11 @@ impl FsFile {
 }
 
 impl SharedLocalFsFile {
-    fn try_from_fs_file(file: FsFile) -> Result<Self, FsFile> {
+    pub(crate) fn file(&self) -> &FsFile {
+        &self.0
+    }
+
+    pub(crate) fn try_from_fs_file(file: FsFile) -> Result<Self, FsFile> {
         if file.is_local_parallel_safe() {
             Ok(Self(file))
         } else {

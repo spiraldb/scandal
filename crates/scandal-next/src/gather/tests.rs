@@ -1,5 +1,7 @@
 use super::*;
-use crate::plan::{Cell, Children, ColumnPlan, Directory, Object, Step};
+use crate::plan::{
+    Bound, Cell, Children, Codec, ColumnPlan, Directory, Object, Opening, Run, Step,
+};
 use crate::seam::Load;
 use crate::values::Store;
 use scandal_next_core::Estimate;
@@ -103,6 +105,8 @@ fn overlapping_batches_reverse_landings_and_cancel() {
         assert_eq!(values(&got, &g), want);
     }
     assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
+    // Duplicate lanes and subscribers share the three decoded pages.
+    assert_eq!(g.stats().pages_decoded, 3);
     assert_eq!(g.io.memory.drawn(), 0);
 }
 
@@ -1010,16 +1014,21 @@ fn later_short_read_does_not_hide_a_wider_cached_range() {
         let mut credit = g.io.memory.empty();
         assert!(credit.extend(data.len()));
         let bytes = g.io.paid(g.scope.bind(span), data.into(), credit);
-        g.keep(&bytes.0, usize::MAX, None);
+        g.retain(Held::Input(bytes.0), None);
     }
-    g.index_recent(&[]);
     let bytes = g.scope.resident.as_ref().unwrap()(Span {
         object: 0,
         offset: 2,
         len: 3,
     })
     .unwrap();
-    assert_eq!(bytes.as_slice(), &[2, 3, 4]);
+    let bank = g.io.memory.clone();
+    let crate::plan::Input::Bytes(shared) = bytes.input(true) else {
+        panic!()
+    };
+    drop(g);
+    assert_eq!(bank.drawn(), 0);
+    assert_eq!(shared.as_slice(), &[2, 3, 4]);
 }
 
 #[test]
@@ -1393,4 +1402,191 @@ fn scatter_keeps_alignment_padding_but_detaches_a_small_slice() {
     assert_eq!(whole.as_slice::<u8>().as_ptr(), buffer.as_ptr());
     let part = compact(buffer.slice(0..1), &mut ctx);
     assert_ne!(part.as_slice::<u8>().as_ptr(), buffer.as_ptr());
+}
+
+#[test]
+fn a_later_batch_can_take_other_lanes_from_a_decoded_block() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(1, Arc::from([0, 2])).unwrap();
+    g.announce(2, Arc::from([1; 16])).unwrap();
+    g.end();
+    for expected in [vec![0, 2], vec![1; 16]] {
+        while g.turn().unwrap()
+            || g.next_read(0).is_some_and(|read| {
+                land(read);
+                true
+            })
+        {}
+        let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
+            panic!()
+        };
+        assert_eq!(values(&batch, &g), expected);
+    }
+    assert_eq!(g.stats().pages_decoded, 1);
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
+    assert_eq!(g.io.memory.drawn(), 0);
+}
+
+#[test]
+fn a_decoded_column_yields_its_credit_and_can_be_remade() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(1, Arc::from([0, 2])).unwrap();
+    g.announce(2, Arc::from([1; 16])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    land(g.next_read(0).unwrap());
+    while g.turn().unwrap() {}
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(Some(_))));
+    let before = g.io.memory.drawn();
+    g.make_room(g.io.memory.capacity());
+    assert!(before >= g.io.memory.drawn() + 3 * size_of::<i64>());
+    while g.turn().unwrap() {}
+    land(g.next_read(1).unwrap());
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
+        panic!()
+    };
+    assert_eq!(values(&batch, &g), [1; 16]);
+    assert_eq!(g.stats().pages_decoded, 2);
+}
+
+fn first_wave(g: &Arc<Gather>) {
+    while g.turn().unwrap() {}
+    while let Some(read) = g.next_read(0) {
+        land(read);
+    }
+    while g.turn().unwrap() {}
+}
+
+#[test]
+fn open_stream_retires_the_last_decoded_user() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    g.announce(1, Arc::from([1; 16])).unwrap();
+    first_wave(&g);
+    assert_eq!(g.recent.lock().len(), 1);
+    drop(g.pop().unwrap());
+    g.cancel(1);
+    assert_eq!(g.recent.lock().len(), 0);
+}
+
+#[test]
+fn head_spends_cached_bytes_before_borrowing() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    g.announce(1, Arc::from([1; 16])).unwrap();
+    first_wave(&g);
+    let job = Ready::Batch(Arc::downgrade(&g.order.lock()[0]));
+    let charge = g.storage(g.io.memory.available() + 1, &job).unwrap();
+    assert_eq!(g.io.memory.debt(), 0);
+    drop(charge);
+}
+
+#[test]
+fn endpoints_do_not_request_the_middle() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    g.announce(1, Arc::from([0; 16])).unwrap();
+    first_wave(&g);
+    assert_eq!(g.packed.load(Relaxed), 2 * 8);
+}
+
+#[test]
+fn repeated_projection_decodes_one_field() {
+    let (source, _) = fixture(1 << 20);
+    let g = Gather::open(
+        source.plan.clone(),
+        vec![0, 0],
+        Config::new(scandal::session::new_scan_session()),
+    )
+    .unwrap();
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    first_wave(&g);
+    assert_eq!(g.stats().pages_decoded, 1);
+}
+
+struct RejectMiddle(AtomicUsize);
+
+impl Codec for RejectMiddle {
+    type Inputs = Span;
+    type Opened = ();
+
+    fn dtype(&self) -> DType {
+        DType::Primitive(PType::I64, NonNullable)
+    }
+
+    fn open(&self, _: u32, _: Bound<'_, Span>) -> VortexResult<Opening<Self>> {
+        Ok(Step::Ready((), 0))
+    }
+
+    fn decode(
+        &self,
+        run: Run<'_, ()>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<vortex_array::ArrayRef> {
+        self.0.fetch_add(1, Relaxed);
+        let piece = run.iter().next().unwrap();
+        vortex_ensure!(!piece.mask.value(1), "bad middle lane");
+        Ok(PrimitiveArray::from_iter([0i64, 2]).into_array())
+    }
+}
+
+#[test]
+fn a_speculative_lane_cannot_fail_the_head() {
+    let codec = Arc::new(RejectMiddle(AtomicUsize::default()));
+    let leaf = codec.leaf(
+        0,
+        Span {
+            object: 0,
+            offset: 0,
+            len: 3,
+        },
+    );
+    let g = one_column(
+        Arc::new(ColumnPlan::leaf(3, leaf)),
+        Config::new(scandal::session::new_scan_session()),
+    );
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    g.announce(1, Arc::from([1; 16])).unwrap();
+    first_wave(&g);
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
+        panic!()
+    };
+    assert_eq!(values(&batch, &g), [0, 2]);
+    assert_eq!(codec.0.load(Relaxed), 2);
+    g.cancel(1);
+}
+
+#[test]
+fn a_stream_hands_off_blocks_until_demand_moves() {
+    let (g, _) = fixture(1 << 20);
+    for id in 0..24 {
+        g.announce(id, Arc::from([0, 1, 2])).unwrap();
+        if id >= 7 {
+            first_wave(&g);
+            let Poll::Ready(Some(out)) = g.pop().unwrap() else {
+                panic!()
+            };
+            assert_eq!(out.id, id - 7);
+            assert_eq!(values(&out, &g), [0, 1, 2]);
+        }
+    }
+    assert_eq!(g.stats().pages_decoded, 1);
+    for id in 17..24 {
+        g.cancel(id);
+    }
+    assert!(g.recent.lock().is_empty());
+}
+
+#[test]
+fn variable_width_views_must_fit_before_speculation() {
+    let data = VarBinViewArray::from_iter_str(std::iter::repeat_n("long string value", 1024));
+    let mut config = Config::new(scandal::session::new_scan_session());
+    config.memory = 4096;
+    let g = one_column(ColumnPlan::resident(data.into_array()), config);
+    g.announce(0, Arc::from([0, 1023])).unwrap();
+    g.announce(1, (1..1023).collect::<Vec<_>>().into()).unwrap();
+    first_wave(&g);
+    assert!(g.packed.load(Relaxed) < 4096);
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(Some(_))));
 }

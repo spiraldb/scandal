@@ -71,7 +71,13 @@ impl<'a> Runs<'a> {
                 return Ok(());
             }
             if n > self.remaining.div_ceil(8) {
-                return Err("oversized packed run");
+                // Writers can pad the last literal run to a full encoder
+                // block. Only the page count is logical. Check the entire
+                // physical run before dropping unused groups of eight.
+                if n.checked_mul(self.width) != Some(self.bytes.len()) {
+                    return Err("oversized packed run");
+                }
+                self.bytes = &self.bytes[..self.remaining.div_ceil(8) * self.width];
             }
             self.packed = (n * 8).min(self.remaining);
         }
@@ -185,6 +191,18 @@ mod tests {
         assert_eq!(levels.ge(1) & 15, 12);
         levels.advance(4);
         assert!(levels.finish().is_ok());
+    }
+
+    #[test]
+    fn block_padding_is_only_allowed_at_the_end() {
+        let mut levels = Runs::new(&[7, 5, 0, 0], 1, 3, false);
+        levels.fill().unwrap();
+        assert_eq!(levels.ge(1) & 7, 5);
+        levels.advance(3);
+        levels.finish().unwrap();
+        for bad in [&[7, 5, 0][..], &[7, 5, 0, 0, 2, 1]] {
+            assert!(Runs::new(bad, 1, 3, false).fill().is_err());
+        }
     }
 
     #[test]

@@ -98,8 +98,7 @@ type Factory<T> = Box<dyn Fn(BindInput<'_>) -> VortexResult<T> + Send + Sync>;
 
 pub(crate) type NextOpen = dyn Fn(
         BindInput<'_>,
-        u32,
-        u64,
+        scandal_next::plan::Span,
         &dyn Fn(&str) -> VortexResult<u64>,
     ) -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>>
     + Send
@@ -161,8 +160,7 @@ impl TableScan {
         arguments: usize,
         open: impl Fn(
             BindInput<'_>,
-            u32,
-            u64,
+            scandal_next::plan::Span,
             &dyn Fn(&str) -> VortexResult<u64>,
         ) -> VortexResult<scandal_next::plan::Cell<Arc<scandal_next::plan::Plan>>>
         + Send
