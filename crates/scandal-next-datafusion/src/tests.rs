@@ -15,7 +15,7 @@ use scandal::kernel::RowSet;
 use scandal_datafusion::rules::AggregatePushdownRule;
 use scandal_datafusion::rules::aggregate::AggregateSource;
 use scandal_datafusion::{TranslatedFilter, translate_physical_expr};
-use scandal_next::plan::{Cell, Directory, Evidence, Plan};
+use scandal_next::plan::{Cell, Directory, Plan};
 
 use std::sync::Arc;
 
@@ -546,7 +546,9 @@ async fn decimal_sums_do_not_require_manifest_counts() {
             vec![Cell::ready(Arc::clone(&inner.plan))],
         );
         if bounded {
-            plan = plan.with_evidence(Evidence::RowBound(3));
+            plan = plan
+                .with_counts(vec![scandal_next::plan::Count::unknown(3)])
+                .unwrap();
         }
         inner.plan = Arc::new(plan);
         let builder = SessionStateBuilder::new()

@@ -283,6 +283,40 @@ async fn write(root: &Path, keys: &[i64], size: usize, modulus: i64) -> Result<M
     Err("missing manifest".into())
 }
 
+fn check_count(
+    root: &Path,
+    manifest: &Manifest,
+    bounds: (u64, u64),
+    expected: u64,
+    needed: &[String],
+) -> Result<()> {
+    let session = new_scan_session();
+    let (table, paths) = listing(root, manifest, &session)?;
+    let count = table.plan.count(&session);
+    assert_eq!((count.lower, count.upper), bounds);
+    let files = paths
+        .iter()
+        .map(|path| fs::read(root.join(path)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let (states, reads) = image::reduce(
+        table.plan,
+        &session,
+        &files,
+        |i| object(root, &paths[i]),
+        vec![AggRequest::row_count()],
+        None,
+    );
+    assert_eq!(states, vec![expected.into()]);
+    for (path, reads) in paths.iter().zip(reads) {
+        assert_eq!(
+            reads > 0,
+            needed.contains(path),
+            "{path} read {reads} times"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn random_tables() -> Result<()> {
     let mut state = 17_u64;
@@ -383,6 +417,30 @@ async fn random_tables() -> Result<()> {
             totals[3] += result.reads.values().sum::<usize>() as u64;
             totals[4] += result.bytes;
         }
+
+        // Drop selected cardinalities from the manifest. Only these fragments'
+        // deletion files should be touched, for both array and bitmap deletes.
+        let mut partial = manifest.clone();
+        let mut needed = vec![];
+        let mut known = 0;
+        let mut expected = 0;
+        for (i, (f, rows)) in Arc::make_mut(&mut partial.fragments)
+            .iter_mut()
+            .zip(keys.chunks(size))
+            .enumerate()
+        {
+            let live = rows.iter().filter(|&&key| key % modulus != 0).count() as u64;
+            expected += live;
+            if (case / 2) & (1 << i) == 0 {
+                known += live;
+            } else {
+                let file = f.deletion_file.as_mut().unwrap();
+                file.num_deleted_rows = None;
+                needed.push(relative_deletion_file_path(f.id, file));
+            }
+        }
+        let upper = known + (size * needed.len()) as u64;
+        check_count(&root, &partial, (known, upper), expected, &needed)?;
 
         // Model a fragment predating the nullable column, keeping the actual files on disk.
         Arc::make_mut(&mut manifest.fragments)[0].files.pop();
@@ -577,14 +635,17 @@ mod tablet;
 async fn fragment_deletes_reach_sibling_files_and_counts() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let keys = [1, 2, 3, 4, 5, 6];
-    let mut manifest = write(root, &keys, keys.len(), 2).await?;
-    let rows = keys.map(|id| tablet::Row {
-        id,
-        city: None,
-        price: 0.,
-        tags: vec![],
-    });
+    let keys = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let mut manifest = write(root, &keys, 6, 2).await?;
+    let rows = keys[..6]
+        .iter()
+        .map(|&id| tablet::Row {
+            id,
+            city: None,
+            price: 0.,
+            tags: vec![],
+        })
+        .collect::<Vec<_>>();
     let bytes = tablet::write(
         &[rows[..3].to_vec(), rows[3..].to_vec()],
         &[None, Some(vec![true, true, false])],
@@ -594,22 +655,27 @@ async fn fragment_deletes_reach_sibling_files_and_counts() -> Result<()> {
     file.fields = [manifest.schema.fields[0].id].into();
     file.column_indices = [0].into();
     fs::write(root.join("data").join(&file.path), bytes)?;
-    let snapshot = scandal_next_lance_table::open::Snapshot::new(
-        "test/_versions/1.manifest",
+    // Lance deletes even keys. Tablet deletes 4 and 5 in the first fragment.
+    // The other three survivors are known from the second fragment's manifest.
+    let first = &manifest.fragments[0];
+    let deletes = relative_deletion_file_path(first.id, first.deletion_file.as_ref().unwrap());
+    check_count(
+        root,
         &manifest,
-        formats()?,
+        (3, 6),
+        5,
+        &["data/keys.tablet".into(), deletes],
     )?;
-    assert_eq!(snapshot.rows, None);
-    // Lance deletes the even keys. Tablet deletes 4 and 5 in the second group.
     let [key, derived] = [manifest.schema.fields[0].id, manifest.schema.fields[2].id];
-    assert_eq!(scan(root, &manifest, &[], None)?.count, 2);
+    let expected = [1, 3, 7, 9, 11];
+    assert_eq!(scan(root, &manifest, &[], None)?.count, expected.len());
     assert_eq!(
         scan(root, &manifest, &[derived], None)?.columns[0],
-        [Some(3), Some(9)]
+        expected.map(|key| Some(3 * key))
     );
     assert_eq!(
         scan(root, &manifest, &[key], None)?.columns[0],
-        [Some(1), Some(3)]
+        expected.map(Some)
     );
     Ok(())
 }

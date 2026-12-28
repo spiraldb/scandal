@@ -6,12 +6,13 @@ use scandal::plan::SchemaEvolution;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
-use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
-use super::{AnyCell, Children, ColumnPlan, Plan, Shape};
+use super::{Children, ColumnPlan, Plan, Shape};
 
 #[derive(Default)]
-pub(super) struct FileFields {
+pub(super) struct FileMetadata {
+    pub(super) counts: Option<Arc<[super::Count]>>,
     iceberg: Option<Vec<IcebergField>>,
     columns: Option<Vec<Option<usize>>>,
 }
@@ -36,12 +37,12 @@ impl Plan {
 
     pub fn with_iceberg_ids(mut self, fields: Vec<IcebergField>) -> VortexResult<Self> {
         self.check_fields(fields.len())?;
-        self.file_fields.get_or_insert_default().iceberg = Some(fields);
+        self.file_metadata.get_or_insert_default().iceberg = Some(fields);
         Ok(self)
     }
 
     pub fn iceberg_ids(&self) -> Option<&[IcebergField]> {
-        self.file_fields.as_ref()?.iceberg.as_deref()
+        self.file_metadata.as_ref()?.iceberg.as_deref()
     }
 
     /// Nonordinal storage indexes for a fragment manifest. A structural field
@@ -52,72 +53,74 @@ impl Plan {
         for index in columns.iter().flatten() {
             vortex_ensure!(unique.insert(*index), "duplicate physical column {index}");
         }
-        self.file_fields.get_or_insert_default().columns = Some(columns);
+        self.file_metadata.get_or_insert_default().columns = Some(columns);
         Ok(self)
     }
 
-    /// Carry a file's visibility to every column of a vertical fragment.
-    /// Positions stay physical, including across group boundaries.
-    pub fn with_file_deletes(self: &Arc<Self>, file: &Self) -> VortexResult<Arc<Self>> {
-        vortex_ensure!(
-            file.rows() == self.rows(),
-            "fragment and file row counts differ"
-        );
-        let mut parts = Vec::new();
-        let mut held = self.held.clone();
-        file.collect_deletes(0, &mut parts, &mut held)?;
-        if parts.is_empty() {
-            return Ok(Arc::clone(self));
-        }
-        let child = match self.shape() {
-            Shape::Deletes { child, deleted } => {
-                parts.push((0, Arc::clone(deleted)));
-                child
-            }
-            _ => self,
-        };
-        let flags = ColumnPlan::any_flag(self.rows(), parts)?;
-        let mut group = Self::deletes(Arc::clone(child), Arc::new(flags))?;
-        group.held = held;
-        group.objects = Arc::clone(&self.objects);
-        Ok(Arc::new(group))
-    }
-
-    fn collect_deletes(
-        &self,
-        mut start: u64,
-        parts: &mut Vec<(u64, Arc<ColumnPlan>)>,
-        held: &mut Vec<Arc<dyn AnyCell>>,
-    ) -> VortexResult<()> {
-        held.extend_from_slice(&self.held);
-        if self.is_dense() {
-            return Ok(());
+    /// Visit the row tree in physical order, stopping at the first exclusion.
+    pub(crate) fn visit(
+        self: &Arc<Self>,
+        start: u64,
+        enter: &mut impl FnMut(u64, &Arc<Self>) -> VortexResult<bool>,
+    ) -> VortexResult<bool> {
+        if !enter(start, self)? {
+            return Ok(false);
         }
         match self.shape() {
-            Shape::Deletes { deleted, child } => {
-                parts.push((start, Arc::clone(deleted)));
-                child.collect_deletes(start, parts, held)?;
-            }
+            Shape::Struct { .. } => (),
+            Shape::Unopened(_) if self.is_dense() => (),
+            Shape::Deletes { child, .. } => return child.visit(start, enter),
             Shape::Concat { row_ends, .. } => {
-                for i in 0..row_ends.len() {
+                for (i, end) in row_ends.iter().enumerate() {
                     let child = self.get(i)?;
-                    child.collect_deletes(start, parts, held)?;
-                    start += child.rows();
+                    if !child.visit(start + end - child.rows(), enter)? {
+                        return Ok(false);
+                    }
                 }
             }
-            _ => {
-                return Err(vortex_err!(
-                    "cannot establish file visibility for a vertical fragment"
-                ));
-            }
+            _ => vortex_bail!("unsupported scan input: {self:?} below a file"),
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Apply file-local masks to the same positions in every sibling column.
+    pub fn with_file_deletes(self: &Arc<Self>, file: &Arc<Self>) -> VortexResult<Arc<Self>> {
+        vortex_ensure!(
+            file.rows == self.rows,
+            "fragment and file row counts differ"
+        );
+        if file.is_dense() {
+            return Ok(self.clone());
+        }
+        let mut group = self.clone();
+        let mut parts = Vec::new();
+        let mut held = Vec::new();
+        file.visit(0, &mut |start, node| {
+            held.extend_from_slice(&node.held);
+            if let Shape::Deletes { deleted, .. } = node.shape() {
+                if deleted.rows == self.rows {
+                    group = Arc::new(Self::deletes(group.clone(), deleted.clone())?);
+                } else {
+                    parts.push((start, deleted.clone()));
+                }
+            }
+            Ok(true)
+        })?;
+        if !parts.is_empty() {
+            let flags = ColumnPlan::any_flag(self.rows, parts)?;
+            group = Arc::new(Self::deletes(group, flags)?);
+        }
+        if let Some(node) = Arc::get_mut(&mut group) {
+            node.held = held;
+            node.objects = Arc::clone(&self.objects);
+        }
+        Ok(group)
     }
 
     /// Bind by storage index. The fragment applies file deletes to all columns
     /// with `with_file_deletes`, even if this column is never requested.
     pub fn physical_column(&self, column: usize, target: &DType) -> VortexResult<Arc<ColumnPlan>> {
-        let ordinal = match self.file_fields.as_ref().and_then(|f| f.columns.as_ref()) {
+        let ordinal = match self.file_metadata.as_ref().and_then(|f| f.columns.as_ref()) {
             Some(fields) => fields
                 .iter()
                 .position(|&index| index == Some(column))

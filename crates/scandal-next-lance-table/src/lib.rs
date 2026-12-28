@@ -19,7 +19,7 @@ use scandal::plan::FieldOrdinal;
 use scandal_lance_file::schema_dtype;
 use scandal_next::fields::Path;
 use scandal_next::format::{Format, Formats};
-use scandal_next::plan::{Cell, Children, ColumnPlan, Directory, Object, Plan, Span, Step};
+use scandal_next::plan::{Cell, Children, ColumnPlan, Count, Directory, Object, Plan, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -110,15 +110,31 @@ impl Table {
         );
         let dtype = schema_dtype(&manifest.schema)?;
         let ids: Arc<[_]> = manifest.schema.fields.iter().map(|f| f.id).collect();
+        // Legacy fragments without physical counts need reserved address slots.
+        // Every known fragment still contributes its own manifest facts.
+        let compact = fragments.iter().all(|f| f.physical_rows.unwrap_or(0) > 0);
+        let mut counts = Vec::with_capacity(fragments.len());
+        let mut ends = Vec::with_capacity(fragments.len());
+        let mut end = 0;
         for f in fragments.iter() {
-            if let Some(rows) = f.physical_rows {
-                vortex_ensure!(rows as u64 <= Directory::STRIDE, "too many fragment rows");
-                if rows > 0
-                    && let Some(deleted) = f.deletion_file.as_ref().and_then(|d| d.num_deleted_rows)
-                {
-                    vortex_ensure!(deleted <= rows, "invalid Lance deletion count");
-                }
+            let rows = f.physical_rows.filter(|&n| n > 0).map(|n| n as u64);
+            let limit = rows.unwrap_or(Directory::STRIDE);
+            vortex_ensure!(limit <= Directory::STRIDE, "too many fragment rows");
+            let mut count = rows.map_or_else(|| Count::unknown(limit), Count::new);
+            for file in &f.files {
+                count = count.file(data_format(&formats, &file.path)?);
             }
+            if let Some(file) = &f.deletion_file {
+                let deleted = file.num_deleted_rows.map(|n| n as u64);
+                vortex_ensure!(
+                    deleted.is_none_or(|n| n <= limit),
+                    "invalid Lance deletion count"
+                );
+                count = count.deleting(deleted.unwrap_or(0), deleted.unwrap_or(limit));
+            }
+            counts.push(count);
+            end += if compact { limit } else { Directory::STRIDE };
+            ends.push(end);
         }
         let fields = Arc::clone(&ids);
         let session = session.clone();
@@ -130,47 +146,32 @@ impl Table {
             let name = format!("{root}/{path}").into_bytes();
             Ok((Span::first(number, len, count, link), immutable(name)))
         });
-        let known: Option<Vec<u64>> = fragments
-            .iter()
-            .map(|f| f.physical_rows.filter(|&n| n > 0).map(|n| n as u64))
-            .collect();
-        let plan = if let Some(counts) = known {
-            let mut ends = Vec::with_capacity(counts.len());
-            let mut total = 0u64;
-            for rows in counts {
-                total = total
-                    .checked_add(rows)
-                    .ok_or_else(|| vortex_err!("Lance row count overflow"))?;
-                ends.push(total);
-            }
-            Plan::lazy(dtype.clone(), ends.into(), move |i| {
-                let plan = fragment(
+        let plan = Plan::lazy(dtype.clone(), ends.into(), move |i| {
+            let ids = Arc::clone(&fields);
+            if compact {
+                fragment(
                     &fragments[i],
                     None,
-                    Arc::clone(&fields),
+                    ids,
                     &dtype,
                     &object,
                     &session,
                     &formats,
-                )?;
-                Ok(Arc::new(plan))
-            })?
-        } else {
-            let ends = Directory::row_ends(fragments.len());
-            Plan::lazy(dtype.clone(), ends, move |i| {
+                )
+            } else {
                 unopened_fragment(
                     &fragments[i],
-                    Arc::clone(&fields),
+                    ids,
                     dtype.clone(),
                     Arc::clone(&object),
                     session.clone(),
                     formats.clone(),
                 )
-                .map(Arc::new)
-            })?
-        };
+            }
+            .map(Arc::new)
+        })?;
         Ok(Self {
-            plan: Arc::new(plan),
+            plan: Arc::new(plan.with_counts(counts)?),
             ids,
         })
     }

@@ -168,7 +168,7 @@ impl Plan {
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> Option<ArrayRef> {
-        self.scalar_state(requests, ctx)?
+        self.scalar_state(requests, ctx, None)?
             .flush_partials(group_by_field_names(0, requests.len()))
             .ok()
     }
@@ -177,11 +177,12 @@ impl Plan {
         &self,
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
+        known: Option<u64>,
     ) -> Option<AccumulatorSet> {
         let rows = if self.is_dense() {
             self.rows()
         } else if requests.iter().all(AggRequest::is_row_count) {
-            self.resident_rows(ctx.session())?
+            known.or_else(|| self.count(ctx.session()).exact())?
         } else {
             return None;
         };

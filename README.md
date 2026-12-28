@@ -40,7 +40,7 @@ A format lowers a file or table into an immutable, reusable `Plan` tree ([`crate
 
 For each filtered column, runs of rows track what values remain possible: lower and upper bounds, dictionary entries, nulls, and NaNs ([`crates/scandal-next/src/condition/`](crates/scandal-next/src/condition/)).
 
-Zone maps (`ZoneTable`), page indexes, Bloom filters and bucket hashes (`Evidence::Membership`), sort order (`Evidence::Sorted` / `FieldOrder`), shared dictionaries (`Shape::Dict`), row bounds (`Evidence::RowBound` / `FileRows`), and snapshot-verified candidate indexes (`Evidence::Index`) all feed one lattice. Evidence can arrive in any order and only narrows what is possible:
+Zone maps (`ZoneTable`), page indexes, Bloom filters and bucket hashes (`Evidence::Membership`), sort order (`Evidence::Sorted` / `FieldOrder`), shared dictionaries (`Shape::Dict`), and snapshot-verified candidate indexes (`Evidence::Index`) all feed one lattice. Evidence can arrive in any order and only narrows what is possible:
 
 - Rows are dropped once the filter cannot be true.
 - The filter is skipped once it can only be true.
@@ -186,9 +186,9 @@ fn main() -> vortex_error::VortexResult<()> {
     scandal_duckdb::initialize(&db)?;
     let conn = db.connect()?;
 
-    for chunk in conn.query("SELECT COUNT(*) FROM next_parquet('data/*.parquet')")? {
-        println!("{} rows", chunk.len());
-    }
+    conn.query(
+        "COPY (SELECT COUNT(*) FROM next_parquet('data/*.parquet')) TO '/dev/stdout' (FORMAT csv)",
+    )?;
     Ok(())
 }
 ```

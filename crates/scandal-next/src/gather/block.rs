@@ -111,7 +111,7 @@ impl Block {
                 let flags = deleted.for_selection(&rows);
                 let target = Target::Deletes(
                     child.clone(),
-                    flags.as_ref().unwrap_or(deleted).delete_set()?,
+                    flags.as_ref().unwrap_or(deleted).delete_set()?.erase(),
                 );
                 Self::schedule(g, users, &scope, target, hits);
             }
