@@ -188,6 +188,7 @@ impl<W> Scope<W> {
             store,
             clock: config.clock,
             link: Some(link),
+            #[cfg(any(test, feature = "audit"))]
             resident: config
                 .resident
                 .take()
@@ -330,16 +331,11 @@ impl<W> Scope<W> {
             return Some(value);
         }
         let found = self.find(cell).map(|(_, slot)| slot);
-        let slot = if let Some(slot) = found.as_ref().filter(|s| s.1.get().is_some()) {
-            slot.clone()
-        } else {
-            let value = self.store.as_ref()?.get(&self.key(cell)?)?;
-            let slot = found.unwrap_or_else(|| self.intern(cell.clone()));
-            let Ok(_) = slot.1.try_make(|| {
-                crate::scan::profile::Event::store_hits.add(1);
-                Ok::<_, std::convert::Infallible>(Some(value))
-            });
-            slot
+        let slot = match found {
+            Some(slot) if slot.1.get().is_some() => slot,
+            other => super::reuse(self.store.as_ref().zip(self.key(cell)), || {
+                other.unwrap_or_else(|| self.intern(cell.clone()))
+            })?,
         };
         // A plan priced without these inputs must survive eviction and
         // the end of a sibling that first published this slot.

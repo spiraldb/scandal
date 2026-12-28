@@ -31,7 +31,7 @@ use vortex_array::arrays::{
     PrimitiveArray, RunEnd,
     runend::{RunEndArrayExt, RunEndArraySlotsExt, decompress_bool::runend_decode_bools},
 };
-use vortex_array::dtype::{DType, Field, FieldMask};
+use vortex_array::dtype::{DType, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::{
@@ -45,7 +45,6 @@ use vortex_error::{VortexResult, vortex_ensure};
 use vortex_functions::dynamic::DynamicComparison;
 use vortex_functions::dynamic_expression::DynamicExpression;
 use vortex_mask::Mask;
-use vortex_session::VortexSession;
 
 use crate::fields::{Field as Binding, Fields, Input, Path};
 
@@ -130,14 +129,9 @@ struct Proofs {
 pub struct Conclusion {
     pub(crate) reject: RowSet,
     pub(crate) accept: RowSet,
-    values: Option<Box<Conclusion>>,
 }
 
 impl Conclusion {
-    pub fn permits_value(&self, row: u64, hit: bool) -> bool {
-        self.values.as_deref().unwrap_or(self).permits(row, hit)
-    }
-
     pub fn permits(&self, row: u64, hit: bool) -> bool {
         !(if hit { &self.reject } else { &self.accept }).contains(row)
     }
@@ -149,7 +143,6 @@ impl Conditions {
         root: &DType,
         filter: Option<&BoundExpression>,
         advice: &[Advice],
-        _session: &VortexSession,
     ) -> VortexResult<Self> {
         Self::bind(&mut Fields::new(root), filter, advice).map(|(conditions, _)| conditions)
     }
@@ -409,23 +402,36 @@ impl Condition {
         &self,
         rows: Range<u64>,
         values: &ArrayRef,
+        valid: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Conclusion> {
+        self.entries(rows, Dictionary::from_array(values), None, valid, ctx)
+    }
+
+    pub(crate) fn entries(
+        &self,
+        rows: Range<u64>,
+        values: Arc<Dictionary>,
+        zone: Option<(u64, &ZoneTable)>,
+        valid: bool,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Conclusion> {
         let Some(path) = self.decided_by() else {
             return Ok(Conclusion::default());
         };
         vortex_ensure!(
-            self.fields[0].dtype.eq_ignore_nullability(values.dtype()),
+            self.fields[0].dtype.eq_ignore_nullability(values.array.dtype()),
             "wrong dictionary type"
         );
         let mut facts = Facts::default();
         facts.meet(
             rows.clone(),
-            &Runs::values(path.clone(), rows.end, Dictionary::from_array(values)),
+            &Runs::values(path.clone(), rows.end, values),
         );
-        let mut result = self.judge(&facts, rows.clone(), false, ctx)?;
-        result.values = Some(Box::new(self.judge(&facts, rows, true, ctx)?));
-        Ok(result)
+        if let Some((base, table)) = zone {
+            facts.meet(rows.clone(), &Runs::zones_in(path.clone(), base, table, rows.clone(), ctx)?);
+        }
+        self.judge(&facts, rows, valid, ctx)
     }
 
     pub(crate) fn judge(
@@ -498,7 +504,6 @@ impl Condition {
         Ok(Conclusion {
             reject: RowSet::from_ranges(no),
             accept: RowSet::from_ranges(yes),
-            ..Default::default()
         })
     }
 
@@ -521,7 +526,7 @@ impl Condition {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Truth> {
         let [d] = inputs else {
-            return Ok(self.truth(p, &p.expr, inputs, None).0);
+            return Ok(self.truth(p, &p.expr, inputs));
         };
         // For a single input, all mentions see the same validity. In
         // particular, x IS NULL OR x >= n passes under a lower bound of n.
@@ -530,7 +535,7 @@ impl Condition {
         let values = if kinds == NULL {
             Truth::EMPTY
         } else {
-            self.truth(p, &p.expr, std::slice::from_ref(d), None).0
+            self.truth(p, &p.expr, std::slice::from_ref(d))
         };
         let nulls = |d: &mut Domain, ctx: &mut ExecutionCtx| {
             if kinds & NULL == 0 {
@@ -545,7 +550,7 @@ impl Condition {
                 });
             }
             let kinds = std::mem::replace(&mut d.kinds, NULL);
-            let result = self.truth(p, &p.expr, std::slice::from_ref(d), None).0;
+            let result = self.truth(p, &p.expr, std::slice::from_ref(d));
             d.kinds = kinds;
             result
         };
@@ -732,10 +737,7 @@ pub(crate) fn fields_read(
     for mask in masks {
         let field = match &mask {
             FieldMask::Exact(path) | FieldMask::Prefix(path) => {
-                schema.named(path.parts().iter().map_while(|part| match part {
-                    Field::Name(name) => Some(name),
-                    _ => None,
-                }))?
+                schema.named(path.parts())?
             }
             FieldMask::All => schema.root.clone(),
         };

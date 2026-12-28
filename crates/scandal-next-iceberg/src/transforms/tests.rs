@@ -147,7 +147,7 @@ fn generated_partition_proofs() -> Result<(), Box<dyn std::error::Error>> {
         };
         let root = evolution.table_dtype();
         let bound = expr.bind(root)?;
-        let conditions = Conditions::compile(root, Some(&bound), &[], &session)?;
+        let conditions = Conditions::compile(root, Some(&bound), &[])?;
         for c in conditions.iter() {
             let proof = c.prove(
                 0..Directory::STRIDE,

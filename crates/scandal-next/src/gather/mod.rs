@@ -326,8 +326,15 @@ impl Gather {
         let waves = self.waves.load(Relaxed).max(1) as usize;
         let issued = &self.io.traffic.issued;
         let wire = issued[1].load(Relaxed) as usize;
-        let setup = (issued[0].load(Relaxed) as usize)
-            .saturating_mul(self.io.link.scatter_gap(self.depth) as usize);
+        // Without a host width start with one pull per worker, then
+        // use observed pulls per wave. Never seed a prefix with MAX.
+        let pulls = issued[0].load(Relaxed) as usize;
+        let depth = match self.depth {
+            usize::MAX if pulls == 0 => self.workers,
+            usize::MAX => pulls.div_ceil(waves),
+            width => width,
+        };
+        let setup = pulls.saturating_mul(self.io.link.scatter_gap(depth) as usize);
         let excess = (self.decoded() as usize)
             .saturating_sub(packed)
             .saturating_add(wire.saturating_sub(packed))
@@ -345,8 +352,7 @@ impl Gather {
         // to wait for more bytes than the prefix saves.
         let extra = (shared / width.max(1)).min(backlog.saturating_mul(shared) / capacity);
         let mut lead = head.positions.len().saturating_add(
-            self.depth
-                .max((self.prefix.load(Relaxed) as usize).saturating_add(extra)),
+            depth.max((self.prefix.load(Relaxed) as usize).saturating_add(extra)),
         );
         // Prefer sharing a decode among known subscribers to holding
         // reproducible bytes for an unannounced one.
@@ -706,7 +712,7 @@ impl Gather {
         // Reserve one link window, never more gaps than pending keys.
         let pending = self.io.count.load(Relaxed);
         if pending != 0 {
-            let price = self.io.link.scatter_gap(self.depth) as usize;
+            let price = self.io.link.scatter_gap(pending.min(self.depth)) as usize;
             let gaps = pending.min(self.depth).saturating_mul(price);
             self.make_room(
                 (self.io.bytes.load(Relaxed) as usize)

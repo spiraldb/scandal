@@ -704,8 +704,7 @@ pub(super) fn case(seed: usize, expand: bool, pick: &mut dyn FnMut(u64) -> u64) 
         let mut plan =
             Plan::group(range.len() as u64, root.clone(), Children::resident(fields)).unwrap();
         if sorted {
-            plan = plan.with_evidence(Evidence::Sorted(
-                [SortKey {
+            plan = plan.with_evidence(Evidence::Sorted(SortKey {
                     field: FieldOrdinal(0),
                     direction: if descending {
                         SortDirection::Descending
@@ -718,9 +717,7 @@ pub(super) fn case(seed: usize, expand: bool, pick: &mut dyn FnMut(u64) -> u64) 
                         NullsOrder::First
                     }),
                     comparator: FloatOrder::TotalOrder,
-                }]
-                .into(),
-            ));
+                }));
         }
         delete(Arc::new(plan), &gone[range], pick)
     };

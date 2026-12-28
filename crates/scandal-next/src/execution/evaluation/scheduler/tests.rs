@@ -1551,15 +1551,12 @@ fn sorted_catalog_skips_unopened_groups() {
         ))
     })
     .unwrap()
-    .with_evidence(Evidence::Sorted(
-        [SortKey {
+    .with_evidence(Evidence::Sorted(SortKey {
             field: FieldOrdinal(0),
             direction: SortDirection::Ascending,
             nulls: None,
             comparator: FloatOrder::TotalOrder,
-        }]
-        .into(),
-    ))
+        }))
     .with_evidence(Evidence::Zones(Arc::new(move |path| {
         (path == [FieldOrdinal(0)]).then(|| bounds.clone())
     })));

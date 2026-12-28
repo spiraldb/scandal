@@ -19,7 +19,6 @@ use vortex_functions::{
     list_contains::{InList, ListContains},
     list_transform::{ListTransform, ListTransformOptions},
 };
-use vortex_session::VortexSession;
 
 pub(crate) struct Membership {
     test: Conditions,
@@ -30,7 +29,7 @@ pub(crate) struct Membership {
 }
 
 impl Membership {
-    pub(crate) fn bind(query: &BoundQuery, session: &VortexSession) -> Option<Self> {
+    pub(crate) fn bind(query: &BoundQuery) -> Option<Self> {
         let (input, Output::Project(expr)) = query.projection.as_ref()? else {
             return None;
         };
@@ -95,7 +94,6 @@ impl Membership {
             &DType::Struct(args.clone(), NonNullable),
             Some(&body),
             &[],
-            session,
         )
         .ok()?;
         if test.len() != 1 || test.iter().next()?.decided_by()?.len() > 2 {

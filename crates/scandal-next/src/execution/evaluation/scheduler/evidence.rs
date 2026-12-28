@@ -255,8 +255,27 @@ impl File {
             let at = Arrived::new(&read, &d.program.ctx, &self.scope);
             if let Some(entries) = at.value(&values.entries().erase())? {
                 let dict = entries.downcast::<Dictionary>().unwrap();
-                let proof =
-                    test.prove_values(page.clone(), &dict.array, &mut d.program.ctx.clone())?;
+                // A shared verdict must hold for every page of this dictionary.
+                let zone = if shared {
+                    None
+                } else {
+                    self.tables.try_lock().and_then(|t| {
+                        t.bounds.iter().find_map(|(r, group)| {
+                            if r.start > page.start || r.end < page.end {
+                                return None;
+                            }
+                            group.iter().find(|(c, _, _)| *c == col)
+                                .map(|(_, table, _)| (r.start, table.clone()))
+                        })
+                    })
+                };
+                let proof = test.entries(
+                    page.clone(),
+                    dict.local(),
+                    zone.as_ref().map(|(base, t)| (*base, t.as_ref())),
+                    false,
+                    &mut d.program.ctx.clone(),
+                )?;
                 if shared
                     && domain
                         .set(proof.reject.len() == page.end - page.start)

@@ -49,6 +49,7 @@ pub enum Wanted {
     Candidates(Vec<Advice>),
 }
 
+#[cfg(any(test, feature = "audit"))]
 pub type Lend = Arc<dyn Fn(Span) -> Option<ByteBuffer> + Send + Sync>;
 pub struct Config {
     pub session: VortexSession,
@@ -72,6 +73,7 @@ pub struct Config {
     /// What the host expects of the link, for the first round trips. Measurements replace it.
     pub link: LinkEstimate,
     /// Bytes that the host has in memory. It must neither block nor read. What it returns is never read.
+    #[cfg(any(test, feature = "audit"))]
     pub resident: Option<Lend>,
     /// Something may have changed for every worker that saw [`Progress::Idle`], and all of them have to
     /// step again. A worker gets ready to be notified, steps, and waits only if it was idle and has not
@@ -101,13 +103,14 @@ impl Config {
             session,
             workers: 1,
             batch_rows: usize::MAX,
-            reads: 8,
+            reads: usize::MAX,
             objects: Sources::default(),
             store: None,
             clock: || 0,
             memory: Self::DEFAULT_MEMORY,
             bank: None,
             link: LinkEstimate::LOCAL_DISK,
+            #[cfg(any(test, feature = "audit"))]
             resident: None,
             notify: Arc::new(|| {}),
             ring: None,
@@ -237,24 +240,6 @@ impl Read {
 
     pub fn span(&self) -> Span {
         self.span
-    }
-
-    /// Resolve a numbered host's handle. An ordinal from a listing is only a hint.
-    pub fn span_in(&self, objects: &[Object]) -> VortexResult<Span> {
-        let Some(object) = self.object() else {
-            return Ok(self.span);
-        };
-        if objects.get(self.span.object as usize) == Some(object) {
-            return Ok(self.span);
-        }
-        let index = objects
-            .iter()
-            .position(|o| o == object)
-            .ok_or_else(|| vortex_error::vortex_err!("unopened revision of {:?}", object.name))?;
-        Ok(Span {
-            object: u32::try_from(index)?,
-            ..self.span
-        })
     }
 
     /// As for [`Self::complete`], with the time immediately before the

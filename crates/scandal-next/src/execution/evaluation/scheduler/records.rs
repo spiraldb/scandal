@@ -19,7 +19,7 @@ pub(crate) struct Records {
     #[cfg(any(test, feature = "counters"))]
     pages: Vec<Counts>,
     #[cfg(any(test, feature = "counters"))]
-    work: [AtomicU64; 12],
+    work: [AtomicU64; 9],
 }
 impl Records {
     pub(super) fn new(_n: usize, tests: usize) -> Self {
@@ -42,18 +42,18 @@ impl Records {
     pub(super) fn late(&self, _seat: &Seat) {
         #[cfg(any(test, feature = "counters"))]
         if let Some(&(_, n, cut, _, _, ns)) = _seat.2.last() {
-            self.sample(4, cut);
-            self.sample(10, n);
-            self.sample(11, ns)
+            self.sample(2, cut);
+            self.sample(7, n);
+            self.sample(8, ns)
         }
     }
     pub(super) fn group(&self, n: usize, ns: u64) {
-        self.sample(6, 1);
-        self.sample(7, n as u64);
-        self.sample(8, ns)
+        self.sample(3, 1);
+        self.sample(4, n as u64);
+        self.sample(5, ns)
     }
     pub(super) fn handoff(&self, ns: u64) {
-        self.sample(9, ns)
+        self.sample(6, ns)
     }
     fn sample(&self, _i: usize, _n: u64) {
         #[cfg(any(test, feature = "counters"))]
@@ -71,7 +71,7 @@ impl Records {
         #[cfg(any(test, feature = "counters"))]
         {
             self.sample(
-                2 + _l
+                _l
                     .query
                     .conditions
                     .iter()
@@ -104,11 +104,11 @@ impl Records {
         {
             let n = |i: usize| self.work[i].load(Relaxed);
             Stats {
-                rows_decoded: [n(2), n(3)],
-                late_rejections: n(4),
+                rows_decoded: [n(0), n(1)],
+                late_rejections: n(2),
 
-                late_tests: [n(10), n(11)],
-                aggregate_work: std::array::from_fn(|i| n(6 + i)),
+                late_tests: [n(7), n(8)],
+                aggregate_work: std::array::from_fn(|i| n(3 + i)),
 
                 max_pages_per_column: self
                     .pages

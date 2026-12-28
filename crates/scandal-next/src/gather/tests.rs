@@ -43,6 +43,7 @@ fn fixture(limit: usize) -> (Arc<Gather>, Arc<AtomicUsize>) {
     static SESSION: std::sync::LazyLock<VortexSession> =
         std::sync::LazyLock::new(scandal::session::new_scan_session);
     let mut config = Config::new(SESSION.clone());
+    config.reads = 8;
     config.memory = limit;
     let bell = calls.clone();
     config.notify = Arc::new(move || {
@@ -598,7 +599,6 @@ fn moved_child_owns_credit_and_queued_reader_rings_the_host() {
     while g.turn().unwrap() {}
     let q = crate::scan::ReaderQueue::default();
     let read = q.fill(&g).next().unwrap().next_read(&g, 0).unwrap();
-    assert_eq!(read.span_in(&[]).unwrap(), read.span());
     assert_eq!(g.stats().bytes_in_flight, 3);
     rang.store(false, Release);
     land(read);
@@ -1086,7 +1086,7 @@ fn delete_cell_precedes_payload_and_preserves_ordinal_holes() {
     let g = Gather::open(
         Arc::new(plan),
         vec![0],
-        Config::new(scandal::session::new_scan_session()),
+        Config { reads: 2, ..Config::new(scandal::session::new_scan_session()) },
     )
     .unwrap();
     g.announce(0, Arc::from([8, 2, 8, 4, 0])).unwrap();

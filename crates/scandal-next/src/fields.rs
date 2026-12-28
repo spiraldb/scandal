@@ -240,12 +240,10 @@ impl Fields {
         Ok(field)
     }
 
-    pub(crate) fn named<'a>(
-        &mut self,
-        names: impl Iterator<Item = &'a FieldName>,
-    ) -> VortexResult<Arc<Field>> {
+    pub(crate) fn named(&mut self, parts: &[Part]) -> VortexResult<Arc<Field>> {
         let mut field = self.root.clone();
-        for name in names {
+        for part in parts {
+            let Part::Name(name) = part else { break };
             // A list is read whole, including anything below it.
             let Some(schema) = field.dtype.as_struct_fields_opt() else {
                 break;

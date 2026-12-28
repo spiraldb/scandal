@@ -318,7 +318,7 @@ fn unicode_prefix_needs_an_upper_limit() -> VortexResult<()> {
     let mut ctx = ExecutionCtx::new(session.clone());
     let dtype = root_dtype(Nullability::NonNullable);
     let filter = vortex_functions::expr::like(col("s"), lit("a\u{10ffff}%")).bind(&dtype)?;
-    let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+    let conditions = Conditions::compile(&dtype, Some(&filter), &[])?;
     let zone = Zone {
         min: Some("a\u{10ffff}".into()),
         upper: Some(InclusiveUpper("b".into())),
@@ -357,7 +357,7 @@ fn missing_and_outward_upper_bounds() -> VortexResult<()> {
         lit("zebra"),
     )
     .bind(&dtype)?;
-    let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+    let conditions = Conditions::compile(&dtype, Some(&filter), &[])?;
     let zones = [
         // ["apple", "zebra"] with only the prefixes "a" and "z". Omit "z".
         Zone {
@@ -414,7 +414,7 @@ fn proofs_agree_with_exact_filters() -> VortexResult<()> {
             .reduce(and)
             .unwrap()
             .bind(&dtype)?;
-        let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+        let conditions = Conditions::compile(&dtype, Some(&filter), &[])?;
 
         let shared = (!rng.one_in(4)).then(|| cuts(&mut rng, rows));
         let mut zones = vec![];
@@ -551,7 +551,7 @@ fn guarded_division_waits_for_its_guard() -> VortexResult<()> {
         ),
     )
     .bind(&dtype)?;
-    let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+    let conditions = Conditions::compile(&dtype, Some(&filter), &[])?;
     let order: Vec<_> = conditions.iter().map(Condition::must_follow).collect();
     assert_eq!(order, [0..0, 0..1, 0..0]);
 
@@ -586,7 +586,7 @@ fn two_fields_prove_jointly_across_cuts() -> VortexResult<()> {
         col("b"),
     )
     .bind(&dtype)?;
-    let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+    let conditions = Conditions::compile(&dtype, Some(&filter), &[])?;
     let condition = conditions.get(ConditionId(0));
     let [first, second] = [0, 1].map(|f| Path::from(FieldOrdinal(f)));
     assert_eq!(
@@ -666,7 +666,7 @@ fn values_decide_only_what_holds_for_all_rows() -> VortexResult<()> {
             (nullable_root.clone(), false),
         ] {
             let filter = expr.bind(&dtype)?;
-            let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+            let conditions = Conditions::compile(&dtype, Some(&filter), &[])?;
             let values =
                 PrimitiveArray::from_option_iter(values.iter().copied().map(Some)).into_array();
             let condition = conditions.get(ConditionId(0));
@@ -742,10 +742,10 @@ fn dynamic_bound_tightens() -> VortexResult<()> {
     )
     .bind(&dtype)?;
     assert!(
-        Conditions::compile(&dtype, Some(&filter), &[], &session).is_err(),
+        Conditions::compile(&dtype, Some(&filter), &[]).is_err(),
         "a filter that changes"
     );
-    let conditions = Conditions::compile(&dtype, None, &[Advice::new(filter)?], &session)?;
+    let conditions = Conditions::compile(&dtype, None, &[Advice::new(filter)?])?;
     let condition = conditions.get(ConditionId(0));
     assert!(condition.is_advice());
     let columns = ZoneColumns {
@@ -810,7 +810,7 @@ fn null_in_a_literal_list_under_not() -> VortexResult<()> {
         ListContains.new_expr(mode, [list, col("a")]),
     ] {
         let filter = not(expr).bind(rows.dtype())?;
-        let conditions = Conditions::compile(rows.dtype(), Some(&filter), &[], &session)?;
+        let conditions = Conditions::compile(rows.dtype(), Some(&filter), &[])?;
         let c = conditions.get(ConditionId(0));
         let answer = c.zones(&[(c.fields().next().unwrap(), &table)], &mut ctx)?;
         for (i, yes) in c.filter(&rows, &mut ctx)?.iter().enumerate() {
@@ -833,7 +833,7 @@ fn page_bounds_and_row_group_counts_work_together() -> VortexResult<()> {
         lit(2),
     )
     .bind(&root)?;
-    let cs = Conditions::compile(&root, Some(&expr), &[], &session)?;
+    let cs = Conditions::compile(&root, Some(&expr), &[])?;
     let field = root.as_struct_fields().field_by_index(0).unwrap();
     let group = ZoneTable::from_zones(
         field.clone(),
@@ -906,7 +906,7 @@ fn a_membership_index_is_asked_once_across_zones() -> VortexResult<()> {
         lit(2),
     )
     .bind(&root)?;
-    let cs = Conditions::compile(&root, Some(&expr), &[], &session)?;
+    let cs = Conditions::compile(&root, Some(&expr), &[])?;
     let field = root.as_struct_fields().field_by_index(0).unwrap();
     let calls = Arc::new(AtomicI32::new(0));
     let table = ZoneTable::from_zones(
@@ -1031,7 +1031,7 @@ fn dictionary_evidence_matches_every_entry_that_a_zone_allows() -> VortexResult<
             .map(|_| conjunct(&mut rng, mode, field, 2))
             .reduce(and)
             .unwrap();
-        let conditions = Conditions::compile(&root, Some(&filter.bind(&root)?), &[], &session)?;
+        let conditions = Conditions::compile(&root, Some(&filter.bind(&root)?), &[])?;
         let ends = cuts(&mut rng, rows);
         let mut start = 0;
         let stats: Vec<_> = ends
@@ -1171,7 +1171,7 @@ fn a_dictionary_is_evaluated_once_per_conjunct_whatever_the_zones() -> VortexRes
     for (entries, probes) in [(16, 16), (4096, 0)] {
         for zones in [1, 64, 4096] {
             for pieces in [1, 16] {
-                let conditions = Conditions::compile(&root, Some(&filter), &[], &session)?;
+                let conditions = Conditions::compile(&root, Some(&filter), &[])?;
                 assert_eq!(conditions.iter().count(), 2);
                 let dict = Dictionary::from_array(
                     &PrimitiveArray::from_option_iter((0..entries).map(Some)).into_array(),
@@ -1245,7 +1245,7 @@ fn dictionary_test_distinguishes_null_codes_and_unreferenced_values() -> VortexR
         ),
     ] {
         let filter = expr.bind(&dtype)?;
-        let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+        let conditions = Conditions::compile(&dtype, Some(&filter), &[])?;
         let c = conditions.get(ConditionId(0));
         assert_eq!(
             c.filter_column(&dict, &mut ctx)?,
@@ -1275,7 +1275,7 @@ fn sliced_runs_of_dictionary_codes_match_flat_rows() -> VortexResult<()> {
     let array = dict.select(checked)?;
     for expr in [is_null(col("a")), not(is_null(col("a")))] {
         let filter = expr.bind(&dtype)?;
-        let conditions = Conditions::compile(&dtype, Some(&filter), &[], &session)?;
+        let conditions = Conditions::compile(&dtype, Some(&filter), &[])?;
         let c = conditions.get(ConditionId(0));
         let flat = array
             .clone()

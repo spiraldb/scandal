@@ -437,6 +437,7 @@ fn run_case(seed: u64, host: Host) -> Report {
                 .limit
                 .map_or_else(|| Wanted::Candidates(advice.clone()), Wanted::First),
         };
+        #[cfg(feature = "audit")]
         let (device, lent) = (Arc::clone(&toy), case.lent);
         let config = Config {
             reader: notify.clone(),
@@ -449,6 +450,7 @@ fn run_case(seed: u64, host: Host) -> Report {
                 .collect(),
             memory: case.memory,
             link: case.link,
+            #[cfg(feature = "audit")]
             resident: (lent > 0).then_some(Arc::new(move |span| {
                 (Rng::new(u64::from(span.object) << 40 ^ span.offset).next() % 4 < lent)
                     .then(|| device.device(span))
@@ -473,7 +475,7 @@ fn run_case(seed: u64, host: Host) -> Report {
         Box::new(Scan::open(plan, query(filter), config).unwrap())
     } else {
         let conditions =
-            Conditions::compile(&toy.dtype(), filter.as_ref(), &advice, &session).unwrap();
+            Conditions::compile(&toy.dtype(), filter.as_ref(), &advice).unwrap();
         Box::new(Naive::new(
             plan,
             conditions,

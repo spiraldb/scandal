@@ -129,11 +129,7 @@ impl Program {
     pub(super) fn each_order(&self, node: &Plan, mut declare: impl FnMut(SortKey)) {
         for evidence in node.evidence() {
             match evidence {
-                Evidence::Sorted(keys) => {
-                    if let Some(key) = keys.first() {
-                        declare(*key);
-                    }
-                }
+                Evidence::Sorted(key) => declare(*key),
                 Evidence::FieldOrder(order) => {
                     for condition in self.query.conditions.iter() {
                         let mut fields = condition.fields();

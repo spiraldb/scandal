@@ -687,8 +687,8 @@ pub enum Evidence {
     /// rows that deletes might remove. Does not certify a dense prefix.
     RowBound(u64),
     /// An ordered run. Separate declarations are independent orders.
-    /// Only a leading prefix orders rows without further constraints.
-    Sorted(Arc<[SortKey]>),
+    /// Only the leading key orders rows independently.
+    Sorted(SortKey),
     /// Independent orders stored with each field's statistics.
     FieldOrder(Arc<dyn Fn(FieldOrdinal) -> Option<SortKey> + Send + Sync>),
     /// Whole-column exclusion for a necessary equality or set membership.
@@ -1102,12 +1102,6 @@ impl Directory {
     pub const STRIDE: u64 = 1 << 40;
     /// Addresses end where `u64` does.
     pub const MAX_FILES: usize = (u64::MAX / Self::STRIDE) as usize;
-
-    /// Reuse the file opened for schema inference. The scan resolves the other
-    /// footer cells as it reaches them, checking their type on refinement.
-    pub fn from_first(first: Arc<Plan>, files: Vec<Cell<Arc<Plan>>>) -> VortexResult<Arc<Plan>> {
-        Self::discover(first, files.len(), move |i| Some(files[i].clone()))
-    }
 
     /// Look up a footer only when visiting its file. If no size is known,
     /// a read of the empty prefix asks the host to pin the object without
