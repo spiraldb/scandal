@@ -1,14 +1,14 @@
 # Taking positions
 
 `NextTable::take` shares the table's directory, revisions and Store. Each client
-has its own Gather and polls its reads. Announce up to the limit reported by max_batch_rows()
-per ID. Cancel by ID, or end and drain. Drop aborts outstanding work.
-`next_batch().await?` gives a TakeBatch with ID, live Arrow rows and missing
-input ordinals. Announce or cancel between calls. Gaps, out-of-range and deleted addresses are missing.
-Each client can borrow for one delivery head and its dependencies.
-Errors abort outstanding reads. A resolved Iceberg directory
-is shared between clients. See scandal-next-datafusion/examples/epoch.rs. There is no forecast for
-unseen positions. Increase lookahead while pages_decoded per row falls.
+drives its own Gather. Announce up to `max_batch_rows()` per ID.
+`next_batch().await?` returns a `TakeBatch` with the ID, live Arrow rows and
+missing input ordinals for gaps, out-of-range positions and deletes.
+Announce or cancel between calls. End and drain to finish. Errors and drop
+abort outstanding reads. Each client may borrow for one delivery head and
+its dependencies. Clients share the resolved Iceberg directory.
+See [the epoch example](../../../crates/scandal-next-datafusion/examples/epoch.rs).
+Increase lookahead while pages decoded per row fall and memory permits.
 [Two batches](lookups2.md) suffice for these Parquet and Vortex blocks.
 
 One driver, 32 files, 524,288 shuffled rows in batches of 1,024, eight announced.
@@ -19,12 +19,15 @@ The sequential scan starts with plans open and has no scatter.
 
 |Format|Shuffled probe / take|Scan / take|Fixed scan / take|Fixed extra ns/row|
 |---|---:|---:|---:|---:|
-|Parquet|950 / 284|34 / 278|22 / 99|146|
-|Vortex|705 / 288|33 / 254|13 / 88|144|
+|Parquet|900 / 203|32 / 182|31 / 99|126|
+|Vortex|673 / 208|32 / 216|17 / 54|71|
 
-Fixed-width medians of three pairs cost 188 and 169 ns/row end to end.
-The last column subtracts the sequential scan. The string mix costs 531 and
-484 ns/row (one pair). These include different codecs and writers.
+Medians of 13 fixed-width pairs and four pairs per string comparison.
+The extra cost is the median paired difference from the fixed scan.
+Fixed take ranged from 52–106 ms on Parquet and 44–90 ms on Vortex.
+The 100 ns/row scatter goal held only for the Vortex median.
+String take against scan cost 347 and 412 ns/row end to end.
+A second Parquet epoch added 64 path checks across 512 batches (strace).
 
 A piece is a batch × column × file, 49,152 per epoch. Hardware counters
 are disabled. Timestamp counter ticks and allocator calls per piece on
