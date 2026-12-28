@@ -8,8 +8,7 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use {
-    rustix::io::{ReadWriteFlags, preadv2},
-    std::io::IoSliceMut,
+    std::os::fd::AsRawFd,
     std::os::unix::fs::FileExt,
     vortex_buffer::ByteBufferMut,
 };
@@ -160,7 +159,7 @@ pub(crate) struct Local {
     #[cfg(target_os = "linux")]
     eligible: bool,
     #[cfg(target_os = "linux")]
-    partial: Option<(Span, ByteBufferMut, usize)>,
+    partial: Option<(Span, ByteBufferMut)>,
 }
 
 pub(crate) type LocalReader = Reader<Local>;
@@ -214,25 +213,34 @@ impl FileOps for Local {
                 return Ok(None);
             }
             self.partial = None;
-            let mut buf = ByteBufferMut::zeroed_aligned(len, self.alignment);
-            let n = match preadv2(
-                self.file.as_ref(),
-                &mut [IoSliceMut::new(buf.as_mut_slice())],
-                span.offset,
-                ReadWriteFlags::NOWAIT,
-            ) {
-                Ok(n) => n,
-                Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => 0,
-                Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => {
-                    self.eligible = false;
-                    0
-                }
-                Err(error) => return Err(vortex_err!("preadv2: {error}")),
+            let mut buf = ByteBufferMut::with_capacity_aligned(len, self.alignment);
+            let iov = libc::iovec {
+                iov_base: buf.spare_capacity_mut()[..len].as_mut_ptr().cast(),
+                iov_len: len,
             };
+            let offset = libc::off_t::try_from(span.offset)?;
+            // SAFETY: iov describes the exclusive spare slice above, and
+            // the descriptor and buffer stay live through the syscall.
+            let rc = unsafe {
+                libc::preadv2(self.file.as_raw_fd(), &iov, 1, offset, libc::RWF_NOWAIT)
+            };
+            let n = if rc < 0 {
+                let error = std::io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::EAGAIN | libc::EINTR) => {}
+                    Some(libc::EOPNOTSUPP | libc::ENOSYS) => self.eligible = false,
+                    _ => return Err(error.into()),
+                }
+                0
+            } else {
+                usize::try_from(rc)?
+            };
+            // SAFETY: preadv2 initialized exactly this prefix (at most len).
+            unsafe { buf.set_len(n) };
             if n == len {
                 return Ok(Some(buf.freeze()));
             }
-            self.partial = Some((span, buf, n));
+            self.partial = Some((span, buf));
             return Ok(None);
         }
         #[cfg(not(target_os = "linux"))]
@@ -240,9 +248,11 @@ impl FileOps for Local {
             return Ok(None);
         }
         #[cfg(target_os = "linux")]
-        if let Some((prefix, mut buf, n)) = self.partial.take()
+        if let Some((prefix, mut buf)) = self.partial.take()
             && prefix == span
         {
+            let n = buf.len();
+            buf.push_n(0, len - n);
             self.file
                 .read_exact_at(&mut buf.as_mut_slice()[n..], span.offset + n as u64)?;
             return Ok(Some(buf.freeze()));
@@ -661,16 +671,16 @@ async fn a_short_inline_read_resumes_on_the_same_descriptor() {
     assert!(files.try_local(span, &mut reader, false).unwrap().is_none());
     assert!(reader.lend().is_none());
     files.read_local(span, &mut reader).unwrap();
-    let mut buf = ByteBufferMut::zeroed_aligned(4, Format::Parquet.alignment());
+    let mut buf = ByteBufferMut::zeroed_aligned(2, Format::Parquet.alignment());
     // Distinguish a resumed prefix from a repeated read.
     buf.as_mut_slice()[..2].copy_from_slice(b"AB");
     let (mut local, _) = Local::open(&(), &files.0.locations[0]).unwrap();
-    local.partial = Some((span, buf.clone(), 2));
+    local.partial = Some((span, buf.clone()));
     assert_eq!(
         local.read(&(), span, true).unwrap().unwrap().as_slice(),
         b"ABcd"
     );
-    local.partial = Some((span, buf, 2));
+    local.partial = Some((span, buf));
     let other = Span {
         offset: 1,
         len: 3,
