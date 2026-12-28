@@ -73,13 +73,7 @@ impl Bind {
         let mut io = io.lock();
         io.flying.retain(|s| *s != span);
         let Some(result) = result else { return };
-        match result {
-            Ok(bytes) => {
-                let bytes = Bytes::charged(bytes, self.credit);
-                io.completed.push((span, Ok(bytes)));
-            }
-            Err(error) => io.completed.push((span, Err(error))),
-        }
+        io.completed.push((span, result.map(|bytes| Bytes::charged(bytes, self.credit))));
     }
 }
 
@@ -101,7 +95,9 @@ impl Landed {
                 .iter()
                 .find(|(s, _)| s.object == span.object && (s.offset..end(s)).contains(&at))?;
             let stop = end(piece).min(end(&span));
-            parts.push(bytes.slice((at - piece.offset) as usize..(stop - piece.offset) as usize));
+            let mut part = bytes.slice((at - piece.offset) as usize..(stop - piece.offset) as usize);
+            part.1 = (stop - at) as f64 / f64::from(piece.len);
+            parts.push(part);
             at = stop;
         }
         Some(Bytes::concat(&parts))
@@ -247,34 +243,11 @@ impl<T: Send + Sync + 'static> Load<T> {
                 .map_err(|e| self.named(Some(span.object), &format!(" {span:?}"), e))?;
             self.landed.0.push((span, bytes));
         }
-        let read = |address: &crate::execution::evaluation::Address| {
-            let span = address.span;
-            let mut bytes = self.landed.get(span)?;
-            let trips = self
-                .landed
-                .0
-                .iter()
-                .filter(|(s, _)| s.object == span.object && s.len > 0)
-                .map(|(s, _)| {
-                    end(s)
-                        .min(end(&span))
-                        .saturating_sub(s.offset.max(span.offset)) as f64
-                        / s.len as f64
-                })
-                .sum();
-            bytes.1 = trips;
-            Some(Ok(bytes))
-        };
+        let read = |a: &crate::execution::evaluation::Address| self.landed.get(a.span).map(Ok);
         let seen = Arrived::new(&read, &self.ctx, &self.scope);
         let root = catch_unwind(AssertUnwindSafe(|| seen.value(&self.root)))
             .unwrap_or_else(|_| Err(vortex_err!("a parser panicked")))
             .map_err(|e| self.named(seen.parsing.get(), "", e))?;
-        let missing: Vec<_> = seen
-            .missing
-            .take()
-            .into_iter()
-            .map(|address| address.span)
-            .collect();
         self.scope.keep(seen.cells.take());
         if let Some(value) = root {
             return value
@@ -282,13 +255,12 @@ impl<T: Send + Sync + 'static> Load<T> {
                 .map(Some)
                 .map_err(|_| vortex_err!("wrong bind result type"));
         }
-        if let Some(span) = missing
-            .iter()
-            .find(|span| matches!(self.scope.names.source(span.object), Source::Missing(_)))
-        {
-            vortex_bail!("unknown object {}", span.object)
+        for address in seen.missing.take() {
+            if matches!(address.source, Source::Missing(_)) {
+                vortex_bail!("unknown object {}", address.span.object)
+            }
+            self.missing.push(address.span);
         }
-        self.missing = missing;
         self.missing.sort_unstable();
         if self.missing.is_empty() {
             let io = self.io.lock();
