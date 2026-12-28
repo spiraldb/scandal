@@ -238,10 +238,15 @@ impl File {
         if d.prefix {
             self.claim(d, i);
         }
-        if d.rank(&mut state.0, places.as_deref()) {
+        let last = d.rank(&mut state.0, places.as_deref());
+        if d.prefix && !state.0.is_empty() {
+            d.ranked_prefix.fetch_add(1, Relaxed);
+        }
+        if last {
             d.cut(self.base + strip.rows.end, &mut cancelled);
             self.through.store(i + 1, Release);
-            self.remaining.fetch_sub(self.strips.len() - i - 1, AcqRel);
+            let suffix = self.strips.len() - i - 1;
+            self.remaining.fetch_sub(suffix, AcqRel);
             // The entire unexplored suffix is now known
             // not to contribute. Settle it in one step.
             let tail = self

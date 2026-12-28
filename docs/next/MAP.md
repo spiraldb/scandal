@@ -48,9 +48,9 @@ Approximate code lines excluding tests, blanks and comments. Entries overlap. S 
 | Column, PageData, Layout | Install page grids, share decoded arrays and evaluations, start stretches on the coarsest tested grid. | evaluation/pages, mod | 805 |
 | File, Strip, Decision | File owns inputs, pages and tables. Each strip tracks live rows, remaining tests, versions, pending error and settlement. | S/file | 905 |
 | Table, Inputs | The map turn names its table. An entries turn carries its purchase. Install each proof once and refine a payload after selection. | S/evidence | 455 |
-| Question, Ledger, History, Purchase | Index samples by work or evidence. Count pending purchases as misses. Work owns the reservation through parser restarts. A sample settles it and dropping the last user withdraws it. | execution, ledger | 185 |
-| Price, Trip, Offer, companions | Scan and Gather price layouts by covered runs, setup and exposed wait. Gather learns only block width. Scan companions can use slack on a winning trip. | S/price, io | 995 |
-| Finish, Term, Bill, Proof | Compare continuations, discounting CPU by surviving rows and shared inputs by first use. | S/finish | 150 |
+| Question, Ledger, History, Purchase | Keep the first guess and samples by generation. A pending probe counts as a miss for competitors. Its last owner settles or returns the reservation. | execution, ledger | 185 |
+| Price, Trip, Offer, companions | Charge transfer, shared CPU and remaining wait. Refine on a strict saving. A companion can spend the exposed part of a trip. | S/price, io | 830 |
+| Test, Order, rest | Price an ordered strip through delivery. Pay each input at first use. Compare advice and proof outcomes with that continuation. | S/finish | 120 |
 | Rank and output gates | Join prefix decisions, cut later reads, settle page users, recheck late advice and separately order handoff. | S/decide, advice | 560 |
 | Visit, Order, Cut, Best, Ranking | Visit promising ranges first. Local winners tighten advice. Final merge determines payload rows and ties. | S/order, winners, execution/topn, rank | 800 |
 | Spans, pieces, Seat | Split survivors at batch and page ends, price handoffs, assemble or reduce, retire after the last piece. | S/reduce | 285 |

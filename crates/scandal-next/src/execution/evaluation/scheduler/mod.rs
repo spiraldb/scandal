@@ -223,6 +223,10 @@ pub(crate) struct Scheduler {
     planning: AtomicUsize,
     front: SegQueue<(u64, Option<usize>, scandal_next_core::work::Resume)>,
     history: Mutex<Path>,
+    // Before cutoff count installed strips and forecast missing layouts.
+    layouts: AtomicUsize,
+    ranked_prefix: AtomicUsize,
+    open_spans: AtomicUsize,
     width: AtomicUsize,
     needed: AtomicU64,
     until: AtomicU64,
@@ -338,6 +342,9 @@ impl Program {
             speculative,
             advice,
             records: records.clone(),
+            layouts: AtomicUsize::new(0),
+            ranked_prefix: AtomicUsize::new(0),
+            open_spans: AtomicUsize::new(0),
             groups,
             width,
             planning: Default::default(),
@@ -430,6 +437,16 @@ impl Scheduler {
             .iter()
             .map(|c| c.generation())
             .sum()
+    }
+
+    fn spans(&self, per_file: usize) -> usize {
+        if self.until.load(Acquire) != u64::MAX {
+            return self.ranked_prefix.load(Relaxed);
+        }
+        let unseen = self.groups.len() - self.layouts.load(Acquire);
+        self.open_spans
+            .load(Relaxed)
+            .saturating_add(unseen.saturating_mul(per_file))
     }
 
     // Only the first delivery can extend the borrowing path. Count its

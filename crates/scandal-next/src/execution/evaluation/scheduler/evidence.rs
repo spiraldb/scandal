@@ -181,7 +181,7 @@ impl File {
                     );
                     let index = self.scope.keyed(spans).0;
                     let h = d.program.rates[&Work(Goal::Field(key))].get(0);
-                    if Price::new(d).finer(
+                    if Price::new(d, self.strips.len()).refine(
                         &input.args[..input.direct],
                         &index,
                         page.rows.clone(),

@@ -30,8 +30,9 @@ fn layout(
     {
         return true;
     }
-    let price = crate::execution::evaluation::scheduler::Price::of(&g.io, g.workers);
-    price.finer(
+    let price =
+        crate::execution::evaluation::scheduler::Price::of(&g.io, g.workers, g.ready.len() + 1);
+    price.refine(
         &at.scope.keyed(spans).0,
         &at.scope.keyed(at.missing.borrow().clone()).0,
         0..plan.rows(),

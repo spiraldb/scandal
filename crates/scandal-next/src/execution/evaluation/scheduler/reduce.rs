@@ -306,6 +306,12 @@ impl File {
         {
             self.signal(d, push, i + 1, Goal::Groups)
         }
+        if self.requested(&strip.rows) {
+            d.open_spans.fetch_sub(1, Relaxed);
+        }
+        if d.prefix && !strip.decided().unwrap().is_empty() {
+            d.ranked_prefix.fetch_sub(1, Relaxed);
+        }
         self.remaining.fetch_sub(1, AcqRel) == 1
     }
 }

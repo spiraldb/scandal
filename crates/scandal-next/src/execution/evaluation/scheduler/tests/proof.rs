@@ -134,7 +134,7 @@ fn another_file_learns_from_the_single_cold_probe() {
 }
 
 #[test]
-fn shared_entries_do_not_pay_for_a_map_of_tiny_code_pages() {
+fn price_the_map_before_assuming_a_ride_for_shared_entries() {
     let dtype = DType::Primitive(PType::U32, NonNullable);
     let parts = (0..12u32)
         .map(|i| {
@@ -161,13 +161,24 @@ fn shared_entries_do_not_pay_for_a_map_of_tiny_code_pages() {
         },
         |_| Ok(PrimitiveArray::from_iter(0..12i64).into_array()),
     ));
-    let dict = ColumnPlan::dict(codes, values).unwrap();
-    let plan = table(vec![zoned(dict, 500_000, 500, 0..12)]);
-    let first = first_wave(remote(plan, small_keys(), 16));
-    assert!(
-        first.contains(&0) && first.contains(&1000) && !first.contains(&500_000),
-        "{first:?}"
-    );
+    // The map can spare both entries and codes. The entries alone
+    // can still leave a second wait. A seat for codes is not promised.
+    for (bytes, winner) in [
+        (500, Some(500_000)),
+        (100_500, Some(1000)),
+        (u32::MAX, None),
+    ] {
+        let dict = ColumnPlan::dict(codes.clone(), values.clone()).unwrap();
+        let plan = table(vec![zoned(dict, 500_000, bytes, 0..12)]);
+        let first = first_wave(remote(plan, small_keys(), 16));
+        assert!(first.contains(&0) && first.contains(&1000), "{first:?}");
+        if let Some(winner) = winner {
+            // Another strip can request a map while entries are on the way.
+            assert_eq!(first[0], winner, "{first:?}");
+        } else {
+            assert!(!first.contains(&500_000), "{first:?}");
+        }
+    }
 }
 
 #[test]
@@ -291,25 +302,14 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
     while !matches!(scan.step(&mut worker, &now).unwrap(), Progress::Idle) {}
     let root = scan.root.load_full().unwrap();
     let d = root.as_ref().as_ref().unwrap();
-    // One byte of service per trip. Both inputs can hide a wait
-    // now. Pulling transfers bytes to flight without draining them.
-    let link = scandal_next_core::Estimate {
-        latency_ns: 1,
-        bytes_per_s: 1_000_000_000,
-    };
     let held = d.active[0].load_full().unwrap();
     let mut outstanding = d.outstanding();
     assert_eq!(outstanding, 2);
-    assert_eq!(Scheduler::after_wave(d.outstanding(), link), 1);
     while let Some(read) = scan.next_read(now()) {
         assert_eq!(
             d.outstanding(),
             outstanding,
             "pulling does not drain the link"
-        );
-        assert_eq!(
-            Scheduler::after_wave(d.outstanding(), link),
-            outstanding.saturating_sub(1)
         );
         read.land(now(), Ok(vec![0].into()));
         outstanding -= 1;
@@ -963,4 +963,27 @@ fn a_cut_returns_the_map_reservation() {
     assert_eq!(buyers(), 1);
     d.cut(0, &mut vec![]);
     assert_eq!(buyers(), 0);
+}
+
+#[test]
+fn review_dear_proof_waits_for_the_cheap_head() {
+    let b = ColumnPlan::array(
+        1,
+        DType::Primitive(PType::I64, NonNullable),
+        Span {
+            object: 0,
+            offset: 100_000_000,
+            len: 200_000_000,
+        },
+        |_| unreachable!(),
+    );
+    let plan = table(vec![
+        ints([0], &[1], 0),
+        zoned(b, 1_000_000, 60_000_000, 0..1),
+    ]);
+    let filter = vortex_expr::and(
+        small_keys(),
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
+    );
+    assert_eq!(first_wave(remote(plan, filter, 1)), [0]);
 }

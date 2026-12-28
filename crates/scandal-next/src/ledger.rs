@@ -163,7 +163,14 @@ impl History {
         }
     }
 
-    // Until a buyer answers it contributes one miss.
+    // Joining a cold buyer shares its prior. A competing buyer sees a miss.
+    pub fn proof(self, joined: bool) -> (f64, f64) {
+        if self.trials == 0 && (joined || self.buyers == 0) {
+            (0.5, 0.5)
+        } else {
+            self.rates()
+        }
+    }
     pub fn rates(self) -> (f64, f64) {
         let n = (self.trials + self.buyers).max(1) as f64;
         (self.hits / n, self.rejects / n)
