@@ -54,7 +54,7 @@ impl Price {
         let workers = d.workers as f64;
         Self {
             link: d.io.link.estimate(),
-            queued: d.outstanding(),
+            queued: d.backlog(),
             piece: d.io.traffic.piece_ns() / workers,
             workers,
         }
@@ -594,6 +594,28 @@ impl File {
                     if proof.bid(&rest, a.k, a.history, age, false).is_some() {
                         out.companions.push((from, a.args.clone()));
                         room -= a.trip.slots;
+                    }
+                }
+                // Projection follows the last test. When independent reads
+                // already share a trip, price those pages on the same flight.
+                if d.io.link.flying() > 0 && !d.speculative && room > 0 {
+                    for (col, column) in self.known.iter().enumerate() {
+                        if state
+                            .1
+                            .iter()
+                            .any(|&id| tests.get(id).input.columns.contains(&col))
+                        {
+                            continue;
+                        }
+                        let j = page_at(&self.cols[col], bounds.start);
+                        if column[j].get().is_none()
+                            && let Some(input) = self.inputs[col][j].lock().as_ref()
+                        {
+                            let page = price.inputs(&input.args, now);
+                            if page.slots > 0 {
+                                pages.push((streams.len(), col, j, page));
+                            }
+                        }
                     }
                 }
                 let mut survive = live;

@@ -350,7 +350,7 @@ impl Program {
                     if self.zone_inputs(plan.rows(),vec![(range,facts)],at,true,tables)?.is_none() {
                         return Ok(false)
                     }
-                    for (_,_,reject) in &self.judge(tables)?.1 {
+                    for (_,_,reject) in &tables.answers.1 {
                         live = live.difference(reject);
                     }
                 }

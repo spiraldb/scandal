@@ -629,3 +629,40 @@ fn resident_file_rejection_needs_no_column_layout() {
     let plan = Plan::concat(schema, vec![Arc::new(file), other]).unwrap();
     assert_eq!(first_wave(remote(Arc::new(plan), small_keys(), 2)), [55]);
 }
+
+#[test]
+fn one_worker_can_fill_the_first_trip_from_independent_files() {
+    let files: Vec<_> = (0..8)
+        .map(|i| table(vec![ints([0], &[1], i * 100), ints([1], &[1], i * 100 + 10)]))
+        .collect();
+    let plan = Arc::new(Plan::concat(files[0].dtype().clone(), files).unwrap());
+    let query = Query {
+        rows: None,
+        filter: Some(small_keys().bind(plan.dtype()).unwrap()),
+        ordered: false,
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
+    };
+    let config = Config {
+        workers: 1,
+        reads: 16,
+        link: LinkEstimate::OBJECT_STORE,
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(plan, query, config).unwrap();
+    let mut worker = scan.worker();
+    let mut pending = vec![];
+    loop {
+        let step = worker.step(|| 1).unwrap();
+        pending.extend(std::iter::from_fn(|| scan.next_read(1)));
+        if matches!(step, Progress::Idle) {
+            break;
+        }
+        assert!(matches!(step, Progress::Continue));
+    }
+    let offsets: Vec<_> = pending.iter().map(|read| read.span().offset).collect();
+    for i in 0..8 {
+        assert!(offsets.contains(&(i * 100)));
+    }
+    assert!(offsets.contains(&710), "a cheap projection shares the trip");
+}
