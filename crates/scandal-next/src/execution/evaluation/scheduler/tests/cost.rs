@@ -1,5 +1,7 @@
 use super::*;
-use crate::execution::evaluation::scheduler::tests::ints;
+use crate::execution::evaluation::scheduler::tests::{ints, table};
+use crate::condition::Advice;
+use crate::scan::Wanted;
 use crate::plan::{Cell, Children, Evidence};
 use crate::scan::LinkEstimate;
 use scandal::plan::FieldOrdinal;
@@ -87,4 +89,47 @@ fn twenty_conditions() {
             state.1.remove(k);
         }
     }
+}
+
+#[test]
+fn cheaper_cut_before_the_most_selective_advice() {
+    let session = scandal::session::new_scan_session();
+    let plan = table(vec![ints(0..100, &[100], 0)]);
+    let candidates = [1i64, 10].map(|n| {
+        Advice::new(lt(col("a"), lit(n)).bind(plan.dtype()).unwrap()).unwrap()
+    });
+    let query = Query {
+        filter: None,
+        emit: crate::fields::Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        rows: None,
+        ordered: false,
+        wanted: Wanted::Candidates(candidates.into()),
+    };
+    let scan = Program::new(plan, query, session.clone()).unwrap()
+        .drive(Config::new(session), false).unwrap();
+    let mut worker = scan.driver().unwrap();
+    loop {
+        match scan.step(&mut worker, &|| 0).unwrap() {
+            Progress::Continue => (),
+            Progress::Idle => break,
+            _ => panic!("expected to wait for the projected page"),
+        }
+    }
+    let root = scan.root.load();
+    let d = root.as_deref().unwrap().as_ref().unwrap();
+    let file = d.active[0].load_full().unwrap();
+    // Per input row the tests alone cost 20 + 10 and 1 + 100 with
+    // delivery. Running the second before the first costs 1 + 2 + 1.
+    let book = &d.program.rates;
+    for (i, cut, ns) in [(0, 99, 2000), (1, 90, 100)] {
+        book[&Goal::Test(ConditionId(i))].sample(0, 100, cut, 100, 100, ns);
+    }
+    book[&Goal::Host].returned(100., 100_000);
+    let mut state = (
+        RowSet::from_range(0..100),
+        vec![ConditionId(0), ConditionId(1)],
+        vec![Seen::default(); 2],
+        None,
+    );
+    assert_eq!(file.pick(d, 0, &mut state, None), Some(1));
 }

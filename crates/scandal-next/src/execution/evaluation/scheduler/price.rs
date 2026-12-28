@@ -281,12 +281,14 @@ impl File {
         let plan = Finish::new(&terms, &bills, wait);
         let (mut head, mut best) = plan.base();
         let mut probe = None;
+        let mut paying = SmallVec::<[usize; 4]>::new();
         for (k, rate) in optional {
             let t = terms[k];
             // Commit only the first step, including when a required test
             // should precede a profitable advisory cut (sn-moves).
             let quote = |cut, reject| plan.rank(Some((k, Term { cut, reject, omitted: false, ..t })));
             let (first, expected) = quote(t.cut, t.reject);
+            if expected < plan.base().1 { paying.push(k); }
             if first != k {
                 if expected < best { (head, best, probe) = (first, expected, None) }
                 continue;
@@ -300,6 +302,16 @@ impl File {
             ) && q <= best {
                 (head, best) = (k, q);
                 probe = trial.then_some(rate);
+            }
+        }
+        // Two tests can each pay for themselves against delivery. Price
+        // their common continuation too, so the cheaper cut can go first.
+        if !required && paying.len() > 1 {
+            let mut together = terms.clone();
+            for k in paying { together[k].omitted = false; }
+            let both = Finish::new(&together, &bills, wait).base();
+            if both.1 < best {
+                (head, best, probe) = (both.0, both.1, None);
             }
         }
         let mut offers = Vec::new();
