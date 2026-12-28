@@ -110,7 +110,7 @@ pub fn eval_codes_mask(
     let out_buf = match prim.ptype() {
         PType::U8 => eval_indices(prim.as_slice::<u8>(), val_mask),
         PType::U16 => eval_indices(prim.as_slice::<u16>(), val_mask),
-        PType::U32 => eval_u32(prim.as_slice::<u32>(), val_mask),
+        PType::U32 => eval_indices(prim.as_slice::<u32>(), val_mask),
         PType::U64 => eval_indices(prim.as_slice::<u64>(), val_mask),
         PType::I8 => eval_indices(prim.as_slice::<i8>(), val_mask),
         PType::I16 => eval_indices(prim.as_slice::<i16>(), val_mask),
@@ -248,55 +248,6 @@ fn compare_codes<T: Copy>(codes: &[T], matches: impl Fn(T) -> bool) -> BitBuffer
     BitBuffer::new(words.freeze().into_byte_buffer(), codes.len())
 }
 
-fn eval_u32(codes: &[u32], mask: &Mask) -> BitBuffer {
-    #[cfg(target_arch = "x86_64")]
-    if let Mask::Values(values) = mask
-        && mask.true_count() > 1
-        && mask.false_count() > 1
-        && values.bit_buffer().offset() == 0
-        && values.bit_buffer().inner().len() >= 4
-        && let Ok(len) = u32::try_from(mask.len())
-        && std::is_x86_feature_detected!("avx512f")
-    {
-        // SAFETY: checked CPU support. The bitmap starts at bit zero.
-        return unsafe { simd::lookup(codes, values.bit_buffer().inner().as_slice(), len) };
-    }
-    eval_indices(codes, mask)
-}
-
-#[cfg(target_arch = "x86_64")]
-mod simd {
-    use std::arch::x86_64::*;
-
-    use vortex_buffer::{BitBuffer, BufferMut};
-
-    // Load the word containing the requested bit. Clamp the start to the
-    // last full word even for invalid codes and short final dictionary words.
-    #[target_feature(enable = "avx512f")]
-    pub(super) fn lookup(codes: &[u32], bits: &[u8], len: u32) -> BitBuffer {
-        assert!(bits.len() >= 4);
-        let end = (bits.len() - 4).min((u32::MAX >> 3) as usize);
-        let last = _mm512_set1_epi32(end as i32);
-        let limit = _mm512_set1_epi32(len as i32);
-        let mut words = BufferMut::<u16>::with_capacity(codes.len().div_ceil(16));
-        for chunk in codes.chunks(16) {
-            let active = u16::MAX >> (16 - chunk.len());
-            // SAFETY: only the lanes inside chunk are read. Offsets into
-            // bits are nonnegative and leave at least four readable bytes.
-            unsafe {
-                let code = _mm512_maskz_loadu_epi32(active, chunk.as_ptr().cast());
-                let at = _mm512_min_epu32(_mm512_srli_epi32::<3>(code), last);
-                let word = _mm512_i32gather_epi32::<1>(at, bits.as_ptr().cast());
-                let shift = _mm512_sub_epi32(code, _mm512_slli_epi32::<3>(at));
-                let bit = _mm512_sllv_epi32(_mm512_set1_epi32(1), shift);
-                let valid = _mm512_cmplt_epu32_mask(code, limit);
-                words.push(active & valid & _mm512_test_epi32_mask(word, bit));
-            }
-        }
-        BitBuffer::new(words.freeze().into_byte_buffer(), codes.len())
-    }
-}
-
 fn eval_indices<T: Copy + TryInto<usize>>(codes: &[T], mask: &Mask) -> BitBuffer {
     let index = |code: &T| (*code).try_into().unwrap_or(usize::MAX);
     match mask {
@@ -424,28 +375,6 @@ mod tests {
             );
         }
         Ok(())
-    }
-
-    #[test]
-    fn dictionary_word_tails_and_invalid_codes() {
-        for seed in 0..2000usize {
-            let len = 1 + seed % 577;
-            let values = Mask::from_buffer(BitBuffer::collect_bool(len, |i| (i + seed) % 7 < 3));
-            let codes = (0..seed % 259)
-                .map(|i| match i % 7 {
-                    0 => u32::MAX,
-                    1 => len as u32,
-                    2 => (len - 1) as u32,
-                    _ => ((i * 31 + seed) % len) as u32,
-                })
-                .collect::<Vec<_>>();
-            let bits = super::eval_u32(&codes, &values);
-            assert_eq!(bits, super::eval_indices(&codes, &values));
-            for (code, matched) in codes.into_iter().zip(bits.iter()) {
-                let i = code as usize;
-                assert_eq!(matched, i < len && values.value(i));
-            }
-        }
     }
 
     #[test]
