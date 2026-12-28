@@ -3,7 +3,7 @@
 //! here waits or runs on its own.
 
 use crate::scan::{Memory, Read, paid};
-use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
+use futures::{StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
 use scandal_next_core::work::Charge;
 use std::marker::PhantomData;
@@ -356,9 +356,10 @@ impl<T: Send + Sync + 'static> Load<T> {
         mut read: impl FnMut(Span) -> VortexResult<ByteBuffer>,
         mut wait: impl FnMut() -> VortexResult<()>,
     ) -> VortexResult<Arc<T>> {
-        self.drive(async |load| {
+        loop {
+            if let Some(value) = self.step()? { return Ok(value); }
             let mut progress = false;
-            while let Some(request) = load.next_read() {
+            while let Some(request) = self.next_read() {
                 progress = true;
                 let result = read(request.span());
                 let failed = result.is_err();
@@ -367,10 +368,8 @@ impl<T: Send + Sync + 'static> Load<T> {
                     break;
                 }
             }
-            if progress { Ok(()) } else { wait() }
-        })
-        .now_or_never()
-        .expect("synchronous load")
+            if !progress { wait()? }
+        }
     }
 
     pub async fn run_async<R, W>(
@@ -383,28 +382,15 @@ impl<T: Send + Sync + 'static> Load<T> {
         W: Future<Output = ()>,
     {
         let mut reads = FuturesUnordered::new();
-        self.drive(async |load| {
-            while let Some(request) = load.next_read() {
+        loop {
+            if let Some(value) = self.step()? { return Ok(value); }
+            while let Some(request) = self.next_read() {
                 let future = read(request.span());
                 reads.push(async move { request.complete(0, future.await) });
             }
             if reads.next().await.is_none() {
                 wait().await;
             }
-            Ok(())
-        })
-        .await
-    }
-
-    async fn drive(
-        &mut self,
-        mut advance: impl AsyncFnMut(&mut Self) -> VortexResult<()>,
-    ) -> VortexResult<Arc<T>> {
-        loop {
-            if let Some(value) = self.step()? {
-                return Ok(value);
-            }
-            advance(self).await?;
         }
     }
 
