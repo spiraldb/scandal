@@ -59,8 +59,7 @@ impl Program {
             evaluated += array.len() as u64;
             let mut ctx = self.ctx.clone();
             let ordinary = |array: &ArrayRef, ctx: &mut vortex_array::ExecutionCtx| {
-                let batch = c.input.build(array.len(), |_| Ok(array.clone()))?;
-                c.filter(&batch, ctx)
+                c.filter_column(array, ctx)
             };
             match search.filter(|s| s.current(c)) {
                 Some(s) => s.filter(rows, array, &mut ctx, now, ordinary),
@@ -93,7 +92,7 @@ impl Program {
             }
             RowSet::union_all(hits)
         } else if let [col] = c.input.columns[..]
-            && search.is_some()
+            && (search.is_some() || !c.can_fail())
         {
             let array = selected(&cols[col], span, under)?;
             under.try_intersect_by_rank(&unary(span, &array)?)?
