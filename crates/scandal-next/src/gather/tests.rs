@@ -1442,3 +1442,54 @@ fn a_decoded_column_yields_its_credit_and_can_be_remade() {
     assert_eq!(values(&batch, &g), [1; 16]);
     assert_eq!(g.stats().pages_decoded, 2);
 }
+
+fn first_wave(g: &Arc<Gather>) {
+    while g.turn().unwrap() {}
+    while let Some(read) = g.next_read(0) {
+        land(read);
+    }
+    while g.turn().unwrap() {}
+}
+
+#[test]
+fn open_stream_retires_the_last_decoded_user() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    g.announce(1, Arc::from([1; 16])).unwrap();
+    first_wave(&g);
+    assert_eq!(g.pages_by_row.lock().len(), 1);
+    drop(g.pop().unwrap());
+    g.cancel(1);
+    assert_eq!(g.pages_by_row.lock().len(), 0);
+}
+
+#[test]
+fn head_spends_cached_bytes_before_borrowing() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    g.announce(1, Arc::from([1; 16])).unwrap();
+    first_wave(&g);
+    let job = Ready::Batch(Arc::downgrade(&g.order.lock()[0]));
+    let charge = g.storage(g.io.memory.available() + 1, &job).unwrap();
+    assert_eq!(g.io.memory.debt(), 0);
+    drop(charge);
+}
+
+#[test]
+fn endpoints_do_not_request_the_middle() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    g.announce(1, Arc::from([0; 16])).unwrap();
+    first_wave(&g);
+    assert_eq!(g.packed.load(Relaxed), 2 * 8);
+}
+
+#[test]
+fn repeated_projection_decodes_one_field() {
+    let (source, _) = fixture(1 << 20);
+    let g = Gather::open(source.plan.clone(), vec![0, 0],
+        Config::new(scandal::session::new_scan_session())).unwrap();
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    first_wave(&g);
+    assert_eq!(g.stats().pages_decoded, 1);
+}
