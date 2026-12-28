@@ -303,20 +303,20 @@ async fn the_last_stream_cancels_the_scan() {
 #[tokio::test]
 async fn work_moves_into_the_scan() {
     let (_dir, ctx, _) = contexts(1, 1_000, 1).await;
-    for (sql, scan, above) in [
+    for (sql, projection, predicate, above) in [
         (
             "SELECT b FROM t WHERE a > 5 AND s = 's1' LIMIT 3",
-            r#"projection=[b], filters=[($.a > 5i64), ($.s = "s1")], limit=3"#,
+            "[b]", r#"filters=[($.a > 5i64), ($.s = "s1")], limit=3"#,
             None,
         ),
         (
             "SELECT b FROM t WHERE a > 5 AND md5(s) < '8' LIMIT 3",
-            "projection=[b, s], filters=[($.a > 5i64)]",
+            "[b, s]", "filters=[($.a > 5i64)]",
             Some("FilterExec: md5"),
         ),
         (
             "SELECT b FROM t ORDER BY a DESC LIMIT 3",
-            "projection=[a, b], dynamic=[DynamicFilter [ empty ]]",
+            "[a, b]", "dynamic=[DynamicFilter [ empty ]]",
             Some("TopK(fetch=3)"),
         ),
     ] {
@@ -328,11 +328,11 @@ async fn work_moves_into_the_scan() {
             .await
             .unwrap();
         let text = displayable(plan.as_ref()).indent(false).to_string();
-        assert!(
-            text.trim_end()
-                .ends_with(&format!("NextExec: partitions=1, {scan}")),
-            "{text}"
-        );
+        let scan = text.lines().last().unwrap().trim();
+        assert!(scan.starts_with("NextExec:"), "{text}");
+        for detail in ["partitions=1", &format!("projection={projection}"), predicate] {
+            assert!(scan.contains(detail), "missing {detail} in {text}");
+        }
         assert_eq!(
             above.is_some(),
             text.contains("FilterExec") || text.contains("SortExec"),

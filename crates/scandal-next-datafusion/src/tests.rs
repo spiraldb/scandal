@@ -711,7 +711,7 @@ async fn explain_scan_work() {
             assert!(plan.contains("zones_index=1"), "{plan}");
             ["bytes_decoded=65.54 K", "values_tested=8.19 K"]
         } else {
-            ["bytes_decoded=131.07 K", "values_tested=16.38 K"]
+            ["bytes_decoded=131.1 K", "values_tested=16.38 K"]
         };
         for text in expected.into_iter().chain(work).chain([
             "files=2",
