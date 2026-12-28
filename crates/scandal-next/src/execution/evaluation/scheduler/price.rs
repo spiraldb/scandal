@@ -179,7 +179,7 @@ impl Inputs {
     ) -> bool {
         let price = Price::new(d);
         let book = &d.program.rates;
-        let width = book[&Goal::Field(key)].get(0).width.unwrap_or(1);
+        let width = book[&Work(Goal::Field(key))].get(0).width.unwrap_or(1);
         let n = span.end - span.start;
         let (covered, runs) = coverage(span, live, width);
         let args = &self.args[..self.direct];
@@ -193,7 +193,7 @@ impl Inputs {
         for size in index {
             step.add(price.transfer(size.into(), 1), 1.);
         }
-        step.work += book[&Goal::Field(key)].get(0).recipe() / price.workers;
+        step.work += book[&Work(Goal::Field(key))].get(0).recipe() / price.workers;
         let fine = price.transfer(bytes * covered as f64 / n as f64, runs as usize);
         let proof = price.offer(step, fine, 1., 1., (0., 0.));
         proof.step + proof.residual < coarse.cost(1.)
@@ -244,11 +244,11 @@ impl File {
             !t.is_advice() && !t.must_follow().contains(&first)
         });
         let bounds = state.0.bounds().unwrap();
-        let cpu = |goal| book[&goal].get(0).recipe() / workers;
+        let cpu = |goal| book[&Work(goal)].get(0).recipe() / workers;
         let mut terms = SmallVec::<[Term; 8]>::new();
         let mut streams = SmallVec::<[Trip; 8]>::new();
         let mut bills = SmallVec::<[Bill; 8]>::new();
-        let host = book[&Goal::Host].get(0).filter().0;
+        let host = book[&Work(Goal::Host)].get(0).filter().0;
         let mut optional = SmallVec::<[(usize, History); 4]>::new();
         // A handoff has the same inputs and shared bill as any other
         // continuation. Charge both sides of the handoff per survivor.
@@ -300,7 +300,7 @@ impl File {
         };
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
-            let rate = book[&Goal::Test(id)].get(test.generation());
+            let rate = book[&Work(Goal::Test(id))].get(test.generation());
             state.2[id.0 as usize].generation = rate.version;
             // Until both sides have a price, keep trying the test.
             // A measured zero cut cannot save even an unknown host cost.
@@ -422,7 +422,7 @@ impl File {
                 }
                 let mut offer = |map: Option<usize>, kind, args: &[Piece], count: f64| {
                     let key = (id, col, kind);
-                    let history = d.learning[&key].get(state.2[id.0 as usize].generation);
+                    let history = d.program.rates[&ProofRate(key)].get(state.2[id.0 as usize].generation);
                     let joined = map.is_some_and(|m| self.cold[m].buyer.get().is_some());
                     let mut trip = price.inputs(args, now);
                     trip.work += map.map_or(0., |m| self.cold[m].initial_cost(history)) / workers;
@@ -475,7 +475,7 @@ impl File {
                             proof.residual = (rest.work - extra.work).max(0.) / visits;
                         }
                     }
-                    let age = book[&Goal::Test(id)].get(history.version).opportunities;
+                    let age = book[&Work(Goal::Test(id))].get(history.version).opportunities;
                     if let Some(q) = proof.bid(&plan, k, history, age, joined)
                         && (q < best || q == best && winner.is_none())
                     {
@@ -527,20 +527,20 @@ impl File {
         let mut fields = fields;
         if let Some(w) = winner {
             let a = &offers[w];
-            if !a.joined && !d.learning[&a.key].reserve(a.history) {
+            if !a.joined && !d.program.rates[&ProofRate(a.key)].reserve(a.history) {
                 winner = None
             }
         }
         let chosen = winner.map(|w| &offers[w]);
         if chosen.is_none() {
             if let Some(h) = probe
-                && !book[&Goal::Test(state.1[head])].reserve(h)
+                && !book[&Work(Goal::Test(state.1[head]))].reserve(h)
             {
                 head = plan.base().0;
             }
             if head == state.1.len() {
                 for &id in &state.1 {
-                    book[&Goal::Test(id)].skip(state.2[id.0 as usize].generation);
+                    book[&Work(Goal::Test(id))].skip(state.2[id.0 as usize].generation);
                 }
                 state.1.clear();
                 return Some(head);
@@ -584,7 +584,7 @@ impl File {
                     {
                         continue;
                     }
-                    let age = book[&Goal::Test(a.key.0)]
+                    let age = book[&Work(Goal::Test(a.key.0))]
                         .get(a.history.version)
                         .opportunities;
                     let cost = (a.proof.step - trip.wait.min(a.trip.wait) / a.count) / live;
@@ -601,7 +601,7 @@ impl File {
                 // already share a trip, price those pages on the same flight.
                 if chosen.is_none()
                     && (d.io.link.flying() > 0
-                        || book[&Goal::Test(state.1[head])]
+                        || book[&Work(Goal::Test(state.1[head]))]
                             .get(tests.get(state.1[head]).generation())
                             .trials
                             > 0)
@@ -609,7 +609,7 @@ impl File {
                     && room > 0
                     && state.1.iter().all(|&id| {
                         let test = tests.get(id);
-                        book[&Goal::Test(id)].get(test.generation()).filter().2 != Some(1.)
+                        book[&Work(Goal::Test(id))].get(test.generation()).filter().2 != Some(1.)
                     })
                 {
                     for (col, column) in self.known.iter().enumerate() {
@@ -694,21 +694,20 @@ impl File {
             args,
             ..
         } = offers.swap_remove(w);
-        let learn = &d.learning[&key];
+        let learn = &d.program.rates[&ProofRate(key)];
         let buy = Purchase {
             id: key.0,
             version: history.version,
         };
-        let (goal, trial) = if let Some(index) = map {
+        let goal = if let Some(index) = map {
             if !joined && self.cold[index].buyer.set(buy).is_err() {
                 learn.withdraw(buy);
             }
-            (Goal::Map, Trial::Map(index))
+            Goal::Map(index)
         } else {
-            (Goal::Entries, Trial::Entries(buy, key.1))
+            Goal::Entries(buy)
         };
         fields.unwrap().wants.push(Want::Evidence(i, goal, args));
-        *self.strip(i).trial.lock() = Some(trial);
         None
     }
 }

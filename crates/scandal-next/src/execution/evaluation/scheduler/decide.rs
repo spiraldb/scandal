@@ -39,7 +39,7 @@ impl File {
         d: &Scheduler,
         push: &SendWork<'_>,
         fields: &mut Fields,
-        goal: Goal,
+        ranked: bool,
         i: usize,
         hits: Option<RowSet>,
     ) -> VortexResult<()> {
@@ -113,7 +113,7 @@ impl File {
             drop(state);
             return self.require(d, push, fields, (Goal::Rank, i), keys, &live);
         }
-        if d.prefix && goal != Goal::Rank {
+        if d.prefix && !ranked {
             drop(state);
             self.signal(d, push, i, Goal::Rank);
             return Ok(());
@@ -228,13 +228,7 @@ impl File {
         let mut replaced = vec![];
         let mut state = state;
         let (cols, projected, strip) = (&self.cols, self.known.len(), &self.strip(i).decision);
-        let first = d
-            .advice
-            .iter()
-            .flatten()
-            .copied()
-            .next()
-            .filter(|_| self.rows > 0);
+        let early = self.rows > 0 && d.advice.contains(&true);
         let mut ready = vec![];
         let places = if d.prefix && !state.0.is_empty() {
             d.program.occurrences(cols, &strip.rows, &state.0)?
@@ -278,12 +272,12 @@ impl File {
         if !state.0.is_empty() && state.0.len() < strip.rows.end - strip.rows.start {
             self.compact(d, i, &state.0, None, &mut replaced)?;
         }
-        if first.is_some() {
+        if early {
             let n: usize = d
                 .advice
                 .iter()
                 .enumerate()
-                .filter(|(_, id)| id.is_some())
+                .filter(|(_, yes)| **yes)
                 .map(|(col, _)| covering(&cols[col], &strip.rows).count())
                 .sum();
             self.strip(i).missing.store(n + 1, Release);
@@ -301,7 +295,7 @@ impl File {
             .unwrap_or(strip.rows.end);
         // Advice holding the last of these pages may itself straddle
         // another decision. No independent projection extends this path.
-        let required = if first.is_some() {
+        let required = if early {
             let last = self
                 .strips
                 .partition_point(|(r, _)| r.start < required)
@@ -310,7 +304,7 @@ impl File {
             d.advice
                 .iter()
                 .enumerate()
-                .filter(|(_, id)| id.is_some())
+                .filter(|(_, yes)| **yes)
                 .map(|(col, _)| cols[col].2[page_at(&cols[col], row)].rows.end)
                 .fold(required, u64::max)
         } else {
@@ -321,7 +315,7 @@ impl File {
             .store(self.position(i) + (required - strip.rows.start), Release);
         if !self.ranked && !state.0.is_empty() {
             for (col, c) in cols[..projected].iter().enumerate() {
-                if first.is_some() && d.advice[col].is_none() {
+                if early && !d.advice[col] {
                     continue;
                 }
                 for j in covering(c, &strip.rows) {
@@ -345,14 +339,14 @@ impl File {
                 drop(unused);
             }
         }
-        if let Some(id) = first {
+        if early {
             let (early, late) = ready
                 .into_iter()
-                .partition(|(col, _)| d.advice[*col].is_some());
+                .partition(|(col, _)| d.advice[*col]);
             *self.strip(i).deferred.lock() = late;
             ready = early;
             if self.strip(i).missing.fetch_sub(1, AcqRel) == 1 {
-                self.send(push, Goal::Advice(id), i..i + 1)
+                self.send(push, Goal::Advice, i..i + 1)
             }
         }
         for (col, run) in ready {
@@ -365,7 +359,7 @@ impl File {
                         .0
                         .overlaps_range(page.rows.clone())
                 });
-                if !used && d.advice[col].is_none() {
+                if !used && !d.advice[col] {
                     // No decode or advice to resume. Pay down the users here
                     // instead of queuing one empty turn per projected page.
                     for k in self.users(page) {

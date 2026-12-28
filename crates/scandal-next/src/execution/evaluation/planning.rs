@@ -33,7 +33,7 @@ impl Program {
 
     pub(super) fn publish_samples(&self, samples: &mut Vec<Sample>) {
         for ((goal, version), n, cut, full, units, elapsed) in samples.drain(..) {
-            self.rates[&goal].sample(version, n, cut, full, units, elapsed);
+            self.rates[&Work(goal)].sample(version, n, cut, full, units, elapsed);
         }
     }
 }

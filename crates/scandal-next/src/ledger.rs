@@ -11,7 +11,7 @@ pub enum Kind {
     Refinement,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Purchase {
     pub id: ConditionId,
     pub version: u64,

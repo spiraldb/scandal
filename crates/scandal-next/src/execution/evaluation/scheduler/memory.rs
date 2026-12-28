@@ -81,7 +81,7 @@ impl Scheduler {
                 if file.position(j) == at {
                     return true;
                 }
-                self.advice[col].is_some()
+                self.advice[col]
                     && file.strip(j).deferred.lock().iter().any(|(c, run)| {
                         run.clone().any(|p| {
                             file.users(&file.cols[*c].2[p])

@@ -125,9 +125,9 @@ fn cheaper_cut_before_the_most_selective_advice() {
     // delivery. Running the second before the first costs 1 + 2 + 1.
     let book = &d.program.rates;
     for (i, cut, ns) in [(0, 99, 2000), (1, 90, 100)] {
-        book[&Goal::Test(ConditionId(i))].sample(0, 100, cut, 100, 100, ns);
+        book[&Work(Goal::Test(ConditionId(i)))].sample(0, 100, cut, 100, 100, ns);
     }
-    book[&Goal::Host].returned(100., 100_000);
+    book[&Work(Goal::Host)].returned(100., 100_000);
     let mut state = (
         RowSet::from_range(0..100),
         vec![ConditionId(0), ConditionId(1)],

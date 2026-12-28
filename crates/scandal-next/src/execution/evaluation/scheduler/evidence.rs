@@ -98,7 +98,7 @@ impl Inputs {
         };
         // A single block gives no spacing between internal boundaries.
         if pages > 1 {
-            d.program.rates[&Goal::Field(col)].record_width(fine.rows().div_ceil(pages as u64));
+            d.program.rates[&Work(Goal::Field(col))].record_width(fine.rows().div_ceil(pages as u64));
         }
         let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
         if records && d.io.whole(stream, self.base, rows) {
@@ -306,38 +306,38 @@ impl File {
         before.difference(&tests[id.0 as usize].1)
     }
 
+    pub(super) fn apply_entries(&self, d: &Scheduler, i: usize, buy: Purchase, now: &dyn Fn() -> u64) -> VortexResult<()> {
+        let strip = self.strip(i);
+        let col = d.program.dictionary_column(buy.id).unwrap();
+        let start = now();
+        let mut state = strip.state.lock();
+        let hit = self.dictionary(d, i, buy.id, &mut state.0)?;
+        let seen = &mut state.2[buy.id.0 as usize];
+        seen.entries = true;
+        drop(state);
+        let age = d.program.rates[&Work(Goal::Test(buy.id))]
+            .get(buy.version)
+            .opportunities;
+        d.program.rates[&ProofRate((buy.id, col, Kind::Dictionary))].observe(
+            buy,
+            hit,
+            hit,
+            now().saturating_sub(start),
+            age,
+        );
+        Ok(())
+    }
+
     pub(super) fn apply_proof(
         &self,
         d: &Scheduler,
         push: &SendWork<'_>,
         fields: &mut Fields,
         i: usize,
+        index: usize,
         now: &dyn Fn() -> u64,
     ) -> VortexResult<()> {
         let strip = self.strip(i);
-        let trial = strip.trial.lock().take().unwrap();
-        let index = match trial {
-            Trial::Map(index) => index,
-            Trial::Entries(buy, col) => {
-                let start = now();
-                let mut state = strip.state.lock();
-                let hit = self.dictionary(d, i, buy.id, &mut state.0)?;
-                let seen = &mut state.2[buy.id.0 as usize];
-                seen.entries = true;
-                drop(state);
-                let age = d.program.rates[&Goal::Test(buy.id)]
-                    .get(buy.version)
-                    .opportunities;
-                d.learning[&(buy.id, col, Kind::Dictionary)].observe(
-                    buy,
-                    hit,
-                    hit,
-                    now().saturating_sub(start),
-                    age,
-                );
-                return self.choose(d, push, fields, Goal::Entries, i, None);
-            }
-        };
         let Table {
             range,
             col,
@@ -396,10 +396,10 @@ impl File {
                 drop(tables);
                 let elapsed = now().saturating_sub(started);
                 Event::map_ns.add(elapsed);
-                let history = &d.learning[&(id, *col, *kind)];
+                let history = &d.program.rates[&ProofRate((id, *col, *kind))];
                 if !before.is_empty() {
                     let rows = before.len() as f64;
-                    let age = program.rates[&Goal::Test(id)]
+                    let age = program.rates[&Work(Goal::Test(id))]
                         .get(buy.version)
                         .opportunities;
                     history.observe(
@@ -423,7 +423,7 @@ impl File {
         let (live, pending, ..) = &mut *state;
         pending.retain(|id| !live.difference(&tests[id.0 as usize].1).is_empty());
         drop(state);
-        self.choose(d, push, fields, Goal::Entries, i, None)
+        self.choose(d, push, fields, false, i, None)
     }
 }
 

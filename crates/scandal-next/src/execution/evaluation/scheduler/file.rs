@@ -24,11 +24,6 @@ pub(super) use evidence::Inputs;
 #[path = "order.rs"]
 pub(super) mod order;
 
-enum Trial {
-    Map(usize),
-    Entries(Purchase, usize),
-}
-
 struct Table {
     range: Range<u64>,
     col: usize,
@@ -69,7 +64,6 @@ pub(super) struct File {
 pub(crate) struct Strip {
     decision: Decision,
     state: Mutex<Facts>,
-    trial: Mutex<Option<Trial>>,
     missing: AtomicUsize,
     left: AtomicUsize,
     spans: OnceLock<Vec<Range<u64>>>,
@@ -454,7 +448,6 @@ impl File {
                 deferred: Default::default(),
                 mark: Default::default(),
                 gate: Default::default(),
-                trial: Default::default(),
                 missing: Default::default(),
             }
         })
@@ -535,7 +528,7 @@ impl File {
         push: &SendWork<'_>,
         fields: &mut Fields,
     ) -> VortexResult<()> {
-        let (program, goal) = (&d.program, Goal::Visible(0));
+        let (program, goal) = (&d.program, Goal::Visible);
         let tests = &program.query.conditions;
         let more = if d.speculative {
             1
@@ -599,7 +592,7 @@ impl File {
                 }
             }
             drop(state);
-            self.choose(d, push, fields, goal, i, None)?;
+            self.choose(d, push, fields, goal == Goal::Rank, i, None)?;
             if self.visits.get().is_some() {
                 break;
             }
@@ -660,7 +653,11 @@ impl File {
 
         'units: for i in range {
             match goal {
-                Goal::Map | Goal::Entries => self.apply_proof(d, push, fields, i, now)?,
+                Goal::Map(index) => self.apply_proof(d, push, fields, i, index, now)?,
+                Goal::Entries(buy) => {
+                    self.apply_entries(d, i, buy, now)?;
+                    self.choose(d, push, fields, false, i, None)?;
+                },
                 Goal::Rank if d.top.is_some() => self.compete(d, push, i, seat)?,
                 Goal::Winners => {
                     let strip = self.strip(i);
@@ -669,10 +666,10 @@ impl File {
                 }
                 Goal::Rank => {
                     if i < self.through.load(Acquire) {
-                        self.choose(d, push, fields, goal, i, None)?
+                        self.choose(d, push, fields, goal == Goal::Rank, i, None)?
                     }
                 }
-                Goal::Visible(_) => return self.plan(d, i, expose, push, fields),
+                Goal::Visible => return self.plan(d, i, expose, push, fields),
                 Goal::Field(key) | Goal::Open(key) => {
                     let col = key;
                     let column = &cols[col];
@@ -839,7 +836,7 @@ impl File {
                     let live = state.lock().0.clone();
                     let under = live.difference(accepted);
                     if under.is_empty() {
-                        self.choose(d, push, fields, goal, i, Some(accepted.clone()))?;
+                        self.choose(d, push, fields, goal == Goal::Rank, i, Some(accepted.clone()))?;
                         continue;
                     }
                     let c = tests.get(id);
@@ -877,14 +874,14 @@ impl File {
                     {
                         *lost = true;
                     }
-                    self.choose(d, push, fields, goal, i, Some(hits.union(accepted)))?
+                    self.choose(d, push, fields, goal == Goal::Rank, i, Some(hits.union(accepted)))?
                 }
-                Goal::Advice(_) => {
+                Goal::Advice => {
                     self.release_payload(d, push, fields, seat, now, i)?;
                 }
                 Goal::Emit(col) => {
                     for j in self.users(&cols[col].2[i]) {
-                        if d.advice[col].is_some()
+                        if d.advice[col]
                             && self.strip(j).missing.fetch_sub(1, AcqRel) == 1
                         {
                             self.release_payload(d, push, fields, seat, now, j)?;
