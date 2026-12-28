@@ -301,7 +301,12 @@ impl Scheduler {
             .into_iter()
             .map(|(range, i, kind, cell)| {
                 let mut spans = vec![];
-                crate::decode::needs(&[crate::plan::Need::Value(cell.clone())], &scope, &mut spans, &mut vec![]);
+                crate::decode::needs(
+                    &[crate::plan::Need::Value(cell.clone())],
+                    &scope,
+                    &mut spans,
+                    &mut vec![],
+                );
                 let inputs = scope.keyed(spans).0;
                 Table {
                     left: AtomicUsize::new(

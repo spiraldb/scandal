@@ -137,7 +137,9 @@ impl File {
             }
             Output::Aggregate { keys, requests, .. } => {
                 let started = now();
-                let array = d.grouping.partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
+                let array = d
+                    .grouping
+                    .partials(&batch, keys, requests, &mut seat.1, &mut ctx)?;
                 let elapsed = now().saturating_sub(started);
                 let Some(credit) = d.output_credit(op, &array, &inputs, park) else {
                     return Ok(false);

@@ -492,7 +492,6 @@ mod tests {
     }
 }
 
-
 #[test]
 fn word_transitions_match_run_enumeration_on_sliced_masks() {
     let bits = BitBuffer::collect_bool(513, |i| i % 7 < 4 || (61..130).contains(&i));

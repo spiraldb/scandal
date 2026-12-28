@@ -355,7 +355,9 @@ async fn discovery_reads_the_suffix_or_validates_a_shared_footer() {
     assert_eq!(cold.files().bytes_total(), warm.files().bytes_total());
 
     // A different revision cannot use the previously parsed metadata.
-    gate.put(&"t.parquet".into(), "invalid".into()).await.unwrap();
+    gate.put(&"t.parquet".into(), "invalid".into())
+        .await
+        .unwrap();
     assert!(bind().await.is_err());
     assert_eq!(gate.asked.load(SeqCst), 2);
 }

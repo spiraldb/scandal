@@ -9,9 +9,7 @@ use datafusion::execution::memory_pool::MemoryLimit;
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
-use scandal_next::scan::{
-    Batch, Config, Progress, QueuedReader, Read, ReaderQueue, Scan, Worker,
-};
+use scandal_next::scan::{Batch, Config, Progress, QueuedReader, Read, ReaderQueue, Scan, Worker};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;

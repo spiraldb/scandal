@@ -155,7 +155,9 @@ impl Program {
                 Ok(cache[g].get_or_init(|| child).clone())
             })?;
             let packed = ColumnPlan::packed(
-                column.rows(), field.dtype.clone(), Cell::ready(Arc::new(column)),
+                column.rows(),
+                field.dtype.clone(),
+                Cell::ready(Arc::new(column)),
             );
             parts[i].push(Some(Arc::new(packed)));
             deferred[i] = true;

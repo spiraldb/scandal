@@ -109,10 +109,8 @@ impl NextTable {
         let first = files.first(&session, bank).await.map_err(to_df)?;
         let directory = Arc::clone(&files);
         let recipes = session.clone();
-        let plan = Directory::discover(first, files.len(), move |i| {
-            directory.footer(i, &recipes)
-        })
-        .map_err(to_df)?;
+        let plan = Directory::discover(first, files.len(), move |i| directory.footer(i, &recipes))
+            .map_err(to_df)?;
         let schema = Arc::new(
             session
                 .arrow()

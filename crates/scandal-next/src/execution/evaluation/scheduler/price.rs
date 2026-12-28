@@ -78,25 +78,30 @@ fn coverage(span: &Range<u64>, live: &RowSet, width: u64) -> (u64, u64) {
         return (live.len(), live.run_count());
     }
     if live.is_bitmap() && n.div_ceil(width) < live.len() {
-            let (mut covered, mut runs, mut last) = (0, 0, false);
-            let mut start = span.start;
-            while start < span.end {
-                let end = start.saturating_add(width).min(span.end);
-                let hit = live.overlaps_range(start..end);
-                if hit {
-                    covered += end - start;
-                    runs += u64::from(!last);
-                }
-                last = hit;
-                start = end;
+        let (mut covered, mut runs, mut last) = (0, 0, false);
+        let mut start = span.start;
+        while start < span.end {
+            let end = start.saturating_add(width).min(span.end);
+            let hit = live.overlaps_range(start..end);
+            if hit {
+                covered += end - start;
+                runs += u64::from(!last);
             }
-            return (covered, runs);
+            last = hit;
+            start = end;
+        }
+        return (covered, runs);
     }
     let (mut through, mut covered, mut runs) = (0, 0, 0u64);
     live.visit_runs(|run| {
         let first = (run.start - span.start) / width * width;
-        if through == 0 || first > through { runs += 1 }
-        let end = (run.end - span.start).div_ceil(width).saturating_mul(width).min(n);
+        if through == 0 || first > through {
+            runs += 1
+        }
+        let end = (run.end - span.start)
+            .div_ceil(width)
+            .saturating_mul(width)
+            .min(n);
         covered += end.saturating_sub(first.max(through));
         through = end;
     });
@@ -119,7 +124,12 @@ impl Inputs {
         let width = book.width(key).unwrap_or(1);
         let n = span.end - span.start;
         let (covered, runs) = coverage(span, live, width);
-        let coarse = price.inputs(self.args[..self.direct].iter().filter(|a| unpaid(a)).map(|a| a.0.span.len));
+        let coarse = price.inputs(
+            self.args[..self.direct]
+                .iter()
+                .filter(|a| unpaid(a))
+                .map(|a| a.0.span.len),
+        );
         let mut step = price.inputs(index);
         step.cpu_ns += book.recipe(Goal::Field(key)) / price.workers;
         let fine = Remaining {
