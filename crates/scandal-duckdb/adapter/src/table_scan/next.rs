@@ -513,8 +513,8 @@ impl Host {
             Err(error) => return Polled::Ready(Some(Err(error))),
         };
         let batch = 'drive: loop {
-            // A reader belongs to one uninterrupted turn. No handle
-            // survives into a wait, validation or output conversion.
+            // Only shared positional handles survive a turn. Drop the
+            // private reader before waiting, validation or conversion.
             let epoch = {
                 let mut reader = Reader::default();
                 loop {
