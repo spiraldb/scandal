@@ -397,6 +397,11 @@ async fn directory(dir: &tempfile::TempDir, workers: usize) -> Arc<Host> {
     let _first = crate::tests::export_table(dir).await;
     let path = dir.path().join("t.parquet");
     let table = crate::NextTable::open([&path, &path]).await.unwrap();
+    test_host(table, workers)
+}
+
+#[cfg(test)]
+fn test_host(table: crate::NextTable, workers: usize) -> Arc<Host> {
     let table = &table.0;
     let query = scandal_next::scan::Query {
         rows: None,
@@ -553,4 +558,51 @@ async fn parked_finished_and_cancelled_consumers_release_descriptors() {
         }
         drained().await;
     }
+}
+
+/// A caller may leave an idle stream alive with a waker it will never poll.
+/// The only read must still wake the partition that can drain the scan.
+#[cfg(test)]
+#[test]
+fn a_parked_partition_cannot_keep_the_only_wake() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let host = test_host(crate::tests::export_table(&dir).await, 2);
+            host.before.clone().await.unwrap();
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let busy = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            ready.await.unwrap();
+            let mut first = host.partition();
+            let mut other = host.partition();
+            let mut stalled = std::pin::pin!(first.next(|_| Ok(())));
+            let mut active = std::pin::pin!(async {
+                let mut rows = 0;
+                while let Some(n) = other.next(|b| Ok(b.array.len())).await.unwrap() {
+                    rows += n;
+                }
+                rows
+            });
+            for _ in 0..STEPS {
+                assert!(stalled.as_mut().now_or_never().is_none());
+                assert!(active.as_mut().now_or_never().is_none());
+            }
+            assert!(host.scan.more_reads() > 0);
+            let task = async {
+                assert!(futures::poll!(&mut active).is_pending());
+                release.send(()).unwrap();
+                active.await
+            };
+            let rows = tokio::time::timeout(std::time::Duration::from_secs(10), task).await.unwrap();
+            assert_eq!(rows, 70_000);
+            busy.await.unwrap();
+        });
 }
