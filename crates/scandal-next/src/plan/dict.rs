@@ -13,7 +13,7 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
 
 use super::{
-    Bound, Cell, ColumnPlan, DType, Evidence, Piece, Requests, Shape, Span, Step, VortexSession,
+    Bound, Cell, Children, ColumnPlan, DType, Evidence, Piece, Requests, Shape, Span, Step, VortexSession,
 };
 use crate::condition::{Dictionary, Zone, ZoneTable};
 
@@ -82,6 +82,21 @@ impl ColumnPlan {
 
     /// One value in every row, with the zone that says so.
     pub fn constant(rows: u64, value: Scalar) -> Self {
+        if let DType::Struct(fields, _) = value.dtype() {
+            // A struct projects by field. Its validity masks every child,
+            // including required children of a null struct.
+            let structure = value.as_struct();
+            let mut values = structure.fields_iter();
+            let children = fields.fields().map(|ty| {
+                let field = values.as_mut().and_then(Iterator::next)
+                    .unwrap_or_else(|| Scalar::default_value(&ty));
+                Arc::new(Self::constant(rows, field))
+            });
+            let valid = value.dtype().is_nullable()
+                .then(|| Arc::new(Self::constant(rows, (!value.is_null()).into())));
+            return Self::structure(rows, value.dtype().clone(), Children::resident(children.collect()), valid)
+                .expect("constant validity follows the struct type");
+        }
         let table = Cell::bind(Cell::ready(value.clone()), move |value, session| {
             let zone = Zone::from_constant(&value, rows);
             Ok(Step::Ready(
