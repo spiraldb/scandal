@@ -14,6 +14,16 @@ impl Dice {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Input {
+    Scan,
+    Group,
+    Directory,
+    Load,
+    #[cfg(feature = "gather")]
+    Gather,
+}
+
 enum Job {
     Scan(Option<scan::Scan>, Vec<Option<scan::Worker>>),
     #[cfg(feature = "gather")]
@@ -49,7 +59,7 @@ enum Event {
 }
 
 impl Host {
-    fn new(r: &mut Dice, bank: Arc<scan::Memory>, session: &VortexSession, kind: u64) -> Self {
+    fn new(r: &mut Dice, bank: Arc<scan::Memory>, session: &VortexSession, kind: Input) -> Self {
         let n = 1 + r.pick(4);
         let seats = (1 << n) - 1;
         let depth = 1 + r.pick(4);
@@ -65,7 +75,7 @@ impl Host {
             ..Config::new(session.clone())
         };
         let mark = Arc::new(AtomicI64::new(6));
-        if kind == 1 {
+        if matches!(kind, Input::Load) {
             let spans = (0..3).map(|i| Span { object: 0, offset: i * 100, len: 4 }).collect::<Vec<_>>();
             let cell = Cell::read(spans, |_| Ok(Step::Ready((), 0)));
             let bell = ready.clone();
@@ -79,7 +89,7 @@ impl Host {
                 job: Job::Load(Box::new(load)), mark, cancelled: false,
             };
         }
-        let files = 1 + r.pick(3);
+        let files = if matches!(kind, Input::Scan | Input::Directory) { 1 + r.pick(3) } else { 1 };
         let groups = (0..files).map(|f| {
             let offset = f as u64 * 1_000_000;
             let mut col = |base| {
@@ -91,10 +101,21 @@ impl Host {
             };
             table(vec![col(0), col(100000)])
         }).collect::<Vec<_>>();
-        let plan = Arc::new(Plan::concat(groups[0].dtype().clone(), groups).unwrap());
+        let dtype = groups[0].dtype().clone();
+        let plan = match kind {
+            Input::Directory => {
+                let cells = groups.into_iter().enumerate().map(|(i, file)| {
+                    let span = Span { object: 0, offset: 500_000 + i as u64, len: 1 };
+                    Cell::read(span, move |_| Ok(Step::Ready(file.clone(), 0)))
+                }).collect();
+                Arc::new(crate::plan::Directory::plan(dtype, cells))
+            }
+            Input::Scan => Arc::new(Plan::concat(dtype, groups).unwrap()),
+            _ => groups.into_iter().next().unwrap(),
+        };
         let root = plan.dtype();
         #[cfg(feature = "gather")]
-        if kind == 2 {
+        if matches!(kind, Input::Gather) {
             let g = crate::gather::Gather::open(plan.clone(), vec![0, 1], config).unwrap();
             for id in 0..3 {
                 let rows = (0..3).map(|_| r.pick(plan.rows() as usize) as u64).collect::<Vec<_>>();
@@ -146,7 +167,8 @@ impl Host {
         self.ready.load(Relaxed) & (self.seats | if pull { READER } else { 0 })
     }
 
-    fn turn(&mut self, r: &mut Dice, now: u64) -> Event {
+    fn turn(&mut self, r: &mut Dice, clock: &std::cell::Cell<u64>, tick: u64) -> Event {
+        let now = clock.get();
         let mut ready = self.runnable();
         let choice = r.pick(ready.count_ones() as usize + self.flying.len());
         if choice < self.flying.len() {
@@ -214,7 +236,10 @@ impl Host {
             return Event::Leave(i);
         }
         let step = match &mut self.job {
-            Job::Scan(_, workers) => workers[i].as_mut().unwrap().step(|| now),
+            Job::Scan(_, workers) => workers[i].as_mut().unwrap().step(|| {
+                clock.set(clock.get() + tick);
+                clock.get()
+            }),
             Job::Load(l) => {
                 if l.step().unwrap().is_none() {
                     self.ready.fetch_or(READER, Relaxed);
@@ -252,14 +277,14 @@ impl Host {
     }
 }
 
-fn simulate(seed: u64, session: &VortexSession) {
+fn simulate(seed: u64, session: &VortexSession, inputs: [Input; 2], tick: u64) {
     let mut r = Dice(seed + 1);
     let bank = scan::Memory::new([1, 4, 32, 256, 65536][r.pick(5)]);
     let mut hosts = (0..1 + r.pick(2)).map(|i| {
-        Host::new(&mut r, bank.clone(), session, if i == 0 { 0 } else { seed / 2 % 4 })
+        Host::new(&mut r, bank.clone(), session, inputs[i])
     }).collect::<Vec<_>>();
     let mut log = VecDeque::with_capacity(50);
-    let mut now = 0;
+    let clock = std::cell::Cell::new(0);
     for _ in 0..10000 {
         let first = r.pick(hosts.len());
         let Some(i) = [first, 0, hosts.len()-1].into_iter().find(|&i| {
@@ -268,9 +293,9 @@ fn simulate(seed: u64, session: &VortexSession) {
             if hosts.iter().all(|h| h.seats == 0) { return }
             break;
         };
-        now += 1 + r.pick(100000) as u64;
+        clock.set(clock.get() + 1 + r.pick(100_000) as u64);
         let h = &mut hosts[i];
-        let event = h.turn(&mut r, now);
+        let event = h.turn(&mut r, &clock, tick);
         if log.len() == 50 { log.pop_front(); }
         log.push_back((i, event, h.seats, h.runnable(), bank.drawn()));
     }
@@ -283,6 +308,28 @@ fn generated_parking() {
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(2000, |s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
     for seed in first..first + cases {
-        simulate(seed, &session);
+        let primary = match seed % 8 {
+            0 => Input::Scan,
+            1 => Input::Directory,
+            _ => Input::Group,
+        };
+        let peer = match seed / 8 % 4 {
+            0 => Input::Scan,
+            1 => Input::Load,
+            #[cfg(feature = "gather")]
+            2 => Input::Gather,
+            _ => Input::Group,
+        };
+        let tick = [0, 100, 100_000][(seed % 3) as usize];
+        simulate(seed, &session, [primary, peer], tick);
+    }
+}
+
+#[test]
+fn last_pull_and_top_n_retirement() {
+    let session = scandal::session::new_scan_session();
+    // Dead queue entry, refused pull, ranker leaving with one peer parked.
+    for seed in [6, 11, 49228] {
+        simulate(seed, &session, [Input::Scan; 2], 0);
     }
 }
