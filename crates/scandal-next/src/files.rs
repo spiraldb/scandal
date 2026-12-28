@@ -1,9 +1,11 @@
 //! A bind and its executions share pins. Only readers own open files.
 use once_cell::race::OnceBox;
 use rustc_hash::FxHashMap;
+use scandal::io::ObjectRevision;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 
@@ -20,6 +22,27 @@ pub fn object_name(path: &[u8], args: &[String]) -> Vec<u8> {
         name.extend_from_slice(arg.as_bytes());
     }
     name
+}
+
+/// Both filesystem clocks must have passed the coarse timestamp tick.
+/// The host supplies the observation time, including when checking saved rows.
+pub fn local_revision(len: u64, modified: SystemTime, id: [u64; 4], now: SystemTime) -> Vec<u8> {
+    let changed = u32::try_from(id[3])
+        .ok()
+        .and_then(|ns| UNIX_EPOCH.checked_add(Duration::new(id[2], ns)));
+    let mature = |t| now.duration_since(t).is_ok_and(|age| age.as_secs() >= 1);
+    if cfg!(unix) && mature(modified) && changed.is_some_and(mature) {
+        format!("local:{len}:{modified:?}:{id:?}").into_bytes()
+    } else {
+        vec![]
+    }
+}
+
+pub fn object_revision(len: u64, revision: &ObjectRevision) -> Vec<u8> {
+    revision
+        .validators()
+        .map(|v| format!("object:{:?}", (len, v.etag(), v.version())).into_bytes())
+        .unwrap_or_default()
 }
 
 pub type Pins = Arc<[std::sync::OnceLock<Arc<Object>>]>;

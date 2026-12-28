@@ -97,7 +97,9 @@ impl NextExec {
         let mut position_slot = None;
         let mut output = None;
         if let Some(fields) = table.2.take()
-            && let Some(slot) = projection.iter().position(|&i| i == table.0.schema.fields().len())
+            && let Some(slot) = projection
+                .iter()
+                .position(|&i| i == table.0.schema.fields().len())
         {
             output = Some(Arc::new(fields.project(&projection)?));
             position_slot = Some(slot);

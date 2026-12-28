@@ -83,8 +83,10 @@ impl ExecutionPlan for PositionGather {
         let mut next = (*self).clone();
         next.input = Arc::clone(input);
         let partitions = input.output_partitioning().partition_count();
-        next.properties = Arc::new(PlanProperties::clone(&self.properties)
-            .with_partitioning(Partitioning::UnknownPartitioning(partitions)));
+        next.properties = Arc::new(
+            PlanProperties::clone(&self.properties)
+                .with_partitioning(Partitioning::UnknownPartitioning(partitions)),
+        );
         Ok(Arc::new(next))
     }
     fn with_new_children(self: Arc<Self>, children: Vec<Plan>) -> Result<Plan> {
@@ -95,7 +97,11 @@ impl ExecutionPlan for PositionGather {
             ),
         )
     }
-    fn execute(&self, partition: usize, task: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+    fn execute(
+        &self,
+        partition: usize,
+        task: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
         let (input, key, left, slot) = (&self.input, self.key, self.left, self.slot);
         let size = task.session_config().batch_size();
         let input =
@@ -135,7 +141,11 @@ impl ExecutionPlan for PositionGather {
                     .downcast_ref::<UInt64Array>()
                     .ok_or_else(|| plan_datafusion_err!("expected UInt64 positions"))?;
                 take.announce(0, ids.iter().map(|i| i.unwrap_or(u64::MAX)).collect())?;
-                let crate::TakeBatch { batch: payload, missing, .. } = take
+                let crate::TakeBatch {
+                    batch: payload,
+                    missing,
+                    ..
+                } = take
                     .next_batch()
                     .await?
                     .ok_or_else(|| plan_datafusion_err!("missing delivery"))?;
@@ -208,7 +218,9 @@ impl PhysicalOptimizerRule for PositionJoin {
                         {
                             let properties = PlanProperties::new(
                                 EquivalenceProperties::new(node.schema()),
-                                Partitioning::UnknownPartitioning(input.output_partitioning().partition_count()),
+                                Partitioning::UnknownPartitioning(
+                                    input.output_partitioning().partition_count(),
+                                ),
                                 EmissionType::Incremental,
                                 Boundedness::Bounded,
                             );

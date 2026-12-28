@@ -690,8 +690,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
             context,
             unsafe { &mut *state.cast() },
             fields,
-            id,
-            ids,
+            (id, ids),
             chunk,
             keep,
         )

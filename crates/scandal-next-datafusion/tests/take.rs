@@ -48,7 +48,11 @@ async fn independent_epochs() -> Result<()> {
         )?;
         take.cancel(1);
         take.announce(7, Arc::from([2]))?;
-        let TakeBatch { id, batch: rows, missing } = announced(&mut take).await?;
+        let TakeBatch {
+            id,
+            batch: rows,
+            missing,
+        } = announced(&mut take).await?;
         assert_eq!(id, 2);
         assert_eq!(missing, [1, 3]);
         assert_eq!(
@@ -63,7 +67,11 @@ async fn independent_epochs() -> Result<()> {
         take.announce(3, Arc::from([4, 4]))?;
         take.end();
         if i != 0 {
-            let TakeBatch { id, batch: nulls, missing } = announced(&mut take).await?;
+            let TakeBatch {
+                id,
+                batch: nulls,
+                missing,
+            } = announced(&mut take).await?;
             assert_eq!(id, 3);
             assert!(missing.is_empty());
             assert_eq!(
@@ -168,10 +176,7 @@ async fn sql_positions() -> Result<()> {
         ),
         ("select x from t where p=2".into(), vec![2]),
         ("select count(*) from t where p in (2,3,4)".into(), vec![2]),
-        (
-            "select x from t order by p desc limit 1".into(),
-            vec![7],
-        ),
+        ("select x from t order by p desc limit 1".into(), vec![7]),
         (
             "select x*10+score from scores join t on p=addr order by score".into(),
             vec![60, 11, 62],
@@ -307,7 +312,7 @@ async fn remote_revision_checks_already_pinned_files() -> Result<()> {
     let store = Arc::new(InMemory::new());
     ctx.register_object_store(
         ListingTableUrl::parse("test://tables/")?.get_url(),
-        store.clone(),
+        Arc::<InMemory>::clone(&store),
     );
     let batch = RecordBatch::try_from_iter([(
         "x",

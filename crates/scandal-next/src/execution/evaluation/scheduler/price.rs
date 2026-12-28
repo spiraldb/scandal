@@ -687,6 +687,9 @@ mod review {
             wait: 30.,
             ..Default::default()
         };
-        assert_eq!(super::super::finish::rest(&[flight, other], &[0, 1], &[], None), 61.);
+        assert_eq!(
+            super::super::finish::rest(&[flight, other], &[0, 1], &[], None),
+            61.
+        );
     }
 }

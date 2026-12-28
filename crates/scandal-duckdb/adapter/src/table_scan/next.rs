@@ -980,7 +980,7 @@ impl super::TableBindState {
         bound
             .files
             .list
-            .position_revision(|version| version.revision(0))
+            .position_revision(Snapshot::position_revision)
     }
 
     // The pipeline lends one input at a time. Keep its most recent
@@ -990,8 +990,7 @@ impl super::TableBindState {
         context: cpp::duckdb_client_context,
         state: &mut super::TakeState,
         fields: &[usize],
-        id: u64,
-        ids: &[u64],
+        (id, ids): (u64, &[u64]),
         chunk: Option<&mut DataChunkRef>,
         keep: &mut [u32],
     ) -> VortexResult<usize> {

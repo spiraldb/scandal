@@ -233,10 +233,7 @@ impl Gather {
     }
 
     fn enqueue(&self, id: u64, positions: Arc<[u64]>) -> VortexResult<()> {
-        vortex_ensure!(
-            positions.len() <= self.batch_rows,
-            "batch too large"
-        );
+        vortex_ensure!(positions.len() <= self.batch_rows, "batch too large");
         let batch = Arc::new(Batch::new(id, positions, self));
         let mut order = self.order.lock();
         if let Some(e) = self.failure.get().cloned() {

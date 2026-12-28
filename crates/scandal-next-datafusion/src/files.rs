@@ -81,24 +81,15 @@ impl Version {
 
     pub(crate) fn revision(&self) -> Vec<u8> {
         match self {
-            Version::Local(len, modified, id) => {
-                let changed = u32::try_from(id[3]).ok().and_then(|ns| {
-                    std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(id[2], ns))
-                });
-                let mature =
-                    |t: std::time::SystemTime| t.elapsed().is_ok_and(|age| age.as_secs() >= 1);
-                if cfg!(unix) && mature(*modified) && changed.is_some_and(mature) {
-                    format!("local:{len}:{modified:?}:{id:?}").into_bytes()
-                } else {
-                    vec![]
-                }
-            }
+            Version::Local(len, modified, id) => scandal_next::files::local_revision(
+                *len,
+                *modified,
+                *id,
+                std::time::SystemTime::now(),
+            ),
             Version::Store(m) => {
                 scandal::io::ObjectRevision::validated(m.e_tag.as_deref(), m.version.as_deref())
-                    .and_then(|revision| {
-                        let v = revision.validators()?;
-                        Some(format!("object:{:?}", (m.size, v.etag(), v.version())).into_bytes())
-                    })
+                    .map(|revision| scandal_next::files::object_revision(m.size, &revision))
                     .unwrap_or_default()
             }
         }

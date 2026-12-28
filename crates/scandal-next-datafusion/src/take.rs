@@ -117,7 +117,10 @@ impl NextTable {
 
 impl Take {
     pub fn announce(&mut self, id: u64, positions: Arc<[u64]>) -> Result<()> {
-        self.gather.announce(id, positions).map_err(to_df).inspect_err(|_| self.stop())
+        self.gather
+            .announce(id, positions)
+            .map_err(to_df)
+            .inspect_err(|_| self.stop())
     }
 
     pub fn cancel(&self, id: u64) {
@@ -147,11 +150,25 @@ impl Take {
             Ok(Some(item)) => {
                 let missing = item.missing().to_vec();
                 let options = ArrowExportOptions::default().with(CompactBuffers(false));
-                self.export.export(item.array, &options, &mut self.ctx)
-                    .map(|batch| Some(TakeBatch { id: item.id, batch, missing }))
+                self.export
+                    .export(item.array, &options, &mut self.ctx)
+                    .map(|batch| {
+                        Some(TakeBatch {
+                            id: item.id,
+                            batch,
+                            missing,
+                        })
+                    })
                     .map_err(to_df)
             }
-            Ok(None) => self.table.0.files.validate(None).await.map(|_| None).map_err(to_df),
+            Ok(None) => self
+                .table
+                .0
+                .files
+                .validate(None)
+                .await
+                .map(|_| None)
+                .map_err(to_df),
             Err(e) => Err(e),
         };
         if !matches!(result, Ok(Some(_))) {

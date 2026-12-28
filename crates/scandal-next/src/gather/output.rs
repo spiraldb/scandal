@@ -14,9 +14,11 @@ use vortex_array::{
     validity::Validity,
 };
 
+type Parts = Arc<Vec<ArrayRef>>;
+
 #[derive(Default)]
 struct Column {
-    parts: Arc<Vec<ArrayRef>>,
+    parts: Parts,
     lanes: Arc<Vec<(u32, u64)>>,
 }
 
@@ -300,7 +302,7 @@ impl Batch {
 // Resolve an announcement against the already paid blocks before opening
 // children again. Only complete, aligned ranges can share an ordinal map.
 impl Gather {
-    pub(super) fn resident(&self) -> (Vec<(u64, u64)>, Vec<Arc<Vec<ArrayRef>>>) {
+    pub(super) fn resident(&self) -> (Vec<(u64, u64)>, Vec<Parts>) {
         let Some(&first) = self.columns.first() else {
             return Default::default();
         };
@@ -346,7 +348,7 @@ impl Batch {
         self: &Arc<Self>,
         g: &Gather,
         ranges: &[(u64, u64)],
-        parts: &[Arc<Vec<ArrayRef>>],
+        parts: &[Parts],
     ) -> bool {
         if ranges.is_empty() || ranges.len() > u32::MAX as usize {
             return false;

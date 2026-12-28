@@ -15,9 +15,7 @@ use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt, stream};
 use scandal_datafusion::expr::is_infallible;
-use scandal_datafusion::{
-    TranslatedFilter, default_scandal_session, translate_logical_expr,
-};
+use scandal_datafusion::{TranslatedFilter, default_scandal_session, translate_logical_expr};
 use scandal_next::plan::{Directory, Plan};
 use scandal_next::scan::Memory;
 use scandal_next::values::Store;
@@ -376,7 +374,11 @@ impl TableProvider for NextTable {
         let mut predicates = Vec::new();
         let mut limit = limit;
         for filter in filters {
-            if let Some(ids) = self.2.as_ref().and_then(|s| crate::exec::position::restriction(s, filter)) {
+            if let Some(ids) = self
+                .2
+                .as_ref()
+                .and_then(|s| crate::exec::position::restriction(s, filter))
+            {
                 rows = Some(match rows {
                     None => ids,
                     Some(old) => old.intersect(&ids),
@@ -399,7 +401,11 @@ impl TableProvider for NextTable {
             _ => self.clone(),
         };
         let mut scan = NextExec::try_new(
-            table, projection, predicates, limit, state.config().target_partitions(),
+            table,
+            projection,
+            predicates,
+            limit,
+            state.config().target_partitions(),
         )?;
         scan.addresses = rows;
         Ok(Arc::new(scan))
