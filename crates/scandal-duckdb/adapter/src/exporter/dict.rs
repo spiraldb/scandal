@@ -272,7 +272,7 @@ mod tests {
             let offset = seed % 64;
             let len = seed % 193 + 1;
             let input = (0..offset + len + 3)
-                .map(|i| (!(i + seed).is_multiple_of(seed % 17 + 2)).then_some((i % 3) as u32))
+                .map(|i| (!(i + seed).is_multiple_of(seed % 17 + 2)).then_some([0u32, 1, 2][i % 3]))
                 .collect::<Vec<_>>();
             let arr = DictArray::try_new(
                 PrimitiveArray::from_option_iter(input.iter().copied()).into_array(),

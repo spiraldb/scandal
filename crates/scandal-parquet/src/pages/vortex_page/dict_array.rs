@@ -539,6 +539,10 @@ fn expand(
         } else {
             u64::MAX >> (64 - n)
         };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "each SIMD instruction consumes only the next 16 mask bits"
+        )]
         for shift in (0..n).step_by(16) {
             let load = (word >> shift) as u16;
             let store = (selected >> shift) as u16;
@@ -611,7 +615,7 @@ mod tests {
                 BitBuffer::collect_bool(len + 3, |i| i % (1 + seed % 19) != 0).slice(3..len + 3);
             let rows =
                 BitBuffer::collect_bool(len + 5, |i| i % (1 + seed % 23) != 0).slice(5..len + 5);
-            let values = (1..=valid.true_count() as u32).collect::<Vec<_>>();
+            let values = (1u32..).take(valid.true_count()).collect::<Vec<_>>();
             let mut codes = BufferMut::empty();
             let mut out = BitBufferMut::with_capacity(len);
             // SAFETY: checked both target features.
