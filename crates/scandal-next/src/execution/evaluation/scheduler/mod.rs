@@ -749,7 +749,7 @@ impl Scheduler {
             let ns = now().saturating_sub(t);
             self.host
                 .store(halfway(self.host.load(Relaxed), ns), Relaxed);
-            if self.speculative && self.top.is_none() && !self.prefix {
+            if self.top.is_none() && !self.prefix {
                 self.program.rates[&Work(Goal::Host)].returned(rows, ns);
             }
         }

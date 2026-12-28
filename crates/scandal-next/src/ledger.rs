@@ -197,6 +197,10 @@ impl History {
         (cut, empty.min(cut))
     }
 
+    pub(crate) fn mean_ns(&self) -> Option<f64> {
+        (self.trials > 0).then(|| self.elapsed / self.trials as f64)
+    }
+
     pub(crate) fn recipe(&self) -> f64 {
         self.elapsed / self.units.max(1.)
     }

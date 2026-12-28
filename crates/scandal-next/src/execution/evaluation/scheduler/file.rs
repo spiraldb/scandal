@@ -80,13 +80,14 @@ pub(crate) struct Strip {
 
 impl Scheduler {
     // During description we can still divide row tests. At projection the
-    // survivors are exact and existing host batches can change hands for free.
-    fn shares(&self, lanes: usize, describing: Option<u64>) -> impl Fn(u64) -> usize {
+    // survivors are exact and existing host batches need only dispatch.
+    fn shares(&self, lanes: usize, before_tests: bool, setup: u64) -> impl Fn(u64) -> usize {
         let program = &self.program;
-        let (rate, saved, _) = program.rates[&Work(Goal::Groups)].get(0).filter();
+        let groups = program.rates[&Work(Goal::Groups)].get(0);
+        let (rate, saved, _) = groups.filter();
         let mut cpu = rate.unwrap_or(1.);
         let mut turns = 2; // assembly and delivery
-        if describing.is_some() {
+        if before_tests {
             for c in program.query.conditions.iter() {
                 if c.page_test().is_none() {
                     cpu += program.rates[&Work(Goal::Test(c.id()))]
@@ -98,14 +99,13 @@ impl Scheduler {
                 turns += 1;
             }
         }
-        // Until the first completed turn use the current one. Until the
-        // host returns a batch, estimate its part at one turn too.
-        let turn = match self.cover().0 {
-            0 => describing.unwrap_or_default(),
-            ns => ns,
-        } as f64;
+        // A turn decoding a page says nothing about the fixed cost of
+        // assembling a batch. Until a batch has been made use the current
+        // setup time. Until the host returns use the same estimate for it.
+        let turn = self.cover().0 as f64;
+        let assembly = groups.mean_ns().unwrap_or(setup as f64);
         let host = match self.host.load(Relaxed) {
-            0 => turn,
+            0 => assembly,
             ns => ns as f64,
         };
         let dispatch = match self.movement.load(Relaxed) {
@@ -114,11 +114,20 @@ impl Scheduler {
         } * turns as f64;
         let ready = self.scan.stock() as f64 * turn + self.output.len() as f64 * host;
         let workers = self.workers as f64;
-        let output = if describing.is_some() {
+        let output = if before_tests {
             0.
         } else if program.query.aggregate().is_some() {
             1. - saved
         } else {
+            // A projection also divides the host's row work. Its elapsed
+            // return still charges the extra batch in full. Start at one
+            // operation per projected column.
+            let (input, _) = program.query.projection.as_ref().unwrap();
+            cpu += program.rates[&Work(Goal::Host)]
+                .get(0)
+                .filter()
+                .0
+                .unwrap_or(input.columns.len() as f64);
             1.
         };
         move |rows| {
@@ -130,7 +139,7 @@ impl Scheduler {
                 (ready + work) / workers,
                 dispatch,
                 batches,
-                turn + host,
+                assembly + host,
             )
         }
     }
@@ -384,7 +393,7 @@ impl Scheduler {
         // wave of work as if it ran alongside the first.
         let lanes = self.workers / self.spans(strips.len()).max(1);
         if lanes > 1 && rows > 0 {
-            let share = self.shares(lanes, Some(elapsed()));
+            let share = self.shares(lanes, true, elapsed());
             strips = strips
                 .into_iter()
                 .flat_map(|r| {
@@ -1070,7 +1079,7 @@ impl File {
                         d.workers.saturating_sub(d.scan.stock()).max(1)
                     };
                     if lanes > 1 {
-                        lanes = d.shares(lanes, None)(live.len());
+                        lanes = d.shares(lanes, false, now().saturating_sub(fields.at))(live.len());
                     }
                     // Hand off complete host batches when they exist. Otherwise
                     // cut once by surviving rank and share those boundaries.
