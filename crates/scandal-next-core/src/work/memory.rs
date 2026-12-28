@@ -43,6 +43,22 @@ pub struct Waiter {
 }
 
 impl Waiter {
+    // A paused client can keep the bank overdrawn indefinitely. One wake
+    // covers all published work of an owner. Keep every unfinished handshake.
+    fn subscribed(waiting: &mut Vec<Self>, owner: &Weak<Wake>) -> bool {
+        let mut found = false;
+        waiting.retain(|w| {
+            if w.owner.strong_count() == 0 {
+                return false;
+            }
+            if w.owner.ptr_eq(owner) && w.ready.load(Acquire) {
+                return !std::mem::replace(&mut found, true);
+            }
+            true
+        });
+        found
+    }
+
     pub fn park(self) {
         if self.ready.swap(true, AcqRel)
             && let Some(wake) = self.owner.upgrade()
@@ -124,10 +140,7 @@ impl Memory {
             return true;
         }
         let id = Arc::downgrade(owner);
-        if !b
-            .iter()
-            .any(|w| w.owner.ptr_eq(&id) && w.ready.load(Acquire))
-        {
+        if !Waiter::subscribed(&mut b, &id) {
             b.push(Waiter {
                 owner: id,
                 ready: Arc::new(AtomicBool::new(true)),
@@ -180,6 +193,7 @@ impl Memory {
             return Ok(credit);
         }
         let id = Arc::downgrade(owner);
+        Waiter::subscribed(&mut b, &id);
         let ready = Arc::new(AtomicBool::new(false));
         b.push(Waiter {
             owner: Weak::clone(&id),
@@ -294,4 +308,25 @@ fn a_live_pool_observes_smaller_and_larger_limits() {
     assert_eq!(bank.available(), 4);
     drop(charge);
     assert_eq!(bank.available(), 12);
+}
+
+#[cfg(all(test, not(loom)))]
+#[test]
+fn retries_in_debt_keep_the_unpublished_wake_separate() {
+    let bank = Memory::new(1);
+    let loan = bank.borrow(2);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hit = calls.clone();
+    let owner: Arc<Wake> = Arc::new(move || {
+        hit.fetch_add(1, Relaxed);
+    });
+    let pending = bank.take(1, false, &owner).err().unwrap();
+    for _ in 0..100 {
+        bank.take(1, false, &owner).err().unwrap().park();
+    }
+    assert!(!bank.available_or_wait(&owner));
+    drop(loan);
+    assert_eq!(calls.load(Relaxed), 1);
+    pending.park();
+    assert_eq!(calls.load(Relaxed), 2);
 }

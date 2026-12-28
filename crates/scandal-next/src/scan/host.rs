@@ -67,7 +67,7 @@ pub struct Config {
     /// Private byte limit when the host supplies no shared bank.
     pub memory: usize,
     /// Scans sharing a host pool use its bank in place of the private limit.
-    /// One head at a time can borrow. The bank includes queued output until pop.
+    /// One head per client can borrow. The bank includes queued output until pop.
     /// Physical read buffers retained by the host keep their charge until dropped.
     pub bank: Option<Arc<super::Memory>>,
     /// What the host expects of the link, for the first round trips. Measurements replace it.
