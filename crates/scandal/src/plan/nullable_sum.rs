@@ -13,9 +13,28 @@ use vortex_error::{VortexResult, vortex_bail, vortex_err};
 use vortex_session::{VortexSession, registry::CachedId};
 
 #[derive(Clone, Debug)]
-pub struct NullableSum;
+pub enum NullableSum {
+    /// Merge the exact decimal state before applying the host's result width.
+    Exact,
+    /// The consumer checks each signed addition at DECIMAL(38, scale).
+    CheckedDecimal,
+}
 
 type Args<'a> = AggregateArgs<'a, NumericalAggregateOpts>;
+
+impl NullableSum {
+    pub(super) const ROW_DIGITS: u8 = u64::MAX.ilog10() as u8 + 1;
+
+    // A decimal total can gain up to twenty digits over a u64 domain.
+    // SumV2 adds ten. Supply the other ten without casting input arrays.
+    fn state_input(opts: &NumericalAggregateOpts, input: &DType) -> Option<DType> {
+        if input.is_decimal() {
+            SumV2.return_dtype(opts, input)
+        } else {
+            Some(input.clone())
+        }
+    }
+}
 
 impl AggregateFnVTable for NullableSum {
     type Options = NumericalAggregateOpts;
@@ -23,7 +42,11 @@ impl AggregateFnVTable for NullableSum {
 
     fn id(&self) -> AggregateFnId {
         static ID: CachedId = CachedId::new("scandal.nullable_sum");
-        *ID
+        static CHECKED: CachedId = CachedId::new("scandal.checked_decimal_sum");
+        match self {
+            Self::Exact => *ID,
+            Self::CheckedDecimal => *CHECKED,
+        }
     }
 
     fn serialize(&self, opts: &Self::Options) -> VortexResult<Option<Vec<u8>>> {
@@ -35,7 +58,7 @@ impl AggregateFnVTable for NullableSum {
     }
 
     fn return_dtype(&self, opts: &Self::Options, input: &DType) -> Option<DType> {
-        SumV2.return_dtype(opts, input)
+        SumV2.return_dtype(opts, &Self::state_input(opts, input)?)
     }
 
     fn partial_dtype(&self, opts: &Self::Options, input: &DType) -> Option<DType> {
@@ -50,8 +73,8 @@ impl AggregateFnVTable for NullableSum {
         if scalar.is_null() {
             return self.empty_partial(args);
         }
-        let dtype = SumV2
-            .partial_dtype(args.options, args.dtype)
+        let dtype = Self::state_input(args.options, args.dtype)
+            .and_then(|input| SumV2.partial_dtype(args.options, &input))
             .ok_or_else(|| vortex_err!("invalid SUM input"))?;
         let value = scalar.cast(&args.return_dtype.as_nonnullable())?;
         let state = Scalar::struct_(

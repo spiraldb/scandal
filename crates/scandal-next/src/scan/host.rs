@@ -393,7 +393,12 @@ impl ScanState {
 }
 impl Scan {
     pub fn open(plan: Arc<Plan>, query: Query, config: Config) -> VortexResult<Self> {
-        let ordered = query.ordered;
+        let ordered = query.ordered
+            || query
+                .emit
+                .aggregates()
+                .iter()
+                .any(|req| req.needs_decimal_order());
         let mut program = Program::new(plan, query, config.session.clone())?;
         program.batch = config.batch_rows.max(1) as u64;
         let state = program.drive(config, ordered)?;

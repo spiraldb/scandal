@@ -325,9 +325,11 @@ bool TryPushdownGroupedAggregate(ClientContext &context,
         const auto &a = expr->Cast<BoundAggregateExpression>();
         if (a.GetOrderBys() || a.StateExportMode() != AggregateStateExportMode::NONE ||
             !IsBuiltinAggregate(a)) return false;
-        // Scalar decimal AVG needs the same final division as grouped AVG.
+        // Let DuckDB merge decimal states for both scalar and grouped
+        // queries. HUGEINT checks every addition, including before cancellation.
         const auto &name = a.Function().GetName();
-        if (keys.empty() && (name == "avg" || name == "mean") && a.GetChildren().size() == 1 &&
+        if (keys.empty() && (name == "avg" || name == "mean" || name == "sum" || name == "sum_no_overflow") &&
+            a.GetChildren().size() == 1 &&
             a.GetChildren()[0]->GetReturnType().id() == LogicalTypeId::DECIMAL) {
             keys.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
         }

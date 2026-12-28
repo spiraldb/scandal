@@ -445,7 +445,7 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
                     schema,
                     FieldOrdinal(2),
                     if grouped && seed.is_multiple_of(2) {
-                        scandal::plan::NullableSum.bind(Default::default())
+                        scandal::plan::NullableSum::Exact.bind(Default::default())
                     } else {
                         Sum.bind(Default::default())
                     },

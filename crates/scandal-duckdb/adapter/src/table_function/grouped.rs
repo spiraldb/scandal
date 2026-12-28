@@ -158,7 +158,8 @@ impl GroupedMeasure {
             Self::Count(_) => Count.bind(opts),
             Self::Min(_) => Min.bind(opts),
             Self::Max(_) => Max.bind(opts),
-            Self::Sum(_) | Self::DecimalSum(_) => NullableSum.bind(opts),
+            Self::Sum(_) => NullableSum::Exact.bind(opts),
+            Self::DecimalSum(_) => NullableSum::CheckedDecimal.bind(opts),
             Self::Mean(_) => Mean::combined().bind(PairOptions(opts, opts)),
             Self::WideSum(_) => IntegerSum.bind(SumWidth::Wide),
         };
@@ -195,20 +196,7 @@ pub fn pushdown_grouped_aggregates(
 ) -> VortexResult<bool> {
     if bind_data.unnest.is_some()
         || bind_data.has_reduction()
-        || (key_exprs.is_empty()
-            && (measures_in.is_empty()
-                || (!bind_data.pinned_reader
-                    && measures_in.iter().any(|(kind, _)| *kind != "decimal_sum"))))
-    {
-        return Ok(false);
-    }
-
-    // The original reader accepts decimal sums as scalar reductions, but its
-    // grouped scan requires reorderable partials (see init_scan_with_projection).
-    // Decline before changing the GET so DuckDB can aggregate the scan output.
-    if !bind_data.pinned_reader
-        && !key_exprs.is_empty()
-        && measures_in.iter().any(|(kind, _)| *kind == "decimal_sum")
+        || (key_exprs.is_empty() && (measures_in.is_empty() || !bind_data.pinned_reader))
     {
         return Ok(false);
     }
@@ -249,6 +237,15 @@ pub fn pushdown_grouped_aggregates(
             return Ok(false);
         };
         if !duckdb_type_matches(expr.return_type(), &dtype) {
+            return Ok(false);
+        }
+        // Only the pinned reader can preserve ordered decimal prefixes.
+        if !bind_data.pinned_reader
+            && kind == "decimal_sum"
+            && GroupedMeasure::DecimalSum(vx_expr.clone())
+                .to_agg_request(&bind_data.dtype)?
+                .needs_decimal_order()
+        {
             return Ok(false);
         }
         measures.push(Measure {

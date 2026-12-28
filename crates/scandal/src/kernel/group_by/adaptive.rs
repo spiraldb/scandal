@@ -6,7 +6,8 @@ use super::stream::SAMPLE;
 use super::*;
 use crate::kernel::cost::{GATHER_NS, host_row_ns};
 use rustc_hash::FxBuildHasher;
-use vortex_array::arrays::{DictArray, Primitive, VarBinViewArray};
+use vortex_array::arrays::{DecimalArray, DictArray, Primitive, VarBinViewArray};
+use vortex_array::match_each_decimal_value_type;
 use vortex_buffer::BitBuffer;
 
 impl AtomicGroupByCardinalityPolicy {
@@ -21,16 +22,62 @@ impl AtomicGroupByCardinalityPolicy {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         if !self.should_group() && !keys.is_empty() && !batch.is_empty() {
-            let columns = keys
-                .iter()
-                .map(|key| eval_expr_preserving_encoding(batch, key))
-                .collect::<VortexResult<_>>()?;
-            return singleton_groups(batch, columns, measures, ctx);
+            return singles(batch, keys, measures, ctx);
         }
         let result = eval_grouped_partials(batch, keys, measures, scratch, ctx)?;
         self.observe_morsel(batch.len() as u64, result.len() as u64);
         Ok(result)
     }
+}
+
+pub(super) fn singles(
+    batch: &ArrayRef,
+    keys: &[BoundExpression],
+    measures: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<ArrayRef> {
+    let columns = keys
+        .iter()
+        .map(|key| eval_expr_preserving_encoding(batch, key))
+        .collect::<VortexResult<_>>()?;
+    singleton_groups(batch, columns, measures, ctx)
+}
+
+/// A checked merge can append any one-sign subsequence as a single
+/// addition if the partial itself fits. Otherwise retain the individual
+/// contributions, including their order relative to earlier batches.
+pub(super) fn preserves_prefixes(
+    batch: &ArrayRef,
+    measures: &[AggRequest],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    for req in measures.iter().filter(|req| req.needs_decimal_order()) {
+        let Some(expr) = req.input() else { continue };
+        let values = eval_expr_preserving_encoding(batch, expr)?.execute::<DecimalArray>(ctx)?;
+        let valid = values.validity()?.execute_mask(batch.len(), ctx)?;
+        let mut sum = 0i128;
+        match_each_decimal_value_type!(values.values_type(), |T| {
+            for (row, &value) in values.buffer::<T>().iter().enumerate() {
+                if !valid.value(row) {
+                    continue;
+                }
+                let Some(value) = <i128 as vortex_array::dtype::BigCast>::from(value) else {
+                    return Ok(false);
+                };
+                if sum != 0 && value != 0 && (sum < 0) != (value < 0) {
+                    return Ok(false);
+                }
+                let Some(next) = sum.checked_add(value) else {
+                    return Ok(false);
+                };
+                if next.unsigned_abs() >= 10u128.pow(38) {
+                    return Ok(false);
+                }
+                sum = next;
+            }
+        });
+    }
+    Ok(true)
 }
 
 /// Emit mergeable states for one batch, independently of worker order. The calling worker keeps

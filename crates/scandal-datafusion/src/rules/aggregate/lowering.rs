@@ -561,24 +561,6 @@ pub(super) fn try_lower_aggs_full(
     if streamed && !out.iter().all(ScandalAggExpr::supports_streaming_partial) {
         return Ok(None);
     }
-    let has_decimal_sum = out.iter().any(|agg| match agg {
-        ScandalAggExpr::Sum { data_type, .. }
-        | ScandalAggExpr::SumExpr { data_type, .. }
-        | ScandalAggExpr::AvgPartial {
-            sum_data_type: data_type,
-            ..
-        } => matches!(
-            data_type,
-            DataType::Decimal32(_, _)
-                | DataType::Decimal64(_, _)
-                | DataType::Decimal128(_, _)
-                | DataType::Decimal256(_, _)
-        ),
-        _ => false,
-    });
-    if has_decimal_sum && !scandal_exec.can_sum_decimal(matches!(output, AggOutput::Grouped)) {
-        return Ok(None);
-    }
     Ok(Some(out))
 }
 

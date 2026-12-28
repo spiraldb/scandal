@@ -237,7 +237,7 @@ fn nullable_sum_keeps_zero_and_rejects_prefix_overflow() -> VortexResult<()> {
     ] {
         let input = PrimitiveArray::from_option_iter(values).into_array();
         let v = get_item("a0", root()).bind(one_key(&input)?.dtype())?;
-        let sum = AggRequest::expr(v, crate::plan::NullableSum.bind(opts));
+        let sum = AggRequest::expr(v, crate::plan::NullableSum::Exact.bind(opts));
         let result = by_one_key(&input, std::slice::from_ref(&sum), &mut scratch, &mut ctx);
         let Ok(expected) = expected else {
             assert!(result.is_err());
@@ -366,5 +366,33 @@ fn widened_means_match_float_lanes_on_plain_and_encoded_input() -> VortexResult<
             );
         }
     }
+    Ok(())
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn exact_decimal_partials_cover_the_full_row_domain() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let dtype = DecimalDType::new(18, 2);
+    let amount = 10i128.pow(18) - 1;
+    let scalar = Scalar::decimal(DecimalValue::I128(amount), dtype, Nullability::Nullable);
+    let req = AggRequest::root(
+        scalar.dtype().clone(),
+        crate::plan::NullableSum::Exact.bind(Default::default()),
+    );
+    let mut merged = AccumulatorSet::try_new(std::slice::from_ref(&req))?;
+    for len in [usize::MAX / 2, usize::MAX / 2 + 1] {
+        let mut acc = req.func().accumulator(scalar.dtype())?;
+        acc.accumulate(
+            &ConstantArray::new(scalar.clone(), len).into_array(),
+            &mut ctx,
+        )?;
+        merged.merge_partial(0, &acc.flush()?)?;
+    }
+    let total = merged.finish()?.remove(0);
+    assert_eq!(
+        total.as_decimal().decimal_value().unwrap().cast::<i128>(),
+        Some(amount * i128::from(u64::MAX))
+    );
     Ok(())
 }

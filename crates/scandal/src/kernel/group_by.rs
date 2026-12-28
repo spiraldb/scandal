@@ -295,6 +295,10 @@ fn eval_group_by_chunk_inner(
         return build_empty_group_batch(keys, aggs);
     }
 
+    if !adaptive::preserves_prefixes(batch, aggs, ctx)? {
+        return adaptive::singles(batch, keys, aggs, ctx);
+    }
+
     // A minute ordinal is a lossless key. Use its small integer domain
     // directly and restore timestamp scale on the representative rows.
     if let [key] = keys

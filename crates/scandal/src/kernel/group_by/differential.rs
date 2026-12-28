@@ -55,7 +55,7 @@ fn check_keys(keys: &[ArrayRef], values: ArrayRef, rows: &[&[u32]]) -> VortexRes
     if !matches!(values.dtype(), DType::Primitive(PType::I64, _)) {
         aggs.push(AggRequest::expr(
             v.clone(),
-            crate::plan::NullableSum.bind(skip),
+            crate::plan::NullableSum::Exact.bind(skip),
         ));
     }
     if values.dtype().is_signed_int() {

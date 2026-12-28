@@ -193,10 +193,9 @@ async fn generated_aggregates() {
     let mut errors = 0;
     let mut pushed = 0;
     let seeds = cases::seeds();
-    let comparisons = seeds.len() * 50;
+    let comparisons = seeds.len() * (50 + cases::DECIMAL_QUERIES.len());
     for seed in seeds {
-        let path = dir.path().join(format!("{seed}.parquet"));
-        let batch = cases::input(seed, &path);
+        let (batch, paths) = cases::files(seed, dir.path());
         let config = SessionConfig::new().with_target_partitions(if seed % 2 == 0 { 1 } else { 4 });
         let native = SessionContext::new_with_config(config.clone());
         let next = SessionContext::new_with_state(
@@ -213,7 +212,7 @@ async fn generated_aggregates() {
                 Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch.clone()]]).unwrap()),
             )
             .unwrap();
-        next.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
+        next.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
             .unwrap();
         for (j, sql) in cases::queries(seed, false).iter().enumerate() {
             let expected = query(&native, sql, &mut 0).await;
@@ -235,6 +234,16 @@ async fn generated_aggregates() {
                 continue;
             }
             if !cases::compare(seed * 50 + j, sql, expected, actual) {
+                failures += 1;
+            }
+        }
+        for sql in cases::DECIMAL_QUERIES {
+            let expected = query(&native, sql, &mut 0).await;
+            let mut emitted = 0;
+            let actual = query(&next, sql, &mut emitted).await;
+            assert_eq!(emitted, 1, "seed {seed} {sql}: {actual:?}");
+            pushed += emitted;
+            if !cases::compare(seed, sql, expected, actual) {
                 failures += 1;
             }
         }
@@ -386,5 +395,40 @@ async fn generated_join_counts() {
         let expected = query(&native, &sql, &mut 0).await.unwrap();
         let actual = query(&next, &sql, &mut 0).await.unwrap();
         assert_eq!(expected, actual, "{seed}: {sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decimal_prefixes() {
+    for workers in [1, 4] {
+        for parts in [1, 2, 4] {
+            for scenario in 0..4 {
+                let dir = tempdir().unwrap();
+                let (batch, paths) = cases::overflow(dir.path(), scenario, parts);
+                let config = SessionConfig::new().with_target_partitions(workers);
+                let native = SessionContext::new_with_config(config.clone());
+                native.register_batch("t", batch).unwrap();
+                let next = SessionContext::new_with_state(
+                    register_rules(
+                        SessionStateBuilder::new()
+                            .with_config(config)
+                            .with_default_features(),
+                    )
+                    .build(),
+                );
+                next.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
+                    .unwrap();
+                for sql in cases::DECIMAL_QUERIES {
+                    let expected = query(&native, sql, &mut 0).await;
+                    let mut emitted = 0;
+                    let actual = query(&next, sql, &mut emitted).await;
+                    assert_eq!(emitted, 1, "{sql} {actual:?}");
+                    assert!(
+                        cases::compare(scenario, sql, expected, actual),
+                        "parts {parts} workers {workers}"
+                    );
+                }
+            }
+        }
     }
 }
