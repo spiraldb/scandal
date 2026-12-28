@@ -3,6 +3,8 @@ use super::*;
 use crate::condition::{Facts as CatalogFacts, Runs, Search};
 use crate::fields::Path as FieldPath;
 
+type Cold = (usize, Kind, Arc<dyn crate::plan::AnyCell>, Vec<Address>);
+
 /// A sorted catalog can answer a single set predicate directly. Keep its
 /// surviving rows and key cuts instead of materializing a domain per zone.
 pub(super) struct Catalog {
@@ -11,7 +13,7 @@ pub(super) struct Catalog {
     pub(super) plan: Arc<Plan>,
     pub(super) scope: Arc<Scope>,
     live: Vec<(ConditionId, RowSet)>,
-    pub(super) cold: Vec<(usize, Kind, Arc<dyn crate::plan::AnyCell>, Vec<Address>)>,
+    pub(super) cold: Vec<Cold>,
     pub(super) keys: Vec<Option<Arc<ZoneTable>>>,
     facts: CatalogFacts,
     versions: Vec<u64>,
