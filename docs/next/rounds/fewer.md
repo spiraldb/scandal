@@ -52,7 +52,7 @@ Approximate code lines excluding tests, blanks, attributes and comments. Entries
 | Price, Trip, Offer, companions | Estimate work plus exposed delay, buy a winner, let other inputs use remaining slack. | S/price, io | 900 |
 | Finish, Term, Bill, Proof | Compare continuations, discounting CPU by surviving rows and shared inputs by first use. | S/finish | 150 |
 | Rank and output gates | Join prefix decisions, cut later reads, settle page users, recheck late advice and separately order handoff. | S/decide, advice | 560 |
-| Visit, Order, Cut, Best, Ranking | Visit promising ranges first. Seat winners tighten advice. Final merge determines payload rows and ties. | S/order, winners, execution/topn, rank | 800 |
+| Visit, Order, Cut, Best, Ranking | Visit promising ranges first. Local winners tighten advice. Final merge determines payload rows and ties. | S/order, winners, execution/topn, rank | 800 |
 | Spans, pieces, Seat | Split survivors at batch and page ends, price handoffs, assemble or reduce, retire after the last piece. | S/reduce | 285 |
 | Partials, extrema | Answer measures from exact statistics or accumulate per seat. Attained bounds can eliminate later work. | aggregate, evaluation/pages | 400 |
 | Gather, Ready, Recent | Admit announced batches in order, queue blocks and publications, park for credit, retain through the last interested batch. | gather/mod | 700 |
@@ -68,9 +68,9 @@ Approximate code lines excluding tests, blanks, attributes and comments. Entries
 - **Companions, medium.** Give each winner one remaining byte and slot allowance. Hints spend it without taking ownership of the decision.
   Replace separately recomputed slack in pick and ride with the same calculation on fresh counters. Keep the locked admission recheck or two turns can spend it twice.
   A tentative Top-N payload also needs withdrawal when its winner disappears. Keep that lifetime even if it uses the same allowance.
-- **Rates, high.** Already one Ledger algorithm. Index histories by question, generation and physical input when relevant. Avoid initializing Test twice in Program::new and drive.
+- **Rates, high.** Already one Ledger algorithm. Index histories by question, generation and physical input when relevant. Build the Test keys once after binding instead of revisiting them in drive.
   Keep distinct observations. An empty page differs from a rejected row, host ns per returned input differs from time away per batch, and a codec walk times comparisons.
-- **Reuse, high.** One lookup of a completed recipe into its execution slot for Scope::available and Arrived::resolve would remove two Store promotions.
+- **Reuse, high.** One lookup of a completed recipe into its execution slot for Scope::available and Arrived::resolve would replace two implementations of Store promotion.
   Pin a hit used in planning and recheck after prerequisites. A Store miss must never become a wait on another execution.
   A derived OnceLock is part of the parsed footer. A scope owns declarations and joins exact makers. Store evicts completed values by cost.
 - **Bytes, medium.** Use one source-aware interval operation for containment, clipping and subtraction in Scope::short/extend, live::Index and Load.
@@ -81,6 +81,8 @@ Approximate code lines excluding tests, blanks, attributes and comments. Entries
   Remove separate shifting and union logic in Candidates::apply and Tables judgment. Inexact hits remain unknown. A directory constant is already a zone.
   Membership can disprove, order restricts a key window, an extension falsifies, and dictionary entries constrain values subject to nulls. Keep those witnesses.
   Flattening them to bitmaps would lose future judgments when advice changes. Preserve masks for exact code tests and exactness flags for aggregates.
+- **Field paths, high.** Share the struct name-to-ordinal walk in Fields::named and Plan::scalar_partial. Drop the second schema traversal implementation.
+  Projection can stop at a list. Metadata needs the entire path and root evidence. Child counts cannot account for a nullable parent.
 - **Rows, high.** Keep one set for unique physical rows with cheap range and bitmap forms. Derive local masks and reusable ranks at the array boundary.
   Share coverage walks where the grid is known. Predicted page width in price and actual codec ends in Gather are different information.
   Gather ordinals and UNNEST occurrences are sequences. A set would silently delete repeated requests, reorder them and miscount a prefix.
@@ -144,4 +146,4 @@ Approximate code lines excluding tests, blanks, attributes and comments. Entries
    Let the host poll calls that pull as they start. Remove the queue of charged but unpolled requests. Preserve parallelism for a slow first read.
    Test zero pulls before first poll, a drop between adjacent requests, one charge per join, suffix reuse, revision errors and two competing borrowers.
 
-Read c9ff993fc and checked joined34 through 77cf50d4d, including companion sharing by visited file count after first landing. No builds or tests.
+Read c9ff993fc and checked joined34 through 8b7e0e15c, including companion sharing after first landing and nested partials. No builds or tests.
