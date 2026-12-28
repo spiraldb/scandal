@@ -47,13 +47,15 @@ struct Zipped {
 }
 
 fn word(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .rev()
-        .fold(0, |sum, &byte| sum << 8 | u64::from(byte))
+    match bytes {
+        [a, b, c, d] => u64::from(u32::from_le_bytes([*a, *b, *c, *d])),
+        [a, b, c, d, e, f, g, h] => u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]),
+        _ => bytes.iter().rev().fold(0, |sum, &b| sum << 8 | u64::from(b)),
+    }
 }
 
 impl Zipped {
+    #[inline]
     fn record<'a>(
         &self,
         bytes: &'a [u8],
@@ -67,9 +69,13 @@ impl Zipped {
             .get(*at..)
             .filter(|rest| rest.len() >= self.control)
             .ok_or_else(cut)?;
-        self.words.parse(rest, repetition, definition);
-        *at += self.control;
-        let level = definition.last().copied().unwrap_or_default();
+        let level = if self.control == 0 {
+            0
+        } else {
+            self.words.parse(rest, repetition, definition);
+            *at += self.control;
+            definition.last().copied().unwrap_or_default()
+        };
         if level > visible {
             return Ok(None);
         }
@@ -121,22 +127,29 @@ impl Codec for Zipped {
         let (mut repetition, mut definition) = (vec![], vec![]);
         // The fixed payload is known exactly. Spare capacity from geometric
         // growth would follow the vectors into scatter or force another copy.
+        let selected: usize = run.iter().map(|p| p.mask.true_count()).sum();
         if let Kind::Fixed { stride, .. } = self.kind {
-            let selected: usize = run.iter().map(|p| p.mask.true_count()).sum();
             let bytes = selected
                 .checked_mul(stride - self.control)
                 .ok_or_else(|| vortex_err!("Lance vector size overflow"))?;
             data.try_reserve_exact(bytes).map_err(external)?;
+        } else if let Kind::Variable { width, .. } = self.kind {
+            offsets.try_reserve_exact((selected + 1) * width).map_err(external)?;
         }
         for piece in run.iter() {
             let bytes = piece.opened;
             let mut at = 0;
+            let all = piece.mask.all_true();
+            if self.control == 0 && all && let Kind::Fixed { stride, .. } = self.kind {
+                let start = usize::try_from(piece.rows.start)? * stride;
+                let end = usize::try_from(piece.rows.end)? * stride;
+                data.extend_from_slice(bytes.get(start..end).ok_or_else(|| vortex_err!("short Lance run"))?);
+                rows += piece.rows.end - piece.rows.start;
+                continue;
+            }
             for row in 0..piece.rows.end {
                 let keep = row >= piece.rows.start
-                    && piece.mask.value(
-                        usize::try_from(row - piece.rows.start)
-                            .vortex_expect("buffer fits the address space"),
-                    );
+                    && (all || piece.mask.value(usize::try_from(row - piece.rows.start)?));
                 if let Kind::Fixed { stride, .. } = self.kind {
                     if !keep {
                         continue;
@@ -151,7 +164,9 @@ impl Codec for Zipped {
                         offsets.extend_from_slice(&(data.len() as u64).to_le_bytes()[..width])
                     }
                     data.extend_from_slice(value.vortex_expect("flat record"));
-                    validity.levels(&[u16::from(null)]);
+                    if self.control != 0 {
+                        validity.levels(&[u16::from(null)]);
+                    }
                     rows += 1;
                 }
             }

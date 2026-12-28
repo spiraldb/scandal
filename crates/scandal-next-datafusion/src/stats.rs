@@ -24,18 +24,22 @@ impl NextTable {
     ) -> Statistics {
         let mut stats = Statistics::new_unknown(schema);
         // Directory addresses include holes. Their extent says nothing about cardinality.
-        if self.0.files.len() > 1 {
+        if self.0.files.len() > 1 && self.0.known_rows.is_none() {
             return stats;
         }
         let Ok(rows) = usize::try_from(self.0.plan.rows()) else {
             return stats;
         };
         let Some(columns) = &self.0.columns else {
-            let live = self
-                .0
-                .plan
-                .resident_rows(&self.0.session)
-                .and_then(|n| usize::try_from(n).ok());
+            let live = self.0.known_rows.or_else(|| {
+                self.0.plan.resident_rows(&self.0.session)
+                    .and_then(|n| usize::try_from(n).ok())
+            });
+            for (field, column) in schema.fields().iter().zip(&mut stats.column_statistics) {
+                if !field.is_nullable() {
+                    column.null_count = Precision::Exact(0);
+                }
+            }
             stats.num_rows = match live {
                 Some(n) if filters.is_empty() && !dynamic => {
                     Precision::Exact(n.min(limit.unwrap_or(n)))

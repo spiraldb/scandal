@@ -4,7 +4,7 @@
     reason = "Fail fast on invalid inputs to this standalone measurement tool."
 )]
 //! Linux whole-query comparison. Set VORTEX_BENCH_DIR to vortex-bench for SQL.
-//! duckdb_native_suites <parquet|vortex|duckdb|tpch|tpchv> <threads> <reps> <data stem or TPCH directory> [query numbers...]
+//! duckdb_native_suites <parquet|vortex|duckdb|lance|tpch|tpchv|tpchl> <threads> <reps> <data stem or TPCH directory> [query numbers...]
 //! Use "copy" as the format to make stem.vortex from stem.parquet.
 
 #[path = "common/answer.rs"]
@@ -248,10 +248,11 @@ fn main() -> VortexResult<()> {
         .map_err(|e| vortex_error::vortex_err!("invalid repetition count: {e}"))?;
     #[cfg(not(feature = "upstream"))]
     scandal_duckdb::set_scan_mode(ScanEngineMode::V1);
-    let tpch = matches!(suite.as_str(), "tpch" | "tpchv");
+    let tpch = matches!(suite.as_str(), "tpch" | "tpchv" | "tpchl");
     let format = match suite.as_str() {
         "tpch" => "parquet",
         "tpchv" => "vortex",
+        "tpchl" => "lance",
         other => other,
     };
     let mut connections = Vec::new();
@@ -274,6 +275,9 @@ fn main() -> VortexResult<()> {
                 _ => engine,
             }
         };
+        if format == "lance" && function != "next" {
+            continue;
+        }
         if let Some(modes) = &modes
             && !modes.split(',').any(|mode| mode == engine)
         {

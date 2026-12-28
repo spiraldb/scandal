@@ -143,7 +143,7 @@ pub(crate) fn table_scan_bind(
             extension,
         } => {
             let mut file = next::Bound::bind(
-                extension == "iceberg",
+                extension,
                 open,
                 plans.as_ref(),
                 result,

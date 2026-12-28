@@ -7,9 +7,14 @@ use bytes::Bytes;
 use lance_encoding::buffer::LanceBuffer;
 use lance_encoding::compression::BlockDecompressor;
 use lance_encoding::data::{DataBlock, FixedWidthDataBlock};
-use vortex_array::ArrayRef;
 #[cfg(test)]
-use vortex_array::dtype::{DType, PType};
+use lance_encoding::data::VariableWidthBlock;
+use vortex_array::arrays::VarBinArray;
+use vortex_array::dtype::DType;
+#[cfg(test)]
+use vortex_array::dtype::PType;
+use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
+use vortex_buffer::{Alignment, Buffer as TypedBuffer, ByteBuffer};
 use vortex_arrow::ArrowSessionExt;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
@@ -171,6 +176,35 @@ pub(crate) fn array(
     );
     let array = match block {
         DataBlock::AllNull(_) => new_null_array(field.data_type(), len),
+        // Let the destination validate the offsets and UTF-8 together on the
+        // original buffers. Vortex checks the contiguous byte span with SIMD.
+        DataBlock::VariableWidth(values)
+            if matches!(field.data_type(), DataType::Utf8 | DataType::LargeUtf8) =>
+        {
+            let wide = field.data_type() == &DataType::LargeUtf8;
+            let width = if wide { 8 } else { 4 };
+            vortex_ensure!(
+                values.num_values == len as u64
+                    && usize::from(values.bits_per_offset) == width * 8
+                    && (len + 1).checked_mul(width) == Some(values.offsets.len()),
+                "invalid Lance string offsets"
+            );
+            let offsets = ByteBuffer::from(Bytes::from_owner(values.offsets));
+            let offsets = if wide {
+                TypedBuffer::<i64>::from_byte_buffer(offsets.aligned(Alignment::of::<i64>())).into_array()
+            } else {
+                TypedBuffer::<i32>::from_byte_buffer(offsets.aligned(Alignment::of::<i32>())).into_array()
+            };
+            let validity = vortex_arrow::convert::nulls(nulls.as_ref(), field.is_nullable())?;
+            let strings = VarBinArray::try_new(
+                offsets,
+                ByteBuffer::from(Bytes::from_owner(values.data)),
+                DType::Utf8(validity.nullability()),
+                validity,
+                &mut session.create_execution_ctx(),
+            )?;
+            return Ok(strings.into_array());
+        }
         block => {
             vortex_ensure!(
                 block.num_values() == len as u64,
@@ -218,6 +252,20 @@ pub(crate) fn coded(
     } else {
         codes.filter(keep)
     }
+}
+
+#[test]
+fn strings_reject_an_offset_splitting_a_codepoint() {
+    let session = scandal::session::new_scan_session();
+    let block = DataBlock::VariableWidth(VariableWidthBlock {
+        data: LanceBuffer::from("é".as_bytes().to_vec()),
+        offsets: LanceBuffer::from([0i32, 1, 2].into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>()),
+        bits_per_offset: 32,
+        num_values: 2,
+        block_info: Default::default(),
+    });
+    let field = Field::new("s", DataType::Utf8, false);
+    assert!(array(block, &field, 2, None, &session).is_err());
 }
 
 #[test]

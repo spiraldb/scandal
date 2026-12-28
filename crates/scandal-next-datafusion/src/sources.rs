@@ -3,7 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use datafusion::catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
-use datafusion::common::{Result, plan_err};
+use datafusion::common::{Result, ScalarValue, plan_err};
+use datafusion::logical_expr::Expr;
 use datafusion::datasource::listing::ListingTableUrl;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
@@ -119,29 +120,43 @@ pub(crate) async fn expand(
 }
 
 #[derive(Debug)]
-struct Function(&'static str, Format);
+enum Function {
+    Files(&'static str, Format),
+    Lance,
+}
 
 impl TableFunctionImpl for Function {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
-        let expected = if self.1 == Format::DuckDb { 2 } else { 1 };
-        if args.exprs().len() != expected {
-            return plan_err!("{} expects {expected} arguments", self.0);
-        }
-        let path = string_literal(self.0, &args.exprs()[0])?;
-        let table = args
-            .exprs()
-            .get(1)
-            .map(|e| string_literal(self.0, e))
-            .transpose()?;
         let Ok(handle) = Handle::try_current() else {
-            return plan_err!("{} needs Tokio", self.0);
+            return plan_err!("table functions need Tokio");
         };
         if handle.runtime_flavor() == RuntimeFlavor::CurrentThread {
-            return plan_err!("{} needs a multi-thread Tokio runtime", self.0);
+            return plan_err!("table functions need a multi-thread Tokio runtime");
         }
         let bind = async {
-            let files = expand(args.session(), [path], Some(self.1)).await?;
-            NextTable::bind(args.session(), files, None, table).await
+            match *self {
+                Self::Lance => {
+                    let (path, version) = match args.exprs() {
+                        [path] => (path, None),
+                        [path, Expr::Literal(ScalarValue::Int64(Some(v)), _)] if *v >= 0 => {
+                            (path, Some(*v as u64))
+                        }
+                        _ => return plan_err!("next_lance(path [, version])"),
+                    };
+                    let path = string_literal("next_lance", path)?;
+                    NextTable::lance(args.session(), &path, version).await
+                }
+                Self::Files(name, kind) => {
+                    let expected = if kind == Format::DuckDb { 2 } else { 1 };
+                    if args.exprs().len() != expected {
+                        return plan_err!("{name} expects {expected} arguments");
+                    }
+                    let path = string_literal(name, &args.exprs()[0])?;
+                    let table = args.exprs().get(1).map(|e| string_literal(name, e)).transpose()?;
+                    let files = expand(args.session(), [path], Some(kind)).await?;
+                    NextTable::bind(args.session(), files, None, table).await
+                }
+            }
         };
         Ok(Arc::new(tokio::task::block_in_place(|| {
             handle.block_on(bind)
@@ -152,11 +167,12 @@ impl TableFunctionImpl for Function {
 /// Install path-first SQL functions in this session.
 pub fn register_table_functions(ctx: &SessionContext) {
     ctx.register_udtf("next_iceberg", Arc::new(crate::iceberg::Iceberg));
+    ctx.register_udtf("next_lance", Arc::new(Function::Lance));
     for (name, kind) in [
         ("next_parquet", Format::Parquet),
         ("next_vortex", Format::Vortex),
         ("next_duckdb", Format::DuckDb),
     ] {
-        ctx.register_udtf(name, Arc::new(Function(name, kind)));
+        ctx.register_udtf(name, Arc::new(Function::Files(name, kind)));
     }
 }

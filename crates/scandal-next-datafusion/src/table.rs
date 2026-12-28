@@ -29,7 +29,7 @@ use crate::files::{Files, Location, Version};
 use crate::sources::{Input, expand};
 use crate::to_df;
 
-/// A table over Parquet or Vortex files of one type.
+/// A pinned file collection or table snapshot.
 #[derive(Clone)]
 pub struct NextTable(pub(crate) Arc<Inner>, bool, pub(super) Option<SchemaRef>);
 
@@ -40,6 +40,7 @@ pub(crate) struct Inner {
     pub plan: Arc<Plan>,
     pub schema: SchemaRef,
     pub session: VortexSession,
+    pub known_rows: Option<usize>,
     pub columns: Option<Vec<OnceLock<ColumnStatistics>>>,
 }
 
@@ -245,7 +246,7 @@ impl NextTable {
             )
         }
         .map_err(to_df)?;
-        Self::from_plan(files, plan, session, None)
+        Self::from_plan(files, plan, session, None, None)
     }
 
     pub(crate) fn from_plan(
@@ -253,6 +254,7 @@ impl NextTable {
         plan: Arc<Plan>,
         session: VortexSession,
         iceberg: Option<(Arc<scandal_next_iceberg::open::Table>, Arc<RuntimeEnv>)>,
+        known_rows: Option<usize>,
     ) -> Result<Self> {
         let schema = Arc::new(
             session
@@ -266,6 +268,7 @@ impl NextTable {
         Ok(Self(
             Arc::new(Inner {
                 iceberg,
+                known_rows,
                 positions: Default::default(),
                 files,
                 plan,

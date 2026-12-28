@@ -4,6 +4,7 @@
 #[path = "../../delete_flags.rs"]
 mod delete_flags;
 mod deletes;
+pub mod open;
 
 use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
@@ -120,10 +121,7 @@ impl Table {
             let name = format!("{root}/{path}").into_bytes();
             Ok((
                 Span::first(number, len, count, link),
-                Object {
-                    name,
-                    revision: b"lance-table-immutable".to_vec(),
-                },
+                immutable(name),
             ))
         });
         let known: Option<Vec<u64>> = fragments
@@ -196,6 +194,8 @@ impl Table {
         Ok(col(name))
     }
 }
+
+fn immutable(name: Vec<u8>) -> Object { Object { name, revision: b"lance-table-immutable".to_vec() } }
 
 fn valid_data_path(path: &str) -> bool {
     !path.contains('\\') && path.split('/').all(|part| !matches!(part, "" | "." | ".."))

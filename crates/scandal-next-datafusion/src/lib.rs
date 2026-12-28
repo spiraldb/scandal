@@ -28,6 +28,7 @@ pub use scandal_next::scan::Stats;
 mod files;
 mod host;
 mod iceberg;
+mod lance;
 mod sources;
 pub use sources::register_table_functions;
 mod stats;
