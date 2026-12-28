@@ -1,60 +1,60 @@
 # One price inside a file
 
-Stop at the performance gate. DataFusion C23 wall and T17 CPU exceed 1.05,
-as do DuckDB C41 wall and C6 bytes. No tuning or exception.
-The existing exposure and retirement operations publish the number of outstanding strips.
-Prices read a relaxed snapshot. A single strip bears its own CPU cost.
-No new lock or traversal is needed. The first publication can see only one strip.
+T17 CPU recovered. C23 still misses the strict remote byte gate in one pair.
+Compare 1ae25754f (joined36 control, identical Rust sources), bdbbe2a77 and 1662dba08.
+Ohm -Zohm-defaults=no, release LTO off, 16 units. Raw logs under bench/oneprice3.
 
-Against 1ae25754f count lines up to the first test module in price, finish,
-evidence, decide and plan. The control has 799 + 177 + 480 + 408 + 564 = 2,428.
-Count functions containing an economic decision, excluding eligibility, measurement,
-reservation, trial frequency and read-ahead. The old six are Finish::rank,
-File::pick, Price::{map, finer}, Proof::bid and History::bid. Counting the
-Price::saving wrapper that delegated the comparison would give seven.
-The two rules now are Test::first and Saving::net. The first scores groups of
-tests sharing unpaid inputs. A page cut saves fixed work and a row cut saves
-evaluation. The second compares the optional cost with expected work removed.
-Projections and host handoff supply the work an advisory test could avoid.
-Unvisited strips amortize a shared dictionary or proof over its uses.
-The old companion wait, capacity, peer and payload accounting are separate.
+## T17 diagnosis and correction
 
-Callgrind 3.22, release library test twenty_conditions, --ignored.
-Take inclusive Ir on the 20,000-call edge to File::pick, excluding setup.
-Matched 100 MiB/s loop 972,201,036 → 614,191,000 Ir, 48,610 → 30,710
-per decision (−36.8%). Original 1 GB/s trunk gives the same count.
-New sizes 617 + 107 + 480 + 408 + 564 = 2,176, down 252. A joining
-strip pays only extra wait. Entries riding with codes share startup too.
-The scan counts live strips. Gather uses ready blocks plus the current one.
-The old after_wave helper in io.rs now only has test callers and warns.
+Callgrind 3.22, compare --scan-only --plan --engines cursor --partitions 1,
+one worker each for Tokio and Rayon. Whole run 2,593 → 2,840 → 2,594 million Ir.
+`dict_filter::eval_indices<u32>` alone went from 104 calls and 225M self Ir
+to 200 and 437M, then back to 104 and 225M. No perf or kernel changes.
+Temporary native counters at test_rows, proof settlement and worker dispatch
+give these counts per lineitem scan (two scans, 49 groups each, one worker).
 
-Test changes by unique name prefix, including ports off the old pricing API.
-a_partial_cut, the_first_of_three, a_guard and a_pairwise_cycle keep their
-head assertions and drop old tail totals. every_head_move enumerates grouped
-cost per cut, replacing the fixed-tail oracle. a_miss_preserves, the_map_leaves,
-the_exact_continuation and joining_a_paid_map compare avoided cost in place
-of two finish totals. two_streams checks the shared startup numerically.
-even_an_expensive_probe, a_free_miss and a_passive_map port the same decisions.
-a_flight_can_hide sets one span. The ignored twenty_conditions assumes none
-of its five 4 GiB maps can win. With one open strip, 30 ms and 1 GB/s, a map
-costs 4.33 ms per use over 1,000 uses and beats half a wait. The original
-fixture panics on a proof choice. Use 100 MiB/s on both sides for the loop.
+| Before correction | range in → out | hash in → out | range first |
+|---|---:|---:|---:|
+| trunk | 128862 → 127133 | 5999486 → 6088 | 1/49 |
+| oneprice | 6001215 → 5914350 | 5914350 → 6088 | 49/49 |
 
-Ohm -Zohm-defaults=no, release LTO off, 16 units. Control joined36 candidate,
-second parent of 1ae25754f with identical source. Parquet, 8 workers, SF1,
-C6/C41 on 100 files and C21/C23 on dq10. ab.py -w 8 -r 3 -s 500
-with compare --engines cursor --reps 5 and MODES=cursor duckdb_native_suites.
-Median paired ratios for CPU/wall/bytes, in C6 T6 C21 C23 C41 T17 order.
-DF 1.027/.972/.965  .956/1.024/1  .995/.997/1  1.032/1.089/1.005  1.003/.969/1  1.088/.980/1
-Duck 1.045/1.035/1.246  .985/.990/1  1.021/1.013/.999  .981/.972/.995  1.050/1.072/1  .991/.989/1
-Duck C6 bytes vary with the scan, +17% to +69% in these three pairs.
-DF C23 wall ranges 1.073–1.108, T17 CPU 1.039–1.097. Bytes alone explain neither.
+Both ran each test 49 times at version 1, no retry tickets. Eight map trials
+per scan decided zero rows. Decoded pages 147/98, dispatches 596/498 on both.
+Part tested 200000 → 7870 → 204, six pages and 20 dispatches on both.
+At eight workers trunk led with range on eight groups, oneprice on all 49.
+Test::first merged the l_partkey inputs and kept the first member by position.
+One read leaves two evaluations. Point 4 orders those by CPU per row removed,
+respecting guards. This alone restored 6128348 evaluations from 11915565.
+Only common costs cancel. Charging just CPU even for partial overlap made
+C23’s full key look free beside EventTime. The first correction tried the time
+prefix on 10 groups vs 28 on trunk and opened 45 vs 42 WatchID pages.
+Count the extra key in cost per cut. The new test covers both overlaps and guards.
 
-DataFusion STREAMS=1 LINK_MS=30 LINK_RATE=104857600, reads/bytes after bind.
-C21 163/147681006 → 162/147601205, C23 172/220198595 → 171/211530337.
-C41 337/15149315 and k=42 (k,id,w, 32 files) 63/3128373 unchanged.
-All 12 local and four remote answer pairs matched. The counts do not isolate
-which decision changed wall time. The 4 GiB case shows a risk in extending
-a first strip’s wait over every future use before those strips are exposed.
-139 scheduler tests plus the loop passed. Fuzz scan, workers and gather 2,000
-each, parking 50,000, Loom core 20 and readers 1 passed. No full suite.
+## Count undelivered strips
+
+One place per file until its layout replaces it with all strips, including unvisited.
+Forecast additional strips in unopened files using the current file’s layout.
+Before a layout use one. Retire at delivery and subtract the suffix cut by LIMIT.
+The existing relaxed counter needs no path walk. A proof shared by N visits costs
+one step against N avoided tests. Each wait already costs L / undelivered strips.
+The original 1 GB/s twenty_conditions passes. A thousand waits now sum to 30 ms
+at first exposure. Removed after_wave and only its two assertions from
+a_thousand_keys_charge_the_next_map_for_judging. Pull and map checks remain.
+Production lines in price, finish, evidence, decide and plan are 617+115+480+410+564
+= 2186 vs 2428. Six comparisons become Test::first and Saving::net.
+Inclusive File::pick Ir per decision 48610 → 31792 over 20000 calls.
+
+## Paired checks
+
+Parquet SF1, C6/C41 on 100 files, C21/C23 dq10. ab.py -w 8 -r 6 -s 500,
+compare and duckdb_native_suites, cursor. Median candidate/trunk CPU/wall/bytes.
+Order T17 T3 C6 C21 C23 C41 T6. All 14 local and four remote answers matched.
+DF .991/.975/1 1.008/1.028/1 .992/1.009/.983 1.007/1.006/1 .994/.992/.996 1.004/1.026/1 .979/.986/1
+Duck .995/1.001/1 .999/.970/1 .978/.950/1.123 1.003/1.001/1 1.003/.996/.991 .975/1.001/1 .994/.988/1
+T17 old/old CPU and wall ranges DF .963–1.194 and .970–1.589, Duck .957–1.019
+and .887–1.132. All timing medians inside. Duck C6 bytes varied .796–1.690×,
+absolute counts within oneprice2/duckC6a.log spread. No clear increase there.
+DF 30 ms 100 MiB/s once, reads/bytes after bind. C21 163/147681006 and
+k=42 across 32 files 63/3128373 unchanged. C41 338→337/15149315.
+C23 170/210547233 → 172/213878696 (+1.58%). One pair cannot establish persistence.
+Passed 140 scheduler tests, scan/workers/gather 2000 each, parking 50000. No full suite.
