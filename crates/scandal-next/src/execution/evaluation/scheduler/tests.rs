@@ -14,7 +14,6 @@ use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_functions::expr::dynamic;
-thread_local!(pub(super) static PIECES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static FULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 mod index;

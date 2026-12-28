@@ -1,4 +1,4 @@
-//! Handoff, grouped pieces and retirement of the last page user.
+//! Handoff, host batches and retirement of the last page user.
 use super::*;
 use scandal::kernel::project::Evaluated;
 use vortex_array::{ArrayEq, EqMode, ExecutionCtx};
@@ -6,7 +6,7 @@ use vortex_array::{ArrayEq, EqMode, ExecutionCtx};
 impl File {
     // Bound assembly by surviving rank. Use the last page end that
     // fits, even if the preceding pages lost all their rows.
-    fn spans(&self, live: &RowSet, batch: u64) -> Vec<Range<u64>> {
+    pub(super) fn spans(&self, live: &RowSet, batch: u64) -> Vec<Range<u64>> {
         let ranks = live.ranks();
         let mut spans = Vec::with_capacity(live.len().div_ceil(batch) as usize);
         let mut at = 0;
@@ -32,59 +32,13 @@ impl File {
         spans
     }
 
-    pub(super) fn pieces(&self, d: &Scheduler, index: usize, live: &RowSet) -> usize {
-        let n = live.len();
-        // Splitting a fragmented mask repeats rank and filter work. When
-        // the consumer accepts the entire selection, parallelize across
-        // stretches instead. Always respect a finite host batch size.
-        let fragmented = || live.bounds().is_some_and(|r| r.end - r.start != n);
-        let waiting = d.scan.stock();
-        let mut slots = d.workers.div_ceil(waiting + 1);
-        match &d.program.query.projection.as_ref().unwrap().1 {
-            Output::Project(_) => {
-                if d.ordered || d.prefix {
-                    slots = 1;
-                }
-                let batch = match d.program.batch {
-                    u64::MAX if fragmented() => return 1,
-                    u64::MAX => n.div_ceil(slots as u64),
-                    batch => batch,
-                };
-                if n <= batch {
-                    return 1;
-                }
-                let spans = self
-                    .strip(index)
-                    .spans
-                    .get_or_init(|| self.spans(live, batch));
-                slots = slots.min(spans.len());
-            }
-            Output::Aggregate { keys, .. } => {
-                if keys.is_empty() && fragmented() {
-                    return 1;
-                }
-                slots = slots.min(n as usize);
-            }
-            _ => return 1,
-        }
-        // Without samples share the seats among waiting units. Afterwards
-        // each handoff must also shorten the uncovered critical path.
-        let (rate, saved, _) = d.program.rates[&Work(Goal::Groups)].get(0).filter();
-        let Some(ns) = rate else { return slots };
-        let work = n as f64 * ns;
-        let ready = waiting as f64 * d.cover().0 as f64 / d.workers as f64;
-        let handoff = d.movement.load(Relaxed) as f64 + saved * d.host.load(Relaxed) as f64;
-        (1..slots)
-            .find(|&k| work / k as f64 <= ready.max(work / (k + 1) as f64) + handoff)
-            .unwrap_or(slots)
-    }
     pub(super) fn reduce(
         &self,
         d: &Scheduler,
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
         index: usize,
-        (i, count): (usize, usize),
+        i: usize,
         park: impl FnOnce() -> Resume,
     ) -> VortexResult<bool> {
         let (program, cols, begin) = (&d.program, &self.cols, now());
@@ -99,12 +53,8 @@ impl File {
         let (input, out) = program.query.projection.as_ref().unwrap();
         let rows = if let Some(spans) = self.strip(index).spans.get() {
             live.intersect(&RowSet::from_range(spans[i].clone()))
-        } else if count == 1 {
-            live
         } else {
-            let cut = |k: usize| (k as u128 * live.len() as u128 / count as u128) as u64;
-            live.delivery_prefix(cut(i + 1), false)
-                .difference(&live.delivery_prefix(cut(i), false))
+            live
         };
         let span = rows.bounds().unwrap();
         let mut inputs = Vec::new();
@@ -119,7 +69,7 @@ impl File {
         })?;
         // Fund the result once. No prefix may be visible if we have
         // to discard this attempt and repeat the piece.
-        let op = (self.g, Goal::Reduce(index, count));
+        let op = (self.g, Goal::Reduce(index));
         let mut ctx = program.ctx.clone();
         let mut saved = 0;
         match out {
@@ -275,7 +225,7 @@ impl File {
         }
     }
 
-    // Only the last piece of this reduction can release its inputs.
+    // Release inputs after the last host batch.
     pub(super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) -> bool {
         let Strip {
             decision: strip,
