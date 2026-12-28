@@ -24,7 +24,7 @@ use std::sync::Arc;
 use arrow_array::*;
 use arrow_schema::{DataType, Field, Schema};
 use lance_file::version::ConcreteFileVersion;
-use scandal_next::plan::{Input, Inputs, Need, Plan, Shape, Step};
+use scandal_next::plan::{Input, Inputs, Need, Shape};
 use scandal_next_lance::open;
 use vortex_buffer::ByteBuffer;
 use vortex_expr::{col, gt, lit};
@@ -336,7 +336,10 @@ fn damaged_full_zip_run() {
     .unwrap();
     let page = column.get(0).unwrap();
     let refine = page.refinement().unwrap().erase();
-    let [Need::Bytes(index)] = refine.inputs() else {
+    let [Need::Value(words)] = refine.inputs() else {
+        unreachable!()
+    };
+    let [Need::Bytes(index)] = words.inputs() else {
         unreachable!()
     };
     let width = index.len as usize / 5;
@@ -345,13 +348,16 @@ fn damaged_full_zip_run() {
         .iter()
         .flat_map(|v| v.to_le_bytes().into_iter().take(width))
         .collect();
-    let Step::Ready(plan, _) = refine
-        .parse(&Inputs(&[Input::Bytes(ByteBuffer::from(bad))]))
-        .unwrap()
-    else {
-        unreachable!()
-    };
-    let plan = plan.downcast_ref::<Arc<Plan<false>>>().unwrap();
+    let mut damaged = file.to_vec();
+    let at = index.offset as usize;
+    damaged[at..at + bad.len()].copy_from_slice(&bad);
+    let plan = common::resolve(
+        page.refinement().unwrap(),
+        &damaged.into(),
+        &mut rng,
+        &session,
+    )
+    .unwrap();
     let Shape::Concat { row_ends, .. } = plan.shape() else {
         unreachable!()
     };

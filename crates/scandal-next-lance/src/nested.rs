@@ -26,6 +26,16 @@ pub(crate) struct Parts {
 }
 
 impl Parts {
+    pub fn visible(layers: &[i32]) -> u16 {
+        lance_encoding::repdef::max_visible_level(
+            &layers
+                .iter()
+                .copied()
+                .map(EncodingUtils::repdef_layer_to_def_interp)
+                .collect::<Vec<_>>(),
+        )
+    }
+
     pub fn new(
         pages: &Pages,
         rows: u64,
@@ -112,6 +122,14 @@ impl Parts {
 }
 
 impl Pages {
+    pub fn required(&self) -> Self {
+        Self {
+            dtype: self.dtype.as_nonnullable(),
+            field: self.field.clone().with_nullable(false),
+            ..self.clone()
+        }
+    }
+
     pub fn nested(&self, column: &ColumnInfo, root: &DType) -> VortexResult<NestedPlan> {
         let list = matches!(root, DType::List(..));
         let dtype = if list { root } else { &self.dtype };

@@ -28,7 +28,7 @@ type ChunkLayout = (
     Arc<Decoder>,
     Cell<Index>,
     Span,
-    Option<Cell<ArrayRef>>,
+    Option<Arc<Plan>>,
     Option<PType>,
 );
 
@@ -266,23 +266,24 @@ impl Codec for Chunks {
             return Ok(Canonical::empty(&self.dtype()).into_array());
         }
         let (keep, nulls) = (Mask::concat(keep.iter())?, validity.finish());
-        if self.codes.is_some() {
-            return coded(
-                out.finish(),
-                rows,
-                nulls,
-                keep,
-                &self.pages.field,
-                &self.pages.session,
-            );
+        self.pages
+            .chunk(out.finish(), rows, nulls, keep, self.codes.is_some())
+    }
+}
+
+impl Pages {
+    fn chunk(
+        &self,
+        values: DataBlock,
+        rows: usize,
+        nulls: Option<arrow::buffer::NullBuffer>,
+        keep: Mask,
+        codes: bool,
+    ) -> VortexResult<ArrayRef> {
+        if codes {
+            return coded(values, rows, nulls, keep, &self.field, &self.session);
         }
-        let array = array(
-            out.finish(),
-            &self.pages.field,
-            rows,
-            nulls,
-            &self.pages.session,
-        )?;
+        let array = array(values, &self.field, rows, nulls, &self.session)?;
         if keep.all_true() {
             Ok(array)
         } else {
@@ -303,7 +304,6 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
     });
     let whole = codec.leaf(0, (data, Some(index.clone())));
     let dtype = codec.dtype();
-    let output = pages.dtype.clone();
     let pages = pages.clone();
     let refine = Cell::read(index, move |index| {
         let runs = Leaf::runs(index.0.iter().copied());
@@ -333,15 +333,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
     });
     let plan = Plan::leaf(rows, whole).with_refine(refine)?;
     match dictionary {
-        Some(values) => Plan::dict(
-            Arc::new(plan),
-            Arc::new(Plan::array(
-                layout.num_dictionary_items,
-                output,
-                values,
-                |a| Ok(a.as_ref().clone()),
-            )),
-        ),
+        Some(values) => Plan::dict(Arc::new(plan), values),
         None => Ok(plan),
     }
 }
@@ -381,7 +373,8 @@ fn setup(
         let index = Index::parse(words, large, rows, data.len.into())?;
         let weight = index.0.len() * 16;
         Ok(Step::Ready(index, weight))
-    });
+    })
+    .keyed_range::<Index>(words, 0);
     let dictionary = layout
         .dictionary
         .as_ref()
@@ -390,7 +383,9 @@ fn setup(
                 .create_block_decompressor(encoding)
                 .map_err(external)?;
             let (items, pages) = (layout.num_dictionary_items, pages.clone());
-            VortexResult::Ok(Cell::read(pages.buffer(page, 2)?, move |data| {
+            let span = pages.buffer(page, 2)?;
+            let dtype = pages.dtype.clone();
+            let values = Cell::read(span, move |data| {
                 let block = decompressor
                     .decompress(
                         Some(LanceBuffer::from_bytes(data.clone().into_bytes(), 64)),
@@ -407,7 +402,11 @@ fn setup(
                 let weight =
                     usize::try_from(values.nbytes()).vortex_expect("buffer fits the address space");
                 Ok(Step::Ready(values, weight))
-            }))
+            })
+            .keyed_range::<MiniBlockLayout>(span, usize::from(dtype.is_nullable()));
+            VortexResult::Ok(Arc::new(Plan::array(items, dtype, values, |a| {
+                Ok(a.as_ref().clone())
+            })))
         })
         .transpose()?;
 
@@ -432,13 +431,10 @@ pub(crate) fn nested(
     layout: &MiniBlockLayout,
 ) -> VortexResult<Cell<Parts>> {
     let (rows, items) = (page.num_rows, layout.num_items);
-    let mut required = pages.clone();
-    required.dtype = pages.dtype.as_nonnullable();
-    required.field = pages.field.clone().with_nullable(false);
+    let required = pages.required();
     let (decoder, index, data, dictionary, codes) = setup(&required, page, layout, items)?;
     let pages = pages.clone();
     let layers = layout.layers.clone();
-    let entries = layout.num_dictionary_items;
     Ok(Cell::read((index, data), move |(index, bytes)| {
         let block = LanceBuffer::from_bytes(bytes.clone().into_bytes(), 1);
         let (mut rep, mut def, mut chunks) = (Vec::new(), Vec::new(), Vec::new());
@@ -471,35 +467,11 @@ pub(crate) fn nested(
                         .values
                         .decompress(buffers, count)
                         .map_err(external)?;
-                    if codes.is_some() {
-                        coded(
-                            values,
-                            usize::try_from(count)?,
-                            None,
-                            Mask::new_true(usize::try_from(count)?),
-                            &required.field,
-                            &required.session,
-                        )
-                    } else {
-                        array(
-                            values,
-                            &required.field,
-                            usize::try_from(count)?,
-                            None,
-                            &required.session,
-                        )
-                    }
+                    let rows = usize::try_from(count)?;
+                    required.chunk(values, rows, None, Mask::new_true(rows), codes.is_some())
                 },
             ));
         }
-        let table = dictionary.as_ref().map(|dict| {
-            Arc::new(Plan::array(
-                entries,
-                required.dtype.clone(),
-                dict.clone(),
-                |a| Ok(a.as_ref().clone()),
-            ))
-        });
         let levels = |v: Vec<u16>| (!v.is_empty()).then_some(v);
         let parts = Parts::new(
             &pages,
@@ -508,7 +480,7 @@ pub(crate) fn nested(
             levels(rep),
             levels(def),
             chunks,
-            table,
+            dictionary.clone(),
         )?;
         Ok(Step::Ready(
             parts,

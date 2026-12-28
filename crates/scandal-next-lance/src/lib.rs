@@ -24,7 +24,7 @@ mod values;
 
 use vortex_error::{VortexError, vortex_err};
 
-pub use file::{open, open_columns};
+pub use file::{Columns, open, open_columns};
 
 fn external(error: impl std::fmt::Display) -> VortexError {
     vortex_err!("Lance: {error}")
