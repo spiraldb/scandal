@@ -1,4 +1,4 @@
-//! Iceberg v3 snapshot discovery from caller-supplied object bytes.
+//! Iceberg v2 and v3 snapshot discovery from caller-supplied object bytes.
 //!
 //! Selection pins the schema and manifest list. Decode each listed manifest independently,
 //! then resolve the complete set before exposing files or scheduling delete reads.
@@ -34,7 +34,7 @@ pub struct TableMetadata {
     table_uuid: String,
     current_schema_id: i32,
     schemas: Vec<Schema>,
-    next_row_id: i64,
+    next_row_id: Option<i64>,
     current_snapshot_id: Option<i64>,
     #[serde(default)]
     snapshots: Vec<Snapshot>,
@@ -113,7 +113,7 @@ pub struct SelectedSnapshot {
     pub schema: Schema,
     pub first_row_id: Option<i64>,
     pub added_rows: Option<i64>,
-    next_row_id: i64,
+    next_row_id: Option<i64>,
     pruned: bool,
     expected: Option<Vec<Manifest>>,
     partition_specs: Vec<partition::PartitionSpec>,
@@ -148,10 +148,11 @@ impl TableMetadata {
         };
         let table: Self = serde_json::from_slice(bytes)
             .map_err(|e| vortex_err!("invalid Iceberg table metadata: {e}"))?;
-        if table.format_version != 3 {
-            vortex_bail!("expected Iceberg format v3, got {}", table.format_version);
+        if !matches!(table.format_version, 2 | 3) {
+            vortex_bail!("expected Iceberg format v2 or v3, got {}", table.format_version);
         }
-        if table.table_uuid.is_empty() || table.next_row_id < 0 {
+        if table.table_uuid.is_empty() || table.next_row_id.is_some_and(|n| n < 0)
+            || (table.format_version == 3) != table.next_row_id.is_some() {
             vortex_bail!("invalid Iceberg table UUID or next-row-id");
         }
         let mut spec_ids = BTreeSet::new();
@@ -237,7 +238,7 @@ impl TableMetadata {
                     && count >= 0
                     && first
                         .checked_add(count)
-                        .is_some_and(|end| end <= self.next_row_id) => {}
+                        .is_some_and(|end| self.next_row_id.is_some_and(|n| end <= n)) => {}
             _ => vortex_bail!("invalid row lineage for snapshot {id}"),
         }
         Ok(SelectedSnapshot {

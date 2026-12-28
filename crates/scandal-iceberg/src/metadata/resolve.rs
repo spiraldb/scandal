@@ -279,6 +279,7 @@ impl ResolvedSnapshot {
                     continue;
                 }
                 if f.content == 1 {
+                    if snapshot.next_row_id.is_none() { vortex_bail!("Iceberg v2 requires Parquet position deletes") }
                     let (target, dv) =
                         f.deletion_vector(sequence_number, descriptor.partition_spec_id)?;
                     if deletes
@@ -303,7 +304,7 @@ impl ResolvedSnapshot {
                 if let Some(first) = first_row_id {
                     let end = first
                         .checked_add(f.record_count)
-                        .filter(|&end| first >= 0 && end <= snapshot.next_row_id)
+                        .filter(|&end| first >= 0 && snapshot.next_row_id.is_some_and(|n| end <= n))
                         .ok_or_else(|| vortex_err!("invalid row lineage for {}", f.file_path))?;
                     if f.first_row_id.is_none() {
                         next = Some(end);
