@@ -485,3 +485,35 @@ pub(crate) fn compare_schema(actual: &DType, expected: &DType) {
 }
 
 mod chunk;
+
+#[test]
+fn directory_statistics_count_records_without_changing_exclusion_coordinates() {
+    let session = session();
+    let mut ctx = ExecutionCtx::new(session.clone());
+    let dtype = int().as_nullable();
+    let zones = ZoneTable::from_zones(
+        dtype.clone(),
+        Directory::row_ends(2),
+        &[
+            Zone { null_count: Some(Directory::STRIDE), ..Default::default() },
+            Zone { null_count: Some(1), ..zone(2, 4) },
+        ],
+        &mut ctx,
+    )
+    .unwrap();
+    let records = Directory::records([(2, Some(2)), (4, Some(4))].into_iter()).unwrap();
+    let plan = Directory::lazy(root(1), 2, |_| panic!("opened a file"))
+        .with_evidence(records)
+        .with_evidence(evidence(vec![(0, Cell::ready(zones))]));
+    let field = FieldOrdinal(0);
+    let table = plan.resident_zones(field, &session).unwrap();
+    let facts = table.column_facts(&dtype, &mut ctx);
+    let values = [None, None, Some(2), None, Some(3), Some(4)];
+    assert_eq!(plan.resident_rows(&session), Some(values.len() as u64));
+    let nulls = values.iter().filter(|v| v.is_none()).count();
+    assert_eq!(facts.null_count(), Some(nulls as u64));
+    assert_eq!(facts.integer_bounds(), Some((2, 4)));
+    let proof = plan.resident_path(&[field], &session).unwrap();
+    assert!(proof.covers(plan.rows()));
+    assert_eq!(proof.null_counts().unwrap()[0], Some(Directory::STRIDE));
+}
