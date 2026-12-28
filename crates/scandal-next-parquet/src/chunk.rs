@@ -96,7 +96,7 @@ impl Chunk {
         dtype: DType,
         target: Option<&DType>,
     ) -> VortexResult<Self> {
-        let group_meta = &footer.groups(leaf)?[group];
+        let group_meta = footer.group(group, leaf)?;
         let meta = group_meta.column(footer.projected(leaf));
         let column = meta.column_descr_ptr();
         vortex_ensure!(

@@ -96,10 +96,14 @@ impl File {
         apart: bool,
     ) -> VortexResult<Arc<Self>> {
         let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
-        let counts = footer.index.as_ref().map(|i| i.rows.clone()).unwrap_or_else(||
-            footer.metadata.row_groups().iter().map(|g| g.num_rows()).collect());
-        for (ordinal, count) in counts.into_iter().enumerate() {
-            let n = u64::try_from(count)
+        let count = footer.index.as_ref().map_or_else(
+            || footer.metadata.num_row_groups(), |index| index.rows.len(),
+        );
+        for ordinal in 0..count {
+            let n = u64::try_from(match &footer.index {
+                Some(index) => index.rows[ordinal],
+                None => footer.metadata.row_group(ordinal).num_rows(),
+            })
                 .map_err(|_| vortex_err!("negative Parquet row count"))?;
             if n > 0 {
                 rows += n;
@@ -194,7 +198,12 @@ impl File {
             }))
         }));
         let mut evidence = vec![zones];
-        if let Some(order) = self.metadata().row_groups().get(self.groups[group]).and_then(|g| g.sorting_columns()) {
+        let ordinal = self.groups[group];
+        let order = match &self.footer.index {
+            Some(index) => index.order[ordinal].as_ref(),
+            None => self.metadata().row_group(ordinal).sorting_columns(),
+        };
+        if let Some(order) = order {
             // SortingColumn numbers physical leaves. A missing component
             // ends the prefix, even if later components survive projection.
             let keys: Vec<_> = order
