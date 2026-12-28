@@ -266,11 +266,6 @@ impl Partition {
                 Progress::Continue => {}
                 Progress::Idle => progress.await,
             }
-            // A decode can wake another partition on this runtime. Let it run
-            // before starting another turn. Keep the existing poll ceiling.
-            if host.partitions.load(SeqCst) > 1 {
-                *left = 0;
-            }
         }
         // A completed scan can no longer record a failure. Keep the
         // final validation result for partitions that arrive after it.
