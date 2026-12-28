@@ -33,10 +33,25 @@ pub struct Take {
 }
 
 impl NextTable {
+    // Predicate pruning at manifest binding would renumber files. Resolve
+    // the complete snapshot before accepting physical addresses.
+    pub(crate) async fn position_source(&self) -> Result<Self> {
+        let table = if let Some((t, env)) = &self.0.iceberg {
+            let state = datafusion::execution::SessionStateBuilder::new()
+                .with_runtime_env(Arc::clone(env))
+                .build();
+            self.directory(&state, t, &[]).await?
+        } else {
+            self.clone()
+        };
+        table.0.files.pin_positions().await.map_err(to_df)?;
+        Ok(table)
+    }
+
     /// Announce up to the task batch size per call. No work starts on another runtime.
     pub async fn take(&self, columns: Vec<usize>, task: &TaskContext) -> Result<Take> {
-        let t = &self.0;
-        t.files.pin_positions().await.map_err(to_df)?;
+        let table = self.position_source().await?;
+        let t = &table.0;
         let wake = Arc::new(AtomicWaker::new());
         let signal = Arc::clone(&wake);
         let mut config = Host::config(
@@ -50,7 +65,7 @@ impl NextTable {
         let schema = Arc::new(t.schema.project(&columns)?);
         let gather = Gather::open(Arc::clone(&t.plan), columns, config).map_err(to_df)?;
         Ok(Take {
-            table: self.clone(),
+            table: table.clone(),
             gather,
             wake,
             reads: FuturesUnordered::new(),

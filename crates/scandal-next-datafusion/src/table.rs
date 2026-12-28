@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{ColumnStatistics, Result};
 use datafusion::common::{ScalarValue, plan_datafusion_err};
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -35,7 +36,7 @@ use crate::to_df;
 pub struct NextTable(pub(crate) Arc<Inner>, bool, Option<SchemaRef>);
 
 pub(crate) struct Inner {
-    pub iceberg: Option<Arc<scandal_next_iceberg::open::Table>>,
+    pub iceberg: Option<(Arc<scandal_next_iceberg::open::Table>, Arc<RuntimeEnv>)>,
     pub files: Arc<Files>,
     pub plan: Arc<Plan>,
     pub schema: SchemaRef,
@@ -252,7 +253,7 @@ impl NextTable {
         files: Arc<Files>,
         plan: Arc<Plan>,
         session: VortexSession,
-        iceberg: Option<Arc<scandal_next_iceberg::open::Table>>,
+        iceberg: Option<(Arc<scandal_next_iceberg::open::Table>, Arc<RuntimeEnv>)>,
     ) -> Result<Self> {
         let schema = Arc::new(
             session
@@ -289,13 +290,13 @@ impl NextTable {
 
     /// Register this pinned directory with a named physical address column.
     pub async fn with_position(mut self, name: &str) -> Result<Self> {
+        self = self.position_source().await?;
         let schema = &self.0.schema;
         if name.is_empty() || schema.index_of(name).is_ok() || self.2.is_some() {
             return datafusion::common::plan_err!("invalid position column {name}");
         }
         let mut fields = schema.fields().to_vec();
         fields.push(Arc::new(Field::new(name, DataType::UInt64, false)));
-        self.0.files.pin_positions().await.map_err(to_df)?;
         self.2 = Some(Arc::new(arrow_schema::Schema::new_with_metadata(
             fields,
             schema.metadata().clone(),
@@ -390,7 +391,7 @@ impl TableProvider for NextTable {
         );
         let partitions = state.config().target_partitions();
         let table = match &self.0.iceberg {
-            Some(t) => self.directory(state, t, &filters).await?,
+            Some((t, _)) => self.directory(state, t, &filters).await?,
             _ => self.clone(),
         };
         Ok(Arc::new(NextExec::try_new(

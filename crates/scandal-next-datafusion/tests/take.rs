@@ -154,3 +154,47 @@ async fn sql_positions() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn iceberg_keeps_physical_lanes() -> Result<()> {
+    let ctx = datafusion::prelude::SessionContext::new();
+    let root = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../scandal-next-iceberg/tests/data/address"
+    );
+    let table = NextTable::iceberg(
+        &ctx.state(),
+        root.into(),
+        scandal_next_iceberg::open::Selector::Current,
+    )
+    .await?
+    .with_position("pos")
+    .await?;
+    ctx.register_table("snap", Arc::new(table.clone()))?;
+    let out = ctx
+        .sql("select pos from snap where x=14")
+        .await?
+        .collect()
+        .await?;
+    let positions: Vec<u64> = out
+        .iter()
+        .flat_map(|b| {
+            b.column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::UInt64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(positions.len(), 1);
+    let live = positions[0];
+    let mut take = table.take(vec![0], &ctx.task_ctx()).await?;
+    take.announce(1, Arc::from([live, live - 1, live, u64::MAX]))?;
+    take.end();
+    let (_, batch, missing) = take.arrow().try_next().await?.unwrap();
+    assert_eq!(missing, [1, 3]);
+    assert_eq!(batch.column(0).as_ref(), &Int64Array::from(vec![14, 14]));
+    Ok(())
+}
