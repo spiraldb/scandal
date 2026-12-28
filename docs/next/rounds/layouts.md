@@ -28,9 +28,13 @@ distributed over fields and validity (about 100). Shredded lists as dictionary
 entries need whole-list materialisation (about 80). The dictionary writer
 only picks scalar types. A non-struct root needs a table schema convention.
 
-The generated Indexed table and plugin views use Vortex's own reader at
-0, 0.1, 50, 99.9 and 100 percent. The view oracle reads an equivalent
-ordinary list file. Neither host ships the synthetic plugin.
-DuckDB and DataFusion agree with their readers on the Indexed file
-(500 rows, 428 valid lists, 1,068 elements). Five targeted file tests,
-two view mapping tests and 2,000 generated Vortex cases passed.
+Indexed and view files match Vortex at 0, 0.1, 50, 99.9 and 100 percent.
+The view oracle reads an equivalent ordinary list file. Neither host
+ships the plugin. Both hosts agree with their readers on Indexed
+(500 rows, 428 valid lists, 1,068 elements). Five file tests, two view
+mapping tests and 2,000 generated Vortex cases passed.
+
+DuckDB Vortex, eight workers, ab.py against c1cc1ddc4, answers equal.
+C6 and T6 CPU ratios were 1.029 and 0.960 cold, 0.971 and 1.022 in a
+20-repeat pair. Wall ratios were 1.056 and 0.960 cold, 0.983 and 1.025
+warm. C6 read 109 ranges cold on both sides and none warm.
