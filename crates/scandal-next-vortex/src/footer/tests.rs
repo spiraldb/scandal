@@ -82,9 +82,9 @@ fn projected_stats_match_the_file_reader() -> VortexResult<()> {
         for i in [2, 0] {
             let (expected, ty) =
                 full.statistics()
-                    .expect("fixture statistics")
+                    .ok_or_else(|| vortex_err!("missing fixture statistics"))?
                     .get(if nested && i == 2 { 3 } else { i });
-            let got = columns.get(i, ty, &session).expect("fixture statistics");
+            let got = columns.get(i, ty, &session).ok_or_else(|| vortex_err!("missing fixture statistics"))?;
             assert_eq!(expected.iter().count(), got.iter().count());
             for (a, b) in expected.iter().zip(got.iter()) {
                 assert_eq!(a.aggregate_fn(), b.aggregate_fn());
