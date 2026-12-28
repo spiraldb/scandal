@@ -8,7 +8,7 @@ use std::thread::{self, ThreadId};
 use std::task::Wake;
 use std::time::Instant;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use scandal_next::values::Store;
 use scandal::io::ByteRead;
 use scandal::kernel::RowSet;
@@ -36,7 +36,7 @@ use super::statistics::Summary;
 use super::{Engine, ReaderScan};
 use crate::duckdb::{DataChunkRef, TableInitInput};
 use crate::native_io::{
-    ClientContextPtr, FsFile, IoWait, Latch, NATIVE_IO_STATS, Polled, Snapshot, Waiting,
+    ClientContextPtr, FsFile, IoWait, Latch, NATIVE_IO_STATS, Polled, SharedLocalFsFile, Snapshot, Waiting,
     WorkerWaitState,
 };
 use crate::registration::NextOpen;
@@ -91,6 +91,7 @@ impl Bound {
         });
         let mut reader = Reader::default();
         let file = File {
+            handles: Vec::new(),
             files: Arc::clone(&files),
             context: ClientContextPtr(context),
             allocator: DuckDbAllocator::for_read(session.allocator()),
@@ -295,6 +296,9 @@ impl Files {
 }
 
 pub(crate) struct File {
+    // One slot per pipeline worker. A read guard pins the descriptor
+    // across pread. Drop a displaced descriptor before opening its successor.
+    handles: Vec<RwLock<Option<(u32, SharedLocalFsFile)>>>,
     files: Arc<Files>,
     allocator: BufferAllocatorRef,
     context: ClientContextPtr,
@@ -317,7 +321,47 @@ impl File {
         Ok(result)
     }
 
+    fn range(&self, file: &FsFile, span: Span) -> VortexResult<ByteBuffer> {
+        let request = ByteRead::Range {
+            byte_offset: span.offset, len_bytes: span.len, alignment: Alignment::new(64),
+        };
+        file.range(&self.files.session, &self.allocator, request).map(|r| r.bytes.unwrap_host())
+    }
+
     fn fetch(&self, span: Span, reader: &mut Reader<FsFile>) -> VortexResult<ByteBuffer> {
+        if !self.handles.is_empty() {
+            let index = span.object as usize;
+            let files = &self.files.list;
+            let slot = &self.handles[index % self.handles.len()];
+            let matches = |v: &Option<(u32, SharedLocalFsFile)>| {
+                v.as_ref().is_some_and(|(id, _)| *id == span.object)
+            };
+            let current = slot.read();
+            let current = if matches(&current) {
+                current
+            } else {
+                drop(current);
+                let mut next = slot.write();
+                if !matches(&next) {
+                    drop(next.take());
+                    let (file, version) = Snapshot::open(&self.context, &files.locations[index])?;
+                    files.pin(index, version)?;
+                    let Ok(shared) = SharedLocalFsFile::try_from_fs_file(file) else {
+                        // DuckDB may resolve a path through another filesystem.
+                        drop(next);
+                        return reader.read(files, self, span, true)?
+                            .ok_or_else(|| vortex_err!("DuckDB declined a blocking read"));
+                    };
+                    *next = Some((span.object, shared));
+                }
+                RwLockWriteGuard::downgrade(next)
+            };
+            if span.len == 0 {
+                return Ok(ByteBuffer::empty());
+            }
+            files.issue(span);
+            return self.range(current.as_ref().expect("pinned file").1.file(), span);
+        }
         reader.read(&self.files.list, self, span, true)?
             .ok_or_else(|| vortex_err!("DuckDB declined a blocking read"))
     }
@@ -334,10 +378,7 @@ impl FileOps for FsFile {
 
     fn read(&mut self, context: &File, span: Span, wait: bool) -> VortexResult<Option<ByteBuffer>> {
         if !wait { return Ok(None); }
-        let request = ByteRead::Range {
-            byte_offset: span.offset, len_bytes: span.len, alignment: Alignment::new(64),
-        };
-        self.range(&context.files.session, &context.allocator, request).map(|r| Some(r.bytes.unwrap_host()))
+        context.range(self, span).map(Some)
     }
 
     fn version(&self, path: &String) -> VortexResult<Snapshot> {
@@ -398,6 +439,13 @@ impl Host {
         config.memory = limit;
         config.bank = Some(bank);
         let file = File {
+            handles: if remote {
+                Vec::new()
+            } else {
+                (0..config.workers.max(1).min(files.list.locations.len()))
+                    .map(|_| RwLock::new(None))
+                    .collect()
+            },
             allocator: DuckDbAllocator::for_read(files.session.allocator()),
             files,
             context: ClientContextPtr(context),
@@ -522,7 +570,10 @@ impl Host {
         } else {
             (batch.start / Directory::STRIDE) as usize
         };
-        if let Err(e) = file.files.check(index, &file.context) {
+        // Scalar partials stay inside the reduction until final validation.
+        if matches!(self.output, Output::Rows(_))
+            && let Err(e) = file.files.check(index, &file.context)
+        {
             scan.cancel(e.clone());
             return Polled::Ready(Some(Err(e)));
         }
