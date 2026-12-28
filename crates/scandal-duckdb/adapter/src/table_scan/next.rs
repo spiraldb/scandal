@@ -144,6 +144,8 @@ impl Bound {
                 )
             }))
         });
+        #[cfg(feature = "_test-harness")]
+        if let Some(values) = &store { NATIVE_IO_STATS.first_store.get_or_init(|| Arc::downgrade(values)); }
         let link = if files.remote {
             LinkEstimate::OBJECT_STORE
         } else {

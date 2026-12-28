@@ -666,3 +666,16 @@ fn one_worker_can_fill_the_first_trip_from_independent_files() {
     }
     assert!(offsets.contains(&710), "a cheap projection shares the trip");
 }
+
+#[test]
+fn cold_independent_filters_share_an_exposed_trip() {
+    let plan = table(vec![
+        ints(0..4, &[4], 0),
+        ints(0..4, &[4], 100),
+        ints(0..4, &[4], 200),
+    ]);
+    let lt = |name| vortex_expr::lt(vortex_expr::col(name), vortex_expr::lit(3i64));
+    let mut wave = first_wave(remote(plan, vortex_expr::and(lt("b"), lt("c")), 3));
+    wave.sort_unstable();
+    assert_eq!(wave, [100, 200]);
+}
