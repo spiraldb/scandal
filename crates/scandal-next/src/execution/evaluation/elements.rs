@@ -22,7 +22,6 @@ use vortex_functions::{
 
 pub(crate) struct Membership {
     test: Conditions,
-    maps: Arc<crate::ledger::Ledger>,
     args: StructFields,
     positive: bool,
     whole: Expr,
@@ -106,7 +105,6 @@ impl Membership {
         }
         Some(Self {
             test,
-            maps: Arc::default(),
             args,
             positive,
             whole: op.clone(),
@@ -169,6 +167,11 @@ impl Membership {
             let value = at.value(&cell);
             let spans = at.missing.borrow_mut().split_off(start);
             if matches!(value, Ok(None)) {
+                if bought {
+                    at.probe.set(pending);
+                    at.missing.borrow_mut().extend(spans);
+                    return Ok(None);
+                }
                 cold.push((i, spans));
                 continue;
             }
@@ -191,14 +194,14 @@ impl Membership {
                 pending
                     .take()
                     .unwrap()
-                    .finish(saved, clock().saturating_sub(began));
+                    .finish(saved, 0., clock().saturating_sub(began), None);
             }
         }
         // All resident witnesses have spoken. A cold map competes only
         // with the pages that can still change an unanswered list.
         if !unknown.is_empty()
             && !cold.is_empty()
-            && let Some((io, workers)) = at.offers
+            && let Some((io, workers, maps)) = at.offers
         {
             let mut data = vec![];
             let mut shared = vec![];
@@ -224,7 +227,7 @@ impl Membership {
                     at.scope,
                     &at.scope.keyed(data).0,
                     cold.into_iter(),
-                    &self.maps,
+                    maps,
                 ) {
                     at.probe.set(Some(buy));
                     at.missing

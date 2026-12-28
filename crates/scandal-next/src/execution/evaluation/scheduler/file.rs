@@ -31,7 +31,7 @@ struct Table {
     index: Option<(ConditionId, u64)>,
     cell: Arc<dyn AnyCell>,
     args: Mutex<Args>,
-    buyer: OnceLock<Purchase>,
+    buyer: Mutex<std::sync::Weak<Purchase>>,
     left: AtomicUsize,
     installed: AtomicBool,
 }
@@ -97,7 +97,7 @@ impl Scheduler {
                 .plan
                 .scalar_partial(requests, &mut program.ctx.clone())
         {
-            if let Some(credit) = self.output_credit(op, &answer, &[], || after.delay(op, 0)) {
+            if let Some(credit) = self.output_credit(op, &answer, &[], || after.delay((op, None), 0)) {
                 Event::rows_considered.add(program.plan.rows());
                 self.scan.partition().finish();
                 self.enqueue(0, 0., RowSet::empty(), answer, credit);
@@ -112,7 +112,7 @@ impl Scheduler {
                 at,
                 after,
                 &mut pending,
-                Some((g, Goal::Describe)),
+                Some(((g, Goal::Describe), None)),
                 0,
                 args,
             );
@@ -242,16 +242,15 @@ impl Scheduler {
                     None => (rows, cols, strips, cold) = (root.rows(), c, s, more),
                 }
             }
-            if let Some(probe) = tables.probe.take() {
-                probe.finish(
-                    f64::from(partial.is_some()),
-                    (scope.clock)().saturating_sub(judging.unwrap()),
-                );
-            }
-            // A single-input reduction can trade its data read for one map read.
-            // Price both waves against the same outstanding work.
             let mut wave = scope.keyed(missing).0;
-
+            if let Some(buy) = &tables.probe {
+                if let Some((.., (_, spans))) = cold.iter_mut().find(|t| t.4.0 == buy.index) {
+                    wave.extend(scope.keyed(std::mem::take(spans)).0);
+                } else if wave.is_empty() {
+                    buy.finish(f64::from(partial.is_some()), 0., (scope.clock)().saturating_sub(judging.unwrap()), None);
+                    tables.probe = None;
+                }
+            }
             if wave.is_empty()
                 && !cold.is_empty()
                 && !self.prefix
@@ -270,9 +269,9 @@ impl Scheduler {
                 let data = scope.keyed(spans).0;
                 // Step::More may have asked for a new range. Replaying the
                 // declared inputs would bid for the same header indefinitely.
-                let maps = cold.drain(..).map(|(.., missing)| missing).enumerate();
+                let maps = cold.drain(..).map(|(.., missing)| missing);
                 if let Some((probe, map)) =
-                    Price::new(self).map(&scope, &data, maps, &self.summaries)
+                    Price::new(self).map(&scope, &data, maps, &program.rates[&crate::execution::Question::Summaries])
                 {
                     wave = map;
                     tables.probe = Some(probe);
@@ -297,7 +296,7 @@ impl Scheduler {
                         std::mem::take(&mut scope),
                         Box::new(std::mem::take(&mut tables)),
                     ));
-                    after.delay(op, 0)
+                    after.delay((op, None), 0)
                 }) else {
                     return Ok(());
                 };
@@ -351,7 +350,7 @@ impl Scheduler {
                     kind,
                     cell,
                     args: Mutex::new(inputs),
-                    buyer: OnceLock::new(),
+                    buyer: Mutex::default(),
                     installed: AtomicBool::new(false),
                 }
             })
@@ -645,7 +644,7 @@ impl File {
     pub(super) fn run(
         &self,
         d: &Scheduler,
-        goal: Goal,
+        (goal, ticket): (Goal, &Ticket),
         range: Range<usize>,
         after: &Await<'_, Op, Seat, vortex_error::VortexError>,
         push: &SendWork<'_>,
@@ -659,9 +658,9 @@ impl File {
 
         'units: for i in range {
             match goal {
-                Goal::Map(index) => self.apply_proof(d, push, fields, i, index, now)?,
-                Goal::Entries(buy) => {
-                    self.apply_entries(d, i, buy, now)?;
+                Goal::Map(index) => self.apply_proof(d, push, fields, i, (index, ticket.as_ref().unwrap()), now)?,
+                Goal::Entries => {
+                    self.apply_entries(d, i, ticket.as_ref().unwrap(), now)?;
                     self.choose(d, push, fields, false, i, None)?;
                 }
                 Goal::Rank if d.top.is_some() => self.compete(d, push, i, seat)?,
@@ -736,14 +735,14 @@ impl File {
                     let op = (self.g, goal);
                     let estimate = (estimate as usize).max(input.retry_bytes);
                     drop(slot);
-                    let Some(credit) = d.decode(op, i, estimate, || after.delay(op, i)) else {
+                    let Some(credit) = d.decode(op, i, estimate, || after.delay((op, None), i)) else {
                         continue;
                     };
                     let mut input = self.inputs[col][i].lock().take().unwrap();
                     let start = now();
                     let read = crate::reads::indexed(&input.args);
                     let mut at = Arrived::new(&read, &program.ctx, &self.scope);
-                    at.offers = Some((&d.io, d.workers));
+                    at.offers = Some((&d.io, d.workers, &program.rates[&crate::execution::Question::Elements]));
                     at.probe.set(input.probe.take());
                     let decoded = program.decode_page(col, input.base, &input.plan, rows, &at)?;
                     let (missing, edges) = (at.missing.take(), at.edges.take());
@@ -785,7 +784,7 @@ impl File {
                                     input.retry_bytes = n;
                                     input.args = args.clone();
                                     *self.inputs[col][i].lock() = Some(input);
-                                    after.delay(op, i)
+                                    after.delay((op, None), i)
                                 })
                             })
                         else {
@@ -858,7 +857,7 @@ impl File {
                     let c = tests.get(id);
                     let version = c.generation();
                     let hits = match program.test_rows(
-                        (id, facts.as_ref().unwrap().2[id.0 as usize].as_ref()),
+                        (id, facts.as_ref().unwrap().2[id.0 as usize].as_ref(), ticket),
                         cols,
                         &strip.rows,
                         &under,
@@ -934,7 +933,7 @@ impl File {
                     let strip = self.strip(index);
                     let end = strip.spans.get().map_or(count, Vec::len);
                     for j in (i..end).step_by(count) {
-                        let park = || after.delay((self.g, goal), j);
+                        let park = || after.delay(((self.g, goal), None), j);
                         if !self.reduce(d, seat, now, index, (j, count), park)? {
                             continue 'units;
                         }

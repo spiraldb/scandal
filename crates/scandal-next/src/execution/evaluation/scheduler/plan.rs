@@ -14,7 +14,7 @@ use vortex_array::{
 /// A child of the root, its addresses, and its place among those visited.
 pub(super) type Group = (usize, Range<u64>, u64, Arc<Scope>);
 
-pub(super) type Cold = Vec<(Range<u64>, usize, Kind, Arc<dyn AnyCell>, Vec<Address>)>;
+pub(super) type Cold = Vec<(Range<u64>, usize, Kind, Arc<dyn AnyCell>, (usize, Vec<Address>))>;
 
 type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
 
@@ -22,7 +22,7 @@ type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
 /// considered by each conjunct, including inconclusive answers.
 #[derive(Default)]
 pub(in crate::execution::evaluation) struct Tables {
-    pub(super) probe: Option<crate::ledger::Probe>,
+    pub(super) probe: Ticket,
     pub(super) indexes: Vec<(Range<u64>, Arc<crate::plan::Index>)>,
     pub(super) bounds: Vec<Bounds>,
     pub(super) excluded: RowSet,
@@ -224,10 +224,12 @@ impl Program {
     ) -> VortexResult<Option<Cold>> {
         let previous = tables.bounds.len();
         let mut cold = vec![];
+        let mut ordinal = 0;
         for (range, cells) in found {
             let whole = range == (0..rows);
             let mut warm = vec![];
             for (i, kind, cell) in cells {
+                ordinal += 1;
                 if let Some(value) = at.scope.available(&cell) {
                     if let Ok(table) = value.downcast() {
                         warm.push((i, table, kind));
@@ -246,7 +248,7 @@ impl Program {
                 if let Some(table) = value {
                     warm.push((i, table, kind));
                 } else if !missing.is_empty() {
-                    cold.push((range.clone(), i, kind, cell, missing));
+                    cold.push((range.clone(), i, kind, cell, (ordinal, missing)));
                 }
             }
             if !warm.is_empty()

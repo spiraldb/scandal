@@ -4,7 +4,7 @@ use super::*;
 
 impl File {
     pub(super) fn send(&self, push: &SendWork<'_>, op: Goal, r: Range<usize>) {
-        push((self.g, op), r)
+        push(((self.g, op), None), r)
     }
     pub(super) fn signal(&self, d: &Scheduler, push: &SendWork<'_>, i: usize, op: Goal) {
         let (bit, chain) = if op == Goal::Rank {
@@ -26,12 +26,12 @@ impl File {
             )
         };
         if !chain || self.g == 0 && i == 0 || gate.fetch_or(bit, AcqRel) & bit != 0 {
-            push((file, op), index..index + 1)
+            push(((file, op), None), index..index + 1)
         }
     }
-    pub(super) fn resume(&self, push: &SendWork<'_>, (id, i): User, col: usize) {
+    pub(super) fn resume(&self, push: &SendWork<'_>, (id, i, ticket): User, col: usize) {
         if id.is_none() || self.strip(i).missing.fetch_sub(1, AcqRel) == 1 {
-            self.send(push, id.unwrap_or(Goal::Emit(col)), i..i + 1)
+            push(((self.g, id.unwrap_or(Goal::Emit(col))), ticket), i..i + 1)
         }
     }
     pub(super) fn choose(
@@ -57,7 +57,7 @@ impl File {
             state.0 = state.0.intersect(&hits);
         }
         while !state.0.is_empty() && !state.1.is_empty() {
-            let Some(best) = self.pick(d, i, &mut state, Some(fields)) else {
+            let Some((best, ticket)) = self.pick(d, i, &mut state, Some(fields)) else {
                 return Ok(());
             };
             if state.1.is_empty() {
@@ -89,7 +89,7 @@ impl File {
                 d,
                 push,
                 fields,
-                (Goal::Test(id), i),
+                (Goal::Test(id), i, ticket),
                 &test.input.columns,
                 &needed,
             );
@@ -111,7 +111,7 @@ impl File {
                 .columns;
             let live = state.0.clone();
             drop(state);
-            return self.require(d, push, fields, (Goal::Rank, i), keys, &live);
+            return self.require(d, push, fields, (Goal::Rank, i, None), keys, &live);
         }
         if d.prefix && !ranked {
             drop(state);
@@ -126,7 +126,7 @@ impl File {
         d: &Scheduler,
         push: &SendWork<'_>,
         fields: &mut Fields,
-        (goal, i): (Goal, usize),
+        (goal, i, ticket): (Goal, usize, Ticket),
         columns: &[usize],
         needed: &RowSet,
     ) -> VortexResult<()> {
@@ -142,11 +142,11 @@ impl File {
         }
         self.strip(i).missing.store(need.len(), Release);
         if need.is_empty() {
-            self.send(push, goal, i..i + 1)
+            push(((self.g, goal), ticket.clone()), i..i + 1)
         }
         for (col, j) in need {
             cols[col].2[j].require(
-                (Some(goal), i),
+                (Some(goal), i, ticket.clone()),
                 &mut fields.wants,
                 &Want::Page(col, j, true),
                 |u| self.resume(push, u, col),
@@ -398,7 +398,7 @@ impl File {
     ) {
         if used {
             self.cols[col].2[j].require(
-                (None, j),
+                (None, j, None),
                 &mut fields.wants,
                 &Want::Page(col, j, true),
                 |u| self.resume(push, u, col),

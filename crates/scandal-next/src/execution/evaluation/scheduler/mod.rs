@@ -13,6 +13,8 @@ enum Role {
 impl Program {
     // Deletes and expansion can add tests during binding.
     fn prepare_rates(&mut self) {
+        self.rates.entry(crate::execution::Question::Summaries).or_default();
+        self.rates.entry(crate::execution::Question::Elements).or_default();
         for goal in [Goal::Host, Goal::Groups]
             .into_iter()
             .chain((0..self.query.columns.len()).flat_map(|i| [Goal::Field(i), Goal::Open(i)]))
@@ -156,7 +158,7 @@ use io::Args;
 use scandal_next_core::{Link, work::Memory};
 use std::collections::BTreeMap;
 
-pub(crate) type Op = (usize, Goal);
+pub(crate) type Op = ((usize, Goal), Ticket);
 type WorkCursor = Cursor<Op, Seat, vortex_error::VortexError>;
 type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId, RowSet, RowSet)>;
@@ -186,7 +188,7 @@ type SendWork<'a> = Push<'a, Op>;
 #[derive(Clone)]
 enum Want {
     Page(usize, usize, bool),
-    Evidence(usize, Goal, Args),
+    Evidence(usize, Goal, Args, Arc<Purchase>),
 }
 #[derive(Default)]
 struct Fields {
@@ -227,7 +229,6 @@ pub(crate) struct Scheduler {
     /// What is wanted, how many reads the host says it can have under way, and those that are.
     io: Reads<Resume<Op>>,
     reads: usize,
-    summaries: Arc<Ledger>,
     spent: [AtomicU64; 2],
     grown: Vec<[AtomicU64; 2]>,
     movement: AtomicU64,
@@ -301,7 +302,7 @@ impl Program {
                 .map(|i| (None, Default::default(), vec![], i))
                 .collect(),
             move |seat| ring(seat),
-            (0, Goal::Describe),
+            ((0, Goal::Describe), None),
             0..1,
             program.plan.rows(),
         );
@@ -358,7 +359,6 @@ impl Program {
             notify,
             reads: config.reads.max(1),
             grown,
-            summaries: Arc::default(),
             spent: Default::default(),
             output: Default::default(),
             sequence: Default::default(),
@@ -729,9 +729,9 @@ impl Scheduler {
             return Ok(Progress::Continue);
         }
         let polled = now();
-        let result = worker.run_io(|&(g, goal), range, seat, push, after| {
+        let result = worker.run_io(|&((g, goal), ref ticket), range, seat, push, after| {
             *last = Some(
-                if matches!(goal, Goal::Visible | Goal::Entries(_) | Goal::Describe) {
+                if matches!(goal, Goal::Visible | Goal::Entries | Goal::Describe) {
                     Role::Frontier
                 } else {
                     Role::Cpu
@@ -749,7 +749,7 @@ impl Scheduler {
                 return Ok(());
             }
             let expose = |g, op, i, start| {
-                let gate = after.delay((g, op), i);
+                let gate = after.delay(((g, op), None), i);
                 self.front
                     .push((start, (op == Goal::Describe).then_some(g), gate));
                 self.scan.nudge();
@@ -763,7 +763,7 @@ impl Scheduler {
                 };
                 file.run(
                     self,
-                    goal,
+                    (goal, ticket),
                     range,
                     after,
                     push,
@@ -783,7 +783,7 @@ impl Scheduler {
             // The reads include file descriptions, so their work
             // must contribute to CPU per landing too.
             let took = now().saturating_sub(begin);
-            if !matches!(goal, Goal::Visible | Goal::Entries(_)) {
+            if !matches!(goal, Goal::Visible | Goal::Entries) {
                 self.spent[0].fetch_add(took, Relaxed);
                 self.spent[1].fetch_add(1, Relaxed);
             }

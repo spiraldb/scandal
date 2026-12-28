@@ -48,8 +48,8 @@ pub(crate) struct Arrived<'a, W> {
     ctx: &'a ExecutionCtx,
     // Gather can keep a resolved cell across turns. The shared slot
     // owns that charge. Unshared opens last through the codec call.
-    pub offers: Option<(&'a crate::reads::Reads<W>, usize)>,
-    pub probe: std::cell::Cell<Option<crate::ledger::Probe>>,
+    pub offers: Option<(&'a crate::reads::Reads<W>, usize, &'a crate::ledger::Ledger)>,
+    pub probe: std::cell::Cell<Option<Arc<crate::ledger::Purchase>>>,
     pub storage: Option<&'a dyn Fn(usize) -> VortexResult<Charge>>,
     opened: RefCell<Vec<Charge>>,
     pub scope: &'a Scope<W>,

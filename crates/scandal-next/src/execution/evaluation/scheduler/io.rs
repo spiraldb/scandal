@@ -179,7 +179,7 @@ impl Driver for Scheduler {
         let path = self.history.lock();
         move |u| {
             u.waiting()
-                .is_some_and(|&(op, i)| self.urgent(&path, op, i))
+                .is_some_and(|&((op, _), i)| self.urgent(&path, op, i))
         }
     }
     const CONTINUATION: Option<fn(&Self::User) -> bool> = Some(|user| user.waiting().is_some());

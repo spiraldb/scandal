@@ -121,8 +121,8 @@ impl Price {
         scope: &scope::Scope<W>,
         data: &[scope::Arg<W>],
         maps: impl Iterator<Item = (usize, Vec<Address>)>,
-        rate: &Arc<Ledger>,
-    ) -> Option<(crate::ledger::Probe, scope::Args<W>)> {
+        rate: &Ledger,
+    ) -> Option<(Arc<Purchase>, scope::Args<W>)> {
         let now = (scope.clock)();
         let data = self.inputs(data, now);
         let h = rate.get(0);
@@ -137,7 +137,7 @@ impl Price {
             })
             .max_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((_, index, args)) = best
-            && let Some(buy) = rate.start(h, index)
+            && let Some(buy) = rate.reserve(h, index)
         {
             return Some((buy, args));
         }
@@ -308,7 +308,7 @@ impl File {
         i: usize,
         state: &mut Facts,
         fields: Option<&mut Fields>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, Ticket)> {
         let program = &d.program;
         let book = &program.rates;
         let price = Price::new(d);
@@ -511,7 +511,7 @@ impl File {
                     let key = (id, col, kind);
                     let history =
                         d.program.rates[&ProofRate(key)].get(state.2[id.0 as usize].generation);
-                    let joined = map.is_some_and(|m| self.cold[m].buyer.get().is_some());
+                    let joined = map.is_some_and(|m| self.cold[m].buyer.lock().strong_count() != 0);
                     let mut trip = price.inputs(args, now);
                     trip.work += map.map_or(0., |m| self.cold[m].initial_cost(history)) / workers;
                     if work.slots == 0 && trip.slots > 0 {
@@ -615,25 +615,30 @@ impl File {
             }
         }
         let mut fields = fields;
-        if let Some(w) = winner {
+        let mut ticket = winner.and_then(|w| {
             let a = &offers[w];
-            if !a.joined && !d.program.rates[&ProofRate(a.key)].reserve(a.history) {
-                winner = None
-            }
-        }
+            let reserve = || book[&ProofRate(a.key)].reserve(a.history, a.key.0.0 as usize);
+            let Some(m) = a.map else { return reserve() };
+            let mut owner = self.cold[m].buyer.lock();
+            owner.upgrade().or_else(|| {
+                let bought = reserve()?;
+                *owner = Arc::downgrade(&bought);
+                Some(bought)
+            })
+        });
+        let winner = winner.filter(|_| ticket.is_some());
         let chosen = winner.map(|w| &offers[w]);
         if chosen.is_none() {
-            if let Some(h) = probe
-                && !book[&Work(Goal::Test(state.1[head]))].reserve(h)
-            {
-                head = plan.base().0;
+            if let Some(h) = probe {
+                ticket = book[&Work(Goal::Test(state.1[head]))].reserve(h, head);
+                if ticket.is_none() { head = plan.base().0; }
             }
             if head == state.1.len() {
                 for &id in &state.1 {
                     book[&Work(Goal::Test(id))].skip(state.2[id.0 as usize].generation);
                 }
                 state.1.clear();
-                return Some(head);
+                return Some((head, ticket));
             }
         }
         let trip = chosen.map_or_else(
@@ -781,29 +786,10 @@ impl File {
                 }
             }
         }
-        let Some(w) = winner else { return Some(head) };
-        let Offer {
-            key,
-            history,
-            joined,
-            map,
-            args,
-            ..
-        } = offers.swap_remove(w);
-        let learn = &d.program.rates[&ProofRate(key)];
-        let buy = Purchase {
-            id: key.0,
-            version: history.version,
-        };
-        let goal = if let Some(index) = map {
-            if !joined && self.cold[index].buyer.set(buy).is_err() {
-                learn.withdraw(buy);
-            }
-            Goal::Map(index)
-        } else {
-            Goal::Entries(buy)
-        };
-        fields.unwrap().wants.push(Want::Evidence(i, goal, args));
+        let Some(w) = winner else { return Some((head, ticket)) };
+        let Offer { map, args, .. } = offers.swap_remove(w);
+        let goal = map.map_or(Goal::Entries, Goal::Map);
+        fields.unwrap().wants.push(Want::Evidence(i, goal, args, ticket.unwrap()));
         None
     }
 }
@@ -943,10 +929,6 @@ mod tests {
     #[test]
     fn even_an_expensive_probe_can_return() {
         let h = Ledger::default();
-        let buy = Purchase {
-            id: ConditionId(0),
-            version: 0,
-        };
         let terms = [Term {
             cost: 10.,
             ..Default::default()
@@ -958,8 +940,7 @@ mod tests {
             step: 9.,
             residual: 10.,
         };
-        assert!(h.reserve(h.get(0)));
-        h.observe(buy, 0., 0., 0, 0);
+        h.reserve(h.get(0), 0).unwrap().finish(0., 0., 0, Some(0));
         let quote = |n| offer.bid(&plan, 0, h.get(0), n, false);
         assert!(quote(1).is_none());
         assert!(quote(1000).is_some());
@@ -967,7 +948,6 @@ mod tests {
 
     #[test]
     fn a_free_miss_cannot_lock_the_map_out() {
-        let id = ConditionId(0);
         let h = Ledger::default();
         let terms = [Term {
             cost: 10.,
@@ -983,8 +963,7 @@ mod tests {
         for _ in 0..3 {
             let snapshot = h.get(0);
             assert!(offer.bid(&plan, 0, snapshot, 0, false).is_some());
-            assert!(h.reserve(snapshot));
-            h.observe(Purchase { id, version: 0 }, 0., 0., 0, 0);
+            h.reserve(snapshot, 0).unwrap().finish(0., 0., 0, Some(0));
         }
     }
 

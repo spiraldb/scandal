@@ -61,7 +61,8 @@ fn decoded(rows: RowSet, array: ArrayRef) -> Decoded {
     }))
 }
 
-type User = (Option<Goal>, usize);
+type Ticket = Option<Arc<crate::ledger::Purchase>>;
+type User = (Option<Goal>, usize, Ticket);
 type Page = Slot<Decoded, User>;
 #[derive(Clone, Default)]
 struct Seen {

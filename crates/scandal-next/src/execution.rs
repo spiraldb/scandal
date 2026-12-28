@@ -20,6 +20,8 @@ use crate::seam::Bytes;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Question {
+    Summaries,
+    Elements,
     Work(Goal),
     Evidence((ConditionId, usize, crate::ledger::Kind)),
 }
@@ -41,7 +43,7 @@ pub(crate) enum Goal {
     Describe,
     Field(usize),
     Open(usize),
-    Entries(crate::ledger::Purchase),
+    Entries,
     Map(usize),
 }
 

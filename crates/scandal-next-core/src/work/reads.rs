@@ -56,6 +56,7 @@ impl<B, T> Slot<B, Resume<T>> {
             if user.from < end {
                 live = true
             } else if let Some(cancel) = user.action.take() {
+                user.waiting.take();
                 cancelled.push(Resume {
                     action: Some(cancel),
                     waiting: None,

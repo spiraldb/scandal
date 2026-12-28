@@ -12,7 +12,7 @@ pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) new_bytes: usize,
     pub(super) retry_bytes: usize,
     pub(super) held: Vec<Arc<crate::decode::Shared>>,
-    pub(super) probe: Option<crate::ledger::Probe>,
+    pub(super) probe: Ticket,
     pub(super) finer: Option<Cell<Arc<ColumnPlan>>>,
 }
 
@@ -142,13 +142,13 @@ impl File {
         for want in fields.wants {
             let (col, i, open) = match want {
                 Want::Page(col, i, open) => (col, i, open),
-                Want::Evidence(i, goal, args) => {
+                Want::Evidence(i, goal, args, buy) => {
                     io::fetch(
                         d,
                         self.position(i),
                         after,
                         &mut pending,
-                        Some((self.g, goal)),
+                        Some(((self.g, goal), Some(buy))),
                         i,
                         &args,
                     );
@@ -203,7 +203,7 @@ impl File {
                 self.at + page.rows.start,
                 after,
                 &mut pending,
-                open.then_some((self.g, goal)),
+                open.then_some(((self.g, goal), None)),
                 i,
                 &guard.as_ref().unwrap().args,
             );
@@ -315,27 +315,21 @@ impl File {
         &self,
         d: &Scheduler,
         i: usize,
-        buy: Purchase,
+        buy: &Purchase,
         now: &dyn Fn() -> u64,
     ) -> VortexResult<()> {
         let strip = self.strip(i);
-        let col = d.program.dictionary_column(buy.id).unwrap();
+        let id = ConditionId(buy.index as u32);
         let start = now();
         let mut state = strip.state.lock();
-        let hit = self.dictionary(d, i, buy.id, &mut state.0)?;
-        let seen = &mut state.2[buy.id.0 as usize];
+        let hit = self.dictionary(d, i, id, &mut state.0)?;
+        let seen = &mut state.2[id.0 as usize];
         seen.entries = true;
         drop(state);
-        let age = d.program.rates[&Work(Goal::Test(buy.id))]
+        let age = d.program.rates[&Work(Goal::Test(id))]
             .get(buy.version)
             .opportunities;
-        d.program.rates[&ProofRate((buy.id, col, Kind::Dictionary))].observe(
-            buy,
-            hit,
-            hit,
-            now().saturating_sub(start),
-            age,
-        );
+        buy.finish(hit, hit, now().saturating_sub(start), Some(age));
         Ok(())
     }
 
@@ -345,7 +339,7 @@ impl File {
         push: &SendWork<'_>,
         fields: &mut Fields,
         i: usize,
-        index: usize,
+        (index, buy): (usize, &Arc<Purchase>),
         now: &dyn Fn() -> u64,
     ) -> VortexResult<()> {
         let strip = self.strip(i);
@@ -355,12 +349,10 @@ impl File {
             kind,
             cell,
             args,
-            buyer,
             installed,
             ..
         } = &self.cold[index];
-        let buy = *buyer.get().unwrap();
-        let id = buy.id;
+        let id = ConditionId(buy.index as u32);
         let program = &d.program;
         // Install the table once, under the same lock as a moving bound's
         // refresh. All later stretches see it through the ordinary proofs.
@@ -397,6 +389,14 @@ impl File {
                 } else {
                     None
                 };
+                let more = at.missing.take();
+                if !more.is_empty() {
+                    let mut wave = inputs.clone();
+                    wave.extend(self.scope.keyed(more).0);
+                    *args.lock() = wave.clone();
+                    fields.wants.push(Want::Evidence(i, Goal::Map(index), wave, buy.clone()));
+                    return Ok(());
+                }
                 if let Some(next) = next {
                     let (_, accept, reject) = &next.1[id.0 as usize];
                     rejected = before.intersect(reject).len();
@@ -407,21 +407,17 @@ impl File {
                 drop(tables);
                 let elapsed = now().saturating_sub(started);
                 Event::map_ns.add(elapsed);
-                let history = &d.program.rates[&ProofRate((id, *col, *kind))];
                 if !before.is_empty() {
                     let rows = before.len() as f64;
                     let age = program.rates[&Work(Goal::Test(id))]
                         .get(buy.version)
                         .opportunities;
-                    history.observe(
-                        buy,
+                    buy.finish(
                         decided as f64 / rows,
                         rejected as f64 / rows,
                         elapsed,
-                        age,
+                        Some(age),
                     );
-                } else {
-                    history.withdraw(buy);
                 }
             }
         }

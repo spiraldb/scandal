@@ -1185,7 +1185,7 @@ fn parked_gate<R>(change: impl FnOnce(&Arc<Scheduler>) -> R) {
     assert!(matches!(
         a.worker.run_io(
             |op, _, _, _, after| {
-                d.front.push((1, None, after.delay(*op, 0)));
+                d.front.push((1, None, after.delay(op.clone(), 0)));
                 Ok(())
             },
         ),
