@@ -22,6 +22,7 @@ use vortex_functions::{
 
 pub(crate) struct Membership {
     test: Conditions,
+    maps: Arc<crate::ledger::Ledger>,
     args: StructFields,
     positive: bool,
     whole: Expr,
@@ -90,12 +91,8 @@ impl Membership {
         {
             return None;
         }
-        let test = Conditions::compile(
-            &DType::Struct(args.clone(), NonNullable),
-            Some(&body),
-            &[],
-        )
-        .ok()?;
+        let test = Conditions::compile(&DType::Struct(args.clone(), NonNullable), Some(&body), &[])
+            .ok()?;
         if test.len() != 1 || test.iter().next()?.decided_by()?.len() > 2 {
             return None;
         }
@@ -109,6 +106,7 @@ impl Membership {
         }
         Some(Self {
             test,
+            maps: Arc::default(),
             args,
             positive,
             whole: op.clone(),
@@ -149,7 +147,8 @@ impl Membership {
             let child = elements.field(field.0)?;
             cells.extend(child.zone_cells(&[], false));
         }
-        cells.sort_by_key(|(_, c)| c.ready().is_none());
+        let mut cold = vec![];
+        let mut pending = at.probe.take();
         let mut hits = RowSet::empty();
         let mut unknown = map.rows().clone();
         let needed = |hits: &RowSet| {
@@ -159,28 +158,81 @@ impl Membership {
                     .filter(|r| !hits.overlaps_range(r.clone())),
             )
         };
-        for (_, cell) in cells {
+        for (i, (_, cell)) in cells.into_iter().enumerate() {
             if unknown.is_empty() {
                 break;
             }
-            let Ok(value) = at.value(&cell) else { continue };
-            let Some(value) = value else { return Ok(None) };
-            let Some(table) = value.downcast_ref::<ZoneTable>() else {
-                continue;
-            };
-            if !table.covers(elements.rows()) {
+            let start = at.missing.borrow().len();
+            let clock = at.scope.clock;
+            let bought = pending.as_ref().is_some_and(|p| p.index == i);
+            let began = if bought { clock() } else { 0 };
+            let value = at.value(&cell);
+            let spans = at.missing.borrow_mut().split_off(start);
+            if matches!(value, Ok(None)) {
+                cold.push((i, spans));
                 continue;
             }
-            let Ok(proof) = test.prove(0..elements.rows(), &[(path, table)], ctx) else {
-                continue;
+            let before = unknown.len();
+            if let Ok(Some(value)) = value
+                && let Some(table) = value.downcast_ref::<ZoneTable>()
+                && table.covers(elements.rows())
+                && let Ok(proof) = test.prove(0..elements.rows(), &[(path, table)], ctx)
+            {
+                let (yes, no) = if self.positive {
+                    (proof.accept, proof.reject)
+                } else {
+                    (proof.reject, proof.accept)
+                };
+                hits = hits.union(&unknown.intersect(&yes));
+                unknown = unknown.difference(&no).intersect(&needed(&hits));
+            }
+            if bought {
+                let saved = (before - unknown.len()) as f64 / before as f64;
+                pending
+                    .take()
+                    .unwrap()
+                    .finish(saved, clock().saturating_sub(began));
+            }
+        }
+        // All resident witnesses have spoken. A cold map competes only
+        // with the pages that can still change an unanswered list.
+        if !unknown.is_empty()
+            && !cold.is_empty()
+            && let Some((io, workers)) = at.offers
+        {
+            let mut data = vec![];
+            let mut shared = vec![];
+            let child = match rest {
+                [field] if matches!(elements.shape(), Shape::Struct { .. }) => {
+                    elements.field(field.0)?
+                }
+                _ => elements.clone(),
             };
-            let (yes, no) = if self.positive {
-                (proof.accept, proof.reject)
-            } else {
-                (proof.reject, proof.accept)
-            };
-            hits = hits.union(&unknown.intersect(&yes));
-            unknown = unknown.difference(&no).intersect(&needed(&hits));
+            if crate::decode::page_inputs(
+                &child,
+                &unknown,
+                at.scope,
+                &mut data,
+                &mut shared,
+                &mut vec![],
+            )
+            .is_ok()
+            {
+                data.extend(shared);
+                let quote = scheduler::Price::of(io, workers);
+                if let Some((buy, args)) = quote.map(
+                    at.scope,
+                    &at.scope.keyed(data).0,
+                    cold.into_iter(),
+                    &self.maps,
+                ) {
+                    at.probe.set(Some(buy));
+                    at.missing
+                        .borrow_mut()
+                        .extend(args.into_iter().map(|(a, _)| a));
+                    return Ok(None);
+                }
+            }
         }
         let mut live = unknown.clone();
         for page in element_pages(elements, &unknown, true) {

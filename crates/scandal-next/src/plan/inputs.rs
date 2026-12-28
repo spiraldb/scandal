@@ -24,7 +24,10 @@ pub struct Span {
 
 impl Span {
     /// A suffix request can obtain the trailer and object size together.
-    pub const TRAILER_BYTES: u64 = 64 << 10;
+    /// Cover the largest supported terminal record in one request.
+    /// Vortex bounds postscript plus EOF by u16::MAX. Lance and Parquet
+    /// end with shorter fixed pointers. The pointed-to metadata can follow.
+    pub const TRAILER_BYTES: u64 = u16::MAX as u64;
 
     /// Share one exposed wait across independent file opens. Only a
     /// complete suffix to byte zero guarantees no further data trip.

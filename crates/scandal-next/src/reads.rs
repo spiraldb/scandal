@@ -104,6 +104,10 @@ impl<W> Reads<W> {
         }
     }
 
+    pub(crate) fn outstanding(&self) -> u64 {
+        self.bytes.load(Relaxed) + self.traffic.flying.load(Relaxed) as u64
+    }
+
     /// Avoid making per-record slots only to join them back together.
     /// The leading and trailing holes count against the same price.
     pub fn whole(&self, stream: &ColumnPlan, base: u64, rows: &RowSet) -> bool {

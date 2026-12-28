@@ -1,5 +1,6 @@
 use crate::condition::ConditionId;
 use parking_lot::Mutex;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -21,7 +22,38 @@ pub(crate) struct Purchase {
 #[derive(Default)]
 pub(crate) struct Ledger(Mutex<History>);
 
+/// A layout or element map across a parser restart. Cancelling the
+/// owner releases the reservation without teaching a false miss.
+pub(crate) struct Probe {
+    pub index: usize,
+    rate: Option<Arc<Ledger>>,
+}
+
+impl Probe {
+    pub fn finish(mut self, saved: f64, cpu: u64) {
+        self.rate.take().unwrap().update(0, |h| {
+            h.opportunities += 1;
+            h.record(saved, cpu, 1, h.opportunities);
+        });
+    }
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        if let Some(rate) = &self.rate {
+            rate.update(0, |h| h.buyers -= 1);
+        }
+    }
+}
+
 impl Ledger {
+    pub fn start(self: &Arc<Self>, h: History, index: usize) -> Option<Probe> {
+        self.reserve(h).then(|| Probe {
+            index,
+            rate: Some(self.clone()),
+        })
+    }
+
     pub fn get(&self, version: u64) -> History {
         let h = self.0.lock();
         if h.version == version {

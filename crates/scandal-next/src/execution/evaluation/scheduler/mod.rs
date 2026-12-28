@@ -30,7 +30,9 @@ impl Program {
                     Kind::Dictionary,
                     Kind::Refinement,
                 ] {
-                    self.rates.entry(ProofRate((test.id(), col, kind))).or_default();
+                    self.rates
+                        .entry(ProofRate((test.id(), col, kind)))
+                        .or_default();
                 }
             }
         }
@@ -162,16 +164,15 @@ type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
 mod catalog;
 
-use crate::ledger::{History, Kind, Purchase};
-#[cfg(test)]
-use crate::ledger::Ledger;
 use crate::execution::Question::Evidence as ProofRate;
+use crate::ledger::{History, Kind, Ledger, Purchase};
 use scandal_next_core::work::Input;
 mod file;
 pub(super) mod plan;
 pub(super) mod records;
 use file::File;
 pub(super) use file::Strip;
+pub(crate) use file::price::Price;
 use records::Records;
 pub(crate) use scope::Address;
 pub(crate) type Scope = scope::Scope<Resume<Op>>;
@@ -226,6 +227,7 @@ pub(crate) struct Scheduler {
     /// What is wanted, how many reads the host says it can have under way, and those that are.
     io: Reads<Resume<Op>>,
     reads: usize,
+    summaries: Arc<Ledger>,
     spent: [AtomicU64; 2],
     grown: Vec<[AtomicU64; 2]>,
     movement: AtomicU64,
@@ -277,13 +279,9 @@ impl Program {
         let tests = &program.query.conditions;
         let advice: Vec<_> = (0..program.query.projected)
             .map(|col| {
-                tests
-                    .iter()
-                    .any(|c| {
-                        program.query.top.is_none()
-                            && c.is_advice()
-                            && c.input.columns.contains(&col)
-                    })
+                tests.iter().any(|c| {
+                    program.query.top.is_none() && c.is_advice() && c.input.columns.contains(&col)
+                })
             })
             .collect();
         let prefix = program.limit != u64::MAX;
@@ -360,6 +358,7 @@ impl Program {
             notify,
             reads: config.reads.max(1),
             grown,
+            summaries: Arc::default(),
             spent: Default::default(),
             output: Default::default(),
             sequence: Default::default(),
@@ -558,9 +557,7 @@ impl Scheduler {
         };
         // 4. Until a bound arrives, none of the observed work includes its
         // pruning. Replace a missing turn but risk only one further read.
-        let unpriced = self.speculative
-            && self.advice.contains(&true)
-            && self.proof_version() == 0;
+        let unpriced = self.speculative && self.advice.contains(&true) && self.proof_version() == 0;
         let extra = if unpriced { extra.min(1) } else { extra };
         deficit
             .saturating_add(extra)
@@ -732,68 +729,66 @@ impl Scheduler {
             return Ok(Progress::Continue);
         }
         let polled = now();
-        let result = worker.run_io(
-            |&(g, goal), range, seat, push, after| {
-                *last = Some(
-                    if matches!(goal, Goal::Visible | Goal::Entries(_) | Goal::Describe) {
-                        Role::Frontier
-                    } else {
-                        Role::Cpu
-                    },
-                );
-                let begin = now();
-                self.movement.store(
-                    halfway(self.movement.load(Relaxed), begin.saturating_sub(polled)),
-                    Relaxed,
-                );
-                let Some(&(_, _, base, _)) = self.groups.get(g) else {
-                    return Ok(());
+        let result = worker.run_io(|&(g, goal), range, seat, push, after| {
+            *last = Some(
+                if matches!(goal, Goal::Visible | Goal::Entries(_) | Goal::Describe) {
+                    Role::Frontier
+                } else {
+                    Role::Cpu
+                },
+            );
+            let begin = now();
+            self.movement.store(
+                halfway(self.movement.load(Relaxed), begin.saturating_sub(polled)),
+                Relaxed,
+            );
+            let Some(&(_, _, base, _)) = self.groups.get(g) else {
+                return Ok(());
+            };
+            if self.program.plan.rows() == 0 || base >= self.until.load(Acquire) {
+                return Ok(());
+            }
+            let expose = |g, op, i, start| {
+                let gate = after.delay((g, op), i);
+                self.front
+                    .push((start, (op == Goal::Describe).then_some(g), gate));
+                self.scan.nudge();
+            };
+            if matches!(goal, Goal::Describe) {
+                self.describe(g, &expose, after)?;
+            } else if let Some(file) = self.active[g].load_full() {
+                let mut fields = Fields {
+                    at: begin,
+                    ..Default::default()
                 };
-                if self.program.plan.rows() == 0 || base >= self.until.load(Acquire) {
-                    return Ok(());
+                file.run(
+                    self,
+                    goal,
+                    range,
+                    after,
+                    push,
+                    &expose,
+                    &mut fields,
+                    seat,
+                    now,
+                )?;
+                let companions = std::mem::take(&mut fields.companions);
+                if !fields.wants.is_empty() {
+                    self.offer(file.offer(self, fields, after))
                 }
-                let expose = |g, op, i, start| {
-                    let gate = after.delay((g, op), i);
-                    self.front
-                        .push((start, (op == Goal::Describe).then_some(g), gate));
-                    self.scan.nudge();
-                };
-                if matches!(goal, Goal::Describe) {
-                    self.describe(g, &expose, after)?;
-                } else if let Some(file) = self.active[g].load_full() {
-                    let mut fields = Fields {
-                        at: begin,
-                        ..Default::default()
-                    };
-                    file.run(
-                        self,
-                        goal,
-                        range,
-                        after,
-                        push,
-                        &expose,
-                        &mut fields,
-                        seat,
-                        now,
-                    )?;
-                    let companions = std::mem::take(&mut fields.companions);
-                    if !fields.wants.is_empty() {
-                        self.offer(file.offer(self, fields, after))
-                    }
-                    if !companions.is_empty() {
-                        self.ride(companions)
-                    }
+                if !companions.is_empty() {
+                    self.ride(companions)
                 }
-                // The reads include file descriptions, so their work
-                // must contribute to CPU per landing too.
-                let took = now().saturating_sub(begin);
-                if !matches!(goal, Goal::Visible | Goal::Entries(_)) {
-                    self.spent[0].fetch_add(took, Relaxed);
-                    self.spent[1].fetch_add(1, Relaxed);
-                }
-                Ok(())
-            },
-        );
+            }
+            // The reads include file descriptions, so their work
+            // must contribute to CPU per landing too.
+            let took = now().saturating_sub(begin);
+            if !matches!(goal, Goal::Visible | Goal::Entries(_)) {
+                self.spent[0].fetch_add(took, Relaxed);
+                self.spent[1].fetch_add(1, Relaxed);
+            }
+            Ok(())
+        });
         if self.scan.failure().is_some() {
             return Ok(Progress::Done);
         }

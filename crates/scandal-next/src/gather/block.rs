@@ -421,6 +421,12 @@ impl Work {
                     Ok(Some(fine)) => {
                         let fine = plan.refined(fine)?;
                         if let Shape::Concat { row_ends, .. } = fine.shape()
+                            && row_ends.len() > 1
+                        {
+                            g.layouts[column]
+                                .record_width(fine.rows().div_ceil(row_ends.len() as u64));
+                        }
+                        if let Shape::Concat { row_ends, .. } = fine.shape()
                             && row_ends.len() as u64 == plan.rows()
                         {
                             let rows = selection()?;
@@ -433,7 +439,16 @@ impl Work {
                         plan = fine;
                         continue;
                     }
-                    Ok(None) => return Ok(None),
+                    Ok(None) => {
+                        let rows = selection()?;
+                        let price =
+                            crate::execution::evaluation::scheduler::Price::of(&g.io, g.workers);
+                        if price.layout(at, &plan, &rows, &g.layouts[column]) {
+                            return Ok(None);
+                        }
+                        at.missing.take();
+                        selected = Some(rows);
+                    }
                     Err(e) if short.get() => return Err(e),
                     Err(_) => {
                         at.missing.take();

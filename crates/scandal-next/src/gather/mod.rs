@@ -83,6 +83,7 @@ pub struct Gather {
     head: std::sync::atomic::AtomicPtr<Batch>,
     plan: Arc<Plan>,
     columns: Vec<usize>,
+    layouts: Vec<crate::ledger::Ledger>,
     projection: Option<Vec<usize>>,
     ctx: ExecutionCtx,
     scope: Arc<Scope<User>>,
@@ -176,6 +177,7 @@ impl Gather {
             scope.resident = Some(io.loans(scope.names.clone(), scope.resident.take()));
             Self {
                 plan,
+                layouts: columns.iter().map(|_| Default::default()).collect(),
                 columns,
                 projection,
                 active: false.into(),
@@ -351,9 +353,10 @@ impl Gather {
         // Stop extending the lead when the first delivery would have
         // to wait for more bytes than the prefix saves.
         let extra = (shared / width.max(1)).min(backlog.saturating_mul(shared) / capacity);
-        let mut lead = head.positions.len().saturating_add(
-            depth.max((self.prefix.load(Relaxed) as usize).saturating_add(extra)),
-        );
+        let mut lead = head
+            .positions
+            .len()
+            .saturating_add(depth.max((self.prefix.load(Relaxed) as usize).saturating_add(extra)));
         // Prefer sharing a decode among known subscribers to holding
         // reproducible bytes for an unannounced one.
         let mut rows = 0;

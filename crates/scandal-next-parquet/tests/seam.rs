@@ -153,9 +153,12 @@ fn clustered_hits() {
             .set_compression(Compression::SNAPPY)
             .set_statistics_enabled(EnabledStatistics::Page)
             .set_offset_index_disabled(false)
-            .set_key_value_metadata(
-                cold.then(|| vec![KeyValue::new("pad".into(), "x".repeat(64 << 10))]),
-            )
+            .set_key_value_metadata(cold.then(|| {
+                vec![KeyValue::new(
+                    "pad".into(),
+                    "x".repeat(scandal_next::plan::Span::TRAILER_BYTES as usize),
+                )]
+            }))
             .build();
         let mut writer = ArrowWriter::try_new(vec![], batch.schema(), Some(props)).unwrap();
         writer.write(&batch).unwrap();
@@ -170,13 +173,16 @@ fn clustered_hits() {
         );
         let urls = reader.metadata().row_group(0).column(1);
         let offset = urls.offset_index_range().unwrap();
-        assert_eq!(offset.end <= file.len() as u64 - (64 << 10), cold);
+        assert_eq!(
+            offset.end <= file.len() as u64 - scandal_next::plan::Span::TRAILER_BYTES,
+            cold
+        );
         let index = decode_offset_index(&file[offset.start as usize..offset.end as usize]).unwrap();
         let (start, len) = urls.byte_range();
         let first = &index.page_locations()[0];
         let page = first.offset as u64..first.offset as u64 + first.compressed_page_size as u64;
         // The initial suffix can already include the tail of the URL chunk.
-        let suffix = file.len() as u64 - (64 << 10)..file.len() as u64;
+        let suffix = file.len() as u64 - scandal_next::plan::Span::TRAILER_BYTES..file.len() as u64;
         let data = RowSet::from_range(start..start + len);
         let expected = RowSet::from_ranges(vec![page, suffix]).intersect(&data);
         let mut reads = vec![];

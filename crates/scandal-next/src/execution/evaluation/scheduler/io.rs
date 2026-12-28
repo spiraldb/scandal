@@ -100,7 +100,7 @@ impl Scheduler {
 
     // Independent transfers can cover a wait until they land.
     pub(super) fn outstanding(&self) -> u64 {
-        self.io.bytes.load(Relaxed) + self.io.traffic.flying.load(Relaxed) as u64
+        self.io.outstanding()
     }
 
     // Only the queue left after one trip can hide a dependent wave.

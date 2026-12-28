@@ -14,7 +14,7 @@ use vortex_array::{
 /// A child of the root, its addresses, and its place among those visited.
 pub(super) type Group = (usize, Range<u64>, u64, Arc<Scope>);
 
-pub(super) type Cold = Vec<(Range<u64>, usize, Kind, Arc<dyn AnyCell>)>;
+pub(super) type Cold = Vec<(Range<u64>, usize, Kind, Arc<dyn AnyCell>, Vec<Address>)>;
 
 type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
 
@@ -22,6 +22,7 @@ type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
 /// considered by each conjunct, including inconclusive answers.
 #[derive(Default)]
 pub(in crate::execution::evaluation) struct Tables {
+    pub(super) probe: Option<crate::ledger::Probe>,
     pub(super) indexes: Vec<(Range<u64>, Arc<crate::plan::Index>)>,
     pub(super) bounds: Vec<Bounds>,
     pub(super) excluded: RowSet,
@@ -240,14 +241,12 @@ impl Program {
                 if !early && !whole && kind == Kind::TreeZones && spans.is_empty() {
                     continue;
                 }
-                match self.table(&cell, at) {
-                    Some(table) => warm.push((i, table, kind)),
-                    None if !at.missing.take().is_empty() => {
-                        cold.push((range.clone(), i, kind, cell))
-                    }
-                    None => {
-                        at.missing.take();
-                    }
+                let value = self.table(&cell, at);
+                let missing = at.missing.take();
+                if let Some(table) = value {
+                    warm.push((i, table, kind));
+                } else if !missing.is_empty() {
+                    cold.push((range.clone(), i, kind, cell, missing));
                 }
             }
             if !warm.is_empty()
@@ -271,7 +270,7 @@ impl Program {
             if live.is_empty() {
                 return Ok(None);
             }
-            cold.retain(|(range, i, kind, _)| {
+            cold.retain(|(range, i, kind, ..)| {
                 self.query.uses_zone(*i) && *kind != Kind::Membership
                     || proofs.iter().any(|(id, accept, _)| {
                         let test = self.query.conditions.get(*id);

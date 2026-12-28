@@ -16,7 +16,7 @@ mod evidence;
 #[path = "finish.rs"]
 mod finish;
 #[path = "price.rs"]
-mod price;
+pub(super) mod price;
 #[path = "winners.rs"]
 pub(super) mod winners;
 pub(super) use evidence::Inputs;
@@ -222,6 +222,7 @@ impl Scheduler {
             } else {
                 None
             };
+            let judging = tables.probe.as_ref().map(|_| (scope.clock)());
             let (missing, held) = (seen.missing.take(), seen.held.take());
             if missing.is_empty()
                 && let Some((c, s, found)) = layout
@@ -238,11 +239,18 @@ impl Scheduler {
                     None => (rows, cols, strips, cold) = (root.rows(), c, s, more),
                 }
             }
+            if let Some(probe) = tables.probe.take() {
+                probe.finish(
+                    f64::from(partial.is_some()),
+                    (scope.clock)().saturating_sub(judging.unwrap()),
+                );
+            }
             // A single-input reduction can trade its data read for one map read.
             // Price both waves against the same outstanding work.
             let mut wave = scope.keyed(missing).0;
 
             if wave.is_empty()
+                && !cold.is_empty()
                 && !self.prefix
                 && selected_rows.is_none()
                 && program.query.conditions.is_empty()
@@ -254,22 +262,17 @@ impl Scheduler {
                     .iter()
                     .all(|r| r.is_row_count() || r.top_field_ordinal().is_some())
             {
-                let quote = price::Price::new(self);
-                let price = |needs: &[_]| {
-                    let mut spans = vec![];
-                    crate::decode::needs(needs, &scope, &mut spans, &mut vec![]);
-                    let args = scope.keyed(spans).0;
-                    let cost = quote.wave(&args);
-                    (args, cost)
-                };
-                let (_, data) = price(leaf.inputs());
-                if let Some((map, _)) = cold
-                    .iter()
-                    .map(|(_, _, _, c)| price(c.inputs()))
-                    .filter(|(_, cost)| *cost > 0. && *cost < data)
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                let mut spans = vec![];
+                crate::decode::needs(leaf.inputs(), &scope, &mut spans, &mut vec![]);
+                let data = scope.keyed(spans).0;
+                // Step::More may have asked for a new range. Replaying the
+                // declared inputs would bid for the same header indefinitely.
+                let maps = cold.drain(..).map(|(.., missing)| missing).enumerate();
+                if let Some((probe, map)) =
+                    Price::new(self).map(&scope, &data, maps, &self.summaries)
                 {
                     wave = map;
+                    tables.probe = Some(probe);
                 }
             }
             if !wave.is_empty() {
@@ -323,7 +326,7 @@ impl Scheduler {
         }
         let cold = cold
             .into_iter()
-            .map(|(r, i, k, c)| (r, i, k, c, None))
+            .map(|(r, i, k, c, _)| (r, i, k, c, None))
             .chain(indexes)
             .map(|(range, i, kind, cell, index)| {
                 let mut spans = vec![];
@@ -657,7 +660,7 @@ impl File {
                 Goal::Entries(buy) => {
                     self.apply_entries(d, i, buy, now)?;
                     self.choose(d, push, fields, false, i, None)?;
-                },
+                }
                 Goal::Rank if d.top.is_some() => self.compete(d, push, i, seat)?,
                 Goal::Winners => {
                     let strip = self.strip(i);
@@ -736,11 +739,14 @@ impl File {
                     let mut input = self.inputs[col][i].lock().take().unwrap();
                     let start = now();
                     let read = crate::reads::indexed(&input.args);
-                    let at = Arrived::new(&read, &program.ctx, &self.scope);
+                    let mut at = Arrived::new(&read, &program.ctx, &self.scope);
+                    at.offers = Some((&d.io, d.workers));
+                    at.probe.set(input.probe.take());
                     let decoded = program.decode_page(col, input.base, &input.plan, rows, &at)?;
                     let (missing, edges) = (at.missing.take(), at.edges.take());
                     let edge_cells = at.edge_cells.take();
                     let Some(mut decoded) = decoded else {
+                        input.probe = at.probe.take();
                         input.held.extend(edge_cells);
                         input.held.extend(at.cells.take());
                         drop(at);
@@ -836,7 +842,14 @@ impl File {
                     let live = state.lock().0.clone();
                     let under = live.difference(accepted);
                     if under.is_empty() {
-                        self.choose(d, push, fields, goal == Goal::Rank, i, Some(accepted.clone()))?;
+                        self.choose(
+                            d,
+                            push,
+                            fields,
+                            goal == Goal::Rank,
+                            i,
+                            Some(accepted.clone()),
+                        )?;
                         continue;
                     }
                     let c = tests.get(id);
@@ -874,16 +887,21 @@ impl File {
                     {
                         *lost = true;
                     }
-                    self.choose(d, push, fields, goal == Goal::Rank, i, Some(hits.union(accepted)))?
+                    self.choose(
+                        d,
+                        push,
+                        fields,
+                        goal == Goal::Rank,
+                        i,
+                        Some(hits.union(accepted)),
+                    )?
                 }
                 Goal::Advice => {
                     self.release_payload(d, push, fields, seat, now, i)?;
                 }
                 Goal::Emit(col) => {
                     for j in self.users(&cols[col].2[i]) {
-                        if d.advice[col]
-                            && self.strip(j).missing.fetch_sub(1, AcqRel) == 1
-                        {
+                        if d.advice[col] && self.strip(j).missing.fetch_sub(1, AcqRel) == 1 {
                             self.release_payload(d, push, fields, seat, now, j)?;
                         }
                         self.projected(d, push, j);

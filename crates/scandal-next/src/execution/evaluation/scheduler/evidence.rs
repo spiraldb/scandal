@@ -12,6 +12,7 @@ pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) new_bytes: usize,
     pub(super) retry_bytes: usize,
     pub(super) held: Vec<Arc<crate::decode::Shared>>,
+    pub(super) probe: Option<crate::ledger::Probe>,
     pub(super) finer: Option<Cell<Arc<ColumnPlan>>>,
 }
 
@@ -63,6 +64,7 @@ impl Inputs {
             new_bytes,
             retry_bytes: 0,
             held: scope.share(cells),
+            probe: None,
             finer,
         })
     }
@@ -98,7 +100,8 @@ impl Inputs {
         };
         // A single block gives no spacing between internal boundaries.
         if pages > 1 {
-            d.program.rates[&Work(Goal::Field(col))].record_width(fine.rows().div_ceil(pages as u64));
+            d.program.rates[&Work(Goal::Field(col))]
+                .record_width(fine.rows().div_ceil(pages as u64));
         }
         let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
         if records && d.io.whole(stream, self.base, rows) {
@@ -264,7 +267,9 @@ impl File {
                             if r.start > page.start || r.end < page.end {
                                 return None;
                             }
-                            group.iter().find(|(c, _, _)| *c == col)
+                            group
+                                .iter()
+                                .find(|(c, _, _)| *c == col)
                                 .map(|(_, table, _)| (r.start, table.clone()))
                         })
                     })
@@ -306,7 +311,13 @@ impl File {
         before.difference(&tests[id.0 as usize].1)
     }
 
-    pub(super) fn apply_entries(&self, d: &Scheduler, i: usize, buy: Purchase, now: &dyn Fn() -> u64) -> VortexResult<()> {
+    pub(super) fn apply_entries(
+        &self,
+        d: &Scheduler,
+        i: usize,
+        buy: Purchase,
+        now: &dyn Fn() -> u64,
+    ) -> VortexResult<()> {
         let strip = self.strip(i);
         let col = d.program.dictionary_column(buy.id).unwrap();
         let start = now();

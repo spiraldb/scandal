@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 
 type Piece = (Address, Input<VortexResult<Bytes>, Op>);
 
-fn unpaid((_, slot): &Piece) -> bool {
+fn unpaid<W>((_, slot): &scope::Arg<W>) -> bool {
     slot.get().is_none() && !slot.any_waiter(|_| true)
 }
 
@@ -42,7 +42,7 @@ impl Trip {
     }
 }
 
-pub(super) struct Price {
+pub(crate) struct Price {
     link: Estimate,
     queued: u64,
     piece: f64,
@@ -51,11 +51,15 @@ pub(super) struct Price {
 
 impl Price {
     pub(super) fn new(d: &Scheduler) -> Self {
-        let workers = d.workers as f64;
+        Self::of(&d.io, d.workers)
+    }
+
+    pub(crate) fn of<W>(io: &Reads<W>, workers: usize) -> Self {
+        let workers = workers as f64;
         Self {
-            link: d.io.link.estimate(),
-            queued: d.outstanding(),
-            piece: d.io.traffic.piece_ns() / workers,
+            link: io.link.estimate(),
+            queued: io.outstanding(),
+            piece: io.traffic.piece_ns() / workers,
             workers,
         }
     }
@@ -76,7 +80,7 @@ impl Price {
         }
     }
 
-    fn input(&self, (addr, slot): &Piece, now: u64) -> Trip {
+    fn input<W>(&self, (addr, slot): &scope::Arg<W>, now: u64) -> Trip {
         if slot.get().is_some() {
             return Trip::default();
         }
@@ -94,7 +98,7 @@ impl Price {
         }
     }
 
-    fn inputs(&self, args: &[Piece], now: u64) -> Trip {
+    fn inputs<W>(&self, args: &[scope::Arg<W>], now: u64) -> Trip {
         let mut trip = Trip::default();
         for p in args {
             trip.add(self.input(p, now), 1.);
@@ -102,8 +106,43 @@ impl Price {
         trip
     }
 
-    pub(super) fn wave(&self, args: &[Piece]) -> f64 {
-        self.inputs(args, 0).cost(1.)
+    // A single exact alternative is the one-term case of the same offer.
+    fn saving(&self, h: History, mut step: Trip, data: Trip, age: u64) -> Option<f64> {
+        let base = data.cost(1.);
+        step.work += h.recipe() / self.workers;
+        let proof = self.offer(step, data, 1., 1., h.rates());
+        let after = |p: f64| proof.step + (1. - p) * proof.residual;
+        let cost = h.bid(base, proof.step, age, false, after(proof.p), after)?;
+        Some(base - cost)
+    }
+
+    pub(crate) fn map<W>(
+        &self,
+        scope: &scope::Scope<W>,
+        data: &[scope::Arg<W>],
+        maps: impl Iterator<Item = (usize, Vec<Address>)>,
+        rate: &Arc<Ledger>,
+    ) -> Option<(crate::ledger::Probe, scope::Args<W>)> {
+        let now = (scope.clock)();
+        let data = self.inputs(data, now);
+        let h = rate.get(0);
+        let best = maps
+            .filter_map(|(index, spans)| {
+                let args = scope.keyed(spans).0;
+                if args.is_empty() {
+                    return None;
+                }
+                let saved = self.saving(h, self.inputs(&args, now), data, h.opportunities)?;
+                Some((saved, index, args))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, index, args)) = best
+            && let Some(buy) = rate.start(h, index)
+        {
+            return Some((buy, args));
+        }
+        rate.skip(0);
+        None
     }
 
     fn offer(
@@ -179,23 +218,69 @@ impl Inputs {
     ) -> bool {
         let price = Price::new(d);
         let book = &d.program.rates;
-        let width = book[&Work(Goal::Field(key))].get(0).width.unwrap_or(1);
+        let mut step = Trip::default();
+        for size in index {
+            step.add(price.transfer(size.into(), 1), 1.);
+        }
+        price.finer(
+            &self.args[..self.direct],
+            step,
+            book[&Work(Goal::Field(key))].get(0),
+            span,
+            live,
+            now,
+        )
+    }
+}
+
+impl Price {
+    #[cfg(feature = "gather")]
+    pub(crate) fn layout<W>(
+        &self,
+        at: &crate::decode::Arrived<'_, W>,
+        plan: &Arc<ColumnPlan>,
+        rows: &RowSet,
+        rate: &Ledger,
+    ) -> bool {
+        let mut spans = vec![];
+        if crate::decode::page_inputs(plan, rows, at.scope, &mut spans, &mut vec![], &mut vec![])
+            .is_err()
+        {
+            // No comparable whole representation.
+            return true;
+        }
+        let now = (at.scope.clock)();
+        let step = self.inputs(&at.scope.keyed(at.missing.borrow().clone()).0, now);
+        self.finer(
+            &at.scope.keyed(spans).0,
+            step,
+            rate.get(0),
+            &(0..plan.rows()),
+            rows,
+            now,
+        )
+    }
+
+    fn finer<W>(
+        &self,
+        args: &[scope::Arg<W>],
+        mut step: Trip,
+        history: History,
+        span: &Range<u64>,
+        live: &RowSet,
+        now: u64,
+    ) -> bool {
         let n = span.end - span.start;
-        let (covered, runs) = coverage(span, live, width);
-        let args = &self.args[..self.direct];
+        let (covered, runs) = coverage(span, live, history.width.unwrap_or(1));
         let bytes = args
             .iter()
             .filter(|p| unpaid(p))
             .map(|p| f64::from(p.0.span.len))
             .sum::<f64>();
-        let coarse = price.inputs(args, now);
-        let mut step = Trip::default();
-        for size in index {
-            step.add(price.transfer(size.into(), 1), 1.);
-        }
-        step.work += book[&Work(Goal::Field(key))].get(0).recipe() / price.workers;
-        let fine = price.transfer(bytes * covered as f64 / n as f64, runs as usize);
-        let proof = price.offer(step, fine, 1., 1., (0., 0.));
+        let coarse = self.inputs(args, now);
+        step.work += history.recipe() / self.workers;
+        let fine = self.transfer(bytes * covered as f64 / n as f64, runs as usize);
+        let proof = self.offer(step, fine, 1., 1., (0., 0.));
         proof.step + proof.residual < coarse.cost(1.)
     }
 }
@@ -424,7 +509,8 @@ impl File {
                 }
                 let mut offer = |map: Option<usize>, kind, args: &[Piece], count: f64| {
                     let key = (id, col, kind);
-                    let history = d.program.rates[&ProofRate(key)].get(state.2[id.0 as usize].generation);
+                    let history =
+                        d.program.rates[&ProofRate(key)].get(state.2[id.0 as usize].generation);
                     let joined = map.is_some_and(|m| self.cold[m].buyer.get().is_some());
                     let mut trip = price.inputs(args, now);
                     trip.work += map.map_or(0., |m| self.cold[m].initial_cost(history)) / workers;
@@ -477,7 +563,9 @@ impl File {
                             proof.residual = (rest.work - extra.work).max(0.) / visits;
                         }
                     }
-                    let age = book[&Work(Goal::Test(id))].get(history.version).opportunities;
+                    let age = book[&Work(Goal::Test(id))]
+                        .get(history.version)
+                        .opportunities;
                     if let Some(q) = proof.bid(&plan, k, history, age, joined)
                         && (q < best || q == best && winner.is_none())
                     {
@@ -611,7 +699,11 @@ impl File {
                     && room > 0
                     && state.1.iter().all(|&id| {
                         let test = tests.get(id);
-                        book[&Work(Goal::Test(id))].get(test.generation()).filter().2 != Some(1.)
+                        book[&Work(Goal::Test(id))]
+                            .get(test.generation())
+                            .filter()
+                            .2
+                            != Some(1.)
                     })
                 {
                     for (col, column) in self.known.iter().enumerate() {

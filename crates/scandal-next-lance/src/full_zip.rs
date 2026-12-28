@@ -15,7 +15,7 @@ use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::FullZipLayout;
 use lance_encoding::format::metadata::full_zip_layout::Details;
 use lance_encoding::repdef::ControlWordParser;
-use scandal_next::plan::{Bound, Cell, Codec, ColumnPlan as Plan, Leaf, Opening, Run, Span, Step};
+use scandal_next::plan::{Bound, Cell, Codec, ColumnPlan as Plan, Opening, Run, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -227,15 +227,12 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
         // Fixed records need no offset index. The engine can still read the whole page.
         return whole.with_refine(Cell::read(Cell::ready(stride), move |stride| {
             let stride = *stride;
-            let each = Leaf::fixed_rows(stride);
-            let row_ends: Arc<[u64]> = (1..=rows.div_ceil(each))
-                .map(|run| (run * each).min(rows))
-                .collect();
+            let row_ends: Arc<[u64]> = (1..=rows).collect();
             let weight = size_of_val(&*row_ends);
             let leaf = leaf.clone();
             let plan = Plan::lazy(dtype.clone(), row_ends, move |i| {
-                let start = i as u64 * each;
-                let end = (start + each).min(rows);
+                let start = i as u64;
+                let end = start + 1;
                 Ok(Arc::new(leaf(
                     end - start,
                     part(data, start * stride..end * stride)?,
@@ -276,20 +273,13 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
             previous == u64::from(data.len),
             "a Lance index does not cover its page"
         );
-        let ends = (1..).zip(offsets);
-        let runs = Leaf::runs(ends);
-        let (leaf, row_ends, weight) = (
-            leaf.clone(),
-            runs.iter().map(|run| run.0).collect(),
-            runs.len() * 24,
-        );
+        let ends: Vec<_> = offsets.collect();
+        let row_ends: Arc<[u64]> = (1..=rows).collect();
+        let weight = size_of_val(&*ends) + size_of_val(&*row_ends);
+        let leaf = leaf.clone();
         let children = move |i: usize| {
-            let (start, end) = (i.checked_sub(1).map_or((0, 0), |prev| runs[prev]), runs[i]);
-            Ok(Arc::new(leaf(
-                end.0 - start.0,
-                part(data, start.1..end.1)?,
-                u32::try_from(end.0 - start.0)?,
-            )))
+            let start = i.checked_sub(1).map_or(0, |prev| ends[prev]);
+            Ok(Arc::new(leaf(1, part(data, start..ends[i])?, 1)))
         };
         Ok(Step::Ready(
             Arc::new(Plan::lazy(dtype.clone(), row_ends, children)?),
