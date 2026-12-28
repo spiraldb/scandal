@@ -497,6 +497,16 @@ impl Slots<'_> {
             let Some(expr) = req.input() else {
                 return Ok(None);
             };
+            // A successful fused SUM proves every input in its expression
+            // graph is valid. COUNT of that same input is the slot population.
+            if req.func().is::<Count>()
+                && aggs.iter().any(|sum| {
+                    sum.input() == Some(expr) && SlotSum::classify(sum, expr.dtype()).is_some()
+                })
+            {
+                outputs.push(None);
+                continue;
+            }
             let Some(kind) = SlotSum::classify(req, expr.dtype()) else {
                 return Ok(None);
             };

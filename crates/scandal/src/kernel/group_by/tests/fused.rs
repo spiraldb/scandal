@@ -36,6 +36,7 @@ fn measures(batch: &ArrayRef) -> VortexResult<Vec<AggRequest>> {
     Ok(vec![
         AggRequest::expr(prod.bind(batch.dtype())?, SumV2.bind(opts)),
         AggRequest::expr(diff.bind(batch.dtype())?, SumV2.bind(opts)),
+        AggRequest::expr(col("y").bind(batch.dtype())?, Count.bind(opts)),
         AggRequest::expr(col("y").bind(batch.dtype())?, SumV2.bind(opts)),
         AggRequest::expr(
             col("y").bind(batch.dtype())?,
