@@ -9,6 +9,7 @@ use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::dict::Dict;
 use vortex_layout::layouts::flat::Flat;
+use vortex_layout::layouts::indexed::Indexed;
 use vortex_layout::layouts::list::{
     ELEMENTS_CHILD_INDEX, List, OFFSETS_CHILD_INDEX, VALIDITY_CHILD_INDEX,
 };
@@ -50,26 +51,6 @@ impl Column {
             };
             return Ok(plan.with_evidence(Evidence::zones(zones)));
         }
-        if layout.is::<Dict>() || layout.is::<List>() {
-            let part = |slot| {
-                let node = child(layout, slot)?;
-                Self::new(&self.file, &node).plan(&node).map(Arc::new)
-            };
-            if layout.is::<Dict>() {
-                return Plan::dict(part(1)?, part(0)?);
-            }
-            let list = Plan::list(
-                self.dtype.as_nonnullable(),
-                part(OFFSETS_CHILD_INDEX)?,
-                part(ELEMENTS_CHILD_INDEX)?,
-                None,
-            )?;
-            return if self.dtype.is_nullable() {
-                Plan::nullable(Arc::new(list), part(VALIDITY_CHILD_INDEX)?)
-            } else {
-                Ok(list)
-            };
-        }
         if layout.is::<Struct>() {
             return Self::structure(&self.file, layout);
         }
@@ -79,8 +60,36 @@ impl Column {
         if layout.is::<Chunked>() {
             return self.chunks(layout);
         }
-        if layout.is::<LegacyStats>() {
+        if layout.is::<LegacyStats>() || layout.is::<Indexed>() {
             return self.plan(&child(layout, 0)?);
+        }
+        // The view layout has independent starts and lengths, unlike
+        // vortex.list's shared boundaries. It is supplied by a layout plugin.
+        let views = layout.encoding_id().as_str() == "vortex.listview";
+        if layout.is::<Dict>() || layout.is::<List>() || views {
+            let part = |slot| {
+                let node = child(layout, slot)?;
+                Self::new(&self.file, &node).plan(&node).map(Arc::new)
+            };
+            if layout.is::<Dict>() {
+                return Plan::dict(part(1)?, part(0)?)
+                    .map_err(|e| e.with_context("vortex.dict"));
+            }
+            let list = Plan::list(
+                self.dtype.as_nonnullable(),
+                part(OFFSETS_CHILD_INDEX)?,
+                part(ELEMENTS_CHILD_INDEX)?,
+                views.then(|| part(2)).transpose()?,
+            )?;
+            if list.rows() != layout.row_count() {
+                vortex_bail!("wrong number of offsets in {}", layout.encoding_id());
+            }
+            return if self.dtype.is_nullable() {
+                let slot = if views { 3 } else { VALIDITY_CHILD_INDEX };
+                Plan::nullable(Arc::new(list), part(slot)?)
+            } else {
+                Ok(list)
+            };
         }
         vortex_bail!("a {} layout is not supported here", layout.encoding_id())
     }
@@ -112,15 +121,37 @@ impl Column {
         scandal_next::plan::Plan::structure(layout.row_count(), dtype, fields, validity)
     }
 
-    fn chunks(&self, layout: &LayoutRef) -> VortexResult<Plan> {
+    fn ends(layout: &LayoutRef) -> Arc<[u64]> {
         let mut rows = 0;
         let typed = layout.as_::<Chunked>();
-        let row_ends: Vec<_> = (0..typed.nchildren())
+        (0..typed.nchildren())
             .map(|i| {
                 rows += typed.child_row_count(i);
                 rows
             })
-            .collect();
+            .collect()
+    }
+
+    /// Above the fields, chunks concatenate tables and wrappers have no column proof.
+    pub fn table(file: &Arc<File>, layout: &LayoutRef) -> VortexResult<scandal_next::plan::Plan> {
+        if layout.is::<Struct>() {
+            return Self::structure(file, layout);
+        }
+        if layout.is::<Indexed>() || layout.is::<LegacyStats>() || layout.is::<Zoned>() {
+            return Self::table(file, &child(layout, 0)?);
+        }
+        if layout.is::<Chunked>() && layout.dtype().is_struct() {
+            let (file, chunks) = (Arc::clone(file), Arc::clone(layout));
+            return scandal_next::plan::Plan::lazy(
+                layout.dtype().clone(),
+                Self::ends(layout),
+                move |i| Self::table(&file, &child(&chunks, i)?).map(Arc::new),
+            );
+        }
+        vortex_bail!("expected a Vortex table, got {} ({})", layout.encoding_id(), layout.dtype())
+    }
+
+    fn chunks(&self, layout: &LayoutRef) -> VortexResult<Plan> {
         let (column, codec, chunks) = (self.clone(), self.codec(layout, true), Arc::clone(layout));
         let children = move |i| {
             let chunk = child(&chunks, i)?;
@@ -129,7 +160,7 @@ impl Column {
             }
             column.plan(&chunk).map(Arc::new)
         };
-        Plan::lazy(self.dtype.clone(), row_ends.into(), children)
+        Plan::lazy(self.dtype.clone(), Self::ends(layout), children)
     }
 
     /// Of a flat layout, or of all flat chunks of a layout.
@@ -144,7 +175,7 @@ impl Column {
 
     fn leaf(&self, codec: &Arc<Blocks>, part: usize, layout: &LayoutRef) -> VortexResult<Plan> {
         if self.dtype.is_struct() {
-            vortex_bail!("a struct in a flat layout is not supported");
+            vortex_bail!("a struct in a vortex.flat layout is not supported");
         }
         let span = self.file.segment(layout.as_::<Flat>().segment_id())?;
         Ok(Plan::leaf(

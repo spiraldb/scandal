@@ -18,6 +18,10 @@ mod common;
 mod readers;
 #[path = "differential/serial.rs"]
 mod serial;
+#[path = "differential/indexed.rs"]
+mod indexed;
+#[path = "differential/views.rs"]
+mod views;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
