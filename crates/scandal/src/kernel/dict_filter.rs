@@ -178,6 +178,13 @@ fn eval_unsigned_codes<T: Copy>(
     #[cfg(test)]
     GATHERED.set(GATHERED.get() + len);
 
+    // A small part of a large dictionary doesn't repay expanding it.
+    if len < val_len {
+        return compare_codes(codes, |code| {
+            let i = to_idx(&code);
+            i < val_len && val_bits.value(i)
+        });
+    }
     // Expand each dictionary bit once. Each row then needs just one
     // indexed byte load before the shared word packer.
     let hits: Vec<bool> = val_bits.iter().take(val_len).collect();
@@ -401,13 +408,12 @@ mod tests {
         let val_bits = BitBuffer::from_iter([false, false, false, true, false, true, false]);
         let sliced = val_bits.slice(3..7);
         assert_eq!(sliced.offset(), 3);
-        let got_u8 = eval_unsigned_codes(
-            &[0_u8, 1, 2, 3, 4, 64, 255],
-            |&c| usize::from(c),
-            &sliced,
-            4,
-        );
-        let got: Vec<bool> = (0..7).map(|i| got_u8.value(i)).collect();
-        assert_eq!(got, vec![true, false, true, false, false, false, false]);
+        let codes = [255_u8, 0, 1, 2, 3, 4, 64];
+        let expected = [false, true, false, true, false, false, false];
+        // Fewer codes than entries read the bits, the others a byte table.
+        for n in 1..=codes.len() {
+            let got = eval_unsigned_codes(&codes[..n], |&c| usize::from(c), &sliced, 4);
+            assert!(got.iter().eq(expected[..n].iter().copied()), "{n}");
+        }
     }
 }

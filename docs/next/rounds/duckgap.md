@@ -58,3 +58,6 @@ SF10 Q15 1.865 string gather 9%, Zstd 7%, heap sizes 5%. SF1 Q15 1.408 Zstd/stri
 SF1 Q45 1.382 Zstd 6%, string/validity 4% each. Q15 and Q45 join orders differ.
 SF10 Q64 1.267 Zstd 18%, hash probe and dictionary decode 7% each.
 SF1 Q62 1.251 dictionary decode 6%, gather 5%. Unresolved libc 18–30% across the five.
+The byte table is built only when a call has at least as many codes as entries. Fewer codes read bits.
+260 against 77a926e51 with it, one pass, all hashes match, wall/CPU .996/.993. Six suspects
+in six pairs plus A/A, CPU at most 1.005. 1742 tests of scandal, -parquet and -next, Clippy, fmt.
