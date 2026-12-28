@@ -80,9 +80,16 @@ impl Test {
             for j in (0..groups.len()).rev() {
                 if group.shares(&groups[j].1) || test.guarded && j == 0 {
                     let (id, mut before) = groups.remove(j);
-                    before.include(&group);
-                    group = before;
-                    head = id;
+                    // The group buys its inputs once. Within it only row
+                    // evaluation remains, so order by CPU per row removed.
+                    let (a, b) = (&tests[head], &tests[id]);
+                    if !a.guarded && a.cpu * b.cut < b.cpu * a.cut {
+                        group.include(&before);
+                    } else {
+                        before.include(&group);
+                        group = before;
+                        head = id;
+                    }
                 }
             }
             groups.push((head, group));
@@ -171,6 +178,17 @@ mod tests {
         assert_eq!(Test::first(&steps), Some(0));
         let saving = Saving { fixed: steps[1].cost(), rows: 0. };
         assert!(saving.net(None, 30., (0.5, 0.5), None).is_none());
+    }
+
+    #[test]
+    fn a_shared_read_leaves_only_evaluation_to_order() {
+        let mut steps = [
+            test(0, 1000., 1., 0., 0.01),
+            test(0, 1000., 5., 0., 0.99),
+        ];
+        assert_eq!(Test::first(&steps), Some(1));
+        steps[1].guarded = true;
+        assert_eq!(Test::first(&steps), Some(0));
     }
 
     #[test]
