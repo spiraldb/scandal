@@ -105,12 +105,14 @@ impl TableBindState {
             stats.has_bounds = true;
             stats.minimum = lo;
             stats.maximum = hi;
-            let rows = self
-                .bind
-                .first_cardinality
-                .extrapolate(self.cardinality_inputs())
-                .rows();
-            stats.distinct_count = facts.estimated_integer_distinct(rows).unwrap_or(0);
+            let files = self.cardinality_inputs();
+            let rows = self.bind.first_cardinality.extrapolate(files).rows();
+            let output = crate::table_function::cardinality(&self.bind, files, |field| {
+                self.column_facts(field)
+            });
+            stats.distinct_count = facts
+                .estimated_integer_distinct_after(rows, output)
+                .unwrap_or(0);
         }
         Some(stats)
     }

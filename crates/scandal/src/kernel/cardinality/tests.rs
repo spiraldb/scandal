@@ -351,3 +351,14 @@ fn join_domains_cover_dimension_keys_without_claiming_sparse_keys_are_unique() {
     }
     assert_eq!(bounds(i64::MIN.into(), i64::MAX.into()).estimated_integer_distinct(u64::MAX), None);
 }
+
+#[test]
+fn filtered_dimension_cannot_offer_more_join_keys_than_rows() {
+    let mut key = bounds(1, 900);
+    key.nulls = Some(100);
+    let output = Exact(1000).filtered(&schema(), &[eq(col("y"), lit(4i64))], |_| bounds(1, 10));
+    assert_eq!(output, Estimate(100));
+    assert_eq!(key.estimated_integer_distinct_after(1000, output), Some(100));
+    assert_eq!(bounds(1, 20).estimated_integer_distinct_after(1000, output), Some(20));
+    assert_eq!(key.estimated_integer_distinct_after(999, output), None);
+}

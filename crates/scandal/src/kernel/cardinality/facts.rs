@@ -87,6 +87,18 @@ impl ColumnFacts {
         (span != 0 && span <= values).then_some(span)
     }
 
+    /// Distinct keys visible to a join. Validate the domain and its null
+    /// count against the input, then cap the estimate by surviving rows.
+    /// The input null count need not describe the survivors.
+    #[must_use]
+    pub fn estimated_integer_distinct_after(
+        self,
+        rows: u64,
+        output: super::Cardinality,
+    ) -> Option<u64> {
+        Some(self.estimated_integer_distinct(rows)?.min(output.rows()))
+    }
+
     /// Only exact extrema on a non-null column can supply both host extrema
     /// and proof of zero nulls.
     #[must_use]
