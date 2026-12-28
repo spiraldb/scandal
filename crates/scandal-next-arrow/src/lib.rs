@@ -4,6 +4,7 @@ mod codec;
 mod layout;
 
 use hashbrown::HashMap;
+use std::borrow::Cow;
 use std::sync::Arc;
 use vortex_error::VortexExpect;
 
@@ -12,7 +13,7 @@ use arrow_ipc::{
 };
 use arrow_schema::{DataType, Field};
 use arrow_select::concat::concat;
-use scandal_next::format::{Format, register};
+use scandal_next::format::Format;
 use scandal_next::plan::{Cell, ColumnPlan, Plan, Span, Step};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_arrow::ArrowSessionExt;
@@ -22,47 +23,51 @@ use vortex_session::VortexSession;
 use codec::Column;
 use layout::{Batch, Dictionaries, Layout, Position};
 
-register! {
-    Format {
-        dense: true,
-        ..Format::new("arrow", &["arrow", "ipc", "feather"], |tail, session, _| {
-            footer(tail.object, tail.offset + u64::from(tail.len), session.clone())
-        })
-    }
-}
+pub const FORMAT: Format = Format::new("arrow", &["arrow", "ipc", "feather"], open_tail).dense();
 
 pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell<Arc<Plan>>> {
     vortex_ensure!(size >= 16, "short IPC file");
-    Ok(footer(object, size, session))
+    Ok(open_tail(Span { object, offset: size - 10, len: 10 }, &session))
 }
 
 #[allow(deprecated)] // IPC dictionary IDs are part of the file schema.
-fn footer(object: u32, size: u64, session: VortexSession) -> Cell<Arc<Plan>> {
-    let trailer = Span {
-        object,
-        offset: size.saturating_sub(10),
-        len: size.min(10) as u32,
-    };
-    Cell::read((trailer, Vec::<Span>::new()), move |(end, mut inputs)| {
+pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
+    let object = tail.object;
+    let size = tail.offset + u64::from(tail.len);
+    let session = session.clone();
+    Cell::read((tail, Vec::<Span>::new()), move |(end, mut inputs)| {
         vortex_ensure!(size >= 16, "short IPC file");
-        let len = u32::try_from(read_footer_length(
-            end.as_ref()
-                .try_into()
-                .map_err(|_| vortex_err!("short IPC trailer"))?,
-        )?)?;
+        let (_, trailer) = end.split_last_chunk::<10>().ok_or_else(|| vortex_err!("short IPC trailer"))?;
+        let len = u32::try_from(read_footer_length(*trailer)?)?;
         vortex_ensure!(
             len > 0 && u64::from(len) <= size - 16,
             "bad IPC footer length"
         );
-        let offset = trailer.offset - u64::from(len);
-        let Some(bytes) = inputs.next() else {
-            return Ok(Step::More(vec![Span {
-                object,
-                offset,
-                len,
-            }]));
+        // Both the footer and a record header can straddle the suffix.
+        // Ask for their uncovered prefixes in declaration order.
+        let mut missing = Vec::new();
+        let mut read = |span: Span| {
+            let len = u32::try_from(tail.offset.saturating_sub(span.offset))
+                .map_or(span.len, |prefix| prefix.min(span.len));
+            if len == 0 {
+                let start = usize::try_from(span.offset - tail.offset).vortex_expect("within the suffix");
+                return Some(Cow::Borrowed(&end[start..start + span.len as usize]));
+            }
+            let Some(prefix) = inputs.next() else {
+                missing.push(Span { len, ..span });
+                return None;
+            };
+            Some(if len == span.len {
+                Cow::Borrowed(prefix.as_slice())
+            } else {
+                Cow::Owned([prefix.as_slice(), &end[..(span.len - len) as usize]].concat())
+            })
         };
-        let footer = root_as_footer(bytes).map_err(|e| vortex_err!("{e}"))?;
+        let offset = size - 10 - u64::from(len);
+        let Some(bytes) = read(Span { object, offset, len }) else {
+            return Ok(Step::More(missing));
+        };
+        let footer = root_as_footer(&bytes).map_err(|e| vortex_err!("{e}"))?;
         let span = |block: &Block| {
             let start = block.offset();
             let meta = block.metaDataLength();
@@ -79,9 +84,14 @@ fn footer(object: u32, size: u64, session: VortexSession) -> Cell<Arc<Plan>> {
                 len: meta as u32,
             })
         };
-        let records = footer.recordBatches().into_iter().flatten();
-        if inputs.len() == 0 && footer.recordBatches().is_some_and(|r| !r.is_empty()) {
-            return Ok(Step::More(records.map(span).collect::<VortexResult<_>>()?));
+        let mut records = Vec::new();
+        for block in footer.recordBatches().into_iter().flatten() {
+            if let Some(bytes) = read(span(block)?) {
+                records.push((block, bytes));
+            }
+        }
+        if !missing.is_empty() {
+            return Ok(Step::More(missing));
         }
         let schema = footer
             .schema()
@@ -187,8 +197,8 @@ fn footer(object: u32, size: u64, session: VortexSession) -> Cell<Arc<Plan>> {
         let dicts = Arc::new(dicts);
         let mut groups = Vec::new();
         let mut weight = len as usize;
-        for (block, bytes) in records.zip(inputs) {
-            let message = message(block, bytes)?;
+        for (block, bytes) in records {
+            let message = message(block, &bytes)?;
             let batch = message
                 .as_ref()
                 .header_as_record_batch()
@@ -218,7 +228,11 @@ fn footer(object: u32, size: u64, session: VortexSession) -> Cell<Arc<Plan>> {
         for dict in dicts.values() {
             plan = plan.holding_column(dict)?
         }
-        Ok(Step::Ready(Arc::new(plan), weight))
+        let payload = usize::try_from(offset.saturating_sub(tail.offset))?;
+        if payload > 0 {
+            plan = plan.holding_bytes(object, tail.offset, end.slice_unaligned(..payload));
+        }
+        Ok(Step::Ready(Arc::new(plan), weight + payload))
     })
 }
 
