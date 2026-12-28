@@ -558,6 +558,47 @@ async fn fragment_combines_arrow_with_lance_by_manifest_index() -> Result<()> {
     Ok(())
 }
 
+#[path = "../../scandal-next-tablet/tests/fixture/mod.rs"]
+mod tablet;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fragment_deletes_reach_sibling_files_and_counts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let keys = [1, 2, 3, 4, 5, 6];
+    let mut manifest = write(root, &keys, keys.len(), 2).await?;
+    let rows = keys.map(|id| tablet::Row {
+        id,
+        city: None,
+        price: 0.,
+        tags: vec![],
+    });
+    let bytes = tablet::write(
+        &[rows[..3].to_vec(), rows[3..].to_vec()],
+        &[None, Some(vec![true, true, false])],
+    );
+    let file = &mut Arc::make_mut(&mut manifest.fragments)[0].files[0];
+    file.path = "keys.tablet".into();
+    file.fields = [manifest.schema.fields[0].id].into();
+    file.column_indices = [0].into();
+    fs::write(root.join("data").join(&file.path), bytes)?;
+    let snapshot =
+        scandal_next_lance_table::open::Snapshot::new("test/_versions/1.manifest", &manifest)?;
+    assert_eq!(snapshot.rows, None);
+    // Lance deletes the even keys. Tablet deletes 4 and 5 in the second group.
+    let [key, derived] = [manifest.schema.fields[0].id, manifest.schema.fields[2].id];
+    assert_eq!(scan(root, &manifest, &[], None)?.count, 2);
+    assert_eq!(
+        scan(root, &manifest, &[derived], None)?.columns[0],
+        [Some(3), Some(9)]
+    );
+    assert_eq!(
+        scan(root, &manifest, &[key], None)?.columns[0],
+        [Some(1), Some(3)]
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manifest_columns_share_one_tail_read() -> Result<()> {
     let tmp = tempfile::tempdir()?;

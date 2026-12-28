@@ -207,7 +207,7 @@ fn valid_data_path(path: &str) -> bool {
 
 // Lance manifests declare column positions and use the file suffix for
 // storage. A path without a suffix denotes a native Lance data file.
-fn open_data(path: &str, tail: Span, session: &VortexSession) -> VortexResult<Cell<Arc<Plan>>> {
+fn data_format(path: &str) -> VortexResult<&'static Format> {
     let path = FilePath::new(path);
     let format = if path.extension().is_none() {
         Format::data("lance")?
@@ -220,7 +220,7 @@ fn open_data(path: &str, tail: Span, session: &VortexSession) -> VortexResult<Ce
         "{} needs a table name",
         format.name
     );
-    Ok((format.open)(tail, session, ""))
+    Ok(format)
 }
 
 fn unopened_fragment(
@@ -246,7 +246,7 @@ fn unopened_fragment(
         let path = format!("data/{}", first.path);
         let (tail, source) = object(&path)?;
         sources.push((tail.object, source));
-        Some(open_data(&path, tail, &session)?)
+        Some((data_format(&path)?.open)(tail, &session, ""))
     };
     let frag = frag.clone();
     let schema = dtype.clone();
@@ -281,6 +281,7 @@ fn fragment(
     vortex_ensure!(rows <= Directory::STRIDE, "too many fragment rows");
     let mut owners = HashMap::new();
     let mut held = vec![];
+    let mut visibility = vec![];
     // The files found here, by the numbers their spans use: a device reads them by name.
     let mut listed = vec![];
     let mut object = |path: String| -> VortexResult<Span> {
@@ -298,10 +299,13 @@ fn fragment(
             "missing Lance column indices"
         );
         let tail = object(format!("data/{}", data.path))?;
-        let footer = match probe.take() {
-            Some(first) => first,
-            None => open_data(&data.path, tail, session)?,
-        };
+        let format = data_format(&data.path)?;
+        let footer = probe
+            .take()
+            .unwrap_or_else(|| (format.open)(tail, session, ""));
+        if !format.dense {
+            visibility.push(footer.clone());
+        }
         for (&id, &index) in data.fields.iter().zip(data.column_indices.iter()) {
             if id >= 0 && index != -1 {
                 vortex_ensure!(
@@ -365,5 +369,18 @@ fn fragment(
         Some(flags) => Plan::deletes(Arc::new(plan), Arc::new(flags))?,
         None => plan,
     };
-    plan.with_objects(listed)
+    if visibility.is_empty() {
+        return plan.with_objects(listed);
+    }
+    // A file-local tombstone hides the row in all sibling files, including
+    // when the query uses no value from the file carrying the tombstone.
+    let plan = Arc::new(plan);
+    let refine = Cell::read(visibility, move |files| {
+        let mut group = Arc::clone(&plan);
+        for file in files {
+            group = group.with_file_deletes(&file)?;
+        }
+        Ok(Step::Ready(group, 0))
+    });
+    Plan::unopened(rows, dtype.clone(), refine).with_objects(listed)
 }

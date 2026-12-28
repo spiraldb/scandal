@@ -74,7 +74,8 @@ nested evolution visible in schema history fail binding.
 Lance fragments use each data path's extension, with native Lance for
 extensionless paths. The manifest supplies field IDs, physical column
 indexes and row alignment across files. A fragment column must be available
-as a flat column over the same physical rows.
+as a flat column over the same physical rows. Deletes in any fragment file
+hide the same positions in its siblings, including for count-only queries.
 
 ## Combine sources
 

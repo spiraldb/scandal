@@ -11,7 +11,7 @@ use scandal_next::scan::LinkEstimate;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::{Table, immutable, valid_data_path};
+use crate::{Table, data_format, immutable, valid_data_path};
 
 pub fn select(
     paths: impl Iterator<Item = String>,
@@ -66,6 +66,9 @@ impl<'a> Snapshot<'a> {
                     data.base_id.is_none() && valid_data_path(&data.path),
                     "invalid Lance data path"
                 );
+                if !data_format(&data.path)?.dense {
+                    rows = None;
+                }
                 let size = data.file_size_bytes.get().map(|x| x.get());
                 files.push((format!("{root}/data/{}", data.path), size));
             }

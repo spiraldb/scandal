@@ -30,7 +30,53 @@ impl Plan {
         self.file_fields.as_deref()
     }
 
-    /// Bind a single fragment column by storage index, retaining its file's inputs.
+    /// Carry a file's visibility to every column of a vertical fragment.
+    /// Positions stay physical, including across group boundaries.
+    pub fn with_file_deletes(self: &Arc<Self>, file: &Self) -> VortexResult<Arc<Self>> {
+        vortex_ensure!(
+            file.rows() == self.rows(),
+            "fragment and file row counts differ"
+        );
+        let mut parts = Vec::new();
+        file.collect_deletes(0, &mut parts)?;
+        if parts.is_empty() {
+            return Ok(Arc::clone(self));
+        }
+        let flags = ColumnPlan::any_flag(self.rows(), parts)?;
+        Ok(Arc::new(Self::deletes(Arc::clone(self), Arc::new(flags))?))
+    }
+
+    fn collect_deletes(
+        &self,
+        mut start: u64,
+        parts: &mut Vec<(u64, Arc<ColumnPlan>)>,
+    ) -> VortexResult<()> {
+        if self.is_dense() {
+            return Ok(());
+        }
+        match self.shape() {
+            Shape::Deletes { deleted, child } => {
+                parts.push((start, Arc::clone(deleted)));
+                child.collect_deletes(start, parts)?;
+            }
+            Shape::Concat { row_ends, .. } => {
+                for i in 0..row_ends.len() {
+                    let child = self.get(i)?;
+                    child.collect_deletes(start, parts)?;
+                    start += child.rows();
+                }
+            }
+            _ => {
+                return Err(vortex_err!(
+                    "cannot establish file visibility for a vertical fragment"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind by storage index. The fragment applies file deletes to all columns
+    /// with `with_file_deletes`, even if this column is never requested.
     pub fn physical_column(&self, column: usize, target: &DType) -> VortexResult<Arc<ColumnPlan>> {
         let ordinal = match self.file_fields() {
             Some(fields) => fields
@@ -43,7 +89,9 @@ impl Plan {
     }
 
     fn column_as(&self, ordinal: usize, target: &DType) -> VortexResult<Arc<ColumnPlan>> {
-        let mut result = if let Shape::Concat { row_ends, .. } = self.shape() {
+        let mut result = if let Shape::Deletes { child, .. } = self.shape() {
+            child.column_as(ordinal, target)?
+        } else if let Shape::Concat { row_ends, .. } = self.shape() {
             let parts = (0..row_ends.len())
                 .map(|i| self.get(i)?.column_as(ordinal, target))
                 .collect::<VortexResult<_>>()?;

@@ -23,6 +23,7 @@ vortex-array.workspace = true
 vortex-error.workspace = true
 
 [dev-dependencies]
+scandal-next-tablet = { path = "../scandal-next-tablet" }
 scandal-next-arrow = { path = "../scandal-next-arrow" }
 arrow-schema.workspace = true
 lance-file.workspace = true

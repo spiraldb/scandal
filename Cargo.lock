@@ -6850,6 +6850,7 @@ dependencies = [
  "scandal-next",
  "scandal-next-arrow",
  "scandal-next-lance",
+ "scandal-next-tablet",
  "tempfile",
  "tokio",
  "vortex-array",
