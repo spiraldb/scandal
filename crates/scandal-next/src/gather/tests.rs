@@ -1797,3 +1797,21 @@ fn generated_epochs() {
         }
     }
 }
+
+#[test]
+fn cancelled_split_cannot_replace_newer_work() {
+    let (g, _) = fixture(usize::MAX);
+    let key = (0, 0, 3);
+    for id in 0..3 {
+        g.announce(id, vec![0].into()).unwrap();
+    }
+    g.cancel(0);
+    // Replay publication after a second worker wins the new wave.
+    g.retain(Held::Visits(2), Some(key));
+    g.retain(Held::Visits(1), Some(key));
+    assert!(matches!(g.recent.lock()[&key].0.0, Held::Visits(3)));
+    let a = PrimitiveArray::from_iter(0i64..3).into_array();
+    g.retain(Held::Column(a, RowSet::from_range(0..3)), Some(key));
+    g.retain(Held::Visits(1), Some(key));
+    assert!(matches!(g.recent.lock()[&key].0.0, Held::Column(..)));
+}

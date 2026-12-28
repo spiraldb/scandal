@@ -475,14 +475,14 @@ impl Work {
                     {
                         width.store(fine.rows().div_ceil(row_ends.len() as u64), Relaxed);
                         if matches!(plan.shape(), Shape::Leaf(_))
-                            && let Some((key, past, visits)) =
+                            && let Some((key, visits)) =
                                 self.visits(g, &plan, row_ends, hits, column)
                         {
-                            if Price::keep_leaf(plan.rows(), past.saturating_add(visits)) {
+                            if Price::keep_leaf(plan.rows(), visits) {
                                 whole = true;
                                 break;
                             }
-                            account = Some((key, past));
+                            account = Some((key, 0u64));
                         }
                         if row_ends.len() as u64 == plan.rows()
                             && !layout(g, at, &plan, selected.insert(selection()?), width)
@@ -526,7 +526,9 @@ impl Work {
                 if Work::reuse(g, &self.users, &hits, column, row_ends[i] - start)? {
                     continue;
                 }
-                if let Some((_, paid)) = &mut account {
+                if let Some((_, paid)) = &mut account
+                    && hits.iter().any(|h| live(&self.users[h.batch as usize]))
+                {
                     *paid = paid.saturating_add(row_ends[i] - start);
                 }
                 let flags = validity
@@ -540,7 +542,9 @@ impl Work {
                     hits,
                 );
             }
-            if let Some((key, paid)) = account {
+            if let Some((key, paid)) = account
+                && paid != 0
+            {
                 g.retain(Held::Visits(paid), Some(key));
             }
             (g.notify)();
@@ -669,7 +673,7 @@ impl Work {
         ends: &[u64],
         hits: &[Hit],
         column: usize,
-    ) -> Option<(Key, u64, u64)> {
+    ) -> Option<(Key, u64)> {
         let future = g.future.load();
         if (future.is_empty() && !Self::shared(g, hits)) || !self.fits(g, plan, plan.rows()) {
             return None;
@@ -702,7 +706,7 @@ impl Work {
                 }
             }
         }
-        later.then_some((key, past, visits))
+        later.then_some((key, past.saturating_add(visits)))
     }
 
     fn fits(&self, g: &Gather, plan: &ColumnPlan, rows: u64) -> bool {
