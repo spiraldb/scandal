@@ -858,18 +858,37 @@ fn lance_snapshot() -> VortexResult<()> {
         lance_fixture::publish(root).unwrap();
     }));
     let pinned = rows(&conn, &sql)?;
-    check_rows(&rows(&conn, "select i*3 from range(1,5) t(i)")?, &pinned, "pinned");
-    let old = format!("SELECT count(*) FROM next_lance('{}', version=4)", dir.path().display());
+    check_rows(
+        &rows(&conn, "select i*3 from range(1,5) t(i)")?,
+        &pinned,
+        "pinned",
+    );
+    let old = format!(
+        "SELECT count(*) FROM next_lance('{}', version=4)",
+        dir.path().display()
+    );
     check_rows(&[vec![BigInt(4)]], &rows(&conn, &old)?, &old);
-    check_rows(&[vec![BigInt(3)], vec![BigInt(9)]], &rows(&conn, &sql)?, &sql);
+    check_rows(
+        &[vec![BigInt(3)], vec![BigInt(9)]],
+        &rows(&conn, &sql)?,
+        &sql,
+    );
     conn.query("SET debug_verify_serializer=true")?;
     let filtered = format!(
         "SELECT avg(derived) FROM {source} WHERE derived > 3
          UNION ALL SELECT avg(derived) FROM {source} ORDER BY 1"
     );
-    check_rows(&[vec![Double(6.)], vec![Double(9.)]], &rows(&conn, &filtered)?, &filtered);
+    check_rows(
+        &[vec![Double(6.)], vec![Double(9.)]],
+        &rows(&conn, &filtered)?,
+        &filtered,
+    );
     let empty = format!("SELECT 1 FROM {source}");
-    check_rows(&[vec![Integer(1)], vec![Integer(1)]], &rows(&conn, &empty)?, &empty);
+    check_rows(
+        &[vec![Integer(1)], vec![Integer(1)]],
+        &rows(&conn, &empty)?,
+        &empty,
+    );
     let count = format!("SELECT count(*) FROM {source}");
     check_rows(&[vec![BigInt(2)]], &rows(&conn, &count)?, &count);
     Ok(())

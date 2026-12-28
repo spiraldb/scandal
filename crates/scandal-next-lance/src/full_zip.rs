@@ -50,7 +50,10 @@ fn word(bytes: &[u8]) -> u64 {
     match bytes {
         [a, b, c, d] => u64::from(u32::from_le_bytes([*a, *b, *c, *d])),
         [a, b, c, d, e, f, g, h] => u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]),
-        _ => bytes.iter().rev().fold(0, |sum, &b| sum << 8 | u64::from(b)),
+        _ => bytes
+            .iter()
+            .rev()
+            .fold(0, |sum, &b| sum << 8 | u64::from(b)),
     }
 }
 
@@ -134,16 +137,25 @@ impl Codec for Zipped {
                 .ok_or_else(|| vortex_err!("Lance vector size overflow"))?;
             data.try_reserve_exact(bytes).map_err(external)?;
         } else if let Kind::Variable { width, .. } = self.kind {
-            offsets.try_reserve_exact((selected + 1) * width).map_err(external)?;
+            offsets
+                .try_reserve_exact((selected + 1) * width)
+                .map_err(external)?;
         }
         for piece in run.iter() {
             let bytes = piece.opened;
             let mut at = 0;
             let all = piece.mask.all_true();
-            if self.control == 0 && all && let Kind::Fixed { stride, .. } = self.kind {
+            if self.control == 0
+                && all
+                && let Kind::Fixed { stride, .. } = self.kind
+            {
                 let start = usize::try_from(piece.rows.start)? * stride;
                 let end = usize::try_from(piece.rows.end)? * stride;
-                data.extend_from_slice(bytes.get(start..end).ok_or_else(|| vortex_err!("short Lance run"))?);
+                data.extend_from_slice(
+                    bytes
+                        .get(start..end)
+                        .ok_or_else(|| vortex_err!("short Lance run"))?,
+                );
                 rows += piece.rows.end - piece.rows.start;
                 continue;
             }

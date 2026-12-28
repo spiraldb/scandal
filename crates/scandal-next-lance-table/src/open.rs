@@ -20,7 +20,11 @@ pub fn select(
     paths
         .filter_map(|path| {
             let name = path.rsplit('/').next()?;
-            if !name.strip_suffix(".manifest")?.bytes().all(|b| b.is_ascii_digit()) {
+            if !name
+                .strip_suffix(".manifest")?
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
             let scheme = ManifestNamingScheme::detect_scheme(name)?;
@@ -32,7 +36,11 @@ pub fn select(
 }
 
 pub fn manifest(size: u64, version: u64) -> VortexResult<Cell<Manifest>> {
-    let span = Span { object: 0, offset: 0, len: size.try_into()? };
+    let span = Span {
+        object: 0,
+        offset: 0,
+        len: size.try_into()?,
+    };
     Ok(Cell::read(span, move |bytes| {
         Ok(Step::Ready(Table::manifest(bytes, version)?, bytes.len()))
     }))
@@ -62,12 +70,23 @@ impl<'a> Snapshot<'a> {
                 files.push((format!("{root}/data/{}", data.path), size));
             }
             if let Some(d) = &f.deletion_file {
-                vortex_ensure!(d.base_id.is_none(), "external Lance deletion base unsupported");
-                files.push((format!("{root}/{}", relative_deletion_file_path(f.id, d)), None));
+                vortex_ensure!(
+                    d.base_id.is_none(),
+                    "external Lance deletion base unsupported"
+                );
+                files.push((
+                    format!("{root}/{}", relative_deletion_file_path(f.id, d)),
+                    None,
+                ));
             }
             rows = rows.zip(f.num_rows()).map(|(total, n)| total + n as u64);
         }
-        Ok(Self { root, manifest, files, rows })
+        Ok(Self {
+            root,
+            manifest,
+            files,
+            rows,
+        })
     }
 
     pub fn plan(
@@ -79,13 +98,18 @@ impl<'a> Snapshot<'a> {
         vortex_ensure!(pins.len() >= self.files.len(), "short Lance object list");
         let mut index = HashMap::new();
         for (i, (path, len)) in self.files.into_iter().enumerate() {
-            let len = len.filter(|&n| n > 0).ok_or_else(|| vortex_err!("missing length for {path}"))?;
+            let len = len
+                .filter(|&n| n > 0)
+                .ok_or_else(|| vortex_err!("missing length for {path}"))?;
             let key = path[self.root.len() + 1..].to_owned();
             index.insert(key, (u32::try_from(i)?, len));
             pins[i].get_or_init(|| Arc::new(immutable(path.into_bytes())));
         }
         let lookup = move |path: &str| {
-            index.get(path).copied().ok_or_else(|| vortex_err!("missing Lance object {path}"))
+            index
+                .get(path)
+                .copied()
+                .ok_or_else(|| vortex_err!("missing Lance object {path}"))
         };
         Ok(Table::with_link(self.manifest, self.root, lookup, session, link)?.plan)
     }

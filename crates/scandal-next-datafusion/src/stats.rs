@@ -32,7 +32,9 @@ impl NextTable {
         };
         let Some(columns) = &self.0.columns else {
             let live = self.0.known_rows.or_else(|| {
-                self.0.plan.resident_rows(&self.0.session)
+                self.0
+                    .plan
+                    .resident_rows(&self.0.session)
                     .and_then(|n| usize::try_from(n).ok())
             });
             for (field, column) in schema.fields().iter().zip(&mut stats.column_statistics) {

@@ -609,7 +609,9 @@ impl Work {
         let start = Self::start(&self.users, hits)?;
         let range = start..start + rows;
         if !Self::shared(g, hits)
-            && !future.iter().filter_map(Weak::upgrade)
+            && !future
+                .iter()
+                .filter_map(Weak::upgrade)
                 .any(|b| !b.cancelled.load(Acquire) && b.touches(range.clone()))
         {
             return None;
@@ -620,7 +622,12 @@ impl Work {
             let mut lanes = vec![];
             for b in future.iter().filter_map(Weak::upgrade) {
                 if !b.cancelled.load(Acquire) {
-                    lanes.extend(b.positions.iter().filter(|r| range.contains(r)).map(|r| r - start));
+                    lanes.extend(
+                        b.positions
+                            .iter()
+                            .filter(|r| range.contains(r))
+                            .map(|r| r - start),
+                    );
                 }
             }
             Some(selected.union(&RowSet::from_indices(lanes).ok()?))
@@ -709,10 +716,15 @@ impl Work {
                 .map(|(a, _)| u64::from(a.span.len))
                 .sum::<u64>();
             let bytes = match plan.shape() {
-                Shape::Leaf(leaf) => bytes.max(leaf.inputs().iter().map(|n| match n {
-                    Need::Bytes(s) => u64::from(s.len),
-                    Need::Value(_) => 0,
-                }).sum()),
+                Shape::Leaf(leaf) => bytes.max(
+                    leaf.inputs()
+                        .iter()
+                        .map(|n| match n {
+                            Need::Bytes(s) => u64::from(s.len),
+                            Need::Value(_) => 0,
+                        })
+                        .sum(),
+                ),
                 _ => bytes,
             };
             let views = rows.saturating_mul(size_of::<BinaryView>() as u64);

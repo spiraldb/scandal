@@ -119,10 +119,7 @@ impl Table {
         let object: ObjectLookup = Arc::new(move |path| {
             let (number, len) = object(path)?;
             let name = format!("{root}/{path}").into_bytes();
-            Ok((
-                Span::first(number, len, count, link),
-                immutable(name),
-            ))
+            Ok((Span::first(number, len, count, link), immutable(name)))
         });
         let known: Option<Vec<u64>> = fragments
             .iter()
@@ -195,7 +192,12 @@ impl Table {
     }
 }
 
-fn immutable(name: Vec<u8>) -> Object { Object { name, revision: b"lance-table-immutable".to_vec() } }
+fn immutable(name: Vec<u8>) -> Object {
+    Object {
+        name,
+        revision: b"lance-table-immutable".to_vec(),
+    }
+}
 
 fn valid_data_path(path: &str) -> bool {
     !path.contains('\\') && path.split('/').all(|part| !matches!(part, "" | "." | ".."))

@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use datafusion::catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
 use datafusion::common::{Result, ScalarValue, plan_err};
-use datafusion::logical_expr::Expr;
 use datafusion::datasource::listing::ListingTableUrl;
+use datafusion::logical_expr::Expr;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use object_store::{ObjectMeta, ObjectStoreExt};
@@ -152,7 +152,11 @@ impl TableFunctionImpl for Function {
                         return plan_err!("{name} expects {expected} arguments");
                     }
                     let path = string_literal(name, &args.exprs()[0])?;
-                    let table = args.exprs().get(1).map(|e| string_literal(name, e)).transpose()?;
+                    let table = args
+                        .exprs()
+                        .get(1)
+                        .map(|e| string_literal(name, e))
+                        .transpose()?;
                     let files = expand(args.session(), [path], Some(kind)).await?;
                     NextTable::bind(args.session(), files, None, table).await
                 }

@@ -6,16 +6,16 @@ use arrow::datatypes::{DataType, Field};
 use bytes::Bytes;
 use lance_encoding::buffer::LanceBuffer;
 use lance_encoding::compression::BlockDecompressor;
-use lance_encoding::data::{DataBlock, FixedWidthDataBlock};
 #[cfg(test)]
 use lance_encoding::data::VariableWidthBlock;
+use lance_encoding::data::{DataBlock, FixedWidthDataBlock};
 use vortex_array::arrays::VarBinArray;
 use vortex_array::dtype::DType;
 #[cfg(test)]
 use vortex_array::dtype::PType;
 use vortex_array::{ArrayRef, IntoArray, VortexSessionExecute};
-use vortex_buffer::{Alignment, Buffer as TypedBuffer, ByteBuffer};
 use vortex_arrow::ArrowSessionExt;
+use vortex_buffer::{Alignment, Buffer as TypedBuffer, ByteBuffer};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
@@ -191,9 +191,11 @@ pub(crate) fn array(
             );
             let offsets = ByteBuffer::from(Bytes::from_owner(values.offsets));
             let offsets = if wide {
-                TypedBuffer::<i64>::from_byte_buffer(offsets.aligned(Alignment::of::<i64>())).into_array()
+                TypedBuffer::<i64>::from_byte_buffer(offsets.aligned(Alignment::of::<i64>()))
+                    .into_array()
             } else {
-                TypedBuffer::<i32>::from_byte_buffer(offsets.aligned(Alignment::of::<i32>())).into_array()
+                TypedBuffer::<i32>::from_byte_buffer(offsets.aligned(Alignment::of::<i32>()))
+                    .into_array()
             };
             let validity = vortex_arrow::convert::nulls(nulls.as_ref(), field.is_nullable())?;
             let strings = VarBinArray::try_new(
@@ -259,7 +261,12 @@ fn strings_reject_an_offset_splitting_a_codepoint() {
     let session = scandal::session::new_scan_session();
     let block = DataBlock::VariableWidth(VariableWidthBlock {
         data: LanceBuffer::from("é".as_bytes().to_vec()),
-        offsets: LanceBuffer::from([0i32, 1, 2].into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>()),
+        offsets: LanceBuffer::from(
+            [0i32, 1, 2]
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        ),
         bits_per_offset: 32,
         num_values: 2,
         block_info: Default::default(),

@@ -110,7 +110,11 @@ impl Bound {
             })
         };
         let manifest = if extension == "lance" {
-            let version = input.args.first().map(|v| v.parse()).transpose()
+            let version = input
+                .args
+                .first()
+                .map(|v| v.parse())
+                .transpose()
                 .map_err(|_| vortex_err!("invalid Lance version"))?;
             Some(lance::select(input.paths.iter().cloned(), version)?)
         } else {
@@ -205,7 +209,11 @@ impl Bound {
                 }
                 paths.push(name.clone());
             }
-            let files = if paths.is_empty() { files } else { make_files(paths) };
+            let files = if paths.is_empty() {
+                files
+            } else {
+                make_files(paths)
+            };
             let rows = snapshot.rows;
             let plan = snapshot.plan(&files.list.pinned, &session, link)?;
             let rows = rows.map_or_else(|| Cardinality::Estimate(plan.rows()), Cardinality::Exact);
