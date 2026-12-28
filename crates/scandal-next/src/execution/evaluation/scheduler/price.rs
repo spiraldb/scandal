@@ -652,8 +652,8 @@ impl File {
                 let mut survive = live;
                 let mut next = 0;
                 for (k, col, j, mut page) in pages {
-                    if room == 0 || chosen.is_none()
-                        && tests.get(state.1[head]).input.columns.contains(&col)
+                    if room == 0
+                        || chosen.is_none() && tests.get(state.1[head]).input.columns.contains(&col)
                     {
                         continue;
                     }

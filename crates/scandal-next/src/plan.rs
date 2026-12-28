@@ -1234,7 +1234,11 @@ impl Plan {
         self.resident_path(&[field], session)
     }
 
-    pub(crate) fn resident_path(&self, path: &FieldPath, session: &VortexSession) -> Option<Arc<ZoneTable>> {
+    pub(crate) fn resident_path(
+        &self,
+        path: &FieldPath,
+        session: &VortexSession,
+    ) -> Option<Arc<ZoneTable>> {
         self.evidence().iter().find_map(|offer| {
             let Evidence::Zones(get) = offer else {
                 return None;

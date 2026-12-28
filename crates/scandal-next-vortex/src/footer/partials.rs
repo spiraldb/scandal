@@ -40,8 +40,12 @@ fn variant(t: ty::DType<'_>) -> bool {
 
 fn entry(t: ty::DType<'_>, next: &mut usize, offsets: &[usize]) -> Entry {
     if let Some(s) = t.type__as_struct_() {
-        let children = s.dtypes().into_iter().flat_map(|v| v.iter())
-            .map(|child| entry(child, next, offsets)).collect();
+        let children = s
+            .dtypes()
+            .into_iter()
+            .flat_map(|v| v.iter())
+            .map(|child| entry(child, next, offsets))
+            .collect();
         // A nullable struct masks its descendants. Only the struct's
         // own partials describe logical rows.
         if !s.nullable() {
@@ -119,10 +123,14 @@ impl Partials {
         let (first, rest) = path.split_first()?;
         let mut entry = self.fields.get(first.0)?;
         for field in rest {
-            let Entry::Children(children) = entry else { return None };
+            let Entry::Children(children) = entry else {
+                return None;
+            };
             entry = children.get(field.0)?;
         }
-        let Entry::Value { id, offset } = *entry else { return None };
+        let Entry::Value { id, offset } = *entry else {
+            return None;
+        };
         let set = table
             .aggregate_sets()?
             .get(usize::from(table.entry_sets()?.get(id)));

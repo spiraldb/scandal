@@ -82,7 +82,10 @@ fn projected_stats_match_the_file_reader() -> VortexResult<()> {
         let leaf = columns.nested(&[FieldOrdinal(1), FieldOrdinal(0)], full.dtype(), &session);
         if nested {
             let (values, ty) = leaf.ok_or_else(|| vortex_err!("missing middle.a"))?;
-            let (expected, dtype) = full.statistics().ok_or_else(|| vortex_err!("missing statistics"))?.get(1);
+            let (expected, dtype) = full
+                .statistics()
+                .ok_or_else(|| vortex_err!("missing statistics"))?
+                .get(1);
             assert_eq!(&ty, dtype);
             assert_eq!(values.iter().count(), expected.iter().count());
             for (a, b) in expected.iter().zip(values.iter()) {

@@ -306,17 +306,20 @@ async fn work_moves_into_the_scan() {
     for (sql, projection, predicate, above) in [
         (
             "SELECT b FROM t WHERE a > 5 AND s = 's1' LIMIT 3",
-            "[b]", r#"filters=[($.a > 5i64), ($.s = "s1")], limit=3"#,
+            "[b]",
+            r#"filters=[($.a > 5i64), ($.s = "s1")], limit=3"#,
             None,
         ),
         (
             "SELECT b FROM t WHERE a > 5 AND md5(s) < '8' LIMIT 3",
-            "[b, s]", "filters=[($.a > 5i64)]",
+            "[b, s]",
+            "filters=[($.a > 5i64)]",
             Some("FilterExec: md5"),
         ),
         (
             "SELECT b FROM t ORDER BY a DESC LIMIT 3",
-            "[a, b]", "dynamic=[DynamicFilter [ empty ]]",
+            "[a, b]",
+            "dynamic=[DynamicFilter [ empty ]]",
             Some("TopK(fetch=3)"),
         ),
     ] {
@@ -330,7 +333,11 @@ async fn work_moves_into_the_scan() {
         let text = displayable(plan.as_ref()).indent(false).to_string();
         let scan = text.lines().last().unwrap().trim();
         assert!(scan.starts_with("NextExec:"), "{text}");
-        for detail in ["partitions=1", &format!("projection={projection}"), predicate] {
+        for detail in [
+            "partitions=1",
+            &format!("projection={projection}"),
+            predicate,
+        ] {
             assert!(scan.contains(detail), "missing {detail} in {text}");
         }
         assert_eq!(

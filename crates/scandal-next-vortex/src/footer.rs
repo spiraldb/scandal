@@ -31,11 +31,18 @@ impl Columns {
         unsafe { flatbuffers::root_unchecked::<fb::FileStatistics>(&self.bytes) }
     }
 
-    pub fn nested(&self, path: &[FieldOrdinal], root: &DType, session: &VortexSession) -> Option<(AggregateStats, DType)> {
+    pub fn nested(
+        &self,
+        path: &[FieldOrdinal],
+        root: &DType,
+        session: &VortexSession,
+    ) -> Option<(AggregateStats, DType)> {
         let partials = self.partials.as_ref()?;
         let mut dtype = root.clone();
         for field in path {
-            if dtype.is_nullable() { return None; }
+            if dtype.is_nullable() {
+                return None;
+            }
             dtype = dtype.as_struct_fields_opt()?.field_by_index(field.0)?;
         }
         Some((partials.decode(self.table(), path, &dtype, session)?, dtype))

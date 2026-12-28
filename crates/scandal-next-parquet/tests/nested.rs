@@ -297,5 +297,11 @@ fn footer_includes_null_structs_in_leaf_statistics() {
     let batch = nested_stats::batch(true);
     let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
-    nested_stats::check(open, writer.into_inner().unwrap().into(), &session, true, true);
+    nested_stats::check(
+        open,
+        writer.into_inner().unwrap().into(),
+        &session,
+        true,
+        true,
+    );
 }
