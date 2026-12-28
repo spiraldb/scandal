@@ -28,20 +28,22 @@ use crate::levels::{Carry, Layer, Node, Path};
 
 impl Pack {
     fn path(&self, i: usize) -> Option<(Path, Values)> {
-        let (DataType::List(item) | DataType::LargeList(item), DType::List(element, _)) =
-            (self.field.data_type(), &self.dtype)
-        else {
-            return None;
-        };
         let mut nodes = self.ancestors.clone();
-        nodes.push(Node::List(self.field.is_nullable()));
-        let (field, dtype) = match (item.data_type(), element.as_ref()) {
-            (DataType::Struct(children), DType::Struct(fields, _)) => {
-                nodes.push(Node::Struct(item.is_nullable()));
-                (Arc::clone(children.get(i)?), fields.field_by_index(i)?)
-            }
-            _ => (Arc::clone(item), element.as_ref().clone()),
-        };
+        let (field, dtype) =
+            if let (DataType::List(item) | DataType::LargeList(item), DType::List(element, _)) =
+                (self.field.data_type(), &self.dtype)
+            {
+                nodes.push(Node::List(self.field.is_nullable()));
+                match (item.data_type(), element.as_ref()) {
+                    (DataType::Struct(children), DType::Struct(fields, _)) => {
+                        nodes.push(Node::Struct(item.is_nullable()));
+                        (Arc::clone(children.get(i)?), fields.field_by_index(i)?)
+                    }
+                    _ => (Arc::clone(item), element.as_ref().clone()),
+                }
+            } else {
+                (Arc::new(self.field.as_ref().clone().with_nullable(false)), self.dtype.as_nonnullable())
+            };
         // Other physical conversions stay with the general Arrow reader.
         if !matches!(
             field.data_type(),
@@ -59,23 +61,27 @@ impl Pack {
         ) {
             return None;
         }
-        nodes.push(Node::Leaf(field.is_nullable()));
+        nodes.push(Node::Leaf(if self.dtype.is_list() { field.is_nullable() } else { self.field.is_nullable() }));
         let column = self
             .footer
             .metadata
             .row_group(self.group)
             .column(self.leaves[i])
             .column_descr_ptr();
-        let defined = 1 + nodes
-            .iter()
-            .filter(|node| {
-                matches!(
-                    node,
-                    Node::Struct(true) | Node::List(true) | Node::Leaf(true)
-                )
-            })
-            .count();
-        if column.max_rep_level() != 1 || column.max_def_level() != i16::try_from(defined).ok()? {
+        let repeated = self.dtype.is_list();
+        let defined = usize::from(repeated)
+            + nodes
+                .iter()
+                .filter(|node| {
+                    matches!(
+                        node,
+                        Node::Struct(true) | Node::List(true) | Node::Leaf(true)
+                    )
+                })
+                .count();
+        if column.max_rep_level() != i16::from(repeated)
+            || column.max_def_level() != i16::try_from(defined).ok()?
+        {
             return None;
         }
         Some((
@@ -147,6 +153,22 @@ impl Window {
         let dtype = pack.dtype.clone();
         let index = pack.anchor;
         let anchor = paths[index].clone();
+        if !pack.dtype.is_list() {
+            let values = Cell::read(anchor.clone(), |column| {
+                Ok(Step::Ready(column.values.clone(), 0))
+            });
+            let child = Plan::packed(rows, dtype.as_nonnullable(), values);
+            let plan = if dtype.is_nullable() {
+                let valid = Plan::array(rows, DType::Bool(NonNullable), anchor.clone(), |column| {
+                    Ok(column.valid())
+                });
+                Plan::nullable(Arc::new(child), Arc::new(valid))
+                    .vortex_expect("matching level stream")
+            } else {
+                child
+            };
+            return (plan, anchor);
+        }
         let lists = Cell::read(anchor.clone(), move |first| {
             let DType::List(element, _) = &dtype else {
                 unreachable!()
@@ -257,9 +279,14 @@ impl Window {
             {
                 bits.extend(layer.valid);
             }
-            lists.append(piece.layers.remove(0));
+            if pack.dtype.is_list() {
+                lists.append(piece.layers.remove(0));
+            }
             if let Some(layer) = piece.layers.pop() {
                 flags.get_or_insert_default().extend(layer.valid)
+            }
+            if !pack.dtype.is_list() && pack.dtype.is_nullable() {
+                lists.valid.extend_from_slice(&present);
             }
             if !present.is_empty() {
                 let data = page.buffer().slice_ref(piece.data);
@@ -281,7 +308,12 @@ impl Window {
         }
         let values = values.plan(&parts, dictionary.as_ref())?;
         vortex_ensure!(
-            carry.next_row() == rows && lists.offsets.last() == Some(&values.rows()),
+            carry.next_row() == rows
+                && (if pack.dtype.is_list() {
+                    lists.offsets.last() == Some(&values.rows())
+                } else {
+                    values.rows() == rows
+                }),
             "inconsistent Parquet levels"
         );
         weight += lists.offsets.len() * 8 + lists.valid.len() + flags.as_ref().map_or(0, Vec::len);
@@ -322,7 +354,7 @@ impl Pack {
         columns: &[Arc<ColumnIndexMetaData>],
     ) -> VortexResult<Option<Plan>> {
         let DType::List(element, _) = &self.dtype else {
-            unreachable!()
+            return Ok(None);
         };
         let threshold = 1
             + usize::from(self.field.is_nullable())

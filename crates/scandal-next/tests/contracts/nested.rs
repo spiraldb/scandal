@@ -1,7 +1,22 @@
 use super::*;
+use scandal::plan::AggRequest;
 use scandal_next::plan::{Span, Step};
+use vortex_array::aggregate_fn::{AggregateFnVTableExt, fns::count::Count};
 use vortex_array::arrays::BoolArray;
 use vortex_expr::get_item;
+
+#[test]
+fn count_nested_field_needs_both_validities() {
+    let x = PrimitiveArray::from_option_iter([Some(1i64), Some(2), None, Some(4)]);
+    let p = nested(ColumnPlan::resident(x.into_array()));
+    let count = AggRequest::expr(
+        get_item("x", col("a")).bind(p.dtype()).unwrap(),
+        Count.bind(Default::default()),
+    );
+    let (out, reads) = run(p, Emit::scalar_aggregate(vec![count]), None, Wanted::All);
+    assert!(reads.is_empty());
+    assert_eq!(out, vec![vec![Scalar::from(2u64)]]);
+}
 
 fn delayed(value: Arc<ColumnPlan>, offset: u64) -> Arc<ColumnPlan> {
     let cell = Cell::read(

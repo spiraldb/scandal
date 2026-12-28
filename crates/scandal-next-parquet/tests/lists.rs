@@ -32,7 +32,7 @@ use scandal::kernel::RowSet;
 use scandal::plan::{AggRequest, Emit};
 use scandal_next::plan::{Cell, Children, Plan, Shape};
 use scandal_next::scan::{Query, Wanted};
-use scandal_next_parquet::open_apart;
+use scandal_next_parquet::open;
 use vortex_array::ExecutionCtx;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::fns::sum::Sum;
@@ -117,13 +117,7 @@ fn write(batch: &RecordBatch, properties: WriterProperties) -> Bytes {
 
 /// The plan of the file with every refinement of a column taken, so that a column is its pages.
 fn paged(file: &Bytes, rng: &mut Rng, session: &VortexSession) -> Option<Arc<Plan>> {
-    let plan = resolve(
-        &open_apart(0, file.len() as u64, session),
-        file,
-        rng,
-        session,
-    )
-    .unwrap();
+    let plan = resolve(&open(0, file.len() as u64, session), file, rng, session).unwrap();
     let Shape::Concat { row_ends, .. } = plan.shape() else {
         panic!("a file is its groups")
     };
@@ -213,7 +207,7 @@ fn lists_in_parts_are_the_lists_of_arrow() {
             let at_once = rng.below(2) == 0;
             let (got, counts) = on_seam::ordered(
                 &mut rng,
-                open_apart,
+                open,
                 &file,
                 filter.as_ref(),
                 &projection,
@@ -338,7 +332,7 @@ fn arrow_list_queries() {
                 .set_write_batch_size(4)
                 .build(),
         );
-        list_queries::check(open_apart, &file, &batch, &session, seed, 50, measure);
+        list_queries::check(open, &file, &batch, &session, seed, 50, measure);
     }
 }
 
@@ -353,7 +347,7 @@ fn one_survivor_limit_crosses_groups_and_workers() {
             .build(),
     );
     let plan = resolve(
-        &open_apart(0, file.len() as u64, &session),
+        &open(0, file.len() as u64, &session),
         &file,
         &mut Rng(2),
         &session,

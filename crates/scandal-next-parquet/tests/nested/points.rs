@@ -183,7 +183,7 @@ fn point_pages() {
             let x = if !leaves.contains(&1) {
                 0
             } else if indexed {
-                2
+                1 // Repetition histograms locate each element column independently.
             } else {
                 40
             };

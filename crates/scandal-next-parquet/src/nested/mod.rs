@@ -40,21 +40,19 @@ fn descend(batch: &RecordBatch, depth: usize) -> &ArrowArray {
     array
 }
 
-/// With `apart`, lists of plain values are their offsets and their elements.
+/// Expose offsets and independent element fields whenever their levels are supported.
 pub(super) fn plan(
     footer: &Arc<Footer>,
     group: usize,
     field: FieldRef,
     dtype: DType,
     leaves: &[usize],
-    apart: bool,
 ) -> VortexResult<Plan> {
     let rows = u64::try_from(footer.metadata.row_group(group).num_rows())?;
     let root = Nested {
         footer,
         group,
         rows,
-        apart,
     };
     Ok(root.lower(field, dtype, leaves, &[], false)?.0)
 }
@@ -63,7 +61,6 @@ struct Nested<'a> {
     footer: &'a Arc<Footer>,
     group: usize,
     rows: u64,
-    apart: bool,
 }
 
 /// The exact same cell must be held above the struct and used by both
@@ -186,7 +183,7 @@ impl Nested<'_> {
             chunks,
             apart: false,
         };
-        pack.apart = self.apart && pack.splittable();
+        pack.apart = pack.splittable();
         let pack = Arc::new(pack);
         let whole = Window {
             pack: Arc::clone(&pack),

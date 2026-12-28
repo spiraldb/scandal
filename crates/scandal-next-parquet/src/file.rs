@@ -29,8 +29,6 @@ pub struct File {
     footer: Arc<Footer>,
     dtype: DType,
     projection: Option<Projection>,
-    /// Whether lists of plain values are planned as their offsets and their elements.
-    apart: bool,
     /// Row groups that have rows.
     groups: Arc<[usize]>,
     zones: Vec<OnceLock<Cell<ZoneTable>>>,
@@ -90,11 +88,7 @@ fn root_field(path: &FieldPath) -> Option<FieldOrdinal> {
 }
 
 impl File {
-    pub(crate) fn new(
-        footer: Arc<Footer>,
-        selected: Option<&[usize]>,
-        apart: bool,
-    ) -> VortexResult<Arc<Self>> {
+    pub(crate) fn new(footer: Arc<Footer>, selected: Option<&[usize]>) -> VortexResult<Arc<Self>> {
         let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
         let count = footer.index.as_ref().map_or_else(
             || footer.metadata.num_row_groups(),
@@ -126,7 +120,6 @@ impl File {
             row_ends,
             dtype,
             projection,
-            apart,
         }))
     }
 
@@ -296,7 +289,6 @@ impl File {
                     Arc::clone(&p.schema.fields()[field]),
                     dtype,
                     &p.leaves[field],
-                    self.apart,
                 ),
                 None => nested::plan(
                     &self.footer,
@@ -304,7 +296,6 @@ impl File {
                     Arc::clone(arrow),
                     dtype,
                     &leaves.collect::<Vec<_>>(),
-                    self.apart,
                 ),
             }
             .map(Arc::new);

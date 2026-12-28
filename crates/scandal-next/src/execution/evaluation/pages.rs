@@ -280,7 +280,7 @@ impl Program {
 
     /// Keep a shared column intact if any consumer needs its values. In
     /// particular, a floating count can distinguish NaNs from other values.
-    fn only_validity(&self, i: usize) -> bool {
+    fn only_validity(&self, i: usize, placeholder: bool) -> bool {
         let field = &self.query.columns[i];
         if i < self.query.projected {
             let Some(Output::Aggregate { keys, requests }) = self.query.aggregate() else {
@@ -294,8 +294,20 @@ impl Program {
                     let Some(top) = req.top_field_ordinal() else {
                         return false;
                     };
-                    field.path.first() != Some(&top)
-                        || req.func().is::<NullCount>()
+                    if field.path.first() != Some(&top) {
+                        return true;
+                    }
+                    // A placeholder may stand in for descendants of a counted
+                    // struct, never for the counted child or its ancestors.
+                    if placeholder
+                        && field.path.len() > 1
+                        && req
+                            .pure_field_path()
+                            .is_some_and(|p| p.parts().len() >= field.path.len())
+                    {
+                        return false;
+                    }
+                    req.func().is::<NullCount>()
                         || req.func().is::<Count>() && !req.input_dtype().is_float()
                 })
             {
@@ -442,11 +454,11 @@ impl Program {
                             elements,
                             sizes.clone(),
                         )?))
-                    } else if !rest.is_empty() && !tested(i) && self.only_validity(i) {
+                    } else if !rest.is_empty() && !tested(i) && self.only_validity(i, true) {
                         Some(placeholder(field.column_dtype()))
                     } else if rest.is_empty()
                         && !field.dtype.is_struct()
-                        && self.only_validity(i)
+                        && self.only_validity(i, false)
                         && let Shape::Validity { child, valid } = plan.shape()
                     {
                         // Keep evidence on the nullable column when only its mask will be read.
@@ -468,7 +480,20 @@ impl Program {
                         zones.extend(plan.zone_cells(rest, true));
                         Some(plan.clone())
                     } else {
-                        at.reach(plan, rest, field.column_dtype(), Some(&mut zones))?
+                        let part = at.reach(plan, rest, field.column_dtype(), Some(&mut zones))?;
+                        if !rest.is_empty()
+                            && !field.dtype.is_struct()
+                            && let Some(p) = &part
+                            && let Shape::Validity { child, valid } = p.shape()
+                            && self.only_validity(i, false)
+                        {
+                            Some(Arc::new(ColumnPlan::nullable(
+                                placeholder(child.dtype()),
+                                valid.clone(),
+                            )?))
+                        } else {
+                            part
+                        }
                     };
                     parts[i].push(part);
                 }

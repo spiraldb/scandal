@@ -379,6 +379,17 @@ fn next_computed_and_unnested_slots_match_native() -> VortexResult<()> {
         }
         check_rows(&rows(&conn, &native)?, &rows(&conn, &next)?, query);
     }
+    conn.query(&format!("CREATE VIEW v AS SELECT xs AS entries, id FROM next_parquet('{path}')"))?;
+    for (sql, push) in [
+        ("SELECT id,x FROM (SELECT id,unnest(entries) x FROM @) WHERE x>1 ORDER BY id,x", true),
+        ("SELECT id,x,length(entries) FROM (SELECT *,unnest(entries) x FROM @) ORDER BY id,x", false),
+    ] {
+        let native = sql.replace('@', &format!("(SELECT xs AS entries, id FROM read_parquet('{path}'))"));
+        let next = sql.replace('@', "v");
+        let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {next}"))?);
+        assert_eq!(plan.contains("Unnest: xs"), push, "{plan}");
+        check_rows(&rows(&conn, &native)?, &rows(&conn, &next)?, sql);
+    }
     Ok(())
 }
 
@@ -745,6 +756,32 @@ fn explain_scan_work() -> VortexResult<()> {
         for key in ["read_ns", "decode_ns"] {
             assert!(plan.contains(key), "{plan}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn separate_slots_for_struct_extracts() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().join("events.parquet");
+    let path = path.display();
+    conn.query(&format!(
+        "COPY (SELECT CASE WHEN i%4<>0 THEN struct_pack(
+           x:=i, nested:=struct_pack(x:=CASE WHEN i%3<>0 THEN -i END)) END ev
+         FROM range(64) t(i)) TO '{path}' (FORMAT parquet)"
+    ))?;
+    for query in [
+        "SELECT ev.x, ev.nested.x FROM @ ORDER BY ALL",
+        "SELECT ev.nested.x FROM @ WHERE ev.x>5 ORDER BY ALL",
+        "SELECT count(ev.nested.x), sum(ev.x) FROM @",
+        "SELECT ev.x::INT FROM @ WHERE ev.nested.x IS NULL ORDER BY ALL",
+    ] {
+        let native = query.replace('@', &format!("read_parquet('{path}')"));
+        let next = query.replace('@', &format!("next_parquet('{path}')"));
+        check_rows(&rows(&conn, &native)?, &rows(&conn, &next)?, query);
     }
     Ok(())
 }

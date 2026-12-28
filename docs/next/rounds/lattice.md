@@ -10,7 +10,7 @@ goal retains its obligation while the same pending candidate awaits a mapping,
 optional evidence or an exact test. A child selection changes decode coordinates.
 Only a parent interval can change ownership.
 
-Parquet open_apart exposes list parts for supported single-leaf lists. A page
+Parquet exposes list parts for supported scalars and structs of scalars. A page
 shares bytes between levels and values. Vortex's list layout declares offsets,
 elements and optional validity as separate plans. Flat layouts and other readers
 keep whole arrays. Both formats retain their normal footer and byte scopes.

@@ -81,13 +81,7 @@ impl Footer {
 
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
-    open_file(Span::trailer(object, len), session, None, false, false, File::plan)
-}
-
-/// Lists of scalars and structs of scalars as offsets and independent element
-/// columns. For whole lists use [`open`].
-pub fn open_apart(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
-    open_file(Span::trailer(object, len), session, None, true, false, File::plan)
+    open_file(Span::trailer(object, len), session, None, false, File::plan)
 }
 
 /// Open a narrower schema using physical Parquet leaf ordinals, in file order.
@@ -100,7 +94,7 @@ pub fn open_projected(
     session: &VortexSession,
     leaves: Vec<usize>,
 ) -> Cell<Arc<Plan>> {
-    open_file(Span::trailer(object, len), session, Some(leaves), false, false, File::plan)
+    open_file(Span::trailer(object, len), session, Some(leaves), false, File::plan)
 }
 
 /// Bind the physical file to a table while the footer and field IDs are available.
@@ -110,19 +104,18 @@ pub fn open_with(
     session: &VortexSession,
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
-    open_file(Span::trailer(object, len), session, None, false, true, bind)
+    open_file(Span::trailer(object, len), session, None, true, bind)
 }
 
 /// Parse the selected suffix, retaining any bytes before the metadata.
 pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
-    open_file(tail, session, None, false, false, File::plan)
+    open_file(tail, session, None, false, File::plan)
 }
 
 fn open_file(
     tail: Span,
     session: &VortexSession,
     leaves: Option<Vec<usize>>,
-    apart: bool,
     full: bool,
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
@@ -199,7 +192,7 @@ fn open_file(
                 .collect(),
             session: session.clone(),
         };
-        let mut plan = bind(File::new(Arc::new(footer), leaves.as_deref(), apart)?)?;
+        let mut plan = bind(File::new(Arc::new(footer), leaves.as_deref())?)?;
         if let Some((start, bytes)) = &parsed.payload {
             plan = plan.holding_bytes(object, *start, bytes.clone());
         }

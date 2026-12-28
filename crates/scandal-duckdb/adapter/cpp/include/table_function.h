@@ -56,6 +56,9 @@ typedef struct {
     duckdb_vx_table_filter_set filters;
     duckdb_client_context client_context;
     size_t max_threads;
+    // Projected trees as preorder pairs of field ordinal and child count.
+    const idx_t *extracts;
+    size_t extracts_len;
 } duckdb_vx_tfunc_init_input;
 
 // Result data returned from the cardinality callback.

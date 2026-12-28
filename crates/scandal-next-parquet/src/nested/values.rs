@@ -17,17 +17,17 @@ use parquet::data_type::{
 };
 use parquet::decoding::get_decoder;
 use parquet::schema::types::ColumnDescPtr;
-use scandal_next::plan::{ColumnPlan as Plan, Span};
+use scandal_next::plan::{Bound, Codec, ColumnPlan as Plan, Opening, Run, Span, Step};
 use scandal_parquet::chunk::uses_dictionary;
 use scandal_parquet::pages::PageValidity;
 use scandal_parquet::pages::vortex_page::decode::{PageAccumulator, PageLayout};
 use scandal_parquet::shredded_pack::import_arrow_to_vortex;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::{ChunkedArray, ConstantArray};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, PType};
 use vortex_array::scalar::Scalar;
-use vortex_buffer::BufferAllocatorRef;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
@@ -70,33 +70,54 @@ impl Values {
                 ));
                 continue;
             }
-            let pages = run.to_vec();
-            let plan = if uses_dictionary(pages[0].encoding) {
-                let dict = dict.ok_or_else(|| vortex_err!("missing element dictionary"))?;
-                let dtype = DType::Primitive(PType::U32, self.dtype.nullability());
-                let codes =
-                    Plan::array(rows as u64, dtype.clone(), Vec::<Span>::new(), move |_| {
-                        let mut out = Codes::new(rows, BufferAllocatorRef::static_ref());
-                        for p in &pages {
-                            out.append(&p.bytes, &p.validity, 0, p.validity.logical_len(), None)?;
-                        }
-                        // A required child hidden by a null struct can use any legal index.
-                        if !dtype.is_nullable() && count < rows {
-                            return out.finish(&dtype.as_nullable())?.fill_null(0u32);
-                        }
-                        out.finish(&dtype)
-                    });
-                Plan::dict(Arc::new(codes), Arc::clone(&dict.values))?
-            } else {
+            let codes = uses_dictionary(run[0].encoding);
+            let layout = PageLayout::classify(
+                self.column.physical_type(),
+                self.column.type_length(),
+                &self.dtype,
+            );
+            if !codes && (layout.is_none() || run.iter().any(|p| p.encoding != Encoding::PLAIN)) {
                 let values = Arc::clone(self);
-                Plan::array(
+                let pages = run.to_vec();
+                parts.push(Arc::new(Plan::array(
                     rows as u64,
                     self.dtype.clone(),
                     Vec::<Span>::new(),
-                    move |_| values.plain(&pages, rows, count),
-                )
+                    move |_| values.fallback(&pages),
+                )));
+                continue;
+            }
+            let dtype = if codes {
+                DType::Primitive(PType::U32, self.dtype.nullability())
+            } else {
+                self.dtype.clone()
             };
-            parts.push(Arc::new(plan));
+            let codec = Arc::new(Selected {
+                pages: run.to_vec(),
+                dtype: dtype.clone(),
+                layout: if codes { None } else { layout },
+            });
+            let leaves = run
+                .iter()
+                .enumerate()
+                .map(|(i, page)| {
+                    Ok(Arc::new(Plan::leaf(
+                        page.validity.logical_len() as u64,
+                        codec.leaf(u32::try_from(i)?, vec![]),
+                    )))
+                })
+                .collect::<VortexResult<Vec<_>>>()?;
+            let values = if leaves.len() == 1 {
+                leaves[0].clone()
+            } else {
+                Arc::new(Plan::concat(dtype, leaves)?)
+            };
+            parts.push(if codes {
+                let dict = dict.ok_or_else(|| vortex_err!("missing element dictionary"))?;
+                Arc::new(Plan::dict(values, Arc::clone(&dict.values))?)
+            } else {
+                values
+            });
         }
         if parts.len() == 1 {
             return Ok(parts.pop().vortex_expect("one part"));
@@ -104,31 +125,7 @@ impl Values {
         Ok(Arc::new(Plan::concat(self.dtype.clone(), parts)?))
     }
 
-    fn plain(
-        &self,
-        pages: &[Payload],
-        rows: usize,
-        count: usize,
-    ) -> VortexResult<vortex_array::ArrayRef> {
-        if pages.iter().all(|p| p.encoding == Encoding::PLAIN)
-            && let Some(layout) = PageLayout::classify(
-                self.column.physical_type(),
-                self.column.type_length(),
-                &self.dtype,
-            )
-        {
-            let mut out = PageAccumulator::new(layout, rows, BufferAllocatorRef::static_ref());
-            for p in pages {
-                let len = p.validity.logical_len();
-                out.append_page(&p.bytes, p.encoding, len, &p.validity, None, 0, len, None)?;
-            }
-            if !self.dtype.is_nullable() && count < rows {
-                return out
-                    .finish(&self.dtype.as_nullable(), None)?
-                    .fill_null(Scalar::default_value(&self.dtype));
-            }
-            return out.finish(&self.dtype, None);
-        }
+    fn fallback(&self, pages: &[Payload]) -> VortexResult<vortex_array::ArrayRef> {
         let mut arrays = vec![];
         for p in pages {
             let n = p.validity.present_count();
@@ -210,5 +207,76 @@ impl Values {
             }
             ty => vortex_bail!("unsupported nested payload {ty}"),
         })
+    }
+}
+
+// The level reader has already opened these pages. Keep the page boundaries so
+// the scan can map surviving parents to element masks before decoding values.
+struct Selected {
+    pages: Vec<Payload>,
+    dtype: DType,
+    layout: Option<PageLayout>,
+}
+
+impl Codec for Selected {
+    type Inputs = Vec<Span>;
+    type Opened = usize;
+    fn dtype(&self) -> DType {
+        self.dtype.clone()
+    }
+    fn open(&self, part: u32, _: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>> {
+        Ok(Step::Ready(part as usize, 0))
+    }
+    fn decode(
+        &self,
+        run: Run<'_, usize>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<vortex_array::ArrayRef> {
+        let n = run.iter().map(|p| p.mask.true_count()).sum();
+        // A required child under a null ancestor needs a legal placeholder.
+        let hidden = !self.dtype.is_nullable()
+            && run
+                .iter()
+                .any(|p| !self.pages[*p.opened].validity.is_all_present());
+        let dtype = if hidden {
+            self.dtype.as_nullable()
+        } else {
+            self.dtype.clone()
+        };
+        let array = if let Some(layout) = self.layout {
+            let mut out = PageAccumulator::new(layout, n, ctx.allocator());
+            for p in run.iter() {
+                let v = &self.pages[*p.opened];
+                out.append_page(
+                    &v.bytes,
+                    v.encoding,
+                    v.validity.logical_len(),
+                    &v.validity,
+                    None,
+                    p.rows.start as usize,
+                    p.mask.len(),
+                    (!p.mask.all_true()).then_some(&p.mask),
+                )?;
+            }
+            out.finish(&dtype, None)?
+        } else {
+            let mut out = Codes::new(n, ctx.allocator());
+            for p in run.iter() {
+                let v = &self.pages[*p.opened];
+                out.append(
+                    &v.bytes,
+                    &v.validity,
+                    p.rows.start as usize,
+                    p.mask.len(),
+                    (!p.mask.all_true()).then_some(&p.mask),
+                )?;
+            }
+            out.finish(&dtype)?
+        };
+        if hidden {
+            array.fill_null(Scalar::default_value(&self.dtype))
+        } else {
+            Ok(array)
+        }
     }
 }
