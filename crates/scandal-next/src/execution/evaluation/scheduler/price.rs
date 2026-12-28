@@ -47,7 +47,7 @@ pub(crate) struct Price {
 
 impl Price {
     pub(super) fn new(d: &Scheduler) -> Self {
-        Self::of(&d.io, d.workers)
+        Self::of(&d.io, d.workers.min(d.open_spans.load(Relaxed).max(1)))
     }
 
     pub(crate) fn of<W>(io: &Reads<W>, workers: usize) -> Self {

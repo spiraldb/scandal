@@ -223,6 +223,8 @@ pub(crate) struct Scheduler {
     planning: AtomicUsize,
     front: SegQueue<(u64, Option<usize>, scandal_next_core::work::Resume)>,
     history: Mutex<Path>,
+    // Published by the existing path writers. Pricing needs only a snapshot.
+    open_spans: AtomicUsize,
     width: AtomicUsize,
     needed: AtomicU64,
     until: AtomicU64,
@@ -343,6 +345,7 @@ impl Program {
             planning: Default::default(),
             front: Default::default(),
             history: Default::default(),
+            open_spans: AtomicUsize::new(0),
             tail: Default::default(),
             catalog,
             retry: Default::default(),

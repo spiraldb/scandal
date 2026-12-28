@@ -581,6 +581,7 @@ impl File {
                     *strip.ahead.lock() = Some(false);
                 }
                 assert!(path.insert(pos, strip.mark.clone()).is_none());
+                d.open_spans.store(path.len(), Relaxed);
             }
             if !d.prefix && self.visits.get().is_none() {
                 self.claim(d, i);
