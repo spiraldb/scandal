@@ -41,9 +41,7 @@ async fn explicit_tablet_reader() -> Result<(), Box<dyn std::error::Error>> {
     let result = ctx
         .sql(&format!("select * from next_tablet('{path}')"))
         .await;
-    let Err(error) = result else {
-        panic!("directory bind ignored other.data");
-    };
+    let error = result.err().ok_or("directory bind ignored other.data")?;
     assert!(error.to_string().contains("other.data"), "{error}");
     let sql = format!(
         "select sum(id) from next_tablet('{}/*.tablet') where id > 2",
