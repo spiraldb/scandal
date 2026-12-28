@@ -67,9 +67,9 @@ impl PhysicalOptimizerRule for DeferProbe {
                         .filter_map(|e| e.expression_id())
                         .collect();
                     if !ids.is_empty() {
-                        let probe = defer(join.right().clone(), &ids)?;
+                        let probe = defer(Arc::clone(join.right()), &ids)?;
                         if probe.transformed {
-                            let children = vec![join.left().clone(), probe.data];
+                            let children = vec![Arc::clone(join.left()), probe.data];
                             return Ok(Transformed::yes(node.replace_children(
                                 children,
                                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
@@ -128,7 +128,7 @@ impl ExecutionPlan for OnDemand {
         // Let the merge decide whether the projection preserves its sort keys.
         let projection = ProjectionExec::try_new_with_schema_metadata(
             projection.expr().to_vec(),
-            self.0.clone(),
+            Arc::clone(&self.0),
             projection.schema().as_ref(),
         )?;
         Ok(self
@@ -160,9 +160,9 @@ impl ExecutionPlan for OnDemand {
         };
         // A later rewrite may have removed the fan-in.
         if !eager(child) {
-            return Ok(child.clone());
+            return Ok(Arc::clone(child));
         }
-        Ok(Arc::new(Self(child.clone())))
+        Ok(Arc::new(Self(Arc::clone(child))))
     }
     fn with_new_children(self: Arc<Self>, children: Vec<Plan>) -> Result<Plan> {
         self.replace_children(
@@ -212,22 +212,26 @@ mod tests {
             vec![col("b", &scan.schema())?],
             lit(true),
         ));
-        scan.dynamic.push(filter.clone());
+        scan.dynamic
+            .push(Arc::<DynamicFilterPhysicalExpr>::clone(&filter));
         let scan = Arc::new(scan);
         let order = LexOrdering::new([PhysicalSortExpr::new(key(), Default::default())]).unwrap();
-        let merge: Plan = Arc::new(SortPreservingMergeExec::new(order, scan.clone()));
+        let merge: Plan = Arc::new(SortPreservingMergeExec::new(
+            order,
+            Arc::<NextExec>::clone(&scan),
+        ));
         let ids = [filter.expression_id().unwrap()];
         let deferred = defer(merge, &ids)?.data;
         assert!(deferred.is::<OnDemand>());
         assert!(deferred.output_ordering().is_some());
         let replaced = deferred.replace_children(
-            vec![scan.clone()],
+            vec![Arc::<NextExec>::clone(&scan)],
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         )?;
         assert!(!replaced.is::<OnDemand>());
-        let plan: Plan = Arc::new(CoalescePartitionsExec::new(scan.clone()));
+        let plan: Plan = Arc::new(CoalescePartitionsExec::new(Arc::<NextExec>::clone(&scan)));
         let other = DynamicFilterPhysicalExpr::new(vec![key()], lit(true));
-        assert!(!defer(plan.clone(), &[other.expression_id().unwrap()])?.transformed);
+        assert!(!defer(Arc::clone(&plan), &[other.expression_id().unwrap()])?.transformed);
         let probe = defer(plan, &[filter.expression_id().unwrap()])?.data;
         assert!(probe.is::<OnDemand>());
         drop(probe.execute(0, SessionContext::new().task_ctx())?);
@@ -260,7 +264,8 @@ mod tests {
         assert_eq!(stats.num_rows, Precision::Exact(1));
         assert_eq!(probe.maintains_input_order(), vec![true]);
         let probe = Arc::new(probe);
-        let projection = ProjectionExec::try_new([(key(), "b".to_owned())], probe.clone())?;
+        let projection =
+            ProjectionExec::try_new([(key(), "b".to_owned())], Arc::<OnDemand>::clone(&probe))?;
         let narrowed = probe.try_swapping_with_projection(&projection)?.unwrap();
         assert!(narrowed.is::<OnDemand>());
         assert_eq!(narrowed.schema(), projection.schema());
@@ -312,7 +317,8 @@ mod tests {
         let table = crate::tests::export_table(&dir).await;
         let mut scan = NextExec::try_new(table, vec![0], vec![], None, 2)?;
         let filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![key()], lit(true)));
-        scan.dynamic.push(filter.clone());
+        scan.dynamic
+            .push(Arc::<DynamicFilterPhysicalExpr>::clone(&filter));
         let probe = split(Arc::new(CoalescePartitionsExec::new(Arc::new(scan))))?;
         // Exactly one outer build partition is empty. The other needs a
         // matching probe row (or a final unmatched row from the anti join).
@@ -325,7 +331,7 @@ mod tests {
         let inner = if anti {
             // CollectLeft can emit the unmatched row on either partition.
             split(join(
-                build.clone(),
+                Arc::clone(&build),
                 probe,
                 JoinType::LeftAnti,
                 PartitionMode::CollectLeft,
@@ -333,7 +339,7 @@ mod tests {
             )?)?
         } else {
             join(
-                split(build.clone())?,
+                split(Arc::clone(&build))?,
                 probe,
                 JoinType::Inner,
                 PartitionMode::Partitioned,
