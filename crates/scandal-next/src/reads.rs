@@ -523,12 +523,12 @@ pub(crate) trait Driver: Sized {
         // Reserve the observed working set before bridging gaps.
         // A declared input stays indivisible at the head.
         let mut cap = u32::MAX as u64;
-        // Share independent spans across pulls that can start now. Preserve
-        // a full trip of useful transfer and never split a declared input.
-        if pulls > 1 && !self.scattered() {
-            let io = self.reads();
-            let share = io.bytes.load(Relaxed).div_ceil(pulls as u64);
-            cap = cap.min(share.max(io.link.estimate().round_trip_bytes()).max(size as u64));
+        // A transfer longer than a trip can keep a reader busy while
+        // its peers drain. Count the readers already pulling too: the last
+        // free one must not collect the whole remaining queue.
+        let io = self.reads();
+        if !self.scattered() && pulls.saturating_add(io.link.flying()) > 1 {
+            cap = cap.min(io.pull_gap().max(size as u64));
         }
         if self.scattered() {
             let spare = room.saturating_sub(self.decode_room());
