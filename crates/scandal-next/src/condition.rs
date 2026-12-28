@@ -113,7 +113,7 @@ pub struct Condition {
 }
 
 struct Proofs {
-    range: OnceLock<Option<BoundExpression>>,
+    range: OnceLock<Option<extension::RangeProof>>,
     generation: Generation,
     /// As it was in this generation.
     expr: BoundExpression,
@@ -435,12 +435,22 @@ impl Condition {
         #[cfg(test)]
         ZONE_TRIALS.set(ZONE_TRIALS.get() + 1);
         let (mut no, mut yes) = (vec![], vec![]);
+        let proof = self.range(&p, ctx);
+        let mut zones = Vec::new();
         let mut at = rows.start;
         while at < rows.end {
             let mut end = rows.end;
             let mut inputs = facts.inputs(self, at, &mut end, valid);
             #[cfg(test)]
             crate::tests::work::examine(inputs.len(), 1);
+            if let [d] = inputs.as_slice()
+                && proof.is_some_and(|proof| proof.accepts(d))
+                && let Some(d) = inputs.pop()
+            {
+                zones.push((at..end, d));
+                at = end;
+                continue;
+            }
             match self
                 .outcomes(&p, &mut inputs, rows.end - rows.start, ctx)?
                 .decision()
@@ -450,6 +460,22 @@ impl Condition {
                 _ => {}
             }
             at = end;
+        }
+        if let Some(proof) = proof
+            && !zones.is_empty()
+        {
+            // A failed advisory lookup leaves ordinary proofs available.
+            let rejected = proof.reject(&zones, ctx).ok();
+            for (i, (span, mut d)) in zones.into_iter().enumerate() {
+                if rejected.as_ref().is_some_and(|mask| mask.value(i))
+                    || self
+                        .outcomes(&p, std::slice::from_mut(&mut d), rows.end - rows.start, ctx)?
+                        .decision()
+                        == Some(false)
+                {
+                    no.push(span);
+                }
+            }
         }
         Ok(Conclusion {
             reject: RowSet::from_ranges(no),
@@ -479,9 +505,6 @@ impl Condition {
         let [d] = inputs else {
             return Ok(self.truth(p, &p.expr, inputs, None).0);
         };
-        if self.disjoint(p, d, ctx) == Some(true) {
-            return Ok(Truth::NO);
-        }
         // For a single input, all mentions see the same validity. In
         // particular, x IS NULL OR x >= n passes under a lower bound of n.
         let kinds = d.kinds;
