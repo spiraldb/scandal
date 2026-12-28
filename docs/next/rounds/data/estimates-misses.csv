@@ -1,0 +1,49 @@
+query,first_column,cause,get/field/truth/native/trunk/ours
+d1,s_store_sk,string fallback,22/*/12/12/3/12 22/s_store_sk/12/12/3/12
+d17,d_date_sk,string fallback,21/*/91/14609/14610/14610
+d80,i_item_sk,numeric skew or correlation,32/*/1055/3600/8984/8984 87/*/1055/3600/8984/8984 142/*/1055/3600/8984/8984
+d80,p_promo_sk,string fallback,39/*/294/60/59/294 39/p_promo_sk/294/300/59/294 94/*/294/60/59/294 94/p_promo_sk/294/300/59/294 149/*/294/60/59/294 149/p_promo_sk/294/300/59/294
+d84,ib_income_band_sk,numeric skew or correlation,28/*/4/4/9/9
+d7,p_promo_sk,disjunction,28/*/299/300/60/296 28/p_promo_sk/299/300/60/296
+d26,p_promo_sk,disjunction,28/*/299/300/60/296 28/p_promo_sk/299/300/60/296
+d48,ss_sold_date_sk,disjunction,0/*/432199/576080/1335486/1335486
+d48,ss_sold_date_sk,missing decimal domain,0/ss_sales_price/13590/19957/1335486/19957
+d48,ca_address_sk,membership,21/*/14317/10000/9695/10000
+d85,ws_sold_date_sk,disjunction,0/ws_item_sk/12669/18000/6245/6245 0/ws_order_number/21021/60000/6245/6245
+d27,s_store_sk,string fallback,23/*/12/12/3/12 23/s_store_sk/12/12/3/12
+d36,s_store_sk,string fallback,24/*/12/12/3/12 24/s_store_sk/12/12/3/12
+d34,s_store_sk,string fallback,14/*/12/12/3/12 14/s_store_sk/12/12/3/12
+d46,s_store_sk,membership,14/*/12/12/3/3 14/s_store_sk/12/12/3/3
+d61,ca_address_sk,numeric skew or correlation,35/*/18246/100/97/97 35/ca_address_sk/18246/50000/97/97 83/*/18246/100/97/97 83/ca_address_sk/18246/50000/97/97
+d61,p_promo_sk,disjunction,14/*/158/300/59/59 14/p_promo_sk/158/300/59/59
+d68,s_store_sk,membership,14/*/12/12/3/3 14/s_store_sk/12/12/3/3
+d73,s_store_sk,membership,14/*/12/12/3/3 14/s_store_sk/12/12/3/3
+d91,ca_address_sk,numeric skew or correlation,28/*/5449/100/97/97 28/ca_address_sk/5449/50000/97/97
+d33,ca_address_sk,numeric skew or correlation,18/*/18246/100/97/97 18/ca_address_sk/18246/50000/97/97 73/*/18246/100/97/97 73/ca_address_sk/18246/50000/97/97 128/*/18246/100/97/97 128/ca_address_sk/18246/50000/97/97
+d56,ca_address_sk,numeric skew or correlation,18/*/18246/100/97/97 18/ca_address_sk/18246/50000/97/97 73/*/18246/100/97/97 73/ca_address_sk/18246/50000/97/97 128/*/18246/100/97/97 128/ca_address_sk/18246/50000/97/97
+d60,ca_address_sk,numeric skew or correlation,18/*/18246/100/97/97 18/ca_address_sk/18246/50000/97/97 73/*/18246/100/97/97 73/ca_address_sk/18246/50000/97/97 128/*/18246/100/97/97 128/ca_address_sk/18246/50000/97/97
+d95,ws_sold_date_sk,serialized CTE,78/ws_order_number/60000/60000/719384/719384 78/ws_warehouse_sk/5/5/719384/719384 80/ws_order_number/60000/60000/719384/719384 80/ws_warehouse_sk/5/5/719384/719384 83/ws_order_number/60000/60000/719384/719384 83/ws_warehouse_sk/5/5/719384/719384 85/ws_order_number/60000/60000/719384/719384 85/ws_warehouse_sk/5/5/719384/719384
+d16,cc_call_center_sk,string fallback,21/*/6/6/2/6 21/cc_call_center_sk/6/6/2/6
+d18,c_customer_sk,membership,21/*/47714/100000/20000/48276 21/c_current_cdemo_sk/46320/100000/20000/48276 21/c_customer_sk/47714/100000/20000/48276
+d40,i_item_sk,numeric skew or correlation,21/*/1104/3600/92/92
+d13,ss_sold_date_sk,missing decimal domain,0/ss_sales_price/9691/19957/35494/19957
+d13,ca_address_sk,membership,28/*/11613/10000/9695/10000
+d8,c_customer_sk,string fallback,42/*/47377/20000/19315/19315
+d88,hd_demo_sk,disjunction,7/*/1920/1440/720/2160 41/*/1920/1440/720/2160 75/*/1920/1440/720/2160 109/*/1920/1440/720/2160 143/*/1920/1440/720/2160 177/*/1920/1440/720/2160 211/*/1920/1440/720/2160 245/*/1920/1440/720/2160
+d88,s_store_sk,string fallback,21/*/1/2/3/3 55/*/1/2/3/3 89/*/1/2/3/3 123/*/1/2/3/3 157/*/1/2/3/3 191/*/1/2/3/3 225/*/1/2/3/3 259/*/1/2/3/3
+d96,s_store_sk,string fallback,21/*/1/2/3/3
+d44,ss_sold_date_sk,numeric skew or correlation,0/*/458443/288041/275095/275095 41/*/458443/288041/275095/275095
+d21,i_item_sk,numeric skew or correlation,14/*/1104/3600/92/92
+d49,wr_returned_date_sk,numeric skew or correlation,8/*/585/14330/36733/36733
+d49,cr_returned_date_sk,numeric skew or correlation,47/*/1273/28813/82852/82852
+d49,ss_sold_date_sk,numeric skew or correlation,79/*/686472/576080/1335343/1335343
+d49,sr_returned_date_sk,numeric skew or correlation,86/*/491/57573/116260/116260
+h2,ps_partkey,missing decimal domain,14/ps_supplycost/99865/99901/800000/99901
+h21,l_orderkey,column comparison,7/*/3793296/6001215/1200243/1200243 47/*/3793296/6001215/1200243/1200243
+h21,o_orderkey,string fallback,14/o_orderkey/729413/1500000/300000/300000
+h4,l_orderkey,column comparison,13/*/3793296/6001215/1200243/1200243
+h17,l_orderkey,missing decimal domain,0/l_quantity/50/4901/6001215/4901
+h22,c_custkey,membership,13/*/38120/30000/136364/136364 13/c_phone/38120/30000/136364/136364
+h19,l_orderkey,missing decimal domain,0/l_quantity/30/4901/1200243/4901
+x40,i_item_sk,numeric skew or correlation,21/*/6464/20400/520/520
+x21,i_item_sk,numeric skew or correlation,14/*/6464/20400/520/520
