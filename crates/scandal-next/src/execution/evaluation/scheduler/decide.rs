@@ -66,7 +66,6 @@ impl File {
             }
             let book = program.rates.load();
             if matches!(goal, Goal::Visible(_))
-                && self.cold.is_empty()
                 && !d.speculative
                 && state
                     .1

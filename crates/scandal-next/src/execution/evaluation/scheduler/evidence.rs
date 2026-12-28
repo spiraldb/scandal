@@ -166,7 +166,12 @@ impl File {
                 assert!(!open);
                 continue;
             };
-            let Some(cell) = &input.finer else {
+            // If even the entire coarse read costs less than the saved
+            // request, offer it alongside its neighbour. The exact survivors
+            // still decide which pages to decode.
+            let Some(cell) = input.finer.as_ref().filter(|_| {
+                open || input.new_bytes as u64 > d.io.link.estimate().round_trip_bytes()
+            }) else {
                 io::fetch(
                     d,
                     self.at + self.cols[col].2[i].rows.start,
