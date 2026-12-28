@@ -108,7 +108,7 @@ use crossbeam_queue::SegQueue;
 use scandal::kernel::group_by::AtomicGroupByCardinalityPolicy;
 use scandal_next_core::work::{Await, Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use vortex_error::{VortexError, VortexResult, vortex_err};
+use vortex_error::{VortexError, VortexResult, vortex_ensure, vortex_err};
 
 mod io;
 use crate::reads::{Driver, Reads};
@@ -285,6 +285,7 @@ impl Program {
                     Kind::TreeZones,
                     Kind::ColumnZones,
                     Kind::Membership,
+                    Kind::Index,
                     Kind::Dictionary,
                     Kind::Refinement,
                 ] {

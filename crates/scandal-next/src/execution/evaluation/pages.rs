@@ -598,6 +598,9 @@ impl Program {
                 matches!(self.query.aggregate(),Some(Output::Aggregate {keys,requests}) if !keys.is_empty()
                     && requests.iter().any(|r|r.top_field_ordinal().is_some_and(|f|*fields[*i].path==[f]))));
         }
+        for (start, node) in nodes {
+            tables.indexes(&node, start..start + node.rows());
+        }
         Ok(Some((cols, strips, found)))
     }
 
