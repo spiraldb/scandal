@@ -12,10 +12,28 @@ fn projected_stats_match_the_file_reader() -> VortexResult<()> {
     let session = scandal::session::new_scan_session().with::<RuntimeSession>();
     vortex_layout::initialize(&session);
     register_default_encodings(&session);
+    let middle = StructArray::from(
+        ["a", "b"]
+            .map(|name| {
+                (
+                    Arc::new(Field::new(name, arrow_schema::DataType::Int32, false)),
+                    Arc::new(Int32Array::from(vec![4, 9, 2])) as ArrayRef,
+                )
+            })
+            .to_vec(),
+    );
     let batch = StructArray::from(vec![
         (
             Arc::new(Field::new("x", arrow_schema::DataType::Int32, false)),
             Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new(
+                "middle",
+                arrow_schema::DataType::Struct(middle.fields().clone()),
+                false,
+            )),
+            Arc::new(middle) as ArrayRef,
         ),
         (
             Arc::new(Field::new("s", arrow_schema::DataType::Utf8, true)),
@@ -35,7 +53,8 @@ fn projected_stats_match_the_file_reader() -> VortexResult<()> {
                 .clone()
                 .with_handle(handle)
                 .write_options()
-                .disable_editions();
+                .disable_editions()
+                .with_metadata_segment("test", ByteBuffer::copy_from(b"example"));
             let options = if nested {
                 options
                     .include_nested_statistics()
@@ -60,15 +79,19 @@ fn projected_stats_match_the_file_reader() -> VortexResult<()> {
         };
         assert!(columns.fields.iter().all(|f| f.get().is_none()));
         assert_eq!(full.dtype(), projected.dtype());
-        for i in [1, 0] {
-            let (expected, ty) = full.statistics().unwrap().get(i);
+        for i in [2, 0] {
+            let (expected, ty) =
+                full.statistics()
+                    .unwrap()
+                    .get(if nested && i == 2 { 3 } else { i });
             let got = columns.get(i, ty, &session).unwrap();
             assert_eq!(expected.iter().count(), got.iter().count());
             for (a, b) in expected.iter().zip(got.iter()) {
                 assert_eq!(a.aggregate_fn(), b.aggregate_fn());
                 assert_eq!(a.value(), b.value());
             }
-            if i == 1 {
+            if i == 2 {
+                assert!(columns.fields[1].get().is_none());
                 assert!(columns.fields[0].get().is_none());
             }
         }
