@@ -59,8 +59,8 @@ impl<W> Reads<W> {
     pub(crate) fn loans(
         &self,
         names: scope::Sources,
-        host: Option<crate::scan::Lend>,
-    ) -> crate::scan::Lend {
+        host: Option<scope::Loan>,
+    ) -> scope::Loan {
         let live = self.live.clone();
         Arc::new(move |span| {
             let key = Address {
@@ -70,7 +70,7 @@ impl<W> Reads<W> {
                 record: false,
             };
             let loan = live.lock().lend(&key);
-            loan.map(|bytes| bytes.0).or_else(|| host.as_ref()?(span))
+            loan.or_else(|| host.as_ref()?(span))
         })
     }
 

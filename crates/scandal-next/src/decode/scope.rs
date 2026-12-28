@@ -139,8 +139,10 @@ enum Id {
 
 type Slots = MapLock<FxHashMap<Id, Weak<Shared>>>;
 
+pub(crate) type Loan = Arc<dyn Fn(Span) -> Option<Bytes> + Send + Sync>;
+
 pub(crate) struct Scope<W> {
-    pub(crate) resident: Option<crate::scan::Lend>,
+    pub(crate) resident: Option<Loan>,
     pub(crate) names: Sources,
     pub(crate) store: Option<Arc<crate::values::Store>>,
     pub(crate) link: Option<Arc<scandal_next_core::Link>>,
@@ -186,7 +188,9 @@ impl<W> Scope<W> {
             store,
             clock: config.clock,
             link: Some(link),
-            resident: config.resident.take(),
+            resident: config.resident.take().map(|host| {
+                Arc::new(move |span| host(span).map(|b| Bytes::new(b, 0.))) as Loan
+            }),
             names: std::mem::take(&mut config.objects),
             ..Self::default()
         };
@@ -405,9 +409,7 @@ impl<W> Scope<W> {
         if let Some(lend) = &self.resident
             && self.names.source(addr.span.object) == addr.source
         {
-            return lend(addr.span)
-                .filter(|b| b.len() == addr.span.len as usize)
-                .map(|b| Bytes::new(b, 0.));
+            return lend(addr.span).filter(|b| b.0.len() == addr.span.len as usize);
         }
         self.above.as_ref()?.lend(addr)
     }

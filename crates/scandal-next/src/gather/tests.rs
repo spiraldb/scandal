@@ -1021,7 +1021,11 @@ fn later_short_read_does_not_hide_a_wider_cached_range() {
         len: 3,
     })
     .unwrap();
-    assert_eq!(bytes.as_slice(), &[2, 3, 4]);
+    let bank = g.io.memory.clone();
+    let crate::plan::Input::Bytes(shared) = bytes.input(true) else { panic!() };
+    drop(g);
+    assert_eq!(bank.drawn(), 0);
+    assert_eq!(shared.as_slice(), &[2, 3, 4]);
 }
 
 #[test]
