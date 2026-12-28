@@ -68,7 +68,7 @@ pub struct NextExec {
     top_n: Option<TopN>,
     limit: Option<usize>,
     aggregate_rows: Option<std::ops::Range<u64>>,
-    addresses: Option<RowSet>,
+    pub(super) addresses: Option<RowSet>,
     // The Arrow output may insert an address absent from the physical projection.
     position_slot: Option<usize>,
     emit: ScanEmit,
@@ -87,15 +87,25 @@ struct Running {
 
 impl NextExec {
     pub(crate) fn try_new(
-        table: NextTable,
-        projection: Vec<usize>,
+        mut table: NextTable,
+        mut projection: Vec<usize>,
         filters: Vec<PushedPredicate>,
         limit: Option<usize>,
         partitions: usize,
     ) -> Result<Self> {
+        // Keep the virtual position out of physical columns and their ordinals.
+        let mut position_slot = None;
+        let mut output = None;
+        if let Some(fields) = table.2.take()
+            && let Some(slot) = projection.iter().position(|&i| i == table.0.schema.fields().len())
+        {
+            output = Some(Arc::new(fields.project(&projection)?));
+            position_slot = Some(slot);
+            projection.remove(slot);
+        }
         let schema = Arc::new(table.0.schema.project(&projection)?);
         let properties = PlanProperties::new(
-            EquivalenceProperties::new(Arc::clone(&schema)),
+            EquivalenceProperties::new(output.unwrap_or_else(|| Arc::clone(&schema))),
             Partitioning::UnknownPartitioning(partitions),
             EmissionType::Incremental,
             Boundedness::Bounded,
@@ -111,7 +121,7 @@ impl NextExec {
             limit,
             aggregate_rows: None,
             addresses: None,
-            position_slot: None,
+            position_slot,
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),

@@ -3,7 +3,6 @@ use super::*;
 use arrow_schema::DataType;
 use datafusion::arrow::array::{Array, RecordBatch, UInt32Array, UInt64Array};
 use datafusion::arrow::compute::take_record_batch;
-use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{ScalarValue, plan_datafusion_err};
 use datafusion::logical_expr::{Expr, JoinType, Operator};
@@ -38,54 +37,6 @@ pub(crate) fn restriction(schema: &SchemaRef, expr: &Expr) -> Option<RowSet> {
     };
     ids.retain(|i| *i != u64::MAX);
     RowSet::from_indices(ids).ok()
-}
-
-impl NextExec {
-    pub(crate) fn position_scan(
-        table: NextTable,
-        schema: &SchemaRef,
-        state: &dyn Session,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> Result<Plan> {
-        let pos = schema.fields().len() - 1;
-        let mut fields = projection.map_or_else(|| (0..=pos).collect::<Vec<_>>(), |p| p.to_vec());
-        let output = Arc::new(schema.project(&fields)?);
-        let slot = fields.iter().position(|i| *i == pos);
-        if let Some(i) = slot {
-            fields.remove(i);
-        }
-        let mut base = NextExec::try_new(
-            table,
-            fields,
-            vec![],
-            limit,
-            state.config().target_partitions(),
-        )?;
-        for filter in filters {
-            let Some(ids) = restriction(schema, filter) else {
-                let translated = base.table.translate(filter);
-                if !translated.is_exact() {
-                    base.limit = None;
-                }
-                if let Some(predicate) = translated.into_predicate() {
-                    base.filters.push(predicate);
-                }
-                continue;
-            };
-            base.addresses = Some(
-                base.addresses
-                    .map_or_else(|| ids.clone(), |r| r.intersect(&ids)),
-            );
-        }
-        if slot.is_some() {
-            base.position_slot = slot;
-            Arc::make_mut(&mut base.properties)
-                .set_eq_properties(EquivalenceProperties::new(output));
-        }
-        Ok(Arc::new(base))
-    }
 }
 
 #[derive(Debug, Clone)]
