@@ -52,7 +52,10 @@ fn attach(plan: &Plan, keys: &mut [PhysicalSortExpr], fetch: usize) -> Result<Op
         return Ok(None);
     }
     if let Some(scan) = plan.downcast_ref::<NextExec>() {
-        if scan.top_n.is_some() || scan.filters.iter().any(|p| p.has_residual()) {
+        if scan.top_n.is_some()
+            || !scan.dynamic.is_empty()
+            || scan.filters.iter().any(|p| p.has_residual())
+        {
             return Ok(None);
         }
         match &scan.emit {
