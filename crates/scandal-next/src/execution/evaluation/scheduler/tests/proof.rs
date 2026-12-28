@@ -620,11 +620,15 @@ fn resident_file_rejection_needs_no_column_layout() {
         &mut ExecutionCtx::new(scandal::session::new_scan_session()),
     )
     .unwrap();
-    let file = Plan::group(3, schema.clone(), Children::new(|_| panic!("excluded file")))
-        .unwrap()
-        .with_evidence(Evidence::Zones(Arc::new(move |_| {
-            Some(Cell::ready(zones.clone()))
-        })));
+    let file = Plan::group(
+        3,
+        schema.clone(),
+        Children::new(|_| panic!("excluded file")),
+    )
+    .unwrap()
+    .with_evidence(Evidence::Zones(Arc::new(move |_| {
+        Some(Cell::ready(zones.clone()))
+    })));
     let other = table(vec![ints([0], &[1], 55)]);
     let plan = Plan::concat(schema, vec![Arc::new(file), other]).unwrap();
     assert_eq!(first_wave(remote(Arc::new(plan), small_keys(), 2)), [55]);
@@ -633,7 +637,12 @@ fn resident_file_rejection_needs_no_column_layout() {
 #[test]
 fn one_worker_can_fill_the_first_trip_from_independent_files() {
     let files: Vec<_> = (0..8)
-        .map(|i| table(vec![ints([0], &[1], i * 100), ints([1], &[1], i * 100 + 10)]))
+        .map(|i| {
+            table(vec![
+                ints([0], &[1], i * 100),
+                ints([1], &[1], i * 100 + 10),
+            ])
+        })
         .collect();
     let plan = Arc::new(Plan::concat(files[0].dtype().clone(), files).unwrap());
     let query = Query {
@@ -678,4 +687,39 @@ fn cold_independent_filters_share_an_exposed_trip() {
     let mut wave = first_wave(remote(plan, vortex_expr::and(lt("b"), lt("c")), 3));
     wave.sort_unstable();
     assert_eq!(wave, [100, 200]);
+}
+
+#[test]
+fn pulling_does_not_multiply_the_first_trip() {
+    let files: Vec<_> = (0..100)
+        .map(|i| table(vec![ints([0], &[1], i * 100)]))
+        .collect();
+    let plan = Plan::concat(files[0].dtype().clone(), files).unwrap();
+    let query = Query {
+        rows: None,
+        filter: None,
+        ordered: false,
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let config = Config {
+        workers: 1,
+        reads: usize::MAX,
+        link: LinkEstimate {
+            latency_ns: 1_000_000,
+            bytes_per_s: 8000,
+        },
+        ..Config::new(scandal::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
+    let mut worker = scan.worker();
+    let mut pending = vec![];
+    loop {
+        let step = worker.step(|| 1).unwrap();
+        pending.extend(reads(&scan));
+        if matches!(step, Progress::Idle) {
+            break;
+        }
+    }
+    assert_eq!(pending.len(), 8);
 }

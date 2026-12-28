@@ -54,7 +54,7 @@ impl Price {
         let workers = d.workers as f64;
         Self {
             link: d.io.link.estimate(),
-            queued: d.backlog(),
+            queued: d.outstanding(),
             piece: d.io.traffic.piece_ns() / workers,
             workers,
         }
