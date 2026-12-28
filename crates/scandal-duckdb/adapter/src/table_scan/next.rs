@@ -984,6 +984,16 @@ mod tests {
 }
 
 impl super::TableBindState {
+    pub(crate) fn position_revision(&self) -> VortexResult<String> {
+        let super::BoundSource::Next(bound) = self.source.as_ref() else {
+            vortex_bail!("expected a Next table")
+        };
+        bound
+            .files
+            .list
+            .position_revision(|version| version.revision(0))
+    }
+
     // The pipeline lends one input at a time. Keep its most recent
     // announcement pending so Gather sees subscribers across the boundary.
     pub(crate) fn take(

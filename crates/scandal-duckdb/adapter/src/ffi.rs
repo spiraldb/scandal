@@ -725,3 +725,23 @@ pub unsafe extern "C-unwind" fn duckdb_position_expression(
     });
     true
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_position_revision(
+    table: *const c_void,
+    map: cpp::duckdb_vx_string_map,
+    error: *mut cpp::duckdb_vx_error,
+) {
+    // SAFETY: the bind owns the table and lends a writable map and error slot.
+    let (table, map, error) = unsafe {
+        (
+            &*table.cast::<TableBindState>(),
+            DuckdbStringMap::borrow_mut(map),
+            &mut *error,
+        )
+    };
+    try_or_else(error, (), || {
+        map.push("revision", &table.position_revision()?);
+        Ok(())
+    });
+}

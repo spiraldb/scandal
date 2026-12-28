@@ -79,7 +79,7 @@ impl Version {
         Ok(Self::Local(meta.len(), meta.modified()?, id))
     }
 
-    fn revision(&self) -> Vec<u8> {
+    pub(crate) fn revision(&self) -> Vec<u8> {
         match self {
             Version::Local(len, modified, id) => {
                 let changed = u32::try_from(id[3]).ok().and_then(|ns| {

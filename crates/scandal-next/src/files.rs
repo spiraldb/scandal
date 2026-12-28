@@ -1,6 +1,7 @@
 //! A bind and its executions share pins. Only readers own open files.
 use once_cell::race::OnceBox;
 use rustc_hash::FxHashMap;
+use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use vortex_buffer::ByteBuffer;
@@ -60,6 +61,25 @@ impl<L, V: Eq> Files<L, V> {
                 revision,
             })
         });
+    }
+
+    /// A persistent position table needs the ordered directory, not just
+    /// its first file. Empty validators only identify a single live binding.
+    pub fn position_revision(&self, revision: impl Fn(&V) -> Vec<u8>) -> VortexResult<String> {
+        let mut key = String::new();
+        for (i, object) in self.objects.iter().enumerate() {
+            let version = self.version(i).map(&revision).unwrap_or_default();
+            if version.is_empty() {
+                vortex_bail!("object {i} has no stable position revision")
+            }
+            for part in [object.name.as_slice(), version.as_slice()] {
+                for byte in part {
+                    write!(key, "{byte:02x}").expect("writing into a String");
+                }
+                key.push('.');
+            }
+        }
+        Ok(key)
     }
 
     pub fn span(&self, read: &Read) -> VortexResult<Span> {

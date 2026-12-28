@@ -198,3 +198,36 @@ async fn iceberg_keeps_physical_lanes() -> Result<()> {
     assert_eq!(batch.column(0).as_ref(), &Int64Array::from(vec![14, 14]));
     Ok(())
 }
+
+#[tokio::test]
+async fn saved_revision_includes_file_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let files = [0, 1].map(|i| dir.path().join(format!("{i}.parquet")));
+    for path in &files {
+        let b = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int64Array::from(vec![1])) as arrow_array::ArrayRef,
+        )])?;
+        let mut w = ArrowWriter::try_new(File::create(path)?, b.schema(), None)?;
+        w.write(&b)?;
+        w.close()?;
+    }
+    // The local validator refuses identities within the filesystem clock tick.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let token = NextTable::open(files.clone())
+        .await?
+        .position_revision()
+        .await?;
+    NextTable::open(files.clone())
+        .await?
+        .at_revision(&token)
+        .await?;
+    assert!(
+        NextTable::open(files.into_iter().rev())
+            .await?
+            .at_revision(&token)
+            .await
+            .is_err()
+    );
+    Ok(())
+}

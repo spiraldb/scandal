@@ -95,6 +95,31 @@ fn positions() -> VortexResult<()> {
             }
         }
     }
+    // Persist the address scope, then reverse otherwise unchanged files.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let a = dir.path().join("t.parquet");
+    let b = dir.path().join("other.parquet");
+    let (a, b) = (a.display(), b.display());
+    let mut token = String::new();
+    for chunk in conn.query(&format!(
+        "select revision from next_revision_parquet(['{a}','{b}'])"
+    ))? {
+        let ExtractedValue::Varchar(value) = chunk
+            .get_vector(0)
+            .get_value(0, chunk.len())
+            .unwrap()
+            .extract()
+        else {
+            panic!("expected revision")
+        };
+        token = value.as_str().to_owned();
+    }
+    assert!(!token.is_empty());
+    conn.query(&format!(
+        "select p from next_parquet(['{a}','{b}'],position='p',revision='{token}')"
+    ))?;
+    let err=conn.query(&format!("select x from next_take_parquet(['{b}','{a}'],(select 1::ubigint p),position='p',revision='{token}')")).unwrap_err();
+    assert!(err.to_string().contains("Stale position revision"), "{err}");
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../scandal-next-iceberg/tests/data/address"

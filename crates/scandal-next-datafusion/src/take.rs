@@ -48,6 +48,34 @@ impl NextTable {
         Ok(table)
     }
 
+    /// Save this opaque token with an external index. Unversioned inputs
+    /// support positions only within this open table.
+    pub async fn position_revision(&self) -> Result<String> {
+        let source = self.position_source().await?;
+        source
+            .0
+            .files
+            .0
+            .position_revision(crate::files::Version::revision)
+            .map_err(to_df)
+    }
+
+    /// Pin the directory for Scan and Gather and reject stale saved addresses.
+    pub async fn at_revision(&self, expected: &str) -> Result<Self> {
+        let table = self.position_source().await?;
+        if table
+            .0
+            .files
+            .0
+            .position_revision(crate::files::Version::revision)
+            .map_err(to_df)?
+            != expected
+        {
+            return datafusion::common::plan_err!("stale position revision");
+        }
+        Ok(table)
+    }
+
     /// Announce up to the task batch size per call. No work starts on another runtime.
     pub async fn take(&self, columns: Vec<usize>, task: &TaskContext) -> Result<Take> {
         let table = self.position_source().await?;
