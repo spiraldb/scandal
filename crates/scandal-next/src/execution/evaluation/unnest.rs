@@ -202,8 +202,8 @@ impl BoundQuery {
             || fallible
             || spec.post_filter.is_some()
             || self.projected > 1 && spec.element_filter.is_some())
-            .then(|| self.conditions.expand(input, program, fallible))
-            .transpose()?;
+        .then(|| self.conditions.expand(input, program, fallible))
+        .transpose()?;
         self.unnest = Some(Unnest {
             column: own,
             test,
