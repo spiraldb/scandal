@@ -460,10 +460,8 @@ impl Facts {
             .iter()
             .filter(move |r| r.path == *path)
             .flat_map(|r| &r.membership)
-            .filter_map(move |(span, index)| {
-                (span.start <= rows.start && rows.end <= span.end)
-                    .then(|| (index, rows.start - span.start..rows.end - span.start))
-            })
+            .filter(move |(span, _)| span.start <= rows.start && rows.end <= span.end)
+            .map(move |(span, index)| (index, rows.start - span.start..rows.end - span.start))
     }
 
     pub(crate) fn get(
