@@ -538,7 +538,7 @@ impl Scheduler {
             // During the uncovered wait a read needs both reader
             // bandwidth and a share of the workers. The slower limits
             // the refill, even when almost no CPU work has landed yet.
-            let link = self.io.link.estimate();
+            let link = self.io.link.capacity();
             let transfer = link.cost_ns(self.io.link.mean_bytes(), 0., 0, 0.);
             let interval = read.max((transfer * self.workers as f64) as u64);
             uncovered.div_ceil(interval) as usize
