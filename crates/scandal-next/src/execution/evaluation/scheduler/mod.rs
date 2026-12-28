@@ -95,7 +95,7 @@ use crate::plan::Plan;
 use crate::scan::Query;
 use crate::scan::{Batch, Config, Progress, Stats};
 use crossbeam_queue::SegQueue;
-use scandal::kernel::group_by::eval_grouped_partials;
+use scandal::kernel::group_by::AtomicGroupByCardinalityPolicy;
 use scandal_next_core::work::{Await, Push};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use vortex_error::{VortexError, VortexResult, vortex_err};
@@ -148,6 +148,7 @@ fn halfway(mean: u64, ns: u64) -> u64 {
 }
 
 pub(crate) struct Scheduler {
+    grouping: AtomicGroupByCardinalityPolicy,
     program: Program,
     top: Option<file::winners::Ranking>,
     scan: Arc<WorkCursor>,
@@ -259,6 +260,7 @@ impl Program {
             }
         }
         let scheduler = Arc::new_cyclic(|weak: &std::sync::Weak<Scheduler>| Scheduler {
+            grouping: Default::default(),
             needed: AtomicU64::new(program.limit),
             until: AtomicU64::new(u64::MAX),
             active: groups.iter().map(|_| ArcSwapOption::empty()).collect(),

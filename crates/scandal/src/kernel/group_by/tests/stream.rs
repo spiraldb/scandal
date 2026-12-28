@@ -293,3 +293,29 @@ fn local_slots_keep_equal_codes_from_distinct_domains_apart() -> VortexResult<()
     }
     Ok(())
 }
+
+#[test]
+fn unreduced_runs_teach_other_workers_to_stream() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let policy = AtomicGroupByCardinalityPolicy::default();
+    let batch = |step: i32| {
+        let keys = PrimitiveArray::from_iter((0..32768i32).map(|i| i / step));
+        StructArray::from_fields(&[("a", keys.into_array())]).map(IntoArray::into_array)
+    };
+    let first = batch(1)?;
+    let keys = [get_item("a", root()).bind(first.dtype())?];
+    let counts = [AggRequest::row_count()];
+    let mut worker = GroupScratch::default();
+    let out = policy.partials(&first, &keys, &counts, &mut worker, &mut ctx)?;
+    assert_eq!(out.len(), first.len());
+    assert!(!policy.should_group());
+
+    let second = batch(32)?;
+    let mut other = GroupScratch::default();
+    let out = policy.partials(&second, &keys, &counts, &mut other, &mut ctx)?;
+    assert_eq!(out.len(), second.len());
+    let fresh = AtomicGroupByCardinalityPolicy::default();
+    let out = fresh.partials(&second, &keys, &counts, &mut other, &mut ctx)?;
+    assert_eq!(out.len(), second.len() / 32);
+    Ok(())
+}

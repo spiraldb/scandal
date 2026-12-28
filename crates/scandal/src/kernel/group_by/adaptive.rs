@@ -9,6 +9,30 @@ use rustc_hash::FxBuildHasher;
 use vortex_array::arrays::{DictArray, Primitive, VarBinViewArray};
 use vortex_buffer::BitBuffer;
 
+impl AtomicGroupByCardinalityPolicy {
+    /// Share the observed reduction across workers and across grouping
+    /// strategies. A batch of singleton partials is an observation too.
+    pub fn partials(
+        &self,
+        batch: &ArrayRef,
+        keys: &[BoundExpression],
+        measures: &[AggRequest],
+        scratch: &mut GroupScratch,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        if !self.should_group() && !keys.is_empty() && !batch.is_empty() {
+            let columns = keys
+                .iter()
+                .map(|key| eval_expr_preserving_encoding(batch, key))
+                .collect::<VortexResult<_>>()?;
+            return singleton_groups(batch, columns, measures, ctx);
+        }
+        let result = eval_grouped_partials(batch, keys, measures, scratch, ctx)?;
+        self.observe_morsel(batch.len() as u64, result.len() as u64);
+        Ok(result)
+    }
+}
+
 /// Emit mergeable states for one batch, independently of worker order. The calling worker keeps
 /// `scratch` for its next batch.
 pub fn eval_grouped_partials(
