@@ -79,6 +79,12 @@ pub(crate) struct Strip {
 }
 
 impl Scheduler {
+    // Every competing stretch must fit at this width. Rounding up
+    // prices a second wave of work as if it ran alongside the first.
+    fn lanes(&self, competing: usize) -> usize {
+        (self.workers / competing.max(1)).max(1)
+    }
+
     // Price a further handoff by the work still divisible among the
     // available seats. At delivery the tests are paid and the size is exact.
     fn shares(&self, lanes: usize, before_tests: bool) -> impl Fn(u64) -> usize {
@@ -356,7 +362,7 @@ impl Scheduler {
         }
         // Split the row work, never the physical page. The other open
         // stretches (including those expected in unopened files) share the workers.
-        let lanes = self.workers.div_ceil(self.spans(strips.len()).max(1));
+        let lanes = self.lanes(self.spans(strips.len()));
         if lanes > 1 && rows > 0 {
             let share = self.shares(lanes, true);
             strips = strips
@@ -1039,7 +1045,7 @@ impl File {
                     {
                         1
                     } else {
-                        d.workers.div_ceil(d.scan.stock() + 1)
+                        d.lanes(d.scan.stock() + 1)
                     };
                     if lanes > 1 {
                         lanes = d.shares(lanes, false)(live.len());

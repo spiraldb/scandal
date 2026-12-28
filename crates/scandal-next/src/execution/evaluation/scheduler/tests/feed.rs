@@ -1053,13 +1053,18 @@ fn a_dense_dictionary_slice_sheds_the_read_without_expanding_the_strings() {
 
 #[test]
 fn a_cut_pays_for_dispatch_and_shares_the_read() {
-    for (n, advice, tick, spans) in [
-        (4096, true, 1, 8),
-        (4096, false, 1, 8),
-        (4096, false, 10000, 1),
-        (25, false, 100, 1),
+    for (n, pages, advice, tick, spans) in [
+        (4096, 1, true, 1, 8),
+        // Splitting six equal stretches in two takes two waves on eight
+        // workers. It costs six handoffs without shortening the last wave.
+        (4096, 6, true, 1, 6),
+        (4096, 1, false, 1, 8),
+        (4096, 1, false, 10000, 1),
+        (25, 1, false, 100, 1),
     ] {
-        let plan = table(vec![ints((0..n).map(|i| i % 2), &[n as u64], 0)]);
+        let ends = (1..=pages).map(|k| k * n).collect::<Vec<_>>();
+        let n = (n * pages) as i64;
+        let plan = table(vec![ints((0..n).map(|i| i % 2), &ends, 0)]);
         let test = vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit(0i64));
         let test = test.bind(plan.dtype()).unwrap();
         let (wanted, filter) = if advice {
@@ -1100,15 +1105,21 @@ fn a_cut_pays_for_dispatch_and_shares_the_read() {
                 Progress::Idle => {
                     let root = scan.root.load_full().unwrap();
                     let scheduler = root.as_ref().as_ref().unwrap();
-                    assert_eq!(scheduler.open_spans.load(Relaxed), spans);
+                    if reads == 0 {
+                        assert_eq!(scheduler.open_spans.load(Relaxed), spans);
+                    }
                     let read = scan.next_read(clock.load(Relaxed)).unwrap();
                     reads += 1;
-                    read.land(clock.fetch_add(tick, Relaxed), Ok(vec![0].into()));
+                    let len = read.span().len;
+                    read.land(
+                        clock.fetch_add(tick, Relaxed),
+                        Ok(vec![0; len as usize].into()),
+                    );
                 }
             }
         }
         rows.sort_unstable();
-        assert_eq!(reads, 1);
+        assert!((1..=pages).contains(&reads));
         assert_eq!(rows, (1..n as u64).step_by(2).collect::<Vec<_>>());
     }
 }
