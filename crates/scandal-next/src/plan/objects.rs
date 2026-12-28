@@ -7,7 +7,8 @@ use vortex_error::{VortexResult, vortex_ensure};
 use super::{Children, Plan, Shape};
 
 /// An object as a scheduler knows it: what it is called, and which of its revisions is read. The
-/// same name and revision are the same bytes, in any scan.
+/// same name and nonempty revision identify the same bytes in any scan. An empty revision
+/// identifies only this handle in this scan.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Object {
     pub name: Vec<u8>,

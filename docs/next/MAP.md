@@ -9,7 +9,7 @@ Approximate code lines excluding tests, blanks and comments. Entries overlap. S 
 
 | Concept | Job and consumer | Where | Lines |
 |---|---|---|---:|
-| [Format, FileField](FORMATS.md) | Link file readers once and bind physical columns for tables. | format, plan/file, scandal-next-formats | 230 |
+| [Format, Formats](FORMATS.md) | Select file readers once and bind physical columns for tables. | format, plan/file, scandal-next-formats | 320 |
 | Plan, ColumnPlan, Shape, Children | Formats give the planner a typed tree. Only row nodes can delete. Concat ends locate resident or lazy children. | plan | 1,040 |
 | Directory, Names | Bind file ordinals to sparse row addresses, align schemas and add path constants. | plan/directory | 290 |
 | Object, Files, Pins, Reader | Bind and host readers agree on a revision. A reader alone owns its checked handle. | files, plan/objects | 200 |

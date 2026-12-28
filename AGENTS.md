@@ -20,7 +20,7 @@
 6. **File Hygiene**:
    - Keep files focused (~150–400 LOC), module-level `use` imports only, and promote `foo.rs` to `foo/mod.rs` + `foo/tests.rs` as tests grow.
 7. **Declarative format lowering**
-   - Register each file reader once for hosts and table formats. Concatenate same-schema plans to combine sources. Scandal reads only. Keep writes, compaction and key merges outside it.
+   - Hosts pass one explicit, validated list of file readers to table formats. Keep native storage identifiers separate from Iceberg field IDs. Concatenate same-schema plans to combine sources. Scandal reads only. Keep writes, compaction and key merges outside it.
    - Formats describe physical structure, dependencies, available evidence, legal boundaries and decoding capabilities. Scandal decides which optional work to perform, when to perform it and how much to run concurrently. Hosts supply resources and drive progress. Keeping metadata across scans must never imply fetching optional metadata.
    - For every read or scheduling decision, ask whether another operation could eliminate it or Scandal could schedule it independently. Expose those dependencies to the planner. Keep snapshot, coordinate and decoding prerequisites explicit.
    - Recover eager performance through scheduling, coalescing and caching. Remove superseded paths. Require independent architectural review, correctness tests and paired measurements of physical work and performance. Document measured justification for exceptions.

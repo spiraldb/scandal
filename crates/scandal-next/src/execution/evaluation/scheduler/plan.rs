@@ -11,7 +11,7 @@ use vortex_array::{
     validity::Validity,
 };
 
-/// A child of the root, its addresses, and its place among those visited.
+/// Child ordinal, scan addresses, position among visits and the declaring catalog.
 pub(super) type Group = (Option<usize>, Range<u64>, u64, Arc<catalog::Catalog>);
 
 pub(super) type Cold = Vec<(
