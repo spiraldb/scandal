@@ -336,7 +336,7 @@ pub struct Stats {
     pub bytes_decoded: u64,
     /// Values installed from the cross-scan store, excluding scan-local reuse.
     pub store_hits: u64,
-    /// Sum of elapsed ns across landed reads, including concurrent flights.
+    /// Sum of elapsed ns across successful live reads, including concurrent flights.
     pub read_ns: u64,
     /// Sum of elapsed ns inside column page decoders across workers.
     pub decode_ns: u64,

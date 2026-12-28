@@ -22,7 +22,6 @@ pub(crate) struct Traffic {
     pub overlap: AtomicU64,
     pub withdrawn: AtomicU64,
     pub abandoned: AtomicU64,
-    read_ns: AtomicU64,
     handling_ns: AtomicU64,
     pieces: AtomicU64,
 }
@@ -40,7 +39,6 @@ impl Traffic {
     pub(crate) fn snapshot(&self) -> crate::scan::Stats {
         let [reads, bytes_read, bytes_bridged] = self.issued.each_ref().map(|n| n.load(Relaxed));
         crate::scan::Stats {
-            read_ns: self.read_ns.load(Relaxed),
             reads,
             bytes_read,
             bytes_bridged,
@@ -237,9 +235,6 @@ impl<D: Driver> Flight<D> {
         self.records
             .flying
             .fetch_sub(self.span.len as usize, Relaxed);
-        self.records
-            .read_ns
-            .fetch_add(now.saturating_sub(self.start), Relaxed);
         // Of a scan that has ended nothing is left but the bytes.
         let Some(d) = self.scheduler.upgrade() else {
             self.records

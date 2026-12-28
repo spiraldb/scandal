@@ -87,6 +87,7 @@ impl ScanState {
         stats.files_opened = stats.files_opened.min(self.files);
         Stats {
             files: self.files,
+            read_ns: self.link.elapsed_ns(),
             link_bytes_per_s: link.bytes_per_s,
             link_latency_ns: link.latency_ns,
             queued_bytes,
