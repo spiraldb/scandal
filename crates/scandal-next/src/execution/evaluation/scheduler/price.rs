@@ -724,3 +724,21 @@ mod tests {
         assert!(tail.net(None, 50. / 0.1, (0.5, 0.5), None).is_none());
     }
 }
+#[cfg(test)]
+mod review {
+    use super::*;
+    #[test]
+    fn review_started_wait() {
+        let price=Price{link:Estimate::OBJECT_STORE,queued:100_000_000,spans:10.,piece:0.,workers:1.};
+        let mut trip=price.transfer(1.,1);
+        let fresh=price.latency(trip);
+        trip.slots=0;
+        assert_eq!(price.latency(trip),fresh);
+    }
+    #[test]
+    fn review_unrelated_wait() {
+        let flight=Test{wait:30., ..Default::default()};
+        let other=Test{inputs:SmallVec::from_slice(&[(42,1.)]),wait:30.,..Default::default()};
+        assert_eq!(flight.common(&other),0.);
+    }
+}
