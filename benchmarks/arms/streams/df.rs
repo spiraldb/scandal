@@ -59,6 +59,10 @@ impl ObjectStore for CountingObjectStore {
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
         let c = &self.counts;
+        if std::env::var_os("TRACE_STREAM").is_some() {
+            let method = if options.head { "HEAD" } else { "GET" };
+            eprintln!("{method} {:?} {location} {:?}", Instant::now(), options.range);
+        }
         c.peak.fetch_max(c.live.fetch_add(1, Relaxed) + 1, Relaxed);
         let _finish = Finish(c);
         c.calls.fetch_add(1, Relaxed);
@@ -153,6 +157,9 @@ pub(super) async fn run(args: Args, n: usize) -> Result<()> {
                 for j in 0..queries.len() {
                     let (q, sql) = &queries[(id + j * (1 + id / queries.len())) % queries.len()];
                     let t = Instant::now();
+                    if std::env::var_os("TRACE_STREAM").is_some() {
+                        eprintln!("QUERY {q} {t:?}");
+                    }
                     let batches = ctx.sql(sql).await?.collect().await?;
                     let elapsed = t.elapsed().as_micros();
                     let answer = rows(&batches)?;
