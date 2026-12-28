@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-
 use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{FieldOrdinal, LazyNode};
 use vortex::array::VortexSessionExecute;
@@ -62,8 +61,7 @@ impl TableBindState {
             && let Some(slot) = file.facts.get(field.0)
         {
             let summary = slot.get_or_init(|| {
-                let Some(table) = file.plan.resident_zones(field, &self.bind.session)
-                else {
+                let Some(table) = file.plan.resident_zones(field, &self.bind.session) else {
                     return Summary::default();
                 };
                 let mut ctx = self.bind.session.create_execution_ctx();
@@ -110,16 +108,7 @@ impl TableBindState {
                 .first_cardinality
                 .extrapolate(self.cardinality_inputs())
                 .rows();
-            if rows > 0 && hi >= lo {
-                // `hi - lo + 1` is a pigeonhole upper bound on NDV. Only report
-                // it when the value domain genuinely constrains cardinality below
-                // the row count; otherwise reporting `~rows` tricks the optimizer
-                // into assuming sparse-key columns (e.g. `l_orderkey`) are unique.
-                let span = i128::from(hi) - i128::from(lo) + 1;
-                if span <= i128::from(rows / 2) {
-                    stats.distinct_count = u64::try_from(span).unwrap_or(0);
-                }
-            }
+            stats.distinct_count = facts.estimated_integer_distinct(rows).unwrap_or(0);
         }
         Some(stats)
     }

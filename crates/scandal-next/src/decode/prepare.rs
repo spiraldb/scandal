@@ -58,6 +58,16 @@ pub(crate) fn selected(
             return Ok(None);
         }
         let mask = under.subset_positional_mask(wanted);
+        // Preserve the domain for subsequent tests and dictionary export
+        // when there is still at least one row per entry.
+        if let Some(dict) = array.as_opt::<Dict>()
+            && dict.values().len() as u64 <= wanted.len()
+        {
+            let codes = dict.codes().filter(mask)?.execute::<PrimitiveArray>(ctx)?;
+            return Ok(Some(
+                DictArray::try_new(codes.into_array(), dict.values().clone())?.into_array(),
+            ));
+        }
         // A contiguous filter can be a view pinning the entire page.
         // Gather that run explicitly. Otherwise pass the bitmap through.
         match (mask.first(), mask.last()) {

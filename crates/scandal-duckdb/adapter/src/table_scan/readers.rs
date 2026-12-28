@@ -11,10 +11,10 @@ use std::sync::{Arc, Weak};
 use parking_lot::{Condvar, Mutex};
 use scandal::sync::WaitQueue;
 use scandal_next::files::Reader as FileReader;
-use scandal_next::scan::{QueuedReader, ReaderQueue, Scan};
-use vortex::error::{VortexResult, vortex_err};
+use scandal_next::scan::{QueuedReader, Read, ReaderQueue, Scan};
+use vortex::error::vortex_err;
 
-use super::next::File;
+use super::next::{File, now};
 use crate::cpp;
 use crate::duckdb::check_vx_error;
 use crate::native_io::{FsFile, NATIVE_IO_STATS, panic_message};
@@ -23,7 +23,6 @@ use crate::native_io::{FsFile, NATIVE_IO_STATS, panic_message};
 /// into DuckDB can itself run a task, so it cannot hold the drain lock.
 #[derive(Default)]
 struct Submissions {
-    queue: ReaderQueue,
     state: Mutex<Submitting>,
     idle: Condvar,
 }
@@ -47,7 +46,7 @@ impl Drop for Submission<'_> {
 }
 
 impl Submissions {
-    fn submit(&self, schedule: impl FnOnce(&ReaderQueue)) {
+    fn submit(&self, schedule: impl FnOnce()) {
         let mut state = self.state.lock();
         if state.closed {
             return;
@@ -55,7 +54,7 @@ impl Submissions {
         state.active += 1;
         drop(state);
         let _submission = Submission(self);
-        schedule(&self.queue);
+        schedule();
     }
 
     fn drain(&self) {
@@ -70,7 +69,8 @@ impl Submissions {
 /// DuckDB's executor for the async tasks of one scan.
 pub(super) struct AsyncPool {
     executor: NonNull<cpp::duckdb_vx_readers_>,
-    queue: Submissions,
+    queue: ReaderQueue,
+    submissions: Submissions,
 }
 
 // SAFETY: DuckDB schedules tasks from any thread.
@@ -90,7 +90,8 @@ impl AsyncPool {
         Some((
             Self {
                 executor: NonNull::new(pool)?,
-                queue: Submissions::default(),
+                queue: ReaderQueue::default(),
+                submissions: Submissions::default(),
             },
             usize::try_from(threads).unwrap_or(usize::MAX),
         ))
@@ -110,6 +111,12 @@ pub(super) struct Bells(pub Box<[WaitQueue]>);
 impl Bells {
     pub fn new(workers: usize) -> Self {
         Self((0..workers).map(|_| WaitQueue::new()).collect())
+    }
+
+    pub fn pass(&self, wanted: usize) {
+        if wanted > 0 {
+            self.ring_one();
+        }
     }
 
     /// One that waits. If none does, those that are about to look again.
@@ -149,39 +156,46 @@ impl Reading {
         self.pool.is_some()
     }
 
-    /// Does the read that the scan wants most now, if it wants one.
+    /// A pipeline worker pulls on demand or before it parks, without an async pool.
     pub fn read_one(&self, reader: &mut FileReader<FsFile>) -> bool {
-        let Some(read) = self.scan.next_read(self.file.now()) else {
+        let Some(read) = self.scan.next_read(now()) else {
             return false;
         };
         if cfg!(any(test, feature = "_test-harness")) {
             NATIVE_IO_STATS.inline_reads.fetch_add(1, Relaxed);
         }
-        // Tasks are kept coming by the caller.
-        if !self.has_tasks() && self.scan.more_reads() > 0 {
-            self.bells.ring_one()
-        }
-        let sent = self.file.now();
-        let bytes = self.perform(&read, reader);
-        read.complete_timed(sent, || self.file.now(), bytes);
+        self.bells.pass(self.scan.more_reads());
+        self.complete(read, reader);
         true
     }
 
-    fn perform(&self, read: &scandal_next::scan::Read, reader: &mut FileReader<FsFile>) -> VortexResult<vortex::buffer::ByteBuffer> {
-        catch_unwind(AssertUnwindSafe(|| self.file.fetch_read(read, reader)))
-            .unwrap_or_else(|panic| Err(vortex_err!("a read panicked: {}", panic_message(&*panic))))
+    fn complete(&self, read: Read, reader: &mut FileReader<FsFile>) {
+        let sent = now();
+        let bytes = catch_unwind(AssertUnwindSafe(|| self.file.fetch_read(&read, reader)))
+            .unwrap_or_else(|panic| {
+                Err(vortex_err!("a read panicked: {}", panic_message(&*panic)))
+            });
+        read.complete_timed(sent, now, bytes);
     }
 
     /// After a pipeline step or async completion. Only queued calls count against demand.
     pub fn keep_reading(self: &Arc<Self>) {
         let Some(pool) = &self.pool else { return };
-        pool.queue.submit(|queue| {
-            for queued in queue.fill(&self.scan) {
+        let batch = pool.queue.fill(&self.scan);
+        if batch.len() == 0 {
+            return;
+        }
+        pool.submissions.submit(|| {
+            for queued in batch {
                 let task = Box::into_raw(Box::new(Reader(Arc::downgrade(self), queued)));
                 let mut error = ptr::null_mut();
                 // SAFETY: the pool is live, and DuckDB frees the task.
                 let _ = unsafe {
-                    cpp::duckdb_vx_readers_schedule(pool.executor.as_ptr(), task.cast(), &raw mut error)
+                    cpp::duckdb_vx_readers_schedule(
+                        pool.executor.as_ptr(),
+                        task.cast(),
+                        &raw mut error,
+                    )
                 };
                 // SAFETY: DuckDB made the error, or none.
                 if let Err(error) = unsafe { check_vx_error(error) } {
@@ -197,7 +211,7 @@ impl Reading {
             // Close demand, then wait for submissions that already took a
             // batch. A landing inside CancelAndDrain must see an empty queue.
             self.scan.cancel(vortex_err!("DuckDB stopped reading"));
-            pool.queue.drain();
+            pool.submissions.drain();
             // SAFETY: the pool is live. This is not one of its threads.
             unsafe { cpp::duckdb_vx_readers_end(pool.executor.as_ptr()) }
         }
@@ -216,24 +230,12 @@ impl Reader {
             if reading.file.interrupted() {
                 return reading.scan.cancel(vortex_err!("DuckDB query interrupted"));
             }
-            let Some(read) = self.1.next_read(&reading.scan, reading.file.now()) else {
+            let Some(read) = self.1.next_read(&reading.scan, now()) else {
                 return;
             };
             NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
-            let mut reader = FileReader::default();
-            let mut current = read;
-            loop {
-                let sent = reading.file.now();
-                let bytes = reading.perform(&current, &mut reader);
-                current.complete_timed(sent, || reading.file.now(), bytes);
-                if reading.file.interrupted() {
-                    return reading.scan.cancel(vortex_err!("DuckDB query interrupted"));
-                }
-                let Some(next) = reading.scan.next_read(reading.file.now()) else { break };
-                current = next;
-                NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
-                reading.keep_reading();
-            }
+            // Give the shared pool another scheduling decision after each read.
+            reading.complete(read, &mut FileReader::default());
             reading.keep_reading();
         }));
         if let Err(panic) = result {
@@ -271,10 +273,36 @@ impl Drop for Readers {
 #[test]
 fn scheduling_does_not_hold_the_drain_lock() {
     let queue = Submissions::default();
-    queue.submit(|_| {
+    queue.submit(|| {
         assert_eq!(queue.state.try_lock().unwrap().active, 1);
-        queue.submit(|_| assert_eq!(queue.state.try_lock().unwrap().active, 2));
+        queue.submit(|| assert_eq!(queue.state.try_lock().unwrap().active, 2));
     });
     queue.drain();
-    queue.submit(|_| panic!("scheduled after drain"));
+    queue.submit(|| panic!("scheduled after drain"));
+}
+
+#[cfg(test)]
+#[test]
+fn output_passes_the_consumed_reader_wake() {
+    let bells = Arc::new(Bells::new(2));
+    let target = Arc::clone(&bells);
+    let ask = scandal_next_core::work::Ask::new(move || target.ring_one());
+    let _parked: Vec<_> = bells
+        .0
+        .iter()
+        .map(|bell| {
+            bell.waiter()
+                .register_scoped(std::task::Waker::noop().clone())
+                .unwrap()
+        })
+        .collect();
+    let sleeping = || bells.0.iter().map(WaitQueue::waiter_count).sum::<usize>();
+    let queued = || 1;
+    ask.changed(queued);
+    assert_eq!(sleeping(), 1);
+    // The first worker takes output. Demand has not changed, so no second edge.
+    ask.changed(queued);
+    assert_eq!(sleeping(), 1);
+    bells.pass(ask.arm(queued));
+    assert_eq!(sleeping(), 0);
 }

@@ -14,10 +14,20 @@ type OpeningSlot = Mutex<Option<(Arc<Plan>, Args, Scope, Box<plan::Tables>)>>;
 pub(crate) struct WorkerState {
     last: Option<Role>,
     worker: Worker<Op, Seat, ScanTypes>,
-    left: Option<u64>,
+    left: Option<(u64, f64)>,
 }
 
 impl WorkerState {
+    pub fn handoff(&mut self, now: Option<u64>) {
+        if let Some((start, rows)) = &mut self.left {
+            if let Some(t) = now {
+                *start = t
+            } else {
+                *rows = 0.
+            }
+        }
+    }
+
     pub fn seat(&self) -> usize {
         self.worker.id()
     }
@@ -115,9 +125,7 @@ type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
 mod catalog;
 
-mod learn;
-use crate::ledger::Kind;
-use learn::{Learn, Purchase};
+use crate::ledger::{History, Kind, Ledger, Purchase};
 use rustc_hash::FxHashMap;
 use scandal_next_core::work::Input;
 mod file;
@@ -138,10 +146,14 @@ type SendWork<'a> = Push<'a, Op>;
 #[derive(Clone)]
 enum Want {
     Page(usize, usize, bool),
-    Proof(usize, usize),
-    Values(usize, Args),
+    Evidence(usize, Goal, Args),
 }
-type Fields = Vec<Want>;
+#[derive(Default)]
+struct Fields {
+    at: u64,
+    wants: Vec<Want>,
+    companions: Vec<(u64, Args)>,
+}
 
 fn halfway(mean: u64, ns: u64) -> u64 {
     if mean == 0 { ns } else { mean.midpoint(ns) }
@@ -175,12 +187,12 @@ pub(crate) struct Scheduler {
     /// What is wanted, how many reads the host says it can have under way, and those that are.
     io: Reads<Resume<Op>>,
     reads: usize,
-    learning: FxHashMap<(ConditionId, usize, Kind), Learn>,
+    learning: FxHashMap<(ConditionId, usize, Kind), Ledger>,
     spent: [AtomicU64; 2],
     grown: Vec<[AtomicU64; 2]>,
     movement: AtomicU64,
     host: AtomicU64,
-    output: SegQueue<(Batch, Vec<Backing>)>,
+    output: SegQueue<(Batch, Vec<Backing>, f64)>,
     sequence: AtomicU64,
     drain: AtomicUsize,
 }
@@ -259,6 +271,13 @@ impl Program {
         let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
         let records = Arc::new(Records::new(program.query.columns.len()));
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
+        for goal in [Goal::Host, Goal::Groups]
+            .into_iter()
+            .chain((0..program.query.columns.len()).flat_map(|i| [Goal::Field(i), Goal::Open(i)]))
+            .chain(tests.iter().map(|t| Goal::Test(t.id())))
+        {
+            program.rates.entry(goal).or_default();
+        }
         let mut learning = FxHashMap::default();
         for test in tests.iter() {
             for &col in &test.input.columns {
@@ -269,7 +288,7 @@ impl Program {
                     Kind::Dictionary,
                     Kind::Refinement,
                 ] {
-                    learning.insert((test.id(), col, kind), Learn::default());
+                    learning.insert((test.id(), col, kind), Ledger::default());
                 }
             }
         }
@@ -414,13 +433,13 @@ impl Scheduler {
         }
         if self.prefix {
             let from = first.unwrap_or(self.groups[row_file].2);
-            let book = self.program.rates.load();
+            let book = &self.program.rates;
             let survive = self
                 .program
                 .query
                 .conditions
                 .iter()
-                .map(|c| book.filter(Goal::Test(c.id())))
+                .map(|c| book[&Goal::Test(c.id())].get(c.generation()).filter())
                 .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
                 .map(|(_, cut, _)| 1. - cut)
                 .product::<f64>();
@@ -577,7 +596,14 @@ impl Scheduler {
         }
         left == n
     }
-    fn enqueue(&self, start: u64, rows: RowSet, array: ArrayRef, credit: Vec<Backing>) {
+    fn enqueue(
+        &self,
+        start: u64,
+        inputs: f64,
+        rows: RowSet,
+        array: ArrayRef,
+        credit: Vec<Backing>,
+    ) {
         let sequence = self.sequence.fetch_add(1, Relaxed);
         self.output.push((
             Batch {
@@ -587,6 +613,7 @@ impl Scheduler {
                 sequence,
             },
             credit,
+            inputs,
         ));
         // The producer can leave after this turn. A parked peer must be
         // able to take the batch and return its memory grant.
@@ -624,16 +651,17 @@ impl Scheduler {
         if self.scan.failure().is_some() {
             return Ok(Progress::Done);
         }
-        let polled = now();
-        if let Some(t) = left.take() {
-            self.host.store(
-                halfway(self.host.load(Relaxed), polled.saturating_sub(t)),
-                Relaxed,
-            );
+        if let Some((t, rows)) = left.take() {
+            let ns = now().saturating_sub(t);
+            self.host
+                .store(halfway(self.host.load(Relaxed), ns), Relaxed);
+            if self.speculative && self.top.is_none() && !self.prefix {
+                self.program.rates[&Goal::Host].returned(rows, ns);
+            }
         }
-        if let Some(out) = self.output.pop() {
-            *left = Some(polled);
-            return Ok(Progress::Output(out.0));
+        if let Some((out, _, inputs)) = self.output.pop() {
+            *left = Some((now(), inputs));
+            return Ok(Progress::Output(out));
         }
         if self.schedule(!self.scan.available(), *last) {
             *last = Some(Role::Frontier);
@@ -669,7 +697,10 @@ impl Scheduler {
                 if matches!(goal, Goal::Describe) {
                     self.describe(g, &expose, after)?;
                 } else if let Some(file) = self.active[g].load_full() {
-                    let mut fields = vec![];
+                    let mut fields = Fields {
+                        at: begin,
+                        ..Default::default()
+                    };
                     file.run(
                         self,
                         goal,
@@ -681,8 +712,12 @@ impl Scheduler {
                         seat,
                         now,
                     )?;
-                    if !fields.is_empty() {
+                    let companions = std::mem::take(&mut fields.companions);
+                    if !fields.wants.is_empty() {
                         self.offer(file.offer(self, fields, after))
+                    }
+                    if !companions.is_empty() {
+                        self.ride(companions)
                     }
                 }
                 // The reads include file descriptions, so their work
@@ -719,8 +754,8 @@ impl Scheduler {
         }
     }
     fn finish(&self) -> VortexResult<Progress> {
-        if let Some((out, _)) = self.output.pop() {
-            return Ok(Progress::Output(out));
+        if !self.output.is_empty() {
+            return Ok(Progress::Continue);
         }
         let Some(Output::Aggregate { keys, requests }) = self.program.query.aggregate() else {
             return Ok(Progress::Done);

@@ -56,29 +56,35 @@ impl File {
         if let Some(hits) = hits {
             state.0 = state.0.intersect(&hits);
         }
-        if !state.0.is_empty() && !state.1.is_empty() {
+        while !state.0.is_empty() && !state.1.is_empty() {
             let Some(best) = self.pick(d, i, &mut state, Some(fields)) else {
                 return Ok(());
             };
+            if state.1.is_empty() {
+                break;
+            }
             let id = state.1[best];
             if !state.2[id.0 as usize].entries {
                 self.dictionary(d, i, id, &mut state.0)?;
             }
-            let book = program.rates.load();
+            let book = &program.rates;
             if matches!(goal, Goal::Visible(_))
                 && self.cold.is_empty()
                 && !d.speculative
-                && state
-                    .1
-                    .iter()
-                    .all(|&id| book.filter(Goal::Test(id)).2 == Some(0.))
+                && state.1.iter().all(|&id| {
+                    book[&Goal::Test(id)]
+                        .get(program.query.conditions.get(id).generation())
+                        .filter()
+                        .2
+                        == Some(0.)
+                })
             {
                 // Every test has always left survivors. Offer the handoff
                 // together, but page counts still gate decoding.
                 for (col, c) in cols.iter().enumerate() {
                     for j in covering(c, &strip.rows) {
                         if state.0.overlaps_range(c.2[j].rows.clone()) {
-                            fields.push(Want::Page(col, j, false))
+                            fields.wants.push(Want::Page(col, j, false))
                         }
                     }
                 }
@@ -87,20 +93,25 @@ impl File {
             let test = program.query.conditions.get(id);
             // Ranking is itself the last exact key test. Buying the keys
             // twice also conceals the last round of reads from overlap.
-            if d.top.is_none() || !test.is_advice() || !state.1.is_empty() {
-                let needed = state
-                    .0
-                    .difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
-                drop(state);
-                return self.require(
-                    d,
-                    push,
-                    fields,
-                    (Goal::Test(id), i),
-                    &test.input.columns,
-                    &needed,
-                );
+            if d.top.is_some()
+                && test.is_advice()
+                && (state.1.is_empty()
+                    || id == program.query.conditions.iter().last().unwrap().id())
+            {
+                continue;
             }
+            let needed = state
+                .0
+                .difference(&self.proofs.load().as_ref().unwrap().1[id.0 as usize].1);
+            drop(state);
+            return self.require(
+                d,
+                push,
+                fields,
+                (Goal::Test(id), i),
+                &test.input.columns,
+                &needed,
+            );
         }
         if let Some(top) = &d.top {
             top.requesting.fetch_sub(1, AcqRel);
@@ -153,9 +164,12 @@ impl File {
             self.send(push, goal, i..i + 1)
         }
         for (col, j) in need {
-            cols[col].2[j].require((Some(goal), i), fields, &Want::Page(col, j, true), |u| {
-                self.resume(push, u, col)
-            });
+            cols[col].2[j].require(
+                (Some(goal), i),
+                &mut fields.wants,
+                &Want::Page(col, j, true),
+                |u| self.resume(push, u, col),
+            );
         }
         d.promoted();
         Ok(())
@@ -333,7 +347,7 @@ impl File {
                     if c.2[j].rows.end > strip.rows.end
                         && state.0.overlaps_range(c.2[j].rows.clone())
                     {
-                        fields.push(Want::Page(col, j, false));
+                        fields.wants.push(Want::Page(col, j, false));
                     }
                 }
             }
@@ -341,6 +355,15 @@ impl File {
         drop(state);
         drop(cancelled);
         drop(replaced);
+        for map in &self.cold {
+            if strip.rows.start < map.range.end
+                && map.range.start < strip.rows.end
+                && map.left.fetch_sub(1, AcqRel) == 1
+            {
+                let unused = std::mem::take(&mut *map.args.lock());
+                drop(unused);
+            }
+        }
         if let Some(id) = first {
             let (early, late) = ready
                 .into_iter()
@@ -399,9 +422,12 @@ impl File {
         used: bool,
     ) {
         if used {
-            self.cols[col].2[j].require((None, j), fields, &Want::Page(col, j, true), |u| {
-                self.resume(push, u, col)
-            })
+            self.cols[col].2[j].require(
+                (None, j),
+                &mut fields.wants,
+                &Want::Page(col, j, true),
+                |u| self.resume(push, u, col),
+            )
         } else {
             self.send(push, Goal::Emit(col), j..j + 1)
         }

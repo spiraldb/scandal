@@ -3,30 +3,31 @@
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
+use std::task::Wake;
 #[cfg(feature = "_test-harness")]
 use std::thread::{self, ThreadId};
-use std::task::Wake;
 use std::time::Instant;
 
+use crate::duckdb::{BindResultRef, Value};
 use parking_lot::Mutex;
-use scandal_next::values::Store;
 use scandal::io::ByteRead;
 use scandal::kernel::RowSet;
 use scandal::kernel::group_by::PartialMerger;
 use scandal_next::condition::Advice;
-use scandal_next::plan::{Cell, Directory, Plan, Span};
-use scandal_next::scan::{
-    Config, LinkEstimate, Memory, Progress, Query, Scan, Wanted, Worker,
-};
-use scandal_next::seam::Load;
 use scandal_next::files::{FileOps, Reader};
+use scandal_next::plan::{Cell, Directory, Plan, Span};
+use scandal_next::scan::{Config, LinkEstimate, Memory, Progress, Query, Scan, Wanted, Worker};
+use scandal_next::seam::Load;
+use scandal_next::values::Store;
 use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
-use vortex::array::memory::MemorySessionExt;
+use vortex::array::ExecutionCtx;
 use vortex::array::arrays::{PrimitiveArray, StructArray};
+use vortex::array::memory::MemorySessionExt;
+use vortex::array::scalar::Scalar;
 use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex::buffer::{Alignment, BufferAllocatorRef, ByteBuffer};
-use vortex::dtype::FieldNames;
+use vortex::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex::error::{VortexResult, vortex_bail, vortex_err};
 use vortex::session::VortexSession;
 
@@ -61,7 +62,7 @@ fn memory(context: cpp::duckdb_client_context) -> (usize, Arc<Memory>) {
     (bytes, Memory::shared(manager, bytes))
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
@@ -70,63 +71,133 @@ impl Bound {
     pub fn bind(
         open: &Arc<NextOpen>,
         cache: Option<&OnceLock<Arc<Store>>>,
+        result: &BindResultRef,
         input: BindInput<'_>,
         context: cpp::duckdb_client_context,
         allow_statistics: bool,
     ) -> VortexResult<Self> {
-        if input.paths.is_empty() {
-            vortex_bail!("expected at least one file")
-        }
         let session = input.session.clone();
         let current = super::files::Query::current(context);
 
         let files = Arc::new(Files {
             connection: current.map(|q| q.connection),
-            list: scandal_next::files::Files::new(input.paths.to_vec(), |p| object_name(p, input.args)),
+            list: scandal_next::files::Files::new(input.paths.to_vec(), |p| {
+                object_name(p, input.args)
+            }),
             footers: input.paths.iter().map(|_| OnceLock::new()).collect(),
             open: Arc::clone(open),
             session: session.clone(),
             args: input.args.to_vec(),
             remote: input.remote,
         });
+        if input.paths.is_empty() {
+            let dtype = DType::Struct(
+                StructFields::new(
+                    ["empty"].into_iter().collect(),
+                    vec![DType::Bool(Nullability::Nullable)],
+                ),
+                Nullability::NonNullable,
+            );
+            return Ok(Self {
+                plan: Arc::new(Plan::concat(dtype, vec![])?),
+                estimated_rows: 0,
+                files,
+                query: None,
+                store: None,
+                facts: vec![OnceLock::new()],
+            });
+        }
         let mut reader = Reader::default();
         let file = File {
-            files: Arc::clone(&files), start: Instant::now(),
+            files: Arc::clone(&files),
             context: ClientContextPtr(context),
             allocator: DuckDbAllocator::for_read(session.allocator()),
         };
-        file.fetch(Span { object: 0, offset: 0, len: 0 }, &mut reader)?;
-        let snapshot = files.snapshot(0)?;
-        let root = files.footer(&file.context, 0, snapshot.len())?;
         let (limit, bank) = memory(context);
-        let store = cache.zip(current).map(|(store, _)| Arc::clone(store.get_or_init(|| {
-            Store::with_workers(limit, vortex_utils::parallelism::get_available_parallelism().unwrap_or(1))
-        })));
-        let link = if files.remote { LinkEstimate::OBJECT_STORE } else { LinkEstimate::LOCAL_DISK };
-        let latch = Arc::new(Latch::default());
-        let wake = Arc::clone(&latch);
-        let load = Load::with_bank(&root, &session, &[], bank, move || {
-            wake.wake_by_ref()
+        let store = cache.zip(current).map(|(store, _)| {
+            Arc::clone(store.get_or_init(|| {
+                Store::with_workers(
+                    limit,
+                    vortex_utils::parallelism::get_available_parallelism().unwrap_or(1),
+                )
+            }))
         });
-        let source = &file;
-        let read = move |span| {
-            if source.interrupted() {
-                vortex_bail!("DuckDB query interrupted")
-            }
-            source.fetch(span, &mut reader)
+        let link = if files.remote {
+            LinkEstimate::OBJECT_STORE
+        } else {
+            LinkEstimate::LOCAL_DISK
         };
-        let wait = || latch.wait_interruptible(|| file.interrupted());
-        let first = load.with_store(store.clone(), link, now, Arc::clone(&files.list.pinned)).run(read, wait)?;
-        #[cfg(feature = "_test-harness")]
-        if files.list.io().0 == 0 && let Some(edit) = crate::native_io::AFTER_PLAN_HIT.take() {
-            edit(&input.paths[0]);
+        // SAFETY: the bind result and its values live until this call returns.
+        let union = unsafe { cpp::duckdb_vx_union_by_name(result.as_ptr()) };
+        let mut plans = Vec::new();
+        for i in 0..if union { input.paths.len() } else { 1 } {
+            let object = u32::try_from(i)?;
+            file.fetch(
+                Span {
+                    object,
+                    offset: 0,
+                    len: 0,
+                },
+                &mut reader,
+            )?;
+            let root = files.footer(&file.context, object, files.snapshot(i)?.len())?;
+            let latch = Arc::new(Latch::default());
+            let wake = Arc::clone(&latch);
+            let load = Load::with_bank(&root, &session, &[], Arc::clone(&bank), move || {
+                wake.wake_by_ref()
+            });
+            let read = |span| {
+                if file.interrupted() {
+                    vortex_bail!("DuckDB query interrupted")
+                }
+                file.fetch(span, &mut reader)
+            };
+            let wait = || latch.wait_interruptible(|| file.interrupted());
+            plans.push(Arc::unwrap_or_clone(
+                load.with_store(store.clone(), link, now, Arc::clone(&files.list.pinned))
+                    .run(read, wait)?,
+            ));
+            #[cfg(feature = "_test-harness")]
+            if files.list.io().0 == 0
+                && let Some(edit) = crate::native_io::AFTER_PLAN_HIT.take()
+            {
+                edit(&input.paths[i]);
+            }
+            files.check(i, &file.context)?;
         }
-        files.check(0, &file.context)?;
+        let first = &plans[0];
         let estimated_rows = first.rows().saturating_mul(input.paths.len() as u64);
         let directory = Arc::clone(&files);
-        let plan = Directory::discover(Arc::clone(&first), input.paths.len(), move |index| {
-            directory.footers[index].get().cloned()
-        })?;
+        // Each typed column is its name followed by one value per file.
+        // DuckDB owns the Values until bind returns.
+        let value = |i| unsafe {
+            let ptr = cpp::duckdb_vx_file_constant(result.as_ptr(), i);
+            (!ptr.is_null()).then(|| Value::borrow(ptr))
+        };
+        let mut columns = Vec::new();
+        let mut pos = 0;
+        while let Some(name) = value(pos) {
+            pos += 1;
+            let values = (pos..pos + input.paths.len())
+                .map(|i| {
+                    Scalar::try_from(value(i).ok_or_else(|| vortex_err!("short partition column"))?)
+                })
+                .collect::<VortexResult<Vec<_>>>()?;
+            columns.push((name.as_string().to_string(), values));
+            pos += input.paths.len();
+        }
+        let mut ctx = ExecutionCtx::new(session);
+        let plan = if union {
+            Directory::union(plans, columns, &mut ctx)?
+        } else {
+            Directory::with_columns(
+                Arc::clone(first),
+                input.paths.len(),
+                move |index| directory.footers[index].get().cloned(),
+                columns,
+                &mut ctx,
+            )?
+        };
         let query = current.filter(|_| allow_statistics);
         let columns = plan
             .dtype()
@@ -173,7 +244,9 @@ impl Bound {
         // DuckDB still checks advisory predicates, so an unsupported hint is safe to discard.
         // Its check may drop rows, so a limit must not end the scan before it.
         // Beside Top-N the hint is DuckDB's own bound on the same order.
-        let wanted = if let Some(top) = &bind.top_n && limit.is_none() {
+        let wanted = if let Some(top) = &bind.top_n
+            && limit.is_none()
+        {
             Wanted::TopN(top.clone())
         } else if let Some(expr) = advisory {
             Advice::new(expr).map_or(Wanted::All, |advice| {
@@ -227,7 +300,9 @@ impl Bound {
         let plan = Arc::clone(&self.plan);
         let mut config = Config {
             workers: input.max_threads(),
-            store: self.store.clone(), objects: scandal_next::scan::Sources::Pinned(Arc::clone(&self.files.list.pinned)), clock: now,
+            store: self.store.clone(),
+            objects: scandal_next::scan::Sources::Pinned(Arc::clone(&self.files.list.pinned)),
+            clock: now,
             ..Config::new(bind.session.clone())
         };
         // ArrayExporter drains a projection over as many DataChunks as it
@@ -264,13 +339,25 @@ struct Files {
 
 impl Files {
     fn snapshot(&self, index: usize) -> VortexResult<&Snapshot> {
-        self.list.version(index).ok_or_else(|| vortex_err!("no version after opening object {index}"))
+        self.list
+            .version(index)
+            .ok_or_else(|| vortex_err!("no version after opening object {index}"))
     }
 
-    fn footer(&self, context: &ClientContextPtr, index: u32, len: u64) -> VortexResult<Cell<Arc<Plan>>> {
+    fn footer(
+        &self,
+        context: &ClientContextPtr,
+        index: u32,
+        len: u64,
+    ) -> VortexResult<Cell<Arc<Plan>>> {
         let i = index as usize;
         let snapshot = self.snapshot(i)?;
-        self.list.publish(i, self.connection.map(|c| snapshot.revision(c)).unwrap_or_default());
+        self.list.publish(
+            i,
+            self.connection
+                .map(|c| snapshot.revision(c))
+                .unwrap_or_default(),
+        );
         let path = &self.list.locations[i];
         let input = BindInput {
             paths: std::slice::from_ref(path),
@@ -297,33 +384,35 @@ impl Files {
 pub(crate) struct File {
     files: Arc<Files>,
     allocator: BufferAllocatorRef,
-    start: Instant,
     context: ClientContextPtr,
 }
 
 impl File {
-    pub(super) fn now(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX)
-    }
-
     pub(super) fn interrupted(&self) -> bool {
         // SAFETY: only called within bind, execution or a DuckDB-owned task.
         unsafe { cpp::duckdb_vx_interrupted(self.context.0) }
     }
 
-    pub(super) fn fetch_read(&self, read: &scandal_next::scan::Read, reader: &mut Reader<FsFile>) -> VortexResult<ByteBuffer> {
+    pub(super) fn fetch_read(
+        &self,
+        read: &scandal_next::scan::Read,
+        reader: &mut Reader<FsFile>,
+    ) -> VortexResult<ByteBuffer> {
         let span = self.files.list.span(read)?;
         let result = self.fetch(span, reader)?;
         if span.len == 0 {
             let i = span.object as usize;
-            let cell = self.files.footer(&self.context, span.object, self.files.snapshot(i)?.len())?;
+            let cell =
+                self.files
+                    .footer(&self.context, span.object, self.files.snapshot(i)?.len())?;
             self.files.footers[i].get_or_init(|| cell);
         }
         Ok(result)
     }
 
     fn fetch(&self, span: Span, reader: &mut Reader<FsFile>) -> VortexResult<ByteBuffer> {
-        reader.read(&self.files.list, self, span, true)?
+        reader
+            .read(&self.files.list, self, span, true)?
             .ok_or_else(|| vortex_err!("DuckDB declined a blocking read"))
     }
 }
@@ -338,11 +427,16 @@ impl FileOps for FsFile {
     }
 
     fn read(&mut self, context: &File, span: Span, wait: bool) -> VortexResult<Option<ByteBuffer>> {
-        if !wait { return Ok(None); }
+        if !wait {
+            return Ok(None);
+        }
         let request = ByteRead::Range {
-            byte_offset: span.offset, len_bytes: span.len, alignment: Alignment::new(64),
+            byte_offset: span.offset,
+            len_bytes: span.len,
+            alignment: Alignment::new(64),
         };
-        self.range(&context.files.session, &context.allocator, request).map(|r| Some(r.bytes.unwrap_host()))
+        self.range(&context.files.session, &context.allocator, request)
+            .map(|r| Some(r.bytes.unwrap_host()))
     }
 
     fn version(&self, path: &String) -> VortexResult<Snapshot> {
@@ -354,7 +448,7 @@ pub(super) struct Metadata {
     files: Arc<Files>,
     context: ClientContextPtr,
     columns: Vec<ColumnAggregate>,
-    values: Mutex<Option<Vec<vortex::scalar::Scalar>>>,
+    values: Mutex<Option<Vec<Scalar>>>,
 }
 
 impl Metadata {
@@ -376,7 +470,6 @@ pub(super) enum Output {
 pub(super) struct Host {
     pub output: Output,
     pub reading: Readers,
-    local: bool,
     validated: OnceLock<VortexResult<()>>,
 }
 
@@ -406,7 +499,6 @@ impl Host {
         let file = File {
             allocator: DuckDbAllocator::for_read(files.session.allocator()),
             files,
-            start: Instant::now(),
             context: ClientContextPtr(context),
         };
         // Workers read local files themselves, so there are no more reads than workers. Those that
@@ -415,16 +507,10 @@ impl Host {
         let mut pool = None;
         if remote {
             config.link = LinkEstimate::OBJECT_STORE;
-        }
-        // Reproduce the local trial without changing the device estimate or the production path.
-        let trial = cfg!(feature = "_test-harness")
-            && !remote
-            && std::env::var_os("SCANDAL_TEST_LOCAL_ASYNC").is_some();
-        if remote || trial {
             // SAFETY: DuckDB destroys the global state that holds this host before it releases the context.
             if let Some((tasks, threads)) = unsafe { AsyncPool::new(context) } {
                 pool = Some(tasks);
-                config.reads = threads + if trial { config.workers } else { 0 };
+                config.reads = threads;
             }
         }
         let bells = Arc::new(Bells::new(config.workers.max(1)));
@@ -443,7 +529,6 @@ impl Host {
             config.reader = Arc::new(move || more.ring_one());
         }
         Ok(Self {
-            local: !remote,
             reading: Readers::new(Reading::new(open(config)?, file, bells, pool)),
             output,
             validated: OnceLock::new(),
@@ -488,28 +573,36 @@ impl Host {
                         scan.cancel(vortex_err!("DuckDB query interrupted"));
                     }
                     let epoch = bell.epoch();
-                    let progress = local.worker.step(|| file.now());
+                    let progress = local.worker.step(now);
                     self.reading.keep_reading();
                     match progress {
                         Err(error) => return Polled::Ready(Some(Err(error))),
                         Ok(Progress::Done) => break 'drive None,
-                        Ok(Progress::Output(batch)) => break 'drive Some(batch),
+                        Ok(Progress::Output(batch)) => {
+                            // The seat woken for a read can leave with output instead.
+                            if !self.reading.has_tasks() {
+                                bells.pass(scan.more_reads());
+                            }
+                            local.worker.handoff(Some(now()));
+                            break 'drive Some(batch);
+                        }
                         Ok(Progress::Idle) => {
-                            let leaves = !self.local && self.reading.has_tasks()
-                                && matches!(waiting, Waiting::Park(_));
-                            if leaves || !self.reading.read_one(&mut reader) {
+                            if self.reading.has_tasks() || !self.reading.read_one(&mut reader) {
                                 break epoch;
                             }
                         }
                         Ok(Progress::Continue) => {
-                            if self.local || !self.reading.has_tasks() {
+                            if !self.reading.has_tasks() && scan.more_reads() > 0 {
                                 self.reading.read_one(&mut reader);
                             }
                         }
                     }
                 }
             };
-            match local.wait.wait(bell.waiter_at(epoch), waiting, || file.interrupted()) {
+            match local
+                .wait
+                .wait(bell.waiter_at(epoch), waiting, || file.interrupted())
+            {
                 Ok(true) => return Polled::Blocked(IoWait::Parked),
                 Ok(false) => {}
                 Err(error) => {
@@ -520,7 +613,8 @@ impl Host {
         };
         let Some(batch) = batch else {
             let result = self.validated.get_or_init(|| {
-                file.files.validate(&file.context)
+                file.files
+                    .validate(&file.context)
                     .inspect_err(|e| scan.cancel(e.clone()))
             });
             return Polled::Ready(result.as_ref().err().cloned().map(Err));
@@ -546,23 +640,19 @@ impl Host {
         if matches!(self.output, Output::Rows(Some(_))) {
             let ids = batch.positions();
             let mut ctx = session.create_execution_ctx();
-            let array =
-                batch
-                    .array
-                    .execute::<StructArray>(&mut ctx)
-                    .and_then(|array| {
-                        let len = array.len();
-                        let parts = array.into_data_parts();
-                        let names: FieldNames =
-                            std::iter::once("file_row_number".into())
-                                .chain(parts.struct_fields.names().iter().cloned())
-                                .collect();
-                        let mut fields =
-                            vec![PrimitiveArray::from_iter(ids).into_array()];
-                        fields.extend(parts.fields);
-                        Ok(StructArray::try_new(names, fields, len, parts.validity)?
-                            .into_array())
-                    });
+            let array = batch
+                .array
+                .execute::<StructArray>(&mut ctx)
+                .and_then(|array| {
+                    let len = array.len();
+                    let parts = array.into_data_parts();
+                    let names: FieldNames = std::iter::once("file_row_number".into())
+                        .chain(parts.struct_fields.names().iter().cloned())
+                        .collect();
+                    let mut fields = vec![PrimitiveArray::from_iter(ids).into_array()];
+                    fields.extend(parts.fields);
+                    Ok(StructArray::try_new(names, fields, len, parts.validity)?.into_array())
+                });
             return Polled::Ready(Some(array));
         }
         Polled::Ready(Some(Ok(batch.array)))
@@ -585,7 +675,9 @@ mod tests {
 
     #[test]
     fn argument_boundaries_distinguish_table_objects() {
-        assert_ne!(object_name("a.db", &["a".into(), "bc".into()]),
-                   object_name("a.db", &["ab".into(), "c".into()]));
+        assert_ne!(
+            object_name("a.db", &["a".into(), "bc".into()]),
+            object_name("a.db", &["ab".into(), "c".into()])
+        );
     }
 }

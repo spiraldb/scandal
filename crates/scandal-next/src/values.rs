@@ -38,7 +38,7 @@ pub struct Recipe {
 pub(crate) type Key = (Arc<Object>, Recipe);
 
 struct Entry {
-    value: Value,
+    value: Option<Value>,
     bytes: usize,
     density: f64,
     hits: u64,
@@ -99,25 +99,50 @@ impl Store {
         let mut state = lock(self.shard(key));
         let State { values, rank } = &mut *state;
         let entry = values.get_mut(key)?;
+        let value = entry.value.clone()?;
         rank.remove(&(entry.priority.to_bits(), key.clone()));
         entry.hits = entry.hits.saturating_add(1);
         entry.priority =
             f64::from_bits(self.floor.load(Relaxed)) + entry.density * entry.hits as f64;
         rank.insert((entry.priority.to_bits(), key.clone()));
-        Some(entry.value.clone())
+        Some(value)
     }
 
-    pub(crate) fn insert(&self, key: Key, value: Value, weight: usize, cost: f64) {
-        let bytes = weight
-            .saturating_add(size_of::<(Key, Entry)>())
-            .saturating_add(key.0.name.len() + key.0.revision.len());
+    pub(crate) fn insert(
+        &self,
+        key: Key,
+        value: Value,
+        weight: usize,
+        cost: f64,
+        shared_wait: Option<u64>,
+    ) {
+        let overhead = size_of::<(Key, Entry)>() + key.0.name.len() + key.0.revision.len();
+        let bytes = weight.saturating_add(overhead);
         let density = cost.max(1.) / bytes as f64;
+        // A miss can be checked several times while resolving inputs. Only
+        // a second completed make establishes reuse of the physical value.
+        let again = {
+            let mut state = lock(self.shard(&key));
+            match state.values.get(&key) {
+                Some(entry) if entry.value.is_some() => return,
+                Some(entry) => {
+                    let priority = entry.priority;
+                    self.used.fetch_sub(entry.bytes, Relaxed);
+                    state.rank.remove(&(priority.to_bits(), key.clone()));
+                    state.values.remove(&key);
+                    true
+                }
+                None => false,
+            }
+        };
+        // An independent read is worth saving immediately. For a byproduct,
+        // keep a compact representation or one that fits the bytes
+        // we would read to avoid another trip. Only remember the key
+        // for a more expensive expansion until we see reuse.
+        let keep = again || shared_wait.is_none_or(|wait| weight as u64 <= key.1.len.max(wait));
+        let value = keep.then_some(value);
+        let bytes = if keep { bytes } else { overhead };
         let priority = f64::from_bits(self.floor.load(Relaxed)) + density;
-        if bytes > self.capacity.saturating_sub(self.used.load(Relaxed))
-            && lock(self.shard(&key)).values.contains_key(&key)
-        {
-            return;
-        }
         // No shard owns a quota. Under pressure compare only the heads of
         // the sorted queues, holding at most one lock. A concurrent hit
         // can promote the victim, so recheck its score under that lock.
@@ -263,7 +288,7 @@ mod models {
                     Recipe::file::<(), u32>(1, 0),
                 )
             };
-            store.insert(key(0), Arc::new(0), 1, 1.);
+            store.insert(key(0), Arc::new(0), 1, 1., None);
             let held = store.get(&key(0)).unwrap();
             let retired = Arc::downgrade(&held);
             let other = store.clone();
@@ -275,7 +300,7 @@ mod models {
                 drop(held);
             });
             // More expensive than the first value even if the read won.
-            store.insert(key(1), Arc::new(1), 1, 4.);
+            store.insert(key(1), Arc::new(1), 1, 4., None);
             read.join().unwrap();
             assert!(retired.upgrade().is_none());
             assert!(store.get(&key(0)).is_none());
@@ -289,6 +314,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_expansion_returns_its_buffer_until_another_consumer_makes_it() {
+        let store = Store::new(1 << 20);
+        let key = |i| {
+            (
+                Arc::new(Object {
+                    name: vec![i],
+                    revision: vec![],
+                }),
+                Recipe::file::<(), usize>(64, 0),
+            )
+        };
+        let large = Arc::new(42usize);
+        let released = Arc::downgrade(&large);
+        // The bytes of the next range are already in hand. Only the
+        // avoidable wait (128), not wait plus range (192), can pay for it.
+        store.insert(key(0), large, 160, 100., Some(128));
+        assert!(released.upgrade().is_none());
+        // Rechecking a miss while resolving prerequisites cannot promote it.
+        assert!(store.get(&key(0)).is_none());
+        assert!(store.get(&key(0)).is_none());
+        store.insert(key(0), Arc::new(42usize), 160, 100., Some(128));
+        assert!(store.get(&key(0)).is_some());
+    }
+
+    #[test]
+    fn one_read_saves_compact_byproducts_and_direct_inputs_immediately() {
+        let store = Store::new(1 << 20);
+        for (i, weight, wait) in [(0, 4096, None), (1, 128, Some(128)), (2, 64, Some(0))] {
+            let key = (
+                Arc::new(Object {
+                    name: vec![i],
+                    revision: vec![],
+                }),
+                Recipe::file::<(), usize>(64, 0),
+            );
+            store.insert(key.clone(), Arc::new(42usize), weight, 100., wait);
+            assert!(store.get(&key).is_some());
+        }
+    }
+
+    #[test]
     fn unrelated_hits_can_complete_while_one_shard_is_locked() {
         let workers = 16;
         let store = Store::with_workers(usize::MAX, workers);
@@ -299,7 +365,7 @@ mod tests {
                     revision: vec![1],
                 };
                 let key = (Arc::new(file), Recipe::file::<(), usize>(1, 0));
-                store.insert(key.clone(), Arc::new(i), 1, 1.);
+                store.insert(key.clone(), Arc::new(i), 1, 1., None);
                 key
             })
             .collect();
@@ -359,19 +425,19 @@ mod tests {
         let other = (1..)
             .find(|&n| shard(&key(n), 16) != shard(&key(0), 16))
             .unwrap();
-        store.insert(key(0), Arc::new(0), size, 1.);
-        store.insert(key(other), Arc::new(1), size, 2.);
+        store.insert(key(0), Arc::new(0), size, 1., None);
+        store.insert(key(other), Arc::new(1), size, 2., None);
         assert!(store.get(&key(0)).is_some());
         assert!(store.get(&key(other)).is_some());
-        store.insert(key(other), Arc::new(1), size, 100.);
+        store.insert(key(other), Arc::new(1), size, 100., None);
         assert_eq!(store.used.load(Relaxed), 4 * size);
-        store.insert(key(other + 2), Arc::new(3), 5 * size, 1000.);
+        store.insert(key(other + 2), Arc::new(3), 5 * size, 1000., None);
         assert!(store.get(&key(0)).is_some());
-        store.insert(key(other + 1), Arc::new(2), size, 5.);
+        store.insert(key(other + 1), Arc::new(2), size, 5., None);
         assert!(store.get(&key(0)).is_none());
         assert!(store.get(&key(other)).is_some());
         let tiny = Store::with_workers(1, 16);
-        tiny.insert(key(0), Arc::new(3), size, 1.);
+        tiny.insert(key(0), Arc::new(3), size, 1., None);
         assert!(tiny.get(&key(0)).is_some());
     }
 
@@ -388,7 +454,7 @@ mod tests {
                 Recipe::file::<(), usize>(1, part),
             )
         };
-        let put = |part, cost| store.insert(key(part), Arc::new(part), size, cost);
+        let put = |part, cost| store.insert(key(part), Arc::new(part), size, cost, None);
         put(0, 2.);
         put(1, 3.);
         assert!(store.get(&key(0)).is_some());
@@ -396,7 +462,7 @@ mod tests {
         assert!(store.get(&key(1)).is_none());
         // A large, cheap candidate would have to displace both entries.
         let floor = store.floor.load(Relaxed);
-        store.insert(key(3), Arc::new(3usize), 3 * size, 1.);
+        store.insert(key(3), Arc::new(3usize), 3 * size, 1., None);
         assert_eq!(floor, store.floor.load(Relaxed));
         assert!(store.get(&key(3)).is_none());
         assert!(store.get(&key(0)).is_some());

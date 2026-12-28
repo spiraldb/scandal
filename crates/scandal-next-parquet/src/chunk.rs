@@ -68,14 +68,7 @@ pub(crate) struct Pages {
 impl Chunk {
     // The descriptor for this chunk is fixed by the same pinned footer.
     pub(crate) fn ordinal(&self) -> usize {
-        self.group
-            * self
-                .footer
-                .metadata
-                .file_metadata()
-                .schema_descr()
-                .num_columns()
-            + self.leaf
+        self.footer.ordinal(self.group, self.leaf)
     }
 
     pub fn try_new(
@@ -103,8 +96,8 @@ impl Chunk {
         dtype: DType,
         target: Option<&DType>,
     ) -> VortexResult<Self> {
-        let group_meta = footer.metadata.row_group(group);
-        let meta = group_meta.column(leaf);
+        let group_meta = footer.group(group, leaf)?;
+        let meta = group_meta.column(footer.projected(leaf));
         let column = meta.column_descr_ptr();
         vortex_ensure!(
             ParquetPageDecoder::supports_flat_column(&column, &dtype),
@@ -131,7 +124,9 @@ impl Chunk {
     }
 
     pub fn meta(&self) -> &ColumnChunkMetaData {
-        self.footer.metadata.row_group(self.group).column(self.leaf)
+        self.footer
+            .column(self.group, self.leaf)
+            .vortex_expect("validated chunk")
     }
 
     pub fn holding(&self, plan: Plan) -> VortexResult<Plan> {
@@ -271,14 +266,16 @@ impl Chunk {
             pages.push(Arc::new(plan));
         }
         vortex_ensure!(rows == self.rows, "wrong Parquet chunk length");
-        Plan::concat(
-            if coded {
-                keys.dtype()
-            } else {
-                self.output.clone()
-            },
-            pages,
-        )
+        let dtype = if coded {
+            keys.dtype()
+        } else {
+            self.output.clone()
+        };
+        let plan = Plan::concat(dtype, pages)?;
+        match dict {
+            Some(d) => plan.holding_column(&d.values),
+            None => Ok(plan),
+        }
     }
 
     pub fn page(

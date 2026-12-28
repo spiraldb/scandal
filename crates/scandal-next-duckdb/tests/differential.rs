@@ -697,7 +697,8 @@ fn matches_duckdb() {
             skipped += usize::from(stats.bytes_read == 0);
             assert!(
                 got.twice <= stats.bytes_bridged,
-                "unexpected reread {context}"
+                "unexpected reread {}, {stats:?} {context}",
+                got.twice
             );
             twice += got.twice;
             read += stats.bytes_read;

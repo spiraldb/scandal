@@ -67,7 +67,7 @@ impl File {
         }
         // Without samples share the seats among waiting units. Afterwards
         // each handoff must also shorten the uncovered critical path.
-        let (rate, saved, _) = d.program.rates.load().filter(Goal::Groups);
+        let (rate, saved, _) = d.program.rates[&Goal::Groups].get(0).filter();
         let Some(ns) = rate else { return slots };
         let work = n as f64 * ns;
         let ready = waiting as f64 * d.cover().0 as f64 / d.workers as f64;
@@ -93,7 +93,7 @@ impl File {
         // can share the same backing. Explicit positions
         // can retain pages extending beyond the decision interval.
         let discarded = (extent.end - extent.start).saturating_sub(live.len());
-        let detach = live.len() < discarded || program.query.rows.is_some();
+        let detach = self.ranked || live.len() < discarded || program.query.rows.is_some();
         let (input, out) = program.query.projection.as_ref().unwrap();
         let rows = if let Some(spans) = self.strip(index).spans.get() {
             live.intersect(&RowSet::from_range(spans[i].clone()))
@@ -146,7 +146,13 @@ impl File {
                 };
                 d.records.group(array.len(), elapsed);
                 saved = rows.len().saturating_sub(array.len() as u64);
-                d.enqueue(self.base + span.start, RowSet::empty(), array, credit);
+                d.enqueue(
+                    self.base + span.start,
+                    rows.len() as f64,
+                    RowSet::empty(),
+                    array,
+                    credit,
+                );
             }
             Output::Project(expr) => {
                 let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
@@ -200,6 +206,7 @@ impl File {
                 };
                 d.enqueue(
                     self.base + span.start,
+                    rows.len() as f64,
                     rows.shifted_forward(self.base)?,
                     array,
                     credit,
@@ -219,15 +226,14 @@ impl File {
                         return Ok(false);
                     };
                     for start in (0..array.len()).step_by(program.batch as usize) {
+                        let end = array
+                            .len()
+                            .min(start.saturating_add(program.batch as usize));
                         d.enqueue(
                             self.base + span.start,
+                            rows.len() as f64 * (end - start) as f64 / array.len() as f64,
                             RowSet::empty(),
-                            array.slice(
-                                start
-                                    ..array
-                                        .len()
-                                        .min(start.saturating_add(program.batch as usize)),
-                            )?,
+                            array.slice(start..end)?,
                             credit.clone(),
                         );
                     }
@@ -238,7 +244,7 @@ impl File {
             }
         }
         seat.2.push((
-            Goal::Groups,
+            (Goal::Groups, 0),
             rows.len(),
             saved,
             rows.len(),

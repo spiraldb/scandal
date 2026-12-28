@@ -16,6 +16,7 @@ use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_functions::expr::dynamic;
 thread_local!(pub(super) static PIECES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+thread_local!(pub(super) static FULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 mod proof;
 mod pull;
 mod topn;
@@ -419,7 +420,7 @@ fn check_cases(expand: bool) {
                 }
                 step => step.unwrap(),
             };
-            pending.extend(reads(&scan));
+            pending.extend(reads(&scan).into_iter().map(|r| (r.speculative(), r)));
             assert!(pending.len() <= slots);
             let idle = matches!(step, Progress::Idle);
             match step {
@@ -437,13 +438,19 @@ fn check_cases(expand: bool) {
             }
             if idle || (!pending.is_empty() && pick(2) == 0) {
                 assert!(!pending.is_empty(), "no work at seed {seed}");
-                let read = pending.swap_remove(pick(pending.len() as u64) as usize);
+                let (_, read) = pending.swap_remove(pick(pending.len() as u64) as usize);
                 let len = read.span().len as usize;
                 read.complete(turn, Ok(vec![0; len].into()));
             }
             assert!(turn < 9999, "seed {seed}");
         }
-        assert!(pending.is_empty());
+        // Only speculative reads can outlive the last decision (seed 13).
+        for (speculative, read) in pending {
+            assert!(speculative, "required read left at seed {seed}");
+            let len = read.span().len as usize;
+            read.complete(10000, Ok(vec![0; len].into()));
+            assert!(matches!(pollers[0].step(|| 10001), Ok(Progress::Done)));
+        }
         assert!(
             case.fails.is_none() || case.rows.len() as u64 >= limit,
             "no failure at seed {seed}"
@@ -1643,5 +1650,88 @@ fn a_moving_bound_does_not_repeat_the_set_proof() -> VortexResult<()> {
     assert_eq!(ZONES.get() - before, 3);
     assert!(first.1[1].2.is_empty());
     assert_eq!(last.1[1].2.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn tightening_replaces_the_old_selectivity() -> VortexResult<()> {
+    let plan = table(vec![ints(0..100, &[100], 0)]);
+    let bound = Arc::new(AtomicI64::new(101));
+    let read = bound.clone();
+    let hint = dynamic(
+        CompareOperator::Lt,
+        move || Some(read.load(Relaxed).into()),
+        DType::Primitive(PType::I64, NonNullable),
+        true,
+        vortex_expr::col("a"),
+    );
+    let query = Query {
+        rows: None,
+        ordered: false,
+        filter: None,
+        wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    let program = Program::new(plan, query, scandal::session::new_scan_session())?;
+    let test = program.query.conditions.get(ConditionId(0));
+    let before = test.generation();
+    let goal = Goal::Test(test.id());
+    program.publish_samples(&mut vec![((goal, before), 100, 0, 100, 100, 1)]);
+    bound.store(1, Relaxed);
+    assert!(test.generation() > before);
+    program.publish_samples(&mut vec![((goal, test.generation()), 100, 99, 100, 100, 1)]);
+    // A previous worker can finish after the new generation.
+    program.publish_samples(&mut vec![((goal, before), 100, 0, 100, 100, 1)]);
+    assert!(program.rates[&goal].get(test.generation()).rejection().0 > 0.95);
+    Ok(())
+}
+
+#[test]
+fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
+    let plan = table(vec![ints(0..100, &[100], 0)]);
+    let bound = Arc::new(AtomicI64::new(102));
+    let read = bound.clone();
+    let hint = dynamic(
+        CompareOperator::Lt,
+        move || Some(read.load(Relaxed).into()),
+        DType::Primitive(PType::I64, NonNullable),
+        true,
+        vortex_expr::col("a"),
+    );
+    let query = Query {
+        rows: None,
+        ordered: false,
+        filter: None,
+        wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    let session = scandal::session::new_scan_session();
+    let scan = Program::new(plan, query, session.clone())?.drive(Config::new(session), false)?;
+    let mut driver = scan.driver().unwrap();
+    while !matches!(scan.step(&mut driver, &|| 1)?, Progress::Idle) {}
+    let root = scan.root.load_full().unwrap();
+    let d = root.as_ref().as_ref().unwrap();
+    let file = d.active[0].load_full().unwrap();
+    let id = ConditionId(0);
+    let c = d.program.query.conditions.get(id);
+    let mut state = (
+        RowSet::from_range(0..100),
+        vec![id],
+        vec![Seen {
+            generation: c.generation(),
+            entries: false,
+        }],
+        None,
+    );
+    bound.store(101, Relaxed);
+    let version = c.generation();
+    assert_ne!(version, state.2[0].generation);
+    let goal = Goal::Test(id);
+    d.program
+        .publish_samples(&mut vec![((goal, version), 100, 0, 100, 100, 100)]);
+    file.pick(d, 0, &mut state, None);
+    assert!(state.1.is_empty());
+    assert_eq!(d.program.rates[&goal].get(version).opportunities, 2);
+    assert_eq!(state.2[0].generation, version);
     Ok(())
 }

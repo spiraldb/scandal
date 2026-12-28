@@ -30,6 +30,7 @@ struct Gate {
     most: AtomicUsize,
     asked: AtomicUsize,
     heads: AtomicUsize,
+    lists: AtomicUsize,
     fails: AtomicBool,
 }
 
@@ -94,6 +95,7 @@ impl ObjectStore for Gate {
         self.inner.delete_stream(at)
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.lists.fetch_add(1, SeqCst);
         self.inner.list(prefix)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -149,6 +151,7 @@ async fn gated_projection(
         most: AtomicUsize::new(0),
         asked: AtomicUsize::new(0),
         heads: AtomicUsize::new(0),
+        lists: AtomicUsize::new(0),
         fails: AtomicBool::new(false),
     });
     gate.put(&"t.parquet".into(), bytes.into()).await.unwrap();
@@ -420,4 +423,51 @@ async fn a_late_partition_replaces_aborted_reads() {
     gate.free();
     let mut late = plan.execute(1, ctx.task_ctx()).unwrap();
     assert_eq!(drain(&mut late).await.unwrap(), ROWS);
+}
+
+#[tokio::test]
+async fn sources_prefix_uses_one_listing_and_one_footer() {
+    let (gate, ctx, _) = gated(1, 1).await;
+    gate.free();
+    let batch =
+        RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(vec![4])) as ArrayRef)])
+            .unwrap();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    let bytes = writer.into_inner().unwrap();
+    for i in 0..10_000 {
+        gate.put(&format!("many/{i:04}.parquet").into(), bytes.clone().into())
+            .await
+            .unwrap();
+    }
+    let counts = || {
+        (
+            gate.lists.swap(0, SeqCst),
+            gate.heads.swap(0, SeqCst),
+            gate.asked.swap(0, SeqCst),
+        )
+    };
+    counts();
+    let table =
+        NextTable::open_partitioned(&ctx.state(), ["gate://disk/many/"], &[], Some("filename"))
+            .await
+            .unwrap();
+    assert_eq!(table.files().len(), 10_000);
+    assert_eq!(counts(), (1, 0, 1));
+    ctx.register_parquet("native", "gate://disk/many/", Default::default())
+        .await
+        .unwrap();
+    let native = counts();
+    eprintln!("10k native LIST HEAD GET {native:?}");
+    let union = NextTable::open_in(&ctx.state(), ["gate://disk/many/"])
+        .await
+        .unwrap();
+    let requests = counts();
+    eprintln!("10k union LIST HEAD GET {requests:?}");
+    assert!(native.0 + native.1 + native.2 >= requests.0 + requests.1 + requests.2);
+    assert_eq!(union.files().len(), 10_000);
+    let subset = NextTable::open_in(&ctx.state(), ["gate://disk/many/000?.parquet"])
+        .await
+        .unwrap();
+    assert_eq!(subset.files().len(), 10);
 }

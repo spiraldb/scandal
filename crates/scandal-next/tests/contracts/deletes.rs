@@ -21,7 +21,7 @@ use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
 use scandal_next::fields::Path;
 use scandal_next::plan::Evidence;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Plan, Shape, Span, Step};
-use scandal_next::scan::{Query, Wanted};
+use scandal_next::scan::{LinkEstimate, Query, Wanted};
 use scandal_next::seam::Object;
 
 /// The rows of a group, and of the file: two groups of one column `a`, which holds its address.
@@ -512,7 +512,10 @@ fn zones_or_an_infallible_filter_can_discard_the_blob() {
         &mut ExecutionCtx::new(scandal::session::new_scan_session()),
     )
     .unwrap();
-    for zoned in [false, true] {
+    // A small blob can ride a data read. A blob larger than the
+    // bandwidth-delay product should wait for the first filter.
+    let large = 2 * LinkEstimate::LOCAL_DISK.round_trip_bytes();
+    for (zoned, len, reads) in [(true, 4096, 0), (false, 4096, 1), (false, large, 0)] {
         let plan = Arc::try_unwrap(file()).ok().unwrap();
         let plan = if zoned {
             let cell = Cell::ready(table.clone());
@@ -520,11 +523,17 @@ fn zones_or_an_infallible_filter_can_discard_the_blob() {
         } else {
             plan
         };
-        let plan = Plan::deleting(Arc::new(plan), blob(0..4096)).unwrap();
+        let plan = Plan::deleting(Arc::new(plan), blob(0..len)).unwrap();
         // Both adjacent data ranges join in one read unless the zone excludes them.
         assert_eq!(
-            scan(plan, &[], Some(at_least(8)), false).unwrap(),
-            (vec![], [if zoned { 0 } else { 1 }, 0])
+            scan(
+                plan,
+                &vec![0; usize::try_from(len).unwrap()],
+                Some(at_least(8)),
+                false
+            )
+            .unwrap(),
+            (vec![], [if zoned { 0 } else { 1 }, reads])
         );
     }
 }

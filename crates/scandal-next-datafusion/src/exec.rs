@@ -1,5 +1,6 @@
 //! The leaf of a physical plan.
 
+pub(crate) mod probe;
 mod reduce;
 pub(crate) mod topk;
 
@@ -16,7 +17,6 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, split_conjunction,
 };
-use datafusion::physical_plan::coop::cooperative;
 use datafusion::physical_plan::execution_plan::{
     Boundedness, EmissionType, ReplaceChildrenOptions, SchedulingType, apply_expression_roots,
 };
@@ -288,7 +288,7 @@ impl AggregateSource for NextExec {
         &self.table.0.session
     }
     fn can_sum_decimal(&self, _: bool) -> bool {
-        AggregateEmit::can_merge_decimal(self.exact_rows())
+        AggregateEmit::can_merge_decimal(Some(self.table.0.plan.row_bound()))
     }
     fn dynamic_filters(&self) -> &[Arc<dyn PhysicalExpr>] {
         &self.dynamic
@@ -704,7 +704,7 @@ impl ExecutionPlan for NextExec {
         {
             let emit = self.bind_output()?;
             let mut merge = PartialMerger::new(emit.aggregates(), |req| {
-                AggregateEmit::accepts_parallel(req, self.exact_rows())
+                AggregateEmit::accepts_parallel(req, Some(self.table.0.plan.row_bound()))
             })
             .map_err(to_df)?;
             let agg = agg.clone();
@@ -726,10 +726,10 @@ impl ExecutionPlan for NextExec {
                 metrics.record_output(1);
                 Ok(row)
             });
-            return Ok(Box::pin(cooperative(RecordBatchStreamAdapter::new(
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
                 Arc::clone(&self.schema),
                 Box::pin(stream),
-            ))));
+            )));
         }
         let state = (
             bytes,
@@ -793,10 +793,10 @@ impl ExecutionPlan for NextExec {
                 )))
             },
         );
-        Ok(Box::pin(cooperative(RecordBatchStreamAdapter::new(
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
             Box::pin(stream),
-        ))))
+        )))
     }
 }
 

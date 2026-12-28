@@ -239,13 +239,11 @@ impl DuckDbFileSystem {
             .find(|(object, _)| *object == id)
             .map(|(_, f)| Arc::clone(f));
         if let Some(file) = local {
-            return Ok(Some(SnapshotReader::Pinned(
-                Arc::new(HandleReader {
-                    file,
-                    allocator: self.local_allocator.clone(),
-                    identity: identity.clone(),
-                }),
-            )));
+            return Ok(Some(SnapshotReader::Pinned(Arc::new(HandleReader {
+                file,
+                allocator: self.local_allocator.clone(),
+                identity: identity.clone(),
+            }))));
         }
         if let Some(file) = self.take_idle_exclusive(id) {
             if let Some(revision) = file.revision()? {
@@ -349,7 +347,12 @@ impl ObjectReader for DuckDbFileSystem {
         identity: &ObjectIdentity,
         read: ByteRead,
     ) -> VortexResult<PhysicalReadResult> {
-        self.read_checked(object_id, identity, read, self.expected.as_ref().map(|(id, v, n)| (id, v, *n)))
+        self.read_checked(
+            object_id,
+            identity,
+            read,
+            self.expected.as_ref().map(|(id, v, n)| (id, v, *n)),
+        )
     }
 }
 
@@ -380,7 +383,10 @@ impl DuckDbFileSystem {
             && identity == expected_identity
             && (opened.revision()?.as_ref() != Some(revision) || opened.size()? != size)
         {
-            vortex_bail!("object changed since DuckDB bound its statistics: {}", identity.location);
+            vortex_bail!(
+                "object changed since DuckDB bound its statistics: {}",
+                identity.location
+            );
         }
         if let Some(footers) = self.footers.get() {
             let version = if is_remote_path(&identity.location) {
@@ -450,7 +456,9 @@ impl Snapshot {
         let snapshot = Self::observe(&file, path)?;
         #[cfg(unix)]
         if let FooterVersion::Local(meta) = &snapshot.0 {
-            let id = file.local_stats()?.ok_or_else(|| vortex_err!("no stable identity for {path}"))?;
+            let id = file
+                .local_stats()?
+                .ok_or_else(|| vortex_err!("no stable identity for {path}"))?;
             if (meta.dev, meta.ino) != (id.dev, id.ino) {
                 vortex_bail!("file changed while opening {path}")
             }
@@ -460,14 +468,21 @@ impl Snapshot {
 
     pub(crate) fn observe(file: &FsFile, path: &str) -> VortexResult<Self> {
         if !file.is_local_parallel_safe() {
-            let version = file.revision()?.ok_or_else(|| vortex_err!("no stable version for {path}"))?;
+            let version = file
+                .revision()?
+                .ok_or_else(|| vortex_err!("no stable version for {path}"))?;
             return Ok(Self(FooterVersion::Remote(version, file.size()?), None));
         }
         #[cfg(unix)]
         return Self::at_path(path);
         #[cfg(not(unix))]
-        Ok(Self(FooterVersion::Local(file.local_stats()?
-            .ok_or_else(|| vortex_err!("no stable identity for {path}"))?), None))
+        Ok(Self(
+            FooterVersion::Local(
+                file.local_stats()?
+                    .ok_or_else(|| vortex_err!("no stable identity for {path}"))?,
+            ),
+            None,
+        ))
     }
 
     pub(crate) fn check_local(_context: &ClientContextPtr, path: &str) -> VortexResult<Self> {
@@ -484,11 +499,17 @@ impl Snapshot {
         let meta = std::fs::metadata(path).map_err(|e| vortex_err!("{path}: {e}"))?;
         let version = LocalFileIdentity {
             len: meta.len(),
-            mtime_us: meta.mtime().saturating_mul(1_000_000).saturating_add(meta.mtime_nsec() / 1000),
+            mtime_us: meta
+                .mtime()
+                .saturating_mul(1_000_000)
+                .saturating_add(meta.mtime_nsec() / 1000),
             dev: meta.dev(),
             ino: meta.ino(),
         };
-        Ok(Self(FooterVersion::Local(version), Some((meta.ctime(), meta.ctime_nsec()))))
+        Ok(Self(
+            FooterVersion::Local(version),
+            Some((meta.ctime(), meta.ctime_nsec())),
+        ))
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -500,19 +521,34 @@ impl Snapshot {
 
     pub(crate) fn revision(&self, connection: u64) -> Vec<u8> {
         match (&self.0, self.1) {
-            (FooterVersion::Local(id), Some((sec, ns))) if cacheable_local_version(*id).is_some()
-                && std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .is_ok_and(|age| age.as_nanos() as i128 >=
-                        (i128::from(sec) + 1) * 1_000_000_000 + i128::from(ns)) =>
-                format!("local:{connection}:{:?}", (id.len, id.dev, id.ino, id.mtime_us, sec, ns)).into_bytes(),
-            (FooterVersion::Remote(version, len), _) => version.validators().map(|v|
-                format!("remote:{connection}:{:?}", (len, v.etag(), v.version())).into_bytes()
-            ).unwrap_or_default(),
+            (FooterVersion::Local(id), Some((sec, ns)))
+                if cacheable_local_version(*id).is_some()
+                    && std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .is_ok_and(|age| {
+                            age.as_nanos() as i128
+                                >= (i128::from(sec) + 1) * 1_000_000_000 + i128::from(ns)
+                        }) =>
+            {
+                format!(
+                    "local:{connection}:{:?}",
+                    (id.len, id.dev, id.ino, id.mtime_us, sec, ns)
+                )
+                .into_bytes()
+            }
+            (FooterVersion::Remote(version, len), _) => version
+                .validators()
+                .map(|v| {
+                    format!("remote:{connection}:{:?}", (len, v.etag(), v.version())).into_bytes()
+                })
+                .unwrap_or_default(),
             _ => vec![],
         }
     }
 
-    pub(crate) fn local(&self) -> bool { matches!(self.0, FooterVersion::Local(_)) }
+    pub(crate) fn local(&self) -> bool {
+        matches!(self.0, FooterVersion::Local(_))
+    }
 }
 
 pub(crate) enum SnapshotReader {
@@ -561,7 +597,10 @@ impl ObjectReader for HandleReader {
 
 impl FsFile {
     pub(crate) fn range(
-        &self, session: &VortexSession, allocator: &BufferAllocatorRef, read: ByteRead,
+        &self,
+        session: &VortexSession,
+        allocator: &BufferAllocatorRef,
+        read: ByteRead,
     ) -> VortexResult<PhysicalReadResult> {
         if self.is_local_parallel_safe() {
             self.local_read(allocator, read)
@@ -591,7 +630,6 @@ impl FsFile {
             },
         )
     }
-
 }
 
 impl SharedLocalFsFile {
@@ -622,7 +660,11 @@ pub(crate) struct FsFile(cpp::duckdb_vx_fs_file);
 unsafe impl Send for FsFile {}
 
 impl FsFile {
-    fn read_bytes(&self, session: &VortexSession, read: ByteRead) -> VortexResult<PhysicalReadResult> {
+    fn read_bytes(
+        &self,
+        session: &VortexSession,
+        read: ByteRead,
+    ) -> VortexResult<PhysicalReadResult> {
         read_with(
             session,
             read,

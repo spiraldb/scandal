@@ -96,9 +96,16 @@ impl File {
         apart: bool,
     ) -> VortexResult<Arc<Self>> {
         let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
-        for (ordinal, group) in footer.metadata.row_groups().iter().enumerate() {
-            let n = u64::try_from(group.num_rows())
-                .map_err(|_| vortex_err!("negative Parquet row count"))?;
+        let count = footer.index.as_ref().map_or_else(
+            || footer.metadata.num_row_groups(),
+            |index| index.rows.len(),
+        );
+        for ordinal in 0..count {
+            let n = u64::try_from(match &footer.index {
+                Some(index) => index.rows[ordinal],
+                None => footer.metadata.row_group(ordinal).num_rows(),
+            })
+            .map_err(|_| vortex_err!("negative Parquet row count"))?;
             if n > 0 {
                 rows += n;
                 row_ends.push(rows);
@@ -144,6 +151,9 @@ impl File {
 
     /// Statistics of every row group. They are in the footer, so there is nothing to load.
     pub fn zones(&self, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
+        if self.groups.is_empty() {
+            return None;
+        }
         let field = self.scalar(field)?;
         Some(
             self.zones[field.0]
@@ -170,28 +180,34 @@ impl File {
     }
 
     fn group(self: &Arc<Self>, group: usize) -> VortexResult<(Children, Vec<Evidence>)> {
-        let rows = self.row_ends[group]
-            - group
-                .checked_sub(1)
-                .map_or(0, |before| self.row_ends[before]);
         let file = Arc::clone(self);
         let fields = Children::new(move |field| file.column(group, FieldOrdinal(field), None));
         // A parent concat can prune, but only here is delete visibility known.
         let file = Arc::clone(self);
         let zones = Evidence::Zones(Arc::new(move |path| {
-            let field = file.scalar(root_field(path)?)?;
-            let ordinal = file.groups[group];
-            Some(Cell::zones(
-                Cell::ready(Arc::clone(&file.footer)),
-                move |footer| {
-                    stats::groups(footer, field, [rows].into(), &[ordinal])?
-                        .ok_or_else(|| vortex_err!("missing column statistics"))
-                },
-            ))
+            let table = file.zones(root_field(path)?)?;
+            if file.groups.len() == 1 {
+                return Some(table);
+            }
+            let rows = file.row_ends[group] - group.checked_sub(1).map_or(0, |i| file.row_ends[i]);
+            let session = file.footer.session.clone();
+            Some(Cell::zones(table, move |zones| {
+                let mut ctx = session.create_execution_ctx();
+                ZoneTable::from_zones(
+                    zones.dtype().clone(),
+                    [rows].into(),
+                    &[zones.claim(group, &mut ctx)?],
+                    &mut ctx,
+                )
+            }))
         }));
         let mut evidence = vec![zones];
-        let metadata = self.metadata().row_group(self.groups[group]);
-        if let Some(order) = metadata.sorting_columns() {
+        let ordinal = self.groups[group];
+        let order = match &self.footer.index {
+            Some(index) => index.order[ordinal].as_ref(),
+            None => self.metadata().row_group(ordinal).sorting_columns(),
+        };
+        if let Some(order) = order {
             // SortingColumn numbers physical leaves. A missing component
             // ends the prefix, even if later components survive projection.
             let keys: Vec<_> = order
@@ -312,7 +328,7 @@ fn column_chunk(
     target: Option<&DType>,
 ) -> VortexResult<Plan<false>> {
     let chunk = Arc::new(Chunk::try_new(footer, group, leaf, dtype, target)?);
-    let index = pages::index(&chunk)?;
+    let index = footer.offsets(group, leaf)?;
     let refine = index
         .as_ref()
         .filter(|_| chunk.has_page_decoder())
@@ -353,7 +369,7 @@ impl Membership for Bloom {
 /// A length in the footer lets this index be priced independently of the chunk.
 fn bloom(chunk: &Chunk, field: FieldOrdinal) -> Option<Cell<ZoneTable>> {
     let footer = &chunk.footer;
-    let column = footer.metadata.row_group(chunk.group).column(chunk.leaf);
+    let column = chunk.meta();
     let start = u64::try_from(column.bloom_filter_offset()?).ok()?;
     let len = u64::try_from(column.bloom_filter_length()?).ok()?;
     let end = start.checked_add(len)?;

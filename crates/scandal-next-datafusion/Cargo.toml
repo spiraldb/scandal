@@ -11,6 +11,7 @@ license.workspace = true
 counts = ["scandal-next/counters"]
 
 [dependencies]
+arc-swap.workspace = true
 hashbrown.workspace = true
 arrow-schema = { workspace = true }
 async-trait = { workspace = true }
@@ -23,6 +24,7 @@ scandal = { workspace = true }
 scandal-datafusion = { workspace = true }
 scandal-next = { path = "../scandal-next" }
 scandal-next-parquet = { path = "../scandal-next-parquet" }
+scandal-next-duckdb = { path = "../scandal-next-duckdb" }
 scandal-next-vortex = { path = "../scandal-next-vortex" }
 # Only its conversion of batches.
 scandal-tokio = { workspace = true, features = ["arrow"] }
@@ -34,6 +36,7 @@ vortex-error = { workspace = true }
 vortex-session = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]

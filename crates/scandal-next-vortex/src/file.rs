@@ -5,10 +5,9 @@ use std::sync::{Arc, OnceLock};
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Evidence, FloatOrder, Plan, SortDirection, SortKey, Span, Step};
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::AggregateFnVTableExt;
-use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
+use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
-use vortex_array::dtype::FieldPath;
+use vortex_array::dtype::Field;
 use vortex_array::dtype::session::DTypeSession;
 use vortex_array::session::ArraySession;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -83,19 +82,28 @@ impl File {
             return Ok(plan);
         };
         let mut plan = plan;
-        for (i, name) in root.dtype().as_struct_fields().names().iter().enumerate() {
-            let Some((column, dtype)) = stats.get_by_path(&FieldPath::from_name(name.clone()))
-            else {
+        let fields = root.dtype().as_struct_fields();
+        let mut positions = vec![None; fields.names().len()];
+        for (index, path) in stats.paths().iter().enumerate() {
+            let [Field::Name(name)] = path.parts() else {
                 continue;
             };
-            if root.dtype().as_struct_fields().field_by_index(i).as_ref() == Some(dtype)
-                && [false, true].into_iter().any(|strict| {
-                    column
-                        .get(&IsSorted.bind(IsSortedOptions { strict }))
+            let Some(i) = fields.find(name) else { continue };
+            let (column, dtype) = stats.get(index);
+            if !root.dtype().is_nullable() {
+                positions[i] = Some(index);
+            }
+            // Both strict and non-strict sortedness imply ascending order.
+            // Inspect the stored functions without binding a pair per field.
+            if column.iter().any(|entry| {
+                entry.aggregate_fn().is::<IsSorted>()
+                    && entry
+                        .value()
+                        .as_ref()
                         .as_exact()
                         .and_then(|v| v.as_bool_opt()?.value())
                         == Some(true)
-                })
+            }) && fields.field_by_index(i).as_ref() == Some(dtype)
             {
                 plan = plan.with_evidence(Evidence::Sorted(
                     [SortKey {
@@ -109,25 +117,21 @@ impl File {
             }
         }
 
-        let zones = vec![OnceLock::new(); root.dtype().as_struct_fields().names().len()];
         let evidence = Evidence::Zones(Arc::new(move |path| {
             let &[field] = path else { return None };
-            Some(
-                zones
-                    .get(field.0)?
-                    .get_or_init(|| {
-                        let slots = file
-                            .parsed
-                            .zones
-                            .get_or_init(|| vec![OnceLock::new(); zones.len()].into());
-                        let file = Arc::clone(&file);
-                        Cell::derived(Arc::clone(slots), field.0, move || {
-                            stats::file(&file, field)?
-                                .ok_or_else(|| vortex_err!("missing column statistics"))
-                        })
-                    })
-                    .clone(),
-            )
+            let index = (*positions.get(field.0)?)?;
+            let fields = file.footer.layout().dtype().as_struct_fields();
+            if &fields.field_by_index(field.0)? != file.footer.statistics()?.get(index).1 {
+                return None;
+            }
+            let slots = file
+                .parsed
+                .zones
+                .get_or_init(|| vec![OnceLock::new(); positions.len()].into());
+            let file = Arc::clone(&file);
+            Some(Cell::derived(Arc::clone(slots), field.0, move || {
+                stats::file(&file, index)
+            }))
         }));
         Ok(plan.with_evidence(evidence))
     }

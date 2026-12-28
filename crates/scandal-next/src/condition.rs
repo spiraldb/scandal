@@ -1,5 +1,6 @@
 //! Exact conjuncts and their conservative evaluation over possible values.
 mod domain;
+mod extension;
 mod keys;
 pub(crate) use keys::Search;
 mod truth;
@@ -20,11 +21,12 @@ use parking_lot::Mutex;
 use scandal::compile::membership::prepare_membership;
 use scandal::compile::{DictPushdownCompiler, MembershipClause, ScanMasks, ScanProgram};
 use scandal::kernel::RowSet;
+use scandal::kernel::dict_filter::eval_codes_mask;
 use scandal::plan::BoundFieldExt;
 use scandal::{DynamicExprUpdates, FieldOrdinal};
 use smallvec::SmallVec;
 use vortex_array::arrays::bool::BoolArrayExt;
-use vortex_array::arrays::{BoolArray, ConstantArray};
+use vortex_array::arrays::{BoolArray, ConstantArray, Dict, dict::DictArraySlotsExt};
 use vortex_array::dtype::{DType, Field, FieldMask};
 use vortex_array::expr::BoundExpression;
 use vortex_array::scalar::Scalar;
@@ -107,6 +109,7 @@ pub struct Condition {
 }
 
 struct Proofs {
+    range: OnceLock<Option<extension::RangeProof>>,
     generation: Generation,
     /// As it was in this generation.
     expr: BoundExpression,
@@ -428,12 +431,22 @@ impl Condition {
         #[cfg(test)]
         ZONE_TRIALS.set(ZONE_TRIALS.get() + 1);
         let (mut no, mut yes) = (vec![], vec![]);
+        let proof = self.range(&p, ctx);
+        let mut zones = Vec::new();
         let mut at = rows.start;
         while at < rows.end {
             let mut end = rows.end;
             let mut inputs = facts.inputs(self, at, &mut end, valid);
             #[cfg(test)]
             crate::tests::work::examine(inputs.len(), 1);
+            if let [d] = inputs.as_slice()
+                && proof.is_some_and(|proof| proof.accepts(d))
+                && let Some(d) = inputs.pop()
+            {
+                zones.push((at..end, d));
+                at = end;
+                continue;
+            }
             match self
                 .outcomes(&p, &mut inputs, rows.end - rows.start, ctx)?
                 .decision()
@@ -443,6 +456,22 @@ impl Condition {
                 _ => {}
             }
             at = end;
+        }
+        if let Some(proof) = proof
+            && !zones.is_empty()
+        {
+            // A failed advisory lookup leaves ordinary proofs available.
+            let rejected = proof.reject(&zones, ctx).ok();
+            for (i, (span, mut d)) in zones.into_iter().enumerate() {
+                if rejected.as_ref().is_some_and(|mask| mask.value(i))
+                    || self
+                        .outcomes(&p, std::slice::from_mut(&mut d), rows.end - rows.start, ctx)?
+                        .decision()
+                        == Some(false)
+                {
+                    no.push(span);
+                }
+            }
         }
         Ok(Conclusion {
             reject: RowSet::from_ranges(no),
@@ -516,6 +545,35 @@ impl Condition {
         })
     }
 
+    /// A single input can stay encoded through the test. Unreferenced
+    /// entries must never trigger a fallible expression.
+    pub(crate) fn filter_column(
+        &self,
+        array: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Mask> {
+        let batch = |a: &ArrayRef| self.input.build(a.len(), |_| Ok(a.clone()));
+        if !self.can_fail()
+            && self.expands.is_none()
+            && let Some(dict) = array.as_opt::<Dict>()
+            && dict.values().len() < array.len()
+        {
+            let p = self.proofs();
+            let entries = p.filter(&batch(dict.values())?, ctx)?;
+            let codes = dict.codes();
+            let hits = eval_codes_mask(codes, &entries, ctx)?;
+            // Null codes have no entry. Test one under the same snapshot.
+            if codes.dtype().is_nullable() {
+                let null = ConstantArray::new(Scalar::null(array.dtype().clone()), 1).into_array();
+                if p.filter(&batch(&null)?, ctx)?.value(0) {
+                    return Ok(&hits | &!codes.validity()?.execute_mask(array.len(), ctx)?);
+                }
+            }
+            return Ok(hits);
+        }
+        self.filter(&batch(array)?, ctx)
+    }
+
     /// Exact evaluation, with null counted as not true. `rows` is a struct array holding at least
     /// [`Self::fields`] by name. See [`Self::must_follow`].
     pub fn filter(&self, rows: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Mask> {
@@ -584,6 +642,7 @@ impl Proofs {
         Self {
             generation,
             sets,
+            range: OnceLock::new(),
             nulls: fields
                 .first()
                 .into_iter()

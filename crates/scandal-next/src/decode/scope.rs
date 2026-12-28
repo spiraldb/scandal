@@ -111,7 +111,24 @@ impl Sources {
 
 pub(crate) type Arg<W> = (Address, Arc<Slot<VortexResult<Bytes>, W>>);
 pub(crate) type Args<W> = Vec<Arg<W>>;
-type Keys<W> = FxHashMap<Address, Weak<Slot<VortexResult<Bytes>, W>>>;
+type RangeSlot<W> = Slot<VortexResult<Bytes>, W>;
+type Keys<W> = FxHashMap<Address, RangeOwner<W>>;
+
+// A speculative read can outlive its first page without making the
+// declared value. Its next user may be in another group of the file.
+enum RangeOwner<W> {
+    Declared(Option<Arc<RangeSlot<W>>>),
+    Borrowed(Weak<RangeSlot<W>>),
+}
+
+impl<W> RangeOwner<W> {
+    fn get(&self) -> Option<Arc<RangeSlot<W>>> {
+        match self {
+            Self::Declared(slot) => slot.clone(),
+            Self::Borrowed(slot) => slot.upgrade(),
+        }
+    }
+}
 
 /// A plan may hold a recipe for its entire scope. Other values live through their last user.
 #[derive(PartialEq, Eq, Hash)]
@@ -278,7 +295,10 @@ impl<W> Scope<W> {
                 Need::Bytes(span) => {
                     self.declared_ranges.get_or_init(|| ());
                     let addr = self.bind(*span);
-                    self.ranges(&addr).lock().entry(addr).or_default();
+                    self.ranges(&addr)
+                        .lock()
+                        .entry(addr)
+                        .or_insert(RangeOwner::Declared(None));
                 }
             }
         }
@@ -447,7 +467,7 @@ impl<W> Scope<W> {
         }
         self.declared_ranges.get()?;
         let keys = self.ranges(key).lock();
-        keys.contains_key(key).then_some(keys)
+        matches!(keys.get(key), Some(RangeOwner::Declared(_))).then_some(keys)
     }
 
     fn registry(&self, addr: &Address) -> parking_lot::MutexGuard<'_, Keys<W>> {
@@ -463,7 +483,7 @@ impl<W> Scope<W> {
 
     pub(crate) fn unpaid(&self, addr: &Address) -> Option<u32> {
         let addr = self.short(addr);
-        let slot = self.registry(&addr).get(&addr).and_then(Weak::upgrade);
+        let slot = self.registry(&addr).get(&addr).and_then(RangeOwner::get);
         if slot.map_or_else(
             || self.lend(&addr).is_some(),
             |s| s.get().is_some() || s.any_waiter(|_| true),
@@ -497,12 +517,17 @@ impl<W> Scope<W> {
                 let span = addr.span;
                 let mut keys = self.registry(&addr);
                 if addr.shared && keys.len() == keys.capacity() {
-                    keys.retain(|key, weak| !key.shared || weak.strong_count() > 0);
+                    keys.retain(|key, owner| {
+                        !key.shared
+                            || !matches!(owner, RangeOwner::Borrowed(w) if w.strong_count() == 0)
+                    });
                     let live = keys.len();
                     keys.reserve(live);
                 }
-                let slot = keys.entry(addr.clone()).or_default();
-                let value = slot.upgrade().unwrap_or_else(|| {
+                let slot = keys
+                    .entry(addr.clone())
+                    .or_insert_with(|| RangeOwner::Borrowed(Weak::new()));
+                let value = slot.get().unwrap_or_else(|| {
                     let cell = Arc::new(Slot::new(span.offset..span.offset + u64::from(span.len)));
                     let loan = match &mut loans {
                         Some(ready) => ready[i].take(),
@@ -512,7 +537,10 @@ impl<W> Scope<W> {
                         Some(bytes) => cell.land(Ok(bytes), |_| unreachable!()),
                         None => new_bytes += span.len as usize,
                     }
-                    *slot = Arc::downgrade(&cell);
+                    match slot {
+                        RangeOwner::Declared(owner) => *owner = Some(cell.clone()),
+                        RangeOwner::Borrowed(weak) => *weak = Arc::downgrade(&cell),
+                    }
                     cell
                 });
                 (addr, value)
@@ -573,6 +601,29 @@ mod tests {
     use crate::values::Store;
 
     #[test]
+    fn a_declared_block_survives_the_page_that_only_fetched_it() {
+        let span = Span {
+            object: 0,
+            offset: 0,
+            len: 1,
+        };
+        let mut file = Scope::<()>::default();
+        file.hold(vec![
+            Cell::read(span, |_| Ok(Step::Ready(42usize, 1))).erase(),
+        ]);
+        let file = Arc::new(file);
+        let first = Scope::below(&file);
+        let (args, _) = first.keyed(vec![first.bind(span)]);
+        args[0]
+            .1
+            .land(Ok(Bytes(vec![1].into(), 0.)), |_| unreachable!());
+        drop(args);
+        drop(first);
+        let next = Scope::below(&file);
+        assert_eq!(next.unpaid(&next.bind(span)), None);
+    }
+
+    #[test]
     fn planned_hit_survives_eviction() {
         let store = Store::new(1024);
         let scope = Scope::<()> {
@@ -593,7 +644,7 @@ mod tests {
             .keyed_range::<()>(span, 0)
             .erase();
         let key = scope.key(&cell).unwrap();
-        store.insert(key.clone(), Arc::new(42usize), 600, 1.);
+        store.insert(key.clone(), Arc::new(42usize), 600, 1., None);
         let mut spans = vec![];
         crate::decode::needs(
             &[Need::Value(cell.clone())],
@@ -604,7 +655,7 @@ mod tests {
         assert!(spans.is_empty());
         let mut other = key.clone();
         other.1.offset += 1;
-        store.insert(other, Arc::new(0usize), 600, 100.);
+        store.insert(other, Arc::new(0usize), 600, 100., None);
         assert!(store.get(&key).is_none());
         assert!(scope.find(&cell).unwrap().1.1.get().is_some());
     }

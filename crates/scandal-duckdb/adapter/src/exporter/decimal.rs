@@ -58,14 +58,23 @@ pub(crate) fn new_exporter(
         }
         let mask = validity.execute_mask(len, ctx)?;
         let source = Buffer::<i256>::from_byte_buffer(values.into_host_sync());
-        let values = source.iter().enumerate().map(|(i, &value)| {
-            if !mask.value(i) { return Ok(0); }
-            <i128 as BigCast>::from(value)
-                .ok_or_else(|| vortex_err!("wide integer sum exceeds i128 range"))
-        }).collect::<VortexResult<Vec<_>>>()?;
+        let values = source
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| {
+                if !mask.value(i) {
+                    return Ok(0);
+                }
+                <i128 as BigCast>::from(value)
+                    .ok_or_else(|| vortex_err!("wide integer sum exceeds i128 range"))
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
         let values = Buffer::from(values);
         let shared_buffer = VectorBuffer::new(values.clone());
-        let exporter = Box::new(DecimalZeroCopyExporter { values, shared_buffer });
+        let exporter = Box::new(DecimalZeroCopyExporter {
+            values,
+            shared_buffer,
+        });
         return Ok(validity::new_exporter_with_mask(mask, exporter));
     }
     let dest_values_type = precision_to_duckdb_storage_size(&decimal_dtype)?;

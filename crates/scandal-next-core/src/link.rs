@@ -409,31 +409,3 @@ fn loom_landing() {
         assert_eq!(link.drain(), 1_000_000_000_000_000 / 1_100_000);
     });
 }
-/// One term of the expected cost of finishing a plan. A dependent
-/// wave is needed only for bytes still outstanding in this step.
-/// Later independent work is priced at the link's drain rate.
-#[derive(Clone, Copy, Default, Debug)]
-pub struct Remaining {
-    pub bytes: f64,
-    pub cpu_ns: f64,
-    pub later: f64,
-}
-
-impl Remaining {
-    pub fn cost(self, link: Estimate, queued: u64) -> f64 {
-        link.cost_ns(
-            self.bytes + self.later,
-            f64::from(self.bytes > 0.),
-            queued,
-            self.cpu_ns,
-        )
-    }
-
-    /// Inputs bought by a decision stay bought on either outcome.
-    pub fn after(self, bought: f64) -> Self {
-        Self {
-            bytes: (self.bytes - bought).max(0.),
-            ..self
-        }
-    }
-}

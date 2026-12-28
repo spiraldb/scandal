@@ -1,5 +1,5 @@
 //! A cursor usually offers one operation, and workers take prefixes when a grouped handoff offers several row pieces.
-use super::{Book, Bytes, ConditionId, Goal, Output, Program, ScanTypes, Shape, ZoneTable};
+use super::{Bytes, ConditionId, Goal, Output, Program, ScanTypes, Shape, ZoneTable};
 use crate::condition::Dictionary;
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
@@ -88,8 +88,8 @@ impl Decision {
 use scheduler::records::Counts;
 type Column = (usize, Arc<ColumnPlan>, Arc<[Page]>, Counts);
 use scheduler::Strip;
-// Goal, live rows, rejected, stretch width, evaluated units, elapsed ns.
-type Sample = (Goal, u64, u64, u64, u64, u64);
+// (Goal, generation), live rows, rejected, stretch width, evaluated units, elapsed ns.
+type Sample = ((Goal, u64), u64, u64, u64, u64, u64);
 type Seat = (
     Option<(u64, AccumulatorSet)>,
     scandal::kernel::group_by::GroupScratch,

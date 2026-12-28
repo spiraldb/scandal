@@ -117,7 +117,8 @@ fn another_file_learns_from_the_single_cold_probe() {
                 for r in batch {
                     offsets.push(r.span().offset);
                     now += LinkEstimate::OBJECT_STORE.latency_ns;
-                    r.complete(now, Ok(vec![0].into()));
+                    let len = r.span().len as usize;
+                    r.complete(now, Ok(vec![0; len].into()));
                 }
             }
             _ => unreachable!(),
@@ -192,7 +193,9 @@ fn saving_a_large_read_beats_a_higher_ratio_on_a_tiny_read() {
         small_keys(),
         vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
     );
-    assert_eq!(first_wave(remote(plan, filter, 4)), [200]);
+    // The larger saving goes first. Both small inputs can now ride
+    // that flight, but no 40 MB page can.
+    assert_eq!(first_wave(remote(plan, filter, 4)), [200, 0, 100]);
 }
 
 #[test]
@@ -294,6 +297,7 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
         latency_ns: 1,
         bytes_per_s: 1_000_000_000,
     };
+    let held = d.active[0].load_full().unwrap();
     let mut outstanding = d.outstanding();
     assert_eq!(outstanding, 2);
     assert_eq!(Scheduler::after_wave(d.outstanding(), link), 1);
@@ -318,5 +322,256 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
             _ => panic!("the map excludes every row"),
         }
     }
-    assert!(d.learning.values().any(|s| s.get(0).cpu >= 50_000.));
+    assert!(held.released_map_inputs());
+    assert!(d.learning.values().any(|s| s.get(0).recipe() >= 50_000.));
+}
+
+// The host will check a again. Its page is needed either way. Only
+// rejecting a whole stretch avoids fetching the much larger b.
+fn advisory_scan(change: u64) -> (u64, u64) {
+    let session = scandal::session::new_scan_session();
+    let ends = (1..=256).collect::<Vec<_>>();
+    let a = ints((0..256).map(|i| i64::from(i >= change)), &ends, 0);
+    let dtype = a.dtype().clone();
+    let pages = (1..=256)
+        .map(|i| {
+            Arc::new(ColumnPlan::array(
+                1,
+                dtype.clone(),
+                Span {
+                    object: 0,
+                    offset: i * 16384,
+                    len: 8192,
+                },
+                |_| Ok(PrimitiveArray::from_iter([0i64]).into_array()),
+            ))
+        })
+        .collect();
+    let plan = table(vec![a, Arc::new(ColumnPlan::concat(dtype, pages).unwrap())]);
+    let advice = Advice::new(small_keys().bind(plan.dtype()).unwrap()).unwrap();
+    let query = Query {
+        rows: None,
+        ordered: false,
+        wanted: Wanted::Candidates(vec![advice]),
+        filter: None,
+        emit: Path::project(
+            plan.dtype(),
+            vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+        )
+        .unwrap(),
+    };
+    let scan = Program::new(plan, query, session.clone())
+        .unwrap()
+        .drive(
+            Config {
+                link: LinkEstimate {
+                    latency_ns: 0,
+                    bytes_per_s: 1_000_000_000,
+                },
+                workers: 1,
+                reads: 1,
+                ..Config::new(session)
+            },
+            false,
+        )
+        .unwrap();
+    let clock = AtomicU64::new(1);
+    let now = || clock.fetch_add(1, Relaxed);
+    let mut worker = scan.driver().unwrap();
+    let mut output = vec![];
+    let mut book = None;
+    loop {
+        match scan.step(&mut worker, &now).unwrap() {
+            Progress::Idle => {
+                let root = scan.root.load_full().unwrap();
+                book.get_or_insert(root);
+                let read = scan.next_read(now()).expect("missing payload");
+                let n = read.span().len;
+                clock.fetch_add(u64::from(n), Relaxed);
+                read.land(now(), Ok(vec![0; n as usize].into()));
+            }
+            Progress::Output(batch) => output.extend(batch.positions()),
+            Progress::Done => break,
+            _ => {}
+        }
+    }
+    output.sort_unstable();
+    assert!(output.starts_with(&(0..change).collect::<Vec<_>>()));
+    let root = book.unwrap();
+    let rate = root.as_ref().as_ref().unwrap().program.rates[&Goal::Test(ConditionId(0))].get(0);
+    assert_eq!(rate.opportunities, 256);
+    (rate.trials, output.len() as u64)
+}
+
+#[test]
+fn a_useless_test_only_spends_probe_credit() {
+    let (trials, rows) = advisory_scan(256);
+    assert_eq!(rows, 256);
+    // After k misses the next trial needs at least (k+1)^2 - 1 skips.
+    assert!((2..=9).contains(&trials), "{trials}");
+}
+
+#[test]
+fn a_probe_discovers_a_change_halfway_through_the_file() {
+    let (trials, rows) = advisory_scan(128);
+    assert!(rows < 224 && trials > 32, "{trials} trials, {rows} rows");
+}
+
+#[test]
+fn only_sustained_host_work_pays_for_a_partial_cut() {
+    // All pages survive and are projected. A long pause after the
+    // first output alone should not keep buying the test.
+    let handed = |gap: Option<u64>| {
+        let ends = (1..=128).map(|i| i * 16).collect::<Vec<_>>();
+        let a = ints((0..2048).map(|i| i64::from(i % 16 == 15)), &ends, 0);
+        let plan = table(vec![a]);
+        let query = Query {
+            rows: None,
+            ordered: false,
+            wanted: Wanted::Candidates(vec![
+                Advice::new(small_keys().bind(plan.dtype()).unwrap()).unwrap(),
+            ]),
+            filter: None,
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        };
+        let scan = scan::Scan::open(
+            plan,
+            query,
+            Config {
+                workers: 1,
+                reads: 1,
+                ..Config::new(scandal::session::new_scan_session())
+            },
+        )
+        .unwrap();
+        let mut worker = scan.worker();
+        let clock = AtomicU64::new(1);
+        let now = || clock.fetch_add(1, Relaxed);
+        let mut rows = 0;
+        loop {
+            match worker.step(now).unwrap() {
+                Progress::Idle => {
+                    let r = scan.next_read(now()).unwrap();
+                    let n = r.span().len;
+                    r.complete(now(), Ok(vec![0; n as usize].into()));
+                }
+                Progress::Output(batch) => {
+                    worker.handoff(gap.map(|_| now()));
+                    clock.fetch_add(
+                        if rows == 0 {
+                            1_000_000
+                        } else {
+                            gap.unwrap_or_default()
+                        },
+                        Relaxed,
+                    );
+                    rows += batch.rows.len();
+                }
+                Progress::Done => return rows,
+                _ => {}
+            }
+        }
+    };
+    assert_eq!(handed(None), 128 * 15);
+    assert_eq!(handed(Some(1000)), 128 * 15);
+    assert!(handed(Some(0)) > 128 * 15);
+}
+
+#[test]
+fn a_passive_map_retires_when_the_first_test_rejects() {
+    // If a survives, b's map can save its whole page. Even a miss
+    // adds only a byte to the first flight, not a second round trip.
+    let a = ints([2], &[1], 0);
+    let b = ColumnPlan::array(
+        1,
+        DType::Primitive(PType::I64, NonNullable),
+        Span {
+            object: 0,
+            offset: 1_000,
+            len: 500_000,
+        },
+        |_| panic!("the map excludes b"),
+    );
+    let plan = table(vec![a, zoned(b, 100, 1, [2].into_iter())]);
+    let filter = vortex_expr::and(
+        small_keys(),
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
+    );
+    let query = Query {
+        rows: None,
+        ordered: false,
+        wanted: Wanted::All,
+        filter: Some(filter.bind(plan.dtype()).unwrap()),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let session = scandal::session::new_scan_session();
+    let config = Config {
+        reads: 2,
+        workers: 2,
+        link: LinkEstimate::OBJECT_STORE,
+        ..Config::new(session.clone())
+    };
+    let scan = Program::new(plan, query, session)
+        .unwrap()
+        .drive(config, false)
+        .unwrap();
+    let mut worker = scan.driver().unwrap();
+    while !matches!(scan.step(&mut worker, &|| 1).unwrap(), Progress::Idle) {}
+    let root = scan.root.load_full().unwrap();
+    let d = root.as_ref().as_ref().unwrap();
+    let file = d.active[0].load_full().unwrap();
+    let mut wave = [scan.next_read(2).unwrap(), scan.next_read(2).unwrap()];
+    wave.sort_by_key(|read| read.span().offset);
+    let [test, map] = wave;
+    assert_eq!((test.span().offset, map.span().offset), (0, 100));
+    assert!(!map.waiting(|w| w.waiting().is_some()));
+    map.land(3, Ok(vec![0].into()));
+    assert!(!file.released_map_inputs());
+    test.land(4, Ok(vec![0].into()));
+    while matches!(scan.step(&mut worker, &|| 5).unwrap(), Progress::Continue) {}
+    assert!(file.released_map_inputs());
+}
+
+#[test]
+fn a_second_page_must_earn_its_bytes_from_the_shared_wait() {
+    let a = ints([0], &[1], 0);
+    let b = ColumnPlan::array(
+        1,
+        DType::Primitive(PType::I64, NonNullable),
+        Span {
+            object: 0,
+            offset: 1_000,
+            len: 500_000,
+        },
+        |_| unreachable!(),
+    );
+    let plan = table(vec![a, Arc::new(b)]);
+    let filter = vortex_expr::and(
+        small_keys(),
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
+    );
+    let ask = |link| {
+        let query = Query {
+            rows: None,
+            filter: Some(filter.clone().bind(plan.dtype()).unwrap()),
+            ordered: false,
+            wanted: Wanted::All,
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        };
+        first_wave(
+            scan::Scan::open(
+                plan.clone(),
+                query,
+                Config {
+                    workers: 1,
+                    reads: 2,
+                    link,
+                    ..Config::new(scandal::session::new_scan_session())
+                },
+            )
+            .unwrap(),
+        )
+    };
+    assert_eq!(ask(LinkEstimate::LOCAL_DISK), [0]);
+    assert_eq!(ask(LinkEstimate::OBJECT_STORE), [0, 1_000]);
 }

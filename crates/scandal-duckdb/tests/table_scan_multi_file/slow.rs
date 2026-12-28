@@ -229,14 +229,18 @@ fn parked_pipeline_leaves_only_the_read_in_progress_open() -> VortexResult<()> {
         let query = scope.spawn(|| rows(conn, &sql).map(|r| r.len()));
         let start = Instant::now();
         while (slow.server.gate.blocked.load(SeqCst) == 0 || IO.parked.load(SeqCst) == parks)
-            && !query.is_finished() && start.elapsed() < PATIENCE
+            && !query.is_finished()
+            && start.elapsed() < PATIENCE
         {
             thread::yield_now();
         }
         let live = IO.open_files.load(SeqCst);
         let blocked = slow.server.gate.blocked.load(SeqCst);
         *slow.server.gate.held.lock().expect("gate poisoned") = 0..0;
-        assert_eq!(query.join().expect("query panicked").expect("query failed"), 1);
+        assert_eq!(
+            query.join().expect("query panicked").expect("query failed"),
+            1
+        );
         assert!(IO.parked.load(SeqCst) > parks && blocked > 0);
         assert_eq!(live, handles + 1);
     });

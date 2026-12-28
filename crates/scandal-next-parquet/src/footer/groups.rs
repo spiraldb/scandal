@@ -11,15 +11,18 @@ use parquet::file::metadata::{
 use parquet::file::statistics::{Statistics, ValueStatistics};
 use parquet::schema::types::{ColumnDescPtr, SchemaDescPtr};
 
-use super::compact::{BINARY, Compact, FALSE, I16, I32, I64, LIST, STRUCT, TRUE};
+use vortex_buffer::ByteBuffer;
 
-pub(super) fn decode(bytes: &[u8]) -> Option<ParquetMetaData> {
+use super::compact::{BINARY, Compact, FALSE, I16, I32, I64, LIST, STRUCT, TRUE};
+use super::index::Index;
+
+pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData, Option<Index>)> {
     let mut input = Compact(bytes);
     let mut id = 0;
     // Keep the file envelope, replacing the two lists already decoded
     // below by empty lists. Both have struct elements.
     let mut envelope = Vec::new();
-    let mut start = bytes;
+    let mut start = bytes.as_slice();
     let mut schema = None;
     while let Some((field, ty)) = input.field(&mut id)? {
         match (field, ty) {
@@ -34,6 +37,21 @@ pub(super) fn decode(bytes: &[u8]) -> Option<ParquetMetaData> {
                 let schema = schema?;
                 envelope.extend_from_slice(&start[..start.len() - input.0.len()]);
                 envelope.push(STRUCT);
+                let flat = schema
+                    .root_schema()
+                    .get_fields()
+                    .iter()
+                    .all(|t| t.is_primitive())
+                    && schema.columns().iter().all(|c| c.max_rep_level() == 0);
+                if !full && flat {
+                    let index = Index::read(&mut input, bytes, schema.num_columns())?;
+                    envelope.extend_from_slice(input.0);
+                    let opts = ParquetMetaDataOptions::default().with_schema(schema);
+                    let metadata =
+                        ParquetMetaDataReader::decode_metadata_with_options(&envelope, Some(&opts))
+                            .ok()?;
+                    return Some((metadata, Some(index)));
+                }
                 let mut groups = Vec::new();
                 for _ in input.list(STRUCT)? {
                     groups.push(input.group(&schema)?)
@@ -56,7 +74,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<ParquetMetaData> {
                 let metadata =
                     ParquetMetaDataReader::decode_metadata_with_options(&envelope, Some(&opts))
                         .ok()?;
-                return Some(metadata.into_builder().set_row_groups(groups).build());
+                return Some((metadata.into_builder().set_row_groups(groups).build(), None));
             }
             _ => input.skip(ty)?,
         }
@@ -105,7 +123,7 @@ impl Compact<'_> {
             .ok()
     }
 
-    fn sort_key(&mut self) -> Option<SortingColumn> {
+    pub(super) fn sort_key(&mut self) -> Option<SortingColumn> {
         let mut id = 0;
         let mut column = None;
         let mut desc = None;
@@ -125,7 +143,7 @@ impl Compact<'_> {
         })
     }
 
-    fn column(&mut self, desc: &ColumnDescPtr) -> Option<ColumnChunkMetaData> {
+    pub(super) fn column(&mut self, desc: &ColumnDescPtr) -> Option<ColumnChunkMetaData> {
         // The parquet-rs setters consume the whole builder. Keep it out of
         // both field loops so each Thrift tag only writes its own value.
         let mut id = 0;

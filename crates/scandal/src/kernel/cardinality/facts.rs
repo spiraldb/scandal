@@ -74,6 +74,19 @@ impl ColumnFacts {
         Some((i64::try_from(lo).ok()?, i64::try_from(hi).ok()?))
     }
 
+    /// Estimate distinct integer keys by the population of a contiguous
+    /// domain. This also covers the dimension side of a join, where there
+    /// can be one row per key. If the range cannot be populated, leave the
+    /// estimate unknown. Clamping a sparse range to the number of rows
+    /// would suggest uniqueness. This estimate never proves uniqueness.
+    #[must_use]
+    pub fn estimated_integer_distinct(self, rows: u64) -> Option<u64> {
+        let (lo, hi) = self.integer_bounds()?;
+        let span = u64::try_from(i128::from(hi) - i128::from(lo) + 1).ok()?;
+        let values = rows.checked_sub(self.nulls.unwrap_or(0))?;
+        (span != 0 && span <= values).then_some(span)
+    }
+
     /// Only exact extrema on a non-null column can supply both host extrema
     /// and proof of zero nulls.
     #[must_use]

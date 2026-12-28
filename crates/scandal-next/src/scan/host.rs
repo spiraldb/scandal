@@ -196,6 +196,11 @@ pub(crate) fn paid(data: ByteBuffer, credit: impl Send + Sync + 'static) -> Byte
 }
 
 impl Read {
+    #[cfg(test)]
+    pub(crate) fn speculative(&self) -> bool {
+        matches!(&self.completion, Some(Completion::Scan(f, _)) if !f.waiting(|u| u.waiting().is_some()))
+    }
+
     #[cfg(feature = "gather")]
     pub(crate) fn gather(
         flight: crate::reads::Flight<crate::gather::Gather>,
@@ -426,6 +431,14 @@ impl Drop for Worker {
 }
 
 impl Worker {
+    /// After Output, exclude time spent driving reads from the downstream
+    /// sample. Pass None if another task consumes the batch independently.
+    pub fn handoff(&mut self, now: Option<u64>) {
+        if let Some(worker) = &mut self.0 {
+            worker.handoff(now)
+        }
+    }
+
     fn with_driver<T>(
         &mut self,
         run: impl FnOnce(&ScanState, &mut WorkerState) -> VortexResult<T>,

@@ -49,13 +49,17 @@ impl Program {
         let start = now();
         // A stable unary test on a whole page can serve both neighbours.
         let c = self.query.conditions.get(id);
+        #[cfg(test)]
+        if self.query.top.is_some() && c.is_advice() && c.input.columns.len() > 1 {
+            super::super::tests::FULL.set(super::super::tests::FULL.get() + 1);
+        }
+        let version = c.generation();
         let mut evaluated = 0;
         let mut unary = |rows: &Range<u64>, array: &ArrayRef| {
             evaluated += array.len() as u64;
             let mut ctx = self.ctx.clone();
             let ordinary = |array: &ArrayRef, ctx: &mut vortex_array::ExecutionCtx| {
-                let batch = c.input.build(array.len(), |_| Ok(array.clone()))?;
-                c.filter(&batch, ctx)
+                c.filter_column(array, ctx)
             };
             match search.filter(|s| s.current(c)) {
                 Some(s) => s.filter(rows, array, &mut ctx, now, ordinary),
@@ -88,7 +92,7 @@ impl Program {
             }
             RowSet::union_all(hits)
         } else if let [col] = c.input.columns[..]
-            && search.is_some()
+            && (search.is_some() || !c.can_fail())
         {
             let array = selected(&cols[col], span, under)?;
             under.try_intersect_by_rank(&unary(span, &array)?)?
@@ -100,7 +104,7 @@ impl Program {
             under.try_intersect_by_rank(&c.filter(&batch, &mut self.ctx.clone())?)?
         };
         seat.2.push((
-            Goal::Test(id),
+            (Goal::Test(id), version),
             under.len(),
             under.len() - hits.len(),
             span.end - span.start,
@@ -152,6 +156,9 @@ impl File {
             let best = self
                 .pick(d, i, &mut facts, None)
                 .expect("only resident tests");
+            if facts.1.is_empty() {
+                break;
+            }
             let id = facts.1.remove(best);
             facts.0 = d.program.test_rows(
                 (id, d.program.query.conditions.get(id).search().as_ref()),

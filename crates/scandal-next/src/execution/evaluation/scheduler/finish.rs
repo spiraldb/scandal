@@ -23,7 +23,7 @@ impl Term {
         }
     }
 
-    fn total(self) -> f64 {
+    pub fn total(self) -> f64 {
         self.cost + self.cpu
     }
 }
@@ -34,6 +34,7 @@ pub(super) struct Finish<'a> {
     pub terms: &'a [Term],
     shared: &'a [Bill],
     wait: f64,
+    prepaid: Option<usize>,
     best: (usize, f64),
 }
 
@@ -43,76 +44,84 @@ impl<'a> Finish<'a> {
             terms,
             shared,
             wait,
+            prepaid: None,
             best: (0, 0.),
         };
         plan.best = plan.rank(None);
         plan
     }
 
-    fn rank(&self, change: Option<(usize, Term)>) -> (usize, f64) {
+    // Pay an input once, at its first use in this order. The winner
+    // of the previous move may already own some of these inputs.
+    pub fn rank(&self, change: Option<(usize, Term)>) -> (usize, f64) {
         let term = |i| change.filter(|c| c.0 == i).map_or(self.terms[i], |c| c.1);
         let mut best = (usize::MAX, 0.);
-        let mut prefix = Term::default();
         for i in 0..self.terms.len() {
-            let t = term(i);
-            if t.omitted {
+            if term(i).omitted || term(i).guarded && best.0 != usize::MAX {
                 continue;
             }
-            if self.shared.is_empty() {
-                // Swapping past the prefix leaves both survival products
-                // unchanged. The suffix cancels from the difference in F.
-                let original = prefix.then(t);
-                let delta = t.then(prefix).total() - original.total();
-                if best.0 == usize::MAX || !t.guarded && delta < best.1 {
-                    best = (i, delta);
+            let mut paid = SmallVec::<[usize; 16]>::new();
+            if let Some(k) = self.prepaid {
+                paid.extend(self.shared[k].iter().map(|x| x.0));
+            }
+            let mut sum = Term::default();
+            for j in std::iter::once(i).chain((0..self.terms.len()).filter(|&j| j != i)) {
+                let mut item = term(j);
+                if item.omitted {
+                    continue;
                 }
-                prefix = original;
-            } else if best.0 == usize::MAX || !t.guarded {
-                // A move may change the first buyer of an input.
-                let mut sum = Term::default();
-                for j in std::iter::once(i).chain((0..self.terms.len()).filter(|&j| j != i)) {
-                    let mut item = term(j);
-                    if item.omitted {
-                        continue;
-                    }
-                    let mut all = !self.shared[j].is_empty();
-                    for &(key, ns) in &self.shared[j] {
-                        let bought = |k: usize| {
-                            !term(k).omitted && self.shared[k].iter().any(|b| b.0 == key)
-                        };
-                        if j != i && (bought(i) || (0..j).any(bought)) {
-                            item.cost -= ns;
+                if let Some(bill) = self.shared.get(j) {
+                    let start = paid.len();
+                    for &(key, ns) in bill {
+                        if paid.contains(&key) {
+                            item.cost -= ns
                         } else {
-                            all = false;
+                            paid.push(key)
                         }
                     }
-                    if all {
+                    if !bill.is_empty() && paid.len() == start {
                         item.cost -= self.wait
                     }
                     item.cost = item.cost.max(0.);
-                    sum = sum.then(item);
                 }
-                if best.0 == usize::MAX || sum.total() < best.1 {
-                    best = (i, sum.total());
-                }
+                sum = sum.then(item);
+            }
+            if best.0 == usize::MAX || sum.total() < best.1 {
+                best = (i, sum.total())
             }
         }
-        (best.0, best.1 + prefix.total())
+        best
+    }
+
+    // A passive proof can only avoid work still outstanding after the
+    // winner. Its exact inputs have been bought even if another term uses them.
+    pub fn remaining(
+        &self,
+        tail: &'a mut [Term],
+        head: usize,
+        residual: Option<(usize, f64)>,
+    ) -> Self {
+        let mut prepaid = None;
+        if let Some((k, cost)) = residual {
+            tail[k].cost = (cost - tail[k].cpu).max(0.);
+        } else {
+            tail[head].omitted = true;
+            prepaid = (!self.shared.is_empty()).then_some(head);
+        }
+        let mut rest = Self {
+            terms: tail,
+            prepaid,
+            ..*self
+        };
+        rest.best = rest.rank(None);
+        rest
     }
 
     pub fn base(&self) -> (usize, f64) {
         self.best
     }
 
-    pub fn exposed(&self, ready: bool) -> f64 {
-        if ready {
-            self.terms[self.best.0].total().min(self.wait)
-        } else {
-            0.
-        }
-    }
-
-    fn changed(&self, i: usize, t: Term) -> f64 {
+    pub fn changed(&self, i: usize, t: Term) -> f64 {
         self.rank(Some((i, t))).1
     }
 }
@@ -280,7 +289,7 @@ mod tests {
         let plan = Finish::new(&terms, &[], 30.);
         let (head, base) = plan.base();
         assert_eq!(head, 0);
-        assert!(paid.after(&plan, 1) + plan.exposed(true) > base);
+        assert!(paid.after(&plan, 1) + terms[head].total().min(30.) > base);
     }
 
     #[test]
@@ -361,7 +370,7 @@ mod tests {
         for n in 1..=5 {
             let bills = vec![Bill::from_slice(&[(0, 1.)]); n];
             for _ in 0..128 {
-                let terms = (0..n)
+                let mut terms = (0..n)
                     .map(|_| {
                         let cut = draw() / 16.;
                         Term {
@@ -372,10 +381,17 @@ mod tests {
                         }
                     })
                     .collect::<Vec<_>>();
+                // Omit a suffix of optional tests from the continuation.
+                // Enumerate leaving them all out and each legal insertion.
+                let kept = 1 + draw() as usize % n;
+                for t in &mut terms[kept..] {
+                    t.omitted = true;
+                    t.guarded = false;
+                }
                 for shared in [false, true] {
                     let mut best = [f64::INFINITY; 7];
                     visit(
-                        &mut (0..n).collect::<Vec<_>>(),
+                        &mut (0..kept).collect::<Vec<_>>(),
                         0,
                         &terms,
                         shared,
@@ -386,9 +402,26 @@ mod tests {
                     assert_eq!(f, best[2 + head]);
                     assert_eq!(f, best[1]);
                     assert!(f >= best[0]);
-                    if n <= 2 {
+                    if kept <= 2 {
                         assert_eq!(f, best[0]);
                     }
+                    let (mut actual, mut expected) = (f, best[1]);
+                    for k in kept..n {
+                        let mut bids = [f64::INFINITY; 7];
+                        let mut order = (0..kept).chain([k]).collect::<Vec<_>>();
+                        visit(&mut order, 0, &terms, shared, &mut bids);
+                        let cost = plan.changed(
+                            k,
+                            Term {
+                                omitted: false,
+                                ..terms[k]
+                            },
+                        );
+                        assert_eq!(cost, bids[1]);
+                        expected = expected.min(bids[1]);
+                        actual = actual.min(cost);
+                    }
+                    assert_eq!(actual, expected);
                 }
             }
         }

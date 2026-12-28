@@ -64,12 +64,14 @@ impl Inputs {
         let args = std::mem::take(&mut self.args);
         let read = |s: &Address| io::bytes(&args, s);
         let at = Arrived::new(&read, &d.program.ctx, scope);
+        let local = rows.shifted_back(self.base);
+        let coarse = |input: &mut Self| {
+            *input = Self::new(input.plan.clone(), input.base, &local, scope)?;
+            input.finer = None;
+            Ok(())
+        };
         let Some(fine) = at.plan(&cell).ok().flatten() else {
-            // If the description is unusable the coarse plan still suffices.
-            let local = rows.shifted_back(self.base);
-            *self = Self::new(self.plan.clone(), self.base, &local, at.scope)?;
-            self.finer = None;
-            return Ok(());
+            return coarse(self);
         };
         let (stream, mask) = match self.plan.shape() {
             Shape::Validity { child, valid } => (child, Some(valid)),
@@ -82,28 +84,17 @@ impl Inputs {
         };
         // A single block gives no spacing between internal boundaries.
         if pages > 1 {
-            d.program.rates.rcu(|old| {
-                let mut book = Book::clone(old);
-                book.record_width(col, fine.rows().div_ceil(pages as u64));
-                Arc::new(book)
-            });
+            d.program.rates[&Goal::Field(col)].record_width(fine.rows().div_ceil(pages as u64));
         }
         let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
         if records && d.io.whole(stream, self.base, rows) {
-            *self = Self::new(
-                self.plan.clone(),
-                self.base,
-                &rows.shifted_back(self.base),
-                at.scope,
-            )?;
-            self.finer = None;
-            return Ok(());
+            return coarse(self);
         }
         let fine = match mask {
             Some(valid) => Arc::new(ColumnPlan::nullable(fine, valid.clone())?),
             None => fine,
         };
-        let mut next = Self::new(fine, self.base, &rows.shifted_back(self.base), at.scope)?;
+        let mut next = Self::new(fine, self.base, &local, scope)?;
         if records {
             for (addr, _) in &mut next.args {
                 addr.record = true;
@@ -131,92 +122,71 @@ impl File {
         after: &Await<'_, Op, Seat, ScanTypes>,
     ) -> Args {
         let mut pending = vec![];
-        for want in fields {
+        for want in fields.wants {
             let (col, i, open) = match want {
                 Want::Page(col, i, open) => (col, i, open),
-                Want::Values(i, args) => {
+                Want::Evidence(i, goal, args) => {
                     io::fetch(
                         d,
                         self.position(i),
                         after,
                         &mut pending,
-                        Some((self.g, Goal::Entries)),
+                        Some((self.g, goal)),
                         i,
                         &args,
                     );
                     continue;
                 }
-                Want::Proof(i, index) => {
-                    io::fetch(
-                        d,
-                        self.position(i),
-                        after,
-                        &mut pending,
-                        Some((self.g, Goal::Map)),
-                        i,
-                        &self.cold[index].args,
-                    );
-                    continue;
-                }
             };
-            let key = self.cols[col].0;
+            let column = &self.cols[col];
+            let key = column.0;
+            let page = &column.2[i];
             let slot = &self.inputs[col][i];
             let mut guard = slot.lock();
             let Some(input) = guard.as_ref() else {
                 assert!(!open);
                 continue;
             };
-            let Some(cell) = &input.finer else {
-                io::fetch(
-                    d,
-                    self.at + self.cols[col].2[i].rows.start,
-                    after,
-                    &mut pending,
-                    open.then_some((self.g, Goal::Open(key))),
-                    i,
-                    &input.args,
-                );
-                continue;
-            };
-            // Never speculate across an unresolved choice. Take stretch locks before inputs.
-            if !open {
-                continue;
-            }
-            let cell = cell.clone();
-            drop(guard);
-            let page = &self.cols[col].2[i];
-            let live = self.live_rows(page);
-            guard = slot.lock();
-            let input = guard.as_mut().unwrap();
-            let n = page.rows.end - page.rows.start;
             let mut goal = Goal::Open(key);
-            if !live.is_empty() && live.len() < n {
-                let mut spans = SmallVec::<[Address; 4]>::new();
-                let mut cells = SmallVec::<[Arc<dyn AnyCell>; 4]>::new();
-                crate::decode::needs(
-                    &[crate::plan::Need::Value(cell.erase())],
-                    &self.scope,
-                    &mut spans,
-                    &mut cells,
-                );
-                let index = spans.iter().filter_map(|a| self.scope.unpaid(a));
-                if input.refinement_pays(d, key, &page.rows, &live, index) {
-                    input.direct = 0;
-                    input.args = self.scope.keyed(spans.into_vec()).0;
-                    goal = Goal::Field(key);
+            if let Some(cell) = &input.finer {
+                // Never speculate across an unresolved choice. Take stretch locks before inputs.
+                if !open {
+                    continue;
                 }
-            }
-            if goal == Goal::Open(key) {
-                input.finer = None
+                let cell = cell.clone();
+                drop(guard);
+                let live = self.live_rows(page);
+                guard = slot.lock();
+                let input = guard.as_mut().unwrap();
+                let n = page.rows.end - page.rows.start;
+                if !live.is_empty() && live.len() < n {
+                    let mut spans = SmallVec::<[Address; 4]>::new();
+                    let mut cells = SmallVec::<[Arc<dyn AnyCell>; 4]>::new();
+                    crate::decode::needs(
+                        &[crate::plan::Need::Value(cell.erase())],
+                        &self.scope,
+                        &mut spans,
+                        &mut cells,
+                    );
+                    let index = spans.iter().filter_map(|a| self.scope.unpaid(a));
+                    if input.refinement_pays(d, key, &page.rows, &live, index, fields.at) {
+                        input.direct = 0;
+                        input.args = self.scope.keyed(spans.into_vec()).0;
+                        goal = Goal::Field(key);
+                    }
+                }
+                if goal == Goal::Open(key) {
+                    input.finer = None
+                }
             }
             io::fetch(
                 d,
-                self.at + self.cols[col].2[i].rows.start,
+                self.at + page.rows.start,
                 after,
                 &mut pending,
-                Some((self.g, goal)),
+                open.then_some((self.g, goal)),
                 i,
-                &input.args,
+                &guard.as_ref().unwrap().args,
             );
         }
         pending
@@ -317,12 +287,15 @@ impl File {
                 let seen = &mut state.2[buy.id.0 as usize];
                 seen.entries = true;
                 drop(state);
+                let age = d.program.rates[&Goal::Test(buy.id)]
+                    .get(buy.version)
+                    .opportunities;
                 d.learning[&(buy.id, col, Kind::Dictionary)].observe(
                     buy,
                     hit,
                     hit,
                     now().saturating_sub(start),
-                    d.program.rates.load().batches(Goal::Test(buy.id)),
+                    age,
                 );
                 return self.choose(d, push, fields, Goal::Entries, i, None);
             }
@@ -351,7 +324,8 @@ impl File {
                 let previous = self.proofs.load();
                 let tests = &previous.as_ref().unwrap().1;
                 let before = self.undecided(range, tests, id);
-                let read = |s: &Address| io::bytes(args, s);
+                let inputs = std::mem::take(&mut *args.lock());
+                let read = |s: &Address| io::bytes(&inputs, s);
                 let at = Arrived::new(&read, &program.ctx, &self.scope);
                 let (mut decided, mut rejected) = (0, 0);
                 if let Some(table) = program.table(cell, &at) {
@@ -368,12 +342,15 @@ impl File {
                 let history = &d.learning[&(id, *col, *kind)];
                 if !before.is_empty() {
                     let rows = before.len() as f64;
+                    let age = program.rates[&Goal::Test(id)]
+                        .get(buy.version)
+                        .opportunities;
                     history.observe(
                         buy,
                         decided as f64 / rows,
                         rejected as f64 / rows,
                         elapsed,
-                        program.rates.load().batches(Goal::Test(id)),
+                        age,
                     );
                 } else {
                     history.withdraw(buy);
@@ -389,8 +366,7 @@ impl File {
         let (live, pending, ..) = &mut *state;
         pending.retain(|id| !live.difference(&tests[id.0 as usize].1).is_empty());
         drop(state);
-        self.choose(d, push, fields, Goal::Entries, i, None)?;
-        Ok(())
+        self.choose(d, push, fields, Goal::Entries, i, None)
     }
 }
 

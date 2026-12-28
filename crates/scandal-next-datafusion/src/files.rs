@@ -7,12 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
-use {
-    rustix::io::{ReadWriteFlags, preadv2},
-    std::io::IoSliceMut,
-    std::os::unix::fs::FileExt,
-    vortex_buffer::ByteBufferMut,
-};
+use {std::os::fd::AsRawFd, std::os::unix::fs::FileExt, vortex_buffer::ByteBufferMut};
 
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
@@ -34,19 +29,22 @@ use vortex_session::VortexSession;
 pub enum Format {
     Parquet,
     Vortex,
+    DuckDb,
 }
 
 impl Format {
     pub fn of(path: &Path) -> Option<Self> {
         match path.extension()?.to_str()? {
             "parquet" => Some(Self::Parquet),
+            "duckdb" => Some(Self::DuckDb),
             "vortex" => Some(Self::Vortex),
             _ => None,
         }
     }
 
-    fn open(self, object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
+    fn open(self, object: u32, len: u64, session: &VortexSession, table: &str) -> Cell<Arc<Plan>> {
         match self {
+            Self::DuckDb => scandal_next_duckdb::open(object, table, session),
             Self::Parquet => scandal_next_parquet::open(object, len, session),
             Self::Vortex => scandal_next_vortex::open(object, len, session),
         }
@@ -55,7 +53,7 @@ impl Format {
     /// Vortex copies buffers that are not aligned, and a read of the engine does not say what it needs.
     fn alignment(self) -> Alignment {
         match self {
-            Self::Parquet => Alignment::none(),
+            Self::Parquet | Self::DuckDb => Alignment::none(),
             Self::Vortex => scandal_next_vortex::ALIGNMENT,
         }
     }
@@ -144,7 +142,7 @@ impl Location {
         ))
     }
 
-    fn format(&self) -> VortexResult<Format> {
+    pub(crate) fn format(&self) -> VortexResult<Format> {
         let path = match self {
             Self::Path(path) => path.as_path(),
             Self::Object(_, url) => Path::new(url.prefix().as_ref()),
@@ -160,7 +158,7 @@ pub(crate) struct Local {
     #[cfg(target_os = "linux")]
     eligible: bool,
     #[cfg(target_os = "linux")]
-    partial: Option<(Span, ByteBufferMut, usize)>,
+    partial: Option<(Span, ByteBufferMut)>,
 }
 
 pub(crate) type LocalReader = Reader<Local>;
@@ -214,18 +212,33 @@ impl FileOps for Local {
                 return Ok(None);
             }
             self.partial = None;
-            let mut buf = ByteBufferMut::zeroed_aligned(len, self.alignment);
-            let n = preadv2(
-                self.file.as_ref(),
-                &mut [IoSliceMut::new(buf.as_mut_slice())],
-                span.offset,
-                ReadWriteFlags::NOWAIT,
-            )
-            .unwrap_or(0);
+            let mut buf = ByteBufferMut::with_capacity_aligned(len, self.alignment);
+            let iov = libc::iovec {
+                iov_base: buf.spare_capacity_mut()[..len].as_mut_ptr().cast(),
+                iov_len: len,
+            };
+            let offset = libc::off_t::try_from(span.offset)?;
+            // SAFETY: iov describes the exclusive spare slice above, and
+            // the descriptor and buffer stay live through the syscall.
+            let rc =
+                unsafe { libc::preadv2(self.file.as_raw_fd(), &iov, 1, offset, libc::RWF_NOWAIT) };
+            let n = if rc < 0 {
+                let error = std::io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::EAGAIN | libc::EINTR) => {}
+                    Some(libc::EOPNOTSUPP | libc::ENOSYS) => self.eligible = false,
+                    _ => return Err(error.into()),
+                }
+                0
+            } else {
+                usize::try_from(rc)?
+            };
+            // SAFETY: preadv2 initialized exactly this prefix (at most len).
+            unsafe { buf.set_len(n) };
             if n == len {
                 return Ok(Some(buf.freeze()));
             }
-            self.partial = Some((span, buf, n));
+            self.partial = Some((span, buf));
             return Ok(None);
         }
         #[cfg(not(target_os = "linux"))]
@@ -233,9 +246,11 @@ impl FileOps for Local {
             return Ok(None);
         }
         #[cfg(target_os = "linux")]
-        if let Some((prefix, mut buf, n)) = self.partial.take()
+        if let Some((prefix, mut buf)) = self.partial.take()
             && prefix == span
         {
+            let n = buf.len();
+            buf.push_n(0, len - n);
             self.file
                 .read_exact_at(&mut buf.as_mut_slice()[n..], span.offset + n as u64)?;
             return Ok(Some(buf.freeze()));
@@ -253,6 +268,7 @@ pub struct Files(
     pub(crate) scandal_next::files::Files<Location, Version>,
     pub(crate) Arc<Store>,
     pub(crate) Arc<Link>,
+    Option<String>,
 );
 
 impl Files {
@@ -269,7 +285,7 @@ impl Files {
 
     #[cfg(test)]
     pub(crate) async fn open(places: Vec<Location>) -> VortexResult<Arc<Self>> {
-        let files = Self::new(places, Store::new(usize::MAX))?;
+        let files = Self::new(places, Store::new(usize::MAX), None)?;
         files
             .read(Span {
                 object: 0,
@@ -280,7 +296,11 @@ impl Files {
         Ok(files)
     }
 
-    pub(crate) fn new(places: Vec<Location>, store: Arc<Store>) -> VortexResult<Arc<Self>> {
+    pub(crate) fn new(
+        places: Vec<Location>,
+        store: Arc<Store>,
+        table: Option<String>,
+    ) -> VortexResult<Arc<Self>> {
         let link = if places.iter().all(|p| matches!(p, Location::Path(_))) {
             LinkEstimate::LOCAL_DISK
         } else {
@@ -293,6 +313,7 @@ impl Files {
             }),
             store,
             Arc::new(Link::new(link)),
+            table,
         ));
         if files.len() == 0 {
             vortex_bail!("a table needs a file")
@@ -309,6 +330,7 @@ impl Files {
             u32::try_from(i).ok()?,
             version.len(),
             session,
+            self.3.as_deref().unwrap_or_default(),
         ))
     }
 
@@ -391,14 +413,18 @@ impl Files {
     /// Both formats start with the same suffix. Its response pins the
     /// revision just like HEAD. When the parsed footer might already be
     /// shared, discover only the revision and let Load check for reuse.
-    pub(crate) async fn first(
+    pub(crate) async fn load(
         self: &Arc<Self>,
+        i: usize,
         session: &VortexSession,
         bank: Arc<Memory>,
     ) -> VortexResult<Arc<Plan>> {
-        let location = &self.0.locations[0];
+        let location = &self.0.locations[i];
+        let object = u32::try_from(i)?;
         let trailer = if let Location::Object(store, url) = location
             && self.1.is_empty()
+            && self.3.is_none()
+            && self.0.version(i).is_none()
         {
             let options = GetOptions {
                 range: Some(GetRange::Suffix(Span::TRAILER_BYTES)),
@@ -410,11 +436,11 @@ impl Files {
                 .await
                 .map_err(|e| vortex_err!("{url}: {e}"))?;
             let size = result.meta.size;
-            let span = Span::trailer(0, size);
+            let span = Span::trailer(object, size);
             if result.range != (span.offset..size) {
                 vortex_bail!("{url}: {:?} came for trailer {span:?}", result.range)
             }
-            self.0.pin(0, Version::Store(result.meta.clone()))?;
+            self.0.pin(i, Version::Store(result.meta.clone()))?;
             self.0.issue(span);
             let bytes = result
                 .bytes()
@@ -427,7 +453,7 @@ impl Files {
             ))
         } else {
             self.read(Span {
-                object: 0,
+                object,
                 offset: 0,
                 len: 0,
             })
@@ -435,13 +461,11 @@ impl Files {
             None
         };
         let root = self
-            .footer(0, session)
+            .footer(i, session)
             .ok_or_else(|| vortex_err!("missing schema footer"))?;
         let progress = Arc::new(Notify::new());
         let wake = Arc::clone(&progress);
-        let load = Load::with_bank(&root, session, &self.0.objects, bank, move || {
-            wake.notify_one()
-        });
+        let load = Load::with_bank(&root, session, &[], bank, move || wake.notify_one());
         let mut load = load.with_link(
             Some(Arc::clone(&self.1)),
             Arc::clone(&self.2),
@@ -690,16 +714,16 @@ async fn a_short_inline_read_resumes_on_the_same_descriptor() {
     assert!(files.try_local(span, &mut reader, false).unwrap().is_none());
     assert!(reader.lend().is_none());
     files.read_local(span, &mut reader).unwrap();
-    let mut buf = ByteBufferMut::zeroed_aligned(4, Format::Parquet.alignment());
+    let mut buf = ByteBufferMut::zeroed_aligned(2, Format::Parquet.alignment());
     // Distinguish a resumed prefix from a repeated read.
     buf.as_mut_slice()[..2].copy_from_slice(b"AB");
     let (mut local, _) = Local::open(&(), &files.0.locations[0]).unwrap();
-    local.partial = Some((span, buf.clone(), 2));
+    local.partial = Some((span, buf.clone()));
     assert_eq!(
         local.read(&(), span, true).unwrap().unwrap().as_slice(),
         b"ABcd"
     );
-    local.partial = Some((span, buf, 2));
+    local.partial = Some((span, buf));
     let other = Span {
         offset: 1,
         len: 3,

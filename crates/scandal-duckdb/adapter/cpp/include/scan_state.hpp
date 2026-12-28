@@ -17,6 +17,8 @@ static_assert(sizeof(idx_t) == 8);
 struct VortexBindResult {
     vector<LogicalType> &return_types;
     vector<Identifier> &names;
+    vector<Value> *constants = nullptr;
+    bool union_by_name = false;
 };
 
 bool is_table_scan(const BoundTableFunction &function);

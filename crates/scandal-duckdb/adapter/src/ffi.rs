@@ -7,8 +7,6 @@ use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::ptr;
 
-use scandal_next::scan::{OrderKey, TopN};
-use scandal_next::plan::FloatOrder;
 use crate::convert::can_push_expression;
 use crate::cpp;
 use crate::duckdb::AggregatePushdownInput;
@@ -46,6 +44,8 @@ use crate::table_scan::table_scan_bind;
 use crate::table_scan::table_scan_init_global;
 use crate::table_scan::table_scan_init_local;
 use crate::table_scan::table_scan_scan;
+use scandal_next::plan::FloatOrder;
+use scandal_next::scan::{OrderKey, TopN};
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
@@ -207,7 +207,9 @@ pub unsafe extern "C-unwind" fn duckdb_table_function_pushdown_expression(
 /// The optimizer holds a live table scan bind throughout this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_vx_next_rows(bind: *const c_void) -> bool {
-    let Some(bind) = (unsafe { bind.cast::<BindState>().as_ref() }) else { return false };
+    let Some(bind) = (unsafe { bind.cast::<BindState>().as_ref() }) else {
+        return false;
+    };
     bind.pinned_reader && bind.unnest.is_none() && !bind.has_reduction()
 }
 
@@ -217,17 +219,39 @@ pub unsafe extern "C-unwind" fn duckdb_vx_next_rows(bind: *const c_void) -> bool
 /// The optimizer has exclusive access to the table scan bind.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_vx_topn_key(
-    bind: *mut c_void, index: usize, descending: bool, nulls_first: bool,
-    limit: u64, offset: u64, ordinal: usize, count: usize,
+    bind: *mut c_void,
+    index: usize,
+    descending: bool,
+    nulls_first: bool,
+    limit: u64,
+    offset: u64,
+    ordinal: usize,
+    count: usize,
 ) -> bool {
     let bind = unsafe { bind.cast::<BindState>().as_mut() }.vortex_expect("null pointer");
-    if ordinal == 0 { bind.top_n = None; }
-    let Some(field) = bind.columns.get(index) else { return false };
-    let Ok(expr) = field.expression().bind(&bind.dtype) else { return false };
-    let key = OrderKey { expr, descending, nulls_first };
-    if !key.supported() { return false }
+    if ordinal == 0 {
+        bind.top_n = None;
+    }
+    let Some(field) = bind.columns.get(index) else {
+        return false;
+    };
+    let Ok(expr) = field.expression().bind(&bind.dtype) else {
+        return false;
+    };
+    let key = OrderKey {
+        expr,
+        descending,
+        nulls_first,
+    };
+    if !key.supported() {
+        return false;
+    }
     let top = bind.top_n.get_or_insert_with(|| TopN {
-        keys: vec![], limit, offset, float_order: FloatOrder::Canonical, complete: false,
+        keys: vec![],
+        limit,
+        offset,
+        float_order: FloatOrder::Canonical,
+        complete: false,
     });
     top.keys.push(key);
     top.complete = top.keys.len() == count;
