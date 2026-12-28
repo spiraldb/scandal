@@ -11,7 +11,8 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use super::{Children, ColumnPlan, Plan, Shape};
 
 #[derive(Default)]
-pub(super) struct FileFields {
+pub(super) struct FileMetadata {
+    pub(super) counts: Option<Arc<[super::Count]>>,
     iceberg: Option<Vec<IcebergField>>,
     columns: Option<Vec<Option<usize>>>,
 }
@@ -36,12 +37,12 @@ impl Plan {
 
     pub fn with_iceberg_ids(mut self, fields: Vec<IcebergField>) -> VortexResult<Self> {
         self.check_fields(fields.len())?;
-        self.file_fields.get_or_insert_default().iceberg = Some(fields);
+        self.file_metadata.get_or_insert_default().iceberg = Some(fields);
         Ok(self)
     }
 
     pub fn iceberg_ids(&self) -> Option<&[IcebergField]> {
-        self.file_fields.as_ref()?.iceberg.as_deref()
+        self.file_metadata.as_ref()?.iceberg.as_deref()
     }
 
     /// Nonordinal storage indexes for a fragment manifest. A structural field
@@ -52,7 +53,7 @@ impl Plan {
         for index in columns.iter().flatten() {
             vortex_ensure!(unique.insert(*index), "duplicate physical column {index}");
         }
-        self.file_fields.get_or_insert_default().columns = Some(columns);
+        self.file_metadata.get_or_insert_default().columns = Some(columns);
         Ok(self)
     }
 
@@ -104,7 +105,7 @@ impl Plan {
             return Ok(self.clone());
         }
         let flags = ColumnPlan::any_flag(self.rows, parts)?;
-        let mut group = Self::deletes(self.clone(), Arc::new(flags))?;
+        let mut group = Self::deletes(self.clone(), flags)?;
         group.held = held;
         Ok(Arc::new(group))
     }
@@ -112,7 +113,7 @@ impl Plan {
     /// Bind by storage index. The fragment applies file deletes to all columns
     /// with `with_file_deletes`, even if this column is never requested.
     pub fn physical_column(&self, column: usize, target: &DType) -> VortexResult<Arc<ColumnPlan>> {
-        let ordinal = match self.file_fields.as_ref().and_then(|f| f.columns.as_ref()) {
+        let ordinal = match self.file_metadata.as_ref().and_then(|f| f.columns.as_ref()) {
             Some(fields) => fields
                 .iter()
                 .position(|&index| index == Some(column))

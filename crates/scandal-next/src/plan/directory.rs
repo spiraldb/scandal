@@ -261,11 +261,17 @@ fn project(
     let fields = dtype.as_struct_fields().clone();
     let nested = session.clone();
     let mut plan = match file.shape() {
-        Shape::Concat { row_ends, .. } => {
+        Shape::Concat { children, row_ends } => {
             let schema = dtype.clone();
-            Plan::lazy(dtype.clone(), Arc::clone(row_ends), move |i| {
-                project(&source.get(i)?, &schema, &map, &nested)
-            })?
+            let group = move |i| project(&source.get(i)?, &schema, &map, &nested);
+            if !file.is_dense() && matches!(children, Children::Resident(_)) {
+                let groups = (0..row_ends.len())
+                    .map(group)
+                    .collect::<VortexResult<_>>()?;
+                Plan::concat(dtype.clone(), groups)?
+            } else {
+                Plan::lazy(dtype.clone(), Arc::clone(row_ends), group)?
+            }
         }
         Shape::Struct { .. } => Plan::group(
             rows,
@@ -296,6 +302,9 @@ fn project(
         _ => vortex_bail!("expected a file or row group"),
     };
     plan.dense = file.dense;
+    if let Some(counts) = file.file_metadata.as_ref().and_then(|f| f.counts.clone()) {
+        plan.file_metadata.get_or_insert_default().counts = Some(counts);
+    }
     // Remapping fields changes neither the object namespace nor the held inputs.
     plan.objects = Arc::clone(&file.objects);
     plan.held.clone_from(&file.held);

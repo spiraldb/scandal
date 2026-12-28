@@ -682,7 +682,7 @@ impl Program {
             let Shape::Deletes { deleted, .. } = node.shape() else {
                 continue;
             };
-            if deleted.mask_sum(&self.ctx) == Some(0) {
+            if deleted.mask_sum(self.ctx.session()) == Some(0) {
                 continue;
             }
             match tops.last_mut() {
@@ -705,19 +705,15 @@ impl Program {
             ));
             Ok(())
         };
-        for (range, mut all) in tops.into_iter().chain([(rows..rows, vec![])]) {
+        for (range, all) in tops.into_iter().chain([(rows..rows, vec![])]) {
             if through < range.start {
                 let flags = ColumnPlan::constant(range.start - through, false.into());
                 append(through..range.start, Arc::new(flags))?;
             }
             through = range.end;
-            match all.len() {
-                0 => (),
-                1 => append(range, all.pop().unwrap().1)?,
-                _ => append(
-                    range.clone(),
-                    Arc::new(ColumnPlan::any_flag(range.end - range.start, all)?),
-                )?,
+            if !all.is_empty() {
+                let flags = ColumnPlan::any_flag(range.end - range.start, all)?;
+                append(range, flags)?;
             }
         }
         Ok(())

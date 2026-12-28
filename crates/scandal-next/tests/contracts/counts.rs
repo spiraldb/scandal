@@ -1,7 +1,7 @@
 //! Enumerate the masks a file might have, given just the facts available at bind.
 use super::*;
 use scandal::plan::AggRequest;
-use scandal_next::plan::{Span, Step};
+use scandal_next::plan::{Count, Directory, Span, Step};
 
 #[path = "../../../delete_flags.rs"]
 mod delete_flags;
@@ -17,6 +17,8 @@ fn check(seed: u64) {
         (state >> 32) % n
     };
     let mut files = vec![];
+    let mut slots = vec![];
+    let mut addresses = RowSet::empty();
     let mut objects = vec![];
     let mut expected = vec![];
     let mut truth = 0;
@@ -26,6 +28,9 @@ fn check(seed: u64) {
         let rows = 1 + draw(7);
         let all = (1u8 << rows) - 1;
         let mut plan = group(vec![ints(0..rows as i64)]);
+        // A directory mask also contains addresses outside the record prefix.
+        slots.push(Count::new(rows));
+        let gap = RowSet::from_range(rows..rows + 1);
         let mut deleted = 0u8;
         let mut possible = vec![0u8];
         let first = objects.len();
@@ -34,6 +39,11 @@ fn check(seed: u64) {
             if layer == embedded {
                 // The next mask applies to the whole file, including embedded deletes.
                 plan = Arc::new(Plan::concat(plan.dtype().clone(), vec![plan]).unwrap());
+                if draw(2) == 0 {
+                    plan = group(vec![ints(0..rows as i64)])
+                        .with_file_deletes(&plan)
+                        .unwrap();
+                }
             }
             let bits = match draw(6) {
                 0 => 0,
@@ -46,7 +56,12 @@ fn check(seed: u64) {
                 for mask in &mut possible {
                     *mask |= bits;
                 }
-                ColumnPlan::flags(rows, Cell::ready(positions(bits)))
+                if draw(2) == 0 {
+                    let array = BoolArray::from_iter((0..rows).map(|i| bits & (1 << i) != 0));
+                    ColumnPlan::resident(array.into_array())
+                } else {
+                    Arc::new(ColumnPlan::flags(rows, Cell::ready(positions(bits))))
+                }
             } else {
                 let size = (draw(2) == 0).then_some(u64::from(bits.count_ones()));
                 let mut unions = vec![false; usize::from(all) + 1];
@@ -66,10 +81,17 @@ fn check(seed: u64) {
                 objects.push([bits]);
                 expected.push(usize::from(size != Some(0)));
                 let set = Cell::read(span, |b| Ok(Step::Ready(positions(b[0]), 0)));
-                delete_flags::flags(rows, set, size, &SESSION).unwrap()
+                let flags = Arc::new(delete_flags::flags(rows, set, size, &SESSION).unwrap());
+                if draw(2) == 0 {
+                    Arc::new(ColumnPlan::concat(flags.dtype().clone(), vec![flags]).unwrap())
+                } else {
+                    flags
+                }
             };
-            plan = Arc::new(Plan::deletes(plan, Arc::new(flags)).unwrap());
+            plan = Arc::new(Plan::deletes(plan, flags).unwrap());
         }
+        let mask = positions(deleted).union(&gap);
+        addresses = addresses.union(&mask.shifted_forward(file * Directory::STRIDE).unwrap());
         let survivors = |mask: &u8| u64::from((all & !mask).count_ones());
         let actual = survivors(&deleted);
         let lo = possible.iter().map(survivors).min().unwrap();
@@ -89,6 +111,17 @@ fn check(seed: u64) {
         truth += actual;
         files.push(plan);
     }
+    let directory = Directory::lazy(files[0].dtype().clone(), slots.len(), |_| {
+        panic!("opened counted file")
+    })
+    .with_counts(slots)
+    .unwrap();
+    let directory = Plan::deleting(Arc::new(directory), Cell::ready(addresses)).unwrap();
+    assert_eq!(
+        directory.count(&SESSION).exact(),
+        Some(truth),
+        "seed {seed}"
+    );
     let plan = Arc::new(Plan::concat(files[0].dtype().clone(), files).unwrap());
     let count = plan.count(&SESSION);
     assert_eq!(

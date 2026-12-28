@@ -21,6 +21,7 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::condition::ZoneTable;
+use crate::format::Format;
 use crate::ledger::Kind;
 
 mod count;
@@ -247,6 +248,17 @@ impl<T: Send + Sync + 'static> Cell<T> {
         }
     }
 
+    // Resolve a recipe from resident inputs only. Never issue a read for an estimate.
+    fn local(&self, session: &VortexSession) -> Option<Arc<T>> {
+        if let CellInner::Ready(value) = &*self.0 {
+            return Some(value.clone());
+        }
+        if self.0.inputs().iter().any(|n| matches!(n, Need::Bytes(_))) {
+            return None;
+        }
+        crate::seam::load(self, session, |_| Err(vortex_err!("nonresident"))).ok()
+    }
+
     pub fn erase(&self) -> Arc<dyn AnyCell> {
         self.0.clone()
     }
@@ -338,7 +350,7 @@ impl Retained {
 /// byte of an object appears twice. Bytes with two users are a cell. A leaf and its `refine` are
 /// alternatives and may name the same bytes.
 ///
-/// Rows are addresses. They are dense in a node whose count is known. A node with no shape above the
+/// Rows are addresses. A dense node has a record at every address. A node with no shape above the
 /// struct level may overstate its rows, and its refinement says how many there are. The addresses
 /// between that and what it stated hold none.
 pub struct Plan<const ROWS: bool = true> {
@@ -351,7 +363,7 @@ pub struct Plan<const ROWS: bool = true> {
     evidence: Vec<Evidence>,
     held: Vec<Arc<dyn AnyCell>>,
     objects: Arc<[(u32, Object)]>,
-    file_fields: Option<Box<file::FileFields>>,
+    file_metadata: Option<Box<file::FileMetadata>>,
     origin: &'static Location<'static>,
 }
 
@@ -681,8 +693,6 @@ pub struct SortKey {
 #[non_exhaustive]
 #[derive(Clone)]
 pub enum Evidence {
-    /// File counts in child order.
-    Records(Arc<[Count]>),
     /// An ordered run. Separate declarations are independent orders.
     /// Only the leading key orders rows independently.
     Sorted(SortKey),
@@ -723,7 +733,7 @@ impl<const R: bool> Plan<R> {
             evidence: vec![],
             held: vec![],
             objects: Arc::default(),
-            file_fields: None,
+            file_metadata: None,
             origin: Location::caller(),
         }
     }
@@ -1003,12 +1013,7 @@ impl ColumnPlan {
 
 impl Plan {
     /// A file with an exact physical extent from a manifest.
-    pub fn file(
-        rows: u64,
-        dtype: DType,
-        footer: Cell<Arc<Self>>,
-        format: crate::format::Format,
-    ) -> Self {
+    pub fn file(rows: u64, dtype: DType, footer: Cell<Arc<Self>>, format: Format) -> Self {
         let mut file = Self::unopened(rows, dtype, footer);
         file.dense = format.dense;
         file
@@ -1032,10 +1037,7 @@ impl Plan {
             return None;
         }
         let first = self.get(0).ok()?;
-        let Shape::Unopened(cell) = first.shape() else {
-            return None;
-        };
-        let file = cell.resident()?;
+        let file = first.refinement()?.resident()?;
         file.is_dense().then(|| file.rows())
     }
 
@@ -1249,11 +1251,7 @@ impl<const R: bool> Plan<R> {
             let Evidence::Zones(get) = offer else {
                 return None;
             };
-            let cell = get(path)?;
-            let table = crate::seam::load(&cell, session, |_| {
-                Err(vortex_err!("nonresident statistics"))
-            })
-            .ok()?;
+            let table = get(path)?.local(session)?;
             table.covers(self.rows()).then_some(table)
         })
     }
@@ -1280,8 +1278,7 @@ impl<const R: bool> Plan<R> {
             Evidence::Index(_)
             | Evidence::Membership(_)
             | Evidence::Sorted(_)
-            | Evidence::FieldOrder(_)
-            | Evidence::Records(_) => None,
+            | Evidence::FieldOrder(_) => None,
         })
     }
 }

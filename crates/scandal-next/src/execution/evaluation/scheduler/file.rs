@@ -252,7 +252,7 @@ impl Scheduler {
                     && let Some(mut state) = root.scalar_state(
                         requests,
                         &mut program.ctx.clone(),
-                        file.and_then(|i| catalog.plan.records()?[i].exact()),
+                        file.and_then(|i| catalog.plan.records()?.get(i)?.exact()),
                     )
                 {
                     // A footer contributes to the same reduction as decoded

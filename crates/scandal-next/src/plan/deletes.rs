@@ -145,7 +145,12 @@ impl Plan {
 
 impl ColumnPlan {
     /// The rows that any of these columns flags, each from its own row on.
-    pub(crate) fn any_flag(rows: u64, parts: Vec<(u64, Arc<Self>)>) -> VortexResult<Self> {
+    pub(crate) fn any_flag(rows: u64, parts: Vec<(u64, Arc<Self>)>) -> VortexResult<Arc<Self>> {
+        if let [(0, flags)] = &parts[..]
+            && flags.rows() == rows
+        {
+            return Ok(flags.clone());
+        }
         let sets = parts
             .iter()
             .map(|(_, flags)| flags.delete_set())
@@ -157,7 +162,7 @@ impl ColumnPlan {
                 .collect::<VortexResult<Vec<_>>>()?;
             Ok(Step::Ready(RowSet::union_all(masks), 0))
         });
-        Ok(Self::flags(rows, union))
+        Ok(Arc::new(Self::flags(rows, union)))
     }
 
     // Gather and the scan share this conversion. The delete consumer
