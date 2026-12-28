@@ -5,6 +5,7 @@
 
 mod column;
 mod file;
+mod footer;
 mod flat;
 mod stats;
 
