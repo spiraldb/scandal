@@ -84,15 +84,19 @@ fn plan_at(
         }
         shared.push(cell.index);
     }
+    // Vectors are unique and validated by the resolver. Position files
+    // can overlap and one file can target many paths.
+    let records = Directory::records(snapshot.files.iter().zip(&inputs).map(|(data, positions)| {
+        let rows = data.row_count;
+        let live = positions
+            .is_empty()
+            .then(|| rows - data.dv.as_ref().map_or(0, |dv| dv.row_count));
+        (rows, live)
+    }))?;
     for (data, positions) in snapshot.files.iter().zip(inputs) {
         vortex_ensure!(
             data.file_format.eq_ignore_ascii_case("parquet"),
             "expected Parquet data"
-        );
-        vortex_ensure!(
-            data.row_count <= Directory::STRIDE,
-            "too many rows in {}",
-            data.path
         );
         let mut evolution = table.clone();
         partitions.apply(data, &mut evolution)?;
@@ -113,9 +117,7 @@ fn plan_at(
             deletes,
         ));
     }
-    // File count and per-file rows are bounded by the directory above.
     // Each footer must agree with its manifest before it can supply rows.
-    let rows = snapshot.files.iter().map(|file| file.row_count).sum();
     let files = Arc::new(files);
     let mut transformed = std::collections::BTreeSet::new();
     for data in &snapshot.files {
@@ -152,7 +154,7 @@ fn plan_at(
             Ok(scandal_next::plan::Step::Ready(Arc::new(plan), 0))
         })
     });
-    directory = directory.with_evidence(Evidence::RowBound(rows));
+    directory = directory.with_evidence(records);
     for cell in shared {
         directory = directory.holding(&cell);
     }

@@ -41,7 +41,7 @@ pub(crate) struct Inner {
     pub schema: SchemaRef,
     pub session: VortexSession,
     pub known_rows: Option<usize>,
-    pub columns: Option<Vec<OnceLock<ColumnStatistics>>>,
+    pub columns: Vec<OnceLock<ColumnStatistics>>,
 }
 
 impl fmt::Debug for NextTable {
@@ -262,9 +262,7 @@ impl NextTable {
                 .to_arrow_schema(plan.dtype())
                 .map_err(to_df)?,
         );
-        let columns = plan
-            .is_dense()
-            .then(|| vec![OnceLock::new(); schema.fields().len()]);
+        let columns = vec![OnceLock::new(); schema.fields().len()];
         Ok(Self(
             Arc::new(Inner {
                 iceberg,

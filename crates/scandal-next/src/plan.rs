@@ -8,6 +8,7 @@ use std::panic::Location;
 use std::sync::{Arc, OnceLock};
 
 pub use scandal::kernel::{NullsOrder, SortDirection};
+use scandal::operator::scan::Cardinality;
 use scandal::plan::FieldOrdinal;
 pub use scandal::plan::FloatOrder;
 use smallvec::SmallVec;
@@ -666,6 +667,9 @@ pub enum Evidence {
     /// Maximum rows present across the address space, including any
     /// rows that deletes might remove. Does not certify a dense prefix.
     RowBound(u64),
+    /// Cumulative physical records per file, without reserved addresses.
+    /// Live rows are known only when deletes have a certified cardinality.
+    FileRows { ends: Arc<[u64]>, live: Option<u64> },
     /// An ordered run. Separate declarations are independent orders.
     /// Only the leading key orders rows independently.
     Sorted(SortKey),
@@ -991,6 +995,7 @@ impl Plan {
             .iter()
             .fold(self.rows, |n, offer| match offer {
                 Evidence::RowBound(bound) => n.min(*bound),
+                Evidence::FileRows { ends, .. } => n.min(ends.last().copied().unwrap_or(0)),
                 _ => n,
             })
     }
@@ -1205,7 +1210,21 @@ impl Plan {
         field: FieldOrdinal,
         session: &VortexSession,
     ) -> Option<Arc<ZoneTable>> {
-        self.resident_path(&[field], session)
+        // Deletion only narrows the input domain. These are physical
+        // statistics, and a selection cannot claim the extrema still occur.
+        if let Shape::Deletes { child, .. } = self.shape() {
+            return child.resident_zones(field, session);
+        }
+        let zones = self.resident_path(&[field], session)?;
+        // Execution proofs use addresses. Planning counts records, including
+        // for an all-null zone whose proof spans an entire reserved slot.
+        if let Some(ends) = self.evidence().iter().find_map(|e| match e {
+            Evidence::FileRows { ends, .. } => Some(ends),
+            _ => None,
+        }) {
+            return zones.records(ends).map(Arc::new);
+        }
+        Some(zones)
     }
 
     pub(crate) fn resident_path(
@@ -1228,8 +1247,30 @@ impl Plan {
         })
     }
 
+    /// Prefer a certified live count. With unresolved deletes the file
+    /// totals are only a hint. A lazy listing has just its schema file.
+    pub fn resident_cardinality(&self, session: &VortexSession) -> Option<Cardinality> {
+        if let Some(rows) = self.resident_rows(session) {
+            return Some(Cardinality::Exact(rows));
+        }
+        let bound = self.row_bound();
+        if bound < self.rows() {
+            return Some(Cardinality::Estimate(bound));
+        }
+        let Shape::Concat { row_ends, .. } = self.shape() else {
+            return None;
+        };
+        Some(Cardinality::Estimate(self.dense_prefix()?).extrapolate(row_ends.len() as u64))
+    }
+
     /// Exact surviving row count certified by resident metadata, without opening leaves or files.
     pub fn resident_rows(&self, session: &VortexSession) -> Option<u64> {
+        if let Some(n) = self.evidence().iter().find_map(|e| match e {
+            Evidence::FileRows { live, .. } => *live,
+            _ => None,
+        }) {
+            return Some(n);
+        }
         match &self.shape {
             _ if self.is_dense() => Some(self.rows),
             Shape::Concat {
@@ -1301,6 +1342,7 @@ impl<const R: bool> Plan<R> {
             | Evidence::Membership(_)
             | Evidence::Sorted(_)
             | Evidence::FieldOrder(_)
+            | Evidence::FileRows { .. }
             | Evidence::RowBound(_) => None,
         })
     }

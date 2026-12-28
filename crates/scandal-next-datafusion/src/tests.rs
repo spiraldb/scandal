@@ -549,7 +549,6 @@ async fn a_manifest_bound_proves_decimal_sums_without_dense_addresses() {
             plan = plan.with_evidence(Evidence::RowBound(3));
         }
         inner.plan = Arc::new(plan);
-        inner.columns = None;
         let builder = SessionStateBuilder::new()
             .with_config(SessionConfig::new().with_target_partitions(2))
             .with_default_features();

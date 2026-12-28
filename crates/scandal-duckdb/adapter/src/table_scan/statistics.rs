@@ -7,7 +7,7 @@ use vortex::array::VortexSessionExecute;
 use vortex::dtype::DType;
 use vortex::extension::datetime::Date;
 
-use super::{BoundSource, Cardinality, TableBindState, next};
+use super::{BoundSource, TableBindState};
 use crate::ffi::DuckDbScanStats;
 
 // Selectivity estimates are revisited as predicates arrive during optimization.
@@ -17,18 +17,6 @@ const ESTIMATE_SUMMARIES: usize = 256;
 pub(super) struct Summary {
     cost: usize,
     facts: ColumnFacts,
-}
-
-impl next::Bound {
-    pub(super) fn cardinality(&self) -> Cardinality {
-        // An unopened child reserves addresses. A deferred delete mask can
-        // remove rows. Neither physical extent is an exact live count.
-        if self.query.is_some() && self.plan.is_dense() {
-            Cardinality::Exact(self.plan.rows())
-        } else {
-            self.rows
-        }
-    }
 }
 
 impl TableBindState {

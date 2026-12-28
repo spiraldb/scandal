@@ -334,6 +334,29 @@ impl ZoneTable {
         &self.row_ends
     }
 
+    pub(crate) fn records(&self, ends: &Arc<[u64]>) -> Option<Self> {
+        if ends.len() != self.row_ends.len() {
+            return None;
+        }
+        let compact = |counts: &Arc<[Option<u64>]>| {
+            let mut start = 0;
+            counts.iter().enumerate().map(|(i, &n)| {
+                let rows = ends[i] - start;
+                start = ends[i];
+                match n {
+                    Some(n) if n == self.zone_len(i) => Some(rows),
+                    _ => n.filter(|&n| n <= rows),
+                }
+            }).collect()
+        };
+        Some(Self {
+            row_ends: Arc::clone(ends),
+            null_count: self.null_count.as_ref().map(compact),
+            nan_count: self.nan_count.as_ref().map(compact),
+            ..self.clone()
+        })
+    }
+
     /// One count per zone, with missing entries for unknown counts.
     pub fn null_counts(&self) -> Option<&[Option<u64>]> {
         self.null_count.as_deref()
@@ -367,6 +390,11 @@ impl ZoneTable {
         if !self.min_exact.all_true() || !self.max_exact.all_true() {
             return None;
         }
+        self.bounds()
+    }
+
+    /// Directional bounds, which may be rounded outwards or truncated.
+    pub fn bounds(&self) -> Option<(&ArrayRef, &ArrayRef)> {
         if self.dtype.is_float() && !self.nan_count.as_ref()?.iter().all(|n| *n == Some(0)) {
             return None;
         }

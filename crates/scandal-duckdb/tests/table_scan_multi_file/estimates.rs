@@ -263,3 +263,28 @@ fn directory_bounds_cover_all_partition_values() -> Result<(), Box<dyn std::erro
     }
     Ok(())
 }
+
+#[test]
+fn iceberg_summary_without_opening_the_manifest_list() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let path = dir.path().join("v2.metadata.json");
+    let metadata =
+        include_str!("../../../scandal-next-iceberg/tests/data/address/metadata/v2.metadata.json");
+    std::fs::write(
+        &path,
+        metadata.replace(
+            r#""snapshot-id": 10"#,
+            r#""snapshot-id": 10, "summary": {"total-records":"107","total-position-deletes":"7"}"#,
+        ),
+    )?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    // Only the metadata exists here. Planning cannot depend on opening the list.
+    let plan = rows(
+        &conn,
+        &format!("EXPLAIN SELECT x FROM next_iceberg('{}')", path.display()),
+    )?;
+    assert!(format!("{plan:?}").contains("~100 rows"), "{plan:?}");
+    Ok(())
+}

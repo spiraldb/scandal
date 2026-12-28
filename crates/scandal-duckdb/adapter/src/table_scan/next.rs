@@ -71,6 +71,16 @@ pub(super) fn now() -> u64 {
 }
 
 impl Bound {
+    pub(super) fn cardinality(&self) -> Cardinality {
+        if self.query.is_some() {
+            self.plan
+                .resident_cardinality(&self.files.session)
+                .unwrap_or(self.rows)
+        } else {
+            self.rows
+        }
+    }
+
     pub(super) fn revision(&self) -> Option<Vec<u8>> {
         Some(
             self.files
@@ -170,9 +180,9 @@ impl Bound {
             let table = file.load(&metadata)?;
             let plan = Arc::new(Plan::concat(table.dtype.clone(), vec![])?);
             return Ok(Self {
+                rows: Cardinality::Estimate(table.estimated_rows().unwrap_or(1)),
                 iceberg: Some(table),
                 plan,
-                rows: Cardinality::Estimate(1),
                 files,
                 query: None,
                 store: None,
