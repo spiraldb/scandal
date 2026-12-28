@@ -804,3 +804,57 @@ async fn lance_snapshot_empty_survives_pruning() {
             .all(|b| b.num_rows() == 0)
     );
 }
+
+#[tokio::test]
+async fn repeated_key_ranges_choose_the_grouped_semi_join_build() {
+    let dir = TempDir::new().unwrap();
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    let mut snapshots = Vec::new();
+    for (table, rows) in [("customers", 32), ("orders", 1024), ("lines", 4096)] {
+        let paths = [0, 1].map(|part| {
+            let path = dir.path().join(format!("{table}{part}.parquet"));
+            let range = part * rows..(part + 1) * rows;
+            let array = |values: Vec<i64>| Arc::new(Int64Array::from(values)) as ArrayRef;
+            let batch = match table {
+                "orders" => RecordBatch::try_from_iter([
+                    (
+                        "customer_id",
+                        array(range.clone().map(|i| i % 64).collect::<Vec<_>>()),
+                    ),
+                    ("order_id", array(range.collect())),
+                ]),
+                "lines" => RecordBatch::try_from_iter([
+                    ("line_order", array(range.clone().map(|i| i / 4).collect())),
+                    ("quantity", array(range.collect())),
+                ]),
+                _ => RecordBatch::try_from_iter([("id", array(range.collect()))]),
+            }
+            .unwrap();
+            let props = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(256))
+                .build();
+            let mut writer = ArrowWriter::try_new(
+                std::fs::File::create(&path).unwrap(),
+                batch.schema(),
+                Some(props),
+            )
+            .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            path
+        });
+        let source = NextTable::open(paths).await.unwrap();
+        snapshots.push((source.clone(), source.files().io()));
+        ctx.register_table(table, Arc::new(source)).unwrap();
+    }
+    let plan = ctx.sql(
+        "SELECT id, order_id, quantity FROM customers, orders, lines
+         WHERE order_id IN (SELECT line_order FROM lines GROUP BY line_order HAVING sum(quantity)>300)
+         AND id=customer_id AND order_id=line_order",
+    ).await.unwrap().create_physical_plan().await.unwrap();
+    let plan = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(plan.contains("join_type=RightSemi"), "{plan}");
+    for (source, io) in snapshots {
+        assert_eq!(source.files().io(), io);
+    }
+}

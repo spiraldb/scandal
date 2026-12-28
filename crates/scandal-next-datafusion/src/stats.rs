@@ -24,7 +24,9 @@ impl NextTable {
     ) -> Statistics {
         let mut stats = Statistics::new_unknown(schema);
         let plan = &self.0.plan;
-        let input = self.0.known_rows
+        let input = self
+            .0
+            .known_rows
             .map(|n| Cardinality::Exact(n as u64))
             .or_else(|| plan.resident_cardinality(&self.0.session));
         let live = input.and_then(Cardinality::exact_rows);
@@ -45,43 +47,49 @@ impl NextTable {
         let filtered = !filters.is_empty();
         // Selection precedes LIMIT. Price only predicates the host no
         // longer costs, including on fields absent from the projection.
-        if let Some(input) = input {
-            let estimate = input.filtered(
+        let facts = |field: FieldOrdinal| {
+            self.0.facts[field.0].get_or_init(|| {
+                plan.column_facts(field, &mut self.0.session.create_execution_ctx())
+            })
+        };
+        let estimate = input.map(|input| {
+            input.estimate(
                 dtype,
                 filters
                     .iter()
                     .filter(|p| !p.has_residual())
                     .map(PushedPredicate::expr),
-                |field| {
-                    let Some(dtype) = dtype.as_struct_fields().field_by_index(field.0) else {
-                        return Default::default();
-                    };
-                    let Some(table) = plan.resident_zones(field, &self.0.session) else {
-                        return Default::default();
-                    };
-                    table.column_facts(&dtype, &mut self.0.session.create_execution_ctx())
-                },
-            );
-            if let Ok(rows) = usize::try_from(estimate.rows()) {
-                let count = rows.min(limit.unwrap_or(rows));
-                stats.num_rows = if filtered || dynamic || live.is_none() {
-                    Precision::Inexact(count)
-                } else {
-                    Precision::Exact(count)
-                };
-                stats.calculate_total_byte_size(schema);
-            }
+                |field| facts(field).clone(),
+            )
+        });
+        if let Some(estimate) = &estimate
+            && let Ok(rows) = usize::try_from(estimate.cardinality().rows())
+        {
+            let count = rows.min(limit.unwrap_or(rows));
+            stats.num_rows = if filtered || dynamic || live.is_none() {
+                Precision::Inexact(count)
+            } else {
+                Precision::Exact(count)
+            };
+            stats.calculate_total_byte_size(schema);
         }
         let bound = plan.row_bound();
-        let selected = filtered || dynamic || live != Some(bound)
-            || limit.is_some_and(|n| (n as u64) < bound);
+        let selected =
+            filtered || dynamic || live != Some(bound) || limit.is_some_and(|n| (n as u64) < bound);
         for (&index, out) in projection.iter().zip(&mut stats.column_statistics) {
-            let column = column(index);
-            *out = if selected {
-                column.clone().to_inexact()
-            } else {
-                column.clone()
-            };
+            let mut stats = column(index).clone();
+            let field = FieldOrdinal(index);
+            if let Some(ndv) = estimate
+                .as_ref()
+                .and_then(|scan| scan.distinct(field, facts(field), limit.map(|n| n as u64)))
+                && let Ok(n) = usize::try_from(ndv.rows())
+            {
+                stats.distinct_count = match ndv {
+                    Cardinality::Exact(_) => Precision::Exact(n),
+                    Cardinality::Estimate(_) => Precision::Inexact(n),
+                };
+            }
+            *out = if selected { stats.to_inexact() } else { stats };
         }
         stats
     }
@@ -96,7 +104,8 @@ impl NextTable {
         if let Some(table) = plan.resident_zones(FieldOrdinal(index), &self.0.session) {
             let mut stats = Self::summarize(&table, field, ctx);
             // Without record counts an all-null partition spans holes.
-            if !plan.is_dense() && plan.row_bound() == plan.rows()
+            if !plan.is_dense()
+                && plan.row_bound() == plan.rows()
                 && stats.null_count != Precision::Exact(0)
             {
                 stats.null_count = Precision::Absent;
@@ -169,7 +178,8 @@ impl NextTable {
                 other => other,
             }
         };
-        let precision: fn(ScalarValue) -> Precision<ScalarValue> = if table.exact_bounds().is_some() {
+        let precision: fn(ScalarValue) -> Precision<ScalarValue> = if table.exact_bounds().is_some()
+        {
             Precision::Exact
         } else {
             Precision::Inexact

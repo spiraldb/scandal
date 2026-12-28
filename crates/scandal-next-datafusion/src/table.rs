@@ -14,6 +14,7 @@ use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
 use futures::{StreamExt, TryStreamExt, stream};
+use scandal::operator::scan::ColumnFacts;
 use scandal_datafusion::expr::is_infallible;
 use scandal_datafusion::{TranslatedFilter, default_scandal_session, translate_logical_expr};
 use scandal_next::plan::{Directory, Plan};
@@ -42,6 +43,7 @@ pub(crate) struct Inner {
     pub session: VortexSession,
     pub known_rows: Option<usize>,
     pub columns: Vec<OnceLock<ColumnStatistics>>,
+    pub facts: Vec<OnceLock<ColumnFacts>>,
 }
 
 impl fmt::Debug for NextTable {
@@ -270,6 +272,7 @@ impl NextTable {
                 positions: Default::default(),
                 files,
                 plan,
+                facts: vec![OnceLock::new(); schema.fields().len()],
                 schema,
                 session,
                 columns,

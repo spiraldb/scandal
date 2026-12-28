@@ -13,6 +13,7 @@ use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use scandal::io::ByteRead;
 use scandal::kernel::RowSet;
 use scandal::kernel::group_by::PartialMerger;
+use scandal::operator::scan::ColumnFacts;
 use scandal_next::condition::Advice;
 use scandal_next::files::{FileOps, Reader};
 use scandal_next::plan::{Cell, Directory, Plan, Span};
@@ -35,7 +36,6 @@ use vortex::session::VortexSession;
 
 use super::readers::{AsyncPool, Bells, Readers, Reading};
 use super::reduction::Reduction;
-use super::statistics::Summary;
 use super::{Cardinality, Engine, ReaderScan};
 use crate::duckdb::{DataChunkRef, TableInitInput};
 use crate::native_io::{
@@ -54,7 +54,7 @@ pub(super) struct Bound {
     files: Arc<Files>,
     pub(super) query: Option<super::files::Query>,
     store: Option<Arc<Store>>,
-    pub(super) facts: Vec<OnceLock<Summary>>,
+    pub(super) facts: Vec<OnceLock<ColumnFacts>>,
 }
 
 fn memory(context: cpp::duckdb_client_context) -> (usize, Arc<Memory>) {

@@ -16,6 +16,7 @@
 #define COUNT_STAR_PROJ_IDX UINT64_MAX
 
 typedef struct {
+  uint64_t distinct;
   int64_t minimum;
   int64_t maximum;
   const uint8_t *low;

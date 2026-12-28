@@ -8,7 +8,7 @@ use std::panic::Location;
 use std::sync::{Arc, OnceLock};
 
 pub use scandal::kernel::{NullsOrder, SortDirection};
-use scandal::operator::scan::Cardinality;
+use scandal::operator::scan::{Cardinality, ColumnFacts};
 use scandal::plan::FieldOrdinal;
 pub use scandal::plan::FloatOrder;
 use smallvec::SmallVec;
@@ -1011,6 +1011,10 @@ impl Plan {
         if self.is_dense() {
             return Some(self.rows());
         }
+        self.schema_file().map(|(file, _)| file.rows())
+    }
+
+    fn schema_file(&self) -> Option<(Arc<Self>, u64)> {
         let Shape::Concat { row_ends, .. } = self.shape() else {
             return None;
         };
@@ -1022,7 +1026,8 @@ impl Plan {
             return None;
         };
         let file = cell.resident()?;
-        file.is_dense().then(|| file.rows())
+        file.is_dense()
+            .then(|| (Arc::clone(file), row_ends.len() as u64))
     }
 
     /// Reuse whole-table zones converted by a host optimizer. The lookup
@@ -1245,6 +1250,27 @@ impl Plan {
                 .ok()?;
             table.covers(self.rows()).then_some(table)
         })
+    }
+
+    /// Only whole-relation zones supply bounds. The schema file of a
+    /// lazy directory can separately suggest a key count.
+    pub fn column_facts(&self, field: FieldOrdinal, ctx: &mut ExecutionCtx) -> ColumnFacts {
+        let Some(dtype) = self
+            .dtype()
+            .as_struct_fields_opt()
+            .and_then(|s| s.field_by_index(field.0))
+        else {
+            return ColumnFacts::default();
+        };
+        if let Some(table) = self.resident_zones(field, ctx.session()) {
+            return table.column_facts(&dtype, ctx);
+        }
+        if let Some((file, files)) = self.schema_file()
+            && let Some(table) = file.resident_zones(field, ctx.session())
+        {
+            return table.sample_facts(&dtype, files, ctx);
+        }
+        ColumnFacts::default()
     }
 
     /// Prefer a certified live count. With unresolved deletes the file

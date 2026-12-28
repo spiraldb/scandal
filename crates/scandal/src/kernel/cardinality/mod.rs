@@ -1,10 +1,12 @@
 //! Planning cardinality in live rows. These estimates never authorize pruning,
 //! change a physical row domain or consume execution-time selectivity samples.
 
+mod domain;
 mod facts;
 mod group_by;
 mod ranges;
 
+pub use domain::ScanEstimate;
 pub use facts::ColumnFacts;
 pub use group_by::AtomicGroupByCardinalityPolicy;
 #[cfg(test)]
@@ -96,10 +98,19 @@ impl Cardinality {
         predicates: impl IntoIterator<Item = &'a Expression>,
         facts: impl FnMut(FieldOrdinal) -> ColumnFacts,
     ) -> Self {
+        self.estimate(dtype, predicates, facts).cardinality()
+    }
+
+    /// Cost the predicates once, retaining the restrictions on projected
+    /// keys as well as the surviving population.
+    #[must_use]
+    pub fn estimate<'a>(
+        self,
+        dtype: &DType,
+        predicates: impl IntoIterator<Item = &'a Expression>,
+        facts: impl FnMut(FieldOrdinal) -> ColumnFacts,
+    ) -> ScanEstimate {
         let mut predicates = predicates.into_iter().peekable();
-        if predicates.peek().is_none() || self == Self::Exact(0) {
-            return self;
-        }
         let mut estimator = Estimator {
             rows: self.rows(),
             dtype,
@@ -107,11 +118,22 @@ impl Cardinality {
             cache: FxHashMap::default(),
         };
         let mut group = Group::default();
-        for predicate in predicates {
-            estimator.collect(predicate, false, &mut group);
+        let mut output = self;
+        if predicates.peek().is_some() && self != Self::Exact(0) {
+            for predicate in predicates {
+                estimator.collect(predicate, false, &mut group);
+            }
+            let mut rows = group.other.unwrap_or(self.rows());
+            for (&field, set) in &group.fields {
+                rows = rows.min(set.estimate(self.rows(), estimator.facts(field)));
+            }
+            output = Self::Estimate(rows.max(1));
         }
-        let result = estimator.finish(group);
-        Self::Estimate(estimator.count(result).max(1))
+        ScanEstimate {
+            input: self,
+            output,
+            fields: group.fields,
+        }
     }
 }
 
@@ -178,13 +200,6 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
             }
             facts
         })
-    }
-
-    fn count(&mut self, term: Term) -> u64 {
-        match term {
-            Term::Rows(n) => n,
-            Term::Field(field, set) => set.estimate(self.rows, self.facts(field)),
-        }
     }
 
     fn finish(&mut self, mut group: Group) -> Term {

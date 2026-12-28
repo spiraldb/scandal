@@ -122,6 +122,26 @@ impl Selection {
         }
     }
 
+    pub fn distinct(&self, before: Option<u64>, facts: &ColumnFacts) -> Option<u64> {
+        if let Some(n) = before
+            && facts.bounds.is_some()
+        {
+            return Some(self.values.estimate(n, facts));
+        }
+        // Equality and IN still constrain keys when no endpoints are known.
+        let Values::Ranges(spans) = &self.values else {
+            return before;
+        };
+        let width = spans
+            .iter()
+            .fold(i256::ZERO, |sum, r| sum + r.end - r.start);
+        let cap = width.maybe_i128().and_then(|v| u64::try_from(v).ok());
+        match (before, cap) {
+            (Some(n), Some(k)) => Some(n.min(k)),
+            _ => before.or(cap),
+        }
+    }
+
     pub fn estimate(&self, rows: u64, facts: &ColumnFacts) -> u64 {
         let known = facts.nulls.filter(|&n| n <= rows);
         let non_null = rows - known.unwrap_or(0);

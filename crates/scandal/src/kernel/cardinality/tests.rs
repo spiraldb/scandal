@@ -9,14 +9,14 @@ use super::Cardinality::{Estimate, Exact};
 use super::ColumnFacts;
 use crate::plan::FieldOrdinal;
 
-fn bounds(lo: i128, hi: i128) -> ColumnFacts {
+pub(super) fn bounds(lo: i128, hi: i128) -> ColumnFacts {
     ColumnFacts {
         bounds: Some((lo, hi)),
         ..Default::default()
     }
 }
 
-fn schema() -> DType {
+pub(super) fn schema() -> DType {
     DType::Struct(
         StructFields::new(
             FieldNames::from(["x", "y"]),
@@ -274,13 +274,13 @@ fn disjoint_files_require_complete_coverage_for_each_fact() {
         nulls: Some(0),
         bounds: Some((1, 10)),
         exact_extrema: true,
-        strings: None,
+        ..Default::default()
     };
     let other = ColumnFacts {
         nulls: Some(0),
         bounds: Some((11, 20)),
         exact_extrema: true,
-        strings: None,
+        ..Default::default()
     };
     assert_eq!(
         first.clone().concat(other.clone()).non_null_extrema(),

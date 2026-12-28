@@ -370,18 +370,48 @@ impl ZoneTable {
         let nulls = self
             .null_counts()
             .and_then(|counts| counts.iter().try_fold(0_u64, |sum, &n| sum.checked_add(n?)));
-        let zones = (0..self.row_ends.len())
-            .filter(|&i| self.null_counts().and_then(|counts| counts[i]) != Some(self.zone_len(i)));
-        ColumnFacts::from_zones(
-            dtype,
-            nulls,
-            zones.map(|i| {
-                Some((
-                    self.min.as_ref()?.execute_scalar(i, ctx).ok()?,
-                    self.max.as_ref()?.execute_scalar(i, ctx).ok()?,
-                ))
-            }),
-        )
+        let distinct = match self.distinct_count.as_deref() {
+            Some([count]) => *count,
+            _ => None,
+        };
+        ColumnFacts::from_zones(dtype, nulls, self.endpoints(ctx).map(|(_, pair)| pair))
+            .with_distinct(distinct)
+    }
+
+    pub(crate) fn sample_facts(
+        &self,
+        dtype: &DType,
+        files: u64,
+        ctx: &mut ExecutionCtx,
+    ) -> ColumnFacts {
+        if !self.dtype.eq_ignore_nullability(dtype) || self.row_ends.len() < 2 {
+            return ColumnFacts::default();
+        }
+        ColumnFacts::from_sample(dtype, files, self.endpoints(ctx))
+    }
+
+    fn endpoints(
+        &self,
+        ctx: &mut ExecutionCtx,
+    ) -> impl Iterator<Item = (u64, Option<(Scalar, Scalar)>)> {
+        (0..self.row_ends.len()).filter_map(move |i| {
+            let rows =
+                self.zone_len(i) - self.null_counts().and_then(|counts| counts[i]).unwrap_or(0);
+            if rows == 0 {
+                return None;
+            }
+            let bounds = self
+                .min
+                .as_ref()
+                .zip(self.max.as_ref())
+                .and_then(|(min, max)| {
+                    Some((
+                        min.execute_scalar(i, ctx).ok()?,
+                        max.execute_scalar(i, ctx).ok()?,
+                    ))
+                });
+            Some((rows, bounds))
+        })
     }
 
     /// Bounds certified by the format, with missing entries for unknown values.
