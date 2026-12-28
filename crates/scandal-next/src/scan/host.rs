@@ -196,6 +196,11 @@ pub(crate) fn paid(data: ByteBuffer, credit: impl Send + Sync + 'static) -> Byte
 }
 
 impl Read {
+    #[cfg(test)]
+    pub(crate) fn speculative(&self) -> bool {
+        matches!(&self.completion, Some(Completion::Scan(f, _)) if !f.waiting(|u| u.waiting().is_some()))
+    }
+
     #[cfg(feature = "gather")]
     pub(crate) fn gather(
         flight: crate::reads::Flight<crate::gather::Gather>,

@@ -126,28 +126,9 @@ impl File {
         for want in fields {
             let (col, i, open) = match want {
                 Want::Page(col, i, open) => (col, i, open),
-                Want::Values(i, args) => {
-                    io::fetch(
-                        d,
-                        self.position(i),
-                        after,
-                        &mut pending,
-                        Some((self.g, Goal::Entries)),
-                        i,
-                        &args,
-                    );
-                    continue;
-                }
-                Want::Proof(i, index) => {
-                    io::fetch(
-                        d,
-                        self.position(i),
-                        after,
-                        &mut pending,
-                        Some((self.g, Goal::Map)),
-                        i,
-                        &self.cold[index].args,
-                    );
+                Want::Evidence(i, goal, args) => {
+                    io::fetch(d, self.position(i), after, &mut pending,
+                        goal.map(|op| (self.g, op)), i, &args);
                     continue;
                 }
             };

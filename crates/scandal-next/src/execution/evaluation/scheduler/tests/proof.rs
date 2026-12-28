@@ -117,7 +117,8 @@ fn another_file_learns_from_the_single_cold_probe() {
                 for r in batch {
                     offsets.push(r.span().offset);
                     now += LinkEstimate::OBJECT_STORE.latency_ns;
-                    r.complete(now, Ok(vec![0].into()));
+                    let len = r.span().len as usize;
+                    r.complete(now, Ok(vec![0; len].into()));
                 }
             }
             _ => unreachable!(),
@@ -192,7 +193,9 @@ fn saving_a_large_read_beats_a_higher_ratio_on_a_tiny_read() {
         small_keys(),
         vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
     );
-    assert_eq!(first_wave(remote(plan, filter, 4)), [200]);
+    // The larger saving goes first. Both small inputs can now ride
+    // that flight, but no 40 MB page can.
+    assert_eq!(first_wave(remote(plan, filter, 4)), [200, 0, 100]);
 }
 
 #[test]
@@ -435,4 +438,58 @@ fn only_sustained_host_work_pays_for_a_partial_cut() {
     };
     assert_eq!(handed(1000), 128 * 15);
     assert!(handed(0) > 128 * 15);
+}
+
+#[test]
+fn an_independent_zone_map_can_ride_the_first_test() {
+    // If a survives, b's map can save its whole page. Even a miss
+    // adds only a byte to the first flight, not a second round trip.
+    let a = ints([0], &[1], 0);
+    let b = ColumnPlan::array(
+        1,
+        DType::Primitive(PType::I64, NonNullable),
+        Span { object: 0, offset: 1_000, len: 500_000 },
+        |_| panic!("the map excludes b"),
+    );
+    let plan = table(vec![a, zoned(b, 100, 1, [2].into_iter())]);
+    let filter = vortex_expr::and(
+        small_keys(),
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
+    );
+    let mut first = first_wave(remote(plan, filter, 2));
+    first.sort_unstable();
+    assert_eq!(first, [0, 100]);
+}
+
+#[test]
+fn a_second_page_must_earn_its_bytes_from_the_shared_wait() {
+    let a = ints([0], &[1], 0);
+    let b = ColumnPlan::array(
+        1,
+        DType::Primitive(PType::I64, NonNullable),
+        Span { object: 0, offset: 1_000, len: 500_000 },
+        |_| unreachable!(),
+    );
+    let plan = table(vec![a, Arc::new(b)]);
+    let filter = vortex_expr::and(
+        small_keys(),
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
+    );
+    let ask = |link| {
+        let query = Query {
+            rows: None,
+            filter: Some(filter.clone().bind(plan.dtype()).unwrap()),
+            ordered: false,
+            wanted: Wanted::All,
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        };
+        first_wave(scan::Scan::open(plan.clone(), query, Config {
+            workers: 1,
+            reads: 2,
+            link,
+            ..Config::new(scandal::session::new_scan_session())
+        }).unwrap())
+    };
+    assert_eq!(ask(LinkEstimate::LOCAL_DISK), [0]);
+    assert_eq!(ask(LinkEstimate::OBJECT_STORE), [0, 1_000]);
 }

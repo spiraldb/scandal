@@ -205,6 +205,11 @@ pub(crate) struct Flight<D: Driver> {
 }
 
 impl<D: Driver> Flight<D> {
+    #[cfg(test)]
+    pub(crate) fn waiting(&self, needs: impl Fn(&D::User) -> bool) -> bool {
+        self.pieces.iter().filter_map(|(_, p)| p.upgrade()).any(|s| s.any_waiter(&needs))
+    }
+
     pub fn span(&self) -> Span {
         self.span
     }

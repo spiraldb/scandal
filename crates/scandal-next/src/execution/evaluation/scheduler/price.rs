@@ -143,16 +143,15 @@ impl Inputs {
     }
 }
 
-enum Next {
-    Values(usize),
-    Map(usize, Option<usize>),
-}
-
 struct Offer {
-    next: Next,
+    k: usize,
+    map: Option<usize>,
+    args: Args,
     key: (ConditionId, usize, Kind),
     history: learn::History,
     joined: bool,
+    proof: Proof,
+    wire: f64,
 }
 
 // The input stream shares transfer and CPU over its visits. A wave
@@ -317,7 +316,9 @@ impl File {
                 probe = trial.then_some(rate.history);
             }
         }
+        let mut offers = Vec::new();
         let mut winner = None;
+        let mut pages = SmallVec::<[_; 4]>::new();
         for (k, work) in streams {
             let id = state.1[k];
             let test = tests.get(id);
@@ -326,92 +327,98 @@ impl File {
                 let j = page_at(column, bounds.start);
                 let slot = self.inputs[col][j].lock();
                 let Some(input) = slot.as_ref() else { continue };
-                let mut offer = |next, kind, args: &[Piece], count: f64, joined: bool| {
+                if input.finer.is_none() && !terms[k].omitted {
+                    pages.push((k, col, j, work.bytes));
+                }
+                let mut offer = |map: Option<usize>, kind, args: &[Piece], count: f64| {
                     let key = (id, col, kind);
                     let history = d.learning[&key].get(test.generation());
+                    let joined = map.is_some_and(|m| self.cold[m].buyer.get().is_some());
                     let mut step = Remaining::default();
                     let mut rest = work;
                     if !joined {
-                        step.cpu_ns = history.cpu / workers;
-                        let overlap = matches!(next, Next::Map(_, Some(_)));
-                        let extra = input.args.iter().filter(|(_, cell)| {
-                            overlap && !args.iter().any(|(_, s)| Arc::ptr_eq(s, cell))
-                        });
-                        for (addr, cell) in args.iter().chain(extra).filter(|a| unpaid(a)) {
-                            let bytes = f64::from(addr.span.len);
-                            step.bytes += bytes;
-                            step.cpu_ns += request;
-                            if input.args.iter().any(|(_, s)| Arc::ptr_eq(s, cell)) {
-                                rest = rest.after(bytes);
-                                rest.cpu_ns = (rest.cpu_ns - request).max(0.);
-                            }
+                        step = price.inputs(args.iter().filter(|a| unpaid(a)).map(|a| a.0.span.len));
+                        step.cpu_ns += history.cpu / workers;
+                        if map.is_none() {
+                            rest = rest.after(step.bytes);
+                            rest.cpu_ns -= step.cpu_ns - history.cpu / workers;
                         }
                     }
                     let proof = price.offer(step, rest, visits, count, history.rates());
                     let ready = joined && bills[head].is_empty();
-                    if let Some(bid) = proof.bid(
-                        &plan,
-                        k,
-                        history,
-                        book.at(Goal::Test(id), history.version).opportunities,
-                        ready,
-                        joined,
-                    ) && (bid < best || bid == best && winner.is_none())
+                    let age = book.at(Goal::Test(id), history.version).opportunities;
+                    if let Some(q) = proof.bid(&plan, k, history, age, ready, joined)
+                        && (q < best || q == best && winner.is_none())
                     {
-                        best = bid;
-                        winner = Some(Offer {
-                            next,
-                            key,
-                            history,
-                            joined,
-                        });
+                        best = q;
+                        winner = Some(offers.len());
                     }
+                    let wire = link.cost_ns(step.bytes, 0., 0, step.cpu_ns) / count;
+                    offers.push(Offer { k, map, args: args.to_vec(), key, history, joined, proof, wire });
                 };
-                if program.dictionary_column(id) == Some(col)
-                    && let Some(entries) = input.entries(d)
-                {
-                    let count = if matches!(column.1.shape(), Shape::Dict { .. }) {
-                        visits
-                    } else {
-                        1.
-                    };
-                    offer(Next::Values(j), Kind::Dictionary, entries, count, false);
+                if program.dictionary_column(id) == Some(col) && let Some(entries) = input.entries(d) {
+                    let shared = matches!(column.1.shape(), Shape::Dict { .. });
+                    offer(None, Kind::Dictionary, entries, if shared { visits } else { 1. });
                 }
                 for (index, table) in self.cold.iter().enumerate() {
-                    if table.col != col
-                        || table.installed.load(Acquire)
-                        || table.kind == Kind::Membership && test.membership().is_none()
-                        || !state.0.overlaps_range(table.range.clone())
+                    if table.col == col && !table.installed.load(Acquire)
+                        && (table.kind != Kind::Membership || test.membership().is_some())
+                        && state.0.overlaps_range(table.range.clone())
                     {
-                        continue;
-                    }
-                    let joined = table.buyer.get().is_some();
-                    let left = table.left.load(Relaxed);
-                    let count = 1. + if stream { left as f64 } else { 0. };
-                    offer(
-                        Next::Map(index, None),
-                        table.kind,
-                        &table.args,
-                        count,
-                        joined,
-                    );
-                    if !terms[k].omitted
-                        && !joined
-                        && left > 0
-                        && input.finer.is_none()
-                        && !d.prefix
-                        && d.reads > 1
-                        && self.selected.is_none()
-                    {
-                        offer(
-                            Next::Map(index, Some(j)),
-                            table.kind,
-                            &table.args,
-                            count,
-                            false,
-                        );
+                        let left = if stream { table.left.load(Relaxed) } else { 0 };
+                        offer(Some(index), table.kind, &table.args, 1. + left as f64);
                     }
                 }
+            }
+        }
+        // Pay the exposed trip once. Companions spend bandwidth even
+        // when the winner empties the stretch. Only their reads run ahead.
+        let mut fields = fields;
+        // A shared map prices all its visits at purchase. A subscriber
+        // must not spend that same trip again for each page in turn.
+        let exact = winner.is_none();
+        let flight = winner.map_or_else(|| queued > 0 || pages.iter().any(|p| p.0 == head),
+            |w| !offers[w].joined && offers[w].args.iter().any(|a| a.1.get().is_none()));
+        let mut room = d.reads.saturating_sub(d.io.link.flying() + 1);
+        if let Some(out) = &mut fields && room > 0 && wait > 0. && flight {
+            let mut live = 1. - winner.map_or(terms[head].reject, |w| {
+                let h = offers[w].history;
+                if h.trials == 0 { 0.5 } else { h.rates().1 }
+            });
+            for (index, a) in offers.iter().enumerate() {
+                if room == 0 || live <= 0. { break }
+                if winner == Some(index) || a.joined || a.proof.step <= a.wire { continue }
+                let mut proof = Proof { step: a.wire / live, ..a.proof };
+                // The exact winner has already paid for its first inputs.
+                // A proof can still save later pages or the decoding.
+                let paid = winner.is_none() && a.k == head;
+                if paid {
+                    let Some(&(_, _, _, bytes)) = pages.iter().find(|p| p.0 == head) else { continue };
+                    let cost = wait + link.cost_ns(bytes, 0., 0, request) / visits;
+                    proof.step = cost + a.wire;
+                    proof.residual = (proof.residual - cost).max(0.);
+                }
+                let age = book.at(Goal::Test(a.key.0), a.history.version).opportunities;
+                if proof.bid(&plan, a.k, a.history, age, false, false).is_some() {
+                    if paid {
+                        winner = Some(index);
+                        for &(_, col, j, _) in pages.iter().filter(|p| p.0 == head) {
+                            out.push(Want::Page(col, j, false));
+                        }
+                    } else {
+                        out.push(Want::Evidence(i, None, a.args.clone()));
+                    }
+                    room -= 1;
+                }
+            }
+            for (k, col, j, bytes) in pages {
+                if room == 0 || exact && k == head { continue }
+                let wire = link.cost_ns(bytes, 0., 0, request);
+                if live * wait > (1. - live) * wire {
+                    out.push(Want::Page(col, j, false));
+                    room -= 1;
+                }
+                live *= 1. - terms[k].reject;
             }
         }
         let mut rows = || {
@@ -440,46 +447,20 @@ impl File {
             }
             Some(head)
         };
-        let Some(Offer {
-            next,
-            key,
-            joined,
-            history,
-        }) = winner
-        else {
-            return rows();
-        };
-        if !joined && !d.learning[&key].reserve(history) {
-            return rows();
-        }
-        let buy = Purchase {
-            id: key.0,
-            version: history.version,
-        };
-        let fields = fields.unwrap();
-        let trial = match next {
-            Next::Values(j) => {
-                let slot = self.inputs[key.1][j].lock();
-                let Some(input) = slot.as_ref() else {
-                    d.learning[&key].withdraw(buy);
-                    return rows();
-                };
-                let args = input.args[input.direct..].to_vec();
-                fields.push(Want::Values(i, args));
-                Trial::Entries(buy, key.1)
+        let Some(w) = winner else { return rows() };
+        let Offer { key, history, joined, map, args, .. } = offers.swap_remove(w);
+        let learn = &d.learning[&key];
+        if !joined && !learn.reserve(history) { return rows() }
+        let buy = Purchase { id: key.0, version: history.version };
+        let (goal, trial) = if let Some(index) = map {
+            if !joined && self.cold[index].buyer.set(buy).is_err() {
+                learn.withdraw(buy);
             }
-            Next::Map(index, overlap) => {
-                let table = &self.cold[index];
-                if !joined && table.buyer.set(buy).is_err() {
-                    d.learning[&key].withdraw(buy);
-                }
-                fields.push(Want::Proof(i, index));
-                if let Some(j) = overlap {
-                    fields.push(Want::Page(table.col, j, false));
-                }
-                Trial::Map(index)
-            }
+            (Goal::Map, Trial::Map(index))
+        } else {
+            (Goal::Entries, Trial::Entries(buy, key.1))
         };
+        fields.unwrap().push(Want::Evidence(i, Some(goal), args));
         *self.strip(i).trial.lock() = Some(trial);
         None
     }

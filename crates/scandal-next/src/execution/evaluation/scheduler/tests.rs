@@ -420,7 +420,7 @@ fn check_cases(expand: bool) {
                 }
                 step => step.unwrap(),
             };
-            pending.extend(reads(&scan));
+            pending.extend(reads(&scan).into_iter().map(|r| (r.speculative(), r)));
             assert!(pending.len() <= slots);
             let idle = matches!(step, Progress::Idle);
             match step {
@@ -438,13 +438,19 @@ fn check_cases(expand: bool) {
             }
             if idle || (!pending.is_empty() && pick(2) == 0) {
                 assert!(!pending.is_empty(), "no work at seed {seed}");
-                let read = pending.swap_remove(pick(pending.len() as u64) as usize);
+                let (_, read) = pending.swap_remove(pick(pending.len() as u64) as usize);
                 let len = read.span().len as usize;
                 read.complete(turn, Ok(vec![0; len].into()));
             }
             assert!(turn < 9999, "seed {seed}");
         }
-        assert!(pending.is_empty());
+        // Only speculative reads can outlive the last decision (seed 13).
+        for (speculative, read) in pending {
+            assert!(speculative, "required read left at seed {seed}");
+            let len = read.span().len as usize;
+            read.complete(10000, Ok(vec![0; len].into()));
+            assert!(matches!(pollers[0].step(|| 10001), Ok(Progress::Done)));
+        }
         assert!(
             case.fails.is_none() || case.rows.len() as u64 >= limit,
             "no failure at seed {seed}"

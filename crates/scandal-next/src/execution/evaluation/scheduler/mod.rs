@@ -138,8 +138,7 @@ type SendWork<'a> = Push<'a, Op>;
 #[derive(Clone)]
 enum Want {
     Page(usize, usize, bool),
-    Proof(usize, usize),
-    Values(usize, Args),
+    Evidence(usize, Option<Goal>, Args),
 }
 type Fields = Vec<Want>;
 
