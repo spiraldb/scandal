@@ -167,9 +167,12 @@ impl Scheduler {
                     && program.query.conditions.len() == usize::from(program.query.deletes)
                     && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
                     && keys.is_empty()
-                    && let Some(a) = root.scalar_partial(requests, &mut program.ctx.clone())
+                    && let Some(mut state) = root.scalar_state(requests, &mut program.ctx.clone())
                 {
-                    partial = Some(a);
+                    // A footer contributes to the same reduction as decoded
+                    // rows. Its attained extrema can settle later groups.
+                    program.publish_extrema(&state);
+                    partial = Some(state.flush_partials(group_by_field_names(0, requests.len()))?);
                     break;
                 }
                 if let Shape::Unopened(cell) = root.shape()
