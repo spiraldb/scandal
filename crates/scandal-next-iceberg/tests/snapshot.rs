@@ -379,6 +379,8 @@ fn random_snapshots() {
         let mut table = Table::default();
         let mut naive = vec![];
         let mut expected_reads = vec![];
+        let mut live = Some(0);
+        let mut physical = vec![];
         let cutoff = pick(180) as i64;
         let partition = pick(4) as i32;
         let kind = pick(5);
@@ -426,6 +428,9 @@ fn random_snapshots() {
                 let positions = removed.iter().map(|&i| (file, i)).collect::<Vec<_>>();
                 Some(table.positions(part, Some(file), &positions))
             };
+            physical.push((base, part, n));
+            live = live.filter(|_| is_dv || removed.is_empty())
+                .map(|sum| sum + n - removed.len() as u64);
             let excluded = match kind {
                 0 | 1 => base >= cutoff,
                 2 => part != partition,
@@ -434,6 +439,27 @@ fn random_snapshots() {
             let all_deleted_dv = is_dv && removed.len() == n as usize;
             expected_reads.push((file, delete, excluded, all_deleted_dv));
         }
+        let session = new_scan_session();
+        let plan = table.plan(&session).unwrap();
+        assert_eq!(plan.resident_rows(&session), live, "case {case}");
+        let x = plan.resident_zones(FieldOrdinal(0), &session).unwrap();
+        let part = plan.resident_zones(FieldOrdinal(3), &session).unwrap();
+        let mut ctx = session.create_execution_ctx();
+        let mut end = 0;
+        for (i, (base, key, n)) in physical.into_iter().enumerate() {
+            end += n;
+            assert_eq!(part.row_ends()[i], end);
+            let range = part.claim(i, &mut ctx).unwrap();
+            assert_eq!(range.min, Some(key.into()));
+            assert_eq!(range.upper.unwrap().0, key.into());
+            assert_eq!(range.null_count, Some(0));
+            // Int and long writers supply only a lower bound, including
+            // where the schema now names the old field differently.
+            let range = x.claim(i, &mut ctx).unwrap();
+            assert_eq!(range.min, Some(base.into()));
+            assert!(range.upper.is_none());
+        }
+        assert_eq!(plan.row_bound(), end);
         let out =
             scan(&table, Some(filter.clone()), true).unwrap_or_else(|e| panic!("case {case}: {e}"));
         assert_eq!(out.rows, naive, "case {case}");
