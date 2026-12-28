@@ -86,6 +86,9 @@ impl File {
                     }
                 }
             }
+            if self.g == 0 && i == 0 {
+                d.records.order[state.1.len() - 1].store(id.0 as usize + 1, Relaxed);
+            }
             state.1.remove(best);
             let test = program.query.conditions.get(id);
             // Ranking is itself the last exact key test. Buying the keys

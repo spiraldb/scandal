@@ -322,6 +322,34 @@ impl Drop for Read {
 /// Detailed decoder arrays require the counters feature.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
+    /// Directory entries, or one for a standalone dense plan.
+    pub files: u64,
+    /// Files admitted to planning, including a footer already resident.
+    pub files_opened: u64,
+    /// Files ruled out before planning, or by resident footer evidence.
+    pub files_excluded: u64,
+    /// Root rows in admitted files before tests, excluding directory padding.
+    pub rows_considered: u64,
+    /// Array rows handed out by step, including partial aggregate rows.
+    pub rows_delivered: u64,
+    /// Encoded array bytes produced by successful column page decodes.
+    pub bytes_decoded: u64,
+    /// Values installed from the cross-scan store, excluding scan-local reuse.
+    pub store_hits: u64,
+    /// Sum of elapsed ns across landed reads, including concurrent flights.
+    pub read_ns: u64,
+    /// Sum of elapsed ns inside column page decoders across workers.
+    pub decode_ns: u64,
+    /// Values evaluated by exact column tests, including repeated work.
+    pub values_tested: u64,
+    /// Whole zone rejections by evidence. Counts proofs, so independent
+    /// conditions and new generations can rule out the same zone.
+    pub zones_stats: u64,
+    pub zones_index: u64,
+    pub zones_bloom: u64,
+    pub zones_dict: u64,
+    pub zones_join: u64,
+    pub zones_top: u64,
     pub reads: u64,
     pub bytes_read: u64,
     /// Bytes abandoned at termination.
@@ -344,6 +372,9 @@ pub struct Stats {
     pub column_work: Vec<[u64; 7]>,
     /// Group evaluations, partial rows, group ns and total handoff ns.
     pub aggregate_work: [u64; 4],
+    /// One-based condition numbers chosen on stretch zero in visit order.
+    /// Deletes precede required conjuncts, followed by dynamic conditions.
+    pub filter_order: Vec<usize>,
     pub files_visited: u64,
     /// High water and outstanding debt of the whole bank.
     pub peak_bytes: usize,

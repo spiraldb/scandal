@@ -1,3 +1,4 @@
+pub(crate) mod profile;
 mod host;
 mod readers;
 pub use host::*;

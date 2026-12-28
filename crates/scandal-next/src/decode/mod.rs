@@ -212,7 +212,7 @@ impl<'a, W> Arrived<'a, W> {
                     {
                         return Ok(shared
                             .1
-                            .try_make(|| Ok::<_, vortex_error::VortexError>(Some(value)))?
+                            .try_make(|| { crate::scan::profile::Event::store_hits.add(1); Ok::<_, vortex_error::VortexError>(Some(value)) })?
                             .cloned());
                     }
                     Ok(None)
