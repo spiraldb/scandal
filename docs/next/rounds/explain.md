@@ -41,3 +41,12 @@ limits or Top-N. Residual predicates stay on the host Filter node.
   the expense of the item and date maps still takes a profile.
 * Vortex Q88 shows eight sales scans reading 54 MB apiece. The join
   tree explains why they cannot share the same subtree.
+
+## Overhead
+
+DuckDB and DataFusion, Parquet, T6 / C6 / C42. CPU ratios against
+90fec2db8 with `ab.py -w 1 -r 31` are .999 / .996 / 1.000 and
+1.008 / .988 / 1.004. At eight workers with eleven pairs they are
+.997 / 1.045 / .998 and .939 / .947 / 1.000. Extending noisy DuckDB
+C6 to 31 new pairs gives .986. All answers match. The intervals include
+parity and extend beyond 1% overhead.
