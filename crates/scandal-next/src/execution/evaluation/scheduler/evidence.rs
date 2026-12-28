@@ -191,7 +191,7 @@ impl File {
             if !live.is_empty() && live.len() < n {
                 let mut spans = SmallVec::<[Address; 4]>::new();
                 let mut cells = SmallVec::<[Arc<dyn AnyCell>; 4]>::new();
-                crate::decode::needs(cell.erase().inputs(), &self.scope, &mut spans, &mut cells);
+                crate::decode::needs(&[crate::plan::Need::Value(cell.erase())], &self.scope, &mut spans, &mut cells);
                 let index = spans.iter().filter_map(|a| self.scope.unpaid(a));
                 if input.refinement_pays(d, key, &page.rows, &live, index) {
                     input.direct = 0;

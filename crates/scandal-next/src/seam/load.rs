@@ -17,6 +17,7 @@ use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
 use super::Object;
+use crate::decode::scope::Source;
 use crate::execution::evaluation::{Arrived, Scope};
 use crate::plan::{AnyCell, Cell, Span};
 
@@ -35,7 +36,6 @@ pub fn load<T: Send + Sync + 'static>(
 /// A value on its way, with every cell that it needs.
 pub struct Load<T> {
     root: Arc<dyn AnyCell>,
-    objects: Vec<Arc<Object>>,
     ctx: ExecutionCtx,
     bank: Arc<Memory>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -176,7 +176,6 @@ impl<T: Send + Sync + 'static> Load<T> {
         scope.names.add((0..).zip(objects.iter().cloned()));
         Self {
             root: root.erase(),
-            objects: objects.iter().cloned().map(Arc::new).collect(),
             ctx: ExecutionCtx::new(session.clone()),
             bank,
             wake: Arc::new(wake),
@@ -252,10 +251,9 @@ impl<T: Send + Sync + 'static> Load<T> {
                 .map(Some)
                 .map_err(|_| vortex_err!("wrong bind result type"));
         }
-        if !self.objects.is_empty()
-            && let Some(span) = missing
+        if let Some(span) = missing
                 .iter()
-                .find(|span| span.object as usize >= self.objects.len())
+                .find(|span| matches!(self.scope.names.source(span.object), Source::Missing(_)))
         {
             vortex_bail!("unknown object {}", span.object)
         }
@@ -306,7 +304,7 @@ impl<T: Send + Sync + 'static> Load<T> {
                 timing,
                 io: Arc::downgrade(&self.io),
                 credit,
-                object: self.objects.get(span.object as usize).cloned(),
+                object: self.object(span.object),
             },
         ))
     }
@@ -371,9 +369,16 @@ impl<T: Send + Sync + 'static> Load<T> {
         }
     }
 
+    fn object(&self, id: u32) -> Option<Arc<Object>> {
+        match self.scope.names.source(id) {
+            Source::Named(object, _) => Some(object),
+            _ => None,
+        }
+    }
+
     fn named(&self, object: Option<u32>, place: &str, e: VortexError) -> VortexError {
         let name = object
-            .and_then(|i| self.objects.get(i as usize))
+            .and_then(|i| self.object(i))
             .map_or_else(
                 || "bind".into(),
                 |o| String::from_utf8_lossy(&o.name).into_owned(),

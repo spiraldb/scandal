@@ -479,3 +479,36 @@ fn warm_page_indexes_still_prune_each_group() {
         }
     }
 }
+
+#[test]
+fn unsigned_legacy_order_is_not_a_sort_proof() {
+    let session = scandal::session::new_scan_session();
+    let props = WriterProperties::builder()
+        .set_sorting_columns(Some(vec![SortingColumn {
+            column_idx: 0,
+            descending: false,
+            nulls_first: false,
+        }]))
+        .build();
+    let values = arrow_array::UInt32Array::from(vec![u32::MAX, 0]);
+    let batch = RecordBatch::try_from_iter([("x", Arc::new(values) as ArrayRef)]).unwrap();
+    let mut writer = ArrowWriter::try_new(vec![], batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let mut bytes = writer.into_inner().unwrap();
+    // parquet-rs always writes column_orders. Remove the final Thrift
+    // field (list of one empty TYPE_ORDER struct) and adjust footer size.
+    let end = bytes.len() - 8;
+    let len = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap());
+    assert_eq!(&bytes[end - 6..end], &[0x19, 0x1c, 0x1c, 0, 0, 0]);
+    bytes[end..end + 4].copy_from_slice(&(len - 5).to_le_bytes());
+    bytes.drain(end - 6..end - 1);
+    let file = common::load(&mut common::Rng(1), open, &bytes.into(), &session).unwrap();
+    assert!(
+        !file
+            .get(0)
+            .unwrap()
+            .evidence()
+            .iter()
+            .any(|e| matches!(e, Evidence::Sorted(_)))
+    );
+}

@@ -333,3 +333,17 @@ fn siblings_share_a_decode_but_an_unpolled_bind_cannot_block_another() -> Vortex
     assert_eq!(*open().step()?.unwrap(), 6);
     Ok(())
 }
+
+#[test]
+fn pinned_load_issues_the_revision_it_uses_for_reuse() -> VortexResult<()> {
+    let files = crate::files::Files::<_, ()>::new(vec![1], |_| vec![1]);
+    files.publish(0, vec![7]);
+    let root = Cell::read(part(0, 0, 1), |_| Ok(Step::Ready((), 0)));
+    let mut load = Load::new(&root, &new_scan_session(), &[])
+        .with_store(None, Estimate::LOCAL_DISK, || 0, files.pinned.clone());
+    assert!(load.step()?.is_none());
+    let read = load.next_read().unwrap();
+    assert_eq!(read.object().unwrap().revision, [7]);
+    files.span(&read)?;
+    Ok(())
+}

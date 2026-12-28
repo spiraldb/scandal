@@ -32,7 +32,10 @@ use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersi
 use parquet::schema::types::ColumnPath;
 use scandal::plan::AggRequest;
 use scandal::plan::FieldOrdinal;
-use scandal_next::plan::{Directory, Evidence, Need, Shape};
+use scandal_next::fields::Path;
+use scandal_next::plan::{Directory, Evidence, Need, Object, Shape};
+use scandal_next::scan::{Config, Query, Scan, Wanted};
+use scandal_next::values::Store;
 use scandal_next_parquet::open;
 use scandal_next_parquet::open_with;
 use vortex_array::aggregate_fn::{
@@ -152,6 +155,9 @@ fn matches_parquet_rs() {
         let (file, label) = write(&mut rng, &batch);
         let batch = plain(&batch);
         common::audit(open, &file, &batch, &session, seed);
+        // Compete for the same small store across four different queries.
+        // Reopen the plan each time so only physical values can survive.
+        let store = Store::new(1024);
         for _ in 0..4 {
             let filter = (rng.below(8) > 0).then(|| predicate(&mut rng, &batch, &session, 2));
             let mut projection: Vec<_> = (0..batch.num_columns())
@@ -171,15 +177,31 @@ fn matches_parquet_rs() {
             let whole = plain(&reader.map(Result::unwrap).next().unwrap());
             let want = expected(&whole, filter.as_ref(), &projection, &session);
 
-            let (got, stats) = scan(
-                &mut rng,
-                scandal_next_parquet::open,
-                &file,
-                filter.as_ref(),
-                &projection,
-                &session,
-            )
-            .unwrap_or_else(|e| panic!("{e}\n{context}"));
+            let plan = common::load(&mut rng, open, &file, &session).unwrap();
+            let query = Query {
+                rows: None,
+                filter: filter.as_ref().map(|e| e.bind(plan.dtype()).unwrap()),
+                emit: Path::project(
+                    plan.dtype(),
+                    projection.iter().map(|&i| FieldOrdinal(i).into()).collect(),
+                )
+                .unwrap(),
+                ordered: true,
+                wanted: Wanted::All,
+            };
+            let mut config = Config::new(session.clone());
+            config.memory = 1 << 24;
+            config.objects = vec![Object {
+                name: vec![0],
+                revision: vec![1],
+            }]
+            .into();
+            config.store = Some(store.clone());
+            let scan = Scan::open(plan, query, config).unwrap();
+            let batches = common::drive(|_| {}, &mut rng, &scan, std::slice::from_ref(&file))
+                .unwrap_or_else(|e| panic!("{e}\n{context}"));
+            let stats = scan.stats();
+            let got = batches.into_iter().map(|b| b.array).collect();
             let got = concat(got, &want, &session);
             assert_eq!(got.len(), want.len(), "{context}");
             assert!(same_rows(&got, &want), "{context}");

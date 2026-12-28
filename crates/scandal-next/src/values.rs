@@ -120,6 +120,9 @@ impl Store {
             if used == 0 || bytes <= self.capacity.saturating_sub(used) {
                 break;
             }
+            if bytes > self.capacity {
+                return;
+            }
             let Some((score, shard)) = self
                 .shards
                 .iter()
@@ -356,6 +359,8 @@ mod tests {
         assert!(store.get(&key(other)).is_some());
         store.insert(key(other), Arc::new(1), size, 100.);
         assert_eq!(store.used.load(Relaxed), 4 * size);
+        store.insert(key(other + 2), Arc::new(3), 5 * size, 1000.);
+        assert!(store.get(&key(0)).is_some());
         store.insert(key(other + 1), Arc::new(2), size, 5.);
         assert!(store.get(&key(0)).is_none());
         assert!(store.get(&key(other)).is_some());
