@@ -29,16 +29,36 @@ runtime initialization. The intercept is approximate, especially for short scans
 On DV14 the small file's two main reads overlap. The tail is the transfer
 inside a request. At 10× one FV14 read took 142 ms for 205 MB. Sharing
 the queue only among unoccupied readers still left 188 MB to the last one.
-When several pulls are admitted or in flight, adjacent spans now join up
-to their share of a trip, preserving each declared input. The largest traced
-read is 11.6 MB. At 1× DuckDB makes 15 reads for 42 MB and runs at 1.05 CPU
-and 1.12 wall against its reader. Short wall ratios vary widely, including
-DP1 where individual pairs span .12 to 1.15.
+The
+paired nested measurements above use the aggressive split. It has no
+measurable CPU benefit on T1, C21 or C23. The scan keeps whole extents
+when workers have ready work. To feed idle workers it caps coalescing at
+the bytes the link can move during a worker turn or the summed service
+time of one request per worker, whichever is greater. It uses the observed
+request duration because two similar reads say little about the split
+between transfer and setup. Declared inputs stay whole. Local T1 on
+Parquet makes 107 vs 107 requests in DuckDB and 135 vs 134 in DataFusion.
 
-The trade is more local requests. T1 on Parquet makes roughly 530 instead
-of 110 in DuckDB and 430 instead of 133 in DataFusion for the same 52 MB.
-CPU ratios on T1, C21 and C23 are 1.003, 1.013, .998 in DuckDB and .995,
-.983, 1.001 in DataFusion. Remote request counts remain unchecked.
+## Distance
+
+Eight workers, TPC-H SF1, ClickBench dq10 and original shapes. Each
+physical pread pays 30 ms plus size at 100 MiB/s independently. This
+exercises a local initial link estimate learning the delay, without HTTP.
+Trips count the longest sequence of non-overlapping calls, including file
+setup. Each cell gives requests / trips / decimal MB for trunk 490885bad
+then this branch. Scripts and traces in bench/fairds (distance.py, end.py,
+endcounts, remote3). Only DV14 exceeds 1.2 requests per trunk request.
+Its wall falls from 510 to 336 ms. All 28 answer hashes match.
+
+| Query | DP | DV | FP | FV |
+|---|---|---|---|---|
+| T1 | 110/25/52.66 → 109/24/52.66 | 45/15/40.21 → 38/13/40.21 | 108/17/52.33 → 104/18/52.33 | 28/6/40.04 → 21/5/39.87 |
+| T6 | 213/36/48.49 → 213/36/48.49 | 62/16/34.94 → 61/16/34.94 | 221/28/48.16 → 223/30/48.16 | 62/9/34.6 → 56/9/34.6 |
+| C21 | 166/29/149.87 → 165/29/148.66 | 257/35/198.17 → 257/35/198.17 | 164/27/148.58 → 165/28/148.24 | 257/18/198.17 → 257/18/198.17 |
+| C23 | 166/29/204.31 → 163/31/202.71 | 731/97/315.74 → 734/97/316.76 | 166/26/202.76 → 167/28/206.66 | 726/43/314.06 → 732/39/320.0 |
+| C41 | 37/8/4.94 → 33/7/4.94 | 25/6/6.43 → 25/6/6.43 | 33/8/4.94 → 32/8/4.94 | 24/7/6.43 → 25/7/6.43 |
+| S9 | 46/9/14.59 → 46/9/14.59 | 14/4/48.37 → 14/4/48.37 | 46/8/14.59 → 46/7/14.59 | 13/5/48.37 → 14/4/48.37 |
+| S14 | 2/2/61.54 → 2/2/61.54 | 3/3/42.34 → 4/3/42.34 | 2/2/61.54 → 2/2/61.54 | 4/3/42.34 → 4/3/42.34 |
 
 ## What scales with the data
 

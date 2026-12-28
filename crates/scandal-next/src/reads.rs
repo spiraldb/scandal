@@ -349,6 +349,9 @@ pub(crate) trait Driver: Sized {
     fn gap_limit(&self) -> impl Fn(&Address) -> u64;
     fn priority(&self) -> impl Fn(&Self::User) -> bool;
     fn scattered(&self) -> bool;
+    fn transfer_limit(&self) -> u64 {
+        u64::MAX
+    }
     fn pack_ranges(&self) -> bool {
         false
     }
@@ -523,12 +526,11 @@ pub(crate) trait Driver: Sized {
         // Reserve the observed working set before bridging gaps.
         // A declared input stays indivisible at the head.
         let mut cap = u32::MAX as u64;
-        // A transfer longer than a trip can keep a reader busy while
-        // its peers drain. Count the readers already pulling too: the last
-        // free one must not collect the whole remaining queue.
+        // Split only to feed idle workers. Each additional request pays
+        // its own latency, even when several requests can overlap.
         let io = self.reads();
-        if !self.scattered() && pulls.saturating_add(io.link.flying()) > 1 {
-            cap = cap.min(io.pull_gap().max(size as u64));
+        if pulls.saturating_add(io.link.flying()) > 1 {
+            cap = cap.min(self.transfer_limit().max(size as u64));
         }
         if self.scattered() {
             let spare = room.saturating_sub(self.decode_room());

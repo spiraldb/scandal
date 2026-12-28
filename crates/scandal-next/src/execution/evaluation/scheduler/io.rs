@@ -127,6 +127,21 @@ impl Driver for Scheduler {
     fn scattered(&self) -> bool {
         self.program.query.rows.is_some()
     }
+    fn transfer_limit(&self) -> u64 {
+        if self.scattered() || self.workers == 1 || self.scan.stock() >= self.workers {
+            return u64::MAX;
+        }
+        // Keep an extent together while its transfer fits behind the work
+        // of a turn or the observed duration of a wave of independent requests.
+        let mut link = self.io.link.capacity();
+        link.latency_ns = self
+            .io
+            .link
+            .mean_ns()
+            .saturating_mul(self.workers as u64)
+            .max(self.cover().0);
+        link.round_trip_bytes()
+    }
     fn demand(&self) -> usize {
         if self.scan.ended() {
             return 0;
