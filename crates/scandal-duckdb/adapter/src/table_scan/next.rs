@@ -984,10 +984,13 @@ mod tests {
 }
 
 impl super::TableBindState {
-    // DuckDB supplies one vector and one synchronous pipeline worker.
+    // The pipeline lends one input at a time. Keep its most recent
+    // announcement pending so Gather sees subscribers across the boundary.
     pub(crate) fn take(
         &self,
         context: cpp::duckdb_client_context,
+        state: &mut super::TakeState,
+        id: u64,
         ids: &[u64],
         chunk: &mut DataChunkRef,
         keep: &mut [u32],
@@ -1005,31 +1008,44 @@ impl super::TableBindState {
             context: ClientContextPtr(context),
             allocator: DuckDbAllocator::for_read(files.session.allocator()),
         };
-        files.validate(&file.context)?;
-        let (memory, bank) = memory(context);
-        let latch = Arc::new(Latch::default());
-        let wake = Arc::clone(&latch);
-        let config = Config {
-            workers: 1,
-            reads: 1,
-            memory,
-            bank: Some(bank),
-            batch_rows: super::duckdb_vector_size(),
-            store: bound.store.clone(),
-            objects: scandal_next::scan::Sources::Pinned(Arc::clone(&files.list.pinned)),
-            link: if files.remote {
-                LinkEstimate::OBJECT_STORE
-            } else {
-                LinkEstimate::LOCAL_DISK
-            },
-            clock: now,
-            notify: Arc::new(move || wake.wake_by_ref()),
-            ..Config::new(files.session.clone())
+        if state.is_none() {
+            files.validate(&file.context)?;
+            let (memory, bank) = memory(context);
+            let latch = Arc::new(Latch::default());
+            let wake = Arc::clone(&latch);
+            let config = Config {
+                workers: 1,
+                reads: 1,
+                memory,
+                bank: Some(bank),
+                batch_rows: super::duckdb_vector_size(),
+                store: bound.store.clone(),
+                objects: scandal_next::scan::Sources::Pinned(Arc::clone(&files.list.pinned)),
+                link: if files.remote {
+                    LinkEstimate::OBJECT_STORE
+                } else {
+                    LinkEstimate::LOCAL_DISK
+                },
+                clock: now,
+                notify: Arc::new(move || wake.wake_by_ref()),
+                ..Config::new(files.session.clone())
+            };
+            let fields = (0..bound.plan.dtype().as_struct_fields().names().len()).collect();
+            let gather =
+                scandal_next::gather::Gather::open(Arc::clone(&bound.plan), fields, config)?;
+            *state = Some((gather, latch));
+        }
+        let Some((gather, latch)) = state else {
+            unreachable!()
         };
-        let fields = (0..bound.plan.dtype().as_struct_fields().names().len()).collect();
-        let gather = scandal_next::gather::Gather::open(Arc::clone(&bound.plan), fields, config)?;
-        gather.announce(0, Arc::from(ids))?;
-        gather.end();
+        if ids.is_empty() {
+            gather.end();
+        } else {
+            gather.announce(id, Arc::from(ids))?;
+        }
+        if keep.is_empty() {
+            return Ok(());
+        }
         let mut reader = Reader::default();
         loop {
             if file.interrupted() {
@@ -1039,7 +1055,7 @@ impl super::TableBindState {
                 let batch = delivery.ok_or_else(|| vortex_err!("missing position batch"))?;
                 files.validate(&file.context)?;
                 let mut missing = batch.missing().iter().copied().peekable();
-                let live = (0..ids.len() as u32).filter(|i| missing.next_if_eq(i).is_none());
+                let live = (0..keep.len() as u32).filter(|i| missing.next_if_eq(i).is_none());
                 for (out, i) in keep.iter_mut().zip(live) {
                     *out = i;
                 }

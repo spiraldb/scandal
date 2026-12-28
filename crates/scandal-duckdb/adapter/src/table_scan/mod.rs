@@ -44,6 +44,10 @@ pub use self::files::file_spec;
 pub(crate) use self::files::{FooterBinding, FooterVersion, LastFooter, cacheable_local_version};
 
 pub(crate) use self::readers::Reader;
+pub(crate) type TakeState = Option<(
+    Arc<scandal_next::gather::Gather>,
+    Arc<crate::native_io::Latch>,
+)>;
 use crate::cpp;
 use crate::duckdb::BindResultRef;
 use crate::duckdb::DataChunkRef;

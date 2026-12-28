@@ -101,6 +101,8 @@ struct TableScanGlobalState final : GlobalTableFunctionState {
 
 struct TableScanLocalState final : LocalTableFunctionState {
     unique_ptr<CData> ffi_local;
+    unique_ptr<DataChunk> pending;
+    uint64_t announcement = 0;
 };
 
 void *GetFfiBind(const FunctionData *bind_data) {
@@ -678,9 +680,46 @@ virtual_column_map_t TableScanVirtualColumns(ClientContext &, optional_ptr<Funct
     return result;
 }
 
-// One DuckDB input chunk is one announcement. Gather returns the live
-// input ordinals so every other input column stays on DuckDB vectors.
+// A pipeline worker owns its Gather and one copied input. DuckDB may
+// recycle the input as soon as NEED_MORE_INPUT is returned.
+unique_ptr<LocalTableFunctionState> TakeLocal(ExecutionContext &, TableFunctionInitInput &, GlobalTableFunctionState *) {
+    auto local = make_uniq<TableScanLocalState>();
+    duckdb_vx_error error = nullptr;
+    local->ffi_local.reset(reinterpret_cast<CData *>(duckdb_table_take_init(&error)));
+    if (error) {
+        throw IOException(IntoErrString(error));
+    }
+    return local;
+}
+
+void Deliver(ExecutionContext &ctx, TableFunctionInput &data, const vector<uint64_t> &ids, DataChunk &output) {
+    auto &bind = data.bind_data->Cast<TableScanBindData>();
+    auto &local = data.local_state->Cast<TableScanLocalState>();
+    auto input = std::move(local.pending);
+    DataChunk payload;
+    payload.Initialize(ctx.client, bind.source->types);
+    auto previous = input ? input->size() : 0;
+    SelectionVector keep(previous);
+    duckdb_vx_error error = nullptr;
+    duckdb_table_take(bind.ffi_table->DataPtr(), reinterpret_cast<duckdb_client_context>(&ctx.client),
+                      local.ffi_local->DataPtr(), local.announcement++, ids.data(), ids.size(),
+                      reinterpret_cast<duckdb_data_chunk>(&payload), keep.data(), previous, &error);
+    if (error) {
+        throw IOException(IntoErrString(error));
+    }
+    if (input && payload.size()) {
+        for (idx_t i = 0; i < payload.ColumnCount(); ++i) {
+            output.data[i].Reference(payload.data[i]);
+        }
+        output.Slice(*input, keep, payload.size(), payload.ColumnCount());
+    }
+    output.SetCardinalityUnsafe(payload.size());
+}
+
 OperatorResultType Take(ExecutionContext &ctx, TableFunctionInput &data, DataChunk &input, DataChunk &output) {
+    if (!input.size()) {
+        return OperatorResultType::NEED_MORE_INPUT;
+    }
     auto &bind = data.bind_data->Cast<TableScanBindData>();
     UnifiedVectorFormat key;
     input.data[bind.source->key].ToUnifiedFormat(key);
@@ -690,22 +729,11 @@ OperatorResultType Take(ExecutionContext &ctx, TableFunctionInput &data, DataChu
         auto j = key.sel->get_index(i);
         ids[i] = key.validity.RowIsValid(j) ? values[j] : UINT64_MAX;
     }
-    DataChunk payload;
-    payload.Initialize(ctx.client, bind.source->types);
-    SelectionVector keep(input.size());
-    duckdb_vx_error error = nullptr;
-    if (!ids.empty()) {
-        duckdb_table_take(bind.ffi_table->DataPtr(), reinterpret_cast<duckdb_client_context>(&ctx.client),
-                          ids.data(), ids.size(), reinterpret_cast<duckdb_data_chunk>(&payload), keep.data(), &error);
-        if (error) {
-            throw IOException(IntoErrString(error));
-        }
-        for (idx_t i = 0; i < payload.ColumnCount(); ++i) {
-            output.data[i].Reference(payload.data[i]);
-        }
-        output.Slice(input, keep, payload.size(), payload.ColumnCount());
-    }
-    output.SetCardinalityUnsafe(payload.size());
+    Deliver(ctx, data, ids, output);
+    auto &pending = data.local_state->Cast<TableScanLocalState>().pending;
+    pending = make_uniq<DataChunk>();
+    pending->Initialize(ctx.client, input.GetTypes());
+    input.Copy(*pending);
     return OperatorResultType::NEED_MORE_INPUT;
 }
 
@@ -800,7 +828,14 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
             {
                 TableFunction fn(take_name, {LogicalType::ANY, LogicalType::TABLE}, nullptr, TableScanBind);
                 fn.function_info = info;
+                fn.init_local = TakeLocal;
                 fn.in_out_function = Take;
+                fn.in_out_function_final = [](ExecutionContext &ctx, TableFunctionInput &data, DataChunk &output) {
+                    if (data.local_state->Cast<TableScanLocalState>().pending) {
+                        Deliver(ctx, data, {}, output);
+                    }
+                    return OperatorFinalizeResultType::FINISHED;
+                };
                 fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
                     options.Add("position", LogicalType::VARCHAR);
                 });

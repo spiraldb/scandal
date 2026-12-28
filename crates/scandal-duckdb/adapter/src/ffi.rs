@@ -634,27 +634,51 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_scan(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_take_init(
+    error: *mut cpp::duckdb_vx_error,
+) -> cpp::duckdb_vx_data {
+    // SAFETY: the caller provides one writable error slot.
+    try_or_null(unsafe { &mut *error }, || {
+        let state: crate::table_scan::TakeState = None;
+        Ok(Data::from(Box::new(state)).as_ptr())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_table_take(
     table: *const c_void,
     context: cpp::duckdb_client_context,
+    state: *mut c_void,
+    id: u64,
     ids: *const u64,
     count: usize,
     chunk: cpp::duckdb_data_chunk,
     keep: *mut u32,
+    previous: usize,
     error: *mut cpp::duckdb_vx_error,
 ) {
-    // SAFETY: Take lends the bind and a distinct payload chunk, and supplies
-    // two disjoint vectors of input.size() entries for this callback only.
+    // SAFETY: DuckDB exclusively lends the local from take_init. The input
+    // has count entries and the output map holds the previous input length.
     let (table, ids, chunk, keep, error) = unsafe {
         (
             &*table.cast::<TableBindState>(),
-            std::slice::from_raw_parts(ids, count),
+            if count == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(ids, count)
+            },
             DataChunk::borrow_mut(chunk),
-            std::slice::from_raw_parts_mut(keep, count),
+            if previous == 0 {
+                &mut []
+            } else {
+                std::slice::from_raw_parts_mut(keep, previous)
+            },
             &mut *error,
         )
     };
-    try_or_else(error, (), || table.take(context, ids, chunk, keep));
+    try_or_else(error, (), || {
+        table.take(context, unsafe { &mut *state.cast() }, id, ids, chunk, keep)
+    });
 }
 
 #[unsafe(no_mangle)]
