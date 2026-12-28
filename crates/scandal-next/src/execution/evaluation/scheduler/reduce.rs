@@ -42,7 +42,7 @@ impl File {
         park: impl FnOnce() -> Resume,
     ) -> VortexResult<bool> {
         let (program, cols, begin) = (&d.program, &self.cols, now());
-        let live = self.strip(index).state.lock().0.clone();
+        let Projection { rows: live, spans } = self.strip(index).projection.get().unwrap();
         let extent = &self.strip(index).decision.rows;
         // Compare the rows a copy would write with those it could release.
         // Count the whole selection before cutting host batches: each batch
@@ -51,10 +51,10 @@ impl File {
         let discarded = (extent.end - extent.start).saturating_sub(live.len());
         let detach = self.ranked || live.len() < discarded || program.query.rows.is_some();
         let (input, out) = program.query.projection.as_ref().unwrap();
-        let rows = if let Some(spans) = self.strip(index).spans.get() {
-            live.intersect(&RowSet::from_range(spans[i].clone()))
+        let rows = if spans.is_empty() {
+            live.clone()
         } else {
-            live
+            live.intersect(&RowSet::from_range(spans[i].clone()))
         };
         let span = rows.bounds().unwrap();
         let mut inputs = Vec::new();
@@ -147,7 +147,7 @@ impl File {
                 let array = crate::recipes::apply_with(&batch, expr, &mut ctx, &mut values)?;
                 // A slice shares its prepared page with the other batches.
                 // Charging the whole backing to each slice would copy it repeatedly.
-                let array = if detach && self.strip(index).spans.get().is_none() {
+                let array = if detach && spans.is_empty() {
                     crate::decode::prepare::survivors(array, &mut ctx)?
                 } else {
                     array
@@ -229,7 +229,7 @@ impl File {
     pub(super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) -> bool {
         let Strip {
             decision: strip,
-            state,
+            projection,
             ..
         } = self.strip(i);
         let end = if self.ranked {
@@ -246,7 +246,7 @@ impl File {
             d.retired(self.position(i));
             // A stretch pruned without making a bet says nothing about a wider window.
             if ahead == Some(true) || !strip.decided().unwrap().is_empty() {
-                d.resize_window(ahead.is_some() && state.lock().0.is_empty());
+                d.resize_window(ahead.is_some() && projection.get().is_none());
             }
         }
         if d.ordered

@@ -367,6 +367,9 @@ fn check_cases(expand: bool) {
         let slots = 1 + pick(4) as usize;
         let workers = [1, 2, 8, 128][seed % 4];
         let ordered = seed % 3 != 0;
+        if !expand && seed % 5 == 0 {
+            check_crossing(2 + seed as u64 % 4, workers, slots).unwrap();
+        }
         let case = case(seed, expand, &mut pick);
         // Cut inside a passing list, exactly before a possible failure, or after it.
         let limit = if expand {
@@ -1748,4 +1751,86 @@ fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
     assert_eq!(d.program.rates[&Work(goal)].get(version).opportunities, 2);
     assert_eq!(state.2[0].generation, version);
     Ok(())
+}
+
+// A zone settles the first stretch without a test. The second still
+// needs a page that crosses the boundary. Only the projection has advice.
+fn crossing(mid: u64, bound: Arc<AtomicI64>) -> VortexResult<(Arc<Plan>, Query)> {
+    let b = Arc::try_unwrap(ints(0..8, &[1, 7, 8], 100000))
+        .ok()
+        .unwrap();
+    let zones = [mid, 8].map(|end| Zone {
+        upper: Some(InclusiveUpper(((end - 1) as i64).into())),
+        ..Default::default()
+    });
+    let map = ZoneTable::from_zones(
+        b.dtype().clone(),
+        vec![mid, 8].into(),
+        &zones,
+        &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+    )?;
+    let plan = table(vec![
+        ints(0..8, &[mid, 8], 0),
+        Arc::new(b.with_evidence(Evidence::zones(Cell::ready(map)))),
+    ]);
+    let hint = dynamic(
+        CompareOperator::Lt,
+        move || {
+            let n = bound.load(Relaxed);
+            (n < 6).then(|| (n + 1).into())
+        },
+        DType::Primitive(PType::I64, NonNullable),
+        true,
+        vortex_expr::col("a"),
+    );
+    let query = Query {
+        rows: None,
+        filter: Some(
+            vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(6i64)).bind(plan.dtype())?,
+        ),
+        ordered: true,
+        wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+    };
+    Ok((plan, query))
+}
+
+fn check_crossing(mid: u64, workers: usize, slots: usize) -> VortexResult<()> {
+    let mark = Arc::new(AtomicI64::new(6));
+    let (plan, query) = crossing(mid, mark.clone())?;
+    let scan = scan::Scan::open(
+        plan,
+        query,
+        Config {
+            workers,
+            reads: slots,
+            ..Config::new(scandal::session::new_scan_session())
+        },
+    )?;
+    let mut pollers = (0..workers).map(|_| scan.worker()).collect::<Vec<_>>();
+    let mut rows = vec![];
+    for turn in 0..1000 {
+        match pollers[turn % workers].step(|| 0)? {
+            Progress::Continue => (),
+            Progress::Output(batch) => {
+                rows.extend(batch.positions());
+                mark.store(5, Relaxed);
+            }
+            Progress::Done => {
+                assert_eq!(rows, (0..6).collect::<Vec<_>>());
+                return Ok(());
+            }
+            Progress::Idle => {
+                let read = scan.next_read(0).unwrap();
+                let len = read.span().len;
+                read.complete(0, Ok(vec![0; len as usize].into()));
+            }
+        }
+    }
+    panic!("no progress")
+}
+
+#[test]
+fn late_advice_on_a_shared_test_page() -> VortexResult<()> {
+    check_crossing(4, 1, 1)
 }

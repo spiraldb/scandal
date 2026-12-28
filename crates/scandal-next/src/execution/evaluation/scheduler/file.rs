@@ -61,12 +61,17 @@ pub(super) struct File {
     domains: Vec<OnceLock<bool>>,
     pub(super) scope: Scope,
 }
+struct Projection {
+    rows: RowSet,
+    spans: Vec<Range<u64>>,
+}
+
 pub(crate) struct Strip {
     decision: Decision,
     state: Mutex<Facts>,
     missing: AtomicUsize,
     left: AtomicUsize,
-    spans: OnceLock<Vec<Range<u64>>>,
+    projection: OnceLock<Projection>,
     deferred: Mutex<Vec<(usize, Range<usize>)>>,
     ahead: Mutex<Option<bool>>,
     mark: Arc<AtomicU64>,
@@ -540,7 +545,7 @@ impl File {
                 // The final selection is one more input to the projection.
                 left: AtomicUsize::new(n + usize::from(self.ranked)),
                 ahead: Default::default(),
-                spans: Default::default(),
+                projection: Default::default(),
                 deferred: Default::default(),
                 mark: Default::default(),
                 gate: Default::default(),
@@ -723,6 +728,7 @@ impl File {
                 for k in self.users(page) {
                     used |= self
                         .current(d, k, seat, now)?
+                        .0
                         .overlaps_range(page.rows.clone());
                 }
                 self.payload(push, fields, col, j, used);
@@ -779,7 +785,7 @@ impl File {
                         .users(page)
                         .map(|j| {
                             self.current(d, j, seat, now)
-                                .map(|r| r.intersect(&RowSet::from_range(page.rows.clone())))
+                                .map(|r| r.0.intersect(&RowSet::from_range(page.rows.clone())))
                         })
                         .collect::<VortexResult<Vec<_>>>()?;
                     let rows = RowSet::union_all(selected);
@@ -1015,7 +1021,10 @@ impl File {
                     }
                 }
                 Goal::Groups => {
-                    let live = self.current(d, i, seat, now)?;
+                    // Transfer the survivors under the same lock as late advice.
+                    // Neighbours now see no demand, even while output is parked.
+                    let live =
+                        std::mem::replace(&mut self.current(d, i, seat, now)?.0, RowSet::empty());
                     if live.is_empty() {
                         if self.retire(d, push, i) {
                             d.active[self.g].store(None);
@@ -1042,13 +1051,22 @@ impl File {
                     } else {
                         live.len().div_ceil(lanes as u64)
                     };
-                    if live.len() > batch {
-                        let spans = strip.spans.get_or_init(|| self.spans(&live, batch));
+                    let spans = if live.len() > batch {
+                        let spans = self.spans(&live, batch);
                         lanes = lanes.min(spans.len());
                         if matches!(out, Output::Project(_)) {
                             self.compact(d, i, &live, Some(batch), &mut vec![])?;
                         }
-                    }
+                        spans
+                    } else {
+                        Vec::new()
+                    };
+                    assert!(
+                        strip
+                            .projection
+                            .set(Projection { rows: live, spans })
+                            .is_ok()
+                    );
                     if lanes > 1 {
                         strip.left.store(lanes, Release);
                     }
@@ -1056,7 +1074,8 @@ impl File {
                 }
                 Goal::Reduce(index, lanes) => {
                     let strip = self.strip(index);
-                    for j in (i..strip.spans.get().map_or(1, Vec::len)).step_by(lanes) {
+                    for j in (i..strip.projection.get().unwrap().spans.len().max(1)).step_by(lanes)
+                    {
                         let park = || after.delay(((self.g, goal), None), j);
                         if !self.reduce(d, seat, now, index, (j, lanes), park)? {
                             continue 'units;

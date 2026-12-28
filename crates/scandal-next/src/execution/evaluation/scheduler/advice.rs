@@ -126,14 +126,14 @@ impl File {
         i: usize,
         seat: &mut Seat,
         now: &dyn Fn() -> u64,
-    ) -> VortexResult<RowSet> {
+    ) -> VortexResult<parking_lot::MutexGuard<'_, Facts>> {
         // Payload pages can race to apply the same update. The version
         // and its survivors change together, under this stretch alone.
         let cols = &self.cols;
         let strip = self.strip(i);
         let mut facts = strip.state.lock();
         if d.top.is_some() || strip.decision.decided().is_none() || facts.0.is_empty() {
-            return Ok(facts.0.clone());
+            return Ok(facts);
         }
         let rows = &strip.decision.rows;
         for c in d.program.query.conditions.iter().filter(|c| c.is_advice()) {
@@ -155,7 +155,7 @@ impl File {
             }
         }
         if facts.1.is_empty() {
-            return Ok(facts.0.clone());
+            return Ok(facts);
         }
         while !facts.1.is_empty() && !facts.0.is_empty() {
             let (best, ticket) = self
@@ -182,6 +182,6 @@ impl File {
         // Other stretches can use the observed selectivity while this
         // one waits for its payload.
         d.program.publish_samples(&mut seat.2);
-        Ok(facts.0.clone())
+        Ok(facts)
     }
 }

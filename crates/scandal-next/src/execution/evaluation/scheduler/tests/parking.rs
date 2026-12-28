@@ -18,6 +18,7 @@ impl Dice {
 enum Input {
     Scan,
     Group,
+    Crossing,
     Directory,
     Load,
     #[cfg(feature = "gather")]
@@ -194,6 +195,11 @@ impl Host {
             ordered: r.pick(2) == 0,
             wanted,
             emit: Path::project(root, vec![FieldOrdinal(1).into()]).unwrap(),
+        };
+        let (plan, query) = if matches!(kind, Input::Crossing) {
+            crossing(2 + r.pick(4) as u64, mark.clone()).unwrap()
+        } else {
+            (plan, query)
         };
         let scan = scan::Scan::open(plan, query, config).unwrap();
         let mut workers = (0..n).map(|_| None).collect::<Vec<_>>();
@@ -392,6 +398,7 @@ fn generated(pause: bool) {
         let primary = match seed % 8 {
             0 => Input::Scan,
             1 => Input::Directory,
+            2 => Input::Crossing,
             _ => Input::Group,
         };
         let peer = match seed / 8 % 4 {
