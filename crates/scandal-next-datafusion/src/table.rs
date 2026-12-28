@@ -13,6 +13,7 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
+use futures::{StreamExt, TryStreamExt, stream};
 use scandal::operator::scan::ColumnFacts;
 use scandal_datafusion::expr::is_infallible;
 use scandal_datafusion::{TranslatedFilter, default_scandal_session, translate_logical_expr};
@@ -52,7 +53,7 @@ impl fmt::Debug for NextTable {
 }
 
 impl NextTable {
-    /// A listing takes the union of its endpoint schemas. Explicit file lists keep
+    /// A listing takes the union of file schemas. Explicit file lists keep
     /// the first schema and check subsequent files when scanned.
     pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
         // The runtime already knows its width. Rediscovering the machine
@@ -78,7 +79,7 @@ impl NextTable {
                 inputs.push((Location::Path(path), None));
             }
         }
-        Self::open_all(inputs, Memory::new(usize::MAX), store, None, vec![]).await
+        Self::open_all(inputs, Memory::new(usize::MAX), store, None, vec![], 1).await
     }
 
     /// The same for anything that the session has an object store for.
@@ -126,6 +127,7 @@ impl NextTable {
             store,
             table,
             vec![],
+            state.config().target_partitions(),
         )
         .await
     }
@@ -191,6 +193,7 @@ impl NextTable {
             store,
             None,
             columns,
+            1,
         )
         .await
     }
@@ -201,6 +204,7 @@ impl NextTable {
         store: Arc<Store>,
         table: Option<String>,
         columns: Vec<(String, Vec<Scalar>)>,
+        concurrency: usize,
     ) -> Result<Self> {
         let session = default_scandal_session();
         let union =
@@ -222,21 +226,25 @@ impl NextTable {
             }
         }
         let mut ctx = ExecutionCtx::new(session.clone());
-        let ends = Directory::sample(files.len());
-        let sample =
-            futures::future::try_join_all(ends.map(|i| files.load(i, &session, Arc::clone(&bank))))
+        let load = |i| files.load(i, &session, Arc::clone(&bank));
+        let plan = if union {
+            let plans = stream::iter(0..files.len())
+                .map(load)
+                .buffered(concurrency.max(1))
+                .try_collect()
                 .await
                 .map_err(to_df)?;
-        let directory = Arc::clone(&files);
-        let recipes = session.clone();
-        let footer = move |i| directory.footer(i, &recipes);
-        let plan = if union {
-            Directory::listing(sample, files.len(), footer, &mut ctx)
+            Directory::union(plans, columns, &mut ctx, scandal_next::plan::Names::Exact)
         } else {
+            let sample = futures::future::try_join_all(Directory::sample(files.len()).map(load))
+                .await
+                .map_err(to_df)?;
+            let directory = Arc::clone(&files);
+            let recipes = session.clone();
             Directory::with_columns(
                 sample,
                 files.len(),
-                footer,
+                move |i| directory.footer(i, &recipes),
                 columns,
                 &mut ctx,
                 scandal_next::plan::Names::Exact,

@@ -627,8 +627,11 @@ async fn sources_partition_zones_precede_discovery() {
     let rows = collect(pushed, ctx.task_ctx()).await.unwrap();
     assert_eq!(rows.iter().map(|r| r.num_rows()).sum::<usize>(), 70000);
     assert_eq!(
-        (0..100).filter(|&i| files.0.version(i).is_some()).count(),
-        1
+        // The scan opens the first, and planning had also opened the last.
+        (0..100)
+            .filter(|&i| files.0.version(i).is_some())
+            .collect::<Vec<_>>(),
+        [0, 99]
     );
     ctx.register_table("parts", Arc::new(table)).unwrap();
     let rows = ctx
@@ -648,8 +651,11 @@ async fn sources_partition_zones_precede_discovery() {
         .unwrap();
     assert_eq!(joined.iter().map(|r| r.num_rows()).sum::<usize>(), 70000);
     assert_eq!(
-        (0..100).filter(|&i| files.0.version(i).is_some()).count(),
-        1
+        // The scan opens the first, and planning had also opened the last.
+        (0..100)
+            .filter(|&i| files.0.version(i).is_some())
+            .collect::<Vec<_>>(),
+        [0, 99]
     );
 }
 
@@ -694,7 +700,7 @@ async fn explain_scan_work() {
                 "files_excluded=1",
                 "zones_stats=3",
                 "rows_delivered=100",
-                "reads=3",
+                "reads=1",
             ]
         } else {
             [

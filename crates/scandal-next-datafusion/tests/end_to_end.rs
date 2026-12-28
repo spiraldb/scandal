@@ -742,9 +742,9 @@ async fn a_local_heap_can_reject_the_rest_of_its_first_group() {
 }
 
 #[tokio::test]
-async fn later_files_are_pinned_only_when_requested() {
+async fn middle_files_are_pinned_only_when_requested() {
     let dir = TempDir::new().unwrap();
-    let (paths, _) = write(&dir, 2, 100);
+    let (paths, _) = write(&dir, 3, 100);
     let saved = dir.path().join("saved");
     std::fs::rename(&paths[1], &saved).unwrap();
     let table = NextTable::open(&paths).await.unwrap();
@@ -762,7 +762,7 @@ async fn later_files_are_pinned_only_when_requested() {
     let batches = collect(plan, ctx.task_ctx()).await.unwrap();
     assert_eq!(
         batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-        200
+        300
     );
     std::fs::write(&paths[1], []).unwrap();
     let result = ctx.sql(sql).await.unwrap().collect().await.unwrap_err();
@@ -1264,7 +1264,7 @@ async fn partition_statistics_need_no_sibling_footer() {
 }
 
 #[tokio::test]
-async fn listing_cannot_silently_drop_an_unseen_column() {
+async fn a_listing_shows_a_column_of_any_file() {
     let dir = TempDir::new().unwrap();
     for i in 0..3 {
         let value = Arc::new(Int64Array::from(vec![i])) as ArrayRef;
@@ -1279,15 +1279,14 @@ async fn listing_cannot_silently_drop_an_unseen_column() {
         writer.close().unwrap();
     }
     let table = NextTable::open([dir.path()]).await.unwrap();
-    assert_eq!(table.files().io().0, 2);
     let ctx = SessionContext::new();
     ctx.register_table("t", Arc::new(table)).unwrap();
-    let error = ctx
-        .sql("SELECT id FROM t")
+    let batches = ctx
+        .sql("SELECT id, middle_only FROM t WHERE middle_only IS NOT NULL")
         .await
         .unwrap()
         .collect()
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("middle_only"), "{error}");
+        .unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 }
