@@ -116,11 +116,6 @@ impl Inputs {
 }
 
 impl File {
-    pub(super) fn live_rows(&self, page: &Page) -> RowSet {
-        let range = RowSet::from_range(page.rows.clone());
-        RowSet::union_all(self.users(page).map(|k| self.strip(k).state.lock().0.intersect(&range)))
-    }
-
     pub(in crate::execution::evaluation::scheduler) fn offer(
         &self,
         d: &Scheduler,
@@ -182,7 +177,13 @@ impl File {
             let cell = cell.clone();
             drop(guard);
             let page = &self.cols[col].2[i];
-            let live = self.live_rows(page);
+            let live = RowSet::union_all(self.users(page).map(|k| {
+                self.strip(k)
+                    .state
+                    .lock()
+                    .0
+                    .intersect(&RowSet::from_range(page.rows.clone()))
+            }));
             guard = slot.lock();
             let input = guard.as_mut().unwrap();
             let n = page.rows.end - page.rows.start;
