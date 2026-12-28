@@ -264,6 +264,27 @@ async fn a_dropped_stream_leaves_its_rows_to_others() {
     assert_eq!(rows, 300_000);
 }
 
+#[tokio::test]
+async fn reaching_the_scan_limit_before_a_late_partition_starts() {
+    let (_dir, ctx, _) = contexts(4, 128, 4).await;
+    let plan = ctx
+        .table_provider("t")
+        .await
+        .unwrap()
+        .scan(&ctx.state(), None, &[], Some(31))
+        .await
+        .unwrap();
+    let mut first = plan.execute(0, ctx.task_ctx()).unwrap();
+    let mut rows = 0;
+    while rows < 31 {
+        rows += first.next().await.unwrap().unwrap().num_rows();
+    }
+    assert_eq!(rows, 31);
+    drop(first);
+    let mut late = plan.execute(1, ctx.task_ctx()).unwrap();
+    assert!(late.next().await.is_none());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_last_stream_cancels_the_scan() {
     let (_dir, ctx, _) = contexts(3, 400_000, 3).await;

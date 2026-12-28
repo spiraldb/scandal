@@ -39,6 +39,7 @@ pub(crate) struct Host {
     partitions: AtomicUsize,
     failure: OnceLock<Arc<DataFusionError>>,
     delivered: AtomicBool,
+    remaining: Option<AtomicUsize>,
     before: Shared<BoxFuture<'static, VortexResult<()>>>,
     after: Shared<BoxFuture<'static, VortexResult<()>>>,
 }
@@ -135,6 +136,7 @@ impl Host {
         session: &VortexSession,
         task: &TaskContext,
         workers: usize,
+        limit: Option<usize>,
         open: impl FnOnce(Config) -> VortexResult<Scan>,
     ) -> VortexResult<Arc<Self>> {
         let progress = Arc::new(Notify::new());
@@ -161,6 +163,7 @@ impl Host {
             partitions: AtomicUsize::new(0),
             failure: OnceLock::new(),
             delivered: AtomicBool::new(false),
+            remaining: limit.map(AtomicUsize::new),
         }))
     }
 
@@ -400,6 +403,14 @@ impl Partition {
                     if !host.delivered.load(SeqCst) {
                         host.delivered.store(true, SeqCst);
                     }
+                    // LocalLimitExec drops its input immediately after the
+                    // last requested row. Finish validation before handing
+                    // it over, even if no partition polls for Done.
+                    if let Some(remaining) = &host.remaining
+                        && remaining.fetch_sub(batch.array.len(), SeqCst) == batch.array.len()
+                    {
+                        host.after.clone().await?;
+                    }
                     return Ok(Some(batch));
                 }
                 Progress::Done => break,
@@ -562,6 +573,7 @@ fn test_host(table: crate::NextTable, workers: usize) -> Arc<Host> {
         &table.session,
         &TaskContext::default(),
         workers,
+        None,
         |mut config| {
             config.batch_rows = 256;
             Scan::open(Arc::clone(&table.plan), query, config)

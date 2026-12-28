@@ -260,6 +260,7 @@ impl NextExec {
             &table.session,
             task,
             self.partitions(),
+            self.limit,
             |mut config| {
                 // Leave every untaken batch on the scan. A partition can
                 // be dropped immediately after handing off its first batch.
