@@ -1,17 +1,19 @@
 //! Real footers, manifests, and delete files. Object names have no extensions.
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field};
+use arrow_array::{Array, Int32Array, RecordBatch, StructArray as ArrowStruct};
+use arrow_ipc::writer::FileWriter;
+use arrow_schema::{DataType, Field, Schema};
 use scandal::plan::{AggRequest, FieldOrdinal, IntegerSum, SumWidth};
 use scandal_next::fields::Path;
 use scandal_next::plan::{Children, ColumnPlan, FloatOrder, Plan, Span};
 use scandal_next::scan::{OrderKey, Query, TopN, Wanted};
-use scandal_next_vortex as _;
 use serde_json::json;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::fns::min::Min;
 use vortex_array::arrays::{PrimitiveArray, StructArray};
 use vortex_array::{IntoArray, VortexSessionExecute};
-use vortex_arrow::ArrowSessionExt;
+use vortex_arrow::{ArrowSessionExt, ExecuteArrowExt};
 use vortex_buffer::{ByteBuffer, ByteBufferMut};
 use vortex_error::VortexResult;
 use vortex_expr::{col, gt, lit, lt};
@@ -101,6 +103,27 @@ fn formats_with_renames_defaults_partitions_and_positions() -> VortexResult<()> 
             assert!(result.reads[1].is_empty());
         }
     }
+
+    // The entire IPC file fits in the suffix. Its record headers and
+    // projected values should need no further reads after the first one.
+    let mut ipc = fixture(&session, false)?;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("old", DataType::Int32, false)])),
+        vec![Arc::new(Int32Array::from(vec![3, 6, 12]))],
+    )?;
+    let mut bytes = Vec::new();
+    {
+        let mut writer = FileWriter::try_new(&mut bytes, &batch.schema())?;
+        writer.write(&batch)?;
+        writer.finish()?;
+    }
+    ipc.data[1]["data_file"]["file_format"] = json!("arrow");
+    ipc.data[1]["data_file"]["file_size_in_bytes"] = json!(bytes.len());
+    ipc.objects[1] = bytes;
+    let result = run(&ipc, None)?;
+    assert_eq!(result.rows, expected);
+    assert_eq!(result.reads[1].len(), 1);
+
     let mut bad = fixture(&session, true)?;
     bad.data[1]["data_file"]["file_format"] = json!("missing-reader");
     assert!(
@@ -244,6 +267,10 @@ fn current_names_require_an_unambiguous_history() -> VortexResult<()> {
     let mut table = fixture(&session, true)?;
     let mut meta: serde_json::Value = serde_json::from_slice(super::common::TABLE).unwrap();
     meta["properties"] = json!({});
+    meta["last-column-id"] = json!(4);
+    meta["current-schema-id"] = json!(0);
+    meta["snapshots"][0]["schema-id"] = json!(0);
+    meta["schemas"][0]["schema-id"] = json!(0);
     // The legacy physical name "old" cannot be guessed from the new name x.
     let run = |meta| {
         let plan = table.with_metadata(&session, 10, meta)?;
@@ -256,13 +283,24 @@ fn current_names_require_an_unambiguous_history() -> VortexResult<()> {
         result.rows.iter().map(|r| r.0).collect::<Vec<_>>(),
         [7, 3, 12]
     );
-    meta["schemas"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"schema-id":0,"fields":[
-            {"id":99,"name":"old","type":"long","required":true}
-        ]}));
-    assert!(run(meta.clone()).unwrap_err().to_string().contains("old"));
+    // Drop the original field and reuse its name. The old rows must never
+    // be attached to the new field, even when the old schema was removed.
+    let mut next = meta["schemas"][0].clone();
+    next["schema-id"] = json!(1);
+    next["fields"][0]["id"] = json!(5);
+    next["fields"][0]["initial-default"] = json!(999);
+    meta["last-column-id"] = json!(5);
+    meta["current-schema-id"] = json!(1);
+    meta["schemas"].as_array_mut().unwrap().push(next);
+    for drop_old in [false, true] {
+        let mut bad = meta.clone();
+        if drop_old {
+            bad["schemas"].as_array_mut().unwrap().remove(0);
+        }
+        let err = run(bad).unwrap_err().to_string();
+        assert!(err.contains("schema.name-mapping.default"), "{err}");
+    }
+    meta["current-schema-id"] = json!(0);
     // Embedded IDs take precedence, even when the physical name has been reused.
     table = fixture(&session, false)?;
     table.data.truncate(1);
@@ -288,7 +326,7 @@ fn embedded_and_table_deletes_share_physical_positions() -> VortexResult<()> {
         price: 0.,
         tags: vec![],
     });
-    let bytes = tablet::write(&[rows.into()], &[Some(vec![false, true, false, false])]);
+    let bytes = tablet::write(&[rows.into()], &[Some(vec![true, false, false, false])]);
     table.data[0]["data_file"]["file_format"] = json!("tablet");
     table.data[0]["data_file"]["file_size_in_bytes"] = json!(bytes.len());
     table.objects[0] = bytes;
@@ -299,7 +337,7 @@ fn embedded_and_table_deletes_share_physical_positions() -> VortexResult<()> {
         ])
         .to_string()
     );
-    for expected in [vec![1, 3, 4], vec![1, 4]] {
+    for expected in [vec![2, 3, 4], vec![4]] {
         let plan = table.with_metadata(&session, 10, meta.clone())?;
         let result = run_plan(
             &table,
@@ -314,18 +352,146 @@ fn embedded_and_table_deletes_share_physical_positions() -> VortexResult<()> {
             result.rows.iter().map(|r| r.0).collect::<Vec<_>>(),
             expected
         );
+        let min =
+            AggRequest::top_field(plan.dtype(), FieldOrdinal(0), Min.bind(Default::default()))?;
         let (states, _) = image::reduce(
             plan,
             &session,
             &table.objects,
             object,
-            vec![AggRequest::row_count()],
+            vec![AggRequest::row_count(), min],
             None,
         );
-        assert_eq!(states, vec![(expected.len() as u64).into()]);
+        assert_eq!(
+            states,
+            vec![(expected.len() as u64).into(), expected[0].into()]
+        );
         if table.deletes.is_empty() {
-            table.vector(0, 2, &[1, 2]);
+            table.vector(0, 2, &[0, 1, 2]);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn added_struct_uses_child_defaults_in_each_group() -> VortexResult<()> {
+    let session = session();
+    let mut table = Table::default();
+    table.data(
+        &[(7, None, 13, 2), (8, None, 13, 2)],
+        1,
+        false,
+        false,
+        false,
+    );
+    let mut meta: serde_json::Value = serde_json::from_slice(super::common::TABLE).unwrap();
+    meta["schemas"][0]["fields"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id":5, "name":"s", "required":true, "initial-default":{},
+            "type":{"type":"struct", "fields":[
+                {"id":6, "name":"k", "type":"int", "required":false},
+                {"id":7, "name":"base", "type":"int", "required":true, "initial-default":42}
+            ]}
+        }));
+    let plan = table.with_metadata(&session, 10, meta)?;
+    let query = Query {
+        rows: None,
+        filter: None,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(4).into()])?,
+        ordered: true,
+        wanted: Wanted::All,
+    };
+    let out = image::scan(plan, query, &session, Default::default(), |_, span| {
+        Ok(ByteBuffer::copy_from(
+            &table.objects[0][span.start as usize..span.end as usize],
+        ))
+    })?;
+    let mut ctx = session.create_execution_ctx();
+    let mut values = Vec::new();
+    for batch in out.batches {
+        let array = batch.array.execute_arrow(None, &mut ctx)?;
+        let root = array.as_any().downcast_ref::<ArrowStruct>().unwrap();
+        let added = root
+            .column(0)
+            .as_any()
+            .downcast_ref::<ArrowStruct>()
+            .unwrap();
+        assert_eq!(added.null_count(), 0);
+        assert_eq!(added.column(0).null_count(), added.len());
+        values.extend_from_slice(
+            added
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values(),
+        );
+    }
+    assert_eq!(values, [42, 42]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lance_native_ids_do_not_override_iceberg_aliases() -> VortexResult<()> {
+    let session = session();
+    let mut table = Table::default();
+    table.data(
+        &[(1, None, 13, 2), (2, None, 13, 2)],
+        2,
+        false,
+        false,
+        false,
+    );
+    table.data[0]["data_file"]["file_format"] = json!("lance");
+    let mut meta: serde_json::Value = serde_json::from_slice(super::common::TABLE).unwrap();
+    meta["properties"]["schema.name-mapping.default"] =
+        json!(json!([{"field-id":1,"names":["old"]},{"field-id":2,"names":["y"]}]).to_string());
+    meta["schemas"][0]["fields"][1]["type"] = json!("long");
+    meta["schemas"][0]["fields"][1]["required"] = json!(true);
+    let batch = arrow58::record_batch::RecordBatch::try_from_iter([
+        (
+            "y",
+            Arc::new(arrow58::array::Int64Array::from(vec![100, 200])) as arrow58::array::ArrayRef,
+        ),
+        (
+            "old",
+            Arc::new(arrow58::array::Int64Array::from(vec![1, 2])),
+        ),
+    ])
+    .unwrap();
+    for first in [0, 1] {
+        let mut schema = lance_core::datatypes::Schema::try_from(batch.schema().as_ref()).unwrap();
+        schema.fields[0].id = first;
+        schema.fields[1].id = first + 1;
+        let (store, path) = (
+            lance_io::object_store::ObjectStore::memory(),
+            "data.lance".into(),
+        );
+        let mut writer = lance_file::versions::create_writer(
+            lance_file::version::ConcreteFileVersion::V2_1,
+            store.create(&path).await.unwrap(),
+            schema,
+            Default::default(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        writer.finish().await.unwrap();
+        table.objects[0] = store.read_one_all(&path).await.unwrap().to_vec();
+        table.data[0]["data_file"]["file_size_in_bytes"] = json!(table.objects[0].len());
+        let plan = table.with_metadata(&session, 10, meta.clone())?;
+        let sum = |i| {
+            AggRequest::top_field(
+                plan.dtype(),
+                FieldOrdinal(i),
+                IntegerSum.bind(SumWidth::Wide),
+            )
+        };
+        let sums = vec![sum(0)?, sum(1)?];
+        let (states, _) = image::reduce(plan, &session, &table.objects, object, sums, None);
+        assert_eq!(IntegerSum::wide_value(&states[0])?, Some(3));
+        assert_eq!(IntegerSum::wide_value(&states[1])?, Some(300));
     }
     Ok(())
 }

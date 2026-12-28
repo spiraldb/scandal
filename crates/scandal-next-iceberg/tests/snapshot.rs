@@ -381,6 +381,7 @@ fn random_snapshots() {
         let mut table = Table::default();
         let mut naive = vec![];
         let mut expected_reads = vec![];
+        let mut idless = false;
         let cutoff = pick(180) as i64;
         let partition = pick(4) as i32;
         let kind = pick(5);
@@ -412,13 +413,11 @@ fn random_snapshots() {
                     naive.push(row);
                 }
             }
-            let file = table.data(
-                &rows,
-                1 + pick(9) as usize,
-                pick(2) == 0,
-                pick(3) == 0,
-                stored,
-            );
+            let group = 1 + pick(9) as usize;
+            let narrow = pick(2) == 0;
+            let mapped = pick(3) == 0;
+            idless |= mapped;
+            let file = table.data(&rows, group, narrow, mapped, stored);
             let is_dv = pick(2) == 0;
             let delete = if removed.is_empty() {
                 None
@@ -444,8 +443,36 @@ fn random_snapshots() {
         assert_eq!(named, naive, "case {case} by name");
         // Without the predicate every name not proven empty by a Puffin DV must resolve.
         // With it, a manifest exclusion should also prune the named scan.
-        let (_, _, all) =
+        let (unfiltered, _, all) =
             by_name(&table, None, true).unwrap_or_else(|e| panic!("case {case} unfiltered: {e}"));
+        if idless {
+            let session = new_scan_session();
+            let mut meta: serde_json::Value = serde_json::from_slice(common::TABLE).unwrap();
+            meta["properties"] = json!({});
+            meta["last-column-id"] = json!(4);
+            meta["schemas"][0]["fields"][0]["name"] = json!("old");
+            let mut previous = meta["schemas"][0].clone();
+            previous["schema-id"] = json!(0);
+            match case % 5 {
+                0 => previous["schema-id"] = json!(2),  // schema zero pruned
+                1 => meta["last-column-id"] = json!(5), // unknown field
+                2 => previous["fields"][1]["name"] = json!("renamed"),
+                3 => meta["last-column-id"] = json!(null),
+                _ => {}
+            }
+            meta["schemas"].as_array_mut().unwrap().push(previous);
+            let plan = table.with_metadata(&session, 10, meta).unwrap();
+            let result = run_plan(&table, plan, session, None, true, false, None);
+            if case % 5 == 4 {
+                assert_eq!(result.unwrap().rows, unfiltered, "case {case}");
+            } else {
+                let err = result.unwrap_err().to_string();
+                assert!(
+                    err.contains("schema.name-mapping.default"),
+                    "case {case}: {err}"
+                );
+            }
+        }
         bytes += out.bytes;
         for (file, delete, excluded, all_deleted_dv) in expected_reads {
             assert!(
@@ -1365,6 +1392,68 @@ fn bucket_rejects_before_footers() -> VortexResult<()> {
     assert_eq!(out.count, 1);
     for x in 0..10 {
         assert_eq!(out.reads[x as usize].is_empty(), bucket(x) != bucket(6));
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_parquet_ids_must_match_the_selected_schema() -> VortexResult<()> {
+    let session = new_scan_session();
+    let mut meta: serde_json::Value = serde_json::from_slice(common::TABLE).unwrap();
+    meta["schemas"][0]["fields"][0]["type"] = json!({"type":"struct", "fields":[
+        {"id":5,"name":"a","type":"int","required":true},
+        {"id":6,"name":"b","type":"int","required":true}
+    ]});
+    let mut table = Table::default();
+    table.data(
+        &[(1, None, 13, 2), (2, None, 13, 2)],
+        2,
+        false,
+        false,
+        false,
+    );
+    table.data[0]["data_file"]["lower_bounds"] = json!([]);
+    for ids in [[5, 6], [6, 5], [5, 7]] {
+        let children = ["a", "b"]
+            .into_iter()
+            .zip(ids)
+            .map(|(name, id)| {
+                let mut field = Field::new(name, DataType::Int32, false);
+                field
+                    .metadata_mut()
+                    .insert("PARQUET:field_id", id.to_string());
+                field
+            })
+            .collect::<Vec<_>>();
+        let array = StructArray::try_new(
+            children.into(),
+            vec![
+                Arc::new(Int32Array::from(vec![100, 200])),
+                Arc::new(Int32Array::from(vec![1, 2])),
+            ],
+            None,
+        )?;
+        table.objects[0] = common::parquet(vec![("old", Some(1), Arc::new(array))], 2, false);
+        table.data[0]["data_file"]["file_size_in_bytes"] = json!(table.objects[0].len());
+        let plan = table.with_metadata(&session, 10, meta.clone())?;
+        let query = Query {
+            rows: None,
+            filter: None,
+            emit: scandal_next::fields::Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
+            ordered: true,
+            wanted: Wanted::All,
+        };
+        let out = image::scan(plan, query, &session, Default::default(), |_, span| {
+            Ok(ByteBuffer::copy_from(
+                &table.objects[0][span.start as usize..span.end as usize],
+            ))
+        });
+        if ids == [5, 6] {
+            assert_eq!(out?.batches[0].array.len(), 2);
+        } else {
+            let err = out.err().expect("mismatched child IDs").to_string();
+            assert!(err.contains("nested Iceberg field IDs"), "{err}");
+        }
     }
     Ok(())
 }
