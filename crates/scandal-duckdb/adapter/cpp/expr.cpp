@@ -213,6 +213,10 @@ extern "C" bool duckdb_vx_expr_single_case(duckdb_vx_expr ffi, duckdb_vx_expr *c
         return false;
     }
     auto &check = expr.CaseChecks().front();
+    // Grouped CASE and FILTER share this lowering. Their conditions can run eagerly.
+    if (check.when_expr->CanThrow()) {
+        return false;
+    }
     children[0] = reinterpret_cast<duckdb_vx_expr>(check.when_expr.get());
     children[1] = reinterpret_cast<duckdb_vx_expr>(check.then_expr.get());
     children[2] = reinterpret_cast<duckdb_vx_expr>(expr.ElseExpression().get());

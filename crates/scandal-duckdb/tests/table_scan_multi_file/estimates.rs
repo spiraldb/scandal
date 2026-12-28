@@ -197,3 +197,32 @@ fn typed_bounds_across_join_and_nullable_constant() -> Result<(), Box<dyn std::e
     assert_eq!(format!("{:?}", rows(&conn, &sql)?), format!("{expected:?}"));
     Ok(())
 }
+
+#[rstest::rstest]
+#[case("SUM(CASE WHEN x<=100 AND CAST(x AS TINYINT)=10 THEN v ELSE 0 END)")]
+#[case("COUNT(*) FILTER (WHERE x<=100 AND CAST(x AS TINYINT)=10)")]
+fn guarded_measure(
+    #[case] measure: &str,
+    #[values("scandal_parquet", "next_parquet")] reader: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let file = dir.path().join("t.parquet");
+    conn.query(&format!("COPY (SELECT * FROM (VALUES (1,10::BIGINT,5),(1,1000,7)) t(k,x,v)) TO '{}' (FORMAT PARQUET)",file.display()))?;
+    let sql = format!(
+        "SELECT k,{measure} FROM {reader}('{}') GROUP BY k",
+        file.display()
+    );
+    let expected = rows(&conn, &sql.replace(reader, "read_parquet"));
+    let actual = rows(&conn, &sql);
+    match expected {
+        Ok(expected) => assert_eq!(format!("{:?}", actual?), format!("{expected:?}")),
+        Err(e) => {
+            assert!(measure.contains("FILTER") && e.to_string().contains("Conversion Error"));
+            assert!(actual.unwrap_err().to_string().contains("Conversion Error"));
+        }
+    }
+    Ok(())
+}
