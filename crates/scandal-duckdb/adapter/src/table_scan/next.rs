@@ -167,7 +167,6 @@ impl Bound {
                 facts: vec![OnceLock::new()],
             });
         }
-        let mut reader = Reader::default();
         let file = File::new(Arc::clone(&files), context);
         if iceberg {
             let selector = match input.args {
@@ -228,44 +227,14 @@ impl Bound {
         }
         // SAFETY: the bind result and its values live until this call returns.
         let union = unsafe { cpp::duckdb_vx_union_by_name(result.as_ptr()) };
-        let mut plans = Vec::new();
-        for i in 0..if union { input.paths.len() } else { 1 } {
-            let object = u32::try_from(i)?;
-            file.fetch(
-                Span {
-                    object,
-                    offset: 0,
-                    len: 0,
-                },
-                &mut reader,
-            )?;
-            let root = files.footer(&file.context, object, files.snapshot(i)?.len())?;
-            let latch = Arc::new(Latch::default());
-            let wake = Arc::clone(&latch);
-            let load = Load::with_bank(&root, &session, &[], Arc::clone(&bank), move || {
-                wake.wake_by_ref()
-            });
-            let read = |span| {
-                if file.interrupted() {
-                    vortex_bail!("DuckDB query interrupted")
-                }
-                file.fetch(span, &mut reader)
-            };
-            let wait = || latch.wait_interruptible(|| file.interrupted());
-            plans.push(Arc::unwrap_or_clone(
-                load.with_store(store.clone(), link, now, Arc::clone(&files.list.pinned))
-                    .run(read, wait)?,
-            ));
-            #[cfg(feature = "_test-harness")]
-            if files.list.io().0 == 0
-                && let Some(edit) = crate::native_io::AFTER_PLAN_HIT.take()
-            {
-                edit(&input.paths[i]);
-            }
-            files.check(i, &file.context)?;
-        }
-        let first = &plans[0];
-        let estimated_rows = first.rows().saturating_mul(input.paths.len() as u64);
+        let file = Arc::new(file);
+        let open = {
+            let file = Arc::clone(&file);
+            let store = store.clone();
+            move |i| file.bind_footer(i, Arc::clone(&bank), store.clone(), link)
+        };
+        let n = input.paths.len();
+        let mut ctx = ExecutionCtx::new(session);
         let directory = Arc::clone(&files);
         // Each typed column is its name followed by one value per file.
         // DuckDB owns the Values until bind returns.
@@ -285,24 +254,35 @@ impl Bound {
             columns.push((name.as_string().to_string(), values));
             pos += input.paths.len();
         }
-        let mut ctx = ExecutionCtx::new(session);
         let plan = if union {
             Directory::union(
-                plans,
+                (0..n).map(open).collect::<VortexResult<_>>()?,
                 columns,
                 &mut ctx,
                 scandal_next::plan::Names::AsciiInsensitive,
             )?
         } else {
+            let mut sample = Directory::sample(n);
+            let first = sample.next().ok_or_else(|| vortex_err!("empty listing"))?;
+            let plans = if let Some(last) = sample.next() {
+                let background = open.clone();
+                let (head, tail) = file.join(|| open(first), move || background(last))?;
+                vec![head, tail]
+            } else {
+                vec![open(first)?]
+            };
             Directory::with_columns(
-                Arc::clone(first),
-                input.paths.len(),
+                plans,
+                n,
                 move |index| directory.footers[index].get().cloned(),
                 columns,
                 &mut ctx,
                 scandal_next::plan::Names::AsciiInsensitive,
             )?
         };
+        let estimated_rows = plan
+            .resident_cardinality(&files.session)
+            .map_or(0, Cardinality::rows);
         let query = current.filter(|_| allow_statistics);
         Ok(Self::new(files, plan, estimated_rows.into(), query, store))
     }
@@ -624,6 +604,14 @@ pub(crate) struct File {
     context: ClientContextPtr,
 }
 
+struct Drain(AsyncPool);
+
+impl Drop for Drain {
+    fn drop(&mut self) {
+        self.0.drain()
+    }
+}
+
 impl File {
     fn new(files: Arc<Files>, context: cpp::duckdb_client_context) -> Self {
         Self {
@@ -646,20 +634,81 @@ impl File {
         Ok(self.files.snapshot(0)?.len())
     }
 
-    fn load<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> VortexResult<Arc<T>> {
-        // All manifest lengths came from the list. DuckDB owns the pool
-        // and its drain guard lives inside this global-init call.
-        if self.files.list.locations.len()>1
-            // SAFETY: the guard drains every submission before the context expires.
-            && let Some((pool,_)) = unsafe { AsyncPool::new(self.context.0) }
-        {
-            struct Drain(AsyncPool);
-            impl Drop for Drain {
-                fn drop(&mut self) {
-                    self.0.drain()
-                }
+    fn bind_footer(
+        &self,
+        i: usize,
+        bank: Arc<Memory>,
+        store: Option<Arc<Store>>,
+        link: LinkEstimate,
+    ) -> VortexResult<Arc<Plan>> {
+        let files = &self.files;
+        let object = u32::try_from(i)?;
+        let mut reader = Reader::default();
+        self.fetch(
+            Span {
+                object,
+                offset: 0,
+                len: 0,
+            },
+            &mut reader,
+        )?;
+        let root = files.footer(&self.context, object, files.snapshot(i)?.len())?;
+        let latch = Arc::new(Latch::default());
+        let wake = Arc::clone(&latch);
+        let load = Load::with_bank(&root, &files.session, &[], bank, move || wake.wake_by_ref());
+        let read = |span| {
+            if self.interrupted() {
+                vortex_bail!("DuckDB query interrupted")
             }
-            let pool = Drain(pool);
+            self.fetch(span, &mut reader)
+        };
+        let wait = || latch.wait_interruptible(|| self.interrupted());
+        let plan = load
+            .with_store(store, link, now, Arc::clone(&files.list.pinned))
+            .run(read, wait)?;
+        #[cfg(feature = "_test-harness")]
+        if files.list.io().0 == 0
+            && let Some(edit) = crate::native_io::AFTER_PLAN_HIT.take()
+        {
+            edit(&files.list.locations[i]);
+        }
+        files.check(i, &self.context)?;
+        Ok(Arc::unwrap_or_clone(plan))
+    }
+
+    fn pool(&self) -> Option<Drain> {
+        // SAFETY: bind and global init own the context until the guard
+        // has drained all submissions, including on errors or unwind.
+        unsafe { AsyncPool::new(self.context.0) }.map(|(pool, _)| Drain(pool))
+    }
+
+    /// Run one open on the binding thread and one on DuckDB's async pool.
+    /// With no async threads the binding thread services both.
+    fn join<T: Send + 'static>(
+        &self,
+        foreground: impl FnOnce() -> VortexResult<T>,
+        background: impl FnOnce() -> VortexResult<T> + Send + 'static,
+    ) -> VortexResult<(T, T)> {
+        let Some(pool) = self.pool() else {
+            return Ok((foreground()?, background()?));
+        };
+        let (tx, rx) = mpsc::channel();
+        pool.0.metadata(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(background))
+                .unwrap_or_else(|_| Err(vortex_err!("footer load panicked")));
+            drop(tx.send(result));
+        })?;
+        let first = foreground()?;
+        let last = rx
+            .recv()
+            .map_err(|_| vortex_err!("footer load cancelled"))??;
+        Ok((first, last))
+    }
+
+    fn load<T: Send + Sync + 'static>(&self, cell: &Cell<T>) -> VortexResult<Arc<T>> {
+        if self.files.list.locations.len() > 1
+            && let Some(pool) = self.pool()
+        {
             let mut load = Load::new(cell, &self.files.session, &[]);
             let file = Arc::new(File {
                 handles: Vec::new(),
@@ -675,7 +724,7 @@ impl File {
                 while let Some(read) = load.next_read() {
                     let file = Arc::clone(&file);
                     let tx = tx.clone();
-                    pool.0.manifest(move || {
+                    pool.0.metadata(move || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             if file.interrupted() {
                                 vortex_bail!("DuckDB query interrupted")
