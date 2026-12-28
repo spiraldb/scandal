@@ -14,7 +14,7 @@ use scandal_next::files::Reader as FileReader;
 use scandal_next::scan::{QueuedReader, ReaderQueue, Scan};
 use vortex::error::{VortexResult, vortex_err};
 
-use super::next::File;
+use super::next::{File, now};
 use crate::cpp;
 use crate::duckdb::check_vx_error;
 use crate::native_io::{FsFile, NATIVE_IO_STATS, panic_message};
@@ -151,7 +151,7 @@ impl Reading {
 
     /// Does the read that the scan wants most now, if it wants one.
     pub fn read_one(&self, reader: &mut FileReader<FsFile>) -> bool {
-        let Some(read) = self.scan.next_read(self.file.now()) else {
+        let Some(read) = self.scan.next_read(now()) else {
             return false;
         };
         if cfg!(any(test, feature = "_test-harness")) {
@@ -161,9 +161,9 @@ impl Reading {
         if !self.has_tasks() && self.scan.more_reads() > 0 {
             self.bells.ring_one()
         }
-        let sent = self.file.now();
+        let sent = now();
         let bytes = self.perform(&read, reader);
-        read.complete_timed(sent, || self.file.now(), bytes);
+        read.complete_timed(sent, now, bytes);
         true
     }
 
@@ -216,20 +216,20 @@ impl Reader {
             if reading.file.interrupted() {
                 return reading.scan.cancel(vortex_err!("DuckDB query interrupted"));
             }
-            let Some(read) = self.1.next_read(&reading.scan, reading.file.now()) else {
+            let Some(read) = self.1.next_read(&reading.scan, now()) else {
                 return;
             };
             NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
             let mut reader = FileReader::default();
             let mut current = read;
             loop {
-                let sent = reading.file.now();
+                let sent = now();
                 let bytes = reading.perform(&current, &mut reader);
-                current.complete_timed(sent, || reading.file.now(), bytes);
+                current.complete_timed(sent, now, bytes);
                 if reading.file.interrupted() {
                     return reading.scan.cancel(vortex_err!("DuckDB query interrupted"));
                 }
-                let Some(next) = reading.scan.next_read(reading.file.now()) else { break };
+                let Some(next) = reading.scan.next_read(now()) else { break };
                 current = next;
                 NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);
                 reading.keep_reading();

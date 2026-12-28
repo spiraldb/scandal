@@ -61,7 +61,7 @@ fn memory(context: cpp::duckdb_client_context) -> (usize, Arc<Memory>) {
     (bytes, Memory::shared(manager, bytes))
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
@@ -91,7 +91,7 @@ impl Bound {
         });
         let mut reader = Reader::default();
         let file = File {
-            files: Arc::clone(&files), start: Instant::now(),
+            files: Arc::clone(&files),
             context: ClientContextPtr(context),
             allocator: DuckDbAllocator::for_read(session.allocator()),
         };
@@ -297,15 +297,10 @@ impl Files {
 pub(crate) struct File {
     files: Arc<Files>,
     allocator: BufferAllocatorRef,
-    start: Instant,
     context: ClientContextPtr,
 }
 
 impl File {
-    pub(super) fn now(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX)
-    }
-
     pub(super) fn interrupted(&self) -> bool {
         // SAFETY: only called within bind, execution or a DuckDB-owned task.
         unsafe { cpp::duckdb_vx_interrupted(self.context.0) }
@@ -406,7 +401,6 @@ impl Host {
         let file = File {
             allocator: DuckDbAllocator::for_read(files.session.allocator()),
             files,
-            start: Instant::now(),
             context: ClientContextPtr(context),
         };
         // Workers read local files themselves, so there are no more reads than workers. Those that
@@ -488,7 +482,7 @@ impl Host {
                         scan.cancel(vortex_err!("DuckDB query interrupted"));
                     }
                     let epoch = bell.epoch();
-                    let progress = local.worker.step(|| file.now());
+                    let progress = local.worker.step(now);
                     self.reading.keep_reading();
                     match progress {
                         Err(error) => return Polled::Ready(Some(Err(error))),

@@ -320,7 +320,7 @@ impl WorkerWaitState {
         self.parked.take().and_then(|(_, dispatch)| dispatch)
     }
 
-    /// The next engine broadcasts progress on a single queue. A wake during
+    /// The next engine waits on this worker’s bell. A wake during
     /// the step or registration means retry immediately.
     pub(crate) fn wait(&mut self, waiter: Waiter, waiting: Waiting<'_>, interrupted: impl FnMut() -> bool) -> VortexResult<bool> {
         match waiting {
