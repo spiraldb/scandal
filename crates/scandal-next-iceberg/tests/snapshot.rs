@@ -1248,8 +1248,8 @@ fn count_star_over_deletes_uses_puffin_manifest_counts_without_io() -> VortexRes
     let pos_a = table.positions(2, Some(f3), &[(f3, 0), (f3, 2)]);
     let pos_b = table.positions(2, Some(f3), &[(f3, 2), (f3, 5), (f3, 9)]);
 
-    // Unfiltered COUNT(*) over all 4 files: files 0..=2 answer from metadata (0 reads),
-    // file 3 has two v2 position-delete files (no exact sum) so it opens f3's footer + pos_a + pos_b.
+    // Only the two overlapping masks need reads. The manifest gives the
+    // physical extent of f3 and the format guarantees dense positions.
     let full_all = scan(&table, None, false)?;
     assert_eq!(full_all.count, 19);
     let (states, reads) = image::reduce(
@@ -1261,13 +1261,10 @@ fn count_star_over_deletes_uses_puffin_manifest_counts_without_io() -> VortexRes
         None,
     );
     assert_eq!(states, vec![19u64.into()]);
-    for (id, &r) in reads.iter().enumerate() {
-        if id == f3 || id == pos_a || id == pos_b {
-            assert_eq!(r, 1, "expected 1 read on object {id}");
-        } else {
-            assert_eq!(r, 0, "unexpected read on object {id}");
-        }
-    }
+    let mut expected = vec![0; table.objects.len()];
+    expected[pos_a] = 1;
+    expected[pos_b] = 1;
+    assert_eq!(reads, expected);
 
     // COUNT(nullable_col `y`) must go the normal way and match row-by-row counting.
     let plan = table.plan(&session)?;
