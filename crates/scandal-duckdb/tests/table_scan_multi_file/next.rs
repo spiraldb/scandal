@@ -766,8 +766,7 @@ fn explain_scan_work() -> VortexResult<()> {
         // Each uncompressed i64 page has a 23-byte header. The second
         // file also needs discovery and its 64 KiB footer window.
         let plan = plan.as_str();
-        // The optional index cuts the first group in half. Without it,
-        // decoding both pages also retains two validity markers.
+        // The optional index cuts the first group in half.
         let indexed = plan.contains("zones_index:");
         if indexed {
             assert!(plan.contains("zones_index: 1 "), "{plan}");
@@ -798,7 +797,8 @@ fn explain_scan_work() -> VortexResult<()> {
             ("files", 2),
             ("pages_decoded", 1),
             ("values_tested", pages * 8192),
-            ("bytes_decoded", if indexed { 65536 } else { 131074 }),
+            // Directory widening adds the two-byte all-valid constant.
+            ("bytes_decoded", pages * 8192 * 8 + 2),
             ("store_hits", 0),
         ]) {
             assert!(plan.contains(&format!("{key}: {value} ")), "{plan}");
