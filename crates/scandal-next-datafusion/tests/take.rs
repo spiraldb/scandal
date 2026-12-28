@@ -64,6 +64,25 @@ async fn independent_epochs() -> Result<()> {
         Ok::<_, datafusion::common::DataFusionError>(())
     };
     futures::try_join!(epoch(0), epoch(4))?;
+
+    // A borrower suspended on a read must not monopolize a shared pool.
+    let task = TaskContext::default().with_runtime(
+        datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_memory_limit(1, 1.0)
+            .build_arc()?,
+    );
+    let mut paused = table.take(vec![0], &task).await?;
+    paused.announce(0, Arc::from([7; 64]))?;
+    assert!(futures::poll!(paused.try_next()).is_pending());
+    let mut next = table.take(vec![0], &task).await?;
+    next.announce(0, Arc::from([8; 64]))?;
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), next.try_next())
+        .await
+        .unwrap()?
+        .unwrap();
+    assert_eq!(out.array.len(), 64);
+    drop(out);
+    assert_eq!(paused.try_next().await?.unwrap().array.len(), 64);
     Ok(())
 }
 
@@ -88,6 +107,15 @@ async fn sql_positions() -> Result<()> {
         .await?
         .with_position("p")
         .await?;
+    let mut client = table.take(vec![1, 0], &ctx.task_ctx()).await?;
+    client.announce(0, Arc::from([1, 99, 1]))?;
+    let (_, batch, missing) = client.arrow().try_next().await?.unwrap();
+    assert_eq!(missing, [1]);
+    assert_eq!(
+        batch.column(0).as_ref(),
+        &arrow_array::UInt64Array::from(vec![1, 1])
+    );
+    client.announce(1, Arc::from([1]))?;
     ctx.register_table("t", Arc::new(table))?;
     let high = Directory::STRIDE + 2;
     let positions = arrow_array::UInt64Array::from(vec![
@@ -156,6 +184,8 @@ async fn sql_positions() -> Result<()> {
         assert_eq!(got, expected, "{sql}");
     }
     std::fs::write(&paths[1], b"replaced")?;
+    assert!(client.try_next().await.is_err());
+    assert!(client.try_next().await?.is_none());
     assert!(
         ctx.sql("select * from t where p=1")
             .await?
@@ -240,5 +270,31 @@ async fn saved_revision_includes_file_order() -> Result<()> {
             .await
             .is_err()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_revision_checks_already_pinned_files() -> Result<()> {
+    use datafusion::datasource::listing::ListingTableUrl;
+    use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
+    let ctx = datafusion::prelude::SessionContext::new();
+    let store = Arc::new(InMemory::new());
+    ctx.register_object_store(
+        ListingTableUrl::parse("test://tables/")?.get_url(),
+        store.clone(),
+    );
+    let batch = RecordBatch::try_from_iter([(
+        "x",
+        Arc::new(Int64Array::from(vec![1])) as arrow_array::ArrayRef,
+    )])?;
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None)?;
+    writer.write(&batch)?;
+    let path = Path::from("f.parquet");
+    store.put(&path, writer.into_inner()?.into()).await?;
+    let table = NextTable::open_in(&ctx.state(), ["test://tables/f.parquet"]).await?;
+    let token = table.position_revision().await?;
+    store.put(&path, vec![1].into()).await?;
+    assert!(table.at_revision(&token).await.is_err());
+    assert!(table.take(vec![], &ctx.task_ctx()).await.is_err());
     Ok(())
 }

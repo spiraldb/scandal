@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::catalog::TableProvider;
 use datafusion::common::Result;
 use datafusion::execution::TaskContext;
 use futures::future::{BoxFuture, FutureExt};
@@ -26,7 +27,7 @@ pub struct Take {
     gather: Arc<Gather>,
     wake: Arc<AtomicWaker>,
     reads: FuturesUnordered<BoxFuture<'static, ()>>,
-    check: Option<BoxFuture<'static, Result<()>>>,
+    check: Option<BoxFuture<'static, Result<Option<Delivery>>>>,
     done: bool,
     export: ArrowBatchExport,
     ctx: ExecutionCtx,
@@ -37,10 +38,16 @@ impl NextTable {
     // the complete snapshot before accepting physical addresses.
     pub(crate) async fn position_source(&self) -> Result<Self> {
         let table = if let Some((t, env)) = &self.0.iceberg {
-            let state = datafusion::execution::SessionStateBuilder::new()
-                .with_runtime_env(Arc::clone(env))
-                .build();
-            self.directory(&state, t, &[]).await?
+            self.0
+                .positions
+                .get_or_try_init(|| async {
+                    let state = datafusion::execution::SessionStateBuilder::new()
+                        .with_runtime_env(Arc::clone(env))
+                        .build();
+                    self.directory(&state, t, &[]).await
+                })
+                .await?
+                .clone()
         } else {
             self.clone()
         };
@@ -90,8 +97,14 @@ impl NextTable {
             Arc::new(move || signal.wake()),
         );
         config.batch_rows = task.session_config().batch_size();
-        let schema = Arc::new(t.schema.project(&columns)?);
-        let gather = Gather::open(Arc::clone(&t.plan), columns, config).map_err(to_df)?;
+        let schema = table.schema();
+        let position = schema
+            .fields()
+            .get(t.schema.fields().len())
+            .map(|f| f.name().as_str().into());
+        let schema = Arc::new(schema.project(&columns)?);
+        let gather = Gather::open_with_position(Arc::clone(&t.plan), columns, config, position)
+            .map_err(to_df)?;
         Ok(Take {
             table: table.clone(),
             gather,
@@ -123,36 +136,40 @@ impl Take {
         self.gather.stats()
     }
 
-    /// Each item carries its announcement ID, live rows and missing request ordinals.
-    pub fn arrow(&mut self) -> impl Stream<Item = Result<(u64, RecordBatch, Vec<u32>)>> + '_ {
-        futures::stream::poll_fn(move |cx| {
-            let Some(item) = futures::ready!(Pin::new(&mut *self).poll_next(cx)) else {
-                return Poll::Ready(None);
-            };
-            Poll::Ready(Some(item.and_then(|delivery| {
-                let missing = delivery.missing().to_vec();
-                let options = ArrowExportOptions::default().with(CompactBuffers(false));
-                let batch = self
-                    .export
-                    .export(delivery.array, &options, &mut self.ctx)
-                    .map_err(to_df)?;
-                Ok((delivery.id, batch, missing))
-            })))
-        })
+    pub fn max_batch_rows(&self) -> usize {
+        self.gather.max_batch_rows()
+    }
+
+    /// Poll Arrow deliveries and announce or cancel through the same handle.
+    pub fn arrow(&mut self) -> ArrowTake<'_> {
+        ArrowTake(self)
+    }
+
+    fn stop(&mut self) {
+        self.done = true;
+        self.gather.abort(vortex_err!("take stopped"));
+        self.reads.clear();
+        self.check = None;
     }
 
     fn drive(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Delivery>>> {
         self.wake.register(cx.waker());
         loop {
             if let Some(check) = self.check.as_mut() {
-                return check.poll_unpin(cx).map(|result| result.map(|()| None));
+                let result = futures::ready!(check.poll_unpin(cx));
+                self.check = None;
+                return Poll::Ready(result);
             }
             match self.gather.pop().map_err(to_df)? {
-                Poll::Ready(Some(batch)) => return Poll::Ready(Ok(Some(batch))),
-                Poll::Ready(None) => {
+                Poll::Ready(item) => {
                     let files = Arc::clone(&self.table.0.files);
-                    self.check =
-                        Some(async move { files.validate(None).await.map_err(to_df) }.boxed());
+                    self.check = Some(
+                        async move {
+                            files.validate(None).await.map_err(to_df)?;
+                            Ok(item)
+                        }
+                        .boxed(),
+                    );
                     continue;
                 }
                 Poll::Pending => {}
@@ -186,8 +203,13 @@ impl Stream for Take {
         if self.done {
             return Poll::Ready(None);
         }
-        let result = futures::ready!(self.drive(cx));
-        self.done = !matches!(result, Ok(Some(_)));
+        let Poll::Ready(result) = self.drive(cx) else {
+            self.gather.handoff();
+            return Poll::Pending;
+        };
+        if !matches!(result, Ok(Some(_))) {
+            self.stop();
+        }
         Poll::Ready(result.transpose())
     }
 }
@@ -195,7 +217,37 @@ impl Stream for Take {
 impl Drop for Take {
     fn drop(&mut self) {
         if !self.done {
-            self.gather.abort(vortex_err!("take dropped"));
+            self.stop()
         }
+    }
+}
+
+/// An announcement ID, live rows in request order and missing input ordinals.
+pub struct ArrowTake<'a>(&'a mut Take);
+impl std::ops::Deref for ArrowTake<'_> {
+    type Target = Take;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+impl Stream for ArrowTake<'_> {
+    type Item = Result<(u64, RecordBatch, Vec<u32>)>;
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let take = &mut *self.get_mut().0;
+        let Some(item) = futures::ready!(Pin::new(&mut *take).poll_next(cx)) else {
+            return Poll::Ready(None);
+        };
+        let result = item.and_then(|delivery| {
+            let options = ArrowExportOptions::default().with(CompactBuffers(false));
+            let batch = take
+                .export
+                .export(delivery.array.clone(), &options, &mut take.ctx)
+                .map_err(to_df)?;
+            Ok((delivery.id, batch, delivery.missing().to_vec()))
+        });
+        if result.is_err() && !take.done {
+            take.stop()
+        }
+        Poll::Ready(Some(result))
     }
 }

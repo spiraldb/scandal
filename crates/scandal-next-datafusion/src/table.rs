@@ -36,6 +36,7 @@ use crate::to_df;
 pub struct NextTable(pub(crate) Arc<Inner>, bool, Option<SchemaRef>);
 
 pub(crate) struct Inner {
+    pub positions: tokio::sync::OnceCell<NextTable>,
     pub iceberg: Option<(Arc<scandal_next_iceberg::open::Table>, Arc<RuntimeEnv>)>,
     pub files: Arc<Files>,
     pub plan: Arc<Plan>,
@@ -267,6 +268,7 @@ impl NextTable {
         Ok(Self(
             Arc::new(Inner {
                 iceberg,
+                positions: Default::default(),
                 files,
                 plan,
                 schema,

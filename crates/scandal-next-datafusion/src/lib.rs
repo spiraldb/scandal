@@ -22,7 +22,8 @@ use scandal_datafusion::rules::fetch::RestoreFetch;
 use scandal_datafusion::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnnestRule};
 
 mod exec;
-pub use exec::position::{PositionExec, PositionJoin};
+use exec::position::{PositionExec, PositionJoin};
+pub use scandal_next::{gather::Delivery, scan::Stats};
 mod files;
 mod host;
 mod iceberg;
@@ -31,7 +32,7 @@ pub use sources::register_table_functions;
 mod stats;
 mod table;
 mod take;
-pub use take::Take;
+pub use take::{ArrowTake, Take};
 #[cfg(test)]
 mod tests;
 #[doc(hidden)]

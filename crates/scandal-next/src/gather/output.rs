@@ -241,6 +241,19 @@ impl Batch {
             *col.lock() = column;
             arrays.push(array);
         }
+        if let Some(name) = &g.position {
+            let mut skip = missing.iter().copied().peekable();
+            names.push(name.clone());
+            arrays.push(
+                PrimitiveArray::from_iter(
+                    self.positions
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &r)| skip.next_if_eq(&(i as u32)).is_none().then_some(r)),
+                )
+                .into_array(),
+            );
+        }
         if let Some(projection) = &g.projection {
             names = projection.iter().map(|&i| names[i].clone()).collect();
             arrays = projection.iter().map(|&i| arrays[i].clone()).collect();

@@ -17,9 +17,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (0..args.next().ok_or("expected row count")?.parse::<u64>()?).collect();
     let seed = RandomState::new();
     shuffled.sort_by_cached_key(|i| seed.hash_one(i));
-    let size = task.session_config().batch_size();
+    let mut take = take.arrow();
+    let size = take.max_batch_rows();
     let mut batches = shuffled.chunks(size).enumerate();
-    // The caller chooses how many batches to keep announced.
     for (id, rows) in batches.by_ref().take(2) {
         take.announce(id as u64, Arc::from(rows))?;
     }
@@ -27,7 +27,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if batches.len() == 0 {
             take.end();
         }
-        let Some((id, batch, missing)) = take.arrow().try_next().await? else {
+        let Some((id, batch, missing)) = take.try_next().await? else {
             break;
         };
         println!("{id} {} rows, missing {missing:?}", batch.num_rows());

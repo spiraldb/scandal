@@ -85,6 +85,7 @@ pub struct Gather {
     plan: Arc<Plan>,
     columns: Vec<usize>,
     projection: Option<Vec<usize>>,
+    position: Option<vortex_array::dtype::FieldName>,
     ctx: ExecutionCtx,
     scope: Arc<Scope<User>>,
     io: Reads<User>,
@@ -118,10 +119,16 @@ impl Drop for Gather {
 }
 
 impl Gather {
-    pub fn open(
+    pub fn open(plan: Arc<Plan>, columns: Vec<usize>, config: Config) -> VortexResult<Arc<Self>> {
+        Self::open_with_position(plan, columns, config, None)
+    }
+
+    /// A named position is the virtual field immediately after the payload.
+    pub fn open_with_position(
         plan: Arc<Plan>,
         columns: Vec<usize>,
         mut config: Config,
+        mut position: Option<vortex_array::dtype::FieldName>,
     ) -> VortexResult<Arc<Self>> {
         let (memory, link) = config.resources();
         let workers = config.workers.max(1);
@@ -137,26 +144,36 @@ impl Gather {
         vortex_ensure!(plan.dtype().is_struct(), "expected projected fields");
         let fields = plan.dtype().as_struct_fields();
         vortex_ensure!(
-            columns.iter().all(|&i| i < fields.names().len()),
+            columns
+                .iter()
+                .all(|&i| i < fields.names().len() + usize::from(position.is_some())),
             "unknown field"
         );
         // Request each field once. Restore duplicate outputs at handoff.
+        let address = fields.names().len();
         let mut columns = columns;
-        let projection = columns
-            .iter()
-            .enumerate()
-            .any(|(i, c)| columns[..i].contains(c))
-            .then(|| {
-                let mut seen = FxHashMap::default();
-                let mut indices = Vec::with_capacity(columns.len());
-                columns.retain(|&c| {
-                    let n = seen.len();
-                    let index = *seen.entry(c).or_insert(n);
-                    indices.push(index);
-                    index == n
-                });
-                indices
-            });
+        let mut indices = FxHashMap::default();
+        let mut projection = Vec::with_capacity(columns.len());
+        columns.retain(|&i| {
+            if i == address {
+                projection.push(usize::MAX);
+                return false;
+            }
+            let n = indices.len();
+            let index = *indices.entry(i).or_insert(n);
+            projection.push(index);
+            index == n
+        });
+        if !projection.contains(&usize::MAX) {
+            position = None;
+        } else {
+            for index in &mut projection {
+                if *index == usize::MAX {
+                    *index = columns.len();
+                }
+            }
+        }
+        let projection = (projection.len() != columns.len()).then_some(projection);
         scope.list(plan.objects());
         scope.hold(plan.held().to_vec());
         Ok(Arc::new_cyclic(|weak: &Weak<Self>| {
@@ -176,6 +193,7 @@ impl Gather {
                 plan,
                 columns,
                 projection,
+                position,
                 active: false.into(),
                 head: Default::default(),
                 recent: Default::default(),
@@ -462,6 +480,15 @@ impl Gather {
         self.io.memory.handoff(&self.io.wake);
         (self.notify)();
         e
+    }
+
+    /// A caller that stops polling may no longer be the sole borrower.
+    pub fn handoff(&self) {
+        self.io.memory.handoff(&self.io.wake);
+    }
+
+    pub fn max_batch_rows(&self) -> usize {
+        self.batch_rows
     }
 
     pub fn abort(&self, error: VortexError) {

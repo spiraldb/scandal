@@ -42,7 +42,7 @@ pub(crate) fn restriction(schema: &SchemaRef, expr: &Expr) -> Option<RowSet> {
 
 /// A positioned scan, or a Gather driven by the opposite input of an inner join.
 #[derive(Debug)]
-pub struct PositionExec {
+pub(crate) struct PositionExec {
     base: NextExec,
     slot: Option<usize>,
     // Input, address column and whether the file was the left child.
@@ -293,7 +293,7 @@ impl ExecutionPlan for PositionExec {
 
 /// Recognize a bare position equality before DataFusion inserts exchanges.
 #[derive(Debug)]
-pub struct PositionJoin;
+pub(crate) struct PositionJoin;
 impl PhysicalOptimizerRule for PositionJoin {
     fn name(&self) -> &'static str {
         "scandal_position_join"
@@ -306,6 +306,7 @@ impl PhysicalOptimizerRule for PositionJoin {
             .transform_up(|node| {
                 if let Some(j) = node.downcast_ref::<HashJoinExec>()
                     && *j.join_type() == JoinType::Inner
+                    && j.dynamic_expressions_produced().is_empty()
                     && j.filter().is_none()
                     && j.fetch().is_none()
                     && !j.contains_projection()
@@ -318,6 +319,9 @@ impl PhysicalOptimizerRule for PositionJoin {
                         if let Some(file) = source.downcast_ref::<PositionExec>()
                             && file.input.is_none()
                             && file.base.filters.is_empty()
+                            && file.base.dynamic.is_empty()
+                            && file.base.top_n.is_none()
+                            && matches!(file.base.emit, ScanEmit::Columns)
                             && file.base.addresses.is_none()
                             && file.base.limit.is_none()
                             && let Some(col) = addr.downcast_ref::<Column>()

@@ -377,16 +377,26 @@ impl Files {
     }
 
     pub(crate) async fn pin_positions(self: &Arc<Self>) -> VortexResult<()> {
-        for i in 0..self.len() {
-            if self.0.version(i).is_none() {
-                self.read(Span {
-                    object: i as u32,
-                    offset: 0,
-                    len: 0,
-                })
-                .await?;
-            }
-        }
+        futures::future::try_join_all(self.0.locations.iter().enumerate().map(
+            |(i, loc)| async move {
+                if let Location::Object(store, url) = loc {
+                    let meta = store
+                        .head(url.prefix())
+                        .await
+                        .map_err(|e| vortex_err!("{url}: {e}"))?;
+                    self.0.pin(i, Version::Store(meta))?;
+                } else if self.0.version(i).is_none() {
+                    self.read(Span {
+                        object: i as u32,
+                        offset: 0,
+                        len: 0,
+                    })
+                    .await?;
+                }
+                Ok::<_, vortex_error::VortexError>(())
+            },
+        ))
+        .await?;
         self.validate(None).await
     }
 
