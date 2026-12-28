@@ -78,14 +78,14 @@ C6 and C41 use 100 ClickBench files and T9 uses SF1. Counts exclude bind.
 | Query | Parquet windows / MB | Vortex windows / MB |
 |---|---|---|
 | C6 | 5 / 9.88 → 5 / 9.23 | 4 / 6.55 → 4 / 6.55 |
-| C41 | 5 / 15.20 → 6 / 15.15 | 7 / 17.70 → 7 / 18.16 |
-| T9 | 26 / 100.50 → 24 / 97.80 | 20 / 71.17 → 16 / 65.87 |
+| C41 | 5 / 15.20 → 7 / 15.15 | 7 / 17.70 → 7 / 17.25 |
+| T9 | 26 / 100.50 → 24 / 97.80 | 20 / 71.17 → 15 / 65.87 |
 
 C41 left URLHash and WindowClientWidth/Height in hits_57 until after
 the tests. Counting unopened files by visits frees the shares of files
-already excluded. One 147,060 byte range at 12,032,573 still waited in
-two of three runs. The 3.62 MB of data across hits_1 and hits_57 exceeds
-one 3.15 MB transfer window. The extra window remains.
+already excluded. Final runs had a late range at 12,032,573 (+45 ms),
+at 37,546,539 (+54 ms), or none. The 3.62 MB of data across hits_1 and hits_57 exceeds
+one 3.15 MB transfer window. Wall windows varied from 6 to 9.
 
 ## Delivery and lookups
 
@@ -94,15 +94,15 @@ is 3,145,728 bytes. Pulling another read never increases it. Landings
 measure bytes per busy interval after subtracting one shared setup,
 at most the stated delay. Eight equal simultaneous completions grow
 the refill rate eightfold. Eight serialized on one link leave it alone.
-Worker demand still caps refill. A projection spends only its file's
-share of the remaining wait after allowing for tests.
+Worker demand still caps refill. Reserve a share for every following
+file before the first landing, then only for files still to open.
 
 [Lookups2 beside this run](tails.csv) uses the same 32 warm files,
-128 permitted reads and a separate 100 MiB/s per request. Depth advances
+128 permitted reads and 100 MiB/s per request. Medians of three. Depth advances
 on a completion, including when CPU work spans several completions.
-All k cases kept two trips. Five u cases lost one trip. vplain and vdict
+All k cases kept two trips. Four u cases lost one trip and dict u10000 lost two. vplain and vdict
 u1 would need 39–40 MB before any landing to cover an unknown hit in one
-trip. They take 4.4 and 4.3 MB. For dict u100/u10000 and vdict u10000,
+trip. Both take 4.3 MB. For dict u100/u10000 and vdict u10000,
 payload requests after test evaluation crossed another completion.
 
 DataFusion Parquet SF1 (178 MB lineitem) and 197 MB hits_78, eight
@@ -111,8 +111,8 @@ K100 selects three columns for 100 order keys. Rate shared per client.
 
 | Delay and rate | T6 | C23 | T9 | K100 |
 |---|---|---|---|---|
-| 1 ms 1 GB/s |264/153|480/473|525/518|266/124|
-| 100 ms 10 MB/s |5355/5075|17924/11634|10729/10315|5987/4094|
+| 1 ms 1 GB/s |165/109|416/424|483/469|196/107|
+| 100 ms 10 MB/s |5347/5034|17870/11627|10811/10398|6138/4293|
 
 Warm lookups k100 with independent streams took 84/59 and 280/215 ms
 on Parquet, 39/29 and 249/221 on Vortex.
