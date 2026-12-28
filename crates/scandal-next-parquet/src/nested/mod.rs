@@ -78,9 +78,7 @@ impl Anchor {
                 let array = descend(&batch, depth);
                 Ok(BoolArray::from_iter((0..array.len()).map(|i| array.is_valid(i))).into_array())
             }),
-            Self::Levels(cell) => Plan::array(rows, dtype, cell.clone(), move |path| {
-                Ok(path.parents[depth].clone())
-            }),
+            Self::Levels(cell) => list::Column::flags(cell.clone(), depth, rows),
         }
     }
 
