@@ -523,7 +523,7 @@ async fn dynamic_filters_are_not_duplicated_or_kept_with_topn() -> datafusion::c
 }
 
 #[tokio::test]
-async fn a_manifest_bound_proves_decimal_sums_without_dense_addresses() {
+async fn decimal_sums_do_not_require_manifest_counts() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("prices.parquet");
     let prices = Decimal128Array::from(vec![100, 200, 300])
@@ -562,7 +562,7 @@ async fn a_manifest_bound_proves_decimal_sums_without_dense_addresses() {
             .await
             .unwrap();
         let text = displayable(plan.as_ref()).indent(false).to_string();
-        assert_eq!(text.contains("emit=group_by"), bounded, "{text}");
+        assert!(text.contains("emit=group_by"), "{text}");
         let batches = collect(plan, ctx.task_ctx()).await.unwrap();
         let sums = batches
             .iter()

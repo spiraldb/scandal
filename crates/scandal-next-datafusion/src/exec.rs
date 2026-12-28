@@ -285,9 +285,6 @@ impl AggregateSource for NextExec {
     fn vortex_session(&self) -> &VortexSession {
         &self.table.0.session
     }
-    fn can_sum_decimal(&self, _: bool) -> bool {
-        AggregateEmit::can_merge_decimal(Some(self.table.0.plan.row_bound()))
-    }
     fn dynamic_filters(&self) -> &[Arc<dyn PhysicalExpr>] {
         &self.dynamic
     }
@@ -711,10 +708,8 @@ impl ExecutionPlan for NextExec {
             && !agg.streams_partials()
         {
             let emit = self.bind_output()?;
-            let mut merge = PartialMerger::new(emit.aggregates(), |req| {
-                AggregateEmit::accepts_parallel(req, Some(self.table.0.plan.row_bound()))
-            })
-            .map_err(to_df)?;
+            let mut merge = PartialMerger::new(emit.aggregates(), AggregateEmit::accepts_parallel)
+                .map_err(to_df)?;
             let agg = agg.clone();
             let mut ctx = session.create_execution_ctx();
             let mut share = share;

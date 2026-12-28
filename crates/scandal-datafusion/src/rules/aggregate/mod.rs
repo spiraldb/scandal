@@ -37,9 +37,6 @@ pub trait AggregateSource: ExecutionPlan + Sized {
     fn table_schema(&self) -> &SchemaRef;
     fn table_slot_projection(&self) -> Option<&[usize]>;
     fn vortex_session(&self) -> &VortexSession;
-    /// Only a source with an ordered scalar fallback may reduce decimal
-    /// inputs without the row bound required for parallel merging.
-    fn can_sum_decimal(&self, grouped: bool) -> bool;
     fn dynamic_filters(&self) -> &[PhysicalExprRef];
     /// True only if every producer retains its own check above the scan.
     fn dynamic_filters_are_hints(&self) -> bool {

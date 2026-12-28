@@ -17,6 +17,18 @@ pub struct NullableSum;
 
 type Args<'a> = AggregateArgs<'a, NumericalAggregateOpts>;
 
+impl NullableSum {
+    // A u64-sized bag can add twenty digits. SumV2 adds ten digits
+    // itself. Widen its type argument without casting the input arrays.
+    fn state_input(opts: &NumericalAggregateOpts, input: &DType) -> Option<DType> {
+        if input.is_decimal() {
+            SumV2.return_dtype(opts, input)
+        } else {
+            Some(input.clone())
+        }
+    }
+}
+
 impl AggregateFnVTable for NullableSum {
     type Options = NumericalAggregateOpts;
     type Partial = SumV2Partial;
@@ -35,7 +47,7 @@ impl AggregateFnVTable for NullableSum {
     }
 
     fn return_dtype(&self, opts: &Self::Options, input: &DType) -> Option<DType> {
-        SumV2.return_dtype(opts, input)
+        SumV2.return_dtype(opts, &Self::state_input(opts, input)?)
     }
 
     fn partial_dtype(&self, opts: &Self::Options, input: &DType) -> Option<DType> {
@@ -50,8 +62,8 @@ impl AggregateFnVTable for NullableSum {
         if scalar.is_null() {
             return self.empty_partial(args);
         }
-        let dtype = SumV2
-            .partial_dtype(args.options, args.dtype)
+        let dtype = Self::state_input(args.options, args.dtype)
+            .and_then(|input| SumV2.partial_dtype(args.options, &input))
             .ok_or_else(|| vortex_err!("invalid SUM input"))?;
         let value = scalar.cast(&args.return_dtype.as_nonnullable())?;
         let state = Scalar::struct_(

@@ -32,8 +32,6 @@ fn partial_merges_use_only_proven_widths() -> VortexResult<()> {
         let sql = format!(
             "SELECT k, ({measure})::VARCHAR FROM next_parquet('{path}') GROUP BY k ORDER BY k"
         );
-        // The original scan cannot merge grouped decimal partials in arbitrary
-        // order. DuckDB must still be able to plan and execute those groups.
         for query in [&sql, &sql.replace("next_parquet", "scandal_parquet")] {
             let mut result = Vec::new();
             for chunk in conn.query(query)? {

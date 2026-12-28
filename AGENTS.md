@@ -30,6 +30,7 @@
    - Scandal spawns no threads, tasks or runtimes, helper crates included. Hosts pull reads when they can start one, so joining and dropping reads happens as late as possible. Scandal still decides how many reads are outstanding, which, and how large.
    - A filter pushed into Scandal belongs to Scandal alone: it evaluates it, estimates the surviving rows and distinct keys, and reports those with true bounds. The host neither sees the filter again nor adds its own guess, so no estimate is a mixture. Label a figure as measured or inferred. A plan may differ from the one the host's own reader gets only because our figure is closer to the truth. Any other difference is a defect of our estimate, to be repaired there.
    - Float comparison, pruning, min/max and sums follow the host's float order. Tests draw the order per case.
+   - Push decimal totals down regardless of row estimates. Accumulate exactly in any order and apply the host’s overflow rules when exporting a state.
    - No global lock. Workers keep steady roles, guided by queue lengths and drain speeds.
    - **No tuned numbers.** Thread counts, sizes and factors are found while running. A constant may only be a definition, a limit stated by the host, or a first guess that measurement soon replaces. The result must hold with that guess ten times too small or too large. Never fit code to one machine, benchmark or query.
    - Memory limits are soft for now. Avoid deadlock and careless waste, but build nothing just to make a limit exact.

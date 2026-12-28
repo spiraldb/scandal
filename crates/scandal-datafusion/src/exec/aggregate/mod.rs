@@ -452,26 +452,22 @@ impl AggregateEmit {
         .with_scheduling_type(SchedulingType::Cooperative)
     }
 
-    pub fn can_merge_decimal(exact_rows: Option<u64>) -> bool {
-        exact_rows.is_some_and(|n| n <= 10_000_000_000)
-    }
-
-    /// DataFusion permits parallel floating sums. For decimal sums the
-    /// input precision and row bound must also prove that no merge can overflow.
-    pub fn accepts_parallel(req: &AggRequest, exact_rows: Option<u64>) -> bool {
-        req.func().is::<DistinctCount>()
-            || req.is_floating_sum()
-            || ((req.func().is::<SumV2>() || req.func().is::<scandal::plan::NullableSum>())
-                && Self::can_merge_decimal(exact_rows)
-                && req.input().is_some_and(
-                    |inp| matches!(inp.dtype(), DType::Decimal(dec, _) if dec.precision() <= 66),
-                ))
+    pub fn accepts_parallel(req: &AggRequest) -> bool {
+        req.func().is::<DistinctCount>() || req.is_floating_sum()
     }
 
     pub fn bind(dtype: &DType, aggs: &[ScandalAggExpr], keys: &[Expression]) -> DFResult<Emit> {
         let mut requests = Vec::with_capacity(aggs.len() * 2);
         for agg in aggs {
             agg.push_agg_requests(dtype, &mut requests)?;
+        }
+        for req in &mut requests {
+            if let Some(opts) = req.func().as_opt::<SumV2>()
+                && let Some(input) = req.input()
+                && (!keys.is_empty() || input.dtype().is_decimal())
+            {
+                *req = AggRequest::expr(input.clone(), scandal::plan::NullableSum.bind(*opts));
+            }
         }
         if keys.is_empty() {
             Ok(Emit::scalar_aggregate(requests))
@@ -484,13 +480,6 @@ impl AggregateEmit {
                         .map_err(vortex_to_df_err)
                 })
                 .collect::<DFResult<Vec<_>>>()?;
-            for req in &mut requests {
-                if let Some(opts) = req.func().as_opt::<SumV2>()
-                    && let Some(input) = req.input()
-                {
-                    *req = AggRequest::expr(input.clone(), scandal::plan::NullableSum.bind(*opts));
-                }
-            }
             Emit::grouped_aggregate(bound_keys, requests).map_err(vortex_to_df_err)
         }
     }
@@ -600,9 +589,6 @@ impl AggregateSource for ScandalExec {
     fn vortex_session(&self) -> &VortexSession {
         self.vortex_session()
     }
-    fn can_sum_decimal(&self, grouped: bool) -> bool {
-        !grouped || AggregateEmit::can_merge_decimal(self.table().plan().row_domain().exact_rows())
-    }
     fn dynamic_filters(&self) -> &[Arc<dyn datafusion::physical_expr::PhysicalExpr>] {
         self.dynamic_filters()
     }
@@ -647,9 +633,8 @@ impl ScandalExec {
     ) -> DFResult<ScanRequest> {
         let filter = PushedPredicate::bind_conjunction(preds, dtype).map_err(vortex_to_df_err)?;
         let emit = AggregateEmit::bind(dtype, aggs, keys)?;
-        let exact_rows = self.table().plan().row_domain().exact_rows();
         let request = ScanRequest::new_with_session(filter, emit, self.vortex_session())
-            .with_reorderable_aggregates(|req| AggregateEmit::accepts_parallel(req, exact_rows));
+            .with_reorderable_aggregates(AggregateEmit::accepts_parallel);
         Ok(request)
     }
 

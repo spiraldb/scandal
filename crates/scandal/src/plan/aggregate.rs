@@ -119,11 +119,27 @@ impl AggRequest {
         self.func.is::<Sum>() || self.func.is::<SumV2>() || self.func.is::<super::NullableSum>()
     }
 
+    /// An exact decimal total fits in any order, including every prefix.
+    /// At the maximum Vortex precision the widening itself can be capped.
+    fn exact_decimal_sum(&self) -> bool {
+        const ROW_DIGITS: u8 = u64::MAX.ilog10() as u8 + 1;
+        let Some(input) = self.input().and_then(|expr| expr.dtype().as_decimal_opt()) else {
+            return false;
+        };
+        self.func.is::<super::NullableSum>()
+            && self.partial_dtype().is_some_and(|state| {
+                state
+                    .as_decimal_opt()
+                    .is_some_and(|d| d.precision() >= input.precision() + ROW_DIGITS)
+            })
+    }
+
     /// A partial may precede earlier decoded rows only for functions known
     /// to preserve the result under permutation.
     pub fn permits_reordered_partials(&self) -> bool {
         self.func.is::<Count>()
             || self.func.is::<super::IntegerSum>()
+            || self.exact_decimal_sum()
             || self.func.is::<NullCount>()
             || self.func.is::<NanCount>()
             || self.func.is::<Min>()
@@ -139,7 +155,7 @@ impl AggRequest {
     /// a sum (including the sum inside Mean). Those need a separate proof.
     pub(crate) fn permits_concatenated_partials(&self) -> bool {
         if self.is_checked_sum() || self.func.is::<Combined<Mean>>() {
-            return self.input_dtype().is_unsigned_int();
+            return self.exact_decimal_sum() || self.input_dtype().is_unsigned_int();
         }
         self.partial_dtype().is_some()
     }
@@ -257,7 +273,7 @@ impl AggRequest {
             return None;
         }
         if self.func.is::<super::NullableSum>() {
-            return Some(sum.clone().into_nullable());
+            return sum.cast(&self.partial_dtype()?).ok();
         }
         SumV2::partial_from_sum(sum.clone(), false).ok()
     }
