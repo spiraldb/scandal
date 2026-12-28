@@ -11,7 +11,7 @@ impl NextExec {
         filter: Option<&Arc<dyn PhysicalExpr>>,
     ) -> Option<Arc<Self>> {
         let mut next = self.fresh();
-        if self.top_n.is_some() {
+        if self.positioned() || self.top_n.is_some() {
             return None;
         }
         if let Some(expr) = filter {

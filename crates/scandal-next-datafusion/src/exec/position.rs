@@ -40,18 +40,8 @@ pub(crate) fn restriction(schema: &SchemaRef, expr: &Expr) -> Option<RowSet> {
     RowSet::from_indices(ids).ok()
 }
 
-/// A positioned scan, or a Gather driven by the opposite input of an inner join.
-#[derive(Debug)]
-pub(crate) struct PositionExec {
-    base: NextExec,
-    slot: Option<usize>,
-    // Input, address column and whether the file was the left child.
-    input: Option<(Plan, usize, bool)>,
-    properties: Arc<PlanProperties>,
-}
-
-impl PositionExec {
-    pub(crate) fn scan(
+impl NextExec {
+    pub(crate) fn position_scan(
         table: NextTable,
         schema: &SchemaRef,
         state: &dyn Session,
@@ -89,49 +79,73 @@ impl PositionExec {
                     .map_or_else(|| ids.clone(), |r| r.intersect(&ids)),
             );
         }
-        if slot.is_none() && base.addresses.is_none() {
-            return Ok(Arc::new(base));
+        if slot.is_some() {
+            base.position_slot = slot;
+            Arc::make_mut(&mut base.properties)
+                .set_eq_properties(EquivalenceProperties::new(output));
         }
-        Ok(Self::build(base, slot, None, output))
+        Ok(Arc::new(base))
     }
+}
 
-    fn build(
-        base: NextExec,
-        slot: Option<usize>,
-        input: Option<(Plan, usize, bool)>,
-        schema: SchemaRef,
-    ) -> Plan {
-        let partitions = input.as_ref().map_or_else(
-            || base.partitions(),
-            |(p, _, _)| p.output_partitioning().partition_count(),
-        );
-        let properties = PlanProperties::new(
-            EquivalenceProperties::new(schema),
-            Partitioning::UnknownPartitioning(partitions),
-            EmissionType::Incremental,
-            Boundedness::Bounded,
-        );
-        let properties = Arc::new(if input.is_none() {
-            properties.with_scheduling_type(SchedulingType::Cooperative)
-        } else {
-            properties
-        });
-        Arc::new(Self {
-            base,
-            slot,
-            input,
-            properties,
-        })
+#[derive(Debug, Clone)]
+struct PositionGather {
+    table: NextTable,
+    fields: Vec<usize>,
+    slot: usize,
+    input: Plan,
+    key: usize,
+    left: bool,
+    properties: Arc<PlanProperties>,
+}
+
+impl DisplayAs for PositionGather {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
+}
 
-    fn gather(
+impl ExecutionPlan for PositionGather {
+    fn name(&self) -> &'static str {
+        "PositionGather"
+    }
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+    fn children(&self) -> Vec<&Plan> {
+        vec![&self.input]
+    }
+    fn apply_expressions(
         &self,
-        partition: usize,
-        task: Arc<TaskContext>,
-        input: &Plan,
-        key: usize,
-        left: bool,
-    ) -> Result<SendableRecordBatchStream> {
+        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+    fn replace_children(
+        self: Arc<Self>,
+        children: Vec<Plan>,
+        _: ReplaceChildrenOptions,
+    ) -> Result<Plan> {
+        let [input] = children.as_slice() else {
+            return internal_err!("position gather needs one input");
+        };
+        let mut next = (*self).clone();
+        next.input = Arc::clone(input);
+        let partitions = input.output_partitioning().partition_count();
+        next.properties = Arc::new(PlanProperties::clone(&self.properties)
+            .with_partitioning(Partitioning::UnknownPartitioning(partitions)));
+        Ok(Arc::new(next))
+    }
+    fn with_new_children(self: Arc<Self>, children: Vec<Plan>) -> Result<Plan> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(
+                datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute,
+            ),
+        )
+    }
+    fn execute(&self, partition: usize, task: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+        let (input, key, left, slot) = (&self.input, self.key, self.left, self.slot);
         let size = task.session_config().batch_size();
         let input =
             input
@@ -142,12 +156,9 @@ impl PositionExec {
                     }))
                 })
                 .try_flatten();
-        let table = self.base.table.clone();
-        let fields = self.base.projection.clone();
+        let table = self.table.clone();
+        let fields = self.fields.clone();
         let schema = self.schema();
-        let slot = self
-            .slot
-            .ok_or_else(|| plan_datafusion_err!("missing address"))?;
         let stream = try_unfold(
             (input, None, table, fields, task, schema),
             move |(mut input, take, table, fields, task, schema): (
@@ -203,83 +214,6 @@ impl PositionExec {
     }
 }
 
-impl DisplayAs for PositionExec {
-    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
-
-impl ExecutionPlan for PositionExec {
-    fn name(&self) -> &'static str {
-        if self.input.is_some() {
-            "PositionGather"
-        } else {
-            "PositionScan"
-        }
-    }
-    fn properties(&self) -> &Arc<PlanProperties> {
-        &self.properties
-    }
-    fn children(&self) -> Vec<&Plan> {
-        self.input.iter().map(|i| &i.0).collect()
-    }
-    fn apply_expressions(
-        &self,
-        _: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
-    ) -> Result<TreeNodeRecursion> {
-        Ok(TreeNodeRecursion::Continue)
-    }
-    fn replace_children(
-        self: Arc<Self>,
-        children: Vec<Plan>,
-        _: ReplaceChildrenOptions,
-    ) -> Result<Plan> {
-        let input = match (&self.input, children.as_slice()) {
-            (None, []) => None,
-            (Some((_, key, left)), [plan]) => Some((Arc::clone(plan), *key, *left)),
-            _ => return internal_err!("wrong number of position inputs"),
-        };
-        Ok(Self::build(
-            self.base.fresh(),
-            self.slot,
-            input,
-            self.schema(),
-        ))
-    }
-    fn with_new_children(self: Arc<Self>, children: Vec<Plan>) -> Result<Plan> {
-        self.replace_children(
-            children,
-            ReplaceChildrenOptions::new(
-                datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute,
-            ),
-        )
-    }
-    fn execute(
-        &self,
-        partition: usize,
-        task: Arc<TaskContext>,
-    ) -> Result<SendableRecordBatchStream> {
-        if let Some((input, key, left)) = &self.input {
-            return self.gather(partition, task, input, *key, *left);
-        }
-        self.base
-            .execute_at(partition, task, self.schema(), self.slot)
-    }
-    fn metrics(&self) -> Option<MetricsSet> {
-        self.input.is_none().then(|| self.base.metrics()).flatten()
-    }
-    fn repartitioned(&self, target: usize, config: &ConfigOptions) -> Result<Option<Plan>> {
-        if self.input.is_some() {
-            return Ok(None);
-        }
-        Ok(self.base.repartitioned(target, config)?.map(|plan| {
-            let mut base = self.base.fresh();
-            base.properties = Arc::clone(plan.properties());
-            Self::build(base, self.slot, None, self.schema())
-        }))
-    }
-}
-
 /// Recognize a bare position equality before DataFusion inserts exchanges.
 #[derive(Debug)]
 pub(crate) struct PositionJoin;
@@ -305,26 +239,35 @@ impl PhysicalOptimizerRule for PositionJoin {
                         (j.left(), l, j.right(), r, true),
                         (j.right(), r, j.left(), l, false),
                     ] {
-                        if let Some(file) = source.downcast_ref::<PositionExec>()
-                            && file.input.is_none()
-                            && file.base.filters.is_empty()
-                            && file.base.dynamic.is_empty()
-                            && file.base.top_n.is_none()
-                            && matches!(file.base.emit, ScanEmit::Columns)
-                            && file.base.addresses.is_none()
-                            && file.base.limit.is_none()
+                        if let Some(file) = source.downcast_ref::<NextExec>()
+                            && let Some(slot) = file.position_slot
+                            && file.filters.is_empty()
+                            && file.dynamic.is_empty()
+                            && file.top_n.is_none()
+                            && matches!(file.emit, ScanEmit::Columns)
+                            && file.addresses.is_none()
+                            && file.limit.is_none()
                             && let Some(col) = addr.downcast_ref::<Column>()
-                            && Some(col.index()) == file.slot
+                            && col.index() == slot
                             && let Some(col) = key.downcast_ref::<Column>()
                             && input.schema().field(col.index()).data_type() == &DataType::UInt64
                             && matches!(input.boundedness(), Boundedness::Bounded)
                         {
-                            return Ok(Transformed::yes(PositionExec::build(
-                                file.base.fresh(),
-                                file.slot,
-                                Some((Arc::clone(input), col.index(), left)),
-                                node.schema(),
-                            )));
+                            let properties = PlanProperties::new(
+                                EquivalenceProperties::new(node.schema()),
+                                Partitioning::UnknownPartitioning(input.output_partitioning().partition_count()),
+                                EmissionType::Incremental,
+                                Boundedness::Bounded,
+                            );
+                            return Ok(Transformed::yes(Arc::new(PositionGather {
+                                table: file.table.clone(),
+                                fields: file.projection.clone(),
+                                slot,
+                                input: Arc::clone(input),
+                                key: col.index(),
+                                left,
+                                properties: Arc::new(properties),
+                            })));
                         }
                     }
                 }

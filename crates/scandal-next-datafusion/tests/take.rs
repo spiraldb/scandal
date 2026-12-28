@@ -151,6 +151,11 @@ async fn sql_positions() -> Result<()> {
             vec![high as i64],
         ),
         ("select x from t where p=2".into(), vec![2]),
+        ("select count(*) from t where p in (2,3,4)".into(), vec![2]),
+        (
+            "select x from t order by p desc limit 1".into(),
+            vec![7],
+        ),
         (
             "select x*10+score from scores join t on p=addr order by score".into(),
             vec![60, 11, 62],

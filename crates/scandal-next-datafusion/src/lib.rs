@@ -22,7 +22,7 @@ use scandal_datafusion::rules::fetch::RestoreFetch;
 use scandal_datafusion::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnnestRule};
 
 mod exec;
-use exec::position::{PositionExec, PositionJoin};
+use exec::position::PositionJoin;
 pub use scandal_next::scan::Stats;
 mod files;
 mod host;

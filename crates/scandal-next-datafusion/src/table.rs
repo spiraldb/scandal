@@ -375,7 +375,7 @@ impl TableProvider for NextTable {
         if let Some(schema) = &self.2 {
             let mut base = self.clone();
             base.2 = None;
-            return crate::PositionExec::scan(base, schema, state, projection, filters, limit);
+            return NextExec::position_scan(base, schema, state, projection, filters, limit);
         }
         let translated: Vec<_> = filters
             .iter()

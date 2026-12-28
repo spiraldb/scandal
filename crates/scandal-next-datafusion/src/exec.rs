@@ -69,6 +69,8 @@ pub struct NextExec {
     limit: Option<usize>,
     aggregate_rows: Option<std::ops::Range<u64>>,
     addresses: Option<RowSet>,
+    // The Arrow output may insert an address absent from the physical projection.
+    position_slot: Option<usize>,
     emit: ScanEmit,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -109,6 +111,7 @@ impl NextExec {
             limit,
             aggregate_rows: None,
             addresses: None,
+            position_slot: None,
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -128,6 +131,7 @@ impl NextExec {
             limit: self.limit,
             aggregate_rows: self.aggregate_rows.clone(),
             addresses: self.addresses.clone(),
+            position_slot: self.position_slot,
             schema: Arc::clone(&self.schema),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -135,8 +139,13 @@ impl NextExec {
         }
     }
 
+    fn positioned(&self) -> bool {
+        self.position_slot.is_some() || self.addresses.is_some()
+    }
+
     fn can_emit(&self) -> bool {
-        self.table.projection_pushdown()
+        !self.positioned()
+            && self.table.projection_pushdown()
             && matches!(self.emit, ScanEmit::Columns)
             && self.top_n.is_none()
     }
@@ -308,7 +317,9 @@ impl AggregateSource for NextExec {
         next
     }
     fn can_reduce(&self) -> bool {
-        !self.filters.iter().any(PushedPredicate::has_residual) && !self.needs_survivor_limit()
+        !self.positioned()
+            && !self.filters.iter().any(PushedPredicate::has_residual)
+            && !self.needs_survivor_limit()
     }
     fn distinct_keys(&self) -> bool {
         true
@@ -392,8 +403,8 @@ impl fmt::Debug for NextExec {
 
 impl DisplayAs for NextExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let names: Vec<_> = self
-            .schema
+        let schema = self.schema();
+        let names: Vec<_> = schema
             .fields()
             .iter()
             .map(|field| field.name().as_str())
@@ -405,7 +416,7 @@ impl DisplayAs for NextExec {
             names.join(", ")
         )?;
         write!(f, ", files={}", self.table.0.files.len())?;
-        if matches!(self.emit, ScanEmit::Columns) {
+        if matches!(self.emit, ScanEmit::Columns) && !self.positioned() {
             let stats = self.table.statistics(
                 &self.projection,
                 &self.schema,
@@ -593,6 +604,7 @@ impl ExecutionPlan for NextExec {
         let answer = FilterPushdownPropagation::with_parent_pushdown_result(answer);
         // They apply after the limit, and here they would come before it.
         if phase != FilterPushdownPhase::Post
+            || self.positioned()
             || self.limit.is_some()
             || self.top_n.is_some()
             || matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_))
@@ -665,6 +677,7 @@ impl ExecutionPlan for NextExec {
     ) -> Result<Arc<Statistics>> {
         // How rows fall to partitions is decided at run time.
         let statistics = if args.partition().is_some()
+            || self.positioned()
             || self.top_n.is_some()
             || !matches!(self.emit, ScanEmit::Columns)
         {
@@ -701,19 +714,8 @@ impl ExecutionPlan for NextExec {
         partition: usize,
         task: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        self.execute_at(partition, task, self.schema(), None)
-    }
-}
-
-impl NextExec {
-    // Keep virtual addresses out of the physical projection used by expression rules.
-    fn execute_at(
-        &self,
-        partition: usize,
-        task: Arc<TaskContext>,
-        schema: SchemaRef,
-        position: Option<usize>,
-    ) -> Result<SendableRecordBatchStream> {
+        let position = self.position_slot;
+        let schema = self.schema();
         let share = self.join(partition, &task)?;
         let session = &self.table.0.session;
         let export = ArrowBatchExport::identity(Arc::clone(&self.schema), session);
