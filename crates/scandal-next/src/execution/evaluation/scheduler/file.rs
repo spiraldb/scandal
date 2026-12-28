@@ -104,7 +104,7 @@ impl Scheduler {
         {
             if let Some(credit) = self.output_credit(op, &answer, &[], || after.delay(op, 0)) {
                 self.scan.partition().finish();
-                self.enqueue(0, RowSet::empty(), answer, credit);
+                self.enqueue(0, 0., RowSet::empty(), answer, credit);
             }
             return Ok(());
         }
@@ -291,7 +291,7 @@ impl Scheduler {
                 }) else {
                     return Ok(());
                 };
-                self.enqueue(base, RowSet::empty(), answer, credit);
+                self.enqueue(base, 0., RowSet::empty(), answer, credit);
             }
         }
         if program.query.conditions.is_empty() {

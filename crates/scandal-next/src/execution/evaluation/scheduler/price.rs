@@ -211,8 +211,6 @@ impl File {
         let mut bills = SmallVec::<[Bill; 8]>::new();
         let mut slots = SmallVec::<[usize; 24]>::new();
         let mut shared = false;
-        // A worker can be descheduled between polls. Use the cheaper
-        // measured batches, just as for the scan's own handoff.
         let host = book[&Goal::Host].get(0).filter().0;
         let mut optional = SmallVec::<[(usize, History); 4]>::new();
         // A handoff has the same inputs and shared bill as any other

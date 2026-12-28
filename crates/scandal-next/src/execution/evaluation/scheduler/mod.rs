@@ -14,10 +14,17 @@ type OpeningSlot = Mutex<Option<(Arc<Plan>, Args, Scope, Box<plan::Tables>)>>;
 pub(crate) struct WorkerState {
     last: Option<Role>,
     worker: Worker<Op, Seat, ScanTypes>,
-    left: Option<(u64, u64)>,
+    left: Option<(u64, f64)>,
 }
 
 impl WorkerState {
+    pub fn handoff(&mut self, now: Option<u64>) {
+        if let Some((start, rows)) = &mut self.left {
+            if let Some(t) = now { *start = t } else { *rows = 0. }
+        }
+    }
+
+
     pub fn seat(&self) -> usize {
         self.worker.id()
     }
@@ -181,7 +188,7 @@ pub(crate) struct Scheduler {
     grown: Vec<[AtomicU64; 2]>,
     movement: AtomicU64,
     host: AtomicU64,
-    output: SegQueue<(Batch, Vec<Backing>)>,
+    output: SegQueue<(Batch, Vec<Backing>, f64)>,
     sequence: AtomicU64,
     drain: AtomicUsize,
 }
@@ -361,10 +368,6 @@ impl ScanState {
             match scheduler.poll(driver, now) {
                 Ok(Progress::Done) => self.close(None),
                 Err(e) => self.cancel(e),
-                Ok(Progress::Output(batch)) => {
-                    driver.left = Some((now(), batch.array.len() as u64));
-                    return Ok(Progress::Output(batch));
-                }
                 step => return step,
             }
         }
@@ -586,7 +589,7 @@ impl Scheduler {
         }
         left == n
     }
-    fn enqueue(&self, start: u64, rows: RowSet, array: ArrayRef, credit: Vec<Backing>) {
+    fn enqueue(&self, start: u64, inputs: f64, rows: RowSet, array: ArrayRef, credit: Vec<Backing>) {
         let sequence = self.sequence.fetch_add(1, Relaxed);
         self.output.push((
             Batch {
@@ -596,6 +599,7 @@ impl Scheduler {
                 sequence,
             },
             credit,
+            inputs,
         ));
         // The producer can leave after this turn. A parked peer must be
         // able to take the batch and return its memory grant.
@@ -637,11 +641,12 @@ impl Scheduler {
             let ns = now().saturating_sub(t);
             self.host.store(halfway(self.host.load(Relaxed), ns), Relaxed);
             if self.speculative && self.top.is_none() && !self.prefix {
-                self.program.rates[&Goal::Host].sample(0, rows, 0, rows, rows, ns);
+                self.program.rates[&Goal::Host].returned(rows, ns);
             }
         }
-        if let Some(out) = self.output.pop() {
-            return Ok(Progress::Output(out.0));
+        if let Some((out, _, inputs)) = self.output.pop() {
+            *left = Some((now(), inputs));
+            return Ok(Progress::Output(out));
         }
         if self.schedule(!self.scan.available(), *last) {
             *last = Some(Role::Frontier);
@@ -729,8 +734,8 @@ impl Scheduler {
         }
     }
     fn finish(&self) -> VortexResult<Progress> {
-        if let Some((out, _)) = self.output.pop() {
-            return Ok(Progress::Output(out));
+        if !self.output.is_empty() {
+            return Ok(Progress::Continue);
         }
         let Some(Output::Aggregate { keys, requests }) = self.program.query.aggregate() else {
             return Ok(Progress::Done);

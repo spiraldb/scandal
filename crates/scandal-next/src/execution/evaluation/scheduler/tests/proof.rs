@@ -402,7 +402,7 @@ fn a_probe_discovers_a_change_halfway_through_the_file() {
 fn only_sustained_host_work_pays_for_a_partial_cut() {
     // All pages survive and are projected. A long pause after the
     // first output alone should not keep buying the test.
-    let handed = |gap| {
+    let handed = |gap: Option<u64>| {
         let ends = (1..=128).map(|i| i * 16).collect::<Vec<_>>();
         let a = ints((0..2048).map(|i| i64::from(i % 16 == 15)), &ends, 0);
         let plan = table(vec![a]);
@@ -430,7 +430,8 @@ fn only_sustained_host_work_pays_for_a_partial_cut() {
                     r.complete(now(), Ok(vec![0; n as usize].into()));
                 }
                 Progress::Output(batch) => {
-                    clock.fetch_add(if rows == 0 { 1_000_000 } else { gap }, Relaxed);
+                    worker.handoff(gap.map(|_| now()));
+                    clock.fetch_add(if rows == 0 { 1_000_000 } else { gap.unwrap_or_default() }, Relaxed);
                     rows += batch.rows.len();
                 }
                 Progress::Done => return rows,
@@ -438,8 +439,9 @@ fn only_sustained_host_work_pays_for_a_partial_cut() {
             }
         }
     };
-    assert_eq!(handed(1000), 128 * 15);
-    assert!(handed(0) > 128 * 15);
+    assert_eq!(handed(None), 128 * 15);
+    assert_eq!(handed(Some(1000)), 128 * 15);
+    assert!(handed(Some(0)) > 128 * 15);
 }
 
 #[test]

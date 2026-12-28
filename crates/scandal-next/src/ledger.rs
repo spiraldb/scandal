@@ -16,7 +16,6 @@ pub(crate) struct Purchase {
     pub version: u64,
 }
 
-
 /// One independent entry per question. Never hold the lock while pricing.
 #[derive(Default)]
 pub(crate) struct Ledger(Mutex<History>);
@@ -71,6 +70,15 @@ impl Ledger {
         });
     }
 
+    // Discount elapsed time and contributing input rows together.
+    pub fn returned(&self, rows: f64, ns: u64) {
+        if rows <= 0. || ns == 0 { return }
+        let mut h = self.0.lock();
+        h.units = h.units * 0.5 + rows;
+        h.elapsed = h.elapsed * 0.5 + ns as f64;
+        h.rate = Some(h.elapsed / h.units);
+    }
+
     pub fn record_width(&self, width: u64) { self.0.lock().width = Some(width.max(1)); }
 }
 
@@ -89,8 +97,8 @@ pub(crate) struct History {
     rejected: u64,
     empty: u64,
     rate: Option<f64>,
-    units: u64,
-    elapsed: u64,
+    units: f64,
+    elapsed: f64,
 }
 
 impl History {
@@ -100,8 +108,8 @@ impl History {
         self.hits += hit;
         self.last = self.last.max(age);
         if units > 0 {
-            self.elapsed += ns;
-            self.units += units;
+            self.elapsed += ns as f64;
+            self.units += units as f64;
             let rate = ns as f64 / units as f64;
             self.rate = Some(self.rate.unwrap_or(rate).min(rate));
         }
@@ -150,7 +158,7 @@ impl History {
     }
 
     pub(crate) fn recipe(&self) -> f64 {
-        self.elapsed as f64 / self.units.max(1) as f64
+        self.elapsed / self.units.max(1.)
     }
 
     pub(crate) fn filter(&self) -> (Option<f64>, f64, Option<f64>) {
@@ -214,5 +222,13 @@ mod tests {
         assert!(s.reserve(s.get(1)));
         s.observe(b, 1., 1., 0, 8);
         assert_eq!(s.get(1).rates(), (0., 0.));
+    }
+
+    #[test]
+    fn a_short_fast_return_does_not_price_later_batches_forever() {
+        let host = Ledger::default();
+        host.returned(1., 1);
+        for _ in 0..10 { host.returned(1000., 100_000); }
+        assert!(host.get(0).filter().0.unwrap() > 90.);
     }
 }
