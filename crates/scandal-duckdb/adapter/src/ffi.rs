@@ -425,6 +425,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
     arg_count: usize,
     uses_snapshot: *mut bool,
     has_row_ids: *mut bool,
+    positioned: bool,
     result: cpp::duckdb_bind_result,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
@@ -440,6 +441,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
             paths,
             args,
             !uses_snapshot.is_null(),
+            positioned,
             result,
         )?;
         // SAFETY: only a live binder can promise to rebind on EXECUTE.
@@ -629,4 +631,73 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_scan(
         global.cancel();
     }
     status
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_take(
+    table: *const c_void,
+    context: cpp::duckdb_client_context,
+    ids: *const u64,
+    count: usize,
+    chunk: cpp::duckdb_data_chunk,
+    keep: *mut u32,
+    error: *mut cpp::duckdb_vx_error,
+) {
+    // SAFETY: Take lends the bind and a distinct payload chunk, and supplies
+    // two disjoint vectors of input.size() entries for this callback only.
+    let (table, ids, chunk, keep, error) = unsafe {
+        (
+            &*table.cast::<TableBindState>(),
+            std::slice::from_raw_parts(ids, count),
+            DataChunk::borrow_mut(chunk),
+            std::slice::from_raw_parts_mut(keep, count),
+            &mut *error,
+        )
+    };
+    try_or_else(error, (), || table.take(context, ids, chunk, keep));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_position_expression(
+    bind: *mut c_void,
+    expr: cpp::duckdb_vx_expr,
+) -> bool {
+    // SAFETY: the optimizer lends this expression for this callback.
+    let expr = unsafe { Expression::borrow(expr) };
+    // An exact pushdown must cover the entire expression. A conjunction
+    // can be partially useful only when DuckDB retains it.
+    if matches!(
+        expr.as_class(),
+        Some(crate::duckdb::ExpressionClass::BoundConjunction(_))
+    ) {
+        return false;
+    }
+    // SAFETY: this is the mutable bind of the same logical GET.
+    let bind = unsafe { &mut *bind.cast::<BindState>() };
+    let Ok((ids, range)) = crate::convert::try_from_v2_virtual_column_filter(expr) else {
+        return false;
+    };
+    let rows = match ids {
+        vortex::scan::selection::Selection::IncludeByIndex(ids) => {
+            let Ok(rows) = scandal::kernel::RowSet::from_indices(
+                ids.as_slice()
+                    .iter()
+                    .copied()
+                    .filter(|i| *i != u64::MAX)
+                    .collect(),
+            ) else {
+                return false;
+            };
+            rows
+        }
+        _ => match range {
+            Some(r) => scandal::kernel::RowSet::from_range(r),
+            None => return false,
+        },
+    };
+    bind.positions = Some(match bind.positions.take() {
+        None => rows,
+        Some(old) => old.intersect(&rows),
+    });
+    true
 }

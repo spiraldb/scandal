@@ -1,0 +1,111 @@
+use scandal_duckdb::{Database, ExtractedValue};
+use tempfile::tempdir;
+use vortex_error::VortexResult;
+
+#[test]
+fn positions() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for format in ["parquet", "vortex"] {
+        let path = dir.path().join(format!("t.{format}"));
+        let path = path.display();
+        conn.query(&format!(
+            "COPY (SELECT i AS x FROM range(8) t(i)) TO '{path}' (FORMAT {format})"
+        ))?;
+        assert!(
+            conn.query(&format!("select addr from next_{format}('{path}')"))
+                .is_err()
+        );
+        let table = format!("next_{format}('{path}', position='addr')");
+        let input =
+            "(select i::ubigint addr,s from (values(6,0),(1,1),(6,2),(null,3),(8,4)) t(i,s))";
+        let other = dir.path().join(format!("other.{format}"));
+        let other = other.display();
+        conn.query(&format!(
+            "COPY (SELECT i+8 AS x FROM range(8) t(i)) TO '{other}' (FORMAT {format})"
+        ))?;
+        let files = format!("['{path}','{other}']");
+        let stride = 1u64 << 40;
+        for (sql, expected) in [
+            (
+                format!(
+                    "select x from next_{format}({files},position='p') where p in (1,{},99) order by x",
+                    stride + 2
+                ),
+                vec![1, 10],
+            ),
+            (
+                format!(
+                    "select x from next_take_{format}({files}, (select ({}+2)::ubigint p),position='p')",
+                    stride
+                ),
+                vec![10],
+            ),
+            (
+                format!("select count(*) from {table} where addr=3"),
+                vec![1],
+            ),
+            (
+                format!(
+                    "select count(*) from next_take_{format}('{path}', (select (i%9)::ubigint addr from range(4500) t(i)),position='addr')"
+                ),
+                vec![4000],
+            ),
+            (
+                format!("select x from {table} where addr in (1,1,6,9) order by x"),
+                vec![1, 6],
+            ),
+            (
+                format!("select addr::bigint from {table} where x=6"),
+                vec![6],
+            ),
+            (format!("select x from {table} where addr=3"), vec![3]),
+            (
+                format!("select x from {table} where addr!=3 order by x"),
+                vec![0, 1, 2, 4, 5, 6, 7],
+            ),
+            (
+                format!(
+                    "select x*10+s from next_take_{format}('{path}',{input},position='addr') order by s"
+                ),
+                vec![60, 11, 62],
+            ),
+        ] {
+            let count = &scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS.next_rows;
+            let before = count.load(std::sync::atomic::Ordering::Relaxed);
+            let mut got = vec![];
+            for chunk in conn.query(&sql)? {
+                for i in 0..chunk.len() {
+                    let ExtractedValue::BigInt(value) = chunk
+                        .get_vector(0)
+                        .get_value(i, chunk.len())
+                        .unwrap()
+                        .extract()
+                    else {
+                        panic!("expected BIGINT")
+                    };
+                    got.push(value);
+                }
+            }
+            assert_eq!(got, expected, "{sql}");
+            if sql.ends_with("where addr=3") && sql.starts_with("select x ") {
+                assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed) - before, 1);
+            }
+        }
+    }
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../scandal-next-iceberg/tests/data/address"
+    );
+    let sql = format!(
+        "select x from next_take_iceberg('{path}',(select i::ubigint addr from range(10) t(i)),position='addr')"
+    );
+    let mut count = 0;
+    for chunk in conn.query(&sql)? {
+        count += chunk.len();
+    }
+    assert_eq!(count, 1);
+    Ok(())
+}

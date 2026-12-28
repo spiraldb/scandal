@@ -121,6 +121,7 @@ duckdb_vx_data duckdb_table_scan_bind(const void *format,
                                       size_t arg_count,
                                       bool *uses_snapshot,
                                       bool *has_row_ids,
+                                      bool positioned,
                                       duckdb_bind_result result,
                                       duckdb_vx_error *error);
 
@@ -156,6 +157,17 @@ duckdb_vx_scan_status duckdb_table_scan_scan(const void *global,
                                              duckdb_vx_async_tasks tasks,
                                              duckdb_vx_interrupt interrupt,
                                              duckdb_vx_error *error);
+
+extern
+void duckdb_table_take(const void *table,
+                       duckdb_client_context context,
+                       const uint64_t *ids,
+                       size_t count,
+                       duckdb_data_chunk chunk,
+                       uint32_t *keep,
+                       duckdb_vx_error *error);
+
+extern bool duckdb_position_expression(void *bind, duckdb_vx_expr expr);
 
 #ifdef __cplusplus
 }  // extern "C"
