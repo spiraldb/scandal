@@ -258,3 +258,13 @@ fn a_pairwise_cycle_has_a_cheaper_move_to_the_front() {
     ];
     assert_eq!(first(&steps), 2);
 }
+
+#[test]
+fn shares_require_a_shorter_scan_even_with_an_idle_seat() {
+    // Another lane saves 60 on the piece, but only 30 on the scan.
+    assert_eq!(shares(8, 120., 90., 5., 1, 25.), 1);
+    assert_eq!(shares(8, 120., 89., 5., 1, 25.), 2);
+    // Two host batches are already necessary. A third must pay its way.
+    assert_eq!(shares(8, 120., 15., 5., 2, 60.), 2);
+    assert_eq!(shares(8, 120., 15., 5., 1, 60.), 1);
+}

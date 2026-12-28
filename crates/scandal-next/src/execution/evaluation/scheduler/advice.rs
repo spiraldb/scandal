@@ -2,6 +2,16 @@
 //! only columns that have already arrived. Nothing waits for a hint.
 use super::*;
 
+impl crate::condition::Condition {
+    // Neighbours share the answer. Cutting a stretch cannot split this test.
+    pub(super) fn page_test(&self) -> Option<usize> {
+        match self.input.columns[..] {
+            [col] if !self.is_advice() && !self.can_fail() => Some(col),
+            _ => None,
+        }
+    }
+}
+
 impl Program {
     /// What passes before the first row that fails, and that row.
     pub(super) fn before_failure(
@@ -66,10 +76,7 @@ impl Program {
                 None => ordinary(array, &mut ctx),
             }
         };
-        let hits = if let [col] = c.input.columns[..]
-            && !c.is_advice()
-            && !c.can_fail()
-        {
+        let hits = if let Some(col) = c.page_test() {
             let column = &cols[col];
             let mut hits = vec![];
             for j in covering(column, span) {

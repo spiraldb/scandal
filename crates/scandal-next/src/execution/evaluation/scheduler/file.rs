@@ -79,36 +79,59 @@ pub(crate) struct Strip {
 }
 
 impl Scheduler {
-    // Price a further handoff by the work still divisible among the
-    // available seats. At delivery the tests are paid and the size is exact.
-    fn shares(&self, lanes: usize, before_tests: bool) -> impl Fn(u64) -> usize {
+    // During description we can still divide row tests. At projection the
+    // survivors are exact and existing host batches can change hands for free.
+    fn shares(&self, lanes: usize, describing: Option<u64>) -> impl Fn(u64) -> usize {
         let program = &self.program;
-        let row = |goal, version| {
-            program.rates[&Work(goal)]
-                .get(version)
-                .filter()
-                .0
-                .unwrap_or(1.)
-        };
-        let mut cpu = row(Goal::Groups, 0);
+        let (rate, saved, _) = program.rates[&Work(Goal::Groups)].get(0).filter();
+        let mut cpu = rate.unwrap_or(1.);
         let mut turns = 2; // assembly and delivery
-        if before_tests {
+        if describing.is_some() {
             for c in program.query.conditions.iter() {
-                cpu += row(Goal::Test(c.id()), c.generation());
+                if c.page_test().is_none() {
+                    cpu += program.rates[&Work(Goal::Test(c.id()))]
+                        .get(c.generation())
+                        .filter()
+                        .0
+                        .unwrap_or(1.);
+                }
                 turns += 1;
             }
         }
-        // Start at one ns per row operation and one microsecond per
-        // dispatch until the worker supplies timings for each.
+        // Until the first completed turn use the current one. Until the
+        // host returns a batch, estimate its part at one turn too.
+        let turn = match self.cover().0 {
+            0 => describing.unwrap_or_default(),
+            ns => ns,
+        } as f64;
+        let host = match self.host.load(Relaxed) {
+            0 => turn,
+            ns => ns as f64,
+        };
         let dispatch = match self.movement.load(Relaxed) {
             0 => 1_000.,
             ns => ns as f64,
         } * turns as f64;
+        let ready = self.scan.stock() as f64 * turn + self.output.len() as f64 * host;
+        let workers = self.workers as f64;
+        let output = if describing.is_some() {
+            0.
+        } else if program.query.aggregate().is_some() {
+            1. - saved
+        } else {
+            1.
+        };
         move |rows| {
             let work = rows as f64 * cpu;
-            (1..lanes)
-                .find(|&k| work / k as f64 <= work / (k + 1) as f64 + dispatch)
-                .unwrap_or(lanes)
+            let batches = (rows as f64 * output / program.batch as f64).ceil() as usize;
+            finish::shares(
+                lanes,
+                work,
+                (ready + work) / workers,
+                dispatch,
+                batches,
+                turn + host,
+            )
         }
     }
 
@@ -121,6 +144,7 @@ impl Scheduler {
         g: usize,
         expose: &Expose<'_>,
         after: &Await<'_, Op, Seat, vortex_error::VortexError>,
+        elapsed: impl Fn() -> u64,
     ) -> VortexResult<()> {
         let program = &self.program;
         let op = (g, Goal::Describe);
@@ -360,7 +384,7 @@ impl Scheduler {
         // wave of work as if it ran alongside the first.
         let lanes = self.workers / self.spans(strips.len()).max(1);
         if lanes > 1 && rows > 0 {
-            let share = self.shares(lanes, true);
+            let share = self.shares(lanes, Some(elapsed()));
             strips = strips
                 .into_iter()
                 .flat_map(|r| {
@@ -1046,7 +1070,7 @@ impl File {
                         d.workers.saturating_sub(d.scan.stock()).max(1)
                     };
                     if lanes > 1 {
-                        lanes = d.shares(lanes, false)(live.len());
+                        lanes = d.shares(lanes, None)(live.len());
                     }
                     // Hand off complete host batches when they exist. Otherwise
                     // cut once by surviving rank and share those boundaries.

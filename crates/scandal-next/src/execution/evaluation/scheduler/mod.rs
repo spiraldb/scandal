@@ -788,7 +788,7 @@ impl Scheduler {
                 self.scan.nudge();
             };
             if matches!(goal, Goal::Describe) {
-                self.describe(g, &expose, after)?;
+                self.describe(g, &expose, after, || now().saturating_sub(begin))?;
             } else if let Some(file) = self.active[g].load_full() {
                 let mut fields = Fields {
                     at: begin,

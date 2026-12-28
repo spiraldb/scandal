@@ -97,6 +97,26 @@ pub(super) fn best<T>(offers: impl Iterator<Item = (f64, T)>) -> Option<T> {
     choice
 }
 
+// The scan cannot finish before the workers drain the total work. An
+// extra lane always costs dispatch, but only a new batch costs another
+// assembly and host turn. Stop on ties.
+pub(super) fn shares(
+    lanes: usize,
+    work: f64,
+    floor: f64,
+    dispatch: f64,
+    batches: usize,
+    batch: f64,
+) -> usize {
+    (1..lanes)
+        .find(|&k| {
+            let next = (work / (k + 1) as f64).max(floor);
+            let extra = if k >= batches { batch } else { 0. };
+            work / k as f64 <= next + dispatch + extra
+        })
+        .unwrap_or(lanes)
+}
+
 pub(super) fn refine(coarse: f64, index: f64, fine: f64) -> bool {
     index + fine < coarse
 }
