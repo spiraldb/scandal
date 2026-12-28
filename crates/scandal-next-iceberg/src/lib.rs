@@ -1,4 +1,4 @@
-//! A pinned Iceberg snapshot as a directory of unopened Parquet files.
+//! A pinned Iceberg snapshot as a directory of unopened files.
 mod deletes;
 mod file;
 pub mod open;
@@ -12,7 +12,9 @@ use metadata::{DecodedManifest, ResolvedSnapshot, SelectedSnapshot};
 use scandal::plan::FieldOrdinal;
 pub use scandal_iceberg::metadata;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneTable};
+use scandal_next::format::Format;
 use scandal_next::plan::{Cell, Directory, Evidence, Object, Plan, Span};
+use scandal_next_parquet as _;
 use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure};
 use vortex_session::VortexSession;
@@ -78,17 +80,15 @@ fn plan_at(
             delete.file_size,
             delete.row_count,
             session,
-        );
+        )?;
         for &index in &delete.targets {
             inputs[index].push(cell.clone());
         }
         shared.push(cell.index);
     }
     for (data, positions) in snapshot.files.iter().zip(inputs) {
-        vortex_ensure!(
-            data.file_format.eq_ignore_ascii_case("parquet"),
-            "expected Parquet data"
-        );
+        let format = Format::data(&data.file_format)
+            .map_err(|e| e.with_context(format!("Iceberg data file {}", data.path)))?;
         vortex_ensure!(
             data.row_count <= Directory::STRIDE,
             "too many rows in {}",
@@ -109,6 +109,7 @@ fn plan_at(
             object(&data.path)?,
             data.file_size,
             data.row_count,
+            format,
             evolution,
             deletes,
         ));
@@ -129,21 +130,25 @@ fn plan_at(
         table.clone(),
         Arc::clone(&files),
     ));
-    let mapping = snapshot.snapshot.name_mapping;
+    let mapping = snapshot
+        .snapshot
+        .name_mapping
+        .unwrap_or(snapshot.snapshot.current_names);
     let footer_session = session.clone();
     let plan_session = session.clone();
     let table_dtype = table.table_dtype().clone();
     let mut directory = Directory::lazy(table_dtype.clone(), count, move |i| {
-        let (object, size, rows, evolution, deletes) = files[i].clone();
-        let mapping = mapping.clone();
+        let (object, size, rows, format, evolution, deletes) = files[i].clone();
+        let mapping = Arc::clone(&mapping);
         let bind_session = plan_session.clone();
         let tail = Span::first(object, size, count, link);
-        let footer = scandal_next_parquet::open_tail_with(tail, &footer_session, move |file| {
+        let footer = Cell::read((format.open)(tail, &footer_session, ""), move |file| {
             vortex_ensure!(
-                file.row_ends().last().copied().unwrap_or(0) == rows,
+                file.rows() == rows,
                 "manifest and footer disagree on row count"
             );
-            file::bind(file, &evolution, mapping.as_deref(), &bind_session)
+            let plan = file::bind(&file, &evolution, &mapping, &bind_session)?;
+            Ok(scandal_next::plan::Step::Ready(plan, 0))
         });
         let schema = table_dtype.clone();
         Cell::read(Vec::<Span>::new(), move |_| {
@@ -200,7 +205,7 @@ fn plan_at(
                         let zones = data
                             .iter()
                             .zip(files.iter())
-                            .map(|(data, (_, _, _, evolution, _))| {
+                            .map(|(data, (_, _, _, _, evolution, _))| {
                                 // Counts used for proofs refer to directory addresses, including holes.
                                 if let Some(value) = evolution.missing_default(id) {
                                     Zone {

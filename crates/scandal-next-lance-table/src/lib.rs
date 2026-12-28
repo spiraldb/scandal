@@ -7,6 +7,7 @@ mod deletes;
 pub mod open;
 
 use hashbrown::{HashMap, HashSet};
+use std::path::Path as FilePath;
 use std::sync::Arc;
 
 use bytes::Buf;
@@ -17,8 +18,9 @@ use prost::Message;
 use scandal::plan::FieldOrdinal;
 use scandal_lance_file::schema_dtype;
 use scandal_next::fields::Path;
+use scandal_next::format::Format;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Directory, Object, Plan, Span, Step};
-use scandal_next_lance::{Columns, columns_from_tail};
+use scandal_next_lance as _;
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -203,6 +205,24 @@ fn valid_data_path(path: &str) -> bool {
     !path.contains('\\') && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+// Lance manifests declare column positions and use the file suffix for
+// storage. A path without a suffix denotes a native Lance data file.
+fn open_data(path: &str, tail: Span, session: &VortexSession) -> VortexResult<Cell<Arc<Plan>>> {
+    let path = FilePath::new(path);
+    let format = if path.extension().is_none() {
+        Format::data("lance")?
+    } else {
+        Format::of(path)?
+            .ok_or_else(|| vortex_err!("unregistered Lance data file {}", path.display()))?
+    };
+    vortex_ensure!(
+        format.database.is_none(),
+        "{} needs a table name",
+        format.name
+    );
+    Ok((format.open)(tail, session, ""))
+}
+
 fn unopened_fragment(
     frag: &Fragment,
     ids: Arc<[i32]>,
@@ -226,18 +246,18 @@ fn unopened_fragment(
         let path = format!("data/{}", first.path);
         let (tail, source) = object(&path)?;
         sources.push((tail.object, source));
-        Some(columns_from_tail(tail, &session))
+        Some(open_data(&path, tail, &session)?)
     };
     let frag = frag.clone();
     let schema = dtype.clone();
     let refine = Cell::read(probe, move |probed| {
         let rows = probed
             .as_ref()
-            .map_or(known.unwrap_or_default() as u64, |p| p.0);
+            .map_or(known.unwrap_or_default() as u64, |p| p.rows());
         let plan = fragment(
             &frag,
             rows,
-            probed.map(|p| Cell::ready(p.as_ref().clone())),
+            probed.map(|p| Cell::ready(Arc::clone(p.as_ref()))),
             Arc::clone(&ids),
             &schema,
             &object,
@@ -251,7 +271,7 @@ fn unopened_fragment(
 fn fragment(
     fragment: &Fragment,
     rows: u64,
-    mut probe: Option<Cell<Columns>>,
+    mut probe: Option<Cell<Arc<Plan>>>,
     ids: Arc<[i32]>,
     dtype: &DType,
     object: &ObjectLookup,
@@ -278,9 +298,10 @@ fn fragment(
             "missing Lance column indices"
         );
         let tail = object(format!("data/{}", data.path))?;
-        let footer = probe
-            .take()
-            .unwrap_or_else(|| columns_from_tail(tail, session));
+        let footer = match probe.take() {
+            Some(first) => first,
+            None => open_data(&data.path, tail, session)?,
+        };
         for (&id, &index) in data.fields.iter().zip(data.column_indices.iter()) {
             if id >= 0 && index != -1 {
                 vortex_ensure!(
@@ -323,10 +344,10 @@ fn fragment(
             let target = ty.clone();
             let refine = Cell::read(footer.clone(), move |columns| {
                 vortex_ensure!(
-                    columns.0 == rows,
+                    columns.rows() == rows,
                     "Lance fragment and file row counts differ"
                 );
-                Ok(Step::Ready((columns.1)(index, &target)?, 0))
+                Ok(Step::Ready(columns.physical_column(index, &target)?, 0))
             });
             Plan::unopened(rows, ty, refine)
         } else {

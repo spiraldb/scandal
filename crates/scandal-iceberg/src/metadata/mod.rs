@@ -107,6 +107,8 @@ pub enum SnapshotSelector<'a> {
 pub struct SelectedSnapshot {
     pub table_uuid: String,
     pub name_mapping: Option<Arc<NameMapping>>,
+    /// Unambiguous current names, for readers that permit an ID-less import.
+    pub current_names: Arc<NameMapping>,
     pub snapshot_id: i64,
     pub sequence_number: i64,
     pub manifest_list: String,
@@ -253,6 +255,7 @@ impl TableMetadata {
         Ok(SelectedSnapshot {
             table_uuid: self.table_uuid.clone(),
             name_mapping: self.properties.mapping.as_ref().map(Arc::clone),
+            current_names: Arc::new(NameMapping::current(schema, &self.schemas)),
             snapshot_id: id,
             sequence_number: snapshot.sequence_number,
             schema: schema.clone(),

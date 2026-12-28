@@ -20,6 +20,10 @@ vortex-error.workspace = true
 vortex-session.workspace = true
 
 [dev-dependencies]
+scandal-next-vortex = { path = "../scandal-next-vortex" }
+vortex-file.workspace = true
+vortex-layout.workspace = true
+vortex-io.workspace = true
 arrow-array.workspace = true
 parquet.workspace = true
 scandal-next = { path = "../scandal-next", features = ["gather"] }

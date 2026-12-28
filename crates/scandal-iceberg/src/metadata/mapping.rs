@@ -45,6 +45,33 @@ struct Binding {
 }
 
 impl NameMapping {
+    // A reused name cannot identify an ID-less file. Omit it, like an old
+    // name lost to a rename, so physical_ids requires an explicit mapping.
+    pub(super) fn current(schema: &super::Schema, schemas: &[super::Schema]) -> Self {
+        let mut ids = BTreeMap::new();
+        for field in schemas.iter().flat_map(|s| &s.fields) {
+            let id = ids.entry(&field.name).or_insert(Some(field.id));
+            if *id != Some(field.id) {
+                *id = None;
+            }
+        }
+        let names = schema
+            .fields
+            .iter()
+            .filter_map(|f| {
+                let id = (*ids.get(&f.name)?)?;
+                Some((
+                    f.name.clone(),
+                    Arc::new(Binding {
+                        id: Some(id),
+                        children: Self::default(),
+                    }),
+                ))
+            })
+            .collect();
+        Self { names }
+    }
+
     /// Parse the JSON array stored in `schema.name-mapping.default`.
     pub fn parse(json: &str) -> VortexResult<Self> {
         let fields = serde_json::from_str(json)

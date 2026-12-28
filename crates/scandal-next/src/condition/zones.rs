@@ -93,6 +93,28 @@ impl Zone {
 }
 
 impl ZoneTable {
+    /// A safe numeric widening is injective and preserves order. Sums may
+    /// have a different accumulator type and membership tests use physical keys.
+    pub(crate) fn widen(&self, target: &DType, ctx: &mut ExecutionCtx) -> VortexResult<Self> {
+        let to = target.as_nullable();
+        let zones = (0..self.row_ends.len())
+            .map(|i| {
+                let mut zone = self.claim(i, ctx)?;
+                zone.min = zone.min.and_then(|v| v.cast(&to).ok());
+                zone.upper = zone
+                    .upper
+                    .and_then(|v| v.0.cast(&to).ok().map(InclusiveUpper));
+                zone.min_exact &= zone.min.is_some();
+                zone.max_exact &= zone.upper.is_some();
+                if !self.dtype.eq_ignore_nullability(target) {
+                    zone.sum = None;
+                }
+                Ok(zone)
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        Self::from_zones(target.clone(), Arc::clone(&self.row_ends), &zones, ctx)
+    }
+
     /// Retained column and range storage, excluding shared row ends.
     pub fn weight(&self) -> usize {
         self.min

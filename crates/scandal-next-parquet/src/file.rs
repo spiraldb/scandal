@@ -9,7 +9,8 @@ use scandal::compile::MembershipClause;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::{Membership, ZoneColumns, ZoneTable};
 use scandal_next::plan::{
-    Cell, Children, Evidence, FieldPath, FloatOrder, NullsOrder, Plan, SortDirection, SortKey, Step,
+    Cell, Children, Evidence, FieldPath, FileField, FloatOrder, NullsOrder, Plan, SortDirection,
+    SortKey, Step,
 };
 use scandal_parquet::ParquetBloom;
 use scandal_parquet::ParquetStatsExtractor;
@@ -137,6 +138,23 @@ impl File {
         let groups = Arc::clone(&self);
         let children = move |group| groups.group(group);
         let plan = Plan::groups(self.dtype.clone(), Arc::clone(&self.row_ends), children)?;
+        let schema = self.metadata().file_metadata().schema_descr().root_schema();
+        let fields = schema.get_fields();
+        let plan = if fields.iter().any(|f| f.get_basic_info().has_id()) {
+            let identities = (0..self.dtype.as_struct_fields().nfields())
+                .map(|i| {
+                    let root = self.projection.as_ref().map_or(i, |p| p.roots[i]);
+                    let info = fields[root].get_basic_info();
+                    FileField {
+                        id: info.has_id().then(|| info.id()),
+                        column: Some(i),
+                    }
+                })
+                .collect();
+            plan.with_file_fields(identities)?
+        } else {
+            plan
+        };
         Ok(plan.with_evidence(Evidence::Zones(Arc::new(move |path| {
             if self.groups.is_empty() {
                 return None;
@@ -223,7 +241,8 @@ impl File {
 
     fn group(self: &Arc<Self>, group: usize) -> VortexResult<(Children, Vec<Evidence>)> {
         let file = Arc::clone(self);
-        let fields = Children::new(move |field| file.column(group, FieldOrdinal(field), None));
+        let fields =
+            Children::typed(move |field, target| file.column(group, FieldOrdinal(field), target));
         // A parent concat can prune, but only here is delete visibility known.
         let file = Arc::clone(self);
         let zones = Evidence::Zones(Arc::new(move |path| {

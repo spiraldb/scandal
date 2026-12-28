@@ -1,0 +1,118 @@
+//! Bind a table field to a physical file column without reading it.
+use std::sync::Arc;
+
+use scandal::plan::SchemaEvolution;
+use vortex_array::builtins::ArrayBuiltins;
+use vortex_array::dtype::DType;
+use vortex_array::scalar::Scalar;
+use vortex_error::{VortexResult, vortex_ensure, vortex_err};
+
+use super::{Children, ColumnPlan, FileField, Plan, Shape};
+
+impl Plan {
+    pub fn with_file_fields(mut self, fields: Vec<FileField>) -> VortexResult<Self> {
+        vortex_ensure!(
+            self.dtype()
+                .as_struct_fields_opt()
+                .is_some_and(|f| f.nfields() == fields.len()),
+            "file field count mismatch"
+        );
+        self.file_fields = Some(fields.into());
+        Ok(self)
+    }
+
+    pub fn file_fields(&self) -> Option<&[FileField]> {
+        self.file_fields.as_deref()
+    }
+
+    /// Bind a single fragment column by storage index, retaining its file's inputs.
+    pub fn physical_column(&self, column: usize, target: &DType) -> VortexResult<Arc<ColumnPlan>> {
+        let ordinal = match self.file_fields() {
+            Some(fields) => fields
+                .iter()
+                .position(|f| f.column == Some(column))
+                .ok_or_else(|| vortex_err!("no flat field at column {column}"))?,
+            None => column,
+        };
+        self.column_as(ordinal, target)
+    }
+
+    fn column_as(&self, ordinal: usize, target: &DType) -> VortexResult<Arc<ColumnPlan>> {
+        let mut result = if let Shape::Concat { row_ends, .. } = self.shape() {
+            let parts = (0..row_ends.len())
+                .map(|i| self.get(i)?.column_as(ordinal, target))
+                .collect::<VortexResult<_>>()?;
+            Arc::new(ColumnPlan::concat(target.clone(), parts)?)
+        } else {
+            self.field_as(ordinal, target.clone())?
+        };
+        if !self.held.is_empty() {
+            if let Some(plan) = Arc::get_mut(&mut result) {
+                plan.held.extend_from_slice(&self.held);
+            } else {
+                let mut plan = ColumnPlan::concat(target.clone(), vec![result])?;
+                plan.held.clone_from(&self.held);
+                result = Arc::new(plan);
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn field_as(&self, ordinal: usize, target: DType) -> VortexResult<Arc<ColumnPlan>> {
+        let rows = self.rows();
+        let ty = self
+            .dtype()
+            .as_struct_fields()
+            .field_by_index(ordinal)
+            .ok_or_else(|| vortex_err!("missing field {ordinal}"))?;
+        vortex_ensure!(
+            SchemaEvolution::is_safe_promotion(&ty, &target) || ty.eq_ignore_nullability(&target),
+            "cannot read {ty} as {target}"
+        );
+        // A nullability-only widening uses the same validity wrapper for
+        // every reader. Ask for typed decoding on a value conversion or
+        // when a fragment manifest requires non-null values.
+        let child = if ty != target
+            && ty.as_nullable() != target
+            && !ty.is_nested()
+            && let Shape::Struct {
+                fields: Children::Lazy(get),
+            } = self.shape()
+        {
+            let child = get(ordinal, Some(&target))?;
+            vortex_ensure!(
+                child.rows() == rows && (child.dtype() == &ty || child.dtype() == &target),
+                "wrong field {ordinal} layout"
+            );
+            child
+        } else {
+            self.field(ordinal)?
+        };
+
+        if child.dtype() == &target {
+            Ok(child)
+        } else if child.dtype().as_nullable() == target {
+            // Widening a required column introduces no nulls in
+            // this file. Its page bounds and membership still apply.
+            let evidence = child.evidence.clone();
+            let mut widened = ColumnPlan::nullable(
+                child,
+                Arc::new(ColumnPlan::constant(rows, Scalar::from(true))),
+            )?;
+            widened.evidence = evidence;
+            Ok(Arc::new(widened))
+        } else {
+            vortex_ensure!(
+                SchemaEvolution::is_safe_promotion(child.dtype(), &target),
+                "cannot read {} as {target}",
+                child.dtype()
+            );
+            Ok(Arc::new(ColumnPlan::array(
+                rows,
+                target.clone(),
+                child.array_value()?,
+                move |array| array.as_ref().clone().cast(target.clone()),
+            )))
+        }
+    }
+}

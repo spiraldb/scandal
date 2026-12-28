@@ -5,10 +5,10 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use scandal::plan::{FieldMapping, SchemaEvolution};
 use vortex_array::ExecutionCtx;
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
+use vortex_session::VortexSession;
 
 use super::{Cell, Children, ColumnPlan, Directory, Evidence, Plan, Shape, Step};
 use crate::condition::{Zone, ZoneTable};
@@ -192,6 +192,7 @@ impl Directory {
         let table =
             SchemaEvolution::new(rule.schema(&DType::Struct(target, Nullability::NonNullable))?)?;
         values.sort_by_key(|(j, _)| *j);
+        let session = ctx.session().clone();
         let bind = move |i: usize, file: &Arc<Plan>| {
             if file.dtype() == &dtype && values.is_empty() {
                 return Ok(Arc::clone(file));
@@ -200,7 +201,7 @@ impl Directory {
             for (j, v) in &values {
                 map.insert(*j, FieldMapping::Constant(v[i].clone()));
             }
-            project(file, &dtype, &Arc::new(map))
+            project(file, &dtype, &Arc::new(map), &session)
         };
         let first = bind(0, &first)?;
         let bind = Arc::new(bind);
@@ -223,20 +224,38 @@ impl Directory {
     }
 }
 
+impl Plan {
+    /// Apply authoritative table mappings lazily to all groups of this file.
+    pub fn project_file(
+        self: &Arc<Self>,
+        dtype: &DType,
+        mapping: Vec<FieldMapping>,
+        session: &VortexSession,
+    ) -> VortexResult<Arc<Self>> {
+        vortex_ensure!(
+            dtype.as_struct_fields().nfields() == mapping.len(),
+            "field mapping count mismatch"
+        );
+        project(self, dtype, &Arc::new(mapping), session)
+    }
+}
+
 fn project(
     file: &Arc<Plan>,
     dtype: &DType,
     mapping: &Arc<Vec<FieldMapping>>,
+    session: &VortexSession,
 ) -> VortexResult<Arc<Plan>> {
     let source = Arc::clone(file);
     let map = Arc::clone(mapping);
     let rows = file.rows();
     let fields = dtype.as_struct_fields().clone();
+    let nested = session.clone();
     let mut plan = match file.shape() {
         Shape::Concat { row_ends, .. } => {
             let schema = dtype.clone();
             Plan::lazy(dtype.clone(), Arc::clone(row_ends), move |i| {
-                project(&source.get(i)?, &schema, &map)
+                project(&source.get(i)?, &schema, &map, &nested)
             })?
         }
         Shape::Struct { .. } => Plan::group(
@@ -244,28 +263,8 @@ fn project(
             dtype.clone(),
             Children::new(move |i| match &map[i] {
                 FieldMapping::Physical(field) => {
-                    let child = source.field(field.0)?;
                     let target = fields.field_by_index(i).expect("mapped field");
-                    if child.dtype() == &target {
-                        Ok(child)
-                    } else if child.dtype().as_nullable() == target {
-                        // Widening a required column introduces no nulls in
-                        // this file. Its page bounds and membership still apply.
-                        let evidence = child.evidence.clone();
-                        let mut widened = ColumnPlan::nullable(
-                            child,
-                            Arc::new(ColumnPlan::constant(rows, Scalar::from(true))),
-                        )?;
-                        widened.evidence = evidence;
-                        Ok(Arc::new(widened))
-                    } else {
-                        Ok(Arc::new(ColumnPlan::array(
-                            rows,
-                            target.clone(),
-                            child.array_value()?,
-                            move |array| array.as_ref().clone().cast(target.clone()),
-                        )))
-                    }
+                    source.field_as(field.0, target)
                 }
                 FieldMapping::Constant(s) => Ok(Arc::new(ColumnPlan::constant(rows, s.clone()))),
                 _ => vortex_bail!("unsupported directory field"),
@@ -277,10 +276,14 @@ fn project(
                 rows,
                 dtype.clone(),
                 Cell::read(cell.clone(), move |file| {
-                    Ok(Step::Ready(project(&file, &target, &map)?, 0))
+                    Ok(Step::Ready(project(&file, &target, &map, &nested)?, 0))
                 }),
             )
         }
+        Shape::Deletes { child, deleted } => Plan::deletes_over_exact(
+            project(child, dtype, mapping, session)?,
+            Arc::clone(deleted),
+        )?,
         _ => vortex_bail!("expected a file or row group"),
     };
     plan.dense = file.dense;
@@ -302,6 +305,32 @@ fn project(
         })
     {
         plan.evidence.clone_from(&file.evidence);
+    } else {
+        for offer in file.evidence() {
+            if let Evidence::Zones(get) = offer {
+                let get = Arc::clone(get);
+                let mapping = Arc::clone(mapping);
+                let fields = dtype.as_struct_fields().clone();
+                let source = file.dtype().as_struct_fields().clone();
+                let session = session.clone();
+                plan.evidence.push(Evidence::Zones(Arc::new(move |path| {
+                    let [field] = path else { return None };
+                    let FieldMapping::Physical(index) = mapping.get(field.0)? else {
+                        return None;
+                    };
+                    let from = source.field_by_index(index.0)?;
+                    let target = fields.field_by_index(field.0)?;
+                    let table = get(&[*index])?;
+                    if from == target {
+                        return Some(table);
+                    }
+                    let session = session.clone();
+                    Some(Cell::zones(table, move |zones| {
+                        zones.widen(&target, &mut ExecutionCtx::new(session.clone()))
+                    }))
+                })));
+            }
+        }
     }
     Ok(Arc::new(plan))
 }

@@ -11,6 +11,8 @@
     )
 )]
 mod common;
+#[path = "snapshot/mixed.rs"]
+mod mixed;
 
 use scandal_next::gather::Gather;
 use scandal_next::plan::Directory;

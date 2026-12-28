@@ -24,6 +24,7 @@ use crate::ledger::Kind;
 
 mod deletes;
 mod directory;
+mod file;
 pub use directory::Names;
 mod index;
 mod list;
@@ -346,6 +347,7 @@ pub struct Plan<const ROWS: bool = true> {
     evidence: Vec<Evidence>,
     held: Vec<Arc<dyn AnyCell>>,
     objects: Arc<[(u32, Object)]>,
+    file_fields: Option<Box<[FileField]>>,
     origin: &'static Location<'static>,
 }
 
@@ -390,16 +392,26 @@ pub enum Shape<const ROWS: bool> {
     Packed(Cell<Arc<ColumnPlan>>),
 }
 
+/// Storage coordinates for a top-level field. A structural field may have
+/// several physical columns and no single address in a fragment manifest.
+pub struct FileField {
+    pub id: Option<i32>,
+    pub column: Option<usize>,
+}
+
+type TypedField<const R: bool> =
+    dyn Fn(usize, Option<&DType>) -> VortexResult<Arc<Plan<R>>> + Send + Sync;
+
 /// A lazy child costs nothing until visited. The engine shares one visit across a cut.
 #[derive(Clone)]
 pub enum Children<const ROWS: bool = false> {
     Resident(Arc<[Arc<Plan<ROWS>>]>),
-    Lazy(Arc<dyn Fn(usize) -> VortexResult<Arc<Plan<ROWS>>> + Send + Sync>),
+    Lazy(Arc<TypedField<ROWS>>),
 }
 
 impl<const R: bool> Children<R> {
     pub fn new(get: impl Fn(usize) -> VortexResult<Arc<Plan<R>>> + Send + Sync + 'static) -> Self {
-        Self::Lazy(Arc::new(get))
+        Self::Lazy(Arc::new(move |i, _| get(i)))
     }
     pub fn resident(children: Vec<Arc<Plan<R>>>) -> Self {
         Self::Resident(children.into())
@@ -410,8 +422,17 @@ impl<const R: bool> Children<R> {
                 .get(i)
                 .cloned()
                 .ok_or_else(|| vortex_err!("missing child {i}")),
-            Self::Lazy(get) => get(i),
+            Self::Lazy(get) => get(i, None),
         }
+    }
+}
+
+impl Children {
+    /// A reader that can decode directly into the table's target type.
+    pub fn typed(
+        get: impl Fn(usize, Option<&DType>) -> VortexResult<Arc<ColumnPlan>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::Lazy(Arc::new(get))
     }
 }
 
@@ -706,6 +727,7 @@ impl<const R: bool> Plan<R> {
             evidence: vec![],
             held: vec![],
             objects: Arc::default(),
+            file_fields: None,
             origin: Location::caller(),
         }
     }

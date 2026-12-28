@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
-const TABLE: &[u8] = br#"{
+pub const TABLE: &[u8] = br#"{
     "format-version":3,"table-uuid":"test","next-row-id":100000,
     "current-schema-id":1,"current-snapshot-id":10,
     "snapshots":[{"snapshot-id":10,"manifest-list":"list","schema-id":1,"sequence-number":3}],
@@ -186,7 +186,15 @@ impl Table {
     }
 
     pub fn snapshot(&self, session: &VortexSession, id: u64) -> VortexResult<Arc<Plan>> {
-        let mut metadata: Value = serde_json::from_slice(TABLE).unwrap();
+        self.with_metadata(session, id, serde_json::from_slice(TABLE).unwrap())
+    }
+
+    pub fn with_metadata(
+        &self,
+        session: &VortexSession,
+        id: u64,
+        mut metadata: Value,
+    ) -> VortexResult<Arc<Plan>> {
         if self.bucket {
             metadata["partition-specs"][0]["fields"][0]["source-id"] = json!(1);
             metadata["partition-specs"][0]["fields"][0]["transform"] = json!("bucket[37]");

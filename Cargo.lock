@@ -6781,13 +6781,17 @@ dependencies = [
  "scandal-iceberg",
  "scandal-next",
  "scandal-next-parquet",
+ "scandal-next-vortex",
  "serde_json",
  "vortex-array",
  "vortex-arrow",
  "vortex-buffer",
  "vortex-error",
  "vortex-expr",
+ "vortex-file",
  "vortex-functions",
+ "vortex-io",
+ "vortex-layout",
  "vortex-session",
 ]
 
