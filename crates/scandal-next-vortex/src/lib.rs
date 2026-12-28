@@ -16,4 +16,9 @@ pub const ALIGNMENT: vortex_buffer::Alignment = vortex_buffer::Alignment::new(64
 
 use scandal_next::format::{Format, register};
 
-register! { Format { alignment: ALIGNMENT, ..Format::new("vortex", &["vortex"], |tail, session, _| open_tail(tail, session)) } }
+register! {
+    Format {
+        alignment: ALIGNMENT,
+        ..Format::new("vortex", &["vortex"], |tail, session, _| open_tail(tail, session))
+    }
+}

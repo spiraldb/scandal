@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use scandal::compile::MembershipClause;
 use scandal_next::condition::{InclusiveUpper, Membership, ZoneColumns, ZoneTable};
+use scandal_next::format::{Format, register};
 use scandal_next::plan::{Cell, Children, Codec, ColumnPlan, Evidence, Plan, Span, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
@@ -292,7 +293,5 @@ fn strings(b: &[u8]) -> VortexResult<Vec<String>> {
     }
     Ok(out)
 }
-
-use scandal_next::format::{Format, register};
 
 register! { Format::new("tablet", &["tablet"], |tail, _, _| open_tail(tail)) }
