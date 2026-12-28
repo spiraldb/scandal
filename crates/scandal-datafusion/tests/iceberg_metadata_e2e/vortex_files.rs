@@ -231,7 +231,7 @@ async fn mixed_snapshot_resolves_formats_and_ids_before_decoding_survivors() -> 
         .await?
         .collect()
         .await;
-    assert!(result.is_err_and(|e| e.to_string().contains("name mapping")));
+    assert!(result.is_err_and(|e| e.to_string().contains("schema.name-mapping.default")));
     for (table, extra) in [
         ("mapped", ", _row_id, _last_updated_sequence_number"),
         ("custom", ""),
