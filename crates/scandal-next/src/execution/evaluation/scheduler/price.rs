@@ -635,7 +635,8 @@ impl File {
                 let mut left = trip.wait;
                 // Leave the same opportunity to the unopened files. A
                 // speculative projection must not crowd their tests out.
-                let peers = d.groups.len().saturating_sub(self.g).max(1) as f64;
+                let visited = d.records.files.load(Relaxed) as usize;
+                let peers = 1. + d.groups.len().saturating_sub(visited) as f64;
                 let mut payload = (left / peers - trip.work).max(0.);
                 let mut survive = live;
                 let mut next = 0;

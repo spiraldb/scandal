@@ -17,14 +17,14 @@ use scandal::plan::FieldOrdinal;
 use scandal_lance_file::schema_dtype;
 use scandal_next::fields::Path;
 use scandal_next::plan::{Cell, Children, ColumnPlan, Directory, Object, Plan, Span, Step};
-use scandal_next_lance::{Columns, open_columns};
+use scandal_next_lance::{Columns, columns_from_tail};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_expr::{Expression, col};
 use vortex_session::VortexSession;
 
-type ObjectLookup = Arc<dyn Fn(&str) -> VortexResult<(u32, u64, Object)> + Send + Sync>;
+type ObjectLookup = Arc<dyn Fn(&str) -> VortexResult<(Span, Object)> + Send + Sync>;
 
 /// A version's field IDs address both the query and the fragment mappings.
 pub struct Table {
@@ -73,6 +73,16 @@ impl Table {
         object: impl Fn(&str) -> VortexResult<(u32, u64)> + Send + Sync + 'static,
         session: &VortexSession,
     ) -> VortexResult<Self> {
+        Self::with_link(manifest, dataset, object, session, Default::default())
+    }
+
+    pub fn with_link(
+        manifest: &Manifest,
+        dataset: &str,
+        object: impl Fn(&str) -> VortexResult<(u32, u64)> + Send + Sync + 'static,
+        session: &VortexSession,
+        link: scandal_next::scan::LinkEstimate,
+    ) -> VortexResult<Self> {
         ensure_can_read_manifest(manifest).map_err(|e| vortex_err!("Lance manifest: {e}"))?;
         let fragments = Arc::clone(&manifest.fragments);
         vortex_ensure!(
@@ -104,12 +114,12 @@ impl Table {
         let session = session.clone();
         vortex_ensure!(!dataset.is_empty(), "missing Lance dataset URI");
         let root = dataset.trim_end_matches('/').to_owned();
+        let count = fragments.iter().map(|f| f.files.len()).sum();
         let object: ObjectLookup = Arc::new(move |path| {
             let (number, len) = object(path)?;
             let name = format!("{root}/{path}").into_bytes();
             Ok((
-                number,
-                len,
+                Span::first(number, len, count, link),
                 Object {
                     name,
                     revision: b"lance-table-immutable".to_vec(),
@@ -212,9 +222,9 @@ fn unopened_fragment(
             "invalid Lance data path"
         );
         let path = format!("data/{}", first.path);
-        let (number, len, source) = object(&path)?;
-        sources.push((number, source));
-        Some(open_columns(number, len, &session))
+        let (tail, source) = object(&path)?;
+        sources.push((tail.object, source));
+        Some(columns_from_tail(tail, &session))
     };
     let frag = frag.clone();
     let schema = dtype.clone();
@@ -251,10 +261,10 @@ fn fragment(
     let mut held = vec![];
     // The files found here, by the numbers their spans use: a device reads them by name.
     let mut listed = vec![];
-    let mut object = |path: String| -> VortexResult<(u32, u64)> {
-        let (number, len, source) = object(&path)?;
-        listed.push((number, source));
-        Ok((number, len))
+    let mut object = |path: String| -> VortexResult<Span> {
+        let (tail, source) = object(&path)?;
+        listed.push((tail.object, source));
+        Ok(tail)
     };
     for data in &fragment.files {
         vortex_ensure!(
@@ -265,10 +275,10 @@ fn fragment(
             data.column_indices.len() >= data.fields.len(),
             "missing Lance column indices"
         );
-        let (number, len) = object(format!("data/{}", data.path))?;
+        let tail = object(format!("data/{}", data.path))?;
         let footer = probe
             .take()
-            .unwrap_or_else(|| open_columns(number, len, session));
+            .unwrap_or_else(|| columns_from_tail(tail, session));
         for (&id, &index) in data.fields.iter().zip(data.column_indices.iter()) {
             if id >= 0 {
                 vortex_ensure!(
@@ -284,14 +294,14 @@ fn fragment(
         .as_ref()
         .map(|file| -> VortexResult<_> {
             vortex_ensure!(file.base_id.is_none(), "external deletion base unsupported");
-            let (object, len) = object(relative_deletion_file_path(fragment.id, file))?;
+            let tail = object(relative_deletion_file_path(fragment.id, file))?;
             let set = deletes::cell(
                 file,
                 rows,
                 Span {
-                    object,
+                    object: tail.object,
                     offset: 0,
-                    len: u32::try_from(len)?,
+                    len: u32::try_from(tail.offset + u64::from(tail.len))?,
                 },
             );
             delete_flags::flags(rows, set, file.num_deleted_rows.map(|n| n as u64), session)
