@@ -22,6 +22,7 @@ type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
 /// considered by each conjunct, including inconclusive answers.
 #[derive(Default)]
 pub(in crate::execution::evaluation) struct Tables {
+    pub(super) indexes: Vec<(Range<u64>, Arc<crate::plan::Index>)>,
     pub(super) bounds: Vec<Bounds>,
     pub(super) excluded: RowSet,
     through: Vec<(u64, usize)>,
@@ -34,6 +35,14 @@ impl Tables {
         self.answers.1.iter().fold(RowSet::from_range(0..rows), |rows, (_, _, reject)| {
             rows.difference(reject)
         })
+    }
+
+    pub(in crate::execution::evaluation) fn indexes(&mut self, node: &Plan, range: Range<u64>) {
+        for offer in node.evidence() {
+            if let crate::plan::Evidence::Index(index) = offer {
+                self.indexes.push((range.clone(), index.clone()));
+            }
+        }
     }
 
     pub(in crate::execution::evaluation) fn declare(
@@ -64,6 +73,18 @@ impl Program {
         mut scope: Scope,
         catalog: &mut catalog::Catalog,
     ) -> VortexResult<Vec<Group>> {
+        // A dense indexed root is one file. Preserve its coordinates
+        // when the directory would otherwise split it into row groups.
+        if self.plan.is_dense()
+            && matches!(self.plan.shape(), Shape::Concat { .. })
+            && self.plan.evidence().iter().any(|e| {
+                matches!(e, crate::plan::Evidence::Index(index)
+                    if self.query.conditions.iter().any(|c| index.matches(c)))
+            })
+        {
+            let dtype = self.plan.dtype().clone();
+            self.plan = Arc::new(Plan::concat(dtype, vec![self.plan.clone()])?);
+        }
         let mut keys = vec![None; self.order.len()];
         // A catalog over one file or directory adds no rows of its own.
         while let Shape::Concat { row_ends, .. } = self.plan.shape() {

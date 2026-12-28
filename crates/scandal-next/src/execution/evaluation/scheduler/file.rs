@@ -33,6 +33,7 @@ struct Table {
     range: Range<u64>,
     col: usize,
     kind: Kind,
+    index: Option<(ConditionId, u64)>,
     cell: Arc<dyn AnyCell>,
     args: Mutex<Args>,
     buyer: OnceLock<Purchase>,
@@ -181,7 +182,9 @@ impl Scheduler {
                 if let Shape::Unopened(cell) = root.shape()
                     && let Some(v) = seen.value(&cell.erase())?
                 {
-                    root = root.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                    let opened = root.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                    tables.indexes(&root, 0..opened.rows());
+                    root = opened;
                     if !root.objects().is_empty() {
                         drop(seen);
                         scope.list(root.objects());
@@ -192,6 +195,8 @@ impl Scheduler {
                     && let Some(v) = seen.value(&cell.erase())?
                 {
                     let inner = child.refined(v.downcast_ref::<Arc<Plan>>().unwrap().clone())?;
+                    tables.indexes(&root, 0..inner.rows());
+                    tables.indexes(child, 0..inner.rows());
                     root = Arc::new(Plan::deletes(inner, deleted.clone())?);
                 } else {
                     break;
@@ -303,9 +308,30 @@ impl Scheduler {
         if program.query.conditions.is_empty() {
             cold.clear()
         }
+        let mut indexes = Vec::new();
+        for (range, index) in std::mem::take(&mut tables.indexes) {
+            if let Some(test) = program.query.conditions.iter().find(|c| index.matches(c))
+                && let Some(&col) = test.input.columns.first()
+            {
+                vortex_ensure!(
+                    !index.snapshot.revision.is_empty()
+                        && matches!(scope.names.source(index.object), scope::Source::Named(pin, _) if *pin == index.snapshot),
+                    "index snapshot mismatch for object {}", index.object
+                );
+                indexes.push((
+                    range,
+                    col,
+                    Kind::Index,
+                    index.answer.erase(),
+                    Some((test.id(), index.cost_ns)),
+                ));
+            }
+        }
         let cold = cold
             .into_iter()
-            .map(|(range, i, kind, cell)| {
+            .map(|(r, i, k, c)| (r, i, k, c, None))
+            .chain(indexes)
+            .map(|(range, i, kind, cell, index)| {
                 let mut spans = vec![];
                 crate::decode::needs(
                     &[crate::plan::Need::Value(cell.clone())],
@@ -321,6 +347,7 @@ impl Scheduler {
                     ),
                     range,
                     col: i,
+                    index,
                     kind,
                     cell,
                     args: Mutex::new(inputs),

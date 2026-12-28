@@ -26,6 +26,8 @@ mod deletes;
 mod directory;
 pub use directory::Names;
 mod list;
+mod index;
+pub use index::{Candidates, Index};
 mod objects;
 pub use objects::Object;
 mod dict;
@@ -680,6 +682,8 @@ pub enum Evidence {
     FieldOrder(Arc<dyn Fn(FieldOrdinal) -> Option<SortKey> + Send + Sync>),
     /// Whole-column exclusion for a necessary equality or set membership.
     Membership(FieldZones),
+    /// A row proof for one bound condition.
+    Index(Arc<Index>),
     Zones(FieldZones),
 }
 
@@ -1300,7 +1304,11 @@ impl<const R: bool> Plan<R> {
             Evidence::Membership(get) if membership => {
                 get(path).map(|t| (Kind::Membership, t.erase()))
             }
-            Evidence::Membership(_) | Evidence::Sorted(_) | Evidence::FieldOrder(_) | Evidence::RowBound(_) => None,
+            Evidence::Index(_)
+            | Evidence::Membership(_)
+            | Evidence::Sorted(_)
+            | Evidence::FieldOrder(_)
+            | Evidence::RowBound(_) => None,
         })
     }
 }

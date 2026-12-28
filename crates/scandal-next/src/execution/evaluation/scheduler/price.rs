@@ -424,7 +424,8 @@ impl File {
                     let key = (id, col, kind);
                     let history = d.learning[&key].get(state.2[id.0 as usize].generation);
                     let joined = map.is_some_and(|m| self.cold[m].buyer.get().is_some());
-                    let trip = price.inputs(args, now);
+                    let mut trip = price.inputs(args, now);
+                    trip.work += map.map_or(0., |m| self.cold[m].initial_cost(history)) / workers;
                     if work.slots == 0 && trip.slots > 0 {
                         return;
                     }
@@ -507,7 +508,7 @@ impl File {
                 for (index, table) in self.cold.iter().enumerate() {
                     if table.col == col
                         && !table.installed.load(Acquire)
-                        && (table.kind != Kind::Membership || test.membership().is_some())
+                        && table.applies(test)
                         && state.0.overlaps_range(table.range.clone())
                     {
                         let count = if stream {
