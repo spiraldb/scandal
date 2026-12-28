@@ -1,8 +1,7 @@
 {
   "current-schema-id": 1,
   "current-snapshot-id": 10,
-  "format-version": 3,
-  "next-row-id": 100000,
+  "format-version": 2,
   "partition-specs": [
     {
       "fields": [
