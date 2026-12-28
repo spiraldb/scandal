@@ -605,9 +605,9 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
-    fn expand_matches_packed_rows() {
+    fn expand_matches_packed_rows() -> VortexResult<()> {
         if !(std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("bmi2")) {
-            return;
+            return Ok(());
         }
         for seed in 0..2000usize {
             let len = seed % 269;
@@ -624,8 +624,7 @@ mod tests {
             let mut validity = BitBufferMut::with_capacity(len);
             gather_selected(&valid, &rows, 0, &mut plain, &mut validity, |i| {
                 Ok(values[i])
-            })
-            .unwrap();
+            })?;
             assert_eq!(out.freeze(), validity.freeze());
             assert_eq!(codes.as_slice(), plain.as_slice());
 
@@ -636,6 +635,7 @@ mod tests {
             scatter_slice_into(&valid, &values, &mut plain);
             assert_eq!(codes.as_slice(), plain.as_slice());
         }
+        Ok(())
     }
 
     #[test]
