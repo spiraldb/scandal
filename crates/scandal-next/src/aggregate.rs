@@ -168,6 +168,16 @@ impl Plan {
         requests: &[AggRequest],
         ctx: &mut ExecutionCtx,
     ) -> Option<ArrayRef> {
+        self.scalar_state(requests, ctx)?
+            .flush_partials(group_by_field_names(0, requests.len()))
+            .ok()
+    }
+
+    pub(crate) fn scalar_state(
+        &self,
+        requests: &[AggRequest],
+        ctx: &mut ExecutionCtx,
+    ) -> Option<AccumulatorSet> {
         let rows = if self.is_dense() {
             self.rows()
         } else if requests.iter().all(AggRequest::is_row_count) {
@@ -226,9 +236,7 @@ impl Plan {
                 state.merge_partial(slot, &value).ok()?;
             }
         }
-        state
-            .flush_partials(group_by_field_names(0, requests.len()))
-            .ok()
+        Some(state)
     }
 }
 
