@@ -235,7 +235,9 @@ fn next_interrupt_and_bad_middle_page() -> VortexResult<()> {
     for source in &sources {
         interrupt(
             &conn,
-            &format!("SELECT sum(hash(id+i)) FROM {source} CROSS JOIN range(1000) t(i)"),
+            &format!(
+                "EXPLAIN ANALYZE SELECT sum(hash(id+i)) FROM {source} CROSS JOIN range(1000) t(i)"
+            ),
         );
         if source.starts_with("next_") {
             assert_eq!(IO.open_files.load(Ordering::Relaxed), handles);
@@ -545,6 +547,80 @@ fn merge_partial_filters_distinct_and_empty_groups() -> VortexResult<()> {
             let scalar = !query.contains("GROUP BY") && plan.contains("Aggregations:");
             assert!(scalar || plan.contains("scandal_merge_avg"), "{plan}");
             assert!(!plan.contains("struct_extract"), "{plan}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn explain_scan_work() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    let conn = db.connect()?;
+    scandal_duckdb::initialize(&db)?;
+    conn.query("SET threads=1")?;
+    for i in 0..2 {
+        let start = i * 32768;
+        let file = File::create(dir.path().join(format!("{i}.parquet")))?;
+        let batch = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int64Array::from_iter_values(start..start + 32768)) as ArrayRef,
+        )])
+        .unwrap();
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_max_row_group_row_count(Some(16384))
+            .set_data_page_row_count_limit(8192)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    for suffix in ["", " LIMIT 3"] {
+        let query = format!(
+            "SELECT x FROM next_parquet('{}/*.parquet') WHERE x < 100{suffix}",
+            dir.path().display()
+        );
+        let result = rows(&conn, &format!("EXPLAIN ANALYZE {query}"))?;
+        let Varchar(plan) = &result[0][1] else {
+            panic!()
+        };
+        // Each uncompressed i64 page has a 23-byte header. The second
+        // file also needs discovery and its 64 KiB footer window.
+        let plan = plan.as_str();
+        let expected = if suffix.is_empty() {
+            [
+                ("files_opened", 2),
+                ("files_excluded", 1),
+                ("zones_stats", 3),
+                ("rows_considered", 65536),
+                ("rows_delivered", 100),
+                ("reads", 3),
+                ("bytes_read", 65559 + 65536),
+            ]
+        } else {
+            [
+                ("files_opened", 1),
+                ("files_excluded", 0),
+                ("zones_stats", 1),
+                ("rows_considered", 32768),
+                ("rows_delivered", 3),
+                ("reads", 1),
+                ("bytes_read", 65559),
+            ]
+        };
+        for (key, value) in expected.into_iter().chain([
+            ("files", 2),
+            ("zones_index", 1),
+            ("pages_decoded", 1),
+            ("values_tested", 8192),
+            ("bytes_decoded", 8192 * 8),
+            ("store_hits", 0),
+        ]) {
+            assert!(plan.contains(&format!("{key}: {value} ")), "{plan}");
+        }
+        for key in ["read_ns", "decode_ns"] {
+            assert!(plan.contains(key), "{plan}");
         }
     }
     Ok(())

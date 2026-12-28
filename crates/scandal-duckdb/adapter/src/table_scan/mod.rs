@@ -84,7 +84,7 @@ enum BoundSource {
 pub(crate) struct TableBindState {
     pub bind: BindState,
     source: Arc<BoundSource>,
-    file_count: u64,
+    pub(crate) file_count: u64,
     cleanup: Option<fn()>,
 }
 
@@ -234,6 +234,13 @@ impl TableGlobalState {
     /// Maximum concurrent DuckDB threads for this table scan.
     pub(crate) fn max_threads(&self) -> u64 {
         self.max_threads
+    }
+
+    pub(crate) fn stats(&self) -> Option<scandal_next::scan::Stats> {
+        match &self.engine {
+            Engine::Next(host) => Some(host.reading.scan.stats()),
+            _ => None,
+        }
     }
 
     /// Approximate progress percentage (`0.0..=100.0`).
