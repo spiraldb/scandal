@@ -441,6 +441,9 @@ pub trait ErasedCodec: Any + Send + Sync {
         None
     }
     fn output_type(&self) -> DType;
+    fn block_end(&self, _part: u32, _row: u64) -> Option<u64> {
+        None
+    }
     fn cuts(&self, _part: u32, _opened: Option<&Opened>) -> Cuts {
         Cuts::Whole
     }
@@ -478,6 +481,11 @@ pub trait Codec: Send + Sync + 'static {
     /// declared metadata is available. The default needs the whole page.
     fn cuts(&self, _part: u32, _opened: Option<&Self::Opened>) -> Cuts {
         Cuts::Whole
+    }
+    /// Exclusive end of an independently skippable block, in leaf rows.
+    /// None uses the leaf's ordinary cut granularity.
+    fn block_end(&self, _part: u32, _row: u64) -> Option<u64> {
+        None
     }
     fn open(&self, part: u32, inputs: Bound<'_, Self::Inputs>) -> VortexResult<Opening<Self>>;
     fn decode(&self, run: Run<'_, Self::Opened>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
@@ -527,6 +535,9 @@ impl<'a, T: 'static> Run<'a, T> {
 }
 
 impl<C: Codec> ErasedCodec for C {
+    fn block_end(&self, part: u32, row: u64) -> Option<u64> {
+        Codec::block_end(self, part, row)
+    }
     fn output_type(&self) -> DType {
         self.dtype()
     }

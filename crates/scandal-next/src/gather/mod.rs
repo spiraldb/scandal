@@ -558,7 +558,7 @@ impl Gather {
             return;
         };
         let q = self.order.lock();
-        let Some(last) = q.iter().rev().take_while(|b| !b.admitted.load(Acquire))
+        let Some(last) = q.iter().rev()
             .find(|b| b.touches(key)) else { return };
         self.cached.fetch_add(value.bytes(), Relaxed);
         let old = self.recent.lock().insert(key, ((value, credit), Arc::downgrade(last)));
@@ -576,7 +576,7 @@ impl Gather {
             if last.as_ptr() != Arc::as_ptr(gone) {
                 return false;
             }
-            if let Some(batch) = q.iter().rev().find(|b| b.left.load(Acquire) != 0 && b.touches(key)) {
+            if let Some(batch) = q.iter().rev().find(|b| b.touches(key)) {
                 *last = Arc::downgrade(batch);
                 return false;
             }

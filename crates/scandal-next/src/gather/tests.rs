@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan::{Cell, Children, ColumnPlan, Directory, Object, Step};
+use crate::plan::{Bound, Cell, Children, Codec, ColumnPlan, Directory, Object, Opening, Run, Step};
 use crate::seam::Load;
 use crate::values::Store;
 use scandal_next_core::Estimate;
@@ -1491,4 +1491,43 @@ fn repeated_projection_decodes_one_field() {
     g.announce(0, Arc::from([0, 2])).unwrap();
     first_wave(&g);
     assert_eq!(g.stats().pages_decoded, 1);
+}
+
+struct RejectMiddle(AtomicUsize);
+
+impl Codec for RejectMiddle {
+    type Inputs = Span;
+    type Opened = ();
+
+    fn dtype(&self) -> DType {
+        DType::Primitive(PType::I64, NonNullable)
+    }
+
+    fn open(&self, _: u32, _: Bound<'_, Span>) -> VortexResult<Opening<Self>> {
+        Ok(Step::Ready((), 0))
+    }
+
+    fn decode(&self, run: Run<'_, ()>, _: &mut ExecutionCtx) -> VortexResult<vortex_array::ArrayRef> {
+        self.0.fetch_add(1, Relaxed);
+        let piece = run.iter().next().unwrap();
+        vortex_ensure!(!piece.mask.value(1), "bad middle lane");
+        Ok(PrimitiveArray::from_iter([0i64, 2]).into_array())
+    }
+}
+
+#[test]
+fn a_speculative_lane_cannot_fail_the_head() {
+    let codec = Arc::new(RejectMiddle(AtomicUsize::default()));
+    let leaf = codec.leaf(0, Span { object: 0, offset: 0, len: 3 });
+    let g = one_column(
+        Arc::new(ColumnPlan::leaf(3, leaf)),
+        Config::new(scandal::session::new_scan_session()),
+    );
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    g.announce(1, Arc::from([1; 16])).unwrap();
+    first_wave(&g);
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&batch, &g), [0, 2]);
+    assert_eq!(codec.0.load(Relaxed), 2);
+    g.cancel(1);
 }
