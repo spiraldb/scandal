@@ -44,26 +44,16 @@ pub(crate) async fn expand(
         {
             files.push((Location::parse(state, pattern)?, None));
         } else {
-            // ListingTableUrl::contains removes Hive components before glob matching.
-            // An explicit glob here names physical directories, including key=value.
-            let glob = url.get_glob();
-            let base = ListingTableUrl::try_new(url.get_url().clone(), None)?;
-            let mut config = state.config().clone();
-            config
-                .options_mut()
-                .execution
-                .listing_table_ignore_subdirectory = false;
-            let listing = datafusion::execution::SessionStateBuilder::new()
-                .with_config(config)
-                .with_runtime_env(Arc::clone(state.runtime_env()))
-                .build();
-            let mut list = base.list_all_files(&listing, store.as_ref(), "").await?;
+            // Validate the current listing, including physical Hive directories.
+            // A cached listing from another bind may omit newly added files.
+            let glob = url.get_glob().as_ref();
+            let mut list = store.list(Some(url.prefix()));
             let mut entries = Vec::new();
             while let Some(meta) = list.try_next().await? {
                 let relative = meta
                     .location
                     .as_ref()
-                    .strip_prefix(base.prefix().as_ref())
+                    .strip_prefix(url.prefix().as_ref())
                     .unwrap_or_default()
                     .trim_start_matches('/');
                 if glob.is_some_and(|glob| !glob.matches(relative))
