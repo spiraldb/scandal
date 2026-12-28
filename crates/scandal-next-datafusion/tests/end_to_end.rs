@@ -925,3 +925,19 @@ async fn sources_partition_shadows_exact_name() {
     ctx.register_table("ours", Arc::new(ours)).unwrap();
     assert_eq!(text(&ctx, "select * from ours").await, text(&ctx, "select * from native").await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iceberg_address() {
+    let ctx = SessionContext::new();
+    scandal_next_datafusion::register_table_functions(&ctx);
+    let base = concat!(env!("CARGO_MANIFEST_DIR"),"/../scandal-next-iceberg/tests/data/address");
+    for (query, answer) in [
+        ("select x,z,part from next_iceberg('@')", "select 14::bigint x,13 z,7 part"),
+        ("select old from next_iceberg('@/metadata/v2.metadata.json',9) order by old", "select * from (values (12),(14)) t(old)"),
+        ("select sum(old) as n from next_iceberg('@','prior')", "select 26::bigint n"),
+        ("select sum(old) as n from next_iceberg('@','timestamp',150)", "select 26::bigint n"),
+        ("select count(*) as n from next_iceberg('@') where part=8", "select 0::bigint n"),
+    ] {
+        assert_eq!(text(&ctx,&query.replace('@',base)).await, text(&ctx,answer).await, "{query}");
+    }
+}

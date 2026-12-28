@@ -6703,6 +6703,7 @@ dependencies = [
  "scandal-datafusion",
  "scandal-next",
  "scandal-next-duckdb",
+ "scandal-next-iceberg",
  "scandal-next-parquet",
  "scandal-next-vortex",
  "scandal-tokio",

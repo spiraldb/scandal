@@ -125,6 +125,7 @@ impl TableFunctionImpl for Function {
 
 /// Install path-first SQL functions in this session.
 pub fn register_table_functions(ctx: &SessionContext) {
+    ctx.register_udtf("next_iceberg", Arc::new(crate::iceberg::Iceberg));
     for (name, kind) in [("next_parquet", Format::Parquet), ("next_vortex", Format::Vortex),
                          ("next_duckdb", Format::DuckDb)] {
         ctx.register_udtf(name, Arc::new(Function(name, kind)));
