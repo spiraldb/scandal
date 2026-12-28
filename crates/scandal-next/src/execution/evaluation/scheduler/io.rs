@@ -39,7 +39,7 @@ impl Scheduler {
         // Joining an existing maker can make its read urgent. Recheck
         // once after the whole turn. New wants already do this in add.
         if args.is_empty() {
-            if self.io.count.load(Acquire) > 0 {
+            if self.io.blocked.load(Acquire) || self.io.count.load(Acquire) > 0 {
                 self.promoted()
             }
             return;

@@ -83,15 +83,14 @@ type Piece<W> = Weak<Slot<VortexResult<Bytes>, W>>;
 type Instance<W> = (Address, Piece<W>);
 
 impl<W> Queue<W> {
-    fn push(&mut self, at: u64, key: Address, piece: Piece<W>) {
-        let entry = self.pending.entry(key.clone()).or_insert_with(|| {
-            self.order.insert((at, key.clone()));
-            (at, vec![])
-        });
-        if at < entry.0 {
-            self.order.remove(&(entry.0, key.clone()));
-            self.order.insert((at, key));
-            entry.0 = at;
+    fn push(&mut self, at: u64, key: Address, piece: Piece<W>, owed: bool) {
+        let entry = self.pending.entry(key.clone()).or_insert((at, vec![]));
+        if owed {
+            if at < entry.0 {
+                self.order.remove(&(entry.0, key.clone()));
+                entry.0 = at;
+            }
+            self.order.insert((entry.0, key));
         }
         entry.1.push(piece);
     }
@@ -103,6 +102,15 @@ impl<W> Queue<W> {
 }
 
 impl<W> Reads<W> {
+    // A purchased projection can have many physical ranges left. They
+    // offer pulls, but only demanded work supplies a turn on landing.
+    fn publish(&self, queue: &Queue<W>) {
+        self.count.store(queue.order.len(), Release);
+        let ready = queue.pending.len() > queue.order.len() || queue.ahead.any();
+        self.ready.store(ready, Release);
+        self.deferred.store(queue.ahead.required(), Release);
+    }
+
     pub(crate) fn available(&self) -> usize {
         // Even when a request was refused credit, the last landing
         // must let the next real dependency reach the borrower.
@@ -186,8 +194,7 @@ impl<W> Reads<W> {
         }
         let mut bytes = 0;
         queue.ahead.retain(&mut keep);
-        self.deferred.store(queue.ahead.required(), Release);
-        self.ready.store(queue.ahead.any(), Release);
+        let before = queue.pending.len();
         let queue = &mut *queue;
         queue.pending.retain(|key, (at, pieces)| {
             pieces.retain(|piece| piece.upgrade().is_some_and(|s| keep(&s, false)));
@@ -198,11 +205,11 @@ impl<W> Reads<W> {
             !pieces.is_empty()
         });
         self.traffic.withdrawn.fetch_add(
-            (self.count.load(Acquire) - queue.pending.len()) as u64,
+            (before - queue.pending.len()) as u64,
             Relaxed,
         );
         self.bytes.store(bytes, Release);
-        self.count.store(queue.pending.len(), Release);
+        self.publish(queue);
     }
 }
 
@@ -421,18 +428,14 @@ pub(crate) trait Driver: Sized {
             let (at, p) = self.visit(&piece);
             if first && p < 1. {
                 queue.ahead.defer(at, p, (key, piece));
-                io.deferred.store(true, Release);
             } else {
                 added += u64::from(key.span.len);
-                queue.push(at, key, piece);
+                queue.push(at, key, piece, true);
             }
         }
         io.blocked.store(false, Release);
-        if queue.ahead.any() {
-            io.ready.store(true, Release);
-        }
         io.bytes.fetch_add(added, AcqRel);
-        io.count.store(queue.pending.len(), Release);
+        io.publish(&queue);
     }
 
     fn subscribe(&self, args: Args<Self::User>) {
@@ -489,8 +492,6 @@ pub(crate) trait Driver: Sized {
                 return None;
             }
             let (at, real, pieces) = queue.ahead.buy(link, now, flying, self.unopened())?;
-            io.deferred.store(queue.ahead.required(), Release);
-            io.ready.store(queue.ahead.any(), Release);
             for (key, piece) in pieces {
                 if !real {
                     let Some(slot) = piece.upgrade() else { continue };
@@ -507,7 +508,7 @@ pub(crate) trait Driver: Sized {
                     queue.subscriptions.push(piece.clone());
                 }
                 io.bytes.fetch_add(u64::from(key.span.len), AcqRel);
-                queue.push(at, key, piece);
+                queue.push(at, key, piece, real);
             }
         }
         while queue
@@ -521,9 +522,9 @@ pub(crate) trait Driver: Sized {
                 .bytes
                 .fetch_sub(slots.len() as u64 * u64::from(addr.span.len), AcqRel);
         }
-        self.reads().count.store(queue.pending.len(), Release);
+        io.publish(&queue);
         let first = queue.pending.first_key_value()?.0;
-        let mut seed = &queue.order.first()?.1;
+        let mut seed = queue.order.first().map_or(first, |(_, key)| key);
         let urgent = self.borrower();
         let room = self.reads().memory.available();
         let mut required = false;
@@ -550,7 +551,7 @@ pub(crate) trait Driver: Sized {
             self.reads()
                 .bytes
                 .fetch_sub(slots.len() as u64 * u64::from(key.span.len), AcqRel);
-            self.reads().count.store(queue.pending.len(), Release);
+            io.publish(&queue);
             drop(live);
             drop(urgent);
             drop(queue);
@@ -666,7 +667,7 @@ pub(crate) trait Driver: Sized {
         drop(live);
         // Under way before it is no longer wanted.
         let len = run.end - run.start;
-        self.reads().count.store(queue.pending.len(), Release);
+        io.publish(&queue);
         self.reads().bytes.fetch_sub(bytes, AcqRel);
         if pieces.is_empty() {
             drop(queue);
