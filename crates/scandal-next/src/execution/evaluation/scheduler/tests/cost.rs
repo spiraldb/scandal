@@ -188,7 +188,7 @@ fn a_skipped_advisory_trial_releases_its_buyer() {
 }
 
 fn directory() -> Arc<ScanState> {
-    let f = table(vec![ints(0..4, &[1,2,3,4], 0)]);
+    let f = table(vec![ints(0..4, &[1, 2, 3, 4], 0)]);
     let query = Query {
         filter: None,
         emit: crate::fields::Path::project(f.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
@@ -198,53 +198,72 @@ fn directory() -> Arc<ScanState> {
     };
     let plan = Plan::concat(f.dtype().clone(), vec![f.clone(), f]).unwrap();
     let session = scandal::session::new_scan_session();
-    Program::new(Arc::new(plan), query, session.clone()).unwrap()
-        .drive(Config::new(session),false).unwrap()
+    Program::new(Arc::new(plan), query, session.clone())
+        .unwrap()
+        .drive(Config::new(session), false)
+        .unwrap()
 }
 
 #[test]
 fn review_limit_only_counts_undelivered_prefix() {
-    let scan=directory();
-    let mut worker=scan.driver().unwrap();
-    while !matches!(scan.step(&mut worker,&||0).unwrap(),Progress::Idle) {}
-    let root=scan.root.load();
-    let d=root.as_deref().unwrap().as_ref().unwrap();
-    assert_eq!(d.needed.load(Acquire),0);
-    assert_eq!(d.spans(4),1);
+    let scan = directory();
+    let mut worker = scan.driver().unwrap();
+    while !matches!(scan.step(&mut worker, &|| 0).unwrap(), Progress::Idle) {}
+    let root = scan.root.load();
+    let d = root.as_deref().unwrap().as_ref().unwrap();
+    assert_eq!(d.needed.load(Acquire), 0);
+    assert_eq!(d.spans(4), 1);
 }
 
 #[test]
 fn review_footers_do_not_shorten_the_forecast() {
-    let scan=directory();
-    let root=scan.root.load();
-    let d=root.as_deref().unwrap().as_ref().unwrap();
-    assert_eq!(d.spans(4),8);
+    let scan = directory();
+    let root = scan.root.load();
+    let d = root.as_deref().unwrap().as_ref().unwrap();
+    assert_eq!(d.spans(4), 8);
     d.records.file();
     d.records.file();
-    assert_eq!(d.spans(4),8);
+    assert_eq!(d.spans(4), 8);
 }
 
 #[test]
 fn review_advice_can_spare_a_required_test() {
-    let plan=table(vec![ints(0..100,&[100],0)]);
-    let bind=|x|lt(col("a"),lit(x)).bind(plan.dtype()).unwrap();
-    let query=Query {
-        filter:Some(bind(50i64)),
-        wanted:Wanted::Candidates(vec![Advice::new(bind(10)).unwrap()]),
-        emit:crate::fields::Path::project(plan.dtype(),vec![FieldOrdinal(0).into()]).unwrap(),
-        rows:None, ordered:false,
+    let plan = table(vec![ints(0..100, &[100], 0)]);
+    let bind = |x| lt(col("a"), lit(x)).bind(plan.dtype()).unwrap();
+    let query = Query {
+        filter: Some(bind(50i64)),
+        wanted: Wanted::Candidates(vec![Advice::new(bind(10)).unwrap()]),
+        emit: crate::fields::Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        rows: None,
+        ordered: false,
     };
-    let session=scandal::session::new_scan_session();
-    let scan=Program::new(plan,query,session.clone()).unwrap().drive(Config::new(session),false).unwrap();
-    let mut driver=scan.driver().unwrap();
-    while !matches!(scan.step(&mut driver,&||0).unwrap(),Progress::Idle) {}
-    let root=scan.root.load();
-    let d=root.as_deref().unwrap().as_ref().unwrap();
-    let book=&d.program.rates;
-    for (i,cut,ns) in [(0,50,10000000),(1,90,100000)] {
-        book[&Work(Goal::Test(ConditionId(i)))].sample(0,100,cut,100,100,ns);
+    let session = scandal::session::new_scan_session();
+    let scan = Program::new(plan, query, session.clone())
+        .unwrap()
+        .drive(Config::new(session), false)
+        .unwrap();
+    let mut driver = scan.driver().unwrap();
+    while !matches!(scan.step(&mut driver, &|| 0).unwrap(), Progress::Idle) {}
+    let root = scan.root.load();
+    let d = root.as_deref().unwrap().as_ref().unwrap();
+    let book = &d.program.rates;
+    for (i, cut, ns) in [(0, 50, 10000000), (1, 90, 100000)] {
+        book[&Work(Goal::Test(ConditionId(i)))].sample(0, 100, cut, 100, 100, ns);
     }
-    book[&Work(Goal::Host)].returned(100.,100);
-    let mut state=(RowSet::from_range(0..100),vec![ConditionId(0), ConditionId(1)],vec![Seen::default();2],None);
-    assert_eq!(d.active[0].load_full().unwrap().pick(d,0,&mut state,None).unwrap().0,1);
+    book[&Work(Goal::Host)].returned(100., 100);
+    let mut state = (
+        RowSet::from_range(0..100),
+        vec![ConditionId(0), ConditionId(1)],
+        vec![Seen::default(); 2],
+        None,
+    );
+    assert_eq!(
+        d.active[0]
+            .load_full()
+            .unwrap()
+            .pick(d, 0, &mut state, None)
+            .unwrap()
+            .0,
+        1
+    );
 }

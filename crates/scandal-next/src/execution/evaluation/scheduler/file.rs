@@ -431,7 +431,8 @@ impl Scheduler {
             top.requesting.fetch_add(file.strips.len() - 1, Relaxed);
             top.left.fetch_add(file.strips.len() - 1, Relaxed);
         }
-        self.open_spans.fetch_add(file.strips.len() - 1, Relaxed);
+        self.open_spans.fetch_add(file.strips.len(), Relaxed);
+        self.layouts.fetch_add(1, Release);
         self.active[g].store(Some(file));
         self.begin_file(g, expose);
         Ok(())

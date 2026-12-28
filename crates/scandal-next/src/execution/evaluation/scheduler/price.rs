@@ -1,5 +1,5 @@
 //! Price the installed inputs and order the next strip decision.
-use super::finish::{Saving, Test};
+use super::finish::{Order, Test, gain, insert, rank, rest};
 use super::*;
 use scandal_next_core::link::Estimate;
 use smallvec::SmallVec;
@@ -11,6 +11,7 @@ type Piece = (Address, Input<VortexResult<Bytes>, Op>);
 #[derive(Clone, Copy, Default)]
 struct Trip {
     wait: f64,
+    delay: f64,
     work: f64,
     slots: usize,
 }
@@ -28,9 +29,10 @@ impl Trip {
         live * paid.min(self.wait) > (1. - live) * self.work
     }
 
-    fn add(&mut self, other: Self, uses: f64) {
-        self.work += other.work * uses;
+    fn add(&mut self, other: Self) {
+        self.work += other.work;
         self.wait = self.wait.max(other.wait);
+        self.delay = self.delay.max(other.delay);
         self.slots += other.slots;
     }
 }
@@ -63,7 +65,7 @@ impl Price {
     // A fresh transfer pays one shared startup. A subscriber pays only
     // the time left on its maker. Keep the exposed wait for companions.
     fn latency(&self, trip: Trip) -> f64 {
-        (if trip.slots == 0 { trip.wait } else { self.link.latency_ns as f64 }) / self.spans
+        trip.delay / self.spans
     }
 
     fn cost(&self, trip: Trip) -> f64 {
@@ -75,14 +77,14 @@ impl Price {
     }
 
     fn transfer(&self, bytes: f64, slots: usize) -> Trip {
+        if slots == 0 {
+            return Trip::default();
+        }
         Trip {
             slots,
+            delay: self.link.latency_ns as f64,
             work: self.link.cost_ns(bytes, 0., 0, self.piece * slots as f64),
-            wait: if slots == 0 {
-                0.
-            } else {
-                self.wait(self.queued, 0)
-            },
+            wait: self.wait(self.queued, 0),
         }
     }
 
@@ -100,6 +102,7 @@ impl Price {
             .map_or(0, |t| now.saturating_sub(t));
         Trip {
             wait: self.wait(self.queued, age),
+            delay: self.link.latency_ns.saturating_sub(age) as f64,
             ..Default::default()
         }
     }
@@ -107,7 +110,7 @@ impl Price {
     fn inputs<W>(&self, args: &[scope::Arg<W>], now: u64) -> Trip {
         let mut trip = Trip::default();
         for p in args {
-            trip.add(self.input(p, now), 1.);
+            trip.add(self.input(p, now));
         }
         trip
     }
@@ -122,14 +125,20 @@ impl Price {
         let now = (scope.clock)();
         let data = self.inputs(data, now);
         let h = rate.get(0);
-        let target = Saving { fixed: self.cost(data), rows: 0. };
-        let (mut best, mut winner) = (None, None);
+        let tests = [Test {
+            cpu: self.cost(data),
+            ..Test::default()
+        }];
+        let (mut best, mut winner) = (0., None);
         for (index, spans) in maps {
             let args = scope.keyed(spans).0;
-            if args.is_empty() { continue }
+            if args.is_empty() {
+                continue;
+            }
             let cost = self.cost(self.inputs(&args, now)) + h.recipe() / self.workers;
-            if let Some((gain, _)) = target.net(best, cost, h.rates(), Some((h, h.opportunities))) {
-                best = Some(gain);
+            let saving = gain(&tests, &[0], &[], &[], 0, (h, h.opportunities, false), cost);
+            if saving > best {
+                best = saving;
                 winner = Some((index, args));
             }
         }
@@ -202,8 +211,7 @@ impl Price {
         step.work += cpu / self.workers;
         let mut fine = self.transfer(0., runs as usize);
         fine.work += wire.max(0.) * covered as f64 / n as f64;
-        let target = Saving { fixed: self.cost(coarse) - self.cost(fine), rows: 0. };
-        target.net(None, self.cost(step), (1., 1.), None).is_some()
+        self.cost(step) + self.cost(fine) < self.cost(coarse)
     }
 }
 
@@ -212,11 +220,8 @@ struct Offer {
     map: Option<usize>,
     args: Args,
     key: (ConditionId, usize, Kind),
-    history: History,
-    joined: bool,
-    target: Saving,
+    rate: (History, u64, bool),
     cost: f64,
-    age: u64,
     count: f64,
     trip: Trip,
 }
@@ -242,8 +247,12 @@ impl File {
         // Attribute shared inputs over their remaining uses in this file.
         // A prefix or an explicit selection promises no subsequent visit.
         let stream = !d.prefix && self.selected.is_none();
-        let visits = if stream { 1. + self.unvisited.load(Relaxed) as f64 } else { 1. };
-        let first = state.1.iter().map(|c| c.0).min().unwrap();
+        let visits = if stream {
+            1. + self.unvisited.load(Relaxed) as f64
+        } else {
+            1.
+        };
+        let first = state.1[0].0;
         let required = state.1.iter().any(|&id| {
             let t = tests.get(id);
             !t.is_advice() && !t.must_follow().contains(&first)
@@ -254,8 +263,10 @@ impl File {
         let mut streams = SmallVec::<[Trip; 8]>::new();
         let host = book[&Work(Goal::Host)].get(0).filter().0;
         let mut optional = SmallVec::<[(usize, History); 4]>::new();
+        let mut owed = Order::new();
+        let mut rates = SmallVec::<[History; 8]>::new();
         let charge = |columns: &[usize], step: &mut Test| {
-            let mut work = Trip { work: step.cpu * visits, ..Trip::default() };
+            let mut work = Trip::default();
             for &col in columns {
                 let column = &self.cols[col];
                 let first = page_at(column, bounds.start);
@@ -276,19 +287,17 @@ impl File {
                         if step.inputs.iter().any(|v| v.0 == key) {
                             continue;
                         }
-                        let entry =
-                            s >= input.direct && matches!(column.1.shape(), Shape::Dict { .. });
-                        let trip = price.input(arg, now);
-                        if trip.slots != 0 || trip.wait > 0. {
-                            work.add(trip, if entry { 1. } else { visits });
-                            if trip.slots > 0 {
-                                step.inputs.push((key, if entry { trip.work / visits } else { trip.work }));
-                            }
+                        let mut trip = price.input(arg, now);
+                        if s >= input.direct && matches!(column.1.shape(), Shape::Dict { .. }) {
+                            trip.work /= visits;
+                        }
+                        if trip.slots != 0 || trip.delay > 0. {
+                            work.add(trip);
+                            step.inputs.push((key, trip.work));
                         }
                     }
                 }
                 if decode > 0. {
-                    work.work += decode * visits;
                     step.inputs.push((column.2.as_ptr() as usize, decode));
                 }
             }
@@ -302,9 +311,8 @@ impl File {
             // Until both sides have a price, keep trying the test.
             // A measured zero cut cannot save even an unknown host cost.
             let priced = rate.trials > 0 && (host.is_some() || rate.observed().0 == 0.);
-            let omitted = test.is_advice() && !self.ranked && priced;
-            let (cut, reject) = if omitted {
-                optional.push((k, rate));
+            let advice = test.is_advice() && !self.ranked;
+            let (cut, reject) = if advice && priced {
                 rate.observed()
             } else {
                 rate.rejection()
@@ -314,36 +322,46 @@ impl File {
                 cut,
                 reject,
                 guarded: test.must_follow().contains(&first),
-                omitted,
                 ..Default::default()
             };
             let work = charge(&test.input.columns, &mut step);
-            step.omitted |= test.is_advice() && required && work.slots > 0;
+            if advice && priced {
+                optional.push((k, rate));
+            } else if !(test.is_advice() && required && work.slots > 0) {
+                owed.push(k);
+            }
+            rates.push(rate);
             streams.push(work);
             steps.push(step);
         }
+        let mut delivery = Test {
+            cpu: (cpu(Goal::Groups) + host.unwrap_or_default() / workers) * state.0.len() as f64,
+            ..Test::default()
+        };
+        let columns = (0..self.known.len()).collect::<SmallVec<[usize; 8]>>();
+        charge(&columns, &mut delivery);
+        steps.push(delivery);
+        let mut order = rank(&steps, owed);
         let mut probes = SmallVec::<[(usize, History); 4]>::new();
-        if !optional.is_empty() {
-            let mut delivery = Test {
-                cpu: (cpu(Goal::Groups) + host.unwrap_or_default() / workers) * state.0.len() as f64,
-                ..Default::default()
-            };
-            let columns = (0..self.known.len()).collect::<SmallVec<[usize; 8]>>();
-            charge(&columns, &mut delivery);
-            for (k, h) in optional {
+        for (k, h) in optional {
+            let base = rest(&steps, &order, &[], None);
+            if insert(&steps, &mut order, k) >= base {
+                order.retain(|&mut i| i != k);
                 let t = &mut steps[k];
-                let shared = t.common(&delivery);
-                let target = Saving { fixed: delivery.cost() - delivery.cpu - shared, rows: delivery.cpu };
-                if let Some((_, trial)) = target.net(None, t.cost() - shared, (t.reject, t.cut), Some((h, h.opportunities))) {
-                    t.omitted = false;
-                    if trial {
+                let cost = rest(std::slice::from_ref(t), &[0], &[], None);
+                if let Some(p) = h.probe(h.opportunities, base - cost, cost) {
+                    t.cut = p;
+                    t.reject = p;
+                    if insert(&steps, &mut order, k) < base {
                         probes.push((k, h));
+                    } else {
+                        order.retain(|&mut i| i != k);
                     }
                 }
             }
         }
-        let mut head = Test::first(&steps).unwrap_or(steps.len());
-        let (mut best, mut winner) = (None, None);
+        let mut head = order[0];
+        let (mut best, mut winner) = (0., None);
         let mut offers = Vec::new();
         let mut pages = SmallVec::<[(usize, usize, usize, Trip); 4]>::new();
         for (k, &work) in streams.iter().enumerate() {
@@ -357,7 +375,7 @@ impl File {
                 let j = page_at(column, bounds.start);
                 let slot = self.inputs[col][j].lock();
                 let Some(input) = slot.as_ref() else { continue };
-                let page = if input.finer.is_none() && !steps[k].omitted {
+                let page = if input.finer.is_none() && order.contains(&k) {
                     price.inputs(&input.args, now)
                 } else {
                     Trip::default()
@@ -374,48 +392,39 @@ impl File {
                     let joined = map.is_some_and(|m| self.cold[m].buyer.lock().strong_count() != 0);
                     let mut trip = price.inputs(args, now);
                     trip.work += map.map_or(0., |m| self.cold[m].initial_cost(history)) / workers;
-                    if work.slots == 0 && trip.slots > 0 {
-                        return;
-                    }
-                    let exact = &steps[k];
-                    // Only entries also used by the exact test are prepaid on a miss.
-                    let paid = if map.is_none() {
-                        let mut codes = page;
-                        codes.exclude(trip);
-                        let live = if history.trials == 0 { 0.5 } else { 1. - history.rates().1 };
-                        let together = trip.slots + codes.slots <= d.reads && codes.rides(live, trip.wait);
-                        (if together { price.cost(trip) } else { trip.work }) / count
-                    } else { 0. };
-                    let shared = steps.iter().enumerate()
-                        .filter(|(j, t)| *j != k && !t.omitted)
-                        .map(|(_, t)| exact.common(t)).fold(0., f64::max);
-                    let target = Saving {
-                        fixed: (exact.cost() - shared - paid).max(0.),
-                        rows: shared,
-                    };
+                    let prepaid: Order = args.iter().map(|p| Arc::as_ptr(&p.1) as usize).collect();
                     let cost = if joined {
-                        // Joining an existing maker adds only the wait beyond our next input.
-                        (price.latency(trip) - steps.get(head).map_or(0., |t| t.wait)).max(0.)
+                        (price.latency(trip) - steps[head].wait).max(0.)
                     } else {
-                        (price.cost(trip) + history.recipe() / workers) / count - paid
+                        (price.cost(trip) + history.recipe() / workers) / count
                     };
-                    let age = book[&Work(Goal::Test(id))].get(history.version).opportunities;
-                    let rates = if (joined || cost == 0.) && history.trials == 0 { (0.5, 0.5) } else { history.rates() };
-                    if let Some((gain, _)) = target.net(best, cost, rates, (!joined).then_some((history, age)))
-                    {
-                        best = Some(gain);
+                    let rate = (history, rates[k].opportunities, joined);
+                    let saving = gain(&steps, &order, &[], &prepaid, k, rate, cost);
+                    if saving > best {
+                        best = saving;
                         winner = Some(offers.len());
                     }
                     offers.push(Offer {
-                        k, map, args: args.to_vec(), key, history, joined,
-                        cost, target, age, count, trip,
+                        k,
+                        map,
+                        args: args.to_vec(),
+                        key,
+                        rate,
+                        cost,
+                        count,
+                        trip,
                     });
                 };
                 if program.dictionary_column(id) == Some(col)
                     && let Some(entries) = input.entries(d)
                 {
                     let shared = matches!(column.1.shape(), Shape::Dict { .. });
-                    offer(None, Kind::Dictionary, entries, if shared { visits } else { 1. });
+                    offer(
+                        None,
+                        Kind::Dictionary,
+                        entries,
+                        if shared { visits } else { 1. },
+                    );
                 }
                 for (index, table) in self.cold.iter().enumerate() {
                     if table.col == col
@@ -423,11 +432,7 @@ impl File {
                         && table.applies(test)
                         && state.0.overlaps_range(table.range.clone())
                     {
-                        let count = if stream {
-                            table.left.load(Relaxed).max(1)
-                        } else {
-                            1
-                        };
+                        let count = table.left.load(Relaxed).max(1);
                         let args = table.args.lock();
                         if !table.installed.load(Acquire) {
                             offer(Some(index), table.kind, &args, visits.min(count as f64));
@@ -439,7 +444,7 @@ impl File {
         let mut fields = fields;
         let mut ticket = winner.and_then(|w| {
             let a = &offers[w];
-            let reserve = || book[&ProofRate(a.key)].reserve(a.history, a.key.0.0 as usize);
+            let reserve = || book[&ProofRate(a.key)].reserve(a.rate.0, a.key.0.0 as usize);
             let Some(m) = a.map else { return reserve() };
             let mut owner = self.cold[m].buyer.lock();
             owner.upgrade().or_else(|| {
@@ -453,9 +458,11 @@ impl File {
         if chosen.is_none() {
             while let Some(&(_, h)) = probes.iter().find(|(k, _)| *k == head) {
                 ticket = book[&Work(Goal::Test(state.1[head]))].reserve(h, head);
-                if ticket.is_some() { break }
-                steps[head].omitted = true;
-                head = Test::first(&steps).unwrap_or(steps.len());
+                if ticket.is_some() {
+                    break;
+                }
+                order.retain(|&mut i| i != head);
+                head = order[0];
             }
             if head == state.1.len() {
                 for &id in &state.1 {
@@ -465,13 +472,10 @@ impl File {
                 return Some((head, ticket));
             }
         }
-        let trip = chosen.map_or_else(
-            || streams.get(head).copied().unwrap_or_default(),
-            |a| a.trip,
-        );
+        let trip = chosen.map_or_else(|| streams[head], |a| a.trip);
         if let Some(out) = &mut fields
             && trip.wait > 0.
-            && chosen.is_none_or(|a| !a.joined)
+            && chosen.is_none_or(|a| !a.rate.2)
         {
             let mut room = io::spare(
                 d.reads,
@@ -479,11 +483,7 @@ impl File {
                 d.io.count.load(Acquire),
                 out.wants.len() + out.companions.len() + trip.slots,
             );
-            let live = 1. - match chosen {
-                Some(a) if a.history.trials == 0 => 0.5,
-                Some(a) => a.history.rates().1,
-                None => steps[head].reject,
-            };
+            let live = 1. - chosen.map_or(steps[head].reject, |a| a.rate.0.proof(true).1);
             if room > 0 && live > 0. {
                 let from = self.position(i);
                 // A passive map cannot stop the committed test. On a miss
@@ -492,19 +492,22 @@ impl File {
                 for a in &offers {
                     if a.trip.slots == 0
                         || a.trip.slots > room
-                        || a.joined
+                        || a.rate.2
                         || a.map.is_none()
-                        || steps[a.k].omitted
                         || committed(a.k)
                     {
                         continue;
                     }
-                    let cost = (a.cost - price.latency(a.trip) / a.count).max(0.) / live;
-                    let mut target = a.target;
-                    if chosen.is_none() {
-                        target.rows = (target.rows - steps[a.k].common(&steps[head])).max(0.);
-                    }
-                    if target.net(None, cost, a.history.rates(), Some((a.history, a.age))).is_some() {
+                    let cost = (a.cost - trip.wait.min(a.trip.wait) / price.spans / a.count)
+                        .max(0.)
+                        / live;
+                    let paid = steps[head].inputs.iter().map(|x| x.0).collect::<Order>();
+                    let (tail, keys) = if chosen.is_none() {
+                        (&order[1..], paid.as_slice())
+                    } else {
+                        (order.as_slice(), &[][..])
+                    };
+                    if gain(&steps, tail, keys, &[], a.k, a.rate, cost) > 0. {
                         out.companions.push((from, a.args.clone()));
                         room -= a.trip.slots;
                     }
@@ -512,21 +515,10 @@ impl File {
                 // Projection follows the last test. When independent reads
                 // already share a trip, price those pages on the same flight.
                 if chosen.is_none()
-                    && (d.io.link.flying() > 0
-                        || book[&Work(Goal::Test(state.1[head]))]
-                            .get(tests.get(state.1[head]).generation())
-                            .trials
-                            > 0)
+                    && (d.io.link.flying() > 0 || rates[head].trials > 0)
                     && !d.speculative
                     && room > 0
-                    && state.1.iter().all(|&id| {
-                        let test = tests.get(id);
-                        book[&Work(Goal::Test(id))]
-                            .get(test.generation())
-                            .filter()
-                            .2
-                            != Some(1.)
-                    })
+                    && rates.iter().all(|r| r.filter().2 != Some(1.))
                 {
                     for (col, column) in self.known.iter().enumerate() {
                         if state
@@ -549,11 +541,7 @@ impl File {
                 }
                 // All companions share the same exposed wait.
                 let mut left = trip.wait;
-                // Leave the same opportunity to the unopened files. A
-                // speculative projection must not crowd their tests out.
-                // Before a landing even a ready plan still owes its
-                // first test. Once reads overlap, count opens already
-                // paid for even if planning visits files out of order.
+                // Reserve a payload share for peers still opening.
                 let peers = if d.io.landed.load(Relaxed) == 0 {
                     d.groups.len() - self.g
                 } else {
@@ -572,7 +560,7 @@ impl File {
                         continue;
                     }
                     while next < k {
-                        if !committed(next) && !steps[next].omitted {
+                        if !committed(next) && order.contains(&next) {
                             survive *= 1. - steps[next].reject;
                         }
                         next += 1;
@@ -585,9 +573,7 @@ impl File {
                         && (k != streams.len() || page.work <= payload)
                         && page.rides(survive, left)
                         && let Some(input) = self.inputs[col][j].lock().as_ref()
-                        // A finer address could save every byte but still
-                        // needs a trip. Charge the entire coarse read as
-                        // possible waste, even on a hit.
+                        // A coarse companion risks its full size even on a hit.
                         && (input.finer.is_none() || page.work < survive * left)
                     {
                         let args = if dict.is_some() {
@@ -655,29 +641,6 @@ mod tests {
         assert_eq!(price.cost(price.transfer(10e6, 1)), 10_300_000.);
         let map = price.cost(price.transfer(16_000., 1));
         assert_eq!(map, 316_000.);
-        let target = Saving { fixed: 1_300_000., rows: 0. };
-        assert_eq!(target.net(None, map, (0.5, 0.5), None), Some((334_000., false)));
-    }
-
-    #[test]
-    fn even_an_expensive_probe_can_return() {
-        let h = Ledger::default();
-        let target = Saving { fixed: 10., rows: 0. };
-        h.reserve(h.get(0), 0).unwrap().finish(0., 0., 0, Some(0));
-        let quote = |n| target.net(None, 9., (0., 0.), Some((h.get(0), n)));
-        assert!(quote(1).is_none());
-        assert!(quote(1000).is_some());
-    }
-
-    #[test]
-    fn a_free_miss_cannot_lock_the_map_out() {
-        let h = Ledger::default();
-        let target = Saving { fixed: 10., rows: 0. };
-        for _ in 0..3 {
-            let snapshot = h.get(0);
-            assert!(target.net(None, 0., snapshot.rates(), Some((snapshot, 0))).is_some());
-            h.reserve(snapshot, 0).unwrap().finish(0., 0., 0, Some(0));
-        }
     }
 
     #[test]
@@ -710,6 +673,7 @@ mod tests {
     #[test]
     fn a_companion_pays_for_one_page_on_one_flight() {
         let page = Trip {
+            delay: 30e6,
             work: 5e5,
             wait: 30e6,
             slots: 1,
@@ -717,28 +681,36 @@ mod tests {
         assert!(page.rides(0.5, 30e6));
         assert!(page.rides(0.5, 1e6));
     }
-
-    #[test]
-    fn a_passive_map_cannot_save_the_winner() {
-        let tail = Saving { fixed: 900., rows: 0. };
-        assert!(tail.net(None, 50. / 0.1, (0.5, 0.5), None).is_none());
-    }
 }
 #[cfg(test)]
 mod review {
     use super::*;
     #[test]
     fn review_started_wait() {
-        let price=Price{link:Estimate::OBJECT_STORE,queued:100_000_000,spans:10.,piece:0.,workers:1.};
-        let mut trip=price.transfer(1.,1);
-        let fresh=price.latency(trip);
-        trip.slots=0;
-        assert_eq!(price.latency(trip),fresh);
+        let price = Price {
+            link: Estimate::OBJECT_STORE,
+            queued: 100_000_000,
+            spans: 10.,
+            piece: 0.,
+            workers: 1.,
+        };
+        let mut trip = price.transfer(1., 1);
+        let fresh = price.latency(trip);
+        trip.slots = 0;
+        assert_eq!(price.latency(trip), fresh);
     }
     #[test]
     fn review_unrelated_wait() {
-        let flight=Test{wait:30., ..Default::default()};
-        let other=Test{inputs:SmallVec::from_slice(&[(42,1.)]),wait:30.,..Default::default()};
-        assert_eq!(flight.common(&other),0.);
+        let flight = Test {
+            wait: 30.,
+            inputs: SmallVec::from_slice(&[(1, 0.)]),
+            ..Default::default()
+        };
+        let other = Test {
+            inputs: SmallVec::from_slice(&[(42, 1.)]),
+            wait: 30.,
+            ..Default::default()
+        };
+        assert_eq!(rest(&[flight, other], &[0, 1], &[], None), 61.);
     }
 }

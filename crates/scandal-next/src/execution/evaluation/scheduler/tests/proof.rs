@@ -134,7 +134,7 @@ fn another_file_learns_from_the_single_cold_probe() {
 }
 
 #[test]
-fn shared_entries_do_not_pay_for_a_map_of_tiny_code_pages() {
+fn price_the_map_before_assuming_a_ride_for_shared_entries() {
     let dtype = DType::Primitive(PType::U32, NonNullable);
     let parts = (0..12u32)
         .map(|i| {
@@ -161,13 +161,24 @@ fn shared_entries_do_not_pay_for_a_map_of_tiny_code_pages() {
         },
         |_| Ok(PrimitiveArray::from_iter(0..12i64).into_array()),
     ));
-    let dict = ColumnPlan::dict(codes, values).unwrap();
-    let plan = table(vec![zoned(dict, 500_000, 500, 0..12)]);
-    let first = first_wave(remote(plan, small_keys(), 16));
-    assert!(
-        first.contains(&0) && first.contains(&1000) && !first.contains(&500_000),
-        "{first:?}"
-    );
+    // The map can spare both entries and codes. The entries alone
+    // can still leave a second wait. A seat for codes is not promised.
+    for (bytes, winner) in [
+        (500, Some(500_000)),
+        (100_500, Some(1000)),
+        (u32::MAX, None),
+    ] {
+        let dict = ColumnPlan::dict(codes.clone(), values.clone()).unwrap();
+        let plan = table(vec![zoned(dict, 500_000, bytes, 0..12)]);
+        let first = first_wave(remote(plan, small_keys(), 16));
+        assert!(first.contains(&0) && first.contains(&1000), "{first:?}");
+        if let Some(winner) = winner {
+            // Another strip can request a map while entries are on the way.
+            assert_eq!(first[0], winner, "{first:?}");
+        } else {
+            assert!(!first.contains(&500_000), "{first:?}");
+        }
+    }
 }
 
 #[test]
@@ -956,9 +967,23 @@ fn a_cut_returns_the_map_reservation() {
 
 #[test]
 fn review_dear_proof_waits_for_the_cheap_head() {
-    let b=ColumnPlan::array(1,DType::Primitive(PType::I64,NonNullable),
-        Span{object:0,offset:100_000_000,len:200_000_000}, |_| unreachable!());
-    let plan=table(vec![ints([0],&[1],0),zoned(b,1_000_000,60_000_000,0..1)]);
-    let filter=vortex_expr::and(small_keys(),vortex_expr::lt(vortex_expr::col("b"),vortex_expr::lit(1i64)));
-    assert_eq!(first_wave(remote(plan, filter, 1)),[0]);
+    let b = ColumnPlan::array(
+        1,
+        DType::Primitive(PType::I64, NonNullable),
+        Span {
+            object: 0,
+            offset: 100_000_000,
+            len: 200_000_000,
+        },
+        |_| unreachable!(),
+    );
+    let plan = table(vec![
+        ints([0], &[1], 0),
+        zoned(b, 1_000_000, 60_000_000, 0..1),
+    ]);
+    let filter = vortex_expr::and(
+        small_keys(),
+        vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
+    );
+    assert_eq!(first_wave(remote(plan, filter, 1)), [0]);
 }
