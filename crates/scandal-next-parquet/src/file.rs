@@ -385,8 +385,9 @@ fn column_chunk(
             .map(|index| stats::pages(&chunk, FieldOrdinal(field), index))
             .transpose()?
             .flatten();
-        if let Some(zones) = page_zones {
-            plan = plan.with_evidence(Evidence::zones(zones));
+        if let (Some(zones), Some(index)) = (page_zones, index) {
+            // Both the zones and the finer layout use these offsets.
+            plan = plan.holding(&index).with_evidence(Evidence::zones(zones));
         }
     }
     Ok(plan)
