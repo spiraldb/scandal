@@ -987,3 +987,58 @@ fn review_dear_proof_waits_for_the_cheap_head() {
     );
     assert_eq!(first_wave(remote(plan, filter, 1)), [0]);
 }
+
+#[test]
+fn rejected_catalog_groups_need_no_worker_turns() {
+    let visit = |n: u64, key: i64| {
+        let dtype = DType::Primitive(PType::I64, NonNullable);
+        let root = DType::Struct(
+            StructFields::new(["a"].into(), vec![dtype.clone()]),
+            NonNullable,
+        );
+        let ends: Arc<[u64]> = (1..=n).collect();
+        let zones: Vec<_> = (0..n as i64)
+            .map(|i| Zone {
+                min: Some(i.into()),
+                upper: Some(InclusiveUpper(i.into())),
+                ..Default::default()
+            })
+            .collect();
+        let table = ZoneTable::from_zones(
+            dtype,
+            ends.clone(),
+            &zones,
+            &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+        )
+        .unwrap();
+        let plan = Plan::groups(root, ends, move |g| {
+            assert_eq!(g as i64, key);
+            Ok((Children::resident(vec![ints([key], &[1], 1)]), vec![]))
+        })
+        .unwrap()
+        .with_evidence(Evidence::Zones(Arc::new(move |_| {
+            Some(Cell::ready(table.clone()))
+        })));
+        let filter = vortex_expr::eq(vortex_expr::col("a"), vortex_expr::lit(key));
+        let scan = remote(Arc::new(plan), filter, 1);
+        let mut worker = scan.worker();
+        let mut positions = vec![];
+        let mut turns = 0;
+        loop {
+            match worker.step(|| 0).unwrap() {
+                Progress::Continue => turns += 1,
+                Progress::Idle => {
+                    let job = scan.next_read(0).unwrap();
+                    let len = job.span().len as usize;
+                    job.complete(0, Ok(vec![0; len].into()));
+                }
+                Progress::Output(batch) => positions.extend(batch.positions()),
+                Progress::Done => break,
+            }
+        }
+        (turns, positions)
+    };
+    let (turns, _) = visit(2, 0);
+    assert_eq!(visit(64, 41), (turns, vec![41]));
+    assert_eq!(visit(64, 64), visit(2, 2));
+}

@@ -8,6 +8,7 @@ use crate::fields::Path as FieldPath;
 #[derive(Default)]
 pub(super) struct Catalog {
     facts: CatalogFacts,
+    versions: Vec<u64>,
     runs: Vec<(Search, RowSet)>,
 }
 
@@ -48,6 +49,42 @@ impl Catalog {
         }
         let known = Runs::zones(path.clone(), 0, table, &mut ctx)?;
         self.facts.meet(rows, &known);
+        Ok(())
+    }
+
+    /// Judge resident zones together, before publishing the visits. A prefix
+    /// can stop short, so leave its proofs on demand. Set searches also need
+    /// the local key window, which is installed when opening the group.
+    pub(super) fn prune(
+        &mut self,
+        program: &Program,
+        groups: &mut Vec<plan::Group>,
+    ) -> VortexResult<()> {
+        if self.facts.is_empty() || program.limit != u64::MAX {
+            return Ok(());
+        }
+        let rows = 0..program.plan.rows();
+        let mut ctx = program.ctx.clone();
+        for (i, c) in program.query.conditions.iter().enumerate() {
+            if groups.is_empty() {
+                break;
+            }
+            self.versions.push(c.generation());
+            if program.query.deletes && i == 0 || c.search().is_some() {
+                continue;
+            }
+            let proof = c.judge(&self.facts, rows.clone(), false, &mut ctx)?;
+            if !proof.reject.is_empty() {
+                let live = RowSet::from_range(rows.clone()).difference(&proof.reject);
+                let before = groups.len();
+                groups.retain(|g| live.overlaps_range(g.1.clone()));
+                if program.plan.is_dense() {
+                    program
+                        .cause(c, Kind::TreeZones)
+                        .add((before - groups.len()) as u64);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -96,6 +133,8 @@ impl Catalog {
                     }
                     continue;
                 }
+            } else if self.versions.get(i) == Some(&generation) {
+                continue;
             }
             if c.judge(&self.facts, rows.clone(), false, &mut ctx)?
                 .reject

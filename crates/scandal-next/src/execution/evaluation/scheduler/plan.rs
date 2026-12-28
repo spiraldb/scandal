@@ -210,11 +210,6 @@ impl Program {
             order::sort(&mut runs);
             groups = runs.into_iter().map(|(_, g)| g).collect();
         }
-        let mut start = 0;
-        for (_, rows, at, _) in &mut groups {
-            *at = start;
-            start += rows.end - rows.start;
-        }
         Ok(groups)
     }
 
