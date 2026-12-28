@@ -822,6 +822,12 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
     // Drop `derived` from fragment 0 so fragment 0 has constant NULL `derived`,
     // while fragments 1 and 2 have `derived = key_id * 3` (non-null).
     let mut partial_null = with_deletes.clone();
+    let mut sentinel = with_deletes.clone();
+    let derived_file = Arc::make_mut(&mut sentinel.fragments)[0]
+        .files
+        .last_mut()
+        .unwrap();
+    Arc::make_mut(&mut derived_file.column_indices)[0] = -1;
     Arc::make_mut(&mut partial_null.fragments)[0].files.pop();
     let (table, paths) = listing(&root, &partial_null, &session)?;
     let files = read_files(&paths)?;
@@ -840,6 +846,10 @@ async fn count_extent_and_absent_physical_rows() -> Result<()> {
         None,
     );
     let scanned_derived = scan(&root, &partial_null, &[derived], None)?;
+    assert_eq!(
+        scan(&root, &sentinel, &[derived], None)?.columns,
+        scanned_derived.columns
+    );
     let expected_non_null = scanned_derived.columns[0]
         .iter()
         .filter(|v| v.is_some())

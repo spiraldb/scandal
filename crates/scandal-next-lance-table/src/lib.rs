@@ -282,7 +282,7 @@ fn fragment(
             .take()
             .unwrap_or_else(|| columns_from_tail(tail, session));
         for (&id, &index) in data.fields.iter().zip(data.column_indices.iter()) {
-            if id >= 0 {
+            if id >= 0 && index != -1 {
                 vortex_ensure!(
                     owners.insert(id, (footer.clone(), index)).is_none(),
                     "duplicate Lance field {id}"
