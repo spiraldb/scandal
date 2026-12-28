@@ -23,8 +23,9 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/planner/binder.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
@@ -333,35 +334,52 @@ void TableScanFunction(ClientContext &, TableFunctionInput &input, DataChunk &ou
     }
 }
 
-// Keep simple integer equalities visible for DuckDB's distinct-count
-// estimate. It sends them back as table filters for Scandal to execute.
-bool IsIntegerEquality(const Expression &expr) {
+// Keep contradictions visible to DuckDB so it can eliminate the whole
+// subtree. For other equalities the scan needs the predicate at bind time
+// to estimate the surviving domain of *other* keys used in joins.
+bool OutsideDomain(const LogicalGet &get, const TableScanBindData &bind, const Expression &expr) {
     if (expr.GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
         return false;
     }
-    const auto &comparison = expr.Cast<BoundFunctionExpression>();
-    const auto &left = BoundComparisonExpression::Left(comparison);
-    const auto &right = BoundComparisonExpression::Right(comparison);
-    const auto a = left.GetExpressionClass();
-    const auto b = right.GetExpressionClass();
-    return left.GetReturnType().IsIntegral() && left.GetReturnType() == right.GetReturnType() &&
-           ((a == ExpressionClass::BOUND_COLUMN_REF && b == ExpressionClass::BOUND_CONSTANT) ||
-            (b == ExpressionClass::BOUND_COLUMN_REF && a == ExpressionClass::BOUND_CONSTANT));
+    const auto &cmp = expr.Cast<BoundFunctionExpression>();
+    auto left = &BoundComparisonExpression::Left(cmp);
+    auto right = &BoundComparisonExpression::Right(cmp);
+    if (left->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        std::swap(left, right);
+    }
+    if (left->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        right->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+        !left->GetReturnType().IsIntegral() || left->GetReturnType() != right->GetReturnType()) {
+        return false;
+    }
+    const auto &column = left->Cast<BoundColumnRefExpression>().Binding();
+    const auto &ids = get.GetColumnIds();
+    if (column.table_index != get.table_index || column.column_index >= ids.size() ||
+        ids[column.column_index].HasChildren()) {
+        return false;
+    }
+    const auto index = ids[column.column_index].GetPrimaryIndex();
+    if (index >= bind.source->types.size() || bind.source->types[index] != left->GetReturnType()) {
+        return false;
+    }
+    const auto facts = duckdb_table_scan_statistics(bind.ffi_table->DataPtr(), index);
+    const auto &v = right->Cast<BoundConstantExpression>().GetValue();
+    return facts.has_bounds && !v.IsNull() &&
+           (v < Value::Numeric(v.type(), facts.minimum) || v > Value::Numeric(v.type(), facts.maximum));
 }
 
 void TableScanPushdownComplexFilter(ClientContext &,
                                     LogicalGet &get,
                                     FunctionData *bind_data,
                                     vector<unique_ptr<Expression>> &filters) {
-    // Avoid applying the selectivity fallback twice for mixed predicates.
-    if (!get.table_filters.HasFilters() &&
-        std::all_of(filters.begin(), filters.end(), [](const auto &f) { return IsIntegerEquality(*f); })) {
-        return;
-    }
     const auto &bind = bind_data->Cast<TableScanBindData>();
     void *const ffi_bind = GetFfiBind(bind_data);
     duckdb_vx_error error = nullptr;
     for (auto iter = filters.begin(); iter != filters.end();) {
+        if (OutsideDomain(get, bind, **iter)) {
+            ++iter;
+            continue;
+        }
         // Leave single-column IS [NOT] NULL in DuckDB's filters when
         // TableScanStatistics proves `no_nulls` (single-file `null_count == 0`
         // or multi-file non-nullable schema). DuckDB knows exact selectivity

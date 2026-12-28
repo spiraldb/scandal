@@ -1006,7 +1006,7 @@ fn table_scans_over_http_match_native() -> VortexResult<()> {
 }
 
 #[test]
-fn integer_equality_reaches_duckdb_and_filters_projected_away_keys() -> VortexResult<()> {
+fn integer_equality_estimates_and_filters_projected_away_keys() -> VortexResult<()> {
     let dir = tempdir()?;
     let db = Database::open_in_memory()?;
     let conn = db.connect()?;
