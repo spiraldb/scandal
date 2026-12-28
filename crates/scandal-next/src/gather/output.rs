@@ -50,8 +50,8 @@ impl Delivery {
 }
 
 impl Batch {
-    pub(super) fn touches(&self, (_, start, end): Key) -> bool {
-        self.positions.iter().any(|r| (start..end).contains(r))
+    pub(super) fn touches(&self, rows: std::ops::Range<u64>) -> bool {
+        self.positions.iter().any(|r| rows.contains(r))
     }
 
     pub fn new(id: u64, positions: Arc<[u64]>, g: &Gather) -> Self {
@@ -82,14 +82,14 @@ impl Batch {
         }
     }
 
-    pub(super) fn put(&self, col: usize, value: &ArrayRef, hits: &[Hit]) {
+    pub(super) fn put(&self, col: usize, value: &ArrayRef, hits: &[Hit], offset: impl Fn(u64) -> u64) {
         let mut dest = self.columns[col].lock();
         let part = dest.parts.len() as u32;
         if dest.lanes.is_empty() {
             dest.lanes.resize(self.positions.len(), (0, 0));
         }
         for hit in hits {
-            dest.lanes[hit.ordinal as usize] = (part, hit.lane);
+            dest.lanes[hit.ordinal as usize] = (part, offset(hit.lane));
         }
         dest.parts.push(value.clone());
     }

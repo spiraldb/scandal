@@ -4,10 +4,10 @@ use super::*;
 use crate::decode::prepare::compact;
 use crate::decode::{Arrived, Shared, scope::Args};
 use crate::plan::{ColumnPlan, Cuts};
-use scandal::kernel::RowSet;
 use std::cell::Cell;
 use std::sync::atomic::AtomicUsize;
 use vortex_array::ArrayRef;
+use vortex_array::arrays::varbinview::BinaryView;
 use vortex_array::dtype::FieldMask;
 
 #[derive(Clone, Copy)]
@@ -266,12 +266,15 @@ impl Work {
         }
         let Some(start) = Self::start(users, hits) else { return Ok(false) };
         let key = (g.columns[col], start, start + rows);
-        let value = {
+        let (value, lanes) = {
             let recent = g.recent.lock();
-            let Some(((Held::Column(a), _), _)) = recent.get(&key) else { return Ok(false) };
-            a.clone()
+            let Some(((Held::Column(a, lanes), _), _)) = recent.get(&key) else { return Ok(false) };
+            (a.clone(), lanes.clone())
         };
-        Self::distribute(users, hits, g, col, &value)?;
+        if lanes.len() != rows && hits.iter().any(|h| !lanes.contains(h.lane)) {
+            return Ok(false);
+        }
+        Self::distribute(users, hits, g, col, &value, &lanes, rows)?;
         Ok(true)
     }
 
@@ -476,8 +479,7 @@ impl Work {
             g.expansion.fetch_max(a.nbytes(), Relaxed);
             compact(a, ctx)
         };
-        if validity.is_none() && self.share_whole(g, &plan, &selected) {
-            let all = RowSet::from_range(0..plan.rows());
+        if validity.is_none() && let Some(all) = self.cover(g, &plan, &selected) {
             // A failure on a speculative lane says nothing about the
             // subscribers. Retry just their lanes, including compaction.
             match at.chunk(&plan, 0, &all, &wanted, &mut ctx)
@@ -500,61 +502,75 @@ impl Work {
     }
 
     fn shared(&self, g: &Gather) -> bool {
-        !g.ended.load(Acquire) && self.hits.first().map(|h| h.batch) != self.hits.last().map(|h| h.batch)
+        !g.ended.load(Acquire)
+            && self.hits.first().map(|h| h.batch) != self.hits.last().map(|h| h.batch)
     }
 
-    // A whole take must visit no more decode blocks than the union
-    // of the announced takes. Repeated positions cannot fill a hole.
-    fn share_whole(&self, g: &Gather, plan: &ColumnPlan, selected: &RowSet) -> bool {
-        let Shape::Leaf(leaf) = plan.shape() else { return false };
+    // Union in units the codec can skip. Neither distant endpoints
+    // nor repeated visits justify decoding the blocks in a hole.
+    fn cover(&self, g: &Gather, plan: &ColumnPlan, selected: &RowSet) -> Option<RowSet> {
+        let Shape::Leaf(leaf) = plan.shape() else {
+            return None;
+        };
         let future = g.future.load();
         let rows = plan.rows();
         if selected.len() == rows || future.is_empty() && !self.shared(g) {
-            return false;
+            return None;
         }
-        let Some(start) = Self::start(&self.users, &self.hits) else { return false };
-        let estimate = plan.dtype().element_size().map_or_else(
-            || g.expansion.load(Relaxed).max(self.args.iter().map(|(a, _)| u64::from(a.span.len)).sum()),
-            |width| rows.saturating_mul(width as u64),
-        );
-        if estimate > g.io.memory.available() as u64 {
-            return false;
-        }
+        let start = Self::start(&self.users, &self.hits)?;
         let touches = |from, to| {
             future.iter().filter_map(Weak::upgrade).any(|b| {
-                !b.cancelled.load(Acquire) && b.touches((0, start + from, start + to))
+                !b.cancelled.load(Acquire) && b.touches(start + from..start + to)
             })
         };
         if !self.shared(g) && !touches(0, rows) {
-            return false;
+            return None;
         }
-        let mut from = 0;
-        while from < rows {
-            let Some(end) = leaf.codec().block_end(leaf.part, from) else {
-                if leaf.cuts(None) == Cuts::Whole {
-                    return true;
+        let cover = if leaf.codec().block_end(leaf.part, 0).is_some() {
+            let mut ranges = vec![];
+            let mut from = 0;
+            while from < rows {
+                let end = leaf.codec().block_end(leaf.part, from)?;
+                if end <= from || end > rows {
+                    return None;
                 }
-                let mut lanes = Vec::new();
-                for batch in future.iter().filter_map(Weak::upgrade) {
-                    if !batch.cancelled.load(Acquire) {
-                        lanes.extend(batch.positions.iter().filter(|r| (start..start + rows).contains(r)).map(|r| r - start));
-                    }
+                if selected.overlaps_range(from..end) || touches(from, end) {
+                    ranges.push(from..end);
                 }
-                return lanes.len() as u64 + selected.len() >= rows
-                    && RowSet::from_indices(lanes).is_ok_and(|s| selected.union(&s).len() == rows);
-            };
-            if end <= from || end > rows || !selected.overlaps_range(from..end) && !touches(from, end) {
-                return false;
+                from = end;
             }
-            from = end;
-        }
-        true
+            RowSet::from_ranges(ranges)
+        } else if leaf.cuts(None) == Cuts::Whole {
+            RowSet::from_range(0..rows)
+        } else {
+            let mut lanes = Vec::new();
+            for b in future.iter().filter_map(Weak::upgrade) {
+                if !b.cancelled.load(Acquire) {
+                    lanes.extend(b.positions.iter().filter(|r| (start..start + rows).contains(r)).map(|r| r - start));
+                }
+            }
+            let union = selected.union(&RowSet::from_indices(lanes).ok()?);
+            if union.len() != rows {
+                return None;
+            }
+            union
+        };
+        let estimate = if let Some(width) = plan.dtype().element_size() {
+            cover.len().saturating_mul(width as u64)
+        } else {
+            // Before observing expansion, allow for the payload and its views.
+            let bytes = self.args.iter().map(|(a, _)| u64::from(a.span.len)).sum::<u64>();
+            let views = cover.len().saturating_mul(size_of::<BinaryView>() as u64);
+            g.expansion.load(Relaxed).max(bytes.saturating_add(views))
+        };
+        (cover.len() > selected.len() && estimate <= g.io.memory.available() as u64).then_some(cover)
     }
 
     fn scatter(&mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {
         let Target::Field(column, plan, _) = &self.target else {
             unreachable!()
         };
+        vortex_ensure!(array.len() as u64 == selected.len(), "wrong gather result length");
         g.pages.fetch_add(1, Relaxed);
         g.make_room(g.headroom());
         if let Some(start) = Self::start(&self.users, &self.hits) {
@@ -562,19 +578,22 @@ impl Work {
             let future = g.future.load();
             let touches = |b: &Weak<Batch>| {
                 b.upgrade()
-                    .is_some_and(|b| b.positions.iter().any(|r| range.contains(r)))
+                    .is_some_and(|b| !b.cancelled.load(Acquire) && b.touches(range.clone()))
             };
             if self.shared(g) || future.iter().any(touches) {
-                let key = Some((g.columns[*column], start, range.end));
+                let key = (g.columns[*column], start, range.end);
                 g.covered.fetch_add(plan.rows(), Relaxed);
-                if selected.len() == plan.rows() && array.len() as u64 == plan.rows() {
-                    g.retain(Held::Column(array.clone()), key);
+                let decoded = Held::Column(array.clone(), selected.clone());
+                if self.shared(g) || future.iter().filter_map(Weak::upgrade)
+                    .any(|b| !b.cancelled.load(Acquire) && decoded.wanted(&b, key))
+                {
+                    g.retain(decoded, Some(key));
                 } else if g.ended.load(Acquire) && self.args.len() == 1 {
                     let (addr, slot) = &self.args[0];
                     if addr.source == g.scope.bind(addr.span).source
                         && let Some(Ok(bytes)) = slot.get()
                     {
-                        g.retain(Held::Input(bytes.0.clone()), key);
+                        g.retain(Held::Input(bytes.0.clone()), Some(key));
                     }
                 }
             }
@@ -582,24 +601,22 @@ impl Work {
         self.args.clear();
         self.cells.clear();
         g.packed.fetch_add(array.nbytes(), Relaxed);
-        let value = array;
-        vortex_ensure!(
-            value.len() as u64 == selected.len(),
-            "wrong gather result length"
-        );
-        // Keep the subscribers in announcement order. The selection
-        // already gives the packed offset of every duplicate lane.
-        let ranks = selected.ranks();
-        for hit in &mut self.hits {
-            hit.lane = ranks.before(hit.lane);
-        }
-        Self::distribute(&self.users, &self.hits, g, *column, &value)
+        Self::distribute(&self.users, &self.hits, g, *column, &array, selected, plan.rows())
     }
 
-    fn distribute(users: &[Weak<Batch>], hits: &[Hit], g: &Gather, column: usize, value: &ArrayRef) -> VortexResult<()> {
+    fn distribute(
+        users: &[Weak<Batch>],
+        hits: &[Hit],
+        g: &Gather,
+        column: usize,
+        value: &ArrayRef,
+        lanes: &RowSet,
+        rows: u64,
+    ) -> VortexResult<()> {
+        let ranks = (lanes.len() != rows).then(|| lanes.ranks());
         for hits in hits.chunk_by(|a, b| a.batch == b.batch) {
             if let Some(batch) = users[hits[0].batch as usize].upgrade() {
-                batch.put(column, value, hits);
+                batch.put(column, value, hits, |lane| ranks.as_ref().map_or(lane, |r| r.before(lane)));
                 if batch.left.fetch_sub(hits.len(), AcqRel) == hits.len() {
                     if users.len() == 1 {
                         batch.publish(g)?;
