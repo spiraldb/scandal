@@ -421,6 +421,20 @@ impl Scheduler {
         if start >= self.until.load(Acquire) || head && lead == 0 {
             return true;
         }
+        // Until the first filter result, a deep queue separates every
+        // test read from its neighbours. Give each worker a stretch, then
+        // let the observed survival rate decide the next handoff.
+        let tests = &self.program.query.conditions;
+        if !self.speculative
+            && ahead >= self.workers
+            && tests.len() > usize::from(self.program.query.deletes)
+            && self.program.query.projected > 0
+        {
+            let book = self.program.rates.load();
+            if tests.iter().all(|t| book.batches(Goal::Test(t.id())) == 0) {
+                return false;
+            }
+        }
         // A refund can lift a read refusal while the head still owes memory.
         // Only grow its dependency chain until there is room for other work.
         if self.io.memory.available() == 0 {

@@ -148,7 +148,9 @@ impl File {
                 continue;
             };
             let mut goal = Goal::Open(key);
-            if let Some(cell) = &input.finer {
+            if let Some(cell) = input.finer.as_ref().filter(|_| {
+                open || input.new_bytes as u64 > d.io.link.estimate().round_trip_bytes()
+            }) {
                 // Never speculate across an unresolved choice. Take stretch locks before inputs.
                 if !open {
                     continue;

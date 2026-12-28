@@ -24,6 +24,7 @@ use crate::ledger::Kind;
 
 mod deletes;
 mod directory;
+pub use directory::Names;
 mod list;
 mod objects;
 pub use objects::Object;

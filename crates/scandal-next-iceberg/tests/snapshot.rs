@@ -1295,3 +1295,76 @@ fn repeated_delete_files_do_not_read_the_pages_or_bitmap_again() -> VortexResult
     }
     Ok(())
 }
+
+#[test]
+fn address_prunes_before_manifest_reads() -> VortexResult<()> {
+    let session = new_scan_session();
+    let metadata = include_str!("data/address/metadata/v2.metadata.json");
+    let list = include_bytes!("data/address/metadata/list");
+    // The manifest summary is [7, 7]. For the bucket case, the Iceberg
+    // reference hash of int 34 is 2017239379, or 7 modulo 36.
+    for (transform, inside, outside) in [
+        ("identity", 7, 8),
+        ("truncate[7]", 13, 14),
+        ("bucket[36]", 34, 0),
+    ] {
+        let json = metadata.replace("identity", transform);
+        let root = scandal_next_iceberg::open::metadata(
+            "v2.metadata.json",
+            json.len() as u64,
+            Default::default(),
+            &session,
+        )?;
+        let table = scandal_next::seam::Load::new(&root, &session, &[]).run(
+            |_| Ok(ByteBuffer::copy_from(json.as_bytes())),
+            || unreachable!(),
+        )?;
+        for (part, expected) in [(outside, 0), (inside, 2)] {
+            let filter = eq(col("part"), lit(part)).bind(&table.dtype)?;
+            let cell = table.manifests(list.len() as u64, Some(&filter), &session)?;
+            let manifests = scandal_next::seam::Load::new(&cell, &session, &[]).run(
+                |_| Ok(ByteBuffer::copy_from(list)),
+                || unreachable!(),
+            )?;
+            let mut load = scandal_next::seam::Load::new(&manifests.directory, &session, &[]);
+            let _ = load.step()?;
+            let reads = std::iter::from_fn(|| load.next_read()).collect::<Vec<_>>();
+            assert_eq!(reads.len(), expected, "{transform} {part}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bucket_rejects_before_footers() -> VortexResult<()> {
+    let mut table = Table {
+        bucket: true,
+        ..Default::default()
+    };
+    let bucket = |x: i64| {
+        let h = murmur3::murmur3_32(&mut &x.to_le_bytes()[..], 0).unwrap();
+        ((h & 0x7fff_ffff) % 37) as i32
+    };
+    for x in 0..10 {
+        table.data(&[(x, None, 13, bucket(x))], 1, false, false, false);
+        table.data[x as usize]["data_file"]["lower_bounds"] = json!([]);
+    }
+    let keys = Scalar::list(
+        Scalar::from(6_i64).dtype().clone(),
+        vec![6_i64.into(), 8_i64.into()],
+        Nullability::NonNullable,
+    );
+    let filter = vortex_functions::expr::in_list(col("x"), lit(keys));
+    let matches = scan(&table, Some(filter), true)?;
+    assert_eq!(matches.count, 2);
+    for x in 0..10 {
+        let expected = [bucket(6), bucket(8)].contains(&bucket(x));
+        assert_eq!(!matches.reads[x as usize].is_empty(), expected);
+    }
+    let out = scan(&table, Some(eq(col("x"), lit(6_i64))), true)?;
+    assert_eq!(out.count, 1);
+    for x in 0..10 {
+        assert_eq!(out.reads[x as usize].is_empty(), bucket(x) != bucket(6));
+    }
+    Ok(())
+}

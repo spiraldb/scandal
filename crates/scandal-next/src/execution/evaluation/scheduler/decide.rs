@@ -69,7 +69,6 @@ impl File {
             }
             let book = &program.rates;
             if matches!(goal, Goal::Visible(_))
-                && self.cold.is_empty()
                 && !d.speculative
                 && state.1.iter().all(|&id| {
                     book[&Goal::Test(id)]

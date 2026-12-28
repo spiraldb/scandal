@@ -575,3 +575,32 @@ fn a_second_page_must_earn_its_bytes_from_the_shared_wait() {
     assert_eq!(ask(LinkEstimate::LOCAL_DISK), [0]);
     assert_eq!(ask(LinkEstimate::OBJECT_STORE), [0, 1_000]);
 }
+
+#[test]
+fn surviving_tests_read_their_neighbours_together() {
+    let ends = (1..=12).collect::<Vec<_>>();
+    let plan = table(vec![ints(0..12, &ends, 0), ints(0..12, &ends, 1)]);
+    let filter = vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(12i64));
+    let scan = remote_with_workers(plan, filter, 12, 1);
+    let mut worker = scan.worker();
+    let mut joined = 0;
+    let mut rows = 0;
+    loop {
+        match advance(&mut worker).unwrap() {
+            Progress::Output(batch) => rows += batch.positions().len(),
+            Progress::Done => break,
+            Progress::Idle => {
+                let wave = reads(&scan);
+                assert!(!wave.is_empty());
+                for read in wave {
+                    let n = read.span().len as usize;
+                    joined += usize::from(n > 1);
+                    read.complete(LinkEstimate::OBJECT_STORE.latency_ns, Ok(vec![0; n].into()));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(rows, 12);
+    assert!(joined > 0);
+}

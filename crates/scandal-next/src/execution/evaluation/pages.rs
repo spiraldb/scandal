@@ -68,20 +68,21 @@ fn ends(plan: &ColumnPlan, grid: &[Range<u64>]) -> VortexResult<Vec<u64>> {
 }
 
 /// Every node of rows with its place.
-fn visit(plan: &Arc<Plan>, start: u64, nodes: &mut Vec<(u64, Arc<Plan>)>) -> VortexResult<()> {
+fn visit(plan: &Arc<Plan>, start: u64, nodes: &mut Vec<(u64, Arc<Plan>)>, enter: &mut impl FnMut(u64, &Plan) -> VortexResult<bool>) -> VortexResult<bool> {
+    if !enter(start, plan)? { return Ok(false); }
     nodes.push((start, plan.clone()));
     match plan.shape() {
         Shape::Struct { .. } => (),
-        Shape::Deletes { child, .. } => visit(child, start, nodes)?,
+        Shape::Deletes { child, .. } => return visit(child, start, nodes, enter),
         Shape::Concat { row_ends, .. } => {
             for (i, end) in row_ends.iter().enumerate() {
                 let child = plan.get(i)?;
-                visit(&child, start + end - child.rows(), nodes)?;
+                if !visit(&child, start + end - child.rows(), nodes, enter)? { return Ok(false); }
             }
         }
         _ => vortex_bail!("unsupported scan input: {plan:?} below a file"),
     }
-    Ok(())
+    Ok(true)
 }
 
 // Integer storage, including dates and timestamps. The encoding is
@@ -327,31 +328,37 @@ impl Program {
                 .iter()
                 .any(|c| c.input.columns.contains(&i))
         };
-        // A file's own zones can exclude it before we visit a group or
-        // open a layout. The delete flag is synthetic, outside the schema.
-        let mut facts = vec![];
-        for (i, field) in fields[..data]
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| tested(*i))
-        {
-            facts.extend(
-                plan.zone_cells(&field.path, false)
-                    .filter(|(_, cell)| cell.inputs().is_empty())
-                    .map(|(kind, cell)| (i, kind, cell)),
-            );
-        }
-        if !facts.is_empty()
-            && self
-                .zone_inputs(plan.rows(), vec![(0..plan.rows(), facts)], at, true, tables)?
-                .is_none()
-        {
-            return Ok(Some(Default::default()));
-        }
+        let membership = |i| self.query.conditions.iter().any(|c| c.input.columns.contains(&i) && c.membership().is_some());
+        let mut live = RowSet::from_range(0..plan.rows());
         let mut nodes = vec![];
-        visit(plan, 0, &mut nodes)?;
-        for (_, node) in &nodes {
-            at.hold(node)
+        let mut headers = vec![];
+        // Ask each enclosing table before descending, and each group before
+        // opening its columns. Reuse these cells for synthesis and cold reads.
+        if !visit(plan, 0, &mut nodes, &mut |start,node| {
+            at.hold(node);
+            let range = start..start+node.rows();
+            let mut header = vec![];
+            if live.overlaps_range(range.clone()) {
+                self.each_order(node, |key| tables.declare(self, range.clone(), key));
+                for (i, field) in fields[..data].iter().enumerate() {
+                    if tested(i) && !self.winner_only(i) {
+                        header.extend(node.zone_cells(&field.path, membership(i)).map(|(kind,cell)| (i,kind,cell)));
+                    }
+                }
+                let facts = header.iter().filter(|(_,_,cell)|cell.inputs().is_empty()).cloned().collect::<Vec<_>>();
+                if !facts.is_empty() {
+                    if self.zone_inputs(plan.rows(),vec![(range,facts)],at,true,tables)?.is_none() {
+                        return Ok(false)
+                    }
+                    for (_,_,reject) in &self.judge(tables)?.1 {
+                        live = live.difference(reject);
+                    }
+                }
+            }
+            headers.push(header);
+            Ok(true)
+        })? {
+            return Ok(Some(Default::default()));
         }
         vortex_ensure!(
             nodes[1..].iter().all(|(_, n)| n.objects().is_empty()),
@@ -359,16 +366,37 @@ impl Program {
         );
         let mut parts = vec![vec![]; fields.len()];
         let mut found: Found = vec![];
-        for (start, node) in &nodes {
-            self.each_order(node, |key| tables.declare(self, *start..start + node.rows(), key));
-            let mut cells = vec![];
+        // A footer above the groups can rule out entire subtrees. Keep
+        // their coordinates, without building any of their page recipes.
+        let mut skipped = 0;
+        let gap = |parts: &mut [Vec<Option<Arc<ColumnPlan>>>], rows| {
+            if rows != 0 {
+                for (i, field) in fields[..data].iter().enumerate() {
+                    if !self.winner_only(i) {
+                        parts[i].push(Some(Arc::new(ColumnPlan::constant(
+                            rows,
+                            Scalar::default_value(field.column_dtype()),
+                        ))));
+                    }
+                }
+            }
+        };
+        for ((start, node),mut cells) in nodes.iter().zip(headers) {
+            if matches!(node.shape(), Shape::Struct { .. }) {
+                if !live.overlaps_range(*start..*start + node.rows()) {
+                    skipped += node.rows();
+                    continue;
+                }
+                gap(&mut parts, std::mem::take(&mut skipped));
+            }
+
             // Columns below one field share the cells of a single visit.
             let mut tops = FxHashMap::<usize, Arc<ColumnPlan>>::default();
             for (i, field) in fields[..data].iter().enumerate() {
                 if self.winner_only(i) {
                     continue;
                 }
-                let mut zones: Vec<_> = node.zone_cells(&field.path, true).collect();
+                let mut zones = if tested(i) { vec![] } else { node.zone_cells(&field.path, false).collect() };
                 if matches!(node.shape(), Shape::Struct { .. }) {
                     let (top, rest) = field.path.split_first().expect("column of the root");
                     if let std::collections::hash_map::Entry::Vacant(slot) = tops.entry(top.0) {
@@ -446,16 +474,10 @@ impl Program {
                     };
                     parts[i].push(part);
                 }
-                let membership = || {
-                    self.query
-                        .conditions
-                        .iter()
-                        .any(|c| c.input.columns.contains(&i) && c.membership().is_some())
-                };
                 cells.extend(
                     zones
                         .into_iter()
-                        .filter(|(kind, _)| *kind != Kind::Membership || membership())
+                        .filter(|(kind, _)| *kind != Kind::Membership || membership(i))
                         .map(|(kind, cell)| (i, kind, cell)),
                 );
             }
@@ -463,6 +485,7 @@ impl Program {
                 found.push((*start..start + node.rows(), cells))
             }
         }
+        gap(&mut parts, skipped);
         if self.query.deletes {
             self.deleted(&nodes, plan.rows(), at, &mut parts[data], &mut found)?
         }

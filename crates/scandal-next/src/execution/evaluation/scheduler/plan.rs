@@ -420,7 +420,7 @@ impl Program {
         ))
     }
 
-    pub(super) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<Answers>> {
+    pub(in crate::execution::evaluation) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<Answers>> {
         self.judge_in(tables, None)
     }
 

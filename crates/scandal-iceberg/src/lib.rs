@@ -14,7 +14,7 @@ mod table;
 
 pub use data_file::{IcebergDataFile, IcebergDeletes, IcebergManifestEntry, PuffinDvLocation};
 #[cfg(feature = "lowering")]
-pub use lowering::IdentityPartitionLowerer;
+pub use lowering::{IdentityPartitionLowerer, decode_bound};
 #[cfg(feature = "lowering")]
 pub use opener::{
     IcebergLocations, IcebergSnapshotOpener, LAST_UPDATED_SEQ_FIELD_ID, OpenedIcebergFile,

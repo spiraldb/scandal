@@ -455,13 +455,14 @@ impl Facts {
         &self,
         path: &Path,
         rows: &Range<u64>,
-    ) -> impl Iterator<Item = &Arc<dyn super::Membership>> {
+    ) -> impl Iterator<Item = (&Arc<dyn super::Membership>, Range<u64>)> {
         self.fields
             .iter()
             .filter(move |r| r.path == *path)
             .flat_map(|r| &r.membership)
             .filter_map(move |(span, index)| {
-                (span.start <= rows.start && rows.end <= span.end).then_some(index)
+                (span.start <= rows.start && rows.end <= span.end)
+                    .then(|| (index, rows.start - span.start..rows.end - span.start))
             })
     }
 
