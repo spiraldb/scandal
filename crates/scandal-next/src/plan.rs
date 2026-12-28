@@ -989,10 +989,12 @@ impl Plan {
     /// A bound for arithmetic on the input cardinality. Even without
     /// catalog evidence each address contributes at most one row.
     pub fn row_bound(&self) -> u64 {
-        self.evidence.iter().fold(self.rows, |n, offer| match offer {
-            Evidence::RowBound(bound) => n.min(*bound),
-            _ => n,
-        })
+        self.evidence
+            .iter()
+            .fold(self.rows, |n, offer| match offer {
+                Evidence::RowBound(bound) => n.min(*bound),
+                _ => n,
+            })
     }
 
     /// Every address exists and no descendant can hide it.

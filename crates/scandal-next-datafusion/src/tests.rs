@@ -24,7 +24,9 @@ use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::collect;
-use datafusion::physical_plan::filter_pushdown::{ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildFilterPushdownResult, ChildPushdownResult, FilterPushdownPhase,
+};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
@@ -524,21 +526,24 @@ async fn dynamic_filters_are_not_duplicated_or_kept_with_topn() -> datafusion::c
 async fn a_manifest_bound_proves_decimal_sums_without_dense_addresses() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("prices.parquet");
-    let prices = Decimal128Array::from(vec![100, 200, 300]).with_precision_and_scale(15, 2).unwrap();
+    let prices = Decimal128Array::from(vec![100, 200, 300])
+        .with_precision_and_scale(15, 2)
+        .unwrap();
     let batch = RecordBatch::try_from_iter([
         ("k", Arc::new(Int64Array::from(vec![1, 1, 1])) as ArrayRef),
         ("price", Arc::new(prices) as ArrayRef),
-    ]).unwrap();
-    let mut writer = ArrowWriter::try_new(
-        std::fs::File::create(&path).unwrap(), batch.schema(), None,
-    ).unwrap();
+    ])
+    .unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     for bounded in [false, true] {
         let mut table = NextTable::open([path.clone()]).await.unwrap();
         let inner = Arc::get_mut(&mut table.0).unwrap();
         let mut plan = Directory::plan(
-            inner.plan.dtype().clone(), vec![Cell::ready(Arc::clone(&inner.plan))],
+            inner.plan.dtype().clone(),
+            vec![Cell::ready(Arc::clone(&inner.plan))],
         );
         if bounded {
             plan = plan.with_evidence(Evidence::RowBound(3));
@@ -550,14 +555,27 @@ async fn a_manifest_bound_proves_decimal_sums_without_dense_addresses() {
             .with_default_features();
         let ctx = SessionContext::new_with_state(crate::register_rules(builder).build());
         ctx.register_table("t", Arc::new(table)).unwrap();
-        let plan = ctx.sql("select k, sum(price) from t group by k").await.unwrap()
-            .create_physical_plan().await.unwrap();
+        let plan = ctx
+            .sql("select k, sum(price) from t group by k")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         let text = displayable(plan.as_ref()).indent(false).to_string();
         assert_eq!(text.contains("emit=group_by"), bounded, "{text}");
         let batches = collect(plan, ctx.task_ctx()).await.unwrap();
-        let sums = batches.iter().flat_map(|batch| {
-            batch.column(1).as_any().downcast_ref::<Decimal128Array>().unwrap().iter()
-        }).collect::<Vec<_>>();
+        let sums = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect::<Vec<_>>();
         assert_eq!(sums, [Some(600)]);
     }
 }
@@ -574,32 +592,64 @@ async fn sources_partition_zones_precede_discovery() {
     }
     let ctx = SessionContext::new();
     let pattern = format!("{}/*/*.parquet", dir.path().display());
-    let table = NextTable::open_partitioned(&ctx.state(), [pattern],
-        &[("part".into(), arrow_schema::DataType::Int64)], Some("path")).await.unwrap();
+    let table = NextTable::open_partitioned(
+        &ctx.state(),
+        [pattern],
+        &[("part".into(), arrow_schema::DataType::Int64)],
+        Some("path"),
+    )
+    .await
+    .unwrap();
     let files = Arc::clone(&table.0.files);
-    let scan: Arc<dyn ExecutionPlan> = Arc::new(
-        NextExec::try_new(table.clone(), vec![0, 1], vec![], None, 1).unwrap()
-    );
+    let scan: Arc<dyn ExecutionPlan> =
+        Arc::new(NextExec::try_new(table.clone(), vec![0, 1], vec![], None, 1).unwrap());
     let schema = scan.schema();
     let part = col("part", &schema).unwrap();
     let hint = Arc::new(DynamicFilterPhysicalExpr::new(
         vec![Arc::clone(&part)],
         binary(part, Operator::Eq, lit(0i64), &schema).unwrap(),
     ));
-    let pushed = scan.handle_child_pushdown_result(FilterPushdownPhase::Post,
-        ChildPushdownResult {
-            parent_filters: vec![ChildFilterPushdownResult { filter: hint.clone(), child_results: vec![] }],
-            self_filters: vec![],
-        }, &ConfigOptions::default()).unwrap().updated_node.unwrap();
+    let pushed = scan
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: hint.clone(),
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            },
+            &ConfigOptions::default(),
+        )
+        .unwrap()
+        .updated_node
+        .unwrap();
     let pushed = Arc::new(FilterExecBuilder::new(hint, pushed).build().unwrap());
     let rows = collect(pushed, ctx.task_ctx()).await.unwrap();
     assert_eq!(rows.iter().map(|r| r.num_rows()).sum::<usize>(), 70000);
-    assert_eq!((0..100).filter(|&i| files.0.version(i).is_some()).count(), 1);
+    assert_eq!(
+        (0..100).filter(|&i| files.0.version(i).is_some()).count(),
+        1
+    );
     ctx.register_table("parts", Arc::new(table)).unwrap();
-    let rows = ctx.sql("select part, path, b from parts where part = 0").await.unwrap().collect().await.unwrap();
+    let rows = ctx
+        .sql("select part, path, b from parts where part = 0")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
     assert_eq!(rows.iter().map(|r| r.num_rows()).sum::<usize>(), 70000);
-    let joined = ctx.sql("select part, path, b from parts join (values (0)) as k(part) using (part)")
-        .await.unwrap().collect().await.unwrap();
+    let joined = ctx
+        .sql("select part, path, b from parts join (values (0)) as k(part) using (part)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
     assert_eq!(joined.iter().map(|r| r.num_rows()).sum::<usize>(), 70000);
-    assert_eq!((0..100).filter(|&i| files.0.version(i).is_some()).count(), 1);
+    assert_eq!(
+        (0..100).filter(|&i| files.0.version(i).is_some()).count(),
+        1
+    );
 }

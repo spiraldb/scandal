@@ -99,6 +99,7 @@ pub fn register_rules_with_aggregates(
         builder = builder
             .with_physical_optimizer_rule(Arc::new(AggregatePushdownRule::<NextExec>::default()));
     }
-    builder.with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<NextExec>())))
+    builder
+        .with_physical_optimizer_rule(Arc::new(ScalarInputs(|p| p.is::<NextExec>())))
         .with_physical_optimizer_rule(Arc::new(exec::probe::DeferProbe))
 }

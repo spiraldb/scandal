@@ -1,9 +1,9 @@
 use super::*;
-use crate::execution::evaluation::scheduler::tests::{ints, table};
 use crate::condition::Advice;
-use crate::scan::Wanted;
+use crate::execution::evaluation::scheduler::tests::{ints, table};
 use crate::plan::{Cell, Children, Evidence};
 use crate::scan::LinkEstimate;
+use crate::scan::Wanted;
 use scandal::plan::FieldOrdinal;
 use vortex_array::dtype::{DType, Nullability::NonNullable, PType, StructFields};
 use vortex_expr::{and, col, lit, lt};
@@ -85,7 +85,9 @@ fn twenty_conditions() {
     for _ in 0..1000 {
         state.1.extend((0..20).map(ConditionId));
         while !state.1.is_empty() {
-            let k = file.pick(d, 0, &mut state, Some(&mut Fields::default())).unwrap();
+            let k = file
+                .pick(d, 0, &mut state, Some(&mut Fields::default()))
+                .unwrap();
             state.1.remove(k);
         }
     }
@@ -95,9 +97,8 @@ fn twenty_conditions() {
 fn cheaper_cut_before_the_most_selective_advice() {
     let session = scandal::session::new_scan_session();
     let plan = table(vec![ints(0..100, &[100], 0)]);
-    let candidates = [1i64, 10].map(|n| {
-        Advice::new(lt(col("a"), lit(n)).bind(plan.dtype()).unwrap()).unwrap()
-    });
+    let candidates =
+        [1i64, 10].map(|n| Advice::new(lt(col("a"), lit(n)).bind(plan.dtype()).unwrap()).unwrap());
     let query = Query {
         filter: None,
         emit: crate::fields::Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
@@ -105,8 +106,10 @@ fn cheaper_cut_before_the_most_selective_advice() {
         ordered: false,
         wanted: Wanted::Candidates(candidates.into()),
     };
-    let scan = Program::new(plan, query, session.clone()).unwrap()
-        .drive(Config::new(session), false).unwrap();
+    let scan = Program::new(plan, query, session.clone())
+        .unwrap()
+        .drive(Config::new(session), false)
+        .unwrap();
     let mut worker = scan.driver().unwrap();
     loop {
         match scan.step(&mut worker, &|| 0).unwrap() {

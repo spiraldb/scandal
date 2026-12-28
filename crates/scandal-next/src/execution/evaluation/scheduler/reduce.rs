@@ -146,7 +146,13 @@ impl File {
                 };
                 d.records.group(array.len(), elapsed);
                 saved = rows.len().saturating_sub(array.len() as u64);
-                d.enqueue(self.base + span.start, rows.len() as f64, RowSet::empty(), array, credit);
+                d.enqueue(
+                    self.base + span.start,
+                    rows.len() as f64,
+                    RowSet::empty(),
+                    array,
+                    credit,
+                );
             }
             Output::Project(expr) => {
                 let expr = program.membership.as_ref().map_or(expr, |m| &m.residual);
@@ -220,7 +226,9 @@ impl File {
                         return Ok(false);
                     };
                     for start in (0..array.len()).step_by(program.batch as usize) {
-                        let end = array.len().min(start.saturating_add(program.batch as usize));
+                        let end = array
+                            .len()
+                            .min(start.saturating_add(program.batch as usize));
                         d.enqueue(
                             self.base + span.start,
                             rows.len() as f64 * (end - start) as f64 / array.len() as f64,

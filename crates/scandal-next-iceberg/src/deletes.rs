@@ -13,9 +13,9 @@ use scandal_iceberg::PuffinDv;
 use scandal_iceberg::metadata::DataFile;
 use scandal_next::condition::{Zone, ZoneTable};
 use scandal_next::plan::{Cell, ColumnPlan, Evidence, Need, Plan, Shape, Span, Step};
+use vortex_array::ExecutionCtx;
 use vortex_array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex_array::dtype::{DType, PType};
-use vortex_array::ExecutionCtx;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
@@ -447,7 +447,10 @@ mod tests {
         };
         let source = Positions {
             file: Cell::ready(Arc::new(Plan::concat(
-                DType::Struct(Default::default(), vortex_array::dtype::Nullability::NonNullable),
+                DType::Struct(
+                    Default::default(),
+                    vortex_array::dtype::Nullability::NonNullable,
+                ),
                 vec![],
             )?)),
             index: Cell::ready(vec![

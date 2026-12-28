@@ -4,6 +4,7 @@
 use super::reduction::{Measure, Reduction};
 use scandal::plan::AggRequest;
 use scandal::plan::IntegerSum;
+use scandal::plan::NullableSum;
 use scandal::plan::SumWidth;
 use tracing::debug;
 use vortex::aggregate_fn::AggregateFnVTableExt;
@@ -13,7 +14,6 @@ use vortex::aggregate_fn::fns::count::Count;
 use vortex::aggregate_fn::fns::max::Max;
 use vortex::aggregate_fn::fns::mean::Mean;
 use vortex::aggregate_fn::fns::min::Min;
-use scandal::plan::NullableSum;
 use vortex::dtype::DType;
 use vortex::dtype::PType;
 use vortex::error::VortexResult;

@@ -343,11 +343,17 @@ fn join_domains_cover_dimension_keys_without_claiming_sparse_keys_are_unique() {
             let mut domain = bounds(-3, 2);
             domain.nulls = Some(nulls);
             let rows = keys.len() as u64 * copies + nulls;
-            assert_eq!(domain.estimated_integer_distinct(rows), Some(keys.len() as u64));
+            assert_eq!(
+                domain.estimated_integer_distinct(rows),
+                Some(keys.len() as u64)
+            );
             if copies == 1 {
                 assert_eq!(domain.estimated_integer_distinct(rows - 1), None);
             }
         }
     }
-    assert_eq!(bounds(i64::MIN.into(), i64::MAX.into()).estimated_integer_distinct(u64::MAX), None);
+    assert_eq!(
+        bounds(i64::MIN.into(), i64::MAX.into()).estimated_integer_distinct(u64::MAX),
+        None
+    );
 }

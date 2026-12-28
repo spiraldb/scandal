@@ -270,7 +270,10 @@ pub(crate) struct Latch {
 impl Latch {
     /// Synchronous DuckDB calls have an interrupt flag but no task to reschedule.
     /// Check the flag outside the lock, at least every millisecond.
-    pub(crate) fn wait_interruptible(&self, mut interrupted: impl FnMut() -> bool) -> VortexResult<()> {
+    pub(crate) fn wait_interruptible(
+        &self,
+        mut interrupted: impl FnMut() -> bool,
+    ) -> VortexResult<()> {
         loop {
             if interrupted() {
                 vortex_bail!("DuckDB query interrupted")
@@ -322,7 +325,12 @@ impl WorkerWaitState {
 
     /// The next engine waits on this worker’s bell. A wake during
     /// the step or registration means retry immediately.
-    pub(crate) fn wait(&mut self, waiter: Waiter, waiting: Waiting<'_>, interrupted: impl FnMut() -> bool) -> VortexResult<bool> {
+    pub(crate) fn wait(
+        &mut self,
+        waiter: Waiter,
+        waiting: Waiting<'_>,
+        interrupted: impl FnMut() -> bool,
+    ) -> VortexResult<bool> {
         match waiting {
             Waiting::Park(task) => {
                 let (target, waker) = self.park_waker();
@@ -874,10 +882,12 @@ mod tests {
         let progress = WaitQueue::new();
         let mut state = WorkerWaitState::default();
         let mut polls = 0;
-        let error = state.wait(progress.waiter(), Waiting::Block, || {
-            polls += 1;
-            polls == 2
-        }).unwrap_err();
+        let error = state
+            .wait(progress.waiter(), Waiting::Block, || {
+                polls += 1;
+                polls == 2
+            })
+            .unwrap_err();
         assert!(error.to_string().contains("interrupted"));
         assert_eq!(progress.waiter_count(), 0);
     }
@@ -889,12 +899,24 @@ mod tests {
         let mut state = WorkerWaitState::default();
         let before_step = progress.epoch();
         progress.notify_all();
-        assert!(!state.wait(progress.waiter_at(before_step), Waiting::Park(&task), || false).unwrap());
+        assert!(
+            !state
+                .wait(
+                    progress.waiter_at(before_step),
+                    Waiting::Park(&task),
+                    || false
+                )
+                .unwrap()
+        );
 
         let mut peer = WorkerWaitState::default();
         let mut retired = WorkerWaitState::default();
         for worker in [&mut state, &mut peer, &mut retired] {
-            assert!(worker.wait(progress.waiter(), Waiting::Park(&task), || false).unwrap());
+            assert!(
+                worker
+                    .wait(progress.waiter(), Waiting::Park(&task), || false)
+                    .unwrap()
+            );
         }
         drop(retired);
         thread::scope(|threads| {

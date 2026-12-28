@@ -207,7 +207,10 @@ pub(crate) struct Flight<D: Driver> {
 impl<D: Driver> Flight<D> {
     #[cfg(test)]
     pub(crate) fn waiting(&self, needs: impl Fn(&D::User) -> bool) -> bool {
-        self.pieces.iter().filter_map(|(_, p)| p.upgrade()).any(|s| s.any_waiter(&needs))
+        self.pieces
+            .iter()
+            .filter_map(|(_, p)| p.upgrade())
+            .any(|s| s.any_waiter(&needs))
     }
 
     pub fn span(&self) -> Span {
@@ -327,7 +330,9 @@ impl<D: Driver> Flight<D> {
         };
         drop(self.credit);
         for (_, slot) in &self.pieces {
-            if let Some(slot) = slot.upgrade() { slot.issued.store(0, Relaxed); }
+            if let Some(slot) = slot.upgrade() {
+                slot.issued.store(0, Relaxed);
+            }
         }
         d.add(false, |_| self.pieces.into_iter());
         d.settle()
@@ -367,7 +372,11 @@ pub(crate) trait Driver: Sized {
         true
     }
 
-    fn add<I: Iterator<Item = Instance<Self::User>>>(&self, first: bool, args: impl FnOnce(usize) -> I) {
+    fn add<I: Iterator<Item = Instance<Self::User>>>(
+        &self,
+        first: bool,
+        args: impl FnOnce(usize) -> I,
+    ) {
         let io = self.reads();
         let mut cancelled = vec![];
         let mut queue = io.queue.lock();
@@ -394,11 +403,10 @@ pub(crate) trait Driver: Sized {
     }
 
     fn subscribe(&self, args: Args<Self::User>) {
-        self.add(
-            true,
-            |_| args.into_iter()
-                .map(|(addr, slot)| (addr, Arc::downgrade(&slot))),
-        );
+        self.add(true, |_| {
+            args.into_iter()
+                .map(|(addr, slot)| (addr, Arc::downgrade(&slot)))
+        });
         self.changed()
     }
 
@@ -616,7 +624,9 @@ pub(crate) trait Driver: Sized {
             return None;
         }
         for (_, slot) in &pieces {
-            if let Some(slot) = slot.upgrade() { slot.issued.store(now.saturating_add(1), Relaxed); }
+            if let Some(slot) = slot.upgrade() {
+                slot.issued.store(now.saturating_add(1), Relaxed);
+            }
         }
         self.reads().link.issue();
         self.reads().traffic.issue(len, bridged);

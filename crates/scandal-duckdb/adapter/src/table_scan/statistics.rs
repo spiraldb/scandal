@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-
 use scandal::operator::scan::ColumnFacts;
 use scandal::plan::{FieldOrdinal, LazyNode};
 use vortex::array::VortexSessionExecute;
@@ -62,8 +61,7 @@ impl TableBindState {
             && let Some(slot) = file.facts.get(field.0)
         {
             let summary = slot.get_or_init(|| {
-                let Some(table) = file.plan.resident_zones(field, &self.bind.session)
-                else {
+                let Some(table) = file.plan.resident_zones(field, &self.bind.session) else {
                     return Summary::default();
                 };
                 let mut ctx = self.bind.session.create_execution_ctx();

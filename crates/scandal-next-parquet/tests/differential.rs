@@ -423,7 +423,11 @@ fn footer_zones_are_scan_work() {
     })
     .unwrap()
     .with_evidence(Evidence::Zones(Arc::clone(get)));
-    let root = Plan::unopened(2, root.dtype().clone(), scandal_next::plan::Cell::ready(Arc::new(root)));
+    let root = Plan::unopened(
+        2,
+        root.dtype().clone(),
+        scandal_next::plan::Cell::ready(Arc::new(root)),
+    );
     let query = Query {
         rows: None,
         filter: Some(gt(col("a"), lit(2_i32)).bind(root.dtype()).unwrap()),

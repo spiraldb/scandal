@@ -849,12 +849,27 @@ async fn sources_directory_and_glob() {
     let path = dir.path().display();
     let ctx = SessionContext::new();
     scandal_next_datafusion::register_table_functions(&ctx);
-    ctx.register_parquet("native", path.to_string(), Default::default()).await.unwrap();
+    ctx.register_parquet("native", path.to_string(), Default::default())
+        .await
+        .unwrap();
     let expected = text(&ctx, "select sum(a) as val, count(b) as n from native").await;
     for pattern in [path.to_string(), format!("{path}/*.parquet")] {
-        assert_eq!(text(&ctx, &format!("select sum(a) as val, count(b) as n from next_parquet('{pattern}')")).await, expected);
+        assert_eq!(
+            text(
+                &ctx,
+                &format!("select sum(a) as val, count(b) as n from next_parquet('{pattern}')")
+            )
+            .await,
+            expected
+        );
     }
-    let error = ctx.sql(&format!("select * from next_parquet('{path}/absent*.parquet')")).await.err().unwrap();
+    let error = ctx
+        .sql(&format!(
+            "select * from next_parquet('{path}/absent*.parquet')"
+        ))
+        .await
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("absent*.parquet"), "{error}");
 }
 
@@ -864,12 +879,28 @@ async fn sources_union_by_name() {
     let ctx = SessionContext::new();
     scandal_next_datafusion::register_table_functions(&ctx);
     let base = dir.path().display();
-    for (i, select) in ["42::int AS id, 'a' AS v", "'b' AS v, 9000000000::bigint AS id, 3 AS n"].iter().enumerate() {
-        ctx.sql(&format!("copy (select {select}) to '{base}/{i}.parquet' stored as parquet"))
-            .await.unwrap().collect().await.unwrap();
+    for (i, select) in [
+        "42::int AS id, 'a' AS v",
+        "'b' AS v, 9000000000::bigint AS id, 3 AS n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        ctx.sql(&format!(
+            "copy (select {select}) to '{base}/{i}.parquet' stored as parquet"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
     }
     let expected = text(&ctx, "select * from (values (42::bigint,'a',null::int),(9000000000,'b',3)) as t(id,v,n) order by id").await;
-    let actual = text(&ctx, &format!("select id,v,n from next_parquet('{base}') order by id")).await;
+    let actual = text(
+        &ctx,
+        &format!("select id,v,n from next_parquet('{base}') order by id"),
+    )
+    .await;
     assert_eq!(actual, expected);
 }
 
@@ -878,22 +909,53 @@ async fn sources_sql_formats() {
     let dir = TempDir::new().unwrap();
     let session = scandal_datafusion::new_scandal_session().with_tokio();
     let mut builder = SessionStateBuilder::new().with_default_features();
-    builder.file_formats().as_mut().unwrap().push(Arc::new(VortexFormatFactory::new_with_session(session)));
+    builder
+        .file_formats()
+        .as_mut()
+        .unwrap()
+        .push(Arc::new(VortexFormatFactory::new_with_session(session)));
     let ctx = SessionContext::new_with_state(builder.build());
     scandal_next_datafusion::register_table_functions(&ctx);
     let path = dir.path().join("t.vortex");
-    ctx.sql(&format!("copy (select 42 as id) to '{}' stored as vortex", path.display()))
-        .await.unwrap().collect().await.unwrap();
+    ctx.sql(&format!(
+        "copy (select 42 as id) to '{}' stored as vortex",
+        path.display()
+    ))
+    .await
+    .unwrap()
+    .collect()
+    .await
+    .unwrap();
     let expected = text(&ctx, "select 42 as id").await;
-    assert_eq!(text(&ctx, &format!("select id from next_vortex('{}')", path.display())).await, expected);
+    assert_eq!(
+        text(
+            &ctx,
+            &format!("select id from next_vortex('{}')", path.display())
+        )
+        .await,
+        expected
+    );
     let path = dir.path().join("t.duckdb");
     let cli = std::env::var("DUCKDB_BIN").unwrap_or_else(|_| "duckdb".into());
-    assert!(std::process::Command::new(cli).arg(&path).args(["-c", "create table t as select 42 as id; checkpoint"])
-        .status().unwrap().success());
+    assert!(
+        std::process::Command::new(cli)
+            .arg(&path)
+            .args(["-c", "create table t as select 42 as id; checkpoint"])
+            .status()
+            .unwrap()
+            .success()
+    );
     let sql = format!("select id from next_duckdb('{}','t')", path.display());
     assert_eq!(text(&ctx, &sql).await, expected);
     std::fs::write(path.with_extension("duckdb.wal"), [1]).unwrap();
-    assert!(ctx.sql(&sql).await.err().unwrap().to_string().contains("CHECKPOINT"));
+    assert!(
+        ctx.sql(&sql)
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("CHECKPOINT")
+    );
 }
 
 #[tokio::test]
@@ -901,12 +963,29 @@ async fn sources_first_schema_resolves_later_fields_lazily() {
     let dir = TempDir::new().unwrap();
     let paths = ["a.parquet", "b.parquet"].map(|p| dir.path().join(p));
     let ctx = SessionContext::new();
-    for (path, select) in paths.iter().zip(["1::bigint id, 2::int n, 'a' v", "'b' v, 7::int id"]) {
-        ctx.sql(&format!("copy (select {select}) to '{}' stored as parquet", path.display()))
-            .await.unwrap().collect().await.unwrap();
+    for (path, select) in paths
+        .iter()
+        .zip(["1::bigint id, 2::int n, 'a' v", "'b' v, 7::int id"])
+    {
+        ctx.sql(&format!(
+            "copy (select {select}) to '{}' stored as parquet",
+            path.display()
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
     }
     let table = NextTable::open(paths).await.unwrap();
     ctx.register_table("files", Arc::new(table)).unwrap();
-    let expected = text(&ctx, "select * from (values (1,2,'a'),(7,null,'b')) as t(id,n,v) order by id").await;
-    assert_eq!(text(&ctx, "select id,n,v from files order by id").await, expected);
+    let expected = text(
+        &ctx,
+        "select * from (values (1,2,'a'),(7,null,'b')) as t(id,n,v) order by id",
+    )
+    .await;
+    assert_eq!(
+        text(&ctx, "select id,n,v from files order by id").await,
+        expected
+    );
 }

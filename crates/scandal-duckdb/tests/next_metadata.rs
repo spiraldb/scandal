@@ -11,7 +11,9 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, SystemTime};
 
 use scandal_duckdb::{Database, ExtractedValue};
-use scandal_duckdb_adapter::extension::native_io::{AFTER_PLAN_HIT, BEFORE_SCAN, NATIVE_IO_STATS as IO};
+use scandal_duckdb_adapter::extension::native_io::{
+    AFTER_PLAN_HIT, BEFORE_SCAN, NATIVE_IO_STATS as IO,
+};
 use tempfile::tempdir;
 use vortex_error::VortexResult;
 
@@ -111,13 +113,20 @@ fn changed_file(query: &str, cache_hit: bool) -> VortexResult<()> {
     conn.query(&format!(
         "COPY (SELECT i AS x FROM range(200000) t(i)) TO '{path}' (FORMAT parquet)"
     ))?;
-    File::options().write(true).open(&file)?
+    File::options()
+        .write(true)
+        .open(&file)?
         .set_modified(SystemTime::now() - Duration::from_secs(5))?;
     if cache_hit {
         std::thread::sleep(Duration::from_secs(1));
         conn.query(&format!("SELECT count(*) FROM next_parquet('{path}')"))?;
         AFTER_PLAN_HIT.set(Some(|name| {
-            File::options().write(true).open(name).unwrap().set_len(0).unwrap();
+            File::options()
+                .write(true)
+                .open(name)
+                .unwrap()
+                .set_len(0)
+                .unwrap();
         }));
     } else {
         BEFORE_SCAN.set(Some(|name| {
@@ -126,7 +135,9 @@ fn changed_file(query: &str, cache_hit: bool) -> VortexResult<()> {
         }));
     }
     let sql = query.replace('@', &format!("next_parquet('{path}')"));
-    let error = conn.query(&sql).expect_err("answered from a stale snapshot");
+    let error = conn
+        .query(&sql)
+        .expect_err("answered from a stale snapshot");
     assert!(error.to_string().contains("changed"), "{error}");
     Ok(())
 }
@@ -154,27 +165,44 @@ fn later_files_share_their_own_versioned_footers() -> VortexResult<()> {
     conn.query("SET threads=1")?;
     for format in ["parquet", "vortex"] {
         let paths = ["a", "b"].map(|name| dir.path().join(format!("{name}.{format}")));
-        let sql = format!("SELECT count(*) FROM next_{format}(['{}','{}'])",
-            paths[0].display(), paths[1].display());
+        let sql = format!(
+            "SELECT count(*) FROM next_{format}(['{}','{}'])",
+            paths[0].display(),
+            paths[1].display()
+        );
         for (pass, expected) in [3, 3, 4].into_iter().enumerate() {
             for (i, file) in paths.iter().enumerate() {
-                if pass == 1 || (pass == 2 && i == 0) { continue }
+                if pass == 1 || (pass == 2 && i == 0) {
+                    continue;
+                }
                 let n = i + 1 + pass / 2;
-                conn.query(&format!("COPY (SELECT i FROM range({n}) t(i)) TO '{}' (FORMAT {format})",
-                    file.display()))?;
-                File::options().write(true).open(file)?
+                conn.query(&format!(
+                    "COPY (SELECT i FROM range({n}) t(i)) TO '{}' (FORMAT {format})",
+                    file.display()
+                ))?;
+                File::options()
+                    .write(true)
+                    .open(file)?
                     .set_modified(SystemTime::now() - Duration::from_secs(5))?;
             }
-            if pass == 0 { std::thread::sleep(Duration::from_secs(1)); }
+            if pass == 0 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
             let before = IO.file_reads.load(Relaxed);
             let mut values = vec![];
             for chunk in conn.query(&sql)? {
                 let value = chunk.get_vector(0).get_value(0, chunk.len()).unwrap();
-                let ExtractedValue::BigInt(n) = value.extract() else { panic!("expected count") };
+                let ExtractedValue::BigInt(n) = value.extract() else {
+                    panic!("expected count")
+                };
                 values.push(n);
             }
             assert_eq!(values, [expected]);
-            assert_eq!(IO.file_reads.load(Relaxed) - before, [2, 0, 1][pass], "{format}");
+            assert_eq!(
+                IO.file_reads.load(Relaxed) - before,
+                [2, 0, 1][pass],
+                "{format}"
+            );
         }
     }
     Ok(())
@@ -196,12 +224,15 @@ fn join_bitmap_skips_the_hole_between_build_keys() -> VortexResult<()> {
     // Neither build endpoint excludes any probe row group by itself.
     conn.query("CREATE TABLE build AS SELECT CASE WHEN i<128 THEN i ELSE i+589568 END k FROM range(256) t(i)")?;
     let start = IO.file_bytes.load(Relaxed);
-    let sql = format!("SELECT p.k FROM next_parquet('{path}') p JOIN build b ON p.k=b.k ORDER BY p.k");
+    let sql =
+        format!("SELECT p.k FROM next_parquet('{path}') p JOIN build b ON p.k=b.k ORDER BY p.k");
     let mut found = vec![];
     for chunk in conn.query(&sql)? {
         for row in 0..chunk.len() {
             let value = chunk.get_vector(0).get_value(row, chunk.len()).unwrap();
-            let ExtractedValue::BigInt(v) = value.extract() else {panic!("expected BIGINT")};
+            let ExtractedValue::BigInt(v) = value.extract() else {
+                panic!("expected BIGINT")
+            };
             found.push(v);
         }
     }

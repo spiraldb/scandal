@@ -172,7 +172,9 @@ impl Reading {
     fn complete(&self, read: Read, reader: &mut FileReader<FsFile>) {
         let sent = now();
         let bytes = catch_unwind(AssertUnwindSafe(|| self.file.fetch_read(&read, reader)))
-            .unwrap_or_else(|panic| Err(vortex_err!("a read panicked: {}", panic_message(&*panic))));
+            .unwrap_or_else(|panic| {
+                Err(vortex_err!("a read panicked: {}", panic_message(&*panic)))
+            });
         read.complete_timed(sent, now, bytes);
     }
 
@@ -189,7 +191,11 @@ impl Reading {
                 let mut error = ptr::null_mut();
                 // SAFETY: the pool is live, and DuckDB frees the task.
                 let _ = unsafe {
-                    cpp::duckdb_vx_readers_schedule(pool.executor.as_ptr(), task.cast(), &raw mut error)
+                    cpp::duckdb_vx_readers_schedule(
+                        pool.executor.as_ptr(),
+                        task.cast(),
+                        &raw mut error,
+                    )
                 };
                 // SAFETY: DuckDB made the error, or none.
                 if let Err(error) = unsafe { check_vx_error(error) } {
@@ -281,9 +287,15 @@ fn output_passes_the_consumed_reader_wake() {
     let bells = Arc::new(Bells::new(2));
     let target = Arc::clone(&bells);
     let ask = scandal_next_core::work::Ask::new(move || target.ring_one());
-    let _parked: Vec<_> = bells.0.iter().map(|bell| {
-        bell.waiter().register_scoped(std::task::Waker::noop().clone()).unwrap()
-    }).collect();
+    let _parked: Vec<_> = bells
+        .0
+        .iter()
+        .map(|bell| {
+            bell.waiter()
+                .register_scoped(std::task::Waker::noop().clone())
+                .unwrap()
+        })
+        .collect();
     let sleeping = || bells.0.iter().map(WaitQueue::waiter_count).sum::<usize>();
     let queued = || 1;
     ask.changed(queued);

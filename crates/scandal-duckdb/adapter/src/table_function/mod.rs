@@ -322,7 +322,10 @@ pub fn to_string(bind_data: &BindState, map: &mut DuckdbStringMapRef) {
     }
 
     if let Some(top) = &bind_data.top_n {
-        map.push("Top N", &format!("{} + {}, {} keys", top.limit, top.offset, top.keys.len()));
+        map.push(
+            "Top N",
+            &format!("{} + {}, {} keys", top.limit, top.offset, top.keys.len()),
+        );
     }
     if let Some((col, descending, nulls_first, _)) = &bind_data.topk_zone_order {
         let dir = if *descending { "DESC" } else { "ASC" };

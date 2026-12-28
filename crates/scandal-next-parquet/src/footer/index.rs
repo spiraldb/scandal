@@ -33,8 +33,9 @@ impl Index {
         let mut order = Vec::new();
         for _ in input.list(STRUCT)? {
             let mut id = 0;
-            if input.field(&mut id)?? != (1, LIST)
-                || input.list(STRUCT)?.len() != width { return None; }
+            if input.field(&mut id)?? != (1, LIST) || input.list(STRUCT)?.len() != width {
+                return None;
+            }
             for _ in 0..width {
                 starts.push(u32::try_from(bytes.len() - input.0.len()).ok()?);
                 input.skip(STRUCT)?;
@@ -46,8 +47,14 @@ impl Index {
                 match (field, ty) {
                     (3, I64) => count = Some(input.int()?),
                     (2, I64) => size = Some(input.int()?),
-                    (4, LIST) => sort = Some(input.list(STRUCT)?
-                        .map(|_| input.sort_key()).collect::<Option<Vec<_>>>()?),
+                    (4, LIST) => {
+                        sort = Some(
+                            input
+                                .list(STRUCT)?
+                                .map(|_| input.sort_key())
+                                .collect::<Option<Vec<_>>>()?,
+                        )
+                    }
                     _ => input.skip(ty)?,
                 }
             }
@@ -55,19 +62,33 @@ impl Index {
             rows.push(count?);
             order.push(sort);
         }
-        Some(Self { bytes: bytes.clone(), rows, starts, order })
+        Some(Self {
+            bytes: bytes.clone(),
+            rows,
+            starts,
+            order,
+        })
     }
 
     pub fn weight(&self) -> usize {
-        self.bytes.len() + self.rows.capacity() * 8 + self.starts.capacity() * 4
+        self.bytes.len()
+            + self.rows.capacity() * 8
+            + self.starts.capacity() * 4
             + self.order.capacity() * size_of::<Option<Vec<SortingColumn>>>()
-            + self.order.iter().flatten().map(|v| v.capacity() * size_of::<SortingColumn>()).sum::<usize>()
+            + self
+                .order
+                .iter()
+                .flatten()
+                .map(|v| v.capacity() * size_of::<SortingColumn>())
+                .sum::<usize>()
     }
 
     pub(super) fn column(&self, schema: &SchemaDescriptor, leaf: usize) -> VortexResult<Column> {
         let field = Arc::clone(&schema.root_schema().get_fields()[leaf]);
         let root = SchemaType::group_type_builder(schema.root_schema().name())
-            .with_fields(vec![field]).build().map_err(|e| vortex_err!("{e}"))?;
+            .with_fields(vec![field])
+            .build()
+            .map_err(|e| vortex_err!("{e}"))?;
         Ok(Column {
             schema: Arc::new(SchemaDescriptor::new(Arc::new(root))),
             groups: self.rows.iter().map(|_| OnceLock::new()).collect(),
@@ -75,24 +96,36 @@ impl Index {
     }
 
     pub(super) fn group<'a>(
-        &self, column: &'a Column, schema: &SchemaDescriptor, group: usize, leaf: usize,
+        &self,
+        column: &'a Column,
+        schema: &SchemaDescriptor,
+        group: usize,
+        leaf: usize,
         fallback: &OnceLock<VortexResult<parquet::file::metadata::ParquetMetaData>>,
     ) -> VortexResult<&'a RowGroupMetaData> {
-        column.groups[group].get_or_init(|| {
-            let pos = self.starts[group * schema.num_columns() + leaf] as usize;
-            let chunk = match Compact(&self.bytes[pos..]).column(&schema.column(leaf)) {
-                Some(chunk) => chunk,
-                // Extensions outside the compact subset retain the conservative reader.
-                None => fallback.get_or_init(|| {
-                    legacy(&self.bytes).map_err(|e| vortex_err!("{e}"))
-                }).as_ref().map_err(Clone::clone)?
-                    .row_groups().get(group).and_then(|g| g.columns().get(leaf))
-                    .ok_or_else(|| vortex_err!("missing Parquet column"))?.clone(),
-            };
-            RowGroupMetaData::builder(Arc::clone(&column.schema))
-                .set_num_rows(self.rows[group])
-                .set_column_metadata(vec![chunk])
-                .build().map_err(|e| vortex_err!("{e}"))
-        }).as_ref().map_err(Clone::clone)
+        column.groups[group]
+            .get_or_init(|| {
+                let pos = self.starts[group * schema.num_columns() + leaf] as usize;
+                let chunk = match Compact(&self.bytes[pos..]).column(&schema.column(leaf)) {
+                    Some(chunk) => chunk,
+                    // Extensions outside the compact subset retain the conservative reader.
+                    None => fallback
+                        .get_or_init(|| legacy(&self.bytes).map_err(|e| vortex_err!("{e}")))
+                        .as_ref()
+                        .map_err(Clone::clone)?
+                        .row_groups()
+                        .get(group)
+                        .and_then(|g| g.columns().get(leaf))
+                        .ok_or_else(|| vortex_err!("missing Parquet column"))?
+                        .clone(),
+                };
+                RowGroupMetaData::builder(Arc::clone(&column.schema))
+                    .set_num_rows(self.rows[group])
+                    .set_column_metadata(vec![chunk])
+                    .build()
+                    .map_err(|e| vortex_err!("{e}"))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }

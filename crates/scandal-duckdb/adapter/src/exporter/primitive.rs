@@ -3,16 +3,16 @@
 
 use std::marker::PhantomData;
 
-use vortex::array::{ArrayRef, ExecutionCtx};
-use vortex::array::arrays::{Primitive, ScalarFn};
-use vortex::array::arrays::scalar_fn::ScalarFnArrayExt;
-use vortex::buffer::Buffer;
-use vortex::dtype::{DType, PType};
-use vortex::scalar_fn::builtin::cast::Cast;
 use vortex::array::arrays::PrimitiveArray;
+use vortex::array::arrays::scalar_fn::ScalarFnArrayExt;
+use vortex::array::arrays::{Primitive, ScalarFn};
 use vortex::array::match_each_native_ptype;
+use vortex::array::{ArrayRef, ExecutionCtx};
+use vortex::buffer::Buffer;
 use vortex::dtype::NativePType;
+use vortex::dtype::{DType, PType};
 use vortex::error::VortexResult;
+use vortex::scalar_fn::builtin::cast::Cast;
 
 use crate::duckdb::VectorBuffer;
 use crate::duckdb::VectorRef;
@@ -42,13 +42,22 @@ impl<T: NativePType + Into<i64>> ColumnExporter for Widen<T> {
     }
 }
 
-pub(super) fn try_widen(array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<Option<Box<dyn ColumnExporter>>> {
+pub(super) fn try_widen(
+    array: &ArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Option<Box<dyn ColumnExporter>>> {
     if !matches!(array.dtype(), DType::Primitive(PType::I64, _)) {
         return Ok(None);
     }
-    let Some(expr) = array.as_opt::<ScalarFn>() else { return Ok(None) };
-    if !expr.scalar_fn().is::<Cast>() { return Ok(None); }
-    let Some(input) = expr.child_at(0).as_opt::<Primitive>() else { return Ok(None) };
+    let Some(expr) = array.as_opt::<ScalarFn>() else {
+        return Ok(None);
+    };
+    if !expr.scalar_fn().is::<Cast>() {
+        return Ok(None);
+    }
+    let Some(input) = expr.child_at(0).as_opt::<Primitive>() else {
+        return Ok(None);
+    };
     let input = input.into_owned();
     if input.dtype().is_nullable() && !array.dtype().is_nullable() {
         return Ok(None);
@@ -112,8 +121,8 @@ impl<T: NativePType> ColumnExporter for PrimitiveExporter<T> {
 
 #[cfg(test)]
 mod tests {
-    use vortex_array::{IntoArray, VortexSessionExecute, builtins::ArrayBuiltins};
     use vortex_array::dtype::Nullability::Nullable;
+    use vortex_array::{IntoArray, VortexSessionExecute, builtins::ArrayBuiltins};
 
     use super::*;
     use crate::SESSION;
@@ -124,17 +133,27 @@ mod tests {
 
     #[test]
     fn widening_preserves_offsets_and_nulls() {
-        let input = PrimitiveArray::from_option_iter([Some(9i16), Some(i16::MIN), None, Some(i16::MAX)]);
-        let cast = input.into_array().cast(DType::Primitive(PType::I64, Nullable)).unwrap();
+        let input =
+            PrimitiveArray::from_option_iter([Some(9i16), Some(i16::MIN), None, Some(i16::MAX)]);
+        let cast = input
+            .into_array()
+            .cast(DType::Primitive(PType::I64, Nullable))
+            .unwrap();
         let mut ctx = SESSION.create_execution_ctx();
         let exporter = try_widen(&cast, &mut ctx).unwrap().unwrap();
         let mut chunk = DataChunk::new([LogicalType::new(cpp::duckdb_type::DUCKDB_TYPE_BIGINT)]);
-        exporter.export(1, 3, chunk.get_vector_mut(0), &mut ctx).unwrap();
+        exporter
+            .export(1, 3, chunk.get_vector_mut(0), &mut ctx)
+            .unwrap();
         chunk.set_len(3);
         let v = chunk.get_vector(0);
         assert_eq!(v.as_slice_with_len::<i64>(3)[0], i64::from(i16::MIN));
         assert_eq!(v.as_slice_with_len::<i64>(3)[2], i64::from(i16::MAX));
-        assert!(String::try_from(&*chunk).unwrap().contains("-32768, NULL, 32767"));
+        assert!(
+            String::try_from(&*chunk)
+                .unwrap()
+                .contains("-32768, NULL, 32767")
+        );
     }
 
     #[test]

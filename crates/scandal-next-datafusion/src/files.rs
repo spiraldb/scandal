@@ -7,11 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
-use {
-    std::os::fd::AsRawFd,
-    std::os::unix::fs::FileExt,
-    vortex_buffer::ByteBufferMut,
-};
+use {std::os::fd::AsRawFd, std::os::unix::fs::FileExt, vortex_buffer::ByteBufferMut};
 
 use datafusion::catalog::Session;
 use datafusion::datasource::listing::ListingTableUrl;
@@ -224,9 +220,8 @@ impl FileOps for Local {
             let offset = libc::off_t::try_from(span.offset)?;
             // SAFETY: iov describes the exclusive spare slice above, and
             // the descriptor and buffer stay live through the syscall.
-            let rc = unsafe {
-                libc::preadv2(self.file.as_raw_fd(), &iov, 1, offset, libc::RWF_NOWAIT)
-            };
+            let rc =
+                unsafe { libc::preadv2(self.file.as_raw_fd(), &iov, 1, offset, libc::RWF_NOWAIT) };
             let n = if rc < 0 {
                 let error = std::io::Error::last_os_error();
                 match error.raw_os_error() {
@@ -301,7 +296,11 @@ impl Files {
         Ok(files)
     }
 
-    pub(crate) fn new(places: Vec<Location>, store: Arc<Store>, table: Option<String>) -> VortexResult<Arc<Self>> {
+    pub(crate) fn new(
+        places: Vec<Location>,
+        store: Arc<Store>,
+        table: Option<String>,
+    ) -> VortexResult<Arc<Self>> {
         let link = if places.iter().all(|p| matches!(p, Location::Path(_))) {
             LinkEstimate::LOCAL_DISK
         } else {
@@ -330,7 +329,8 @@ impl Files {
         Some(self.0.locations[i].format().ok()?.open(
             u32::try_from(i).ok()?,
             version.len(),
-            session, self.3.as_deref().unwrap_or_default(),
+            session,
+            self.3.as_deref().unwrap_or_default(),
         ))
     }
 
@@ -422,7 +422,9 @@ impl Files {
         let location = &self.0.locations[i];
         let object = u32::try_from(i)?;
         let trailer = if let Location::Object(store, url) = location
-            && self.1.is_empty() && self.3.is_none() && self.0.version(i).is_none()
+            && self.1.is_empty()
+            && self.3.is_none()
+            && self.0.version(i).is_none()
         {
             let options = GetOptions {
                 range: Some(GetRange::Suffix(Span::TRAILER_BYTES)),
@@ -463,9 +465,7 @@ impl Files {
             .ok_or_else(|| vortex_err!("missing schema footer"))?;
         let progress = Arc::new(Notify::new());
         let wake = Arc::clone(&progress);
-        let load = Load::with_bank(&root, session, &[], bank, move || {
-            wake.notify_one()
-        });
+        let load = Load::with_bank(&root, session, &[], bank, move || wake.notify_one());
         let mut load = load.with_link(
             Some(Arc::clone(&self.1)),
             Arc::clone(&self.2),

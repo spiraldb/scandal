@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use scandal::plan::{FieldMapping, SchemaEvolution};
-use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::ExecutionCtx;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure};
@@ -37,13 +37,25 @@ impl Directory {
                 } else if SchemaEvolution::is_safe_promotion(&types[i], &ty) {
                     types[i] = ty;
                 } else {
-                    vortex_ensure!(SchemaEvolution::is_safe_promotion(&ty, &types[i]), "incompatible types for {name}");
+                    vortex_ensure!(
+                        SchemaEvolution::is_safe_promotion(&ty, &types[i]),
+                        "incompatible types for {name}"
+                    );
                 }
             }
         }
-        let dtype = DType::Struct(StructFields::try_new(names.into(), types)?, Nullability::NonNullable);
-        Self::bind(Arc::clone(&files[0]), files.len(), move |i| Some(Cell::ready(Arc::clone(&files[i]))),
-            dtype, columns, ctx)
+        let dtype = DType::Struct(
+            StructFields::try_new(names.into(), types)?,
+            Nullability::NonNullable,
+        );
+        Self::bind(
+            Arc::clone(&files[0]),
+            files.len(),
+            move |i| Some(Cell::ready(Arc::clone(&files[i]))),
+            dtype,
+            columns,
+            ctx,
+        )
     }
 
     /// Each column has one value per file in listing order.
@@ -61,8 +73,14 @@ impl Directory {
         if files > 1 {
             // A later file can omit even a required field of the first file.
             let fields = dtype.as_struct_fields();
-            let types = fields.fields().map(|ty| if ty.is_nested() { ty } else { ty.as_nullable() }).collect();
-            dtype = DType::Struct(StructFields::new(fields.names().clone(), types), Nullability::NonNullable);
+            let types = fields
+                .fields()
+                .map(|ty| if ty.is_nested() { ty } else { ty.as_nullable() })
+                .collect();
+            dtype = DType::Struct(
+                StructFields::new(fields.names().clone(), types),
+                Nullability::NonNullable,
+            );
         }
         Self::bind(first, files, footer, dtype, columns, ctx)
     }
@@ -75,7 +93,10 @@ impl Directory {
         columns: Vec<(String, Vec<Scalar>)>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Arc<Plan>> {
-        vortex_ensure!((1..=Self::MAX_FILES).contains(&files), "invalid file count {files}");
+        vortex_ensure!(
+            (1..=Self::MAX_FILES).contains(&files),
+            "invalid file count {files}"
+        );
         let fields = physical.as_struct_fields();
         let mut names = fields.names().iter().cloned().collect::<Vec<_>>();
         let mut types = fields.fields().collect::<Vec<_>>();
@@ -85,15 +106,29 @@ impl Directory {
         for (name, column) in columns {
             vortex_ensure!(column.len() == files, "expected {files} values for {name}");
             let ty = column[0].dtype().clone();
-            vortex_ensure!(column.iter().all(|s| s.dtype() == &ty), "inconsistent type for {name}");
+            vortex_ensure!(
+                column.iter().all(|s| s.dtype() == &ty),
+                "inconsistent type for {name}"
+            );
             vortex_ensure!(fields.find(&name).is_none(), "duplicate column {name}");
             names.push(name.into());
             types.push(ty.clone());
-            let zones = column.iter().map(|v| Zone::from_constant(v, Self::STRIDE)).collect::<Vec<_>>();
-            evidence.push(Some(Cell::ready(ZoneTable::from_zones(ty, Arc::clone(&ends), &zones, ctx)?)));
+            let zones = column
+                .iter()
+                .map(|v| Zone::from_constant(v, Self::STRIDE))
+                .collect::<Vec<_>>();
+            evidence.push(Some(Cell::ready(ZoneTable::from_zones(
+                ty,
+                Arc::clone(&ends),
+                &zones,
+                ctx,
+            )?)));
             values.push(column);
         }
-        let dtype = DType::Struct(StructFields::try_new(names.into(), types)?, Nullability::NonNullable);
+        let dtype = DType::Struct(
+            StructFields::try_new(names.into(), types)?,
+            Nullability::NonNullable,
+        );
         let table = SchemaEvolution::new(physical)?;
         let bind = move |i: usize, file: &Arc<Plan>| {
             if file.dtype() == &dtype && values.is_empty() {
@@ -108,9 +143,13 @@ impl Directory {
         let root = Self::discover(first, files, move |i| {
             let cell = footer(i)?;
             let bind = Arc::clone(&bind);
-            Some(Cell::read(cell, move |file| Ok(Step::Ready(bind(i, &file)?, 0))))
+            Some(Cell::read(cell, move |file| {
+                Ok(Step::Ready(bind(i, &file)?, 0))
+            }))
         })?;
-        if files == 1 || evidence.iter().all(Option::is_none) { return Ok(root) }
+        if files == 1 || evidence.iter().all(Option::is_none) {
+            return Ok(root);
+        }
         let mut root = Arc::into_inner(root).expect("fresh directory");
         root.evidence.push(Evidence::Zones(Arc::new(move |path| {
             let [field] = path else { return None };
@@ -120,7 +159,11 @@ impl Directory {
     }
 }
 
-fn project(file: &Arc<Plan>, dtype: &DType, mapping: &Arc<Vec<FieldMapping>>) -> VortexResult<Arc<Plan>> {
+fn project(
+    file: &Arc<Plan>,
+    dtype: &DType,
+    mapping: &Arc<Vec<FieldMapping>>,
+) -> VortexResult<Arc<Plan>> {
     let source = Arc::clone(file);
     let map = Arc::clone(mapping);
     let rows = file.rows();
@@ -128,41 +171,65 @@ fn project(file: &Arc<Plan>, dtype: &DType, mapping: &Arc<Vec<FieldMapping>>) ->
     let mut plan = match file.shape() {
         Shape::Concat { row_ends, .. } => {
             let schema = dtype.clone();
-            Plan::lazy(dtype.clone(), Arc::clone(row_ends), move |i| project(&source.get(i)?, &schema, &map))?
+            Plan::lazy(dtype.clone(), Arc::clone(row_ends), move |i| {
+                project(&source.get(i)?, &schema, &map)
+            })?
         }
-        Shape::Struct { .. } => Plan::group(rows, dtype.clone(), Children::new(move |i| {
-            match &map[i] {
+        Shape::Struct { .. } => Plan::group(
+            rows,
+            dtype.clone(),
+            Children::new(move |i| match &map[i] {
                 FieldMapping::Physical(field) => {
                     let child = source.field(field.0)?;
                     let target = fields.field_by_index(i).expect("mapped field");
                     if child.dtype() == &target {
                         Ok(child)
                     } else if child.dtype().as_nullable() == target {
-                        ColumnPlan::nullable(child, Arc::new(ColumnPlan::constant(rows, Scalar::from(true)))).map(Arc::new)
+                        ColumnPlan::nullable(
+                            child,
+                            Arc::new(ColumnPlan::constant(rows, Scalar::from(true))),
+                        )
+                        .map(Arc::new)
                     } else {
-                        Ok(Arc::new(ColumnPlan::array(rows, target.clone(), child.array_value()?, move |array| {
-                            array.as_ref().clone().cast(target.clone())
-                        })))
+                        Ok(Arc::new(ColumnPlan::array(
+                            rows,
+                            target.clone(),
+                            child.array_value()?,
+                            move |array| array.as_ref().clone().cast(target.clone()),
+                        )))
                     }
-                },
+                }
                 FieldMapping::Constant(s) => Ok(Arc::new(ColumnPlan::constant(rows, s.clone()))),
                 _ => vortex_bail!("unsupported directory field"),
-            }
-        }))?,
+            }),
+        )?,
         Shape::Unopened(cell) => {
             let target = dtype.clone();
-            Plan::unopened(rows, dtype.clone(), Cell::read(cell.clone(), move |file| {
-                Ok(Step::Ready(project(&file, &target, &map)?, 0))
-            }))
+            Plan::unopened(
+                rows,
+                dtype.clone(),
+                Cell::read(cell.clone(), move |file| {
+                    Ok(Step::Ready(project(&file, &target, &map)?, 0))
+                }),
+            )
         }
         _ => vortex_bail!("expected a file or row group"),
     };
     plan.dense = file.dense;
     // Reuse ordinal evidence only while the physical schema is an unchanged prefix.
-    if file.dtype().as_struct_fields().fields().enumerate().all(|(i, ty)| {
-        matches!(mapping.get(i), Some(FieldMapping::Physical(field)) if field.0 == i)
-            && dtype.as_struct_fields().field_by_index(i).is_some_and(|t| t.eq_ignore_nullability(&ty))
-    }) {
+    if file
+        .dtype()
+        .as_struct_fields()
+        .fields()
+        .enumerate()
+        .all(|(i, ty)| {
+            matches!(mapping.get(i), Some(FieldMapping::Physical(field)) if field.0 == i)
+                && dtype
+                    .as_struct_fields()
+                    .field_by_index(i)
+                    .is_some_and(|t| t.eq_ignore_nullability(&ty))
+        })
+    {
         plan.evidence.clone_from(&file.evidence);
     }
     Ok(Arc::new(plan))

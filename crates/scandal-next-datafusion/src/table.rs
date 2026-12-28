@@ -5,16 +5,14 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use arrow_schema::{DataType, Field, SchemaRef};
-use vortex_array::ExecutionCtx;
-use vortex_array::scalar::Scalar;
-use datafusion::common::{ScalarValue, plan_datafusion_err};
 use async_trait::async_trait;
-use futures::{TryStreamExt, StreamExt, stream};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{ColumnStatistics, Result};
+use datafusion::common::{ScalarValue, plan_datafusion_err};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
+use futures::{StreamExt, TryStreamExt, stream};
 use scandal_datafusion::expr::is_infallible;
 use scandal_datafusion::{
     PushedPredicate, TranslatedFilter, default_scandal_session, translate_logical_expr,
@@ -22,6 +20,8 @@ use scandal_datafusion::{
 use scandal_next::plan::{Directory, Plan};
 use scandal_next::scan::Memory;
 use scandal_next::values::Store;
+use vortex_array::ExecutionCtx;
+use vortex_array::scalar::Scalar;
 use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
@@ -98,14 +98,34 @@ impl NextTable {
         locations: impl IntoIterator<Item = impl AsRef<str>>,
         store: Arc<Store>,
     ) -> Result<Self> {
-        Self::bind(state, expand(state, locations, None).await?, Some(store), None).await
+        Self::bind(
+            state,
+            expand(state, locations, None).await?,
+            Some(store),
+            None,
+        )
+        .await
     }
 
-    pub(crate) async fn bind(state: &dyn Session, inputs: Vec<Input>, store: Option<Arc<Store>>, table: Option<String>) -> Result<Self> {
+    pub(crate) async fn bind(
+        state: &dyn Session,
+        inputs: Vec<Input>,
+        store: Option<Arc<Store>>,
+        table: Option<String>,
+    ) -> Result<Self> {
         let pool = &state.runtime_env().memory_pool;
         let limit = crate::host::memory_limit(pool.memory_limit());
-        let store = store.unwrap_or_else(|| Store::with_workers(limit, state.config().target_partitions()));
-        Self::open_all(inputs, Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit), store, table, vec![], state.config().target_partitions()).await
+        let store =
+            store.unwrap_or_else(|| Store::with_workers(limit, state.config().target_partitions()));
+        Self::open_all(
+            inputs,
+            Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit),
+            store,
+            table,
+            vec![],
+            state.config().target_partitions(),
+        )
+        .await
     }
 
     /// As for a DataFusion listing, partition names and Arrow types come from the caller.
@@ -116,49 +136,88 @@ impl NextTable {
         filename: Option<&str>,
     ) -> Result<Self> {
         let inputs = expand(state, locations, None).await?;
-        let paths = inputs.iter().map(|(place, _)| match place {
-            Location::Path(path) => path.to_string_lossy().into_owned(),
-            Location::Object(_, url) => url.to_string(),
-        }).collect::<Vec<_>>();
+        let paths = inputs
+            .iter()
+            .map(|(place, _)| match place {
+                Location::Path(path) => path.to_string_lossy().into_owned(),
+                Location::Object(_, url) => url.to_string(),
+            })
+            .collect::<Vec<_>>();
         let session = default_scandal_session();
         let mut ctx = ExecutionCtx::new(session.clone());
         let mut columns = Vec::new();
         for (key, ty) in keys {
             let field = Field::new(key, ty.clone(), true);
-            let values = paths.iter().map(|path| {
-                let value = path.split('/').rev().skip(1).filter_map(|p| p.split_once('='))
-                    .find(|(name, _)| name == key)
-                    .ok_or_else(|| plan_datafusion_err!("no partition {key} in {path}"))?.1;
-                let scalar = if value == "__HIVE_DEFAULT_PARTITION__" {
-                    ScalarValue::try_from(ty)?
-                } else {
-                    ScalarValue::try_from_string(value.into(), ty)?
-                };
-                session.arrow().from_arrow_array(scalar.to_array()?, &field).map_err(to_df)?
-                    .execute_scalar(0, &mut ctx).map_err(to_df)
-            }).collect::<Result<_>>()?;
+            let values = paths
+                .iter()
+                .map(|path| {
+                    let value = path
+                        .split('/')
+                        .rev()
+                        .skip(1)
+                        .filter_map(|p| p.split_once('='))
+                        .find(|(name, _)| name == key)
+                        .ok_or_else(|| plan_datafusion_err!("no partition {key} in {path}"))?
+                        .1;
+                    let scalar = if value == "__HIVE_DEFAULT_PARTITION__" {
+                        ScalarValue::try_from(ty)?
+                    } else {
+                        ScalarValue::try_from_string(value.into(), ty)?
+                    };
+                    session
+                        .arrow()
+                        .from_arrow_array(scalar.to_array()?, &field)
+                        .map_err(to_df)?
+                        .execute_scalar(0, &mut ctx)
+                        .map_err(to_df)
+                })
+                .collect::<Result<_>>()?;
             columns.push((key.clone(), values));
         }
         if let Some(name) = filename {
-            columns.push((name.into(), paths.iter().map(|s| Scalar::from(s.as_str())).collect()));
+            columns.push((
+                name.into(),
+                paths.iter().map(|s| Scalar::from(s.as_str())).collect(),
+            ));
         }
         let pool = &state.runtime_env().memory_pool;
         let limit = crate::host::memory_limit(pool.memory_limit());
         let store = Store::with_workers(limit, state.config().target_partitions());
-        Self::open_all(inputs, Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit), store, None, columns, 1).await
+        Self::open_all(
+            inputs,
+            Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit),
+            store,
+            None,
+            columns,
+            1,
+        )
+        .await
     }
 
-    async fn open_all(inputs: Vec<Input>, bank: Arc<Memory>, store: Arc<Store>, table: Option<String>,
-        columns: Vec<(String, Vec<Scalar>)>, concurrency: usize) -> Result<Self> {
+    async fn open_all(
+        inputs: Vec<Input>,
+        bank: Arc<Memory>,
+        store: Arc<Store>,
+        table: Option<String>,
+        columns: Vec<(String, Vec<Scalar>)>,
+        concurrency: usize,
+    ) -> Result<Self> {
         let session = default_scandal_session();
-        let union = columns.is_empty() && inputs.len() > 1 && inputs.iter().any(|(_, meta)| meta.is_some());
+        let union =
+            columns.is_empty() && inputs.len() > 1 && inputs.iter().any(|(_, meta)| meta.is_some());
         let (places, metadata): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
-        if table.is_none() && places.iter().any(|p| matches!(p.format(), Ok(crate::Format::DuckDb))) {
+        if table.is_none()
+            && places
+                .iter()
+                .any(|p| matches!(p.format(), Ok(crate::Format::DuckDb)))
+        {
             return datafusion::common::plan_err!("use next_duckdb(path, table)");
         }
         let files = Files::new(places, store, table).map_err(to_df)?;
         for (i, meta) in metadata.into_iter().enumerate() {
-            if let Some(meta) = meta && matches!(files.0.locations[i], Location::Object(..)) {
+            if let Some(meta) = meta
+                && matches!(files.0.locations[i], Location::Object(..))
+            {
                 files.0.pin(i, Version::Store(meta)).map_err(to_df)?;
             }
         }
@@ -167,14 +226,23 @@ impl NextTable {
             let plans = stream::iter(0..files.len())
                 .map(|i| files.load(i, &session, Arc::clone(&bank)))
                 .buffered(concurrency.max(1))
-                .try_collect().await.map_err(to_df)?;
+                .try_collect()
+                .await
+                .map_err(to_df)?;
             Directory::union(plans, columns, &mut ctx)
         } else {
             let first = files.load(0, &session, bank).await.map_err(to_df)?;
             let directory = Arc::clone(&files);
             let recipes = session.clone();
-            Directory::with_columns(first, files.len(), move |i| directory.footer(i, &recipes), columns, &mut ctx)
-        }.map_err(to_df)?;
+            Directory::with_columns(
+                first,
+                files.len(),
+                move |i| directory.footer(i, &recipes),
+                columns,
+                &mut ctx,
+            )
+        }
+        .map_err(to_df)?;
         let schema = Arc::new(
             session
                 .arrow()

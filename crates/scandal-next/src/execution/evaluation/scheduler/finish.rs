@@ -57,7 +57,9 @@ impl<'a> Finish<'a> {
         let term = |i| change.filter(|c| c.0 == i).map_or(self.terms[i], |c| c.1);
         let mut best = (usize::MAX, 0.);
         for i in 0..self.terms.len() {
-            if term(i).omitted || term(i).guarded && best.0 != usize::MAX { continue }
+            if term(i).omitted || term(i).guarded && best.0 != usize::MAX {
+                continue;
+            }
             let mut paid = SmallVec::<[usize; 16]>::new();
             if let Some(k) = self.prepaid {
                 paid.extend(self.shared[k].iter().map(|x| x.0));
@@ -65,25 +67,40 @@ impl<'a> Finish<'a> {
             let mut sum = Term::default();
             for j in std::iter::once(i).chain((0..self.terms.len()).filter(|&j| j != i)) {
                 let mut item = term(j);
-                if item.omitted { continue }
+                if item.omitted {
+                    continue;
+                }
                 if let Some(bill) = self.shared.get(j) {
                     let start = paid.len();
                     for &(key, ns) in bill {
-                        if paid.contains(&key) { item.cost -= ns } else { paid.push(key) }
+                        if paid.contains(&key) {
+                            item.cost -= ns
+                        } else {
+                            paid.push(key)
+                        }
                     }
-                    if !bill.is_empty() && paid.len() == start { item.cost -= self.wait }
+                    if !bill.is_empty() && paid.len() == start {
+                        item.cost -= self.wait
+                    }
                     item.cost = item.cost.max(0.);
                 }
                 sum = sum.then(item);
             }
-            if best.0 == usize::MAX || sum.total() < best.1 { best = (i, sum.total()) }
+            if best.0 == usize::MAX || sum.total() < best.1 {
+                best = (i, sum.total())
+            }
         }
         best
     }
 
     // A passive proof can only avoid work still outstanding after the
     // winner. Its exact inputs have been bought even if another term uses them.
-    pub fn remaining(&self, tail: &'a mut [Term], head: usize, residual: Option<(usize, f64)>) -> Self {
+    pub fn remaining(
+        &self,
+        tail: &'a mut [Term],
+        head: usize,
+        residual: Option<(usize, f64)>,
+    ) -> Self {
         let mut prepaid = None;
         if let Some((k, cost)) = residual {
             tail[k].cost = (cost - tail[k].cpu).max(0.);
@@ -91,7 +108,11 @@ impl<'a> Finish<'a> {
             tail[head].omitted = true;
             prepaid = (!self.shared.is_empty()).then_some(head);
         }
-        let mut rest = Self { terms: tail, prepaid, ..*self };
+        let mut rest = Self {
+            terms: tail,
+            prepaid,
+            ..*self
+        };
         rest.best = rest.rank(None);
         rest
     }
@@ -389,7 +410,13 @@ mod tests {
                         let mut bids = [f64::INFINITY; 7];
                         let mut order = (0..kept).chain([k]).collect::<Vec<_>>();
                         visit(&mut order, 0, &terms, shared, &mut bids);
-                        let cost = plan.changed(k, Term { omitted: false, ..terms[k] });
+                        let cost = plan.changed(
+                            k,
+                            Term {
+                                omitted: false,
+                                ..terms[k]
+                            },
+                        );
                         assert_eq!(cost, bids[1]);
                         expected = expected.min(bids[1]);
                         actual = actual.min(cost);

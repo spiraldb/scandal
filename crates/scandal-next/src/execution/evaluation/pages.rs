@@ -306,7 +306,11 @@ impl Program {
         // A file's own zones can exclude it before we visit a group or
         // open a layout. The delete flag is synthetic, outside the schema.
         let mut facts = vec![];
-        for (i, field) in fields[..data].iter().enumerate().filter(|(i, _)| tested(*i)) {
+        for (i, field) in fields[..data]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| tested(*i))
+        {
             facts.extend(
                 plan.zone_cells(&field.path, false)
                     .filter(|(_, cell)| cell.inputs().is_empty())

@@ -57,7 +57,10 @@ fn partial_merges_use_only_proven_widths() -> VortexResult<()> {
             }
         }
         // Decimal partials are DECIMAL(38, scale) even for narrow inputs.
-        assert!(plan.contains("Grouped Keys") && plan.contains(merge), "{measure} {plan}");
+        assert!(
+            plan.contains("Grouped Keys") && plan.contains(merge),
+            "{measure} {plan}"
+        );
     }
     Ok(())
 }

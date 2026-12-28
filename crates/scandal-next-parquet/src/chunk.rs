@@ -124,7 +124,9 @@ impl Chunk {
     }
 
     pub fn meta(&self) -> &ColumnChunkMetaData {
-        self.footer.column(self.group, self.leaf).vortex_expect("validated chunk")
+        self.footer
+            .column(self.group, self.leaf)
+            .vortex_expect("validated chunk")
     }
 
     pub fn holding(&self, plan: Plan) -> VortexResult<Plan> {
@@ -264,7 +266,11 @@ impl Chunk {
             pages.push(Arc::new(plan));
         }
         vortex_ensure!(rows == self.rows, "wrong Parquet chunk length");
-        let dtype = if coded { keys.dtype() } else { self.output.clone() };
+        let dtype = if coded {
+            keys.dtype()
+        } else {
+            self.output.clone()
+        };
         let plan = Plan::concat(dtype, pages)?;
         match dict {
             Some(d) => plan.holding_column(&d.values),

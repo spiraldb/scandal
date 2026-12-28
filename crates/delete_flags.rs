@@ -14,7 +14,9 @@ pub fn flags(
     session: &VortexSession,
 ) -> VortexResult<ColumnPlan> {
     let flags = ColumnPlan::flags(rows, set);
-    let Some(deleted) = count else { return Ok(flags) };
+    let Some(deleted) = count else {
+        return Ok(flags);
+    };
     vortex_ensure!(deleted <= rows, "invalid deletion count");
     if rows == 0 {
         return Ok(flags);

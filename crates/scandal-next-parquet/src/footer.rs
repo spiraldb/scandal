@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use vortex_buffer::ByteBuffer;
 
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
-use parquet::file::metadata::{FooterTail, ParquetMetaData, RowGroupMetaData, ColumnChunkMetaData};
+use parquet::file::metadata::{ColumnChunkMetaData, FooterTail, ParquetMetaData, RowGroupMetaData};
 use scandal_next::plan::{Cell, Plan, Span, Step};
 use scandal_parquet::ParquetSchemaMap;
 use vortex_error::{VortexResult, vortex_err};
@@ -49,10 +49,14 @@ impl Footer {
     }
 
     pub fn group(&self, group: usize, leaf: usize) -> VortexResult<&RowGroupMetaData> {
-        let Some(index) = &self.index else { return Ok(self.metadata.row_group(group)) };
+        let Some(index) = &self.index else {
+            return Ok(self.metadata.row_group(group));
+        };
         let schema = self.metadata.file_metadata().schema_descr();
-        let column = self.columns[leaf].get_or_init(|| index.column(schema, leaf))
-            .as_ref().map_err(Clone::clone)?;
+        let column = self.columns[leaf]
+            .get_or_init(|| index.column(schema, leaf))
+            .as_ref()
+            .map_err(Clone::clone)?;
         index.group(column, schema, group, leaf, &self.fallback)
     }
 
@@ -151,12 +155,16 @@ fn open_file(
             };
             let (metadata, index) = match groups::decode(&bytes, full) {
                 Some(parsed) => parsed,
-                None => (groups::legacy(&bytes).map_err(|e| vortex_err!("{e}"))?, None),
+                None => (
+                    groups::legacy(&bytes).map_err(|e| vortex_err!("{e}"))?,
+                    None,
+                ),
             };
             let metadata = Arc::new(metadata);
             // Only bytes before the Thrift metadata can serve subsequent reads.
             let payload = end.saturating_sub(size);
-            let weight = metadata.memory_size() + payload + index.as_ref().map_or(0, index::Index::weight);
+            let weight =
+                metadata.memory_size() + payload + index.as_ref().map_or(0, index::Index::weight);
             let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &decode)?;
             Ok(Step::Ready(
                 Parsed {
@@ -177,7 +185,9 @@ fn open_file(
             len,
             parsed: Arc::clone(&parsed),
             fallback: OnceLock::new(),
-            columns: parsed.index.iter()
+            columns: parsed
+                .index
+                .iter()
                 .flat_map(|_| parsed.metadata.file_metadata().schema_descr().columns())
                 .map(|_| OnceLock::new())
                 .collect(),

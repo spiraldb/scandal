@@ -330,9 +330,14 @@ fn next_computed_and_unnested_slots_match_native() -> VortexResult<()> {
         "COPY (SELECT *, id > 2 AS flag FROM (VALUES (1, 'a repeated out of line value', [1,2,NULL]), (2, NULL, []),
         (3,'x',NULL), (4,'a repeated out of line value',[2,5,6])) t(id,s,xs)) TO '{path}' (FORMAT parquet)"
     ))?;
-    let slice = |source: &str| rows(&conn, &format!(
-        "SELECT id, s, xs::VARCHAR FROM (SELECT id,s,xs FROM {source}('{path}') WHERE id BETWEEN 3 AND 4 OFFSET 0) ORDER BY id"
-    ));
+    let slice = |source: &str| {
+        rows(
+            &conn,
+            &format!(
+                "SELECT id, s, xs::VARCHAR FROM (SELECT id,s,xs FROM {source}('{path}') WHERE id BETWEEN 3 AND 4 OFFSET 0) ORDER BY id"
+            ),
+        )
+    };
     check_rows(&slice("read_parquet")?, &slice("next_parquet")?, "slice");
     for (query, marker) in [
         (
@@ -463,12 +468,20 @@ fn snapshots_outlive_handle_eviction() -> VortexResult<()> {
     let conn = db.connect()?;
     conn.query("SET threads=4")?;
     let base = dir.path().display();
-    conn.query(&format!("COPY (SELECT 7 AS id) TO '{base}/seed.parquet' (FORMAT parquet)"))?;
+    conn.query(&format!(
+        "COPY (SELECT 7 AS id) TO '{base}/seed.parquet' (FORMAT parquet)"
+    ))?;
     for i in 0..3000 {
-        std::fs::hard_link(dir.path().join("seed.parquet"), dir.path().join(format!("{i}.parquet")))?;
+        std::fs::hard_link(
+            dir.path().join("seed.parquet"),
+            dir.path().join(format!("{i}.parquet")),
+        )?;
     }
     let check = |prefix: &str| -> VortexResult<()> {
-        let paths = (0..3000).map(|i| format!("'{prefix}/{i}.parquet'")).collect::<Vec<_>>().join(",");
+        let paths = (0..3000)
+            .map(|i| format!("'{prefix}/{i}.parquet'"))
+            .collect::<Vec<_>>()
+            .join(",");
         let sql = format!("SELECT sum(id) FROM next_parquet([{paths}])");
         check_rows(&[vec![HugeInt(21000)]], &rows(&conn, &sql)?, prefix);
         Ok(())
@@ -484,7 +497,7 @@ fn snapshots_outlive_handle_eviction() -> VortexResult<()> {
     }
     conn.query("SET GLOBAL enable_external_file_cache=false")?;
     let server = FileServer::start(dir.path().to_owned())?;
-    check(&format!("http://{}",server.addr))
+    check(&format!("http://{}", server.addr))
 }
 
 #[test]
@@ -494,9 +507,14 @@ fn bind_opens_only_the_schema_file() -> VortexResult<()> {
     scandal_duckdb::initialize(&db)?;
     let conn = db.connect()?;
     let base = dir.path().display();
-    conn.query(&format!("COPY (SELECT 7 AS id) TO '{base}/seed.parquet' (FORMAT parquet)"))?;
+    conn.query(&format!(
+        "COPY (SELECT 7 AS id) TO '{base}/seed.parquet' (FORMAT parquet)"
+    ))?;
     for i in 0..9999 {
-        std::fs::hard_link(dir.path().join("seed.parquet"), dir.path().join(format!("{i}.parquet")))?;
+        std::fs::hard_link(
+            dir.path().join("seed.parquet"),
+            dir.path().join(format!("{i}.parquet")),
+        )?;
     }
     let sql = format!("EXPLAIN SELECT id FROM next_parquet('{base}/*.parquet')");
     eprintln!("native bind begins");
@@ -508,7 +526,10 @@ fn bind_opens_only_the_schema_file() -> VortexResult<()> {
     let start = std::time::Instant::now();
     let result = conn.query(&sql);
     let peak = IO.peak_open_files.load(Ordering::Relaxed) - before;
-    eprintln!("10,000 paths, EXPLAIN {} ms, peak {peak} handles", start.elapsed().as_millis());
+    eprintln!(
+        "10,000 paths, EXPLAIN {} ms, peak {peak} handles",
+        start.elapsed().as_millis()
+    );
     result?;
     assert_eq!(peak, 1);
     assert_eq!(IO.file_reads.load(Ordering::Relaxed) - reads, 1);
@@ -567,7 +588,10 @@ fn sources_path_columns() -> VortexResult<()> {
         for year in [2022, 2023] {
             let path = base.join(format!("yr={year}"));
             std::fs::create_dir(&path)?;
-            conn.query(&format!("COPY (SELECT {year}::BIGINT id) TO '{}/part.{format}' (FORMAT {format})", path.display()))?;
+            conn.query(&format!(
+                "COPY (SELECT {year}::BIGINT id) TO '{}/part.{format}' (FORMAT {format})",
+                path.display()
+            ))?;
         }
         let pattern = format!("{}/*/*.{}", base.display(), format);
         for options in ["filename='src'", "filename='src', hive_partitioning=true"] {
@@ -588,13 +612,26 @@ fn sources_empty_and_union() -> VortexResult<()> {
     let conn = db.connect()?;
     let path = dir.path().display();
     for format in ["parquet", "vortex"] {
-        let empty = format!("SELECT empty FROM next_{format}('{path}/*.{format}', allow_empty=true)");
+        let empty =
+            format!("SELECT empty FROM next_{format}('{path}/*.{format}', allow_empty=true)");
         assert!(rows(&conn, &empty)?.is_empty());
-        for (i, select) in ["42::INTEGER AS id, 'a' AS v", "'b' AS v, 9000000000::BIGINT AS id, 3 AS n"].iter().enumerate() {
-            conn.query(&format!("COPY (SELECT {select}) TO '{path}/{i}.{format}' (FORMAT {format})"))?;
+        for (i, select) in [
+            "42::INTEGER AS id, 'a' AS v",
+            "'b' AS v, 9000000000::BIGINT AS id, 3 AS n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            conn.query(&format!(
+                "COPY (SELECT {select}) TO '{path}/{i}.{format}' (FORMAT {format})"
+            ))?;
         }
-        let sql = format!("SELECT id, v, n FROM next_{format}('{path}/*.{format}', union_by_name=true) ORDER BY id");
-        let native = format!("SELECT id, v, n FROM read_parquet('{path}/*.parquet', union_by_name=true) ORDER BY id");
+        let sql = format!(
+            "SELECT id, v, n FROM next_{format}('{path}/*.{format}', union_by_name=true) ORDER BY id"
+        );
+        let native = format!(
+            "SELECT id, v, n FROM read_parquet('{path}/*.parquet', union_by_name=true) ORDER BY id"
+        );
         check_rows(&rows(&conn, &native)?, &rows(&conn, &sql)?, &sql);
     }
     Ok(())

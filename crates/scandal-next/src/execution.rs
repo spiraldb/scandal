@@ -66,7 +66,11 @@ impl Program {
         let membership = evaluation::Membership::bind(&query, &session);
         let extrema = evaluation::extrema(&query, limit);
         Ok(Self {
-            rates: query.conditions.iter().map(|t| (Goal::Test(t.id()), Ledger::default())).collect(),
+            rates: query
+                .conditions
+                .iter()
+                .map(|t| (Goal::Test(t.id()), Ledger::default()))
+                .collect(),
             plan,
             query,
             membership,

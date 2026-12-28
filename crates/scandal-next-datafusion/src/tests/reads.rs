@@ -429,26 +429,45 @@ async fn a_late_partition_replaces_aborted_reads() {
 async fn sources_prefix_uses_one_listing_and_one_footer() {
     let (gate, ctx, _) = gated(1, 1).await;
     gate.free();
-    let batch = RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(vec![4])) as ArrayRef)]).unwrap();
+    let batch =
+        RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(vec![4])) as ArrayRef)])
+            .unwrap();
     let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
     writer.write(&batch).unwrap();
     let bytes = writer.into_inner().unwrap();
     for i in 0..10_000 {
-        gate.put(&format!("many/{i:04}.parquet").into(), bytes.clone().into()).await.unwrap();
+        gate.put(&format!("many/{i:04}.parquet").into(), bytes.clone().into())
+            .await
+            .unwrap();
     }
-    let counts = || (gate.lists.swap(0, SeqCst), gate.heads.swap(0, SeqCst), gate.asked.swap(0, SeqCst));
+    let counts = || {
+        (
+            gate.lists.swap(0, SeqCst),
+            gate.heads.swap(0, SeqCst),
+            gate.asked.swap(0, SeqCst),
+        )
+    };
     counts();
-    let table = NextTable::open_partitioned(&ctx.state(), ["gate://disk/many/"], &[], Some("filename")).await.unwrap();
+    let table =
+        NextTable::open_partitioned(&ctx.state(), ["gate://disk/many/"], &[], Some("filename"))
+            .await
+            .unwrap();
     assert_eq!(table.files().len(), 10_000);
-    assert_eq!(counts(), (1,0,1));
-    ctx.register_parquet("native", "gate://disk/many/", Default::default()).await.unwrap();
+    assert_eq!(counts(), (1, 0, 1));
+    ctx.register_parquet("native", "gate://disk/many/", Default::default())
+        .await
+        .unwrap();
     let native = counts();
     eprintln!("10k native LIST HEAD GET {native:?}");
-    let union = NextTable::open_in(&ctx.state(), ["gate://disk/many/"]).await.unwrap();
+    let union = NextTable::open_in(&ctx.state(), ["gate://disk/many/"])
+        .await
+        .unwrap();
     let requests = counts();
     eprintln!("10k union LIST HEAD GET {requests:?}");
     assert!(native.0 + native.1 + native.2 >= requests.0 + requests.1 + requests.2);
     assert_eq!(union.files().len(), 10_000);
-    let subset = NextTable::open_in(&ctx.state(), ["gate://disk/many/000?.parquet"]).await.unwrap();
+    let subset = NextTable::open_in(&ctx.state(), ["gate://disk/many/000?.parquet"])
+        .await
+        .unwrap();
     assert_eq!(subset.files().len(), 10);
 }

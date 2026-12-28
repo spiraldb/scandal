@@ -1,7 +1,7 @@
 //! DuckDB still owns LIMIT and OFFSET. Only the bounded scan underneath is optional.
 
-use std::sync::atomic::Ordering;
 use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
+use std::sync::atomic::Ordering;
 
 use super::{Database, VortexResult, assert_same, rows, tempdir};
 

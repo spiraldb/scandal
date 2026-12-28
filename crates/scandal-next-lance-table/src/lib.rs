@@ -16,9 +16,7 @@ use prost::Message;
 use scandal::plan::FieldOrdinal;
 use scandal_lance_file::schema_dtype;
 use scandal_next::fields::Path;
-use scandal_next::plan::{
-    Cell, Children, ColumnPlan, Directory, Object, Plan, Span, Step,
-};
+use scandal_next::plan::{Cell, Children, ColumnPlan, Directory, Object, Plan, Span, Step};
 use scandal_next_lance::{Columns, open_columns};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;

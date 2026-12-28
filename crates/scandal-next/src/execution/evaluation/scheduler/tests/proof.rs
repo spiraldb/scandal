@@ -333,14 +333,20 @@ fn advisory_scan(change: u64) -> (u64, u64) {
     let ends = (1..=256).collect::<Vec<_>>();
     let a = ints((0..256).map(|i| i64::from(i >= change)), &ends, 0);
     let dtype = a.dtype().clone();
-    let pages = (1..=256).map(|i| {
-        Arc::new(ColumnPlan::array(
-            1,
-            dtype.clone(),
-            Span { object: 0, offset: i * 16384, len: 8192 },
-            |_| Ok(PrimitiveArray::from_iter([0i64]).into_array()),
-        ))
-    }).collect();
+    let pages = (1..=256)
+        .map(|i| {
+            Arc::new(ColumnPlan::array(
+                1,
+                dtype.clone(),
+                Span {
+                    object: 0,
+                    offset: i * 16384,
+                    len: 8192,
+                },
+                |_| Ok(PrimitiveArray::from_iter([0i64]).into_array()),
+            ))
+        })
+        .collect();
     let plan = table(vec![a, Arc::new(ColumnPlan::concat(dtype, pages).unwrap())]);
     let advice = Advice::new(small_keys().bind(plan.dtype()).unwrap()).unwrap();
     let query = Query {
@@ -348,14 +354,27 @@ fn advisory_scan(change: u64) -> (u64, u64) {
         ordered: false,
         wanted: Wanted::Candidates(vec![advice]),
         filter: None,
-        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()]).unwrap(),
+        emit: Path::project(
+            plan.dtype(),
+            vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()],
+        )
+        .unwrap(),
     };
-    let scan = Program::new(plan, query, session.clone()).unwrap().drive(Config {
-        link: LinkEstimate { latency_ns: 0, bytes_per_s: 1_000_000_000 },
-        workers: 1,
-        reads: 1,
-        ..Config::new(session)
-    }, false).unwrap();
+    let scan = Program::new(plan, query, session.clone())
+        .unwrap()
+        .drive(
+            Config {
+                link: LinkEstimate {
+                    latency_ns: 0,
+                    bytes_per_s: 1_000_000_000,
+                },
+                workers: 1,
+                reads: 1,
+                ..Config::new(session)
+            },
+            false,
+        )
+        .unwrap();
     let clock = AtomicU64::new(1);
     let now = || clock.fetch_add(1, Relaxed);
     let mut worker = scan.driver().unwrap();
@@ -409,15 +428,22 @@ fn only_sustained_host_work_pays_for_a_partial_cut() {
         let query = Query {
             rows: None,
             ordered: false,
-            wanted: Wanted::Candidates(vec![Advice::new(small_keys().bind(plan.dtype()).unwrap()).unwrap()]),
+            wanted: Wanted::Candidates(vec![
+                Advice::new(small_keys().bind(plan.dtype()).unwrap()).unwrap(),
+            ]),
             filter: None,
             emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
         };
-        let scan = scan::Scan::open(plan, query, Config {
-            workers: 1,
-            reads: 1,
-            ..Config::new(scandal::session::new_scan_session())
-        }).unwrap();
+        let scan = scan::Scan::open(
+            plan,
+            query,
+            Config {
+                workers: 1,
+                reads: 1,
+                ..Config::new(scandal::session::new_scan_session())
+            },
+        )
+        .unwrap();
         let mut worker = scan.worker();
         let clock = AtomicU64::new(1);
         let now = || clock.fetch_add(1, Relaxed);
@@ -431,7 +457,14 @@ fn only_sustained_host_work_pays_for_a_partial_cut() {
                 }
                 Progress::Output(batch) => {
                     worker.handoff(gap.map(|_| now()));
-                    clock.fetch_add(if rows == 0 { 1_000_000 } else { gap.unwrap_or_default() }, Relaxed);
+                    clock.fetch_add(
+                        if rows == 0 {
+                            1_000_000
+                        } else {
+                            gap.unwrap_or_default()
+                        },
+                        Relaxed,
+                    );
                     rows += batch.rows.len();
                 }
                 Progress::Done => return rows,
@@ -452,7 +485,11 @@ fn a_passive_map_retires_when_the_first_test_rejects() {
     let b = ColumnPlan::array(
         1,
         DType::Primitive(PType::I64, NonNullable),
-        Span { object: 0, offset: 1_000, len: 500_000 },
+        Span {
+            object: 0,
+            offset: 1_000,
+            len: 500_000,
+        },
         |_| panic!("the map excludes b"),
     );
     let plan = table(vec![a, zoned(b, 100, 1, [2].into_iter())]);
@@ -461,13 +498,23 @@ fn a_passive_map_retires_when_the_first_test_rejects() {
         vortex_expr::lt(vortex_expr::col("b"), vortex_expr::lit(1i64)),
     );
     let query = Query {
-        rows: None, ordered: false, wanted: Wanted::All,
+        rows: None,
+        ordered: false,
+        wanted: Wanted::All,
         filter: Some(filter.bind(plan.dtype()).unwrap()),
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
     };
     let session = scandal::session::new_scan_session();
-    let config = Config { reads: 2, workers: 2, link: LinkEstimate::OBJECT_STORE, ..Config::new(session.clone()) };
-    let scan = Program::new(plan, query, session).unwrap().drive(config, false).unwrap();
+    let config = Config {
+        reads: 2,
+        workers: 2,
+        link: LinkEstimate::OBJECT_STORE,
+        ..Config::new(session.clone())
+    };
+    let scan = Program::new(plan, query, session)
+        .unwrap()
+        .drive(config, false)
+        .unwrap();
     let mut worker = scan.driver().unwrap();
     while !matches!(scan.step(&mut worker, &|| 1).unwrap(), Progress::Idle) {}
     let root = scan.root.load_full().unwrap();
@@ -491,7 +538,11 @@ fn a_second_page_must_earn_its_bytes_from_the_shared_wait() {
     let b = ColumnPlan::array(
         1,
         DType::Primitive(PType::I64, NonNullable),
-        Span { object: 0, offset: 1_000, len: 500_000 },
+        Span {
+            object: 0,
+            offset: 1_000,
+            len: 500_000,
+        },
         |_| unreachable!(),
     );
     let plan = table(vec![a, Arc::new(b)]);
@@ -507,12 +558,19 @@ fn a_second_page_must_earn_its_bytes_from_the_shared_wait() {
             wanted: Wanted::All,
             emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
         };
-        first_wave(scan::Scan::open(plan.clone(), query, Config {
-            workers: 1,
-            reads: 2,
-            link,
-            ..Config::new(scandal::session::new_scan_session())
-        }).unwrap())
+        first_wave(
+            scan::Scan::open(
+                plan.clone(),
+                query,
+                Config {
+                    workers: 1,
+                    reads: 2,
+                    link,
+                    ..Config::new(scandal::session::new_scan_session())
+                },
+            )
+            .unwrap(),
+        )
     };
     assert_eq!(ask(LinkEstimate::LOCAL_DISK), [0]);
     assert_eq!(ask(LinkEstimate::OBJECT_STORE), [0, 1_000]);

@@ -20,10 +20,13 @@ pub(crate) struct WorkerState {
 impl WorkerState {
     pub fn handoff(&mut self, now: Option<u64>) {
         if let Some((start, rows)) = &mut self.left {
-            if let Some(t) = now { *start = t } else { *rows = 0. }
+            if let Some(t) = now {
+                *start = t
+            } else {
+                *rows = 0.
+            }
         }
     }
-
 
     pub fn seat(&self) -> usize {
         self.worker.id()
@@ -268,9 +271,11 @@ impl Program {
         let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
         let records = Arc::new(Records::new(program.query.columns.len()));
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
-        for goal in [Goal::Host, Goal::Groups].into_iter().chain(
-            (0..program.query.columns.len()).flat_map(|i| [Goal::Field(i), Goal::Open(i)])
-        ).chain(tests.iter().map(|t| Goal::Test(t.id()))) {
+        for goal in [Goal::Host, Goal::Groups]
+            .into_iter()
+            .chain((0..program.query.columns.len()).flat_map(|i| [Goal::Field(i), Goal::Open(i)]))
+            .chain(tests.iter().map(|t| Goal::Test(t.id())))
+        {
             program.rates.entry(goal).or_default();
         }
         let mut learning = FxHashMap::default();
@@ -591,7 +596,14 @@ impl Scheduler {
         }
         left == n
     }
-    fn enqueue(&self, start: u64, inputs: f64, rows: RowSet, array: ArrayRef, credit: Vec<Backing>) {
+    fn enqueue(
+        &self,
+        start: u64,
+        inputs: f64,
+        rows: RowSet,
+        array: ArrayRef,
+        credit: Vec<Backing>,
+    ) {
         let sequence = self.sequence.fetch_add(1, Relaxed);
         self.output.push((
             Batch {
@@ -641,7 +653,8 @@ impl Scheduler {
         }
         if let Some((t, rows)) = left.take() {
             let ns = now().saturating_sub(t);
-            self.host.store(halfway(self.host.load(Relaxed), ns), Relaxed);
+            self.host
+                .store(halfway(self.host.load(Relaxed), ns), Relaxed);
             if self.speculative && self.top.is_none() && !self.prefix {
                 self.program.rates[&Goal::Host].returned(rows, ns);
             }
@@ -684,7 +697,10 @@ impl Scheduler {
                 if matches!(goal, Goal::Describe) {
                     self.describe(g, &expose, after)?;
                 } else if let Some(file) = self.active[g].load_full() {
-                    let mut fields = Fields { at: begin, ..Default::default() };
+                    let mut fields = Fields {
+                        at: begin,
+                        ..Default::default()
+                    };
                     file.run(
                         self,
                         goal,
@@ -700,7 +716,9 @@ impl Scheduler {
                     if !fields.wants.is_empty() {
                         self.offer(file.offer(self, fields, after))
                     }
-                    if !companions.is_empty() { self.ride(companions) }
+                    if !companions.is_empty() {
+                        self.ride(companions)
+                    }
                 }
                 // The reads include file descriptions, so their work
                 // must contribute to CPU per landing too.

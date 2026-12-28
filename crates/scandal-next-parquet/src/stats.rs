@@ -157,16 +157,25 @@ pub(crate) fn groups(
     let Some(column) = Column::try_new(footer, field)? else {
         return Ok(None);
     };
-    if ordinals.is_empty() { return Ok(None); }
+    if ordinals.is_empty() {
+        return Ok(None);
+    }
     let leaf = footer.projected(column.leaf);
-    let groups: Vec<_> = ordinals.iter().map(|&i| footer.group(i, column.leaf))
+    let groups: Vec<_> = ordinals
+        .iter()
+        .map(|&i| footer.group(i, column.leaf))
         .collect::<VortexResult<_>>()?;
     let read = || -> Arrow<_> {
         let all = || groups.iter().copied();
-        let orders = footer.metadata.file_metadata().column_orders()
+        let orders = footer
+            .metadata
+            .file_metadata()
+            .column_orders()
             .and_then(|o| o.get(column.leaf - leaf..));
-        let of = StatisticsConverter::from_column_index(leaf, column.field, groups[0].schema_descr())?
-            .with_missing_null_counts_as_zero(false).with_column_orders(orders);
+        let of =
+            StatisticsConverter::from_column_index(leaf, column.field, groups[0].schema_descr())?
+                .with_missing_null_counts_as_zero(false)
+                .with_column_orders(orders);
         let nulls = of.row_group_null_counts(all())?;
         let nans = of.row_group_nan_counts(all())?;
         if !column.has_sound_bounds() {

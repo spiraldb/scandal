@@ -6,8 +6,8 @@
     reason = "Partitions check their size at construction. Gaps, overlaps and poisoned subscriber lists violate coverage invariants."
 )]
 //! Settlement covers each known page exactly once per intersection.
-use std::sync::atomic::AtomicU64;
 use super::{AcqRel, Arc, AtomicUsize, OnceLock, Range};
+use std::sync::atomic::AtomicU64;
 
 #[cfg(all(loom, feature = "loom"))]
 use loom::sync::Mutex;

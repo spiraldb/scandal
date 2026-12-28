@@ -37,13 +37,19 @@ pub(super) fn decode(bytes: &ByteBuffer, full: bool) -> Option<(ParquetMetaData,
                 let schema = schema?;
                 envelope.extend_from_slice(&start[..start.len() - input.0.len()]);
                 envelope.push(STRUCT);
-                let flat = schema.root_schema().get_fields().iter().all(|t| t.is_primitive())
+                let flat = schema
+                    .root_schema()
+                    .get_fields()
+                    .iter()
+                    .all(|t| t.is_primitive())
                     && schema.columns().iter().all(|c| c.max_rep_level() == 0);
                 if !full && flat {
                     let index = Index::read(&mut input, bytes, schema.num_columns())?;
                     envelope.extend_from_slice(input.0);
                     let opts = ParquetMetaDataOptions::default().with_schema(schema);
-                    let metadata = ParquetMetaDataReader::decode_metadata_with_options(&envelope, Some(&opts)).ok()?;
+                    let metadata =
+                        ParquetMetaDataReader::decode_metadata_with_options(&envelope, Some(&opts))
+                            .ok()?;
                     return Some((metadata, Some(index)));
                 }
                 let mut groups = Vec::new();

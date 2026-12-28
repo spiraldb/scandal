@@ -181,10 +181,19 @@ impl Host {
         // read moves with its buffer to the blocking pool.
         let mut resume = None;
         if let Some(left) = budget
-            && *left != 0 && self.local
-            && let Some(mut file) = self.readers.checked.file.load().as_ref().and_then(|r| r.lend())
+            && *left != 0
+            && self.local
+            && let Some(mut file) = self
+                .readers
+                .checked
+                .file
+                .load()
+                .as_ref()
+                .and_then(|r| r.lend())
         {
-            while *left > 0 && let Some(read) = self.scan.next_read(now()) {
+            while *left > 0
+                && let Some(read) = self.scan.next_read(now())
+            {
                 *left -= 1;
                 if let Some(read) = self.local(read, &mut file, false) {
                     resume = Some((read, file));
@@ -209,19 +218,31 @@ impl Host {
             return Ok(());
         }
         while tasks.try_join_next().is_some() {}
-        let guard = || OnCancel { host: Arc::clone(self), done: false };
+        let guard = || OnCancel {
+            host: Arc::clone(self),
+            done: false,
+        };
         if let Some((read, file)) = resume {
-            let reader = Reader { work: read, guard: guard() };
+            let reader = Reader {
+                work: read,
+                guard: guard(),
+            };
             tasks.spawn_blocking_on(move || reader.run(file), &runtime);
         }
         for work in batch {
-            let reader = Reader { work, guard: guard() };
+            let reader = Reader {
+                work,
+                guard: guard(),
+            };
             if self.local {
-                tasks.spawn_blocking_on(move || {
-                    if let Some(reader) = reader.start() {
-                        reader.run(LocalReader::default());
-                    }
-                }, &runtime);
+                tasks.spawn_blocking_on(
+                    move || {
+                        if let Some(reader) = reader.start() {
+                            reader.run(LocalReader::default());
+                        }
+                    },
+                    &runtime,
+                );
             } else {
                 tasks.spawn_on(reader.remote(), &runtime);
             }
@@ -231,7 +252,10 @@ impl Host {
 
     fn local(self: &Arc<Self>, read: Read, file: &mut LocalReader, wait: bool) -> Option<Read> {
         let sent = now();
-        let result = self.files.0.span(&read)
+        let result = self
+            .files
+            .0
+            .span(&read)
             .and_then(|span| self.files.try_local(span, file, wait));
         let bytes = match result {
             Ok(None) => return Some(read),
@@ -283,7 +307,10 @@ impl Reader<QueuedReader> {
             self.guard.done = true;
             return None;
         };
-        Some(Reader { work, guard: self.guard })
+        Some(Reader {
+            work,
+            guard: self.guard,
+        })
     }
 
     async fn remote(mut self) {
@@ -753,7 +780,9 @@ fn a_parked_partition_cannot_keep_the_only_wake() {
                 release.send(()).unwrap();
                 active.await
             };
-            let rows = tokio::time::timeout(std::time::Duration::from_secs(10), task).await.unwrap();
+            let rows = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                .await
+                .unwrap();
             assert_eq!(rows, 70_000);
             busy.await.unwrap();
         });

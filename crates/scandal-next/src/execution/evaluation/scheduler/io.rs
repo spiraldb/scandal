@@ -41,11 +41,19 @@ impl Scheduler {
         self.add(true, |queued| {
             let mut makers = vec![];
             for (from, args) in &companions {
-                if *from >= self.until.load(Acquire) { continue }
+                if *from >= self.until.load(Acquire) {
+                    continue;
+                }
                 for (addr, slot) in args {
-                    if spare(self.reads, self.io.link.flying(), queued, makers.len()) == 0 { break }
-                    slot.require(Resume::hint(*from), &mut makers,
-                        &(addr.clone(), Arc::downgrade(slot)), drop);
+                    if spare(self.reads, self.io.link.flying(), queued, makers.len()) == 0 {
+                        break;
+                    }
+                    slot.require(
+                        Resume::hint(*from),
+                        &mut makers,
+                        &(addr.clone(), Arc::downgrade(slot)),
+                        drop,
+                    );
                 }
             }
             makers.into_iter()

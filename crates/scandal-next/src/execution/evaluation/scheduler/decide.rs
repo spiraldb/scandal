@@ -71,10 +71,13 @@ impl File {
             if matches!(goal, Goal::Visible(_))
                 && self.cold.is_empty()
                 && !d.speculative
-                && state
-                    .1
-                    .iter()
-                    .all(|&id| book[&Goal::Test(id)].get(program.query.conditions.get(id).generation()).filter().2 == Some(0.))
+                && state.1.iter().all(|&id| {
+                    book[&Goal::Test(id)]
+                        .get(program.query.conditions.get(id).generation())
+                        .filter()
+                        .2
+                        == Some(0.)
+                })
             {
                 // Every test has always left survivors. Offer the handoff
                 // together, but page counts still gate decoding.
@@ -90,8 +93,10 @@ impl File {
             let test = program.query.conditions.get(id);
             // Ranking is itself the last exact key test. Buying the keys
             // twice also conceals the last round of reads from overlap.
-            if d.top.is_some() && test.is_advice()
-                && (state.1.is_empty() || id == program.query.conditions.iter().last().unwrap().id())
+            if d.top.is_some()
+                && test.is_advice()
+                && (state.1.is_empty()
+                    || id == program.query.conditions.iter().last().unwrap().id())
             {
                 continue;
             }
@@ -159,9 +164,12 @@ impl File {
             self.send(push, goal, i..i + 1)
         }
         for (col, j) in need {
-            cols[col].2[j].require((Some(goal), i), &mut fields.wants, &Want::Page(col, j, true), |u| {
-                self.resume(push, u, col)
-            });
+            cols[col].2[j].require(
+                (Some(goal), i),
+                &mut fields.wants,
+                &Want::Page(col, j, true),
+                |u| self.resume(push, u, col),
+            );
         }
         d.promoted();
         Ok(())
@@ -348,7 +356,8 @@ impl File {
         drop(cancelled);
         drop(replaced);
         for map in &self.cold {
-            if strip.rows.start < map.range.end && map.range.start < strip.rows.end
+            if strip.rows.start < map.range.end
+                && map.range.start < strip.rows.end
                 && map.left.fetch_sub(1, AcqRel) == 1
             {
                 let unused = std::mem::take(&mut *map.args.lock());
@@ -413,9 +422,12 @@ impl File {
         used: bool,
     ) {
         if used {
-            self.cols[col].2[j].require((None, j), &mut fields.wants, &Want::Page(col, j, true), |u| {
-                self.resume(push, u, col)
-            })
+            self.cols[col].2[j].require(
+                (None, j),
+                &mut fields.wants,
+                &Want::Page(col, j, true),
+                |u| self.resume(push, u, col),
+            )
         } else {
             self.send(push, Goal::Emit(col), j..j + 1)
         }

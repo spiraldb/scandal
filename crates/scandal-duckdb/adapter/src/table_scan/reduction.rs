@@ -6,7 +6,10 @@ use scandal::kernel::group_by::PartialMerger;
 use vortex::array::ExecutionCtx;
 use vortex::error::{VortexError, VortexExpect, VortexResult, vortex_err};
 #[cfg(test)]
-use vortex::{array::{IntoArray, VortexSessionExecute, arrays::PrimitiveArray}, session::VortexSession};
+use vortex::{
+    array::{IntoArray, VortexSessionExecute, arrays::PrimitiveArray},
+    session::VortexSession,
+};
 
 use super::ReaderScan;
 use super::next::{Host, Local};
@@ -31,7 +34,11 @@ struct Partials {
 impl Reduction {
     pub(super) fn new(merger: PartialMerger, columns: Vec<ColumnAggregate>) -> Self {
         Self {
-            state: Mutex::new(Partials { active: 0, merger: Some(merger), failure: None }),
+            state: Mutex::new(Partials {
+                active: 0,
+                merger: Some(merger),
+                failure: None,
+            }),
             ready: Condvar::new(),
             columns,
         }
@@ -70,11 +77,22 @@ impl<'a> Active<'a> {
             return Ok(None);
         }
         state.active += 1;
-        Ok(Some(Self { shared, counted: true }))
+        Ok(Some(Self {
+            shared,
+            counted: true,
+        }))
     }
 
-    fn merge(&self, apply: impl FnOnce(&mut PartialMerger) -> VortexResult<()>) -> VortexResult<()> {
-        let mut merger = self.shared.available()?.merger.take().vortex_expect("active reduction");
+    fn merge(
+        &self,
+        apply: impl FnOnce(&mut PartialMerger) -> VortexResult<()>,
+    ) -> VortexResult<()> {
+        let mut merger = self
+            .shared
+            .available()?
+            .merger
+            .take()
+            .vortex_expect("active reduction");
         apply(&mut merger).map_err(|e| self.shared.fail(e))?;
         let mut state = self.shared.state.lock();
         state.merger = Some(merger);
@@ -141,7 +159,11 @@ impl Host {
                         write_aggregates(columns, merger.finish()?, chunk)?;
                         Ok(())
                     })?;
-                    return Ok(if emitted { ReaderScan::HaveMoreOutput } else { ReaderScan::Finished });
+                    return Ok(if emitted {
+                        ReaderScan::HaveMoreOutput
+                    } else {
+                        ReaderScan::Finished
+                    });
                 }
             }
         }

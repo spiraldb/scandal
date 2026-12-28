@@ -97,9 +97,14 @@ impl File {
             // Inspect the stored functions without binding a pair per field.
             if column.iter().any(|entry| {
                 entry.aggregate_fn().is::<IsSorted>()
-                    && entry.value().as_ref().as_exact()
-                        .and_then(|v| v.as_bool_opt()?.value()) == Some(true)
-            }) && fields.field_by_index(i).as_ref() == Some(dtype) {
+                    && entry
+                        .value()
+                        .as_ref()
+                        .as_exact()
+                        .and_then(|v| v.as_bool_opt()?.value())
+                        == Some(true)
+            }) && fields.field_by_index(i).as_ref() == Some(dtype)
+            {
                 plan = plan.with_evidence(Evidence::Sorted(
                     [SortKey {
                         field: FieldOrdinal(i),

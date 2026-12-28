@@ -1,5 +1,5 @@
-use parking_lot::Mutex;
 use crate::condition::ConditionId;
+use parking_lot::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -23,13 +23,27 @@ pub(crate) struct Ledger(Mutex<History>);
 impl Ledger {
     pub fn get(&self, version: u64) -> History {
         let h = self.0.lock();
-        if h.version == version { *h } else { History { version, ..Default::default() } }
+        if h.version == version {
+            *h
+        } else {
+            History {
+                version,
+                ..Default::default()
+            }
+        }
     }
 
     fn update(&self, version: u64, f: impl FnOnce(&mut History)) {
         let mut h = self.0.lock();
-        if version < h.version { return }
-        if version > h.version { *h = History { version, ..Default::default() } }
+        if version < h.version {
+            return;
+        }
+        if version > h.version {
+            *h = History {
+                version,
+                ..Default::default()
+            }
+        }
         f(&mut h);
     }
 
@@ -72,14 +86,18 @@ impl Ledger {
 
     // Discount elapsed time and contributing input rows together.
     pub fn returned(&self, rows: f64, ns: u64) {
-        if rows <= 0. || ns == 0 { return }
+        if rows <= 0. || ns == 0 {
+            return;
+        }
         let mut h = self.0.lock();
         h.units = h.units * 0.5 + rows;
         h.elapsed = h.elapsed * 0.5 + ns as f64;
         h.rate = Some(h.elapsed / h.units);
     }
 
-    pub fn record_width(&self, width: u64) { self.0.lock().width = Some(width.max(1)); }
+    pub fn record_width(&self, width: u64) {
+        self.0.lock().width = Some(width.max(1));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -153,7 +171,10 @@ impl History {
     fn estimate(&self, prior: f64) -> (f64, f64) {
         let fraction = |n: f64, total: f64| (n + prior / 2.) / (total + prior).max(1.);
         let cut = fraction(self.rejected as f64, self.rows as f64);
-        let empty = fraction(self.cleared, self.cleared + (self.trials - self.empty) as f64);
+        let empty = fraction(
+            self.cleared,
+            self.cleared + (self.trials - self.empty) as f64,
+        );
         (cut, empty.min(cut))
     }
 
@@ -228,7 +249,9 @@ mod tests {
     fn a_short_fast_return_does_not_price_later_batches_forever() {
         let host = Ledger::default();
         host.returned(1., 1);
-        for _ in 0..10 { host.returned(1000., 100_000); }
+        for _ in 0..10 {
+            host.returned(1000., 100_000);
+        }
         assert!(host.get(0).filter().0.unwrap() > 90.);
     }
 }

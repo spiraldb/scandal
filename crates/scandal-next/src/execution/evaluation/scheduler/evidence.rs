@@ -70,7 +70,9 @@ impl Inputs {
             input.finer = None;
             Ok(())
         };
-        let Some(fine) = at.plan(&cell).ok().flatten() else { return coarse(self) };
+        let Some(fine) = at.plan(&cell).ok().flatten() else {
+            return coarse(self);
+        };
         let (stream, mask) = match self.plan.shape() {
             Shape::Validity { child, valid } => (child, Some(valid)),
             _ => (&self.plan, None),
@@ -124,8 +126,15 @@ impl File {
             let (col, i, open) = match want {
                 Want::Page(col, i, open) => (col, i, open),
                 Want::Evidence(i, goal, args) => {
-                    io::fetch(d, self.position(i), after, &mut pending,
-                        Some((self.g, goal)), i, &args);
+                    io::fetch(
+                        d,
+                        self.position(i),
+                        after,
+                        &mut pending,
+                        Some((self.g, goal)),
+                        i,
+                        &args,
+                    );
                     continue;
                 }
             };
@@ -141,7 +150,9 @@ impl File {
             let mut goal = Goal::Open(key);
             if let Some(cell) = &input.finer {
                 // Never speculate across an unresolved choice. Take stretch locks before inputs.
-                if !open { continue }
+                if !open {
+                    continue;
+                }
                 let cell = cell.clone();
                 drop(guard);
                 let live = self.live_rows(page);
@@ -151,7 +162,12 @@ impl File {
                 if !live.is_empty() && live.len() < n {
                     let mut spans = SmallVec::<[Address; 4]>::new();
                     let mut cells = SmallVec::<[Arc<dyn AnyCell>; 4]>::new();
-                    crate::decode::needs(&[crate::plan::Need::Value(cell.erase())], &self.scope, &mut spans, &mut cells);
+                    crate::decode::needs(
+                        &[crate::plan::Need::Value(cell.erase())],
+                        &self.scope,
+                        &mut spans,
+                        &mut cells,
+                    );
                     let index = spans.iter().filter_map(|a| self.scope.unpaid(a));
                     if input.refinement_pays(d, key, &page.rows, &live, index, fields.at) {
                         input.direct = 0;
@@ -159,10 +175,19 @@ impl File {
                         goal = Goal::Field(key);
                     }
                 }
-                if goal == Goal::Open(key) { input.finer = None }
+                if goal == Goal::Open(key) {
+                    input.finer = None
+                }
             }
-            io::fetch(d, self.at + page.rows.start, after, &mut pending,
-                open.then_some((self.g, goal)), i, &guard.as_ref().unwrap().args);
+            io::fetch(
+                d,
+                self.at + page.rows.start,
+                after,
+                &mut pending,
+                open.then_some((self.g, goal)),
+                i,
+                &guard.as_ref().unwrap().args,
+            );
         }
         pending
     }
@@ -262,13 +287,29 @@ impl File {
                 let seen = &mut state.2[buy.id.0 as usize];
                 seen.entries = true;
                 drop(state);
-                let age = d.program.rates[&Goal::Test(buy.id)].get(buy.version).opportunities;
-                d.learning[&(buy.id, col, Kind::Dictionary)]
-                    .observe(buy, hit, hit, now().saturating_sub(start), age);
+                let age = d.program.rates[&Goal::Test(buy.id)]
+                    .get(buy.version)
+                    .opportunities;
+                d.learning[&(buy.id, col, Kind::Dictionary)].observe(
+                    buy,
+                    hit,
+                    hit,
+                    now().saturating_sub(start),
+                    age,
+                );
                 return self.choose(d, push, fields, Goal::Entries, i, None);
             }
         };
-        let Table { range, col, kind, cell, args, buyer, installed, .. } = &self.cold[index];
+        let Table {
+            range,
+            col,
+            kind,
+            cell,
+            args,
+            buyer,
+            installed,
+            ..
+        } = &self.cold[index];
         let buy = *buyer.get().unwrap();
         let id = buy.id;
         let program = &d.program;
@@ -301,8 +342,16 @@ impl File {
                 let history = &d.learning[&(id, *col, *kind)];
                 if !before.is_empty() {
                     let rows = before.len() as f64;
-                    let age = program.rates[&Goal::Test(id)].get(buy.version).opportunities;
-                    history.observe(buy, decided as f64 / rows, rejected as f64 / rows, elapsed, age);
+                    let age = program.rates[&Goal::Test(id)]
+                        .get(buy.version)
+                        .opportunities;
+                    history.observe(
+                        buy,
+                        decided as f64 / rows,
+                        rejected as f64 / rows,
+                        elapsed,
+                        age,
+                    );
                 } else {
                     history.withdraw(buy);
                 }

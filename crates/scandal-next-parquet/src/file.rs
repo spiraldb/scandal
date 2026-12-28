@@ -97,14 +97,15 @@ impl File {
     ) -> VortexResult<Arc<Self>> {
         let (mut groups, mut row_ends, mut rows) = (vec![], vec![], 0);
         let count = footer.index.as_ref().map_or_else(
-            || footer.metadata.num_row_groups(), |index| index.rows.len(),
+            || footer.metadata.num_row_groups(),
+            |index| index.rows.len(),
         );
         for ordinal in 0..count {
             let n = u64::try_from(match &footer.index {
                 Some(index) => index.rows[ordinal],
                 None => footer.metadata.row_group(ordinal).num_rows(),
             })
-                .map_err(|_| vortex_err!("negative Parquet row count"))?;
+            .map_err(|_| vortex_err!("negative Parquet row count"))?;
             if n > 0 {
                 rows += n;
                 row_ends.push(rows);

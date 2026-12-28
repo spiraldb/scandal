@@ -434,7 +434,9 @@ impl Worker {
     /// After Output, exclude time spent driving reads from the downstream
     /// sample. Pass None if another task consumes the batch independently.
     pub fn handoff(&mut self, now: Option<u64>) {
-        if let Some(worker) = &mut self.0 { worker.handoff(now) }
+        if let Some(worker) = &mut self.0 {
+            worker.handoff(now)
+        }
     }
 
     fn with_driver<T>(
