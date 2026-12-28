@@ -695,7 +695,7 @@ fn mixed() {
 #[test]
 fn rejected_groups_never_describe_columns() {
     let a = Arc::new(ColumnPlan::constant(1, 1i64.into()));
-    let dtype = schema(&["a"], &[a.clone()], Nullability::NonNullable);
+    let dtype = schema(&["a"], std::slice::from_ref(&a), Nullability::NonNullable);
     let zones = [8, 7, 1, 9].map(|v| Zone {
         min: Some(i64::from(v).into()),
         ..Zone::default()
