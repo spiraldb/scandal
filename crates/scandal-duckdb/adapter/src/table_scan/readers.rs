@@ -112,6 +112,12 @@ impl Bells {
         Self((0..workers).map(|_| WaitQueue::new()).collect())
     }
 
+    pub fn pass(&self, wanted: usize) {
+        if wanted > 0 {
+            self.ring_one();
+        }
+    }
+
     /// One that waits. If none does, those that are about to look again.
     pub fn ring_one(&self) {
         match self.0.iter().find(|bell| bell.waiter_count() > 0) {
@@ -158,8 +164,8 @@ impl Reading {
             NATIVE_IO_STATS.inline_reads.fetch_add(1, Relaxed);
         }
         // Tasks are kept coming by the caller.
-        if !self.has_tasks() && self.scan.more_reads() > 0 {
-            self.bells.ring_one()
+        if !self.has_tasks() {
+            self.bells.pass(self.scan.more_reads());
         }
         let sent = now();
         let bytes = self.perform(&read, reader);
@@ -277,4 +283,24 @@ fn scheduling_does_not_hold_the_drain_lock() {
     });
     queue.drain();
     queue.submit(|_| panic!("scheduled after drain"));
+}
+
+#[cfg(test)]
+#[test]
+fn output_passes_the_consumed_reader_wake() {
+    let bells = Arc::new(Bells::new(2));
+    let target = Arc::clone(&bells);
+    let ask = scandal_next_core::work::Ask::new(move || target.ring_one());
+    let _parked: Vec<_> = bells.0.iter().map(|bell| {
+        bell.waiter().register_scoped(std::task::Waker::noop().clone()).unwrap()
+    }).collect();
+    let sleeping = || bells.0.iter().map(WaitQueue::waiter_count).sum::<usize>();
+    let queued = || 1;
+    ask.changed(queued);
+    assert_eq!(sleeping(), 1);
+    // The first worker takes output. Demand has not changed, so no second edge.
+    ask.changed(queued);
+    assert_eq!(sleeping(), 1);
+    bells.pass(ask.arm(queued));
+    assert_eq!(sleeping(), 0);
 }

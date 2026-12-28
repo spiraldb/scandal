@@ -487,7 +487,13 @@ impl Host {
                     match progress {
                         Err(error) => return Polled::Ready(Some(Err(error))),
                         Ok(Progress::Done) => break 'drive None,
-                        Ok(Progress::Output(batch)) => break 'drive Some(batch),
+                        Ok(Progress::Output(batch)) => {
+                            // The seat woken for a read can leave with output instead.
+                            if !self.reading.has_tasks() {
+                                bells.pass(scan.more_reads());
+                            }
+                            break 'drive Some(batch);
+                        }
                         Ok(Progress::Idle) => {
                             let leaves = !self.local && self.reading.has_tasks()
                                 && matches!(waiting, Waiting::Park(_));
