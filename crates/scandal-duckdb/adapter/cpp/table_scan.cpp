@@ -169,7 +169,27 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
     vector<string> files;
     vector<Value> constants;
     bool union_by_name = false;
-    if (info.lists_files) {
+    vector<string> arg_values;
+    if (info.name == "next_iceberg") {
+        if (input.named_parameters.size() > 1) {
+            throw BinderException("Choose one Iceberg snapshot selector");
+        }
+        for (auto &kv : input.named_parameters) {
+            arg_values.push_back(kv.first.GetIdentifierName());
+            arg_values.push_back(kv.second.ToString());
+        }
+        auto path = StringValue::Get(input.inputs.at(0));
+        if (StringUtil::EndsWith(path, ".json") || StringUtil::EndsWith(path, ".json.gz")) {
+            files.push_back(path);
+        } else {
+            auto reader = MultiFileReader::CreateDefault(info.name);
+            auto list = reader->CreateFileList(context, Value(path + "/metadata/*.json*"),
+                                               FileGlobInput(FileGlobOptions::DISALLOW_EMPTY, "json"));
+            for (const auto &file : list->GetAllFiles()) {
+                files.push_back(file.path);
+            }
+        }
+    } else if (info.lists_files) {
         auto reader = MultiFileReader::CreateDefault(info.name);
         MultiFileOptions options;
         for (auto &kv : input.named_parameters) {
@@ -205,7 +225,6 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
             }
         }
     }
-    vector<string> arg_values;
     for (idx_t idx = info.lists_files ? 1 : 0; idx < input.inputs.size(); idx++) {
         if (input.inputs[idx].IsNull()) {
             throw BinderException("%s: argument %llu must not be NULL", info.name, idx + 1);
@@ -536,6 +555,12 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
         arguments.emplace_back(LogicalType::VARCHAR);
     }
     TableFunction fn(Identifier(info->name), std::move(arguments), TableScanFunction, TableScanBind);
+    if (info->name == "next_iceberg") {
+        fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
+            options.Add("snapshot_id", LogicalType::BIGINT).Add("ref", LogicalType::VARCHAR)
+                .Add("timestamp", LogicalType::BIGINT);
+        });
+    }
     if (info->name == "next_parquet" || info->name == "next_vortex") {
         fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
             options.Add("filename", LogicalType::ANY).Add("hive_partitioning", LogicalType::BOOLEAN)

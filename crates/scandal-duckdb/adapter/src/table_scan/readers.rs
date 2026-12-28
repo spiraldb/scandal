@@ -12,7 +12,7 @@ use parking_lot::{Condvar, Mutex};
 use scandal::sync::WaitQueue;
 use scandal_next::files::Reader as FileReader;
 use scandal_next::scan::{QueuedReader, Read, ReaderQueue, Scan};
-use vortex::error::vortex_err;
+use vortex::error::{VortexResult,vortex_err};
 
 use super::next::{File, now};
 use crate::cpp;
@@ -79,6 +79,25 @@ unsafe impl Send for AsyncPool {}
 unsafe impl Sync for AsyncPool {}
 
 impl AsyncPool {
+    fn schedule(&self, task: Reader) -> VortexResult<()> {
+        let task = Box::into_raw(Box::new(task));
+        let mut error = ptr::null_mut();
+        // SAFETY: DuckDB consumes the task even on failure.
+        unsafe {
+            let _ = cpp::duckdb_vx_readers_schedule(self.executor.as_ptr(), task.cast(), &raw mut error);
+            check_vx_error(error)
+        }
+    }
+
+    pub(super) fn manifest(&self, task: impl FnOnce()+Send+'static) -> VortexResult<()> {
+        self.schedule(Reader::Manifest(Box::new(task)))
+    }
+
+    pub(super) fn drain(&self) {
+        // SAFETY: called by the submitting pipeline thread.
+        unsafe { cpp::duckdb_vx_readers_end(self.executor.as_ptr()) }
+    }
+
     /// Nothing if DuckDB has no async threads. Otherwise also how many it has.
     ///
     /// # Safety
@@ -135,15 +154,15 @@ impl Bells {
 }
 
 /// A scan with its files and those who read them.
-pub(super) struct Reading {
+pub(crate) struct Reading {
     pub scan: Scan,
     pub file: File,
-    pub bells: Arc<Bells>,
+    pub(super) bells: Arc<Bells>,
     pool: Option<AsyncPool>,
 }
 
 impl Reading {
-    pub fn new(scan: Scan, file: File, bells: Arc<Bells>, pool: Option<AsyncPool>) -> Self {
+    pub(super) fn new(scan: Scan, file: File, bells: Arc<Bells>, pool: Option<AsyncPool>) -> Self {
         Self {
             scan,
             file,
@@ -185,14 +204,7 @@ impl Reading {
         }
         pool.submissions.submit(|| {
             for queued in batch {
-                let task = Box::into_raw(Box::new(Reader(Arc::downgrade(self), queued)));
-                let mut error = ptr::null_mut();
-                // SAFETY: the pool is live, and DuckDB frees the task.
-                let _ = unsafe {
-                    cpp::duckdb_vx_readers_schedule(pool.executor.as_ptr(), task.cast(), &raw mut error)
-                };
-                // SAFETY: DuckDB made the error, or none.
-                if let Err(error) = unsafe { check_vx_error(error) } {
+                if let Err(error) = pool.schedule(Reader::Scan(Arc::downgrade(self), queued)) {
                     return self.scan.cancel(error);
                 }
             }
@@ -206,25 +218,31 @@ impl Reading {
             // batch. A landing inside CancelAndDrain must see an empty queue.
             self.scan.cancel(vortex_err!("DuckDB stopped reading"));
             pool.submissions.drain();
-            // SAFETY: the pool is live. This is not one of its threads.
-            unsafe { cpp::duckdb_vx_readers_end(pool.executor.as_ptr()) }
+            pool.drain();
         }
     }
 }
 
 /// A queued task owns no file. DuckDB executes it once or drops it during cancellation.
-pub(crate) struct Reader(Weak<Reading>, QueuedReader);
+pub(crate) enum Reader {
+    Scan(Weak<Reading>, QueuedReader),
+    Manifest(Box<dyn FnOnce()+Send>),
+}
 
 impl Reader {
     pub(crate) fn execute(self) {
-        let Some(reading) = self.0.upgrade() else {
+        let (reading,queued) = match self {
+            Self::Scan(reading,queued) => (reading,queued),
+            Self::Manifest(task) => return task(),
+        };
+        let Some(reading) = reading.upgrade() else {
             return;
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
             if reading.file.interrupted() {
                 return reading.scan.cancel(vortex_err!("DuckDB query interrupted"));
             }
-            let Some(read) = self.1.next_read(&reading.scan, now()) else {
+            let Some(read) = queued.next_read(&reading.scan, now()) else {
                 return;
             };
             NATIVE_IO_STATS.reads_elsewhere.fetch_add(1, Relaxed);

@@ -617,3 +617,21 @@ fn sources_case_and_hive_shadowing() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn iceberg_address() -> VortexResult<()> {
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let base = concat!(env!("CARGO_MANIFEST_DIR"),"/../scandal-next-iceberg/tests/data/address");
+    for (query, expected) in [
+        ("select x,z,part from next_iceberg('@')", "select 14::bigint x,13 z,7 part"),
+        ("select old from next_iceberg('@/metadata/v2.metadata.json',snapshot_id=9) order by old", "select * from (values (12),(14)) t(old)"),
+        ("select sum(old) as n from next_iceberg('@',ref='prior')", "select 26::hugeint n"),
+        ("select sum(old) as n from next_iceberg('@',timestamp=150)", "select 26::hugeint n"),
+        ("select count(*) as n from next_iceberg('@') where part=8", "select 0::bigint n"),
+    ] {
+        check_rows(&rows(&conn,&query.replace('@',base))?, &rows(&conn,expected)?,query);
+    }
+    Ok(())
+}

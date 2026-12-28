@@ -132,8 +132,9 @@ pub(crate) fn table_scan_bind(
         remote,
     };
     let (source, dtype, rows, is_remote) = match &registration.source {
-        Source::Next { open, plans, .. } => {
+        Source::Next { open, plans, extension } => {
             let file = next::Bound::bind(
+                extension == "iceberg",
                 open,
                 plans.as_ref(),
                 result,
