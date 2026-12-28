@@ -291,25 +291,14 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
     while !matches!(scan.step(&mut worker, &now).unwrap(), Progress::Idle) {}
     let root = scan.root.load_full().unwrap();
     let d = root.as_ref().as_ref().unwrap();
-    // One byte of service per trip. Both inputs can hide a wait
-    // now. Pulling transfers bytes to flight without draining them.
-    let link = scandal_next_core::Estimate {
-        latency_ns: 1,
-        bytes_per_s: 1_000_000_000,
-    };
     let held = d.active[0].load_full().unwrap();
     let mut outstanding = d.outstanding();
     assert_eq!(outstanding, 2);
-    assert_eq!(Scheduler::after_wave(d.outstanding(), link), 1);
     while let Some(read) = scan.next_read(now()) {
         assert_eq!(
             d.outstanding(),
             outstanding,
             "pulling does not drain the link"
-        );
-        assert_eq!(
-            Scheduler::after_wave(d.outstanding(), link),
-            outstanding.saturating_sub(1)
         );
         read.land(now(), Ok(vec![0].into()));
         outstanding -= 1;

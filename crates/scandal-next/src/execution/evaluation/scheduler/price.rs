@@ -44,8 +44,8 @@ pub(crate) struct Price {
 }
 
 impl Price {
-    pub(super) fn new(d: &Scheduler) -> Self {
-        Self::of(&d.io, d.workers, d.open_spans.load(Relaxed))
+    pub(super) fn new(d: &Scheduler, per_file: usize) -> Self {
+        Self::of(&d.io, d.workers, d.spans(per_file))
     }
 
     pub(crate) fn of<W>(io: &Reads<W>, workers: usize, open: usize) -> Self {
@@ -235,7 +235,7 @@ impl File {
     ) -> Option<(usize, Ticket)> {
         let program = &d.program;
         let book = &program.rates;
-        let price = Price::new(d);
+        let price = Price::new(d, self.strips.len());
         let workers = price.workers;
         let now = fields.as_ref().map_or(0, |f| f.at);
         let tests = &program.query.conditions;

@@ -277,7 +277,7 @@ impl Scheduler {
                 // Step::More may have asked for a new range. Replaying the
                 // declared inputs would bid for the same header indefinitely.
                 let maps = cold.drain(..).map(|(.., missing)| missing);
-                if let Some((probe, map)) = Price::new(self).alternatives(
+                if let Some((probe, map)) = Price::new(self, 1).alternatives(
                     &scope,
                     &data,
                     maps,
@@ -431,6 +431,7 @@ impl Scheduler {
             top.requesting.fetch_add(file.strips.len() - 1, Relaxed);
             top.left.fetch_add(file.strips.len() - 1, Relaxed);
         }
+        self.open_spans.fetch_add(file.strips.len() - 1, Relaxed);
         self.active[g].store(Some(file));
         self.begin_file(g, expose);
         Ok(())
@@ -581,7 +582,6 @@ impl File {
                     *strip.ahead.lock() = Some(false);
                 }
                 assert!(path.insert(pos, strip.mark.clone()).is_none());
-                d.open_spans.store(path.len(), Relaxed);
             }
             if !d.prefix && self.visits.get().is_none() {
                 self.claim(d, i);
@@ -765,7 +765,7 @@ impl File {
                     let mut at = Arrived::new(&read, &program.ctx, &self.scope);
                     at.offers = Some((
                         &d.io,
-                        (d.workers, d.open_spans.load(Relaxed)),
+                        (d.workers, d.spans(self.strips.len())),
                         &program.rates[&crate::execution::Question::Elements],
                     ));
                     at.probe.set(input.probe.take());

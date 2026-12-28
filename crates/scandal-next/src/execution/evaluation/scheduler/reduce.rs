@@ -306,6 +306,7 @@ impl File {
         {
             self.signal(d, push, i + 1, Goal::Groups)
         }
+        d.open_spans.fetch_sub(1, Relaxed);
         self.remaining.fetch_sub(1, AcqRel) == 1
     }
 }

@@ -47,7 +47,6 @@ impl Scheduler {
             .first_key_value()
             .is_some_and(|(&first, _)| first == at);
         assert!(path.remove(&at).is_some());
-        self.open_spans.store(path.len(), Relaxed);
         if !head {
             return;
         }

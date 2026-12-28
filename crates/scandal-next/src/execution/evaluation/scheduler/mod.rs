@@ -223,7 +223,7 @@ pub(crate) struct Scheduler {
     planning: AtomicUsize,
     front: SegQueue<(u64, Option<usize>, scandal_next_core::work::Resume)>,
     history: Mutex<Path>,
-    // Published by the existing path writers. Pricing needs only a snapshot.
+    // One place per file until its layout supplies the actual strips.
     open_spans: AtomicUsize,
     width: AtomicUsize,
     needed: AtomicU64,
@@ -340,12 +340,12 @@ impl Program {
             speculative,
             advice,
             records: records.clone(),
+            open_spans: AtomicUsize::new(groups.len()),
             groups,
             width,
             planning: Default::default(),
             front: Default::default(),
             history: Default::default(),
-            open_spans: AtomicUsize::new(0),
             tail: Default::default(),
             catalog,
             retry: Default::default(),
@@ -433,6 +433,12 @@ impl Scheduler {
             .iter()
             .map(|c| c.generation())
             .sum()
+    }
+
+    fn spans(&self, per_file: usize) -> usize {
+        // Forecast the unopened suffix from the layout being priced.
+        let unseen = self.groups.len().saturating_sub(self.records.files.load(Relaxed) as usize);
+        self.open_spans.load(Relaxed).saturating_add(unseen.saturating_mul(per_file - 1))
     }
 
     // Only the first delivery can extend the borrowing path. Count its
