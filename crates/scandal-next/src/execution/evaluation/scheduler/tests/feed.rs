@@ -419,48 +419,17 @@ fn a_group_can_only_recheck_advice_on_its_keys() {
 
 #[test]
 fn a_wide_test_page_can_feed_independent_output_pages() {
-    for (workers, strip, page, batch, live, ordered, wanted, pieces, lengths) in [
-        (4, 32, 8, 8, 2..32, false, Wanted::All, 4, vec![6, 8, 8, 8]),
-        (
-            8,
-            64,
-            8,
-            usize::MAX,
-            0..64,
-            false,
-            Wanted::All,
-            8,
-            vec![8; 8],
-        ),
-        (4, 128, 8, 8, 0..32, false, Wanted::All, 4, vec![8; 4]),
-        (2, 128, 8, 8, 0..64, false, Wanted::All, 2, vec![8; 8]),
-        (
-            1,
-            128,
-            8,
-            8,
-            0..64,
-            true,
-            Wanted::First(19),
-            1,
-            vec![8, 8, 3],
-        ),
-        (128, 128, 1, 8, 0..9, false, Wanted::All, 2, vec![8, 1]),
-        (8, 16, 2, 8, 0..128, false, Wanted::All, 8, vec![8; 16]),
-        (8, 72, 9, 9, 0..72, false, Wanted::All, 8, vec![9; 8]),
-        (
-            128,
-            128,
-            1,
-            8,
-            0..16384,
-            false,
-            Wanted::All,
-            128,
-            vec![8; 2048],
-        ),
+    for (workers, strip, page, batch, live, ordered, wanted, lengths) in [
+        (4, 32, 8, 8, 2..32, false, Wanted::All, vec![6, 8, 8, 8]),
+        (8, 64, 8, usize::MAX, 0..64, false, Wanted::All, vec![64]),
+        (4, 128, 8, 8, 0..32, false, Wanted::All, vec![8; 4]),
+        (2, 128, 8, 8, 0..64, false, Wanted::All, vec![8; 8]),
+        (1, 128, 8, 8, 0..64, true, Wanted::First(19), vec![8, 8, 3]),
+        (128, 128, 1, 8, 0..9, false, Wanted::All, vec![8, 1]),
+        (8, 16, 2, 8, 0..128, false, Wanted::All, vec![8; 16]),
+        (8, 72, 9, 9, 0..72, false, Wanted::All, vec![9; 8]),
+        (128, 128, 1, 8, 0..16384, false, Wanted::All, vec![8; 2048]),
     ] {
-        PIECES.set(0);
         let total = u64::max(live.end, strip);
         let col = |step, offset| {
             let ends = (step..=total).step_by(step as usize).collect::<Vec<_>>();
@@ -522,7 +491,7 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
                 }
             }
         }
-        assert_eq!(PIECES.get(), pieces);
+
         if !ordered {
             out.sort_unstable();
         }
@@ -534,7 +503,7 @@ fn a_wide_test_page_can_feed_independent_output_pages() {
         if live.start > 0 {
             assert_eq!(scan.stats().pages_decoded, 5);
         }
-        if page == batch as u64 || batch == usize::MAX {
+        if page == batch as u64 {
             assert_eq!(scan.stats().column_work[0][5], 0);
         }
     }
@@ -912,7 +881,6 @@ fn fragmented_input_is_delivered_once_when_the_consumer_accepts_it() {
     .unwrap();
     let project = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
     for emit in [Emit::scalar_aggregate(vec![sum]), project] {
-        PIECES.set(0);
         let query = Query {
             rows: Some(RowSet::from_ranges((0..4096).step_by(2).map(|i| i..i + 1))),
             filter: None,
@@ -931,7 +899,7 @@ fn fragmented_input_is_delivered_once_when_the_consumer_accepts_it() {
         .unwrap();
         let mut worker = scan.worker();
         assert!(matches!(advance(&mut worker).unwrap(), Progress::Output(_)));
-        assert_eq!(PIECES.get(), 1);
+        assert!(matches!(advance(&mut worker).unwrap(), Progress::Done));
     }
 }
 
@@ -1084,47 +1052,63 @@ fn a_dense_dictionary_slice_sheds_the_read_without_expanding_the_strings() {
 }
 
 #[test]
-fn one_join_page_shares_testing_before_projection() {
-    let plan = table(vec![ints((0..4096).map(|i| i % 2), &[4096], 0)]);
-    let test = vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit(0i64));
-    let advice = Advice::new(test.bind(plan.dtype()).unwrap()).unwrap();
-    let query = Query {
-        rows: None,
-        ordered: false,
-        wanted: Wanted::Candidates(vec![advice]),
-        filter: None,
-        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
-    };
-    let session = scandal::session::new_scan_session();
-    let scan = Program::new(plan, query, session.clone())
-        .unwrap()
-        .drive(
-            Config {
-                workers: 8,
-                ..Config::new(session)
-            },
-            false,
-        )
-        .unwrap();
-    let mut worker = scan.driver().unwrap();
-    let mut rows = vec![];
-    let mut reads = 0;
-    loop {
-        match scan.step(&mut worker, &|| 1).unwrap() {
-            Progress::Continue => (),
-            Progress::Output(batch) => rows.extend(batch.positions()),
-            Progress::Done => break,
-            Progress::Idle => {
-                let root = scan.root.load_full().unwrap();
-                let scheduler = root.as_ref().as_ref().unwrap();
-                assert_eq!(scheduler.open_spans.load(Relaxed), 8);
-                let read = scan.next_read(1).unwrap();
-                reads += 1;
-                read.land(2, Ok(vec![0].into()));
+fn a_cut_pays_for_dispatch_and_shares_the_read() {
+    for (n, advice, tick, spans) in [
+        (4096, true, 1, 8),
+        (4096, false, 1, 8),
+        (4096, false, 10000, 1),
+        (25, false, 100, 1),
+    ] {
+        let plan = table(vec![ints((0..n).map(|i| i % 2), &[n as u64], 0)]);
+        let test = vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit(0i64));
+        let test = test.bind(plan.dtype()).unwrap();
+        let (wanted, filter) = if advice {
+            (Wanted::Candidates(vec![Advice::new(test).unwrap()]), None)
+        } else {
+            (Wanted::All, Some(test))
+        };
+        let query = Query {
+            rows: None,
+            ordered: false,
+            wanted,
+            filter,
+            emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+        };
+        let session = scandal::session::new_scan_session();
+        let scan = Program::new(plan, query, session.clone())
+            .unwrap()
+            .drive(
+                Config {
+                    workers: 8,
+                    ..Config::new(session)
+                },
+                false,
+            )
+            .unwrap();
+        let mut worker = scan.driver().unwrap();
+        let mut rows = vec![];
+        let clock = AtomicU64::new(1);
+        let mut reads = 0;
+        loop {
+            match scan
+                .step(&mut worker, &|| clock.fetch_add(tick, Relaxed))
+                .unwrap()
+            {
+                Progress::Continue => (),
+                Progress::Output(batch) => rows.extend(batch.positions()),
+                Progress::Done => break,
+                Progress::Idle => {
+                    let root = scan.root.load_full().unwrap();
+                    let scheduler = root.as_ref().as_ref().unwrap();
+                    assert_eq!(scheduler.open_spans.load(Relaxed), spans);
+                    let read = scan.next_read(clock.load(Relaxed)).unwrap();
+                    reads += 1;
+                    read.land(clock.fetch_add(tick, Relaxed), Ok(vec![0].into()));
+                }
             }
         }
+        rows.sort_unstable();
+        assert_eq!(reads, 1);
+        assert_eq!(rows, (1..n as u64).step_by(2).collect::<Vec<_>>());
     }
-    rows.sort_unstable();
-    assert_eq!(reads, 1);
-    assert_eq!(rows, (1..4096).step_by(2).collect::<Vec<_>>());
 }

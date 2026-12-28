@@ -316,23 +316,42 @@ impl Scheduler {
         if program.query.conditions.is_empty() {
             cold.clear()
         }
-        // A join filter runs on the live rows of a stretch. Share that
-        // work before the filter fragments them, keeping the page (and
-        // its read and decode) common to all the resulting stretches.
-        if rows != 0 && self.advice.contains(&true) {
-            let lanes = self.workers.div_ceil(self.spans(strips.len()).max(1));
-            if lanes > 1 {
-                strips = strips
-                    .into_iter()
-                    .flat_map(|range| {
-                        let width = (range.end - range.start).div_ceil(lanes as u64);
-                        range
-                            .clone()
-                            .step_by(width as usize)
-                            .map(move |start| start..range.end.min(start.saturating_add(width)))
-                    })
-                    .collect();
-            }
+        // Split the row work, never the physical page. The other open
+        // stretches (including those expected in unopened files) share the workers.
+        let lanes = self.workers.div_ceil(self.spans(strips.len()).max(1));
+        if lanes > 1 && rows > 0 {
+            let rates = &program.rates;
+            let row = |goal, version| rates[&Work(goal)].get(version).filter().0.unwrap_or(1.);
+            let cpu = row(Goal::Groups, 0)
+                + program
+                    .query
+                    .conditions
+                    .iter()
+                    .map(|c| row(Goal::Test(c.id()), c.generation()))
+                    .sum::<f64>();
+            // Start at one ns per row operation and one microsecond per
+            // dispatch until the worker supplies timings for each.
+            let dispatch = match self.movement.load(Relaxed) {
+                0 => 1_000.,
+                ns => ns as f64,
+            } * (program.query.conditions.iter().count() + 2) as f64;
+            strips = strips
+                .into_iter()
+                .flat_map(|r| {
+                    let n = r.end - r.start;
+                    let live = selected_rows
+                        .as_ref()
+                        .map_or(n, |set| set.intersect(&RowSet::from_range(r.clone())).len());
+                    let work = live as f64 * cpu;
+                    let pieces = (1..lanes)
+                        .find(|&k| work / k as f64 <= work / (k + 1) as f64 + dispatch)
+                        .unwrap_or(lanes);
+                    let width = n.div_ceil(pieces as u64);
+                    let end = r.end;
+                    r.step_by(width as usize)
+                        .map(move |start| start..end.min(start.saturating_add(width)))
+                })
+                .collect();
         }
         let mut indexes = Vec::new();
         for (range, index) in std::mem::take(&mut tables.indexes) {
@@ -988,31 +1007,29 @@ impl File {
                         }
                         continue;
                     }
-                    let pieces = self.pieces(d, i, &live);
-                    #[cfg(test)]
-                    super::tests::PIECES.set(super::tests::PIECES.get() + pieces);
-                    // A parked piece can outlive its original work range.
-                    if pieces > 1 {
-                        self.strip(i).left.store(pieces, Release);
-                    }
-                    if self.strip(i).spans.get().is_some() {
+                    if live.len() > program.batch
+                        && matches!(
+                            program.query.projection.as_ref().unwrap().1,
+                            Output::Project(_)
+                        )
+                    {
+                        self.strip(i)
+                            .spans
+                            .get_or_init(|| self.spans(&live, program.batch));
                         self.compact(d, i, &live, Some(program.batch), &mut vec![])?;
                     }
-                    self.send(push, Goal::Reduce(i, pieces), 0..pieces);
+                    self.send(push, Goal::Reduce(i), 0..1);
                 }
-                Goal::Reduce(index, count) => {
+                Goal::Reduce(index) => {
                     let strip = self.strip(index);
-                    let end = strip.spans.get().map_or(count, Vec::len);
-                    for j in (i..end).step_by(count) {
+                    for j in i..strip.spans.get().map_or(1, Vec::len) {
                         let park = || after.delay(((self.g, goal), None), j);
-                        if !self.reduce(d, seat, now, index, (j, count), park)? {
+                        if !self.reduce(d, seat, now, index, j, park)? {
                             continue 'units;
                         }
                     }
                     program.publish_samples(&mut seat.2);
-                    if (count == 1 || strip.left.fetch_sub(1, AcqRel) == 1)
-                        && self.retire(d, push, index)
-                    {
+                    if self.retire(d, push, index) {
                         d.active[self.g].store(None);
                     }
                 }

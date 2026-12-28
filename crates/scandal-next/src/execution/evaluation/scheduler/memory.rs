@@ -68,7 +68,7 @@ impl Scheduler {
         let Some(file) = self.active[g].load_full() else {
             return false;
         };
-        if let Goal::Reduce(strip, _) = goal {
+        if let Goal::Reduce(strip) = goal {
             // The work index is a piece within this strip.
             return file.position(strip) == at;
         }

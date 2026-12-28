@@ -38,7 +38,7 @@ pub(crate) enum Goal {
     Winners,
     Groups,
     Host,
-    Reduce(usize, usize),
+    Reduce(usize),
     Emit(usize),
     Describe,
     Field(usize),
