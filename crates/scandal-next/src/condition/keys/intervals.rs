@@ -298,7 +298,6 @@ impl Search {
         Ok(Some(Conclusion {
             accept: RowSet::from_ranges(yes),
             reject: RowSet::from_ranges(no),
-            ..Default::default()
         }))
     }
 }

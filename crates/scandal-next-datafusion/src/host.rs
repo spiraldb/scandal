@@ -248,7 +248,7 @@ impl Host {
                     &runtime,
                 );
             } else {
-                let files = self.files.clone();
+                let files = Arc::clone(&self.files);
                 tasks.spawn_on(async move {
                     let _ = files.drive(reader.remote()).await;
                 }, &runtime);

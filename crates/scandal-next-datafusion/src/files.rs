@@ -266,6 +266,11 @@ impl FileOps for Local {
     }
 }
 
+async fn joined<T: 'static>(calls: &mut tokio::task::JoinSet<T>) -> VortexResult<T> {
+    calls.join_next().await.transpose().map_err(|e| vortex_err!("{e}"))?
+        .ok_or_else(|| vortex_err!("missing I/O task"))
+}
+
 // Tie a pending network call or wake to its originating runtime. A
 // poller on a second runtime sees shutdown as a cancelled join.
 async fn on<T: Send + 'static>(
@@ -273,7 +278,7 @@ async fn on<T: Send + 'static>(
 ) -> VortexResult<T> {
     let mut calls = tokio::task::JoinSet::new();
     calls.spawn_on(task, runtime);
-    calls.join_next().await.unwrap().map_err(|e| vortex_err!("{e}"))?
+    joined(&mut calls).await?
 }
 
 struct Progress(Notify);
@@ -397,7 +402,7 @@ impl Files {
 
     // Discovery only. Load and Scan enter drive before the pull.
     async fn read(self: &Arc<Self>, span: Span) -> VortexResult<ByteBuffer> {
-        let files = self.clone();
+        let files = Arc::clone(self);
         let call = async move { files.start(span).await };
         match self.0.locations[span.object as usize] {
             Location::Object(..) => on(&runtime()?, call).await,
@@ -453,7 +458,7 @@ impl Files {
     // Whole metadata and footer suffixes both discover the revision
     // with the GET. Keep the body on the same runtime as the headers.
     async fn discover(self: &Arc<Self>, i: usize, suffix: bool) -> VortexResult<(Span, ByteBuffer)> {
-        let files = self.clone();
+        let files = Arc::clone(self);
         on(&runtime()?, async move {
             let location = &files.0.locations[i];
             let Location::Object(store, url) = location else { unreachable!() };
@@ -513,7 +518,7 @@ impl Files {
         // the planning future owns this flag, even during that poll.
         let live = Arc::new(());
         let flag = Arc::downgrade(&live);
-        let files = self.clone();
+        let files = Arc::clone(self);
         let task = async move {
             let read = async |span| {
                 if flag.strong_count() == 0 {
@@ -521,7 +526,7 @@ impl Files {
                 }
                 files.start(span).await
             };
-            load.run_async(|span| read(span), || progress.notified()).await
+            load.run_async(read, || progress.notified()).await
         };
         if self.4 { self.drive(task).await } else { on(&runtime()?, task).await }
     }
@@ -538,15 +543,15 @@ impl Files {
         let runtime = runtime()?;
         let wake = Arc::new(Progress(Notify::new()));
         loop {
-            let waker = std::task::Waker::from(wake.clone());
+            let waker = std::task::Waker::from(Arc::clone(&wake));
             calls.spawn_blocking_on(move || {
                 let poll = task.as_mut().poll(&mut std::task::Context::from_waker(&waker));
                 (task, poll)
             }, &runtime);
-            let (pending, poll) = calls.join_next().await.unwrap().map_err(|e| vortex_err!("{e}"))?;
+            let (pending, poll) = joined(&mut calls).await?;
             if let std::task::Poll::Ready(result) = poll { return result; }
             task = pending;
-            let waiting = wake.clone();
+            let waiting = Arc::clone(&wake);
             on(&runtime, async move { waiting.0.notified().await; Ok(()) }).await?;
         }
     }
