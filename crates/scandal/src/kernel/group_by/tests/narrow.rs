@@ -368,3 +368,31 @@ fn widened_means_match_float_lanes_on_plain_and_encoded_input() -> VortexResult<
     }
     Ok(())
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn exact_decimal_partials_cover_the_full_row_domain() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let dtype = DecimalDType::new(18, 2);
+    let amount = 10i128.pow(18) - 1;
+    let scalar = Scalar::decimal(DecimalValue::I128(amount), dtype, Nullability::Nullable);
+    let req = AggRequest::root(
+        scalar.dtype().clone(),
+        crate::plan::NullableSum.bind(Default::default()),
+    );
+    let mut merged = AccumulatorSet::try_new(std::slice::from_ref(&req))?;
+    for len in [usize::MAX / 2, usize::MAX / 2 + 1] {
+        let mut acc = req.func().accumulator(scalar.dtype())?;
+        acc.accumulate(
+            &ConstantArray::new(scalar.clone(), len).into_array(),
+            &mut ctx,
+        )?;
+        merged.merge_partial(0, &acc.flush()?)?;
+    }
+    let total = merged.finish()?.remove(0);
+    assert_eq!(
+        total.as_decimal().decimal_value().unwrap().cast::<i128>(),
+        Some(amount * i128::from(u64::MAX))
+    );
+    Ok(())
+}

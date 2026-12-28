@@ -1,6 +1,6 @@
 //! Reproducible Parquet inputs and SQL for the two native host comparisons.
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -22,11 +22,55 @@ pub fn seeds() -> std::ops::Range<usize> {
     start..start + setting("SCANDAL_CASE_COUNT", 100)
 }
 
+pub fn input(seed: usize, path: &Path) -> RecordBatch {
+    let (batch, props) = generate(seed);
+    write(path, &batch, props);
+    batch
+}
+
+/// Partition the same ordered rows without changing the row group, dictionary
+/// or statistics options. Vary the file count independently of worker parity.
+pub fn files(seed: usize, dir: &Path) -> (RecordBatch, Vec<PathBuf>) {
+    let (batch, props) = generate(seed);
+    let files = split(&batch, dir, seed, 1 + (seed / 2) % 4, props);
+    (batch, files)
+}
+
+fn split(
+    batch: &RecordBatch,
+    dir: &Path,
+    seed: usize,
+    parts: usize,
+    props: WriterProperties,
+) -> Vec<PathBuf> {
+    let n = batch.num_rows();
+    let parts = parts.min(n);
+    (0..parts)
+        .map(|i| {
+            let start = i * n / parts;
+            let path = dir.join(format!("{seed}-{i}.parquet"));
+            write(
+                &path,
+                &batch.slice(start, (i + 1) * n / parts - start),
+                props.clone(),
+            );
+            path
+        })
+        .collect()
+}
+
+fn write(path: &Path, batch: &RecordBatch, props: WriterProperties) {
+    let mut writer =
+        ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), Some(props)).unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+}
+
 #[expect(
     clippy::many_single_char_names,
     reason = "The names match columns of the generated relation."
 )]
-pub fn input(seed: usize, path: &Path) -> RecordBatch {
+fn generate(seed: usize) -> (RecordBatch, WriterProperties) {
     let mut state = seed as u64 + 42;
     let mut draw = |n: u64| {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -120,12 +164,68 @@ pub fn input(seed: usize, path: &Path) -> RecordBatch {
         )
         .set_statistics_truncate_length(Some(3))
         .build();
-    let mut writer =
-        ArrowWriter::try_new(File::create(path).unwrap(), batch.schema(), Some(props)).unwrap();
-    writer.write(&batch).unwrap();
-    writer.close().unwrap();
-    batch
+    (batch, props)
 }
+
+/// Cancellation, final overflow, and a sum between the precision and
+/// storage limits, alongside a null-only group and a null key.
+pub fn overflow(dir: &Path, scenario: usize, parts: usize) -> (RecordBatch, Vec<PathBuf>) {
+    let large = 9 * 10i128.pow(37);
+    let [first, second, third, fourth] = match scenario {
+        0 => [large, large, -large, -large],
+        1 => [large, large, 0, 0],
+        2 => [large, -large, -large, large],
+        _ => [large, large / 2, 0, 0],
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "k",
+            Arc::new(Int64Array::from(vec![
+                Some(1),
+                Some(1),
+                Some(1),
+                None,
+                Some(2),
+                Some(1),
+                Some(1),
+                Some(2),
+            ])) as ArrayRef,
+        ),
+        (
+            "d",
+            Arc::new(
+                Decimal128Array::from(vec![
+                    Some(first),
+                    None,
+                    Some(second),
+                    Some(0),
+                    None,
+                    Some(third),
+                    Some(fourth),
+                    None,
+                ])
+                .with_precision_and_scale(38, 2)
+                .unwrap(),
+            ) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let files = split(
+        &batch,
+        dir,
+        10 * scenario + parts,
+        parts,
+        WriterProperties::default(),
+    );
+    (batch, files)
+}
+
+pub const DECIMAL_QUERIES: [&str; 4] = [
+    "select sum(d) from t",
+    "select avg(d) from t",
+    "select k,sum(d) from t group by k",
+    "select k,avg(d) from t group by k",
+];
 
 /// The limit and the offset of a seed's queries over a slice of the rows.
 pub fn window(seed: usize) -> (usize, usize) {

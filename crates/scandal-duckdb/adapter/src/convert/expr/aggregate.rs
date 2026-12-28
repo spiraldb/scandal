@@ -7,6 +7,7 @@ use std::fmt::Result;
 use std::str::FromStr;
 
 use scandal::plan::IntegerSum;
+use scandal::plan::NullableSum;
 use scandal::plan::SumWidth;
 use vortex::aggregate_fn::AggregateFnRef;
 use vortex::aggregate_fn::AggregateFnVTableExt;
@@ -81,6 +82,7 @@ impl PushedAggregate {
             Self::Min => Min.bind(opts),
             Self::Max => Max.bind(opts),
             Self::Sum if dtype.is_signed_int() => IntegerSum.bind(SumWidth::Wide),
+            Self::Sum if dtype.is_decimal() => NullableSum.bind(opts),
             Self::Sum => SumV2.bind(opts),
             Self::Mean if dtype.is_signed_int() => {
                 Combined(IntegerMean).bind(PairOptions(SumWidth::Wide, opts))

@@ -3,10 +3,10 @@
 //! only the flags.
 use std::sync::Arc;
 
-use vortex_array::arrays::MaskedArray;
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::{DType, Nullability};
-use vortex_array::validity::Validity;
-use vortex_array::{ArrayRef, ExecutionCtx, IntoArray};
+use vortex_array::optimizer::ArrayOptimizer;
+use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::{VortexResult, vortex_ensure};
 
 use super::{ColumnPlan, Shape};
@@ -17,7 +17,9 @@ impl ColumnPlan {
         flags: ArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        Ok(MaskedArray::try_new(values, Validity::Array(flags), ctx)?.into_array())
+        // Let encodings apply validity directly. In particular, dictionary
+        // codes can carry the mask without expanding the values.
+        values.mask(flags)?.optimize_ctx(ctx)
     }
 
     /// `child` where `valid` is true, and null elsewhere. `child` has no nulls of its own, and
@@ -45,5 +47,38 @@ impl ColumnPlan {
             child.dtype().as_nullable(),
             Shape::Validity { child, valid },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vortex_array::IntoArray;
+    use vortex_array::arrays::{BoolArray, ConstantArray, Dict, DictArray, PrimitiveArray};
+    use vortex_array::scalar::Scalar;
+    use vortex_mask::Mask;
+
+    #[test]
+    fn validity_keeps_dictionary_codes_visible() -> VortexResult<()> {
+        let mut ctx = ExecutionCtx::new(scandal::session::new_scan_session());
+        let values = DictArray::try_new(
+            PrimitiveArray::from_iter([1u32, 0, 1]).into_array(),
+            PrimitiveArray::from_iter([10i64, 20]).into_array(),
+        )?
+        .into_array();
+        // Directory columns may become nullable even in files with no nulls.
+        let valid = ConstantArray::new(Scalar::from(true), 4)
+            .into_array()
+            .filter(Mask::from_iter([true, false, true, true]))?;
+        let mixed = BoolArray::from_iter([true, false, true]).into_array();
+        for (flags, middle) in [(valid, Some(10i64)), (mixed, None)] {
+            let result = ColumnPlan::mask(values.clone(), flags, &mut ctx)?;
+            assert!(result.is::<Dict>());
+            for (row, expected) in [Some(20), middle, Some(20)].into_iter().enumerate() {
+                let actual = result.execute_scalar(row, &mut ctx)?;
+                assert_eq!(actual.as_primitive().typed_value::<i64>(), expected);
+            }
+        }
+        Ok(())
     }
 }

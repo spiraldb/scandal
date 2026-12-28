@@ -203,16 +203,6 @@ pub fn pushdown_grouped_aggregates(
         return Ok(false);
     }
 
-    // The original reader accepts decimal sums as scalar reductions, but its
-    // grouped scan requires reorderable partials (see init_scan_with_projection).
-    // Decline before changing the GET so DuckDB can aggregate the scan output.
-    if !bind_data.pinned_reader
-        && !key_exprs.is_empty()
-        && measures_in.iter().any(|(kind, _)| *kind == "decimal_sum")
-    {
-        return Ok(false);
-    }
-
     let mut keys = Vec::with_capacity(key_exprs.len());
     for expr in key_exprs {
         let Some(vx_expr) = try_from_grouped_expression(expr, &bind_data.columns)? else {
