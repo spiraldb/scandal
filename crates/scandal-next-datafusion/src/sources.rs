@@ -37,9 +37,21 @@ pub(crate) async fn expand(
         {
             files.push((Location::parse(state, pattern)?, None));
         } else {
-            let mut list = url.list_all_files(state, store.as_ref(), "").await?;
+            // ListingTableUrl::contains removes Hive components before glob matching.
+            // An explicit glob here names physical directories, including key=value.
+            let glob = url.get_glob();
+            let base = ListingTableUrl::try_new(url.get_url().clone(), None)?;
+            let mut config = state.config().clone();
+            config.options_mut().execution.listing_table_ignore_subdirectory = false;
+            let listing = datafusion::execution::SessionStateBuilder::new().with_config(config)
+                .with_runtime_env(Arc::clone(state.runtime_env())).build();
+            let mut list = base.list_all_files(&listing, store.as_ref(), "").await?;
             let mut entries = Vec::new();
             while let Some(meta) = list.try_next().await? {
+                if let Some(glob) = glob {
+                    let relative = meta.location.as_ref().strip_prefix(base.prefix().as_ref()).unwrap_or_default();
+                    if !glob.matches(relative.trim_start_matches('/')) { continue }
+                }
                 let Some(kind) = Format::of(Path::new(meta.location.as_ref())) else { continue };
                 if format.map_or(kind != Format::DuckDb, |expected| expected == kind) {
                     entries.push(meta);

@@ -12,6 +12,7 @@ extern "C" {
 #endif
 
 typedef struct duckdb_bind_result_ *duckdb_bind_result;
+duckdb_value duckdb_vx_file_constant(duckdb_bind_result result, size_t index);
 
 double duckdb_vx_hugeint_average(duckdb_hugeint sum, uint64_t count);
 

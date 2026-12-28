@@ -14,7 +14,7 @@ use vortex_mask::Mask;
 use super::{
     Bound, Cell, ColumnPlan, DType, Evidence, Piece, Requests, Shape, Span, Step, VortexSession,
 };
-use crate::condition::{Dictionary, InclusiveUpper, Zone, ZoneTable};
+use crate::condition::{Dictionary, Zone, ZoneTable};
 
 impl ColumnPlan {
     /// Each valid integer code selects one entry. Null codes and null
@@ -90,18 +90,7 @@ impl ColumnPlan {
     /// One value in every row, with the zone that says so.
     pub fn constant(rows: u64, value: Scalar) -> Self {
         let table = Cell::bind(Cell::ready(value.clone()), move |value, session| {
-            let nan = value.dtype().is_float() && value.as_primitive().is_nan();
-            let known = (!value.is_null()).then(|| Scalar::clone(&value));
-            let count = |all: bool| Some(if all { rows } else { 0 });
-            let zone = Zone {
-                upper: known.clone().map(InclusiveUpper),
-                min: known,
-                min_exact: true,
-                max_exact: true,
-                null_count: count(value.is_null()),
-                nan_count: count(nan),
-                ..Zone::default()
-            };
+            let zone = Zone::constant(&value, rows);
             Ok(Step::Ready(
                 ZoneTable::from_zones(
                     value.dtype().clone(),

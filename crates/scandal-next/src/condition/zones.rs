@@ -72,6 +72,22 @@ pub struct Zone {
     pub distinct_count: Option<u64>,
 }
 
+impl Zone {
+    pub fn constant(value: &Scalar, rows: u64) -> Self {
+        let known = (!value.is_null()).then(|| value.clone());
+        let nan = value.dtype().is_float() && value.as_primitive().is_nan();
+        Self {
+            upper: known.clone().map(InclusiveUpper),
+            min: known,
+            min_exact: true,
+            max_exact: true,
+            null_count: Some(if value.is_null() { rows } else { 0 }),
+            nan_count: Some(if nan { rows } else { 0 }),
+            ..Self::default()
+        }
+    }
+}
+
 impl ZoneTable {
     /// Retained column and range storage, excluding shared row ends.
     pub fn weight(&self) -> usize {

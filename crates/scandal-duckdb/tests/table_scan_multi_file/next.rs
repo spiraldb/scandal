@@ -549,3 +549,28 @@ fn merge_partial_filters_distinct_and_empty_groups() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sources_path_columns() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    for format in ["parquet", "vortex"] {
+        let base = dir.path().join(format);
+        std::fs::create_dir(&base)?;
+        for year in [2022, 2023] {
+            let path = base.join(format!("yr={year}"));
+            std::fs::create_dir(&path)?;
+            conn.query(&format!("COPY (SELECT {year}::BIGINT id) TO '{}/part.{format}' (FORMAT {format})", path.display()))?;
+        }
+        let pattern = format!("{}/*/*.{}", base.display(), format);
+        for options in ["filename='src'", "filename='src', hive_partitioning=true"] {
+            let sql = format!("SELECT yr, src, id FROM @('{pattern}', {options}) WHERE yr=2023");
+            let expected = rows(&conn, &sql.replace('@', &format!("read_{format}")))?;
+            let actual = rows(&conn, &sql.replace('@', &format!("next_{format}")))?;
+            check_rows(&expected, &actual, &sql);
+        }
+    }
+    Ok(())
+}

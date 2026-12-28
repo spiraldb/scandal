@@ -27,6 +27,9 @@ use vortex::array::arrays::{PrimitiveArray, StructArray};
 use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex::buffer::{Alignment, BufferAllocatorRef, ByteBuffer};
 use vortex::dtype::FieldNames;
+use vortex::array::scalar::Scalar;
+use vortex::array::ExecutionCtx;
+use crate::duckdb::{BindResultRef, Value};
 use vortex::error::{VortexResult, vortex_bail, vortex_err};
 use vortex::session::VortexSession;
 
@@ -70,6 +73,7 @@ impl Bound {
     pub fn bind(
         open: &Arc<NextOpen>,
         cache: Option<&OnceLock<Arc<Store>>>,
+        result: &BindResultRef,
         input: BindInput<'_>,
         context: cpp::duckdb_client_context,
         allow_statistics: bool,
@@ -124,9 +128,25 @@ impl Bound {
         files.check(0, &file.context)?;
         let estimated_rows = first.rows().saturating_mul(input.paths.len() as u64);
         let directory = Arc::clone(&files);
-        let plan = Directory::discover(Arc::clone(&first), input.paths.len(), move |index| {
+        // Each typed column is its name followed by one value per file.
+        // DuckDB owns the Values until bind returns.
+        let value = |i| unsafe {
+            let ptr = cpp::duckdb_vx_file_constant(result.as_ptr(), i);
+            (!ptr.is_null()).then(|| Value::borrow(ptr))
+        };
+        let mut columns = Vec::new();
+        let mut pos = 0;
+        while let Some(name) = value(pos) {
+            pos += 1;
+            let values = (pos..pos + input.paths.len()).map(|i| {
+                Scalar::try_from(value(i).ok_or_else(|| vortex_err!("short partition column"))?)
+            }).collect::<VortexResult<Vec<_>>>()?;
+            columns.push((name.as_string().to_string(), values));
+            pos += input.paths.len();
+        }
+        let plan = Directory::with_columns(Arc::clone(&first), input.paths.len(), move |index| {
             directory.footers[index].get().cloned()
-        })?;
+        }, columns, &mut ExecutionCtx::new(session.clone()))?;
         let query = current.filter(|_| allow_statistics);
         let columns = plan
             .dtype()
