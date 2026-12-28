@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{ColumnStatistics, DataFusionError, Result};
+use datafusion::common::{ColumnStatistics, Result};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -105,14 +105,11 @@ impl NextTable {
 
     async fn open_all(places: Vec<Location>, bank: Arc<Memory>, store: Arc<Store>) -> Result<Self> {
         let session = default_scandal_session();
-        let files = Files::open_with(places, store).await.map_err(to_df)?;
-        let root = files
-            .footer(0, &session)
-            .ok_or_else(|| DataFusionError::Execution("missing schema footer".into()))?;
-        let first = files.load(&root, &session, bank).await.map_err(to_df)?;
+        let files = Files::new(places, store).map_err(to_df)?;
+        let first = files.first(&session, bank).await.map_err(to_df)?;
         let directory = Arc::clone(&files);
         let recipes = session.clone();
-        let plan = Directory::discover(Arc::clone(&first), files.len(), move |i| {
+        let plan = Directory::discover(first, files.len(), move |i| {
             directory.footer(i, &recipes)
         })
         .map_err(to_df)?;

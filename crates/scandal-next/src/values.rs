@@ -85,6 +85,12 @@ impl Store {
         })
     }
 
+    /// A hint for discovery. A cold bind needs the trailer even before
+    /// the revision is known. Concurrent changes only affect reuse.
+    pub fn is_empty(&self) -> bool {
+        self.used.load(Relaxed) == 0
+    }
+
     fn shard(&self, key: &Key) -> &Mutex<State> {
         &self.shards[shard(key, self.shards.len())]
     }

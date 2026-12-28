@@ -10,7 +10,7 @@ use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use parking_lot::Mutex;
 use scandal_next::scan::{
-    Batch, Config, LinkEstimate, Progress, QueuedReader, Read, ReaderQueue, Scan, Worker,
+    Batch, Config, Progress, QueuedReader, Read, ReaderQueue, Scan, Worker,
 };
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -135,7 +135,7 @@ impl Host {
         config.reads = usize::MAX;
         let local = files.are_local();
         if !local {
-            config.link = LinkEstimate::OBJECT_STORE
+            config.link = files.2.estimate()
         }
         let pool = task.memory_pool();
         config.memory = memory_limit(pool.memory_limit());
