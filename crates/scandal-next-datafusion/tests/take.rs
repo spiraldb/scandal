@@ -10,7 +10,13 @@ use datafusion::common::{Result, exec_datafusion_err};
 use datafusion::execution::TaskContext;
 use parquet::arrow::ArrowWriter;
 use scandal_next::plan::Directory;
-use scandal_next_datafusion::{NextTable, TakeBatch};
+use scandal_next_datafusion::{NextTable, Take, TakeBatch};
+
+async fn announced(take: &mut Take) -> Result<TakeBatch> {
+    take.next_batch()
+        .await?
+        .ok_or_else(|| exec_datafusion_err!("missing announced batch"))
+}
 
 #[tokio::test]
 async fn independent_epochs() -> Result<()> {
@@ -42,7 +48,7 @@ async fn independent_epochs() -> Result<()> {
         )?;
         take.cancel(1);
         take.announce(7, Arc::from([2]))?;
-        let TakeBatch {id, batch: rows, missing} = take.next_batch().await?.ok_or_else(|| exec_datafusion_err!("missing announced batch"))?;
+        let TakeBatch { id, batch: rows, missing } = announced(&mut take).await?;
         assert_eq!(id, 2);
         assert_eq!(missing, [1, 3]);
         assert_eq!(
@@ -57,7 +63,7 @@ async fn independent_epochs() -> Result<()> {
         take.announce(3, Arc::from([4, 4]))?;
         take.end();
         if i != 0 {
-            let TakeBatch {id, batch: nulls, missing} = take.next_batch().await?.ok_or_else(|| exec_datafusion_err!("missing announced batch"))?;
+            let TakeBatch { id, batch: nulls, missing } = announced(&mut take).await?;
             assert_eq!(id, 3);
             assert!(missing.is_empty());
             assert_eq!(
@@ -91,7 +97,13 @@ async fn independent_epochs() -> Result<()> {
         std::task::Poll::Ready(batch) => batch?,
         std::task::Poll::Pending => paused.next_batch().await?,
     };
-    assert_eq!(first.ok_or_else(|| exec_datafusion_err!("missing first batch"))?.batch.num_rows(), 64);
+    let first = first.ok_or_else(|| exec_datafusion_err!("missing first batch"))?;
+    assert_eq!(first.batch.num_rows(), 64);
+    let limit = paused.max_batch_rows();
+    paused.announce(1, vec![7; limit].into())?;
+    assert_eq!(announced(&mut paused).await?.batch.num_rows(), limit);
+    assert!(paused.announce(2, vec![7; limit + 1].into()).is_err());
+    assert!(paused.next_batch().await?.is_none());
     Ok(())
 }
 
@@ -118,7 +130,7 @@ async fn sql_positions() -> Result<()> {
         .await?;
     let mut client = table.take(vec![1, 0], &ctx.task_ctx()).await?;
     client.announce(0, Arc::from([1, 99, 1]))?;
-    let TakeBatch {batch, missing, ..} = client.next_batch().await?.ok_or_else(|| exec_datafusion_err!("missing announced batch"))?;
+    let TakeBatch { batch, missing, .. } = announced(&mut client).await?;
     assert_eq!(missing, [1]);
     assert_eq!(
         batch.column(0).as_ref(),
@@ -248,7 +260,7 @@ async fn iceberg_keeps_physical_lanes() -> Result<()> {
     let mut take = table.take(vec![0], &ctx.task_ctx()).await?;
     take.announce(1, Arc::from([live, live - 1, live, u64::MAX]))?;
     take.end();
-    let TakeBatch {batch, missing, ..} = take.next_batch().await?.ok_or_else(|| exec_datafusion_err!("missing announced batch"))?;
+    let TakeBatch { batch, missing, .. } = announced(&mut take).await?;
     assert_eq!(missing, [1, 3]);
     assert_eq!(batch.column(0).as_ref(), &Int64Array::from(vec![14, 14]));
     Ok(())
