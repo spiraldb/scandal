@@ -97,10 +97,17 @@ struct TableScanGlobalState final : GlobalTableFunctionState {
 
     unique_ptr<CData> ffi_global;
     idx_t max_threads = 1;
+};
+
+struct RevisionState final : GlobalTableFunctionState {
     bool finished = false;
 };
 
 struct TableScanLocalState final : LocalTableFunctionState {
+    unique_ptr<CData> ffi_local;
+};
+
+struct TakeState final : LocalTableFunctionState {
     unique_ptr<CData> ffi_local;
     unique_ptr<DataChunk> pending;
     vector<idx_t> outputs;
@@ -186,17 +193,20 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
 }
 
 string PositionRevision(ClientContext &context, const TableScanBindData &bind) {
-    InsertionOrderPreservingMap<string> result;
+    string result;
     duckdb_vx_error error = nullptr;
-    duckdb_position_revision(reinterpret_cast<duckdb_client_context>(&context), bind.ffi_table->DataPtr(), reinterpret_cast<duckdb_vx_string_map>(&result), &error);
+    duckdb_position_revision(reinterpret_cast<duckdb_client_context>(&context), bind.ffi_table->DataPtr(),
+                             &result, [](void *out, const uint8_t *bytes, size_t len) {
+                                 static_cast<string *>(out)->assign(reinterpret_cast<const char *>(bytes), len);
+                             }, &error);
     if (error) {
         throw BinderException(IntoErrString(error));
     }
-    return result["revision"];
+    return result;
 }
 
 void Revision(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-    auto &state = input.global_state->Cast<TableScanGlobalState>();
+    auto &state = input.global_state->Cast<RevisionState>();
     if (!state.finished) {
         output.data[0].Append(Value(PositionRevision(context, input.bind_data->Cast<TableScanBindData>())));
         output.SetCardinalityUnsafe(1);
@@ -732,7 +742,7 @@ virtual_column_map_t TableScanVirtualColumns(ClientContext &, optional_ptr<Funct
 // A pipeline worker owns its Gather and one copied input. DuckDB may
 // recycle the input as soon as NEED_MORE_INPUT is returned.
 unique_ptr<LocalTableFunctionState> TakeLocal(ExecutionContext &, TableFunctionInitInput &input, GlobalTableFunctionState *) {
-    auto local = make_uniq<TableScanLocalState>();
+    auto local = make_uniq<TakeState>();
     duckdb_vx_error error = nullptr;
     auto &types = input.bind_data->Cast<TableScanBindData>().source->types;
     for (auto id : input.column_ids) {
@@ -751,7 +761,7 @@ unique_ptr<LocalTableFunctionState> TakeLocal(ExecutionContext &, TableFunctionI
 
 void Deliver(ExecutionContext &ctx, TableFunctionInput &data, const vector<uint64_t> &ids, DataChunk &output) {
     auto &bind = data.bind_data->Cast<TableScanBindData>();
-    auto &local = data.local_state->Cast<TableScanLocalState>();
+    auto &local = data.local_state->Cast<TakeState>();
     auto input = std::move(local.pending);
     DataChunk payload;
     if (!local.fields.empty()) {
@@ -760,24 +770,24 @@ void Deliver(ExecutionContext &ctx, TableFunctionInput &data, const vector<uint6
     auto previous = input ? input->size() : 0;
     SelectionVector keep(previous);
     duckdb_vx_error error = nullptr;
-    duckdb_table_take(bind.ffi_table->DataPtr(), reinterpret_cast<duckdb_client_context>(&ctx.client),
+    auto count = duckdb_table_take(bind.ffi_table->DataPtr(), reinterpret_cast<duckdb_client_context>(&ctx.client),
                       local.ffi_local->DataPtr(), local.fields.data(), local.fields.size(), local.announcement++, ids.data(), ids.size(),
                       reinterpret_cast<duckdb_data_chunk>(&payload), keep.data(), previous, &error);
     if (error) {
         throw IOException(IntoErrString(error));
     }
-    if (input && payload.size()) {
+    if (input && count) {
         idx_t field = 0;
         for (idx_t i = 0; i < local.outputs.size(); ++i) {
             auto id = local.outputs[i];
             if (id < bind.source->types.size()) {
                 output.data.at(i).Reference(payload.data.at(field++));
             } else {
-                output.data.at(i).Slice(input->data.at(id - bind.source->types.size()), keep, payload.size());
+                output.data.at(i).Slice(input->data.at(id - bind.source->types.size()), keep, count);
             }
         }
     }
-    output.SetCardinalityUnsafe(payload.size());
+    output.SetCardinalityUnsafe(count);
 }
 
 OperatorResultType Take(ExecutionContext &ctx, TableFunctionInput &data, DataChunk &input, DataChunk &output) {
@@ -794,7 +804,7 @@ OperatorResultType Take(ExecutionContext &ctx, TableFunctionInput &data, DataChu
         ids[i] = key.validity.RowIsValid(j) ? values[j] : UINT64_MAX;
     }
     Deliver(ctx, data, ids, output);
-    auto &pending = data.local_state->Cast<TableScanLocalState>().pending;
+    auto &pending = data.local_state->Cast<TakeState>().pending;
     pending = make_uniq<DataChunk>();
     pending->Initialize(ctx.client, input.GetTypes());
     input.Copy(*pending);
@@ -900,29 +910,25 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
             rev.function_info = info;
             PositionOptions(rev, info, true);
             rev.init_global = [](ClientContext &, TableFunctionInitInput &) -> unique_ptr<GlobalTableFunctionState> {
-                return make_uniq<TableScanGlobalState>();
+                return make_uniq<RevisionState>();
             };
             CreateTableFunctionInfo rev_create(std::move(rev));
             catalog.CreateFunction(transaction, rev_create);
             args.emplace_back(LogicalType::TABLE);
             Identifier take_name("next_take_" + info->name.substr(5));
-            TableFunctionSet takes(take_name);
-            {
-                TableFunction fn(take_name, args, nullptr, TableScanBind);
-                fn.function_info = info;
-                fn.projection_pushdown = true;
-                fn.init_local = TakeLocal;
-                fn.in_out_function = Take;
-                fn.in_out_function_final = [](ExecutionContext &ctx, TableFunctionInput &data, DataChunk &output) {
-                    if (data.local_state->Cast<TableScanLocalState>().pending) {
-                        Deliver(ctx, data, {}, output);
-                    }
-                    return OperatorFinalizeResultType::FINISHED;
-                };
-                PositionOptions(fn, info);
-                takes.AddFunction(std::move(fn));
-            }
-            CreateTableFunctionInfo take_create(std::move(takes));
+            TableFunction fn(take_name, args, nullptr, TableScanBind);
+            fn.function_info = info;
+            fn.projection_pushdown = true;
+            fn.init_local = TakeLocal;
+            fn.in_out_function = Take;
+            fn.in_out_function_final = [](ExecutionContext &ctx, TableFunctionInput &data, DataChunk &output) {
+                if (data.local_state->Cast<TakeState>().pending) {
+                    Deliver(ctx, data, {}, output);
+                }
+                return OperatorFinalizeResultType::FINISHED;
+            };
+            PositionOptions(fn, info);
+            CreateTableFunctionInfo take_create(std::move(fn));
             catalog.CreateFunction(transaction, take_create);
         }
         return DuckDBSuccess;

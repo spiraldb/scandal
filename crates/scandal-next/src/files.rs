@@ -10,6 +10,18 @@ use vortex_error::{VortexResult, vortex_bail};
 use crate::plan::{Object, Span};
 use crate::scan::Read;
 
+/// Name a physical table for both cached objects and saved positions.
+/// Paths cannot contain NUL. Lengths keep argument boundaries unambiguous.
+pub fn object_name(path: &[u8], args: &[String]) -> Vec<u8> {
+    let mut name = path.to_vec();
+    for arg in args {
+        name.push(0);
+        name.extend_from_slice(&(arg.len() as u64).to_le_bytes());
+        name.extend_from_slice(arg.as_bytes());
+    }
+    name
+}
+
 pub type Pins = Arc<[std::sync::OnceLock<Arc<Object>>]>;
 
 pub struct Files<L, V> {
@@ -221,6 +233,14 @@ impl<H: FileOps> Reader<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argument_boundaries_distinguish_table_objects() {
+        assert_ne!(
+            object_name(b"a.db", &["a".into(), "bc".into()]),
+            object_name(b"a.db", &["ab".into(), "c".into()])
+        );
+    }
 
     #[test]
     fn repeated_locations_keep_distinct_rows_but_share_the_bind_version() {

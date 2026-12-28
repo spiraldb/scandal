@@ -659,7 +659,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
     keep: *mut u32,
     previous: usize,
     error: *mut cpp::duckdb_vx_error,
-) {
+) -> usize {
     // SAFETY: DuckDB exclusively lends the local from take_init. The input
     // has count entries and the output map holds the previous input length.
     let (table, ids, chunk, keep, error) = unsafe {
@@ -670,7 +670,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
             } else {
                 std::slice::from_raw_parts(ids, count)
             },
-            DataChunk::borrow_mut(chunk),
+            (nfields != 0).then(|| DataChunk::borrow_mut(chunk)),
             if previous == 0 {
                 &mut []
             } else {
@@ -679,7 +679,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
             &mut *error,
         )
     };
-    try_or_else(error, (), || {
+    try_or_else(error, 0, || {
         // SAFETY: local storage owns nfields projected column indices.
         let fields = if nfields == 0 {
             &[]
@@ -695,7 +695,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
             chunk,
             keep,
         )
-    });
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -747,19 +747,15 @@ pub unsafe extern "C-unwind" fn duckdb_position_expression(
 pub unsafe extern "C-unwind" fn duckdb_position_revision(
     context: cpp::duckdb_client_context,
     table: *const c_void,
-    map: cpp::duckdb_vx_string_map,
+    result: *mut c_void,
+    assign: extern "C-unwind" fn(*mut c_void, *const u8, usize),
     error: *mut cpp::duckdb_vx_error,
 ) {
-    // SAFETY: the bind owns the table and lends a writable map and error slot.
-    let (table, map, error) = unsafe {
-        (
-            &*table.cast::<TableBindState>(),
-            DuckdbStringMap::borrow_mut(map),
-            &mut *error,
-        )
-    };
+    // SAFETY: the bind owns the table and lends a writable error slot.
+    let (table, error) = unsafe { (&*table.cast::<TableBindState>(), &mut *error) };
     try_or_else(error, (), || {
-        map.push("revision", &table.position_revision(context)?);
+        let revision = table.position_revision(context)?;
+        assign(result, revision.as_ptr(), revision.len());
         Ok(())
     });
 }

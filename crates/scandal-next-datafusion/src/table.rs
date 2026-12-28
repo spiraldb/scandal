@@ -310,7 +310,7 @@ impl NextTable {
         &self.0.files
     }
 
-    pub(crate) fn translate(&self, filter: &Expr) -> TranslatedFilter {
+    fn translate(&self, filter: &Expr) -> TranslatedFilter {
         // The optimizer asks with the name of the table on every column.
         let filter = &unnormalize_col(filter.clone());
         let translated = translate_logical_expr(filter, &self.0.schema, &self.0.session);

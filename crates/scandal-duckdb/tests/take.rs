@@ -73,6 +73,12 @@ fn positions() -> VortexResult<()> {
             ),
             (
                 format!(
+                    "select s::bigint from next_take_{format}('{path}',{input},position='addr') order by s"
+                ),
+                vec![0, 1, 2],
+            ),
+            (
+                format!(
                     "select x*10+s from next_take_{format}('{path}',{input},position='addr') order by s"
                 ),
                 vec![60, 11, 62],

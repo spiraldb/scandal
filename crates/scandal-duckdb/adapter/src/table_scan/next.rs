@@ -95,7 +95,12 @@ impl Bound {
             Arc::new(Files {
                 connection: current.map(|q| q.connection),
                 footers: paths.iter().map(|_| OnceLock::new()).collect(),
-                list: scandal_next::files::Files::new(paths, |p| object_name(p, input.args)),
+                list: scandal_next::files::Files::new(paths, |p| {
+                    scandal_next::files::object_name(
+                        p.as_bytes(),
+                        if iceberg { &[] } else { input.args },
+                    )
+                }),
                 open: Arc::clone(open),
                 session: session.clone(),
                 args: input.args.to_vec(),
@@ -316,6 +321,10 @@ impl Bound {
                 .iter()
                 .map(|(_, o)| String::from_utf8_lossy(&o.name).into_owned())
                 .collect();
+            // An empty snapshot is still identified by its metadata.
+            if plan.objects().is_empty() {
+                return Ok((files, plan));
+            }
             files = file(paths).files;
             for (i, o) in plan.objects().iter() {
                 files.list.pinned[*i as usize].get_or_init(|| Arc::new(o.clone()));
@@ -959,16 +968,6 @@ impl Host {
     }
 }
 
-fn object_name(path: &str, args: &[String]) -> Vec<u8> {
-    let mut name = path.as_bytes().to_vec();
-    for arg in args {
-        name.extend_from_slice(arg.as_bytes());
-        name.extend_from_slice(&arg.len().to_le_bytes());
-    }
-    name.extend_from_slice(&args.len().to_le_bytes());
-    name
-}
-
 impl super::TableBindState {
     pub(crate) fn position_revision(
         &self,
@@ -993,9 +992,9 @@ impl super::TableBindState {
         fields: &[usize],
         id: u64,
         ids: &[u64],
-        chunk: &mut DataChunkRef,
+        chunk: Option<&mut DataChunkRef>,
         keep: &mut [u32],
-    ) -> VortexResult<()> {
+    ) -> VortexResult<usize> {
         let super::BoundSource::Next(bound) = self.source.as_ref() else {
             vortex_bail!("expected a Next table")
         };
@@ -1015,7 +1014,9 @@ impl super::TableBindState {
                 config.link = LinkEstimate::OBJECT_STORE;
             }
             let gather = scandal_next::gather::Gather::open(
-                Arc::clone(&bound.plan), fields.to_vec(), config,
+                Arc::clone(&bound.plan),
+                fields.to_vec(),
+                config,
             )?;
             *state = Some((gather, latch));
         }
@@ -1028,7 +1029,7 @@ impl super::TableBindState {
             gather.announce(id, Arc::from(ids))?;
         }
         if keep.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let mut reader = Reader::default();
         loop {
@@ -1047,17 +1048,16 @@ impl super::TableBindState {
                 for (out, i) in keep.iter_mut().zip(live) {
                     *out = i;
                 }
-                if fields.is_empty() {
-                    chunk.set_len(batch.array.len());
-                    return Ok(());
+                let count = batch.array.len();
+                if let Some(chunk) = chunk {
+                    let mut exporter = super::ArrayExporter::try_new_from_array(
+                        batch.array,
+                        &super::ConversionCache::default(),
+                        files.session.create_execution_ctx(),
+                    )?;
+                    exporter.export(chunk, None)?;
                 }
-                let mut exporter = super::ArrayExporter::try_new_from_array(
-                    batch.array,
-                    &super::ConversionCache::default(),
-                    files.session.create_execution_ctx(),
-                )?;
-                exporter.export(chunk, None)?;
-                return Ok(());
+                return Ok(count);
             }
             let advanced = gather.turn()?;
             if let Some(read) = gather.next_read(now()) {
@@ -1067,18 +1067,5 @@ impl super::TableBindState {
                 latch.wait_interruptible(|| file.interrupted())?;
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::object_name;
-
-    #[test]
-    fn argument_boundaries_distinguish_table_objects() {
-        assert_ne!(
-            object_name("a.db", &["a".into(), "bc".into()]),
-            object_name("a.db", &["ab".into(), "c".into()])
-        );
     }
 }
