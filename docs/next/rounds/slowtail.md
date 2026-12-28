@@ -5,43 +5,46 @@ description the available workers share the open and expected stretches,
 and each cut pays for testing, assembly and delivery. At delivery the ready
 queue gives the competing work, the row count is exact and the tests are paid.
 Both calls use the same per-operation timings and dispatch measurement
-(initially 1 ns per row operation, 1 µs per turn). A page is decoded once.
-Ordered delivery and prefixes keep their sequence. Workers take whole host
-batches where available, otherwise ranges by surviving rank. Only the last
-worker releases the inputs, including when an output parks for credit.
+(initially 1 ns per row operation, 1 µs per turn).
+The lane budget rounds down at file description. Six equal stretches on
+eight workers take just as long split into twelve half-stretches in two
+waves, even before paying for the extra handoffs.
+At delivery only the current projection is being split. Each queued task
+reserves one seat and the same price applies to the remaining seats.
 
-DuckDB Vortex C36, C37 and C39 each deliver from three stretches. On C39
-the counts were 406,063, 194,225 and 122,400, each with an empty work queue.
-One worker had 57 of 122 export samples on joined38, now at most 25 of 118.
-In one C39 CPU profile, trunk / joined38 / candidate had 33 / 156 / 7 samples
-in DuckDB ExecuteTask (mostly libc directly under it) and 183 / 200 / 124 in
-partial aggregation. The extra executor work varied. Three C36 profiles
-totalled 33 / 75 / 28 ExecuteTask samples and 381 / 385 / 347 in partials.
-The full reported CPU increases did not repeat consistently.
+Each decoded page remembers one answer per stable infallible unary condition.
+Three passing tests on 68 rows count 204 values tested, even with four
+stretches sharing one page. A projection takes the survivors out of the
+mutable selection under the advice lock. A neighbour asking for a shared page
+now sees no demand from that stretch. Only the last worker releases inputs,
+including when an output parks for credit. Ordered delivery and prefixes keep
+their sequence. Workers take host batches or ranges by surviving rank.
 
-Three alternating ab.py pairs, eight workers. Candidate ratios, wall / CPU.
+On DuckDB Vortex C39, three stretches held 406,063, 194,225 and 122,400
+survivors. With five queued tasks the largest can use three workers.
+With one worker on that stretch the query took 317 ms in a diagnostic run.
+The other extreme is SF1 Q88. The plan has 32 scans and 24 hash joins,
+including eight scans of store_sales. In five diagnostic rounds, allowing
+early cuts to split six stretches into twelve took 140 ms against 115 ms
+with early cuts off. Turning off only the late cuts took 138 ms.
+All decoded 208 pages and delivered 68,767 rows. Summed read time was
+22–27 ms across runs.
+Q52 had the same six stretches, three scans, two joins and 47 decoded pages.
+Overcommitting increased reads from 30 to 39 and CPU from 73 to 88 ms.
+The wall loss did not repeat consistently.
 
-| DuckDB Vortex | trunk | joined38 |
+DuckDB Vortex, eight workers. Median wall / CPU relative to each baseline.
+Five rounds in fresh processes, rotating the first arm, 15 rounds for C39
+(113–217 ms, median 130). All hashes matched. Raw runs in bench/skew/review/ready.
+
+| Query | trunk | joined38 |
 |---|---:|---:|
-| C36 | 0.98 / 0.97 | 0.51 / 0.97 |
-| C37 | 0.94 / 0.96 | 0.66 / 0.95 |
-| C39 | 1.00 / 1.04 | 0.71 / 0.91 |
+| C36 | 0.80 / 0.96 | 0.53 / 0.96 |
+| C39 | 0.82 / 0.97 | 0.44 / 0.88 |
+| Q26 | 0.43 / 0.62 | 1.00 / 1.13 |
+| Q50 | 0.56 / 0.85 | 0.94 / 0.91 |
+| Q88 | 1.04 / 1.11 | 0.83 / 0.94 |
+| Q52 | 1.08 / 1.11 | 1.05 / 0.96 |
 
-Fresh-process triples on eight cores, rotating the starting build. Three
-rounds for C36–42 on both hosts and formats, DuckDB SF1 Q26/29/50/88
-Vortex and Q36 Parquet, DataFusion Lance T11/16. One round elsewhere on
-Vortex (both hosts TPC-H and ClickBench, DuckDB SF1 TPC-DS), three total
-if wall exceeded either baseline by 15%. All 246 cases matched by hash.
-Trunk uses the equivalent Lance binding for T11/16. Raw data in bench/skew.
-
-All median wall losses above 15% are DuckDB Vortex. Times in ms.
-
-| Query | trunk | joined38 | candidate |
-|---|---:|---:|---:|
-| T11 | 26 | 24 | 29 |
-| T13 | 80 | 118 | 117 |
-| Q52 | 25 | 26 | 31 |
-| Q88 | 124 | 153 | 170 |
-
-Lance T11/16 took 0.70/0.76 of trunk and 1.00/1.02 of joined38.
-Vortex Q26/29/50 took 0.41/0.63/0.54 of trunk and 0.99/0.94/1.00 of joined38.
+Five alternating ab.py pairs gave wall ratios of 0.83 and 0.64 against
+trunk for C36 and C39, respectively, and 0.47 and 0.36 against joined38.
