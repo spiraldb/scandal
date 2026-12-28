@@ -565,9 +565,9 @@ impl Files {
         let format = self
             .format
             .ok_or_else(|| vortex_err!("snapshot has no file reader"))?;
-        if let Some(sidecars) = format.database {
+        if let Some((sidecars, check)) = format.database {
             for sidecar in sidecars(path) {
-                format.check_sidecar(&sidecar, context.sidecar_size(&sidecar)?)?;
+                check(&sidecar, context.sidecar_size(&sidecar)?)?;
             }
         }
         let tail = if self.remote {
@@ -728,7 +728,10 @@ impl File {
         let request = ByteRead::Range {
             byte_offset: span.offset,
             len_bytes: span.len,
-            alignment: Format::alignment(),
+            alignment: self
+                .files
+                .format
+                .map_or_else(Format::max_alignment, |f| f.alignment),
         };
         file.range(&self.files.session, &self.allocator, request)
             .map(|r| r.bytes.unwrap_host())

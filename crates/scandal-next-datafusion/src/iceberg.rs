@@ -165,7 +165,7 @@ impl NextTable {
             .iter()
             .map(|(_, o)| String::from_utf8_lossy(&o.name).into_owned())
             .collect::<Vec<_>>();
-        let files = Files::new(locations(&paths)?, store(), None).map_err(to_df)?;
+        let files = Files::snapshot(locations(&paths)?, store());
         for (i, o) in plan.objects().iter() {
             files.0.pinned[*i as usize].get_or_init(|| Arc::new(o.clone()));
         }

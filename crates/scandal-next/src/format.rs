@@ -10,6 +10,7 @@ use crate::plan::{Cell, Plan, Span};
 
 pub use inventory::submit as register;
 
+type Sidecars = (fn(&str) -> Vec<String>, fn(&str, u64) -> VortexResult<()>);
 type Open = fn(Span, &VortexSession, &str) -> Cell<Arc<Plan>>;
 
 /// One file reader. The engine supplies the initial suffix. The last argument
@@ -21,7 +22,7 @@ pub struct Format {
     pub alignment: Alignment,
     pub open: Open,
     /// Database files need a table name and may require absent or empty sidecars.
-    pub database: Option<fn(&str) -> Vec<String>>,
+    pub database: Option<Sidecars>,
 }
 
 inventory::collect!(Format);
@@ -37,21 +38,12 @@ impl Format {
         }
     }
 
-    /// Snapshot functions own their names independently of the underlying files.
-    pub fn function(&self) -> String {
-        if matches!(self.name, "lance" | "iceberg") {
-            format!("next_{}_file", self.name)
-        } else {
-            format!("next_{}", self.name)
-        }
-    }
-
     pub fn all() -> impl Iterator<Item = &'static Self> {
         inventory::iter::<Self>.into_iter()
     }
 
     /// A table may mix formats and its paths need not have extensions.
-    pub fn alignment() -> Alignment {
+    pub fn max_alignment() -> Alignment {
         static ALIGNMENT: LazyLock<Alignment> = LazyLock::new(|| {
             Format::all()
                 .map(|f| f.alignment)
@@ -59,15 +51,6 @@ impl Format {
                 .unwrap_or_else(Alignment::none)
         });
         *ALIGNMENT
-    }
-
-    pub fn check_sidecar(&self, path: &str, len: u64) -> VortexResult<()> {
-        vortex_ensure!(
-            len == 0,
-            "{} has commits outside its file in {path}. Run CHECKPOINT first",
-            self.name
-        );
-        Ok(())
     }
 
     /// Ambiguous registrations never depend on linker order.

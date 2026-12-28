@@ -229,10 +229,11 @@ impl TableScan {
 impl crate::DatabaseRef {
     /// Install the snapshot readers and every file reader linked into this host.
     pub fn register_next_formats(&self, session: VortexSession) -> VortexResult<()> {
+        let functions = scandal_next_formats::functions()?;
         let snapshot = |kind| TableScan::next(kind, None).with_session(session.clone());
         self.register_table_scan("next_iceberg", snapshot("iceberg"))?;
         self.register_table_scan("next_lance", snapshot("lance").with_file_replay())?;
-        for format in Format::all() {
+        for (name, format) in functions {
             let extension = format.extensions.first().copied().unwrap_or_default();
             let mut scan = TableScan::next(extension, Some(format))
                 .with_session(session.clone())
@@ -240,7 +241,7 @@ impl crate::DatabaseRef {
             if format.database.is_none() {
                 scan = scan.with_remote_footer_reuse();
             }
-            self.register_table_scan(&format.function(), scan)?;
+            self.register_table_scan(&name, scan)?;
         }
         Ok(())
     }

@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+vortex-error.workspace = true
 scandal-next = { path = "../scandal-next" }
 scandal-next-arrow = { path = "../scandal-next-arrow" }
 scandal-next-duckdb = { path = "../scandal-next-duckdb" }

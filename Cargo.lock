@@ -6763,6 +6763,7 @@ dependencies = [
  "scandal-next-lance",
  "scandal-next-parquet",
  "scandal-next-vortex",
+ "vortex-error",
 ]
 
 [[package]]

@@ -40,19 +40,22 @@ namespace {
 
 // DuckDB's catalog and bound function copies share ownership of the Rust factory.
 struct TableScanInfo final : TableFunctionInfo {
-    TableScanInfo(string name_p, const char *extension_p, shared_ptr<CData> registration_p)
+    TableScanInfo(string name_p, const char *extension_p, shared_ptr<CData> registration_p, bool next_p, idx_t extra_args_p)
         : name(std::move(name_p)), lists_files(extension_p != nullptr),
-          extension(extension_p ? extension_p : ""), registration(std::move(registration_p)) {
+          extension(extension_p ? extension_p : ""), registration(std::move(registration_p)),
+          next(next_p), extra_args(extra_args_p) {
     }
 
     bool HasPositions() const {
-        return lists_files && StringUtil::StartsWith(name, "next_") && name != "next_lance";
+        return next && name != "next_lance";
     }
 
     string name;
     bool lists_files;
     string extension;
     shared_ptr<CData> registration;
+    bool next;
+    idx_t extra_args;
 };
 
 // Keep the physical schema from before any pushdowns (e.g. unnest changes the output type).
@@ -295,7 +298,7 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
         for (const auto &file : list->GetAllFiles()) {
             files.push_back(file.path);
         }
-        if (info.HasPositions() && info.name != "next_duckdb" && !files.empty()) {
+        if (info.HasPositions() && info.extra_args == 0 && !files.empty()) {
             options.AutoDetectHivePartitioning(*list, context);
             if (options.filename) {
                 constants.emplace_back(options.filename_column);
@@ -331,7 +334,7 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
             throw BinderException("position must name a UBIGINT input column");
         }
     }
-    const idx_t args = info.name == "next_duckdb" ? 2 : (take ? 1 : input.inputs.size());
+    const idx_t args = take ? 1 + info.extra_args : input.inputs.size();
     for (idx_t idx = info.lists_files ? 1 : 0; idx < args; idx++) {
         if (input.inputs.at(idx).IsNull()) {
             throw BinderException("%s: argument %llu must not be NULL", info.name, idx + 1);
@@ -856,7 +859,7 @@ void PositionOptions(TableFunction &fn, const shared_ptr<TableScanInfo> &info, b
         if (info->name == "next_iceberg") {
             options.Add("snapshot_id", LogicalType::BIGINT).Add("ref", LogicalType::VARCHAR)
                 .Add("timestamp", LogicalType::BIGINT);
-        } else if (info->name != "next_duckdb") {
+        } else if (info->extra_args == 0) {
             options.Add("filename", LogicalType::ANY).Add("hive_partitioning", LogicalType::BOOLEAN)
                 .Add("allow_empty", LogicalType::BOOLEAN).Add("union_by_name", LogicalType::BOOLEAN);
         }
@@ -929,13 +932,14 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
                                                       const char *extension,
                                                       duckdb_vx_data registration,
                                                       idx_t extra_args,
+                                                      bool next,
                                                       bool replayable) {
     D_ASSERT(ffi_db && name && registration);
     const DatabaseWrapper &wrapper = *reinterpret_cast<DatabaseWrapper *>(ffi_db);
     DatabaseInstance &db = *wrapper.database->instance;
     try {
         shared_ptr<CData> owner(reinterpret_cast<CData *>(registration));
-        auto info = make_shared_ptr<TableScanInfo>(name, extension, std::move(owner));
+        auto info = make_shared_ptr<TableScanInfo>(name, extension, std::move(owner), next, extra_args);
         TableFunctionSet functions {Identifier(name)};
         if (info->lists_files) {
             functions.AddFunction(MakeTableScan(info, extra_args, {LogicalType::VARCHAR}, replayable));

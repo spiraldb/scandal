@@ -99,7 +99,7 @@ pub(crate) async fn expand(
             {
                 return plan_err!("unexpected format for {pattern}");
             }
-            if let Some(sidecars) = kind.database {
+            if let Some((sidecars, check)) = kind.database {
                 let name = match &place {
                     Location::Path(path) => path.to_string_lossy().into_owned(),
                     Location::Object(_, url) => url.prefix().to_string(),
@@ -117,7 +117,7 @@ pub(crate) async fn expand(
                             Err(e) => return Err(e.into()),
                         },
                     };
-                    kind.check_sidecar(&wal, size).map_err(to_df)?;
+                    check(&wal, size).map_err(to_df)?;
                 }
             }
             inputs.push((place, meta));
@@ -176,11 +176,12 @@ impl TableFunctionImpl for Function {
 }
 
 /// Install path-first SQL functions in this session.
-pub fn register_table_functions(ctx: &SessionContext) {
+pub fn register_table_functions(ctx: &SessionContext) -> Result<()> {
+    let functions = scandal_next_formats::functions().map_err(to_df)?;
     ctx.register_udtf("next_iceberg", Arc::new(crate::iceberg::Iceberg));
     ctx.register_udtf("next_lance", Arc::new(Function::Lance));
-    for format in Format::all() {
-        let name = format.function();
+    for (name, format) in functions {
         ctx.register_udtf(&name, Arc::new(Function::Files(name.clone(), format)));
     }
+    Ok(())
 }

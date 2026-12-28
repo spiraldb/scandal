@@ -124,7 +124,7 @@ pub(crate) type LocalReader = Reader<Local>;
 impl FileOps for Local {
     type Location = Location;
     type Version = Version;
-    type Context = ();
+    type Context = Option<Alignment>;
 
     fn version(&self, _: &Location) -> VortexResult<Version> {
         Version::local(self.file.metadata()?)
@@ -143,14 +143,15 @@ impl FileOps for Local {
         None
     }
 
-    fn open(_: &(), location: &Location) -> VortexResult<(Self, Version)> {
+    fn open(alignment: &Self::Context, location: &Location) -> VortexResult<(Self, Version)> {
         let Location::Path(path) = location else {
             vortex_bail!("not a local file")
         };
         let file = File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
         let version = Version::local(file.metadata()?)?;
         let handle = Self {
-            alignment: Format::alignment(),
+            alignment: alignment
+                .unwrap_or_else(|| location.format().map_or(Alignment::none(), |f| f.alignment)),
             // Only ext4 and XFS can use this inline metadata check.
             #[cfg(target_os = "linux")]
             eligible: rustix::fs::fstatfs(&file)
@@ -162,7 +163,12 @@ impl FileOps for Local {
         Ok((handle, version))
     }
 
-    fn read(&mut self, _: &(), span: Span, wait: bool) -> VortexResult<Option<ByteBuffer>> {
+    fn read(
+        &mut self,
+        _: &Self::Context,
+        span: Span,
+        wait: bool,
+    ) -> VortexResult<Option<ByteBuffer>> {
         let len = span.len as usize;
         #[cfg(target_os = "linux")]
         if !wait {
@@ -255,7 +261,8 @@ pub struct Files(
     pub(crate) Arc<Store>,
     pub(crate) Arc<Link>,
     Option<String>,
-    bool, // May a pull require blocking I/O?
+    bool,              // May a pull require blocking I/O?
+    Option<Alignment>, // A manifest can override file extensions.
 );
 
 impl Files {
@@ -291,14 +298,19 @@ impl Files {
         if places.is_empty() {
             vortex_bail!("a table needs a file")
         }
-        Ok(Self::snapshot(places, store, table))
+        Ok(Self::build(places, store, table, None))
     }
 
     // A bound snapshot can have no data objects. Its manifest has already been read.
-    pub(crate) fn snapshot(
+    pub(crate) fn snapshot(places: Vec<Location>, store: Arc<Store>) -> Arc<Self> {
+        Self::build(places, store, None, Some(Format::max_alignment()))
+    }
+
+    fn build(
         places: Vec<Location>,
         store: Arc<Store>,
         table: Option<String>,
+        alignment: Option<Alignment>,
     ) -> Arc<Self> {
         let link = if places.iter().all(|p| matches!(p, Location::Path(_))) {
             LinkEstimate::LOCAL_DISK
@@ -319,6 +331,7 @@ impl Files {
             Arc::new(Link::new(link)),
             table,
             blocking,
+            alignment,
         ))
     }
 
@@ -372,7 +385,7 @@ impl Files {
         reader: &mut LocalReader,
         wait: bool,
     ) -> VortexResult<Option<ByteBuffer>> {
-        reader.read(&self.0, &(), span, wait)
+        reader.read(&self.0, &self.5, span, wait)
     }
 
     pub(crate) async fn pin_positions(self: &Arc<Self>) -> VortexResult<()> {
@@ -415,7 +428,9 @@ impl Files {
         let Location::Object(store, url) = location else {
             return self.read_local(span, &mut LocalReader::default());
         };
-        let alignment = Format::alignment();
+        let alignment = self
+            .5
+            .unwrap_or_else(|| location.format().map_or(Alignment::none(), |f| f.alignment));
         // When the plan already knows the range, the response itself
         // pins the version. Only a discovery request needs a HEAD.
         if span.len == 0 {
@@ -886,10 +901,10 @@ async fn a_short_inline_read_resumes_on_the_same_descriptor() {
     let mut buf = ByteBufferMut::zeroed_aligned(2, Alignment::none());
     // Distinguish a resumed prefix from a repeated read.
     buf.as_mut_slice()[..2].copy_from_slice(b"AB");
-    let (mut local, _) = Local::open(&(), &files.0.locations[0]).unwrap();
+    let (mut local, _) = Local::open(&None, &files.0.locations[0]).unwrap();
     local.partial = Some((span, buf.clone()));
     assert_eq!(
-        local.read(&(), span, true).unwrap().unwrap().as_slice(),
+        local.read(&None, span, true).unwrap().unwrap().as_slice(),
         b"ABcd"
     );
     local.partial = Some((span, buf));
@@ -899,7 +914,7 @@ async fn a_short_inline_read_resumes_on_the_same_descriptor() {
         ..span
     };
     assert_eq!(
-        local.read(&(), other, true).unwrap().unwrap().as_slice(),
+        local.read(&None, other, true).unwrap().unwrap().as_slice(),
         b"bcd"
     );
     if let Some(mut inline) = reader.lend() {

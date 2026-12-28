@@ -25,7 +25,7 @@ async fn linked_tablet_reader() -> datafusion::common::Result<()> {
         )?;
     }
     let ctx = SessionContext::new();
-    register_table_functions(&ctx);
+    register_table_functions(&ctx)?;
     let sql = format!(
         "select sum(id) from next_tablet('{}/*.tablet') where id > 2",
         dir.path().display()
