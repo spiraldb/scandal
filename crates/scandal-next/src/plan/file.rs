@@ -107,6 +107,7 @@ impl Plan {
         let flags = ColumnPlan::any_flag(self.rows, parts)?;
         let mut group = Self::deletes(self.clone(), flags)?;
         group.held = held;
+        group.objects = Arc::clone(&self.objects);
         Ok(Arc::new(group))
     }
 
