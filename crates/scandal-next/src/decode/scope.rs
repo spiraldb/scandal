@@ -241,7 +241,7 @@ impl<W> Scope<W> {
         }
     }
 
-    pub(crate) fn keep(&mut self, slots: Vec<Arc<Shared>>) {
+    pub(crate) fn keep(&self, slots: Vec<Arc<Shared>>) {
         if !slots.is_empty() {
             let mut held = self.held.get_or_init(Mutex::default).lock();
             for slot in slots {
@@ -305,9 +305,23 @@ impl<W> Scope<W> {
     }
 
     pub(crate) fn available(&self, cell: &Arc<dyn AnyCell>) -> Option<crate::plan::Value> {
-        cell.ready()
-            .or_else(|| self.find(cell)?.1.1.get().cloned())
-            .or_else(|| self.store.as_ref()?.get(&self.key(cell)?))
+        if let Some(value) = cell.ready() {
+            return Some(value);
+        }
+        let found = self.find(cell).map(|(_, slot)| slot);
+        let slot = if let Some(slot) = found.as_ref().filter(|s| s.1.get().is_some()) {
+            slot.clone()
+        } else {
+            let value = self.store.as_ref()?.get(&self.key(cell)?)?;
+            let slot = found.unwrap_or_else(|| self.intern(cell.clone()));
+            let Ok(_) = slot.1.try_make(|| Ok::<_, std::convert::Infallible>(Some(value)));
+            slot
+        };
+        // A plan priced without these inputs must survive eviction and
+        // the end of a sibling that first published this slot.
+        let value = slot.1.get()?.clone();
+        self.keep(vec![slot]);
+        Some(value)
     }
 
     fn id(&self, cell: &Arc<dyn AnyCell>) -> Id {
@@ -547,5 +561,33 @@ fn distinct_handles_share_ranges_and_decodes_only_with_a_revision() {
         assert_eq!(a == b, !revision.is_empty());
         assert_eq!(Arc::ptr_eq(&x, &y), !revision.is_empty());
         assert!(Arc::ptr_eq(&x, &get(0).1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{Cell, Step};
+    use crate::values::Store;
+
+    #[test]
+    fn planned_hit_survives_eviction() {
+        let mut scope = Scope::<()>::default();
+        scope.names = vec![Object { name: vec![1], revision: vec![2] }].into();
+        let store = Store::new(1024);
+        scope.store = Some(store.clone());
+        let span = Span { object: 0, offset: 1, len: 1 };
+        let cell = Cell::read(span, |_| Ok(Step::Ready(42usize, 1)))
+            .keyed_range::<()>(span, 0).erase();
+        let key = scope.key(&cell).unwrap();
+        store.insert(key.clone(), Arc::new(42usize), 600, 1.);
+        let mut spans = vec![];
+        crate::decode::needs(&[Need::Value(cell.clone())], &scope, &mut spans, &mut vec![]);
+        assert!(spans.is_empty());
+        let mut other = key.clone();
+        other.1.offset += 1;
+        store.insert(other, Arc::new(0usize), 600, 100.);
+        assert!(store.get(&key).is_none());
+        assert!(scope.find(&cell).unwrap().1.1.get().is_some());
     }
 }

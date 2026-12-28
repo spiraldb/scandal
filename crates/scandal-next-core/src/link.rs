@@ -43,7 +43,7 @@ impl Estimate {
 /// Units of work and the time each took: how much of that every unit costs
 /// again, and how much is for having begun.
 #[derive(Clone, Copy, Default, Debug)]
-pub struct Work {
+struct Work {
     n: f64,
     size: f64,
     ns: f64,
@@ -52,7 +52,7 @@ pub struct Work {
 }
 
 impl Work {
-    pub fn add(&mut self, size: u64, ns: u64) {
+    fn add(&mut self, size: u64, ns: u64) {
         // Centred sums. A constant input has exactly zero deviation,
         // including across changes in the weight of previous waves.
         let dx = size as f64 - self.size;
@@ -69,25 +69,6 @@ impl Work {
         self.n /= 2.;
         self.squares /= 2.;
         self.products /= 2.;
-    }
-
-    /// For each thing, whatever it is for.
-    pub fn rate(&self) -> Option<f64> {
-        (self.size > 0.).then(|| self.ns / self.size)
-    }
-
-    /// For each piece and for each thing in it, by least squares. While all pieces
-    /// were as large as each other nothing is known to be for having begun.
-    pub fn price(&self) -> Option<(f64, f64)> {
-        let most = self.rate()?;
-        // Work without a host estimate attributes all cost to the units
-        // until the observations span more than one size.
-        let each = if self.squares > 0. {
-            (self.products / self.squares).clamp(0., most)
-        } else {
-            most
-        };
-        Some(((self.ns - each * self.size).max(0.), each))
     }
 
     // The normal equation for a transfer speed v is v * Sxy = Sxx.
@@ -372,11 +353,6 @@ mod tests {
         let expected = link.drain();
         assert!(link.estimate().bytes_per_s.abs_diff(expected) <= 1);
         assert!(link.estimate().round_trip_bytes() < u64::MAX);
-        let mut work = Work::default();
-        for _ in 0..3 {
-            work.add((1 << 26) + 1, 1_000_000);
-        }
-        assert_eq!(work.price().unwrap().0, 0.);
     }
 
     #[test]
@@ -411,17 +387,6 @@ mod tests {
                 link.estimate().bytes_per_s.abs_diff(STORE.bytes_per_s) < STORE.bytes_per_s / 100
             );
         }
-    }
-
-    #[test]
-    fn equal_sizes_leave_gaps_open() {
-        let mut work = Work::default();
-        for _ in 0..5 {
-            work.add(100, 700)
-        }
-        assert_eq!(work.price(), Some((0., 7.)));
-        work.add(200, 800);
-        assert_eq!(work.price(), Some((600., 1.)));
     }
 }
 
@@ -470,85 +435,5 @@ impl Remaining {
             bytes: (self.bytes - bought).max(0.),
             ..self
         }
-    }
-
-    pub fn saving(
-        self,
-        link: Estimate,
-        queued: u64,
-        step: Self,
-        bought: f64,
-        resolved: f64,
-    ) -> f64 {
-        self.cost(link, queued)
-            - step.cost(link, queued)
-            - (1. - resolved) * self.after(bought).cost(link, queued)
-    }
-}
-
-#[cfg(test)]
-mod finish_tests {
-    use super::*;
-
-    #[test]
-    fn a_miss_keeps_the_exact_suffix_and_only_missing_bytes_wait() {
-        let link = Estimate {
-            latency_ns: 30_000_000,
-            bytes_per_s: 1_000_000_000,
-        };
-        let work = |bytes| Remaining {
-            bytes,
-            ..Default::default()
-        };
-        let exact = work(10_000_000.);
-        let map = work(16_000.);
-        assert_eq!(exact.saving(link, 0, map, 0., 1.), 9_984_000.);
-        assert_eq!(exact.saving(link, 0, map, 0., 0.), -30_016_000.);
-        assert_eq!(exact.saving(link, 0, map, 16_000., 0.5), -10_008_000.);
-        let disk = Estimate {
-            latency_ns: 100_000,
-            ..link
-        };
-        let gain = exact.saving(disk, 0, work(1000.), 0., 0.8);
-        // Exact A leaves B on 1% of rows, whether or not the map hits.
-        let suffix = 0.01 * 500_000_000.;
-        let finish = exact.cost(disk, 0) + suffix;
-        let after = 101_000. + 0.2 * exact.cost(disk, 0) + suffix;
-        assert!((gain - (finish - after)).abs() < 1e-6);
-        assert!(work(100.).saving(link, 0, exact, 0., 1.) < 0.);
-    }
-
-    #[test]
-    fn a_footer_samples_the_link_before_a_serial_choice() {
-        let link = Link::new(Estimate {
-            latency_ns: 30_000_000,
-            bytes_per_s: 1_000_000_000,
-        });
-        link.land(16_384, 1, 30_016_001);
-        let measured = link.estimate();
-        assert!(measured.latency_ns > 0);
-        assert!(measured.cost_ns(100., 0., 0, 0.) < 100_000.);
-        let entries = Remaining {
-            bytes: 100_000.,
-            ..Default::default()
-        };
-        let dict = Remaining {
-            bytes: entries.bytes + 1.,
-            ..entries
-        };
-        assert!(dict.saving(measured, 0, entries, entries.bytes, 0.5) < 0.);
-        let data = Remaining {
-            bytes: 10_000_000.,
-            ..Default::default()
-        };
-        let index = Remaining {
-            bytes: 16_384.,
-            ..Default::default()
-        };
-        assert!(data.saving(measured, 0, index, 0., 1.) > 0.);
-        assert_eq!(
-            data.saving(measured, 0, Remaining::default(), 0., 1.),
-            data.cost(measured, 0)
-        );
     }
 }

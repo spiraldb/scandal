@@ -15,7 +15,6 @@ lance-file = { workspace = true }
 prost = { workspace = true }
 scandal-lance-file = { workspace = true }
 scandal-next = { path = "../scandal-next" }
-smallvec = { workspace = true }
 vortex-array = { workspace = true }
 vortex-arrow = { workspace = true }
 vortex-buffer = { workspace = true }

@@ -301,7 +301,7 @@ impl Scheduler {
             .into_iter()
             .map(|(range, i, kind, cell)| {
                 let mut spans = vec![];
-                crate::decode::needs(cell.inputs(), &scope, &mut spans, &mut vec![]);
+                crate::decode::needs(&[crate::plan::Need::Value(cell.clone())], &scope, &mut spans, &mut vec![]);
                 let inputs = scope.keyed(spans).0;
                 Table {
                     left: AtomicUsize::new(
@@ -433,6 +433,12 @@ impl File {
                 .is_ok()
         );
         part
+    }
+
+    fn projected(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) {
+        if self.strip(i).left.fetch_sub(1, AcqRel) == 1 {
+            self.signal(d, push, i, Goal::Groups);
+        }
     }
 
     fn page_input(&self, col: usize, j: usize) -> VortexResult<Inputs> {
@@ -611,9 +617,7 @@ impl File {
                 Goal::Winners => {
                     let strip = self.strip(i);
                     self.settle(d, push, fields, i, strip.state.lock())?;
-                    if strip.left.fetch_sub(1, AcqRel) == 1 {
-                        self.signal(d, push, i, Goal::Groups);
-                    }
+                    self.projected(d, push, i);
                 }
                 Goal::Rank => {
                     if i < self.through.load(Acquire) {
@@ -835,9 +839,7 @@ impl File {
                         {
                             self.release_payload(d, push, fields, seat, now, j)?;
                         }
-                        if self.strip(j).left.fetch_sub(1, AcqRel) == 1 {
-                            self.signal(d, push, j, Goal::Groups);
-                        }
+                        self.projected(d, push, j);
                     }
                 }
                 Goal::Groups => {
@@ -854,7 +856,8 @@ impl File {
                     // A parked piece can outlive its original work range.
                     if pieces > 1 {
                         self.strip(i).left.store(pieces, Release);
-                    } else if self.strip(i).spans.get().is_some() {
+                    }
+                    if self.strip(i).spans.get().is_some() {
                         self.compact(d, i, &live, Some(program.batch), &mut vec![])?;
                     }
                     self.send(push, Goal::Reduce(i, pieces), 0..pieces);

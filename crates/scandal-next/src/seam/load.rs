@@ -17,6 +17,7 @@ use vortex_error::{VortexError, VortexResult, vortex_bail, vortex_err};
 use vortex_session::VortexSession;
 
 use super::Object;
+use crate::decode::scope::Source;
 use crate::execution::evaluation::{Arrived, Scope};
 use crate::plan::{AnyCell, Cell, Span};
 
@@ -35,7 +36,6 @@ pub fn load<T: Send + Sync + 'static>(
 /// A value on its way, with every cell that it needs.
 pub struct Load<T> {
     root: Arc<dyn AnyCell>,
-    objects: Vec<Arc<Object>>,
     ctx: ExecutionCtx,
     bank: Arc<Memory>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -176,7 +176,6 @@ impl<T: Send + Sync + 'static> Load<T> {
         scope.names.add((0..).zip(objects.iter().cloned()));
         Self {
             root: root.erase(),
-            objects: objects.iter().cloned().map(Arc::new).collect(),
             ctx: ExecutionCtx::new(session.clone()),
             bank,
             wake: Arc::new(wake),
@@ -187,20 +186,38 @@ impl<T: Send + Sync + 'static> Load<T> {
         }
     }
 
-    pub fn with_store(
-        mut self,
-        store: Option<Arc<crate::values::Store>>,
-        link: scandal_next_core::Estimate,
-        clock: fn() -> u64,
-        pinned: crate::files::Pins,
-    ) -> Self {
+    pub fn with_store(self, store: Option<Arc<crate::values::Store>>,
+        link: scandal_next_core::Estimate, clock: fn() -> u64, pinned: crate::files::Pins) -> Self {
+        self.with_link(store, Arc::new(scandal_next_core::Link::new(link)), clock, pinned)
+    }
+
+    /// Keep the observations from discovery available to the host.
+    pub fn with_link(mut self, store: Option<Arc<crate::values::Store>>,
+        link: Arc<scandal_next_core::Link>, clock: fn() -> u64, pinned: crate::files::Pins) -> Self {
         self.scope.store = store;
-        self.scope.link = Some(Arc::new(scandal_next_core::Link::new(link)));
+        self.scope.link = Some(link);
         self.scope.clock = clock;
         if !pinned.is_empty() {
             self.scope.names = crate::scan::Sources::Pinned(pinned);
         }
         self
+    }
+
+    /// Bytes already fetched to identify the object. Keep the original
+    /// transfer sample instead of timing a second, in-memory delivery.
+    pub async fn supply<W: Future<Output = ()>>(
+        &mut self, span: Span, bytes: ByteBuffer, mut wait: impl FnMut() -> W,
+    ) {
+        let credit = loop {
+            match self.bank.take(bytes.len(), true, &self.wake) {
+                Ok(credit) => break credit,
+                Err(waiter) => {
+                    waiter.park();
+                    wait().await;
+                }
+            }
+        };
+        self.io.lock().completed.push((span, Ok(paid(bytes, credit))));
     }
 
     /// Parses what has landed. Without a value there is a read to ask for or one to wait for.
@@ -252,10 +269,9 @@ impl<T: Send + Sync + 'static> Load<T> {
                 .map(Some)
                 .map_err(|_| vortex_err!("wrong bind result type"));
         }
-        if !self.objects.is_empty()
-            && let Some(span) = missing
+        if let Some(span) = missing
                 .iter()
-                .find(|span| span.object as usize >= self.objects.len())
+                .find(|span| matches!(self.scope.names.source(span.object), Source::Missing(_)))
         {
             vortex_bail!("unknown object {}", span.object)
         }
@@ -306,7 +322,7 @@ impl<T: Send + Sync + 'static> Load<T> {
                 timing,
                 io: Arc::downgrade(&self.io),
                 credit,
-                object: self.objects.get(span.object as usize).cloned(),
+                object: self.object(span.object),
             },
         ))
     }
@@ -371,9 +387,16 @@ impl<T: Send + Sync + 'static> Load<T> {
         }
     }
 
+    fn object(&self, id: u32) -> Option<Arc<Object>> {
+        match self.scope.names.source(id) {
+            Source::Named(object, _) => Some(object),
+            _ => None,
+        }
+    }
+
     fn named(&self, object: Option<u32>, place: &str, e: VortexError) -> VortexError {
         let name = object
-            .and_then(|i| self.objects.get(i as usize))
+            .and_then(|i| self.object(i))
             .map_or_else(
                 || "bind".into(),
                 |o| String::from_utf8_lossy(&o.name).into_owned(),

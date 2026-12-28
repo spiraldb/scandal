@@ -9,7 +9,8 @@ use crate::plan::{Cell, Span, Step};
 use crate::scan::Memory;
 use crate::seam::{Load, Object, load};
 use crate::values::Store;
-use scandal_next_core::Estimate;
+use futures::FutureExt;
+use scandal_next_core::{Estimate, Link};
 
 fn part(object: u32, offset: u64, len: u32) -> Span {
     Span {
@@ -203,6 +204,26 @@ fn dropping_a_bind_read_returns_it_to_its_load() -> VortexResult<()> {
 }
 
 #[test]
+fn a_supplied_suffix_pays_memory_but_only_the_original_trip() -> VortexResult<()> {
+    let suffix = part(0, 8, 2);
+    let root = Cell::read(suffix, |b| Ok(Step::Ready(b.clone(), 2)));
+    let bank = Memory::new(1);
+    let link = Arc::new(Link::new(Estimate::OBJECT_STORE));
+    link.land(2, 1, 30_000_001);
+    let mut load = Load::with_bank(&root, &new_scan_session(), &[], bank.clone(), || {})
+        .with_link(None, link.clone(), || panic!("unexpected trip"), Default::default());
+    load.supply(suffix, vec![3, 4].into(), futures::future::pending)
+        .now_or_never().unwrap();
+    let view = load.run(|_| unreachable!(), || unreachable!())?;
+    assert_eq!(view.as_slice(), &[3, 4]);
+    assert_eq!(link.mean_ns(), 30_000_000);
+    assert_eq!(bank.drawn(), 2);
+    drop(view);
+    assert_eq!(bank.drawn(), 0);
+    Ok(())
+}
+
+#[test]
 fn bind_pays_for_joined_bytes_through_the_last_view() -> VortexResult<()> {
     let cell = Cell::read((part(0, 0, 3), part(0, 3, 2)), |(a, _)| {
         Ok(Step::Ready(a.clone(), 0))
@@ -331,5 +352,19 @@ fn siblings_share_a_decode_but_an_unpolled_bind_cannot_block_another() -> Vortex
     drop(pending);
     assert_eq!(*parked.step()?.unwrap(), 6);
     assert_eq!(*open().step()?.unwrap(), 6);
+    Ok(())
+}
+
+#[test]
+fn pinned_load_issues_the_revision_it_uses_for_reuse() -> VortexResult<()> {
+    let files = crate::files::Files::<_, ()>::new(vec![1], |_| vec![1]);
+    files.publish(0, vec![7]);
+    let root = Cell::read(part(0, 0, 1), |_| Ok(Step::Ready((), 0)));
+    let mut load = Load::new(&root, &new_scan_session(), &[])
+        .with_store(None, Estimate::LOCAL_DISK, || 0, files.pinned.clone());
+    assert!(load.step()?.is_none());
+    let read = load.next_read().unwrap();
+    assert_eq!(read.object().unwrap().revision, [7]);
+    files.span(&read)?;
     Ok(())
 }

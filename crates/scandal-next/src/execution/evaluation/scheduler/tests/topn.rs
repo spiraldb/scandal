@@ -840,3 +840,53 @@ fn dense_winners_release_the_discarded_suffix() {
         }
     }
 }
+
+#[test]
+fn a_ranked_file_rejected_by_its_filter_never_opens_the_payload_layout() {
+    let source = table(vec![ints([1, 2], &[2], 0), ints([3, 4], &[2], 100)]);
+    let dtype = source.dtype().clone();
+    let fields = Children::new(move |i| {
+        assert_eq!(i, 0, "no row qualifies to use b");
+        source.field(i)
+    });
+    let plan = Arc::new(Plan::group(2, dtype, fields).unwrap());
+    let ask = Ask {
+        workers: 2,
+        wanted: top(plan.dtype(), "a", false, 1),
+        emit: Some(Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap()),
+        filter: Some(vortex_expr::lt(col("a"), vortex_expr::lit(0i64))),
+        rows: None,
+        plan,
+    };
+    let (rows, reads) = ask.reads(None).unwrap();
+    assert!(rows.is_empty());
+    assert_eq!(reads, [0]);
+}
+
+#[test]
+fn only_winning_groups_describe_lazy_payload() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let root = table(vec![ints([1], &[1], 0), ints([2], &[1], 100)]);
+    let plan = Plan::groups(root.dtype().clone(), vec![2, 4].into(), move |g| {
+        let counter = counter.clone();
+        Ok((Children::new(move |field| {
+            if field == 0 {
+                Ok(ints([4, 3].map(|x| x - 2 * g as i64), &[1, 2], 4 * g as u64))
+            } else {
+                counter.fetch_add(1, Relaxed);
+                Ok(ints([10, 20], &[1, 2], 100 + 4 * g as u64))
+            }
+        }), vec![]))
+    }).unwrap();
+    let ask = Ask {
+        workers: 1,
+        wanted: top(plan.dtype(), "a", false, 1),
+        emit: Some(Path::project(plan.dtype(), vec![FieldOrdinal(1).into()]).unwrap()),
+        plan: Arc::new(plan), filter: None, rows: None,
+    };
+    let (rows, reads) = ask.reads(None).unwrap();
+    assert_eq!(rows, [vec![Some(20)]]);
+    assert_eq!(calls.load(Relaxed), 1);
+    assert_eq!(reads, [0, 2, 4, 6, 106]);
+}

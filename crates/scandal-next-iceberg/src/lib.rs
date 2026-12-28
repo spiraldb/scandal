@@ -118,10 +118,7 @@ pub fn plan(
         let schema = table_dtype.clone();
         Cell::read(Vec::<Span>::new(), move |_| {
             let unopened = Plan::unopened(rows, schema.clone(), footer.clone());
-            let plan = match &deletes {
-                Some(flags) => Plan::deletes_over_exact(Arc::new(unopened), Arc::clone(flags))?,
-                None => unopened,
-            };
+            let plan = Plan::deletes_over_exact(Arc::new(unopened), Arc::clone(&deletes))?;
             Ok(scandal_next::plan::Step::Ready(Arc::new(plan), 0))
         })
     });

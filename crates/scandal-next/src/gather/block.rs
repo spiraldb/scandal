@@ -323,7 +323,7 @@ impl Work {
                     "position outside opened file"
                 );
                 // Descendants retain the footer through their last turn.
-                let mut scope = Scope::below(&self.scope);
+                let scope = Scope::below(&self.scope);
                 scope.keep(self.cells.clone());
                 scope.keep(at.cells.take());
                 Block::route(g, &self.users, &Arc::new(scope), file, self.hits.clone())?;

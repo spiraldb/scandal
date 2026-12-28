@@ -1,5 +1,5 @@
 use super::*;
-use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::{DecimalArray, VarBinArray};
 use vortex_array::dtype::DecimalDType;
 use vortex_array::stats::{Precision, Stat};
 
@@ -229,6 +229,79 @@ fn repeated_integer_runs_share_one_slot_per_key() -> VortexResult<()> {
         assert_eq!(
             sum.as_decimal().decimal_value().unwrap().cast::<i64>(),
             Some(expected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scattered_runs_return_the_views_used_to_compare_keys() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let values = VarBinViewArray::from_iter_str(["first", "second"]).into_array();
+    let labels = VarBinArray::from_iter_nonnull(
+        ["first", "second"].into_iter().cycle().take(128),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
+    let batch = StructArray::from_fields(&[("s", labels.clone())])?.into_array();
+    let out = adaptive::runs(
+        &batch,
+        &mut [labels],
+        &[AggRequest::row_count()],
+        &mut GroupScratch::default(),
+        &mut ctx,
+    )?
+    .unwrap()
+    .execute::<StructArray>(&mut ctx)?;
+    assert_eq!(out.len(), 128);
+    let key = out.unmasked_field(0);
+    assert!(key.is_canonical());
+    for i in 0..128 {
+        assert_eq!(
+            key.execute_scalar(i, &mut ctx)?,
+            values.execute_scalar(i % 2, &mut ctx)?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn local_slots_keep_equal_codes_from_distinct_domains_apart() -> VortexResult<()> {
+    let mut ctx = ExecutionCtx::new(VortexSession::empty());
+    let dtype = DType::Utf8(Nullability::Nullable);
+    let mut parts = vec![];
+    for labels in [[Some("a"), Some("b"), None], [Some("b"), Some("a"), None]] {
+        let values = VarBinViewArray::from_iter(labels, dtype.clone());
+        let codes = PrimitiveArray::from_iter([0u32, 1, 2, 1]);
+        parts.push(DictArray::try_new(codes.into_array(), values.into_array())?.into_array());
+    }
+    let key = ChunkedArray::try_new(parts, dtype)?.into_array();
+    let batch = StructArray::from_fields(&[("s", key.clone())])?.into_array();
+    let mut scratch = GroupScratch::default();
+    let mut opts = GroupByExecOpts {
+        scratch: &mut scratch,
+        reorderable_floats: false,
+        slots: None,
+    };
+    let out = chunks::indexed(
+        &batch,
+        std::slice::from_ref(&key),
+        &[AggRequest::row_count()],
+        &mut opts,
+        &mut ctx,
+    )?
+    .unwrap()
+    .execute::<StructArray>(&mut ctx)?;
+    assert!(scratch.table.is_empty());
+    assert_eq!(out.len(), 6);
+    for (i, row) in [0, 1, 2, 4, 5, 6].into_iter().enumerate() {
+        assert_eq!(
+            out.unmasked_field(0).execute_scalar(i, &mut ctx)?,
+            key.execute_scalar(row, &mut ctx)?
+        );
+        assert_eq!(
+            out.unmasked_field(1).execute_scalar(i, &mut ctx)?,
+            Scalar::from(if i % 3 == 1 { 2u64 } else { 1 })
         );
     }
     Ok(())

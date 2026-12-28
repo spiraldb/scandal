@@ -91,7 +91,7 @@ pub(super) fn compact(
 /// Equal dictionary codes suffice: aliases just start extra partials.
 pub(super) fn runs(
     batch: &ArrayRef,
-    keys: &[ArrayRef],
+    keys: &mut [ArrayRef],
     aggs: &[AggRequest],
     scratch: &mut GroupScratch,
     ctx: &mut ExecutionCtx,
@@ -135,7 +135,7 @@ pub(super) fn runs(
     starts.clear();
     starts.resize(n, false);
     starts[0] = true;
-    for key in keys {
+    for key in keys.iter_mut() {
         if key.is::<Dict>() || key.dtype().is_int() || key.is::<Chunked>() {
             if !chunks::changes(key, starts, ctx)? {
                 return Ok(None);
@@ -145,8 +145,11 @@ pub(super) fn runs(
                 return Ok(None);
             }
             let views = key.clone().execute::<VarBinViewArray>(ctx)?;
+            // Run detection has paid for these strings. Keep the views for
+            // representative gathers and for the singleton fallback.
+            *key = views.clone().into_array();
             let pairs = starts[1..].iter_mut().zip(views.views().windows(2));
-            if keys.len() == 1 {
+            if single_string {
                 let buffers = (0..views.data_buffers().len())
                     .map(|i| views.buffer(i).as_slice())
                     .collect::<Vec<_>>();

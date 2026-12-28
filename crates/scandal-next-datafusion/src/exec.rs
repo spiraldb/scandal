@@ -24,12 +24,11 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
 use datafusion::physical_plan::metrics::{
-    BaselineMetrics, Count, ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricValue,
-    MetricsSet, SplitMetrics,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, Metric, MetricBuilder, MetricValue, MetricsSet,
 };
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::statistics::StatisticsArgs;
-use datafusion::physical_plan::stream::{BatchSplitStream, RecordBatchStreamAdapter};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures::stream::try_unfold;
 use scandal::kernel::RowSet;
@@ -236,15 +235,9 @@ impl NextExec {
             task,
             self.partitions(),
             |mut config| {
-                // A private Arrow slice cannot be recovered by another
-                // partition when the stream is dropped. Keep the tail in
-                // the scan wherever a peer could take it.
-                if self.partitions() > 1
-                    || !matches!(query.wanted, Wanted::All)
-                    || !matches!(query.emit, Emit::Project(_))
-                {
-                    config.batch_rows = task.session_config().batch_size();
-                }
+                // Leave every untaken batch on the scan. A partition can
+                // be dropped immediately after handing off its first batch.
+                config.batch_rows = task.session_config().batch_size();
                 Scan::open(Arc::clone(&table.plan), query, config)
             },
         )
@@ -785,13 +778,9 @@ impl ExecutionPlan for NextExec {
                 )))
             },
         );
-        // Decode and convert a page once, then keep downstream expressions
-        // within the session working set. Arrow slices borrow the page buffers.
-        let rows = task.session_config().batch_size().max(1);
-        Ok(Box::pin(cooperative(BatchSplitStream::new(
-            Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream)),
-            rows,
-            SplitMetrics::new(&self.metrics, partition),
+        Ok(Box::pin(cooperative(RecordBatchStreamAdapter::new(
+            self.schema(),
+            Box::pin(stream),
         ))))
     }
 }

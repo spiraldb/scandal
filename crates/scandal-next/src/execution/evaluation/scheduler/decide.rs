@@ -367,6 +367,14 @@ impl File {
                         .0
                         .overlaps_range(page.rows.clone())
                 });
+                if !used && d.advice[col].is_none() {
+                    // No decode or advice to resume. Pay down the users here
+                    // instead of queuing one empty turn per projected page.
+                    for k in self.users(page) {
+                        self.projected(d, push, k);
+                    }
+                    continue;
+                }
                 self.payload(push, fields, col, j, used);
             }
         }

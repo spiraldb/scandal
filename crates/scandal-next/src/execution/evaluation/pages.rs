@@ -4,7 +4,7 @@ use super::*;
 use crate::condition::{InclusiveUpper, Zone};
 use crate::decode::needs;
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, Cuts, Need, Plan};
+use crate::plan::{AnyCell, Cell, Children, Cuts, Need, Plan};
 use rustc_hash::FxHashMap;
 use scandal::plan::AggRequest;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_count::NullCount};
@@ -116,6 +116,53 @@ pub(in crate::execution) fn extrema(
 }
 
 impl Program {
+    // Ranking settles every group before projection. One packed column
+    // per file suffices. Only winning groups visit their lazy children.
+    fn deferred_columns(
+        &self,
+        nodes: &[(u64, Arc<Plan>)],
+        parts: &mut [Vec<Option<Arc<ColumnPlan>>>],
+        tested: impl Fn(usize) -> bool,
+    ) -> VortexResult<Vec<bool>> {
+        let mut groups = vec![];
+        let mut ends = vec![];
+        for (start, node) in nodes {
+            if let Shape::Struct { fields } = node.shape() {
+                if matches!(fields, Children::Resident(_)) {
+                    return Ok(vec![]);
+                }
+                groups.push(node.clone());
+                ends.push(start + node.rows());
+            }
+        }
+        let groups: Arc<[_]> = groups.into();
+        let ends: Arc<[_]> = ends.into();
+        let mut deferred = vec![false; parts.len()];
+        for (i, field) in self.query.columns[..parts.len()].iter().enumerate() {
+            let [top] = &*field.path else { continue };
+            if tested(i) || field.dtype.is_struct() {
+                continue;
+            }
+            let groups = groups.clone();
+            let index = top.0;
+            // A retry after I/O must see the same cells as the first visit.
+            let cache = vec![OnceLock::new(); groups.len()];
+            let column = ColumnPlan::lazy(field.dtype.clone(), ends.clone(), move |g| {
+                if let Some(child) = cache[g].get() {
+                    return Ok(Arc::clone(child));
+                }
+                let child = groups[g].field(index)?;
+                Ok(cache[g].get_or_init(|| child).clone())
+            })?;
+            let packed = ColumnPlan::packed(
+                column.rows(), field.dtype.clone(), Cell::ready(Arc::new(column)),
+            );
+            parts[i].push(Some(Arc::new(packed)));
+            deferred[i] = true;
+        }
+        Ok(deferred)
+    }
+
     /// Only share a partial that came from rows already in the final reduction.
     /// The choice of seat and the order of publication can only affect pruning.
     pub(super) fn publish_extrema(&self, acc: &AccumulatorSet) {
@@ -299,6 +346,11 @@ impl Program {
             "unsupported scan input: objects listed below a file"
         );
         let mut parts = vec![vec![]; fields.len()];
+        let deferred = if self.query.top.is_some() {
+            self.deferred_columns(&nodes, &mut parts[..data], tested)?
+        } else {
+            vec![]
+        };
         let mut found: Found = vec![];
         for (start, node) in &nodes {
             for evidence in node.evidence() {
@@ -312,6 +364,9 @@ impl Program {
             // Columns below one field share the cells of a single visit.
             let mut tops = FxHashMap::<usize, Arc<ColumnPlan>>::default();
             for (i, field) in fields[..data].iter().enumerate() {
+                if deferred.get(i) == Some(&true) {
+                    continue;
+                }
                 let mut zones: Vec<_> = node.zone_cells(&field.path, true).collect();
                 if matches!(node.shape(), Shape::Struct { .. }) {
                     let (top, rest) = field.path.split_first().expect("column of the root");

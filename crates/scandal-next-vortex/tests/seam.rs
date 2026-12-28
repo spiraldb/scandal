@@ -208,7 +208,7 @@ impl vortex_session::SessionVar for Lifetime {
 }
 
 #[test]
-fn store_keeps_the_layout_bytes_but_releases_the_session() -> VortexResult<()> {
+fn store_keeps_the_parsed_layout_but_releases_the_session() -> VortexResult<()> {
     let batch = RecordBatch::try_from_iter([(
         "x",
         Arc::new(arrow_array::Int64Array::from_iter_values(0..32)) as arrow_array::ArrayRef,
@@ -216,6 +216,7 @@ fn store_keeps_the_layout_bytes_but_releases_the_session() -> VortexResult<()> {
     let file = write(&mut Rng(5), &batch, &session())?;
     let store = scandal_next::values::Store::new(1 << 20);
     let mut reads = 0;
+    let mut schema = None;
     for _ in 0..2 {
         let token = Arc::new(());
         {
@@ -249,6 +250,9 @@ fn store_keeps_the_layout_bytes_but_releases_the_session() -> VortexResult<()> {
                 || unreachable!(),
             )?;
             assert_eq!(plan.rows(), 32);
+            let fields = plan.dtype().as_struct_fields().names().clone();
+            let first = schema.get_or_insert_with(|| fields.clone());
+            assert!(std::ptr::eq(&first[0], &fields[0]), "footer schema was parsed again");
             let _ = plan.resident_zones(scandal::plan::FieldOrdinal(0), &session);
         }
         assert_eq!(Arc::strong_count(&token), 1);
