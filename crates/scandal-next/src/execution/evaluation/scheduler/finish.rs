@@ -34,6 +34,7 @@ pub(super) struct Finish<'a> {
     pub terms: &'a [Term],
     shared: &'a [Bill],
     wait: f64,
+    prepaid: Option<usize>,
     best: (usize, f64),
 }
 
@@ -43,64 +44,56 @@ impl<'a> Finish<'a> {
             terms,
             shared,
             wait,
+            prepaid: None,
             best: (0, 0.),
         };
         plan.best = plan.rank(None);
         plan
     }
 
-    fn rank(&self, change: Option<(usize, Term)>) -> (usize, f64) {
+    // Pay an input once, at its first use in this order. The winner
+    // of the previous move may already own some of these inputs.
+    pub fn rank(&self, change: Option<(usize, Term)>) -> (usize, f64) {
         let term = |i| change.filter(|c| c.0 == i).map_or(self.terms[i], |c| c.1);
-        // An optional term joins only as the next move, never in the tail.
-        let force = change.filter(|&(i, t)| self.terms[i].omitted && !t.omitted);
         let mut best = (usize::MAX, 0.);
-        let mut prefix = Term::default();
         for i in 0..self.terms.len() {
-            let t = term(i);
-            if t.omitted {
-                continue;
+            if term(i).omitted || term(i).guarded && best.0 != usize::MAX { continue }
+            let mut paid = SmallVec::<[usize; 16]>::new();
+            if let Some(k) = self.prepaid {
+                paid.extend(self.shared[k].iter().map(|x| x.0));
             }
-            let legal = force.is_none_or(|(k, _)| k == i) && (best.0 == usize::MAX || !t.guarded);
-            if self.shared.is_empty() {
-                // Swapping past the prefix leaves both survival products
-                // unchanged. The suffix cancels from the difference in F.
-                let original = prefix.then(t);
-                let delta = t.then(prefix).total() - original.total();
-                if legal && (best.0 == usize::MAX || delta < best.1) {
-                    best = (i, delta);
-                }
-                prefix = original;
-            } else if legal {
-                // A move may change the first buyer of an input.
-                let mut sum = Term::default();
-                for j in std::iter::once(i).chain((0..self.terms.len()).filter(|&j| j != i)) {
-                    let mut item = term(j);
-                    if item.omitted {
-                        continue;
+            let mut sum = Term::default();
+            for j in std::iter::once(i).chain((0..self.terms.len()).filter(|&j| j != i)) {
+                let mut item = term(j);
+                if item.omitted { continue }
+                if let Some(bill) = self.shared.get(j) {
+                    let start = paid.len();
+                    for &(key, ns) in bill {
+                        if paid.contains(&key) { item.cost -= ns } else { paid.push(key) }
                     }
-                    let mut all = !self.shared[j].is_empty();
-                    for &(key, ns) in &self.shared[j] {
-                        let bought = |k: usize| {
-                            !term(k).omitted && self.shared[k].iter().any(|b| b.0 == key)
-                        };
-                        if j != i && (bought(i) || (0..j).any(bought)) {
-                            item.cost -= ns;
-                        } else {
-                            all = false;
-                        }
-                    }
-                    if all {
-                        item.cost -= self.wait
-                    }
+                    if !bill.is_empty() && paid.len() == start { item.cost -= self.wait }
                     item.cost = item.cost.max(0.);
-                    sum = sum.then(item);
                 }
-                if best.0 == usize::MAX || sum.total() < best.1 {
-                    best = (i, sum.total());
-                }
+                sum = sum.then(item);
             }
+            if best.0 == usize::MAX || sum.total() < best.1 { best = (i, sum.total()) }
         }
-        (best.0, best.1 + prefix.total())
+        best
+    }
+
+    // A passive proof can only avoid work still outstanding after the
+    // winner. Its exact inputs have been bought even if another term uses them.
+    pub fn remaining(&self, tail: &'a mut [Term], head: usize, residual: Option<(usize, f64)>) -> Self {
+        let mut prepaid = None;
+        if let Some((k, cost)) = residual {
+            tail[k].cost = (cost - tail[k].cpu).max(0.);
+        } else {
+            tail[head].omitted = true;
+            prepaid = (!self.shared.is_empty()).then_some(head);
+        }
+        let mut rest = Self { terms: tail, prepaid, ..*self };
+        rest.best = rest.rank(None);
+        rest
     }
 
     pub fn base(&self) -> (usize, f64) {
@@ -397,8 +390,8 @@ mod tests {
                         let mut order = (0..kept).chain([k]).collect::<Vec<_>>();
                         visit(&mut order, 0, &terms, shared, &mut bids);
                         let cost = plan.changed(k, Term { omitted: false, ..terms[k] });
-                        assert_eq!(cost, bids[2 + k]);
-                        expected = expected.min(bids[2 + k]);
+                        assert_eq!(cost, bids[1]);
+                        expected = expected.min(bids[1]);
                         actual = actual.min(cost);
                     }
                     assert_eq!(actual, expected);

@@ -170,7 +170,7 @@ impl File {
                 let mut cells = SmallVec::<[Arc<dyn AnyCell>; 4]>::new();
                 crate::decode::needs(&[crate::plan::Need::Value(cell.erase())], &self.scope, &mut spans, &mut cells);
                 let index = spans.iter().filter_map(|a| self.scope.unpaid(a));
-                if input.refinement_pays(d, key, &page.rows, &live, index) {
+                if input.refinement_pays(d, key, &page.rows, &live, index, fields.at) {
                     input.direct = 0;
                     input.args = self.scope.keyed(spans.into_vec()).0;
                     goal = Goal::Field(key);

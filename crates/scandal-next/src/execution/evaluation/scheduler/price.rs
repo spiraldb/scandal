@@ -20,6 +20,12 @@ struct Trip {
 }
 
 impl Trip {
+    fn exclude(&mut self, paid: Self) {
+        self.work = (self.work - paid.work).max(0.);
+        self.slots = self.slots.saturating_sub(paid.slots);
+        if self.slots == 0 { self.wait = 0.; }
+    }
+
     fn rides(self, live: f64, paid: f64) -> bool {
         live * paid.min(self.wait) > (1. - live) * self.work
     }
@@ -142,6 +148,7 @@ impl Inputs {
         span: &Range<u64>,
         live: &RowSet,
         index: impl Iterator<Item = u32>,
+        now: u64,
     ) -> bool {
         let price = Price::new(d);
         let book = &d.program.rates;
@@ -150,7 +157,7 @@ impl Inputs {
         let (covered, runs) = coverage(span, live, width);
         let args = &self.args[..self.direct];
         let bytes = args.iter().filter(|p| unpaid(p)).map(|p| f64::from(p.0.span.len)).sum::<f64>();
-        let coarse = price.inputs(args, 0);
+        let coarse = price.inputs(args, now);
         let mut step = Trip::default();
         for size in index { step.add(price.transfer(size.into(), 1), 1.); }
         step.work += book[&Goal::Field(key)].get(0).recipe() / price.workers;
@@ -209,8 +216,6 @@ impl File {
         let mut terms = SmallVec::<[Term; 8]>::new();
         let mut streams = SmallVec::<[Trip; 8]>::new();
         let mut bills = SmallVec::<[Bill; 8]>::new();
-        let mut slots = SmallVec::<[usize; 24]>::new();
-        let mut shared = false;
         let host = book[&Goal::Host].get(0).filter().0;
         let mut optional = SmallVec::<[(usize, History); 4]>::new();
         // A handoff has the same inputs and shared bill as any other
@@ -246,10 +251,6 @@ impl File {
                 }
             }
             term.cost = (work.cost(visits) - term.cpu).max(0.);
-            for &(key, _) in &owned {
-                shared |= slots.contains(&key);
-                slots.push(key);
-            }
             bills.push(owned);
             term.omitted |= defer && work.slots > 0;
             terms.push(term);
@@ -288,19 +289,25 @@ impl File {
             }, false);
         }
         let wait = price.wait(price.queued, 0) / visits;
-        let plan = Finish::new(&terms, if shared { &bills } else { &[] }, wait);
+        let plan = Finish::new(&terms, &bills, wait);
         let (mut head, mut best) = plan.base();
         let mut probe = None;
         for (k, rate) in optional {
             let t = terms[k];
-            let quote = |cut, reject| plan.changed(k, Term { cut, reject, omitted: false, ..t });
-            let expected = quote(t.cut, t.reject);
+            // Commit only the first step, including when a required test
+            // should precede a profitable advisory cut (sn-moves).
+            let quote = |cut, reject| plan.rank(Some((k, Term { cut, reject, omitted: false, ..t })));
+            let (first, expected) = quote(t.cut, t.reject);
+            if first != k {
+                if expected < best { (head, best, probe) = (first, expected, None) }
+                continue;
+            }
             let trial = expected >= plan.base().1;
             if trial && rate.buyers != 0 {
                 continue;
             }
             if let Some(q) = rate.bid(
-                plan.base().1, t.total(), rate.opportunities, false, expected, |p| quote(p, p),
+                plan.base().1, t.total(), rate.opportunities, false, expected, |p| quote(p, p).1,
             ) && q <= best {
                 (head, best) = (k, q);
                 probe = trial.then_some(rate);
@@ -329,10 +336,10 @@ impl File {
                     let trip = price.inputs(args, now);
                     if work.slots == 0 && trip.slots > 0 { return }
                     let mut rest = work;
+                    let mut extra = page;
                     if map.is_none() {
-                        rest.work -= trip.work;
-                        rest.slots = rest.slots.saturating_sub(trip.slots);
-                        if rest.slots == 0 { rest.wait = 0.; }
+                        rest.exclude(trip);
+                        extra.exclude(trip);
                     }
                     let step = if joined {
                         let delay = streams.get(head).filter(|t| t.wait == 0.)
@@ -344,14 +351,13 @@ impl File {
                     // Quote a shared proof and its first page together if
                     // they fit. Entries already paid by the proof cost nothing twice.
                     let mut proof = price.offer(step, rest, visits, if joined { 1. } else { count }, history.rates());
-                    if !joined && k == head && count > 1. && page.slots > 0
-                        && step.slots + page.slots <= d.reads
+                    if !joined && k == head && count > 1. && extra.slots > 0
+                        && step.slots + extra.slots <= d.reads
                     {
-                        let wire = (page.work - if map.is_none() { trip.work } else { 0. }).max(0.);
                         let live = if history.trials == 0 { 0.5 } else { 1. - proof.reject };
-                        if (Trip { work: wire, ..page }).rides(live, trip.wait) {
-                            proof.step += wire / visits;
-                            proof.residual = (rest.work - wire).max(0.) / visits;
+                        if extra.rides(live, trip.wait) {
+                            proof.step += extra.work / visits;
+                            proof.residual = (rest.work - extra.work).max(0.) / visits;
                         }
                     }
                     let age = book[&Goal::Test(id)].get(history.version).opportunities;
@@ -382,7 +388,23 @@ impl File {
             }
         }
         let mut fields = fields;
+        if let Some(w) = winner {
+            let a = &offers[w];
+            if !a.joined && !d.learning[&a.key].reserve(a.history) { winner = None }
+        }
         let chosen = winner.map(|w| &offers[w]);
+        if chosen.is_none() {
+            if let Some(h) = probe && !book[&Goal::Test(state.1[head])].reserve(h) {
+                head = plan.base().0;
+            }
+            if head == state.1.len() {
+                for &id in &state.1 {
+                    book[&Goal::Test(id)].skip(state.2[id.0 as usize].generation);
+                }
+                state.1.clear();
+                return Some(head);
+            }
+        }
         let trip = chosen.map_or_else(|| streams.get(head).copied().unwrap_or_default(), |a| a.trip);
         if let Some(out) = &mut fields && trip.wait > 0. && chosen.is_none_or(|a| !a.joined) {
             let mut room = io::spare(d.reads, d.io.link.flying(), d.io.count.load(Acquire),
@@ -395,15 +417,10 @@ impl File {
                 // A passive map cannot stop the committed test. On a miss
                 // of an active proof the exact test is still outstanding.
                 let mut tail = terms.clone();
-                if let Some(a) = chosen {
-                    tail[a.k].cost = (a.proof.residual - tail[a.k].cpu).max(0.);
-                } else {
-                    tail[head].omitted = true;
-                }
-                let rest = Finish::new(&tail, if shared { &bills } else { &[] }, wait);
+                let rest = plan.remaining(&mut tail, head, chosen.map(|a| (a.k, a.proof.residual)));
                 for a in &offers {
                     if a.trip.slots == 0 || a.trip.slots > room || a.joined || a.map.is_none()
-                        || tail[a.k].omitted || chosen.is_some_and(|w| w.k == a.k) { continue }
+                        || rest.terms[a.k].omitted || chosen.is_some_and(|w| w.k == a.k) { continue }
                     let age = book[&Goal::Test(a.key.0)].get(a.history.version).opportunities;
                     let cost = (a.proof.step - trip.wait.min(a.trip.wait) / a.count) / live;
                     let proof = Proof { step: cost, ..a.proof };
@@ -413,42 +430,30 @@ impl File {
                     }
                 }
                 let mut survive = live;
-                let mut previous: Option<usize> = None;
-                for (k, col, j, page) in pages {
+                let mut next = 0;
+                for (k, col, j, mut page) in pages {
                     if room == 0 || chosen.is_none() && k == head { continue }
-                    if previous != Some(k) {
-                        if let Some(prev) = previous && chosen.is_none_or(|a| a.k != prev) { survive *= 1. - terms[prev].reject; }
-                        previous = Some(k);
+                    while next < k {
+                        if chosen.is_none_or(|a| a.k != next) && !rest.terms[next].omitted {
+                            survive *= 1. - terms[next].reject;
+                        }
+                        next += 1;
                     }
+                    let dict = chosen.filter(|a| a.map.is_none() && a.k == k && a.key.1 == col);
+                    if let Some(a) = dict { page.exclude(a.trip); }
                     if page.slots <= room && page.rides(survive, trip.wait)
                         && let Some(input) = self.inputs[col][j].lock().as_ref()
                     {
-                        out.companions.push((from, input.args.clone()));
+                        let args = if dict.is_some() { &input.args[..input.direct] } else { &input.args };
+                        out.companions.push((from, args.to_vec()));
                         room -= page.slots;
                     }
                 }
             }
         }
-        let mut rows = || {
-            // Several stretches can see the same credit before the
-            // first result. A lost reservation leaves the original plan.
-            if let Some(history) = probe {
-                if !book[&Goal::Test(state.1[head])].reserve(history) {
-                    head = plan.base().0;
-                }
-            }
-            if head == state.1.len() {
-                for &id in &state.1 {
-                    book[&Goal::Test(id)].skip(state.2[id.0 as usize].generation);
-                }
-                state.1.clear();
-            }
-            Some(head)
-        };
-        let Some(w) = winner else { return rows() };
+        let Some(w) = winner else { return Some(head) };
         let Offer { key, history, joined, map, args, .. } = offers.swap_remove(w);
         let learn = &d.learning[&key];
-        if !joined && !learn.reserve(history) { return rows() }
         let buy = Purchase { id: key.0, version: history.version };
         let (goal, trial) = if let Some(index) = map {
             if !joined && self.cold[index].buyer.set(buy).is_err() {
@@ -646,8 +651,8 @@ mod tests {
     fn a_passive_map_cannot_save_the_winner() {
         let mut terms = [Term {cost: 1000., reject: 0.9, ..Default::default()},
             Term {cost: 900., reject: 0.5, ..Default::default()}];
-        terms[0].omitted = true;
-        let plan = Finish::new(&terms, &[], 0.);
+        let all = terms;
+        let plan = Finish::new(&all, &[], 0.).remaining(&mut terms, 0, None);
         let map = Proof { step: 50. / 0.1, p: 0.5, reject: 0.5, residual: 900. };
         assert!(map.bid(&plan, 1, History::default(), 0, false).is_none());
     }
