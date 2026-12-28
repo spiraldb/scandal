@@ -10,7 +10,7 @@
 - `NextExec` has several partitions that share one `Scan`. Each stream steps the scan on the Tokio thread that polls it. After eight steps without a batch it yields.
 - `Idle` waits on a semaphore, and each `Wake::Step` adds one permit. The permit of a stream that is dropped passes to another.
 - `Wake::Reads` starts a task on the blocking pool, eight at most. A task reads until nothing is queued and then ends, so there is no pump and no idle thread.
-- The scan is cancelled when the last stream is dropped. Rows of a stream that was dropped early go to the others. A partition cannot be executed twice at the same time.
+- Each partition can start once per execution. Dropping all live streams stops reader tasks. An unstarted partition can resume the same scan and take any remaining rows, even if a local limit already consumed batches. Replaying a partition requires `reset_state`.
 
 | Pushed down | How |
 |---|---|

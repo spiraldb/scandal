@@ -340,14 +340,18 @@ impl ZoneTable {
         }
         let compact = |counts: &Arc<[Option<u64>]>| {
             let mut start = 0;
-            counts.iter().enumerate().map(|(i, &n)| {
-                let rows = ends[i] - start;
-                start = ends[i];
-                match n {
-                    Some(n) if n == self.zone_len(i) => Some(rows),
-                    _ => n.filter(|&n| n <= rows),
-                }
-            }).collect()
+            counts
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| {
+                    let rows = ends[i] - start;
+                    start = ends[i];
+                    match n {
+                        Some(n) if n == self.zone_len(i) => Some(rows),
+                        _ => n.filter(|&n| n <= rows),
+                    }
+                })
+                .collect()
         };
         Some(Self {
             row_ends: Arc::clone(ends),

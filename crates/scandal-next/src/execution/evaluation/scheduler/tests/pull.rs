@@ -779,6 +779,21 @@ fn the_queue_keeps_a_sliced_allocation_until_the_last_handoff() {
 }
 
 #[test]
+fn an_unavailable_handle_leaves_the_read_unissued() {
+    let scan = paged(1, 1, Wanted::All, config());
+    let mut worker = scan.worker();
+    assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+    assert!(scan.pull(0, Some(1)).is_none());
+    assert_eq!(scan.stats().reads, 0);
+    assert!(scan.more_reads() > 0);
+    scan.pull(1, Some(0))
+        .unwrap()
+        .complete(2, Ok(vec![0].into()));
+    assert_eq!(finish(&scan, &mut worker).unwrap(), [0]);
+    assert_eq!(scan.stats().bytes_read, 1);
+}
+
+#[test]
 fn a_taken_read_moves_bytes_from_queue_to_flight() {
     let scan = paged(1, 1, Wanted::All, config());
     let mut worker = scan.worker();
@@ -1230,7 +1245,7 @@ fn a_pull_without_a_flight_reopens_the_frontier() {
             let _live = blocked.then_some(slot);
             d.history.lock().get(&0).unwrap().store(2, Release);
             assert!(!d.schedule(true, None));
-            assert!(d.next_read(0).is_none());
+            assert!(d.next_read(0, None).is_none());
             assert_eq!(d.io.blocked.load(Acquire), blocked);
             credit
         });

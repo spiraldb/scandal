@@ -346,8 +346,19 @@ pub fn scan_directory(
         .iter()
         .map(|&field| FieldOrdinal(field).into())
         .collect();
+    let mut sent = Vec::<Span>::new();
     run(
-        |_| {},
+        |span| {
+            for prior in &sent {
+                assert!(
+                    prior.object != span.object
+                        || prior.offset + u64::from(prior.len) <= span.offset
+                        || span.offset + u64::from(span.len) <= prior.offset,
+                    "repeated bytes in {prior:?} and {span:?}"
+                );
+            }
+            sent.push(span);
+        },
         rng,
         Arc::new(Directory::plan(dtype, cells)),
         files,

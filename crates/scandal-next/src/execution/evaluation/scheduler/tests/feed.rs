@@ -1108,7 +1108,7 @@ fn a_cut_pays_for_dispatch_and_shares_the_read() {
                     if reads == 0 {
                         assert_eq!(scheduler.open_spans.load(Relaxed), spans);
                     }
-                    let read = scan.next_read(clock.load(Relaxed)).unwrap();
+                    let read = scan.next_read(clock.load(Relaxed), None).unwrap();
                     reads += 1;
                     let len = read.span().len;
                     read.land(

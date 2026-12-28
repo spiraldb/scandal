@@ -495,8 +495,14 @@ fn directory_statistics_count_records_without_changing_exclusion_coordinates() {
         dtype.clone(),
         Directory::row_ends(2),
         &[
-            Zone { null_count: Some(Directory::STRIDE), ..Default::default() },
-            Zone { null_count: Some(1), ..zone(2, 4) },
+            Zone {
+                null_count: Some(Directory::STRIDE),
+                ..Default::default()
+            },
+            Zone {
+                null_count: Some(1),
+                ..zone(2, 4)
+            },
         ],
         &mut ctx,
     )

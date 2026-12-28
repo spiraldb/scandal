@@ -409,14 +409,14 @@ pub(crate) trait Driver: Sized {
     }
 
     /// The host can start a read now, and has one more to come if it was told of several.
-    fn next_read(self: &Arc<Self>, now: u64) -> Option<Flight<Self>> {
+    fn next_read(self: &Arc<Self>, now: u64, object: Option<u32>) -> Option<Flight<Self>> {
         loop {
             if self.more() != 0 {
-                let flight = self.form(now);
+                let flight = self.form(now, object);
                 // Even a pull without a flight may drain dead requests,
                 // reuse live bytes or block on the bank.
                 self.settled();
-                if flight.is_some() {
+                if flight.is_some() || object.is_some() {
                     return flight;
                 }
             }
@@ -427,7 +427,7 @@ pub(crate) trait Driver: Sized {
     }
 
     // 6. Only a pull takes spans, in object and offset order, discarding those past the limit.
-    fn form(self: &Arc<Self>, now: u64) -> Option<Flight<Self>> {
+    fn form(self: &Arc<Self>, now: u64, object: Option<u32>) -> Option<Flight<Self>> {
         let gap = self.gap_limit();
         let mut queue = self.reads().queue.lock();
         // Others may have taken what was left, or the last flight.
@@ -478,6 +478,11 @@ pub(crate) trait Driver: Sized {
             })
         {
             seed = key;
+        }
+        // An inline caller can only start a read on its open handle.
+        // Leave any other work in place for the next reader.
+        if object.is_some_and(|id| id != seed.span.object) {
+            return None;
         }
         // A landing can cover a need already queued. Check at the pull,
         // before borrowing, and never resume a waiter under either lock.
