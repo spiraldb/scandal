@@ -12,7 +12,7 @@ use scandal_next::scan::LinkEstimate;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 use vortex_session::VortexSession;
 
-use crate::{Table, data_format, immutable, valid_data_path};
+use crate::{Table, immutable, valid_data_path};
 
 pub fn select(
     paths: impl Iterator<Item = String>,
@@ -52,7 +52,6 @@ pub struct Snapshot<'a> {
     formats: Formats,
     manifest: &'a Manifest,
     pub files: Vec<(String, Option<u64>)>,
-    pub rows: Option<u64>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -61,16 +60,12 @@ impl<'a> Snapshot<'a> {
             .rsplit_once("/_versions/")
             .ok_or_else(|| vortex_err!("invalid Lance manifest path"))?;
         let mut files = Vec::new();
-        let mut rows = Some(0u64);
         for f in manifest.fragments.iter() {
             for data in &f.files {
                 vortex_ensure!(
                     data.base_id.is_none() && valid_data_path(&data.path),
                     "invalid Lance data path"
                 );
-                if !data_format(&formats, &data.path)?.dense {
-                    rows = None;
-                }
                 let size = data.file_size_bytes.get().map(|x| x.get());
                 files.push((format!("{root}/data/{}", data.path), size));
             }
@@ -84,16 +79,12 @@ impl<'a> Snapshot<'a> {
                     None,
                 ));
             }
-            rows = rows
-                .zip(f.num_rows().filter(|_| f.physical_rows != Some(0)))
-                .map(|(total, n)| total + n as u64);
         }
         Ok(Self {
             root,
             formats,
             manifest,
             files,
-            rows,
         })
     }
 
