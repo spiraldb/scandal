@@ -245,8 +245,13 @@ fn shared_positions_and_empty_projection() -> VortexResult<()> {
     let excluded = table.vector(2, 2, &[0, 10]);
     let out = scan(&table, Some(eq(col("part"), lit(1_i32))), false)?;
     let session = new_scan_session();
+    let plan = table.plan(&session)?;
+    // Three files of twelve rows, with holes and both kinds of deletes.
+    assert_eq!(plan.row_bound(), 36);
+    assert!(plan.rows() > plan.row_bound());
+    assert!(!plan.is_dense());
     let (states, reads) = image::reduce(
-        table.plan(&session)?,
+        plan,
         &session,
         &table.objects,
         object,
