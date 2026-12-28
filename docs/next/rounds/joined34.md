@@ -33,3 +33,9 @@ Both format checks and both Clippy commands passed. Renderer, 19 Python
 tests, five controls, ten replays, three saved cases and both negative
 replay checks passed. Counts include the four workspace failures retested
 in the 713-test Next run and its timestamp failure retested separately.
+
+All 34 workspace generators passed in 130 shards plus four DuckDB
+aggregate shards. Parking covered seeds 0–199,999. Each other campaign
+ran 2,000 cases, including 40 × 50 queries for each host aggregate test.
+The mixed differential passed 2,000 each with and without page indexes.
+Logs and raw measurements are in `bench/joined34`.
