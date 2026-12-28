@@ -707,9 +707,9 @@ fn explain_scan_work() -> VortexResult<()> {
             .set_data_page_row_count_limit(8192)
             .set_dictionary_enabled(false)
             .build();
-        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props))?;
-        writer.write(&batch)?;
-        writer.close()?;
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).map_err(|e| vortex_err!("{e}"))?;
+        writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+        writer.close().map_err(|e| vortex_err!("{e}"))?;
     }
     for suffix in ["", " LIMIT 3"] {
         let query = format!(
