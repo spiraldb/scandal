@@ -1,6 +1,7 @@
 use super::*;
 use crate::plan::{Candidates, Index};
 use crate::scan::LinkEstimate;
+use vortex_functions::expr::in_list_of;
 
 fn run_case(mut seed: u64, stale: bool, cost: u64) -> VortexResult<(Vec<u64>, Vec<u32>)> {
     let mut flip = || {
@@ -183,8 +184,10 @@ fn only_the_matching_conjunct_can_use_the_file_bitmap() {
     let group = table(vec![ints([1, 2], &[2], 0), ints([3, 4], &[2], 100)]);
     let dtype = group.dtype().clone();
     let file = Plan::concat(dtype.clone(), vec![group]).unwrap();
-    let eq = |v| {
-        vortex_expr::eq(vortex_expr::col("a"), vortex_expr::lit(v))
+    let membership = |v: i64| {
+        let keys = vec![Scalar::from(v), Scalar::from(7i64)];
+        in_list_of(vortex_expr::col("a"), keys[0].dtype().clone(), keys)
+            .unwrap()
             .bind(&dtype)
             .unwrap()
     };
@@ -193,12 +196,12 @@ fn only_the_matching_conjunct_can_use_the_file_bitmap() {
         rows: RowSet::from_range(0..1),
         exact: true,
     });
-    let index = Index::new(0, pin(0), eq(1i64), 0, cell);
+    let index = Index::new(0, pin(0), membership(1i64), 0, cell);
     let file = Arc::new(file.with_evidence(Evidence::Index(Arc::new(index))));
     for v in [1i64, 2] {
         let query = Query {
             rows: None,
-            filter: Some(eq(v)),
+            filter: Some(membership(v)),
             ordered: true,
             wanted: Wanted::All,
             emit: Path::project(&dtype, vec![FieldOrdinal(1).into()]).unwrap(),

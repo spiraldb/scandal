@@ -1,7 +1,6 @@
 //! Condition-specific evidence in physical coordinates.
 use super::{Cell, Object};
 use crate::condition::Condition;
-use scandal::compile::membership::prepare_membership;
 use scandal::kernel::RowSet;
 use std::ops::Range;
 use vortex_array::expr::BoundExpression;
@@ -94,13 +93,13 @@ impl Index {
         Self {
             object,
             snapshot,
-            condition: prepare_membership(condition),
+            condition,
             cost_ns,
             answer,
         }
     }
 
     pub(crate) fn matches(&self, test: &Condition) -> bool {
-        !test.is_advice() && !test.can_fail() && test.expr() == &self.condition
+        test.matches_index(&self.condition)
     }
 }

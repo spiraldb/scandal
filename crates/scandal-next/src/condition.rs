@@ -94,6 +94,8 @@ impl Advice {
 pub struct Conditions(Vec<Condition>);
 
 pub struct Condition {
+    // Match host evidence against the bound conjunct before preparing IN sets.
+    predicate: BoundExpression,
     id: ConditionId,
     expr: BoundExpression,
     pub(crate) fields: SmallVec<[Arc<Binding>; 2]>,
@@ -238,13 +240,17 @@ impl Conditions {
 }
 
 impl Condition {
+    pub(crate) fn matches_index(&self, predicate: &BoundExpression) -> bool {
+        !self.is_advice && !self.fallible && self.expands.is_none() && &self.predicate == predicate
+    }
+
     fn compile(
         id: ConditionId,
         schema: &mut Fields,
-        expr: BoundExpression,
+        predicate: BoundExpression,
         is_advice: bool,
     ) -> VortexResult<Self> {
-        let expr = prepare_membership(expr);
+        let expr = prepare_membership(predicate.clone());
         let updates = DynamicExprUpdates::new(&expr);
         vortex_ensure!(
             is_advice || updates.is_none(),
@@ -256,6 +262,7 @@ impl Condition {
         let fallible = !is_advice && may_fail(&expr);
         let proofs = Proofs::compile(&expr, is_advice, generation, &fields);
         Ok(Self {
+            predicate,
             id,
             expr,
             input,
