@@ -2,6 +2,7 @@
 //! opening a file, and as fields of each row group when it is visited.
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
 use scandal::plan::{FieldMapping, SchemaEvolution};
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::ExecutionCtx;
@@ -22,7 +23,7 @@ impl Directory {
         vortex_ensure!(!files.is_empty(), "union requires files");
         let mut names = Vec::new();
         let mut types: Vec<DType> = Vec::new();
-        let mut indices = std::collections::HashMap::new();
+        let mut indices = FxHashMap::default();
         for file in &files {
             let fields = file.dtype().as_struct_fields();
             for (name, ty) in fields.names().iter().zip(fields.fields()) {
