@@ -14,7 +14,8 @@ async fn independent_epochs() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let paths = [0, 1].map(|i| dir.path().join(format!("{i}.parquet")));
     for (i, path) in paths.iter().enumerate() {
-        let values = Int64Array::from_iter_values((0..100).map(|x| i as i64 * 100 + x));
+        let values =
+            Int64Array::from_iter((0..100).map(|x| (x != 4).then_some(i as i64 * 100 + x)));
         let rows = RecordBatch::try_from_iter([("x", Arc::new(values) as arrow_array::ArrayRef)])?;
         let mut writer = ArrowWriter::try_new(File::create(path)?, rows.schema(), None)?;
         writer.write(&rows)?;
@@ -44,7 +45,11 @@ async fn independent_epochs() -> Result<()> {
         assert_eq!(missing, [1, 3]);
         assert_eq!(
             rows.column(0).as_ref(),
-            &Int64Array::from(vec![107, i as i64, i as i64])
+            &Int64Array::from(vec![
+                Some(107),
+                (i != 4).then_some(i as i64),
+                (i != 4).then_some(i as i64)
+            ])
         );
         if i != 0 {
             assert_eq!(take.try_next().await?.unwrap().id, 3);

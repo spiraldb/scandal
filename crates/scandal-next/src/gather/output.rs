@@ -135,7 +135,7 @@ impl Batch {
             // Keep the common lane walk exact-sized. Missing ordinals
             // are sparse and the original map must survive a credit retry.
             let live;
-            let lanes = if missing.is_empty() {
+            let map = if missing.is_empty() {
                 column.lanes.as_slice()
             } else {
                 let mut skip = missing.iter().copied().peekable();
@@ -146,9 +146,8 @@ impl Batch {
                     .filter_map(|(i, &lane)| skip.next_if_eq(&(i as u32)).is_none().then_some(lane))
                     .collect::<Vec<_>>();
                 live.as_slice()
-            }
-            .iter()
-            .copied();
+            };
+            let lanes = map.iter().copied();
             let array = if parts.is_empty() {
                 lists::empty(&dtype)
             } else {
@@ -204,20 +203,7 @@ impl Batch {
                                 .map(|(s, i)| masks[s as usize].value(i as usize)),
                         )
                     };
-                    match_each_native_ptype!(ptype, |T| {
-                        let owners = parts
-                            .iter()
-                            .map(|p| p.as_opt::<Primitive>().unwrap())
-                            .collect::<Vec<_>>();
-                        let slices = owners.iter().map(|a| a.as_slice::<T>()).collect::<Vec<_>>();
-                        PrimitiveArray::new(
-                            lanes
-                                .map(|(s, i)| slices[s as usize][i as usize])
-                                .collect::<vortex_buffer::Buffer<T>>(),
-                            validity,
-                        )
-                        .into_array()
-                    })
+                    match_each_native_ptype!(ptype, |T| { primitive::<T>(parts, map, validity) })
                 } else {
                     let (sources, indices): (Vec<_>, Vec<_>) = lanes.unzip();
                     let parts = parts.clone();
@@ -366,4 +352,24 @@ impl Batch {
         self.complete(g, self.positions.len() * self.columns.len());
         true
     }
+}
+
+// Keep this loop independent of the type dispatch and credit retry.
+// The exact-size walk can issue independent source loads in parallel.
+#[inline(never)]
+fn primitive<T: vortex_array::dtype::NativePType>(
+    parts: &[ArrayRef],
+    lanes: &[(u32, u64)],
+    validity: Validity,
+) -> ArrayRef {
+    let owners = parts
+        .iter()
+        .map(|p| p.as_opt::<Primitive>().unwrap())
+        .collect::<Vec<_>>();
+    let slices = owners.iter().map(|a| a.as_slice::<T>()).collect::<Vec<_>>();
+    let data = lanes
+        .iter()
+        .map(|&(s, i)| slices[s as usize][i as usize])
+        .collect::<Vec<_>>();
+    PrimitiveArray::new(data, validity).into_array()
 }
