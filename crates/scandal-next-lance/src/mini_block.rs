@@ -214,7 +214,7 @@ impl Codec for Chunks {
     ) -> VortexResult<Opening<Self>> {
         let part = part as usize;
         let (index, first, end) = match &self.index {
-            Some(index) => (index.clone(), part, part + 1),
+            Some(index) => (Arc::clone(index), part, part + 1),
             None => {
                 let index = index.ok_or_else(|| vortex_err!("missing chunk index"))?;
                 let end = index.0.len();
@@ -330,7 +330,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
             codes,
             pages: pages.clone(),
             decoder: Arc::clone(&decoder),
-            index: Some(index.clone()),
+            index: Some(Arc::clone(&index)),
         });
         let children = move |i: usize| {
             let (start, end) = (index.start(i), index.0[i]);
