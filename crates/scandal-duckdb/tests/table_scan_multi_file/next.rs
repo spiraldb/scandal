@@ -737,7 +737,8 @@ fn explain_scan_work() -> VortexResult<()> {
             ("zones_index", 1),
             ("pages_decoded", 1),
             ("values_tested", 8192),
-            ("bytes_decoded", 8192 * 8),
+            // Directory widening adds the two-byte all-valid constant.
+            ("bytes_decoded", 8192 * 8 + 2),
             ("store_hits", 0),
         ]) {
             assert!(plan.contains(&format!("{key}: {value} ")), "{plan}");
