@@ -26,6 +26,20 @@ impl Span {
     /// A suffix request can obtain the trailer and object size together.
     pub const TRAILER_BYTES: u64 = 64 << 10;
 
+    /// Share one exposed wait across independent file opens. Only a
+    /// complete suffix to byte zero guarantees no further data trip.
+    pub fn first(object: u32, size: u64, files: usize, link: scandal_next_core::Estimate) -> Self {
+        let tail = Self::trailer(object, size);
+        let files = files.max(1) as u64;
+        let queued = (files - 1).saturating_mul(u64::from(tail.len));
+        let room = link.round_trip_bytes().saturating_sub(queued) / files;
+        if tail.offset <= room && let Ok(len) = u32::try_from(size) {
+            Self { object, offset: 0, len }
+        } else {
+            tail
+        }
+    }
+
     /// Initial suffix for a trailer pointing to independently readable metadata.
     pub fn trailer(object: u32, size: u64) -> Self {
         let len = size.min(Self::TRAILER_BYTES);
@@ -317,6 +331,23 @@ pub(super) fn erase<T, R: Requests>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suffixes_share_one_exposed_wait() {
+        let link = scandal_next_core::Estimate {
+            latency_ns: 30_000_000,
+            bytes_per_s: 100 << 20,
+        };
+        let size = 1 << 20;
+        assert_eq!(Span::first(0, size, 1, link).offset, 0);
+        assert_eq!(Span::first(0, size, 10_000, link), Span::trailer(0, size));
+        for files in [1, 2, 3, 4, 100, 10_000] {
+            let extra = Span::first(0, size, files, link).len - Span::trailer(0, size).len;
+            assert!(u64::from(extra) * files as u64 <= link.round_trip_bytes());
+        }
+        let huge = 1 << 36;
+        assert_eq!(Span::first(0, huge, 1, link), Span::trailer(0, huge));
+    }
 
     #[test]
     fn populated_option_rejects_more() {

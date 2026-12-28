@@ -127,10 +127,17 @@ impl File {
 
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
+    open_tail(Span::trailer(object, len), session)
+}
+
+/// Parse the selected suffix and lend its segments to the file.
+pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
+    let object = tail.object;
+    let len = tail.offset + u64::from(tail.len);
     let session = session.clone();
     let decode = session.clone();
     let parsed = Cell::read(
-        (Span::trailer(object, len), None::<Span>),
+        (tail, None::<Span>),
         move |(tail, prefix)| {
             let tail: vortex_buffer::ByteBuffer = match prefix {
                 Some(head) => [head.as_slice(), tail.as_slice()].concat().into(),

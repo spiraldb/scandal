@@ -42,11 +42,11 @@ impl Format {
         }
     }
 
-    fn open(self, object: u32, len: u64, session: &VortexSession, table: &str) -> Cell<Arc<Plan>> {
+    fn open(self, tail: Span, session: &VortexSession, table: &str) -> Cell<Arc<Plan>> {
         match self {
-            Self::DuckDb => scandal_next_duckdb::open(object, table, session),
-            Self::Parquet => scandal_next_parquet::open(object, len, session),
-            Self::Vortex => scandal_next_vortex::open(object, len, session),
+            Self::DuckDb => scandal_next_duckdb::open(tail.object, table, session),
+            Self::Parquet => scandal_next_parquet::open_tail(tail, session),
+            Self::Vortex => scandal_next_vortex::open_tail(tail, session),
         }
     }
 
@@ -322,13 +322,21 @@ impl Files {
     }
 
     pub(crate) fn footer(&self, i: usize, session: &VortexSession) -> Option<Cell<Arc<Plan>>> {
+        self.open_footer(i, session, None)
+    }
+
+    fn open_footer(&self, i: usize, session: &VortexSession, supplied: Option<Span>) -> Option<Cell<Arc<Plan>>> {
         // Another occurrence may have opened this path. Publish under
         // this occurrence's number even if it needed no discovery read.
         let version = self.0.version(i)?;
         self.0.publish(i, version.revision());
+        let object = u32::try_from(i).ok()?;
+        let tail = supplied.unwrap_or_else(|| match &self.0.locations[i] {
+            Location::Path(_) => Span::trailer(object, version.len()),
+            Location::Object(..) => Span::first(object, version.len(), self.len(), self.2.estimate()),
+        });
         Some(self.0.locations[i].format().ok()?.open(
-            u32::try_from(i).ok()?,
-            version.len(),
+            tail,
             session,
             self.3.as_deref().unwrap_or_default(),
         ))
@@ -482,7 +490,7 @@ impl Files {
             None
         };
         let root = self
-            .footer(i, session)
+            .open_footer(i, session, trailer.as_ref().map(|t| t.0))
             .ok_or_else(|| vortex_err!("missing schema footer"))?;
         let progress = Arc::new(Notify::new());
         let wake = Arc::clone(&progress);
