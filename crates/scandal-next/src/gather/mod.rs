@@ -73,6 +73,7 @@ pub struct Gather {
     output_bytes: AtomicU64,
     delivered: AtomicU64,
     decoded: AtomicU64,
+    pages: AtomicU64,
     packed: AtomicU64,
 }
 
@@ -152,6 +153,7 @@ impl Gather {
                 output_bytes: 0.into(),
                 delivered: 0.into(),
                 decoded: 0.into(),
+                pages: 0.into(),
                 packed: 0.into(),
             }
         }))
@@ -621,6 +623,7 @@ impl Gather {
             queued_bytes: self.io.bytes.load(Acquire) as usize,
             ready: self.ready.len(),
             peak_bytes: self.io.memory.peak(),
+            pages_decoded: self.pages.load(Relaxed),
             debt_bytes: self.io.memory.debt(),
             ..self.io.traffic.snapshot()
         }

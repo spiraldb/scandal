@@ -604,3 +604,28 @@ fn surviving_tests_read_their_neighbours_together() {
     assert_eq!(rows, 12);
     assert!(joined > 0);
 }
+
+#[test]
+fn resident_file_rejection_needs_no_column_layout() {
+    let schema = table(vec![ints([10], &[1], 0)]).dtype().clone();
+    let zone = Zone {
+        min: Some(10i64.into()),
+        upper: Some(InclusiveUpper(12i64.into())),
+        ..Default::default()
+    };
+    let zones = ZoneTable::from_zones(
+        DType::Primitive(PType::I64, NonNullable),
+        [3].into(),
+        &[zone],
+        &mut ExecutionCtx::new(scandal::session::new_scan_session()),
+    )
+    .unwrap();
+    let file = Plan::group(3, schema.clone(), Children::new(|_| panic!("excluded file")))
+        .unwrap()
+        .with_evidence(Evidence::Zones(Arc::new(move |_| {
+            Some(Cell::ready(zones.clone()))
+        })));
+    let other = table(vec![ints([0], &[1], 55)]);
+    let plan = Plan::concat(schema, vec![Arc::new(file), other]).unwrap();
+    assert_eq!(first_wave(remote(Arc::new(plan), small_keys(), 2)), [55]);
+}
