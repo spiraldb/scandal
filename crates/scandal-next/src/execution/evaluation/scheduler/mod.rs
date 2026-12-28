@@ -452,12 +452,12 @@ impl Scheduler {
             && ahead >= self.workers
             && tests.len() > usize::from(self.program.query.deletes)
             && self.program.query.projected > 0
-        {
-            if tests.iter().all(|t| {
+            && !self.first_trip(self.io.link.flying())
+            && tests.iter().all(|t| {
                 self.program.rates[&Goal::Test(t.id())].get(t.generation()).trials == 0
-            }) {
-                return false;
-            }
+            })
+        {
+            return false;
         }
         // A refund can lift a read refusal while the head still owes memory.
         // Only grow its dependency chain until there is room for other work.
@@ -499,17 +499,20 @@ impl Scheduler {
         (unit, read)
     }
 
-    fn need(&self) -> usize {
+    fn first_trip(&self, flying: usize) -> bool {
         // Before the first landing there is no CPU sample per read.
         // An idle worker can still fill the exposed trip with independent
         // work. Recheck queued and in-flight bytes after each turn.
-        let flying = self.io.link.flying();
-        if flying > 0
+        flying > 0
             && !self.speculative
             && self.io.landed.load(Relaxed) == 0
             && self.scan.stock() < self.workers
             && self.backlog() < self.io.link.estimate().round_trip_bytes()
-        {
+    }
+
+    fn need(&self) -> usize {
+        let flying = self.io.link.flying();
+        if self.first_trip(flying) {
             return self.reads.saturating_sub(flying);
         }
         self.refill(true)
