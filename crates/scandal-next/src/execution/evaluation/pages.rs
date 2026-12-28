@@ -303,6 +303,23 @@ impl Program {
                 .iter()
                 .any(|c| c.input.columns.contains(&i))
         };
+        // A file's own zones can exclude it before we visit a group or
+        // open a layout. The delete flag is synthetic, outside the schema.
+        let mut facts = vec![];
+        for (i, field) in fields[..data].iter().enumerate().filter(|(i, _)| tested(*i)) {
+            facts.extend(
+                plan.zone_cells(&field.path, false)
+                    .filter(|(_, cell)| cell.inputs().is_empty())
+                    .map(|(kind, cell)| (i, kind, cell)),
+            );
+        }
+        if !facts.is_empty()
+            && self
+                .zone_inputs(plan.rows(), vec![(0..plan.rows(), facts)], at, true, tables)?
+                .is_none()
+        {
+            return Ok(Some(Default::default()));
+        }
         let mut nodes = vec![];
         visit(plan, 0, &mut nodes)?;
         for (_, node) in &nodes {
