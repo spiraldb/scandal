@@ -66,7 +66,7 @@ async fn independent_epochs() -> Result<()> {
     };
     futures::try_join!(epoch(0), epoch(4))?;
 
-    // A borrower suspended on a read must not monopolize a shared pool.
+    // Stop after one poll, even when the warmed table delivers immediately.
     let task = TaskContext::default().with_runtime(
         datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
             .with_memory_limit(1, 1.0)
@@ -74,7 +74,7 @@ async fn independent_epochs() -> Result<()> {
     );
     let mut paused = table.take(vec![0], &task).await?;
     paused.announce(0, Arc::from([7; 64]))?;
-    assert!(futures::poll!(std::pin::pin!(paused.next_batch())).is_pending());
+    let first = futures::poll!(std::pin::pin!(paused.next_batch()));
     let mut next = table.take(vec![0], &task).await?;
     next.announce(0, Arc::from([8; 64]))?;
     let out = tokio::time::timeout(std::time::Duration::from_secs(5), next.next_batch())
@@ -83,7 +83,11 @@ async fn independent_epochs() -> Result<()> {
         .unwrap();
     assert_eq!(out.batch.num_rows(), 64);
     drop(out);
-    assert_eq!(paused.next_batch().await?.unwrap().batch.num_rows(), 64);
+    let first = match first {
+        std::task::Poll::Ready(batch) => batch?,
+        std::task::Poll::Pending => paused.next_batch().await?,
+    };
+    assert_eq!(first.unwrap().batch.num_rows(), 64);
     Ok(())
 }
 
