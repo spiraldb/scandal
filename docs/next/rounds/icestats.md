@@ -70,13 +70,13 @@ T21 ships 75.9K through the first three joins. Dynamic filtering depends on arri
 Separate three-run stage timings give the following execution times in ms, ours/df.
 These isolate the loss from planning, without attributing every cycle to a kernel.
 
-* T14 uses the same tree. Its lineitem scan reads 122 MB vs 51 MB for 76K matches.
+* T14 uses the same tree. Its lineitem scan transfers 54.5 MB vs 58.6 MB for 76K matches.
   Registration and planning cost 16/10 and execution 67/55.
 * On C1,2,3,7,19,29 planning costs about the same for both arms. Iceberg opens
   the data footers during execution. Even C19 visits 31 files. C2 executes in 33/18, C3 in 32/19.
   C6 needs 80 footers to certify extrema. df has those at planning and folds the query.
 * C20,21,22 spend 216/163, 213/191 and 358/297 in execution. The URL tests visit
-  all 80 files, with substantially more range traffic, including repeated bytes.
+  all 80 files. [Request traces](readbytes.md) distinguish physical transfers from returned pulls.
   C25 tests ten million phrases to return ten rows, 69/45. C31 reads five columns
   across all files for 1.37M rows after selection, 152/132.
 * C28 feeds 8.68M strings to a separate regex projection before grouping. df evaluates
