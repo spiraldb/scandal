@@ -320,3 +320,75 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
     }
     assert!(d.learning.values().any(|s| s.get(0).cpu >= 50_000.));
 }
+
+// The host will check a again. Its page is needed either way. Only
+// rejecting a whole stretch avoids fetching the much larger b.
+fn advisory_scan(change: u64) -> (u64, u64) {
+    let session = scandal::session::new_scan_session();
+    let ends = (1..=256).collect::<Vec<_>>();
+    let a = ints((0..256).map(|i| i64::from(i >= change)), &ends, 0);
+    let dtype = a.dtype().clone();
+    let pages = (1..=256).map(|i| {
+        Arc::new(ColumnPlan::array(
+            1,
+            dtype.clone(),
+            Span { object: 0, offset: i * 16384, len: 8192 },
+            |_| Ok(PrimitiveArray::from_iter([0i64]).into_array()),
+        ))
+    }).collect();
+    let plan = table(vec![a, Arc::new(ColumnPlan::concat(dtype, pages).unwrap())]);
+    let advice = Advice::new(small_keys().bind(plan.dtype()).unwrap()).unwrap();
+    let query = Query {
+        rows: None,
+        ordered: false,
+        wanted: Wanted::Candidates(vec![advice]),
+        filter: None,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into(), FieldOrdinal(1).into()]).unwrap(),
+    };
+    let scan = Program::new(plan, query, session.clone()).unwrap().drive(Config {
+        link: LinkEstimate { latency_ns: 0, bytes_per_s: 1_000_000_000 },
+        workers: 1,
+        reads: 1,
+        ..Config::new(session)
+    }, false).unwrap();
+    let clock = AtomicU64::new(1);
+    let now = || clock.fetch_add(1, Relaxed);
+    let mut worker = scan.driver().unwrap();
+    let mut output = vec![];
+    let mut book = None;
+    loop {
+        match scan.step(&mut worker, &now).unwrap() {
+            Progress::Idle => {
+                let root = scan.root.load_full().unwrap();
+                book.get_or_insert(root);
+                let read = scan.next_read(now()).expect("missing payload");
+                let n = read.span().len;
+                clock.fetch_add(u64::from(n), Relaxed);
+                read.land(now(), Ok(vec![0; n as usize].into()));
+            }
+            Progress::Output(batch) => output.extend(batch.positions()),
+            Progress::Done => break,
+            _ => {}
+        }
+    }
+    output.sort_unstable();
+    assert!(output.starts_with(&(0..change).collect::<Vec<_>>()));
+    let root = book.unwrap();
+    let rate = root.as_ref().as_ref().unwrap().program.rates.load().at(Goal::Test(ConditionId(0)), 0);
+    assert_eq!(rate.opportunities, 256);
+    (rate.history.trials, output.len() as u64)
+}
+
+#[test]
+fn a_useless_test_only_spends_probe_credit() {
+    let (trials, rows) = advisory_scan(256);
+    assert_eq!(rows, 256);
+    // After k misses the next trial needs at least (k+1)^2 - 1 skips.
+    assert!((2..=9).contains(&trials), "{trials}");
+}
+
+#[test]
+fn a_probe_discovers_a_change_halfway_through_the_file() {
+    let (trials, rows) = advisory_scan(128);
+    assert!(rows < 224 && trials > 32, "{trials} trials, {rows} rows");
+}

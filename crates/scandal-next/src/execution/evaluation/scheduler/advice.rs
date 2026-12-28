@@ -157,6 +157,9 @@ impl File {
             let best = self
                 .pick(d, i, &mut facts, None)
                 .expect("only resident tests");
+            if facts.1.is_empty() {
+                break;
+            }
             let id = facts.1.remove(best);
             facts.0 = d.program.test_rows(
                 (id, d.program.query.conditions.get(id).search().as_ref()),

@@ -179,15 +179,13 @@ impl File {
         let mut bills = SmallVec::<[Bill; 8]>::new();
         let mut slots = SmallVec::<[usize; 24]>::new();
         let mut shared = false;
-        for (k, &id) in state.1.iter().enumerate() {
-            let test = tests.get(id);
-            let goal = Goal::Test(id);
-            let guarded = test.must_follow().contains(&first);
-            let rate = book.at(goal, test.generation());
-            let rows = rate.recipe() / workers * state.0.len() as f64;
+        let mut optional = SmallVec::<[(usize, crate::ledger::Filter); 4]>::new();
+        // A handoff has the same inputs and shared bill as any other
+        // continuation. Only the scan's part of its CPU is observable.
+        let mut charge = |columns: &[usize], mut term: Term, defer: bool| {
             let mut work = Remaining::default();
             let mut owned = Bill::new();
-            for &col in &test.input.columns {
+            for &col in columns {
                 let column = &self.cols[col];
                 let j = page_at(column, bounds.start);
                 if column.2[j].get().is_some() {
@@ -225,36 +223,67 @@ impl File {
                     }
                 }
             }
-            // A hypothetical miss belongs in Proof::after. Once it lands,
-            // exact samples already describe the surviving rows. Applying
-            // the old forecast again can zero both rates on a cold miss.
-            let (cut, reject) = rate.rejection();
-            let hint = test.is_advice() && required && work.bytes > 0.;
-            work.cpu_ns = (work.cpu_ns + rows) * visits;
+            work.cpu_ns = (work.cpu_ns + term.cpu) * visits;
             let exact = per_visit(work, link, queued, visits, visits);
-            let term = Term {
-                cost: (exact - rows).max(0.),
-                cpu: rows,
-                cut,
-                guarded,
-                reject,
-                omitted: hint,
-            };
-            if !hint {
-                for &(key, _) in &owned {
-                    shared |= slots.contains(&key);
-                    slots.push(key);
-                }
+            term.cost = (exact - term.cpu).max(0.);
+            for &(key, _) in &owned {
+                shared |= slots.contains(&key);
+                slots.push(key);
             }
             bills.push(owned);
+            term.omitted |= defer && work.bytes > 0.;
             terms.push(term);
+            work
+        };
+        for (k, &id) in state.1.iter().enumerate() {
+            let test = tests.get(id);
+            let rate = book.at(Goal::Test(id), test.generation());
+            let omitted = test.is_advice() && !self.ranked;
+            let (cut, reject) = if omitted {
+                optional.push((k, rate));
+                rate.observed()
+            } else {
+                rate.rejection()
+            };
+            let work = charge(&test.input.columns, Term {
+                cpu: rate.recipe() / workers * state.0.len() as f64,
+                cut,
+                reject,
+                guarded: test.must_follow().contains(&first),
+                omitted,
+                ..Default::default()
+            }, test.is_advice() && required);
             if fields.is_some() && !test.can_fail() && work.bytes > 0. {
                 streams.push((k, work));
             }
         }
+        if !optional.is_empty() {
+            let columns = (0..self.known.len()).collect::<SmallVec<[usize; 8]>>();
+            charge(&columns, Term {
+                guarded: true,
+                cpu: cpu(Goal::Groups) * state.0.len() as f64,
+                ..Default::default()
+            }, false);
+        }
         let wait = link.cost_ns(0., 1., queued, 0.) / visits;
         let plan = Finish::new(&terms, if shared { &bills } else { &[] }, wait);
-        let (head, mut best) = plan.base();
+        let (mut head, mut best) = plan.base();
+        let mut probe = None;
+        for (k, rate) in optional {
+            let t = terms[k];
+            let quote = |cut, reject| plan.changed(k, Term { cut, reject, omitted: false, ..t });
+            let expected = quote(t.cut, t.reject);
+            let trial = expected >= plan.base().1;
+            if trial && rate.history.buyers != 0 {
+                continue;
+            }
+            if let Some(q) = rate.history.bid(
+                plan.base().1, t.total(), rate.opportunities, false, expected, |p| quote(p, p),
+            ) && q <= best {
+                (head, best) = (k, q);
+                probe = trial.then_some(rate.history);
+            }
+        }
         let mut winner = None;
         for (k, work) in streams {
             let id = state.1[k];
@@ -291,7 +320,7 @@ impl File {
                         &plan,
                         k,
                         history,
-                        book.at(Goal::Test(id), history.version).batches,
+                        book.at(Goal::Test(id), history.version).opportunities,
                         ready,
                         joined,
                     ) && (bid < best || bid == best && winner.is_none())
@@ -352,6 +381,32 @@ impl File {
                 }
             }
         }
+        let mut rows = || {
+            // Several stretches can see the same credit before the
+            // first result. A lost reservation leaves the original plan.
+            if let Some(history) = probe {
+                let mut won = false;
+                program.rates.rcu(|old| {
+                    let mut rates = Book::clone(old);
+                    won = rates.reserve(Goal::Test(state.1[head]), history);
+                    Arc::new(rates)
+                });
+                if !won {
+                    head = plan.base().0;
+                }
+            }
+            if head == state.1.len() {
+                program.rates.rcu(|old| {
+                    let mut rates = Book::clone(old);
+                    for &id in &state.1 {
+                        rates.skip(Goal::Test(id), state.2[id.0 as usize].generation);
+                    }
+                    Arc::new(rates)
+                });
+                state.1.clear();
+            }
+            Some(head)
+        };
         let Some(Offer {
             next,
             key,
@@ -359,10 +414,10 @@ impl File {
             history,
         }) = winner
         else {
-            return Some(head);
+            return rows();
         };
         if !joined && !d.learning[&key].reserve(history) {
-            return Some(head);
+            return rows();
         }
         let buy = Purchase {
             id: key.0,
@@ -374,7 +429,7 @@ impl File {
                 let slot = self.inputs[key.1][j].lock();
                 let Some(input) = slot.as_ref() else {
                     d.learning[&key].withdraw(buy);
-                    return Some(head);
+                    return rows();
                 };
                 let args = input.args[input.direct..].to_vec();
                 fields.push(Want::Values(i, args));
@@ -420,28 +475,24 @@ impl Proof {
                 base + (Proof { step, ..p }.after(plan, k) - without)
             }
         };
-        let q = cost(self);
-        if q < base {
-            return Some(q);
+        history.bid(base, step, batches, joined, cost(self), |p| {
+            cost(Proof { p, reject: p, ..self })
+        })
+    }
+}
+
+impl learn::History {
+    fn bid(self, base: f64, step: f64, opportunities: u64, joined: bool,
+        expected: f64, probe: impl Fn(f64) -> f64) -> Option<f64> {
+        if expected < base {
+            return Some(expected);
         }
-        let risk = if self.p == 0. {
-            q
-        } else {
-            cost(Proof {
-                p: 0.,
-                reject: 0.,
-                ..self
-            })
-        } - base;
+        let risk = probe(0.) - base;
         if joined && risk > 0. {
             return None;
         }
-        let p = history.probe(batches, base - step, risk)?;
-        let bid = cost(Proof {
-            p,
-            reject: p,
-            ..self
-        });
+        let p = self.probe(opportunities, base - step, risk)?;
+        let bid = probe(p);
         (bid < base || risk <= 0.).then_some(bid.min(base))
     }
 }

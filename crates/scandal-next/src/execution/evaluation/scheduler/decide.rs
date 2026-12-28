@@ -60,6 +60,9 @@ impl File {
             let Some(best) = self.pick(d, i, &mut state, Some(fields)) else {
                 return Ok(());
             };
+            if state.1.is_empty() {
+                break;
+            }
             let id = state.1[best];
             if !state.2[id.0 as usize].entries {
                 self.dictionary(d, i, id, &mut state.0)?;

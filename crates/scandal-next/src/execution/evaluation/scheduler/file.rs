@@ -809,6 +809,10 @@ impl File {
                         }
                         hits => hits?,
                     };
+                    // A successful hint can leave no output to publish its sample.
+                    if c.is_advice() {
+                        program.publish_samples(&mut seat.2);
+                    }
                     let before =
                         std::mem::replace(&mut state.lock().2[id.0 as usize].generation, version);
                     if c.is_advice()

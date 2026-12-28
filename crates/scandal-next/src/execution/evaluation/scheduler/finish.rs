@@ -23,7 +23,7 @@ impl Term {
         }
     }
 
-    fn total(self) -> f64 {
+    pub fn total(self) -> f64 {
         self.cost + self.cpu
     }
 }
@@ -51,11 +51,19 @@ impl<'a> Finish<'a> {
 
     fn rank(&self, change: Option<(usize, Term)>) -> (usize, f64) {
         let term = |i| change.filter(|c| c.0 == i).map_or(self.terms[i], |c| c.1);
+        // An optional term joins only as the next move, never in the tail.
+        let force = change.filter(|&(i, t)| self.terms[i].omitted && !t.omitted);
         let mut best = (usize::MAX, 0.);
         let mut prefix = Term::default();
         for i in 0..self.terms.len() {
             let t = term(i);
             if t.omitted {
+                continue;
+            }
+            if force.is_some_and(|(k, _)| k != i) {
+                if self.shared.is_empty() {
+                    prefix = prefix.then(t);
+                }
                 continue;
             }
             if self.shared.is_empty() {
@@ -112,7 +120,7 @@ impl<'a> Finish<'a> {
         }
     }
 
-    fn changed(&self, i: usize, t: Term) -> f64 {
+    pub fn changed(&self, i: usize, t: Term) -> f64 {
         self.rank(Some((i, t))).1
     }
 }
@@ -361,7 +369,7 @@ mod tests {
         for n in 1..=5 {
             let bills = vec![Bill::from_slice(&[(0, 1.)]); n];
             for _ in 0..128 {
-                let terms = (0..n)
+                let mut terms = (0..n)
                     .map(|_| {
                         let cut = draw() / 16.;
                         Term {
@@ -372,10 +380,17 @@ mod tests {
                         }
                     })
                     .collect::<Vec<_>>();
+                // Omit a suffix of optional tests from the continuation.
+                // Enumerate leaving them all out and each legal insertion.
+                let kept = 1 + draw() as usize % n;
+                for t in &mut terms[kept..] {
+                    t.omitted = true;
+                    t.guarded = false;
+                }
                 for shared in [false, true] {
                     let mut best = [f64::INFINITY; 7];
                     visit(
-                        &mut (0..n).collect::<Vec<_>>(),
+                        &mut (0..kept).collect::<Vec<_>>(),
                         0,
                         &terms,
                         shared,
@@ -386,9 +401,20 @@ mod tests {
                     assert_eq!(f, best[2 + head]);
                     assert_eq!(f, best[1]);
                     assert!(f >= best[0]);
-                    if n <= 2 {
+                    if kept <= 2 {
                         assert_eq!(f, best[0]);
                     }
+                    let (mut actual, mut expected) = (f, best[1]);
+                    for k in kept..n {
+                        let mut bids = [f64::INFINITY; 7];
+                        let mut order = (0..kept).chain([k]).collect::<Vec<_>>();
+                        visit(&mut order, 0, &terms, shared, &mut bids);
+                        let cost = plan.changed(k, Term { omitted: false, ..terms[k] });
+                        assert_eq!(cost, bids[2 + k]);
+                        expected = expected.min(bids[2 + k]);
+                        actual = actual.min(cost);
+                    }
+                    assert_eq!(actual, expected);
                 }
             }
         }

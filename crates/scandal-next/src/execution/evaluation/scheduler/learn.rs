@@ -2,48 +2,12 @@
 //! or its completion publishes a snapshot.
 use super::*;
 
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(super) struct History {
-    pub version: u64,
-    hits: f64,
-    rejects: f64,
-    trials: u64,
-    buyers: u64,
-    last: u64,
-    pub cpu: f64,
-}
+pub(super) use crate::ledger::History;
 
 #[derive(Clone, Copy)]
 pub(super) struct Purchase {
     pub id: ConditionId,
     pub version: u64,
-}
-
-impl History {
-    // Until a buyer answers it contributes one miss.
-    pub fn rates(self) -> (f64, f64) {
-        let n = (self.trials + self.buyers).max(1) as f64;
-        (self.hits / n, self.rejects / n)
-    }
-
-    // Exact evaluations since the last purchase are opportunities forgone.
-    // Express each as the share of a perfect hit left after paying the step.
-    // Space probes quadratically in trials, discounted by observed hits.
-    // The initial unit of credit buys probe zero. No write on a decline.
-    pub fn probe(self, batches: u64, saving: f64, risk: f64) -> Option<f64> {
-        if risk <= 0. {
-            return Some(0.5);
-        }
-        if self.buyers != 0 || saving <= 0. {
-            return None;
-        }
-        let age = batches.saturating_sub(self.last) as f64;
-        let credit = 1. + age * saving / (saving + risk);
-        let debt = (self.trials as f64 + 1.).powi(2) / (self.hits + 1.);
-        // A marginally funded probe ranks midway between hit and miss.
-        // More opportunities can eventually fund even a costly miss.
-        (credit >= debt).then_some(credit / (credit + debt))
-    }
 }
 
 #[derive(Default)]
@@ -82,13 +46,7 @@ impl Learn {
     }
 
     pub fn reserve(&self, priced: History) -> bool {
-        self.update(priced.version, |h| {
-            if *h != priced {
-                return false;
-            }
-            h.buyers += 1;
-            true
-        })
+        self.update(priced.version, |h| h.reserve(priced))
     }
 
     pub fn withdraw(&self, buy: Purchase) {
