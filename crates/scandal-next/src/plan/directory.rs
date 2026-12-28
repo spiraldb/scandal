@@ -206,11 +206,15 @@ fn project(
                     if child.dtype() == &target {
                         Ok(child)
                     } else if child.dtype().as_nullable() == target {
-                        ColumnPlan::nullable(
+                        // Widening a required column introduces no nulls in
+                        // this file. Its page bounds and membership still apply.
+                        let evidence = child.evidence.clone();
+                        let mut widened = ColumnPlan::nullable(
                             child,
                             Arc::new(ColumnPlan::constant(rows, Scalar::from(true))),
-                        )
-                        .map(Arc::new)
+                        )?;
+                        widened.evidence = evidence;
+                        Ok(Arc::new(widened))
                     } else {
                         Ok(Arc::new(ColumnPlan::array(
                             rows,
