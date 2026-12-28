@@ -574,14 +574,16 @@ mod tests {
 
     #[test]
     fn planned_hit_survives_eviction() {
-        let mut scope = Scope::<()>::default();
-        scope.names = vec![Object {
-            name: vec![1],
-            revision: vec![2],
-        }]
-        .into();
         let store = Store::new(1024);
-        scope.store = Some(store.clone());
+        let scope = Scope::<()> {
+            names: vec![Object {
+                name: vec![1],
+                revision: vec![2],
+            }]
+            .into(),
+            store: Some(store.clone()),
+            ..Default::default()
+        };
         let span = Span {
             object: 0,
             offset: 1,
