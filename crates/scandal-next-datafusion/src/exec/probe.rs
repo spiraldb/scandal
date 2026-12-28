@@ -7,8 +7,11 @@ use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::ExecutionPlanProperties;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::ChildrenPropertiesMode;
+use datafusion::physical_plan::execution_plan::{CardinalityEffect, LimitBehavior};
+use datafusion::physical_plan::filter_pushdown::FilterDescription;
 use datafusion::physical_plan::joins::HashJoinExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::statistics::ChildStats;
 use futures::TryStreamExt;
 
 type Plan = Arc<dyn ExecutionPlan>;
@@ -80,8 +83,11 @@ impl PhysicalOptimizerRule for DeferProbe {
 struct OnDemand(Plan);
 
 impl DisplayAs for OnDemand {
-    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match t {
+            DisplayFormatType::TreeRender => Ok(()),
+            _ => f.write_str(self.name()),
+        }
     }
 }
 
@@ -94,6 +100,33 @@ impl ExecutionPlan for OnDemand {
     }
     fn children(&self) -> Vec<&Plan> {
         vec![&self.0]
+    }
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+    fn cardinality_effect(&self) -> CardinalityEffect {
+        CardinalityEffect::Equal
+    }
+    fn limit_behavior(&self) -> LimitBehavior {
+        LimitBehavior::MoveToInput
+    }
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+    fn statistics_from_inputs(
+        &self,
+        input: &[Arc<Statistics>],
+        _: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        Ok(Arc::clone(&input[0]))
+    }
+    fn gather_filters_for_pushdown(
+        &self,
+        _: FilterPushdownPhase,
+        filters: Vec<Arc<dyn PhysicalExpr>>,
+        _: &ConfigOptions,
+    ) -> Result<FilterDescription> {
+        FilterDescription::from_children(filters, &self.children())
     }
     fn apply_expressions(
         &self,
@@ -142,7 +175,9 @@ mod tests {
     use datafusion::physical_plan::repartition::RepartitionExec;
     use std::time::Duration;
 
+    use datafusion::common::stats::Precision;
     use datafusion::physical_expr::expressions::{DynamicFilterPhysicalExpr, col, lit};
+    use datafusion::physical_plan::statistics::StatisticsContext;
     use datafusion::prelude::SessionContext;
     use futures::StreamExt;
     use tempfile::TempDir;
@@ -163,6 +198,8 @@ mod tests {
         assert!(!defer(plan.clone(), &[other.expression_id().unwrap()])?.transformed);
         let probe = defer(plan, &[filter.expression_id().unwrap()])?.data;
         assert!(probe.is::<OnDemand>());
+        drop(probe.execute(0, SessionContext::new().task_ctx())?);
+        assert!(scan.stats().is_none());
         let mut stream = probe.execute(0, SessionContext::new().task_ctx())?;
         assert!(scan.stats().is_none());
         filter.update(lit(false))?;
@@ -170,6 +207,24 @@ mod tests {
             assert_eq!(batch?.num_rows(), 0);
         }
         assert!(scan.stats().is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_input_preserves_partition_statistics_and_order() -> Result<()> {
+        let b = RecordBatch::try_from_iter([(
+            "b",
+            Arc::new(Int64Array::from(vec![42])) as arrow_array::ArrayRef,
+        )])?;
+        let input = SessionContext::new()
+            .read_batch(b)?
+            .create_physical_plan()
+            .await?;
+        let probe = OnDemand(Arc::new(CoalescePartitionsExec::new(split(input)?)));
+        let stats = StatisticsContext::new()
+            .compute(&probe, &StatisticsArgs::new().with_partition(Some(0)))?;
+        assert_eq!(stats.num_rows, Precision::Exact(1));
+        assert_eq!(probe.maintains_input_order(), vec![true]);
         Ok(())
     }
 
