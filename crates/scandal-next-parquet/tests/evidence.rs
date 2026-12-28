@@ -13,7 +13,7 @@
 #[allow(dead_code)]
 mod common;
 
-use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+use arrow_array::{ArrayRef, Int64Array, ListArray, RecordBatch, types::Int64Type};
 use bytes::Bytes;
 use parquet::arrow::ArrowWriter;
 use parquet::file::metadata::{
@@ -511,4 +511,34 @@ fn unsigned_legacy_order_is_not_a_sort_proof() {
             .iter()
             .any(|e| matches!(e, Evidence::Sorted(_)))
     );
+}
+
+#[test]
+fn nested_repeat_reads_only_the_selected_page() {
+    let values = ListArray::from_iter_primitive::<Int64Type, _, _>(
+        (0..GROUP).map(|i| Some([Some((i % 12000) as i64)])),
+    );
+    let batch = RecordBatch::try_from_iter([("x", Arc::new(values) as ArrayRef)]).unwrap();
+    let props = WriterProperties::builder()
+        .set_data_page_row_count_limit(4096)
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    let file = Bytes::from(writer.into_inner().unwrap());
+    let store = scandal_next::values::Store::new(1 << 24);
+    let run = || {
+        ranges_with(
+            &file,
+            Some(RowSet::from_range(300001..300002)),
+            None,
+            1,
+            1,
+            Some(store.clone()),
+        )
+    };
+    let cold = run();
+    let warm = run();
+    assert!(cold.len() > warm.len(), "{cold:?} {warm:?}");
+    assert_eq!(warm.len(), 1);
+    assert!(cold.contains(&warm[0]));
 }

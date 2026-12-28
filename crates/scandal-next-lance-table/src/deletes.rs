@@ -17,8 +17,8 @@ pub fn cell(file: &DeletionFile, rows: u64, span: Span) -> Cell<RowSet> {
             DeletionFileType::Bitmap => RoaringBitmap::deserialize_from(&bytes[..])?,
             DeletionFileType::Array => arrow(bytes)?,
         };
-        let weight = bitmap.serialized_size();
         let set = RowSet::from_roaring(RoaringTreemap::from_bitmaps([(0, bitmap)]))?;
+        let weight = set.memory_bytes();
         Ok(Step::Ready(set, weight))
     })
     .keyed_range::<DeletionFile>(span, codec);

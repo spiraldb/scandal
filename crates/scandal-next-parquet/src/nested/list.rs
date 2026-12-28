@@ -95,23 +95,12 @@ impl Pack {
 
     pub(super) fn dictionary(&self, i: usize, range: Range<u64>) -> VortexResult<Dictionary> {
         let (_, values) = self.path(i).ok_or_else(|| vortex_err!("no element path"))?;
-        let meta = self
-            .footer
-            .metadata
-            .row_group(self.group)
-            .column(self.leaves[i]);
+        let leaf = self.leaves[i];
         Ok(Dictionary::new(
             self.footer.need(&range)?,
             None,
-            self.group
-                * self
-                    .footer
-                    .metadata
-                    .file_metadata()
-                    .schema_descr()
-                    .num_columns()
-                + self.leaves[i],
-            meta,
+            self.footer.ordinal(self.group, leaf),
+            self.footer.metadata.row_group(self.group).column(leaf),
             &values.dtype,
             &values.dtype,
         ))
@@ -330,7 +319,7 @@ impl Pack {
     pub(super) fn indexed(
         self: &Arc<Self>,
         indexes: &Arc<[Arc<[PageLocation]>]>,
-        columns: &[ColumnIndexMetaData],
+        columns: &[Arc<ColumnIndexMetaData>],
     ) -> VortexResult<Option<Plan>> {
         let DType::List(element, _) = &self.dtype else {
             unreachable!()

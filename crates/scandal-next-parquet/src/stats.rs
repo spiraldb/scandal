@@ -208,23 +208,37 @@ pub(crate) fn groups(
         .map(Some)
 }
 
+impl Footer {
+    pub fn column_index(
+        &self,
+        group: usize,
+        leaf: usize,
+    ) -> VortexResult<Option<Cell<ColumnIndexMetaData>>> {
+        let meta = self.metadata.row_group(group).column(leaf);
+        let Some(range) = meta.column_index_range() else {
+            return Ok(None);
+        };
+        let physical = meta.column_type();
+        let span = self.need(&range)?;
+        Ok(Some(
+            Cell::read(span, move |bytes| {
+                let zones = decode_column_index(bytes, physical).map_err(|e| vortex_err!("{e}"))?;
+                Ok(Step::Ready(zones, bytes.len()))
+            })
+            .keyed_range::<ColumnIndexMetaData>(span, self.ordinal(group, leaf)),
+        ))
+    }
+}
+
 /// One zone per page. None if the chunk has no column index.
 pub(crate) fn pages(
     chunk: &Arc<Chunk>,
     field: FieldOrdinal,
     index: &Cell<PageIndex>,
 ) -> VortexResult<Option<Cell<ZoneTable>>> {
-    let Some(range) = chunk.meta().column_index_range() else {
+    let Some(column) = chunk.footer.column_index(chunk.group, chunk.leaf)? else {
         return Ok(None);
     };
-    let physical = chunk.meta().column_type();
-    let span = chunk.footer.need(&range)?;
-    let column: Cell<ColumnIndexMetaData> = Cell::read(span, move |input| {
-        let bytes = input.clone().into_bytes();
-        let zones = decode_column_index(&bytes, physical).map_err(|e| vortex_err!("{e}"))?;
-        Ok(Step::Ready(zones, bytes.len()))
-    })
-    .keyed_range::<ColumnIndexMetaData>(span, chunk.ordinal());
     let owner = Arc::clone(chunk);
     let cell = Cell::read((index.clone(), column), move |(index, zones)| {
         let table = page_table(&owner, field, zones, index)?;

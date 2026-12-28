@@ -22,8 +22,6 @@ use crate::external;
 use crate::nested::Parts;
 use crate::page::{Pages, check_flat};
 use crate::values::{array, levels, raw_levels};
-use lance_encoding::format::EncodingUtils;
-use lance_encoding::repdef::max_visible_level;
 use vortex_array::scalar::Scalar;
 
 /// The value buffers of an array with this one value, which come after the number and the length of each.
@@ -74,6 +72,21 @@ fn value(pages: &Pages, bytes: Bytes) -> VortexResult<ArrayRef> {
         None,
         &pages.session,
     )
+}
+
+fn read(
+    codec: &Option<Box<dyn lance_encoding::compression::BlockDecompressor>>,
+    buf: &vortex_buffer::ByteBuffer,
+    count: u64,
+) -> VortexResult<Vec<u16>> {
+    match codec {
+        Some(c) => levels(
+            &**c,
+            LanceBuffer::from_bytes(buf.clone().into_bytes(), 2),
+            count,
+        ),
+        None => Ok(raw_levels(buf)),
+    }
 }
 
 pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> VortexResult<Plan> {
@@ -133,14 +146,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &ConstantLayout) -> V
             let Some(data) = data else {
                 return Ok(ConstantArray::new(0u8, usize::try_from(rows)?).into_array());
             };
-            let levels = match &encoding {
-                Some(encoding) => levels(
-                    &**encoding,
-                    LanceBuffer::from_bytes(data.clone().into_bytes(), 2),
-                    rows,
-                )?,
-                None => raw_levels(data),
-            };
+            let levels = read(&encoding, data, rows)?;
             vortex_ensure!(
                 levels.len() as u64 == rows,
                 "Lance levels do not cover their page"
@@ -204,12 +210,16 @@ fn scalar(
         }
         None if away => {
             let of = pages.clone();
-            Some(Cell::read(pages.buffer(page, 0)?, move |data| {
-                let value = stored(&of, Bytes::copy_from_slice(data))?;
-                let weight =
-                    usize::try_from(value.nbytes()).vortex_expect("buffer fits the address space");
-                Ok(Step::Ready(value, weight))
-            }))
+            let span = pages.buffer(page, 0)?;
+            Some(
+                Cell::read(span, move |data| {
+                    let value = stored(&of, Bytes::copy_from_slice(data))?;
+                    let weight = usize::try_from(value.nbytes())
+                        .vortex_expect("buffer fits the address space");
+                    Ok(Step::Ready(value, weight))
+                })
+                .keyed_range::<ConstantLayout>(span, usize::from(pages.dtype.is_nullable())),
+            )
         }
         None => None,
     };
@@ -222,9 +232,7 @@ pub(crate) fn nested(
     layout: &ConstantLayout,
 ) -> VortexResult<Cell<Parts>> {
     let rows = page.num_rows;
-    let mut required = pages.clone();
-    required.dtype = pages.dtype.as_nonnullable();
-    required.field = pages.field.clone().with_nullable(false);
+    let required = pages.required();
     let (value, away) = scalar(&required, page, layout)?;
     let stream = |i: usize| {
         if i >= page.buffer_offsets_and_sizes.len() {
@@ -251,26 +259,8 @@ pub(crate) fn nested(
     let (nr, nd) = (layout.num_rep_values, layout.num_def_values);
     let pages = pages.clone();
     let layers = layout.layers.clone();
-    let visible = max_visible_level(
-        &layers
-            .iter()
-            .copied()
-            .map(EncodingUtils::repdef_layer_to_def_interp)
-            .collect::<Vec<_>>(),
-    );
+    let visible = Parts::visible(&layers);
     Ok(Cell::read(inputs, move |(r, d)| {
-        let read = |codec: &Option<Box<dyn lance_encoding::compression::BlockDecompressor>>,
-                    buf: &vortex_buffer::ByteBuffer,
-                    count| {
-            match codec {
-                Some(c) => levels(
-                    &**c,
-                    LanceBuffer::from_bytes(buf.clone().into_bytes(), 2),
-                    count,
-                ),
-                None => Ok(raw_levels(buf)),
-            }
-        };
         let rep = r.map(|b| read(&rep, b, nr)).transpose()?;
         let mut def = d.map(|b| read(&def, b, nd)).transpose()?;
         if value.is_none() && def.is_none() {

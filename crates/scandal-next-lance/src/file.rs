@@ -214,39 +214,43 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
 }
 
 /// Table manifests address columns by physical index, even after a rename or drop.
-pub fn open_columns(
-    object: u32,
-    len: u64,
-    rows: u64,
-    session: &VortexSession,
-) -> Cell<impl Fn(usize, &DType) -> VortexResult<Arc<Plan<false>>> + Send + Sync + use<>> {
-    footer(object, len, session, move |file, start, tail| {
-        vortex_ensure!(
-            rows == file.rows,
-            "Lance fragment and file row counts differ"
-        );
-        let mut fields = vec![None; file.metadata.len()];
-        for (field, root) in file.schema.fields.iter().enumerate() {
-            if let Some(column) = file.columns.get(&root.id) {
-                let slot = fields
-                    .get_mut(*column)
-                    .ok_or_else(|| vortex_err!("missing column {column}"))?;
-                vortex_ensure!(slot.replace(field).is_none(), "duplicate column {column}");
+pub type Columns = (
+    u64,
+    Arc<dyn Fn(usize, &DType) -> VortexResult<Arc<Plan<false>>> + Send + Sync>,
+);
+
+pub fn open_columns(object: u32, len: u64, session: &VortexSession) -> Cell<Columns> {
+    footer(
+        object,
+        len,
+        session,
+        move |file, start, tail| -> VortexResult<Columns> {
+            let mut fields = vec![None; file.metadata.len()];
+            for (field, root) in file.schema.fields.iter().enumerate() {
+                if let Some(column) = file.columns.get(&root.id) {
+                    let slot = fields
+                        .get_mut(*column)
+                        .ok_or_else(|| vortex_err!("missing column {column}"))?;
+                    vortex_ensure!(slot.replace(field).is_none(), "duplicate column {column}");
+                }
             }
-        }
-        Ok(move |column: usize, target: &DType| {
-            let field = fields
-                .get(column)
-                .copied()
-                .flatten()
-                .ok_or_else(|| vortex_err!("no flat Lance field at column {column}"))?;
-            Ok(Arc::new(file.field(field, Some(target))?.holding_bytes(
-                object,
-                start,
-                tail.clone(),
-            )))
-        })
-    })
+            Ok((
+                file.rows,
+                Arc::new(move |column: usize, target: &DType| {
+                    let field = fields
+                        .get(column)
+                        .copied()
+                        .flatten()
+                        .ok_or_else(|| vortex_err!("no flat Lance field at column {column}"))?;
+                    Ok(Arc::new(file.field(field, Some(target))?.holding_bytes(
+                        object,
+                        start,
+                        tail.clone(),
+                    )))
+                }),
+            ))
+        },
+    )
 }
 
 impl File {
@@ -287,16 +291,8 @@ impl File {
             .columns
             .get(&root.id)
             .ok_or_else(|| vortex_err!("no Lance column {name}"))?;
-        let at_file = self
-            .metadata
-            .get(column)
-            .ok_or_else(|| vortex_err!("Lance column {name}: no metadata"))?
-            .clone();
         let (file, typed) = (Arc::clone(self), dtype.clone());
-        let refine = Cell::read(span(self.object, at_file)?, move |input| {
-            let message = input.clone().into_bytes();
-            let weight = 4 * message.len();
-            let info = file.column(field, column, message)?;
+        let refine = Cell::read(self.metadata_cell(field, column)?, move |info| {
             let field = Field::new(
                 "",
                 file.arrow.field(field).data_type().clone(),
@@ -308,7 +304,7 @@ impl File {
                 dtype: typed.clone(),
                 session: file.session.clone(),
             };
-            Ok(Step::Ready(Arc::new(pages.plan(&info)?), weight))
+            Ok(Step::Ready(Arc::new(pages.plan(&info)?), 0))
         });
         Ok(Plan::unopened(self.rows, dtype, refine))
     }
@@ -322,18 +318,11 @@ impl File {
         let file = Arc::clone(self);
         let physical = self.arrow.field(field).data_type().clone();
         let output = dtype.clone();
-        let spans = columns
-            .iter()
-            .map(|&i| {
-                let range = self
-                    .metadata
-                    .get(i)
-                    .ok_or_else(|| vortex_err!("missing Lance column {i}"))?;
-                span(self.object, range.clone())
-            })
+        let metadata = columns
+            .into_iter()
+            .map(|i| self.metadata_cell(field, i))
             .collect::<VortexResult<Vec<_>>>()?;
-        let describe = move |i: usize, bytes: &ByteBuffer| {
-            let info = file.column(field, columns[i], bytes.clone().into_bytes())?;
+        let describe = move |i: usize, info: &ColumnInfo| {
             let (child, ty) = match (&physical, &output) {
                 (
                     arrow::datatypes::DataType::List(child)
@@ -355,16 +344,16 @@ impl File {
                 session: file.session.clone(),
             };
             if i == 0 {
-                pages.nested(&info, &output)
+                pages.nested(info, &output)
             } else {
-                pages.nested(&info, &output.as_nonnullable())
+                pages.nested(info, &output.as_nonnullable())
             }
         };
         let rows = self.rows;
         let mut children = vec![];
         if let DType::Struct(fields, nulls) = &dtype {
             // Only nullable structs need a shared source of parent levels.
-            for (i, &span) in spans[..fields.nfields()]
+            for (i, cell) in metadata[..fields.nfields()]
                 .iter()
                 .enumerate()
                 .skip(usize::from(nulls.is_nullable()))
@@ -373,9 +362,9 @@ impl File {
                     .field_by_index(i)
                     .ok_or_else(|| vortex_err!("missing Lance child"))?;
                 let describe = describe.clone();
-                let read = Cell::read(span, move |bytes| {
-                    let (child, _, _) = describe(i, bytes)?;
-                    Ok(Step::Ready(child, 4 * bytes.len()))
+                let read = Cell::read(cell.clone(), move |info| {
+                    let (child, _, _) = describe(i, &info)?;
+                    Ok(Step::Ready(child, 0))
                 });
                 children.push(Arc::new(Plan::unopened(rows, ty, read)));
             }
@@ -384,8 +373,8 @@ impl File {
             }
         }
         let ty = dtype.clone();
-        let read = Cell::read(spans[0], move |bytes| {
-            let (first, flags, shared) = describe(0, bytes)?;
+        let read = Cell::read(metadata[0].clone(), move |info| {
+            let (first, flags, shared) = describe(0, &info)?;
             let plan = if ty.is_struct() {
                 let mut fields = vec![first];
                 fields.extend(children.iter().cloned());
@@ -398,9 +387,29 @@ impl File {
             } else {
                 first
             };
-            Ok(Step::Ready(plan, 4 * bytes.len()))
+            Ok(Step::Ready(plan, 0))
         });
         Ok(Plan::unopened(rows, dtype, read))
+    }
+
+    fn metadata_cell(
+        self: &Arc<Self>,
+        field: usize,
+        column: usize,
+    ) -> VortexResult<Cell<Arc<ColumnInfo>>> {
+        let range = self
+            .metadata
+            .get(column)
+            .ok_or_else(|| vortex_err!("missing Lance column {column}"))?;
+        let span = span(self.object, range.clone())?;
+        let file = Arc::clone(self);
+        Ok(Cell::read(span, move |input| {
+            Ok(Step::Ready(
+                file.column(field, column, input.clone().into_bytes())?,
+                4 * input.len(),
+            ))
+        })
+        .keyed_range::<ColumnInfo>(span, column))
     }
 
     /// Lance's parser of column metadata only takes whole files, so this wraps one message in a file

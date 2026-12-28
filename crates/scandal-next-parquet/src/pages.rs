@@ -10,6 +10,7 @@ use scandal_parquet::pages::PageRangePlanner;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
 use crate::chunk::Chunk;
+use crate::footer::Footer;
 
 /// Where the pages of a chunk are, checked against the chunk.
 #[derive(Debug)]
@@ -19,40 +20,38 @@ pub(crate) struct PageIndex {
 }
 
 impl PageIndex {
-    pub(crate) fn decode(chunk: &Chunk, bytes: &[u8]) -> VortexResult<Self> {
-        let offsets = decode_offset_index(bytes).map_err(|e| vortex_err!("{e}"))?;
-        let pages = offsets.page_locations();
-        vortex_ensure!(
-            PageRangePlanner::offset_index_is_sound(pages, &chunk.bytes, chunk.rows),
-            "Parquet offset index contradicts its column chunk"
-        );
-        let ends = pages[1..].iter().map(|page| page.first_row_index as u64);
-        let row_ends = ends.chain([chunk.rows]).collect();
-        Ok(Self { offsets, row_ends })
-    }
-
     pub fn rows(&self, page: usize) -> Range<u64> {
         page.checked_sub(1)
             .map_or(0, |before| self.row_ends[before])..self.row_ends[page]
     }
 }
 
-/// None if the chunk has no offset index.
-pub(crate) fn index(chunk: &Arc<Chunk>) -> VortexResult<Option<Cell<PageIndex>>> {
-    let Some(range) = chunk.meta().offset_index_range() else {
-        return Ok(None);
-    };
-    let owner = Arc::clone(chunk);
-    let span = chunk.footer.need(&range)?;
-    Ok(Some(
-        Cell::read(span, move |input| {
-            let bytes = input.clone().into_bytes();
-            let index = PageIndex::decode(&owner, &bytes)?;
-            let weight = index.row_ends.len() * size_of::<u64>() + bytes.len();
-            Ok(Step::Ready(index, weight))
-        })
-        .keyed_range::<PageIndex>(span, chunk.ordinal()),
-    ))
+impl Footer {
+    pub fn offsets(&self, group: usize, leaf: usize) -> VortexResult<Option<Cell<PageIndex>>> {
+        let metadata = self.metadata.row_group(group);
+        let column = metadata.column(leaf);
+        let Some(range) = column.offset_index_range() else {
+            return Ok(None);
+        };
+        let span = self.need(&range)?;
+        let (start, len) = column.byte_range();
+        let rows = u64::try_from(metadata.num_rows())?;
+        Ok(Some(
+            Cell::read(span, move |bytes| {
+                let offsets = decode_offset_index(bytes).map_err(|e| vortex_err!("{e}"))?;
+                let pages = offsets.page_locations();
+                vortex_ensure!(
+                    PageRangePlanner::offset_index_is_sound(pages, &(start..start + len), rows),
+                    "Parquet offset index contradicts its column chunk"
+                );
+                let ends = pages[1..].iter().map(|page| page.first_row_index as u64);
+                let row_ends = ends.chain([rows]).collect();
+                let weight = pages.len() * size_of::<u64>() + bytes.len();
+                Ok(Step::Ready(PageIndex { offsets, row_ends }, weight))
+            })
+            .keyed_range::<PageIndex>(span, self.ordinal(group, leaf)),
+        ))
+    }
 }
 
 /// The chunk again, as one leaf per page.

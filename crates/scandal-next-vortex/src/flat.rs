@@ -64,14 +64,25 @@ pub(crate) fn array<T: Send + Sync + 'static>(
     flats(layout, &mut blocks)?;
     let needs = blocks
         .iter()
-        .map(|block| file.segment(block.as_::<Flat>().segment_id()))
+        .map(|block| {
+            let span = file.segment(block.as_::<Flat>().segment_id())?;
+            Ok(Cell::read(span, |bytes| {
+                Ok(Step::Ready(
+                    ByteBuffer::copy_from(bytes.as_slice()),
+                    bytes.len(),
+                ))
+            })
+            .keyed_range::<Flat>(span, 0))
+        })
         .collect::<VortexResult<Vec<_>>>()?;
     let (file, dtype) = (Arc::clone(file), layout.dtype().clone());
     Ok(Cell::read(needs, move |inputs| {
         let mut arrays = blocks
             .iter()
             .zip(inputs)
-            .map(|(block, bytes)| parse(&file, block, bytes.clone()).map(|(array, _)| array))
+            .map(|(block, bytes)| {
+                parse(&file, block, bytes.as_ref().clone()).map(|(array, _)| array)
+            })
             .collect::<VortexResult<Vec<_>>>()?;
         let array = match arrays.len() {
             1 => arrays.swap_remove(0),
