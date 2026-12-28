@@ -141,37 +141,21 @@ pub(super) fn append_plain_fixed_nullable<T: Copy + Default + 'static, const N: 
     let (chunks, tail) = payload.as_chunks::<N>();
     vortex_ensure!(tail.is_empty(), "Unaligned PLAIN nullable page tail bytes");
 
-    if mask.is_none() {
-        let p_start = if slice_offset == 0 {
-            0
-        } else {
-            valid.count_range(0, slice_offset)
-        };
-        let sub_valid = if slice_offset == 0 && slice_len == valid.len() {
-            valid.clone()
-        } else {
-            valid.slice(slice_offset..slice_offset + slice_len)
-        };
-        out_valid.append_buffer(&sub_valid);
-        scatter_plain_chunks_into(&sub_valid, payload.as_ptr(), chunks, p_start, from_le, out);
-        return Ok(());
+    let start = valid.count_range(0, slice_offset);
+    let present = valid.slice(slice_offset..slice_offset + slice_len);
+    if let Some(mask) = mask {
+        return super::dict_array::gather_selected(
+            &present,
+            &mask.to_bit_buffer(),
+            start,
+            out,
+            out_valid,
+            |i| Ok(from_le(chunks[i])),
+        );
     }
-
-    let mut prior = 0usize;
-    let mut p = 0usize;
-    visit_selected_rows(slice_offset, slice_len, mask, |row| {
-        p += valid.count_range(prior, row);
-        prior = row + 1;
-        if valid.value(row) {
-            out.push(from_le(chunks[p]));
-            out_valid.append(true);
-            p += 1;
-        } else {
-            out.push(T::default());
-            out_valid.append(false);
-        }
-        Ok(())
-    })
+    out_valid.append_buffer(&present);
+    scatter_plain_chunks_into(&present, payload.as_ptr(), chunks, start, from_le, out);
+    Ok(())
 }
 
 fn scatter_plain_chunks_into<T: Copy + Default + 'static, const N: usize>(

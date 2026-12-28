@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use datafusion::execution::SessionStateBuilder;
+use scandal_datafusion::PreaggregateJoinCounts;
 use scandal_datafusion::rules::fetch::RestoreFetch;
 use scandal_datafusion::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnnestRule};
 
@@ -46,11 +47,37 @@ pub fn register_rules(builder: SessionStateBuilder) -> SessionStateBuilder {
     register_rules_with_aggregates(builder, true)
 }
 
-/// Keep scalar projection and unnest available independently of reduction.
-pub fn register_rules_with_aggregates(
-    mut builder: SessionStateBuilder,
+/// Disable join counts independently of other reductions for this session.
+pub fn register_rules_with_join_counts(
+    builder: SessionStateBuilder,
     enabled: bool,
 ) -> SessionStateBuilder {
+    let builder = physical_rules(builder, true);
+    if enabled {
+        builder.with_optimizer_rule(Arc::new(join_counts()))
+    } else {
+        builder
+    }
+}
+
+/// Count right-side matches by key in a Next scan before a left join.
+pub fn join_counts() -> PreaggregateJoinCounts {
+    PreaggregateJoinCounts::for_provider::<NextTable>()
+}
+
+/// Keep scalar projection and unnest available independently of reduction.
+pub fn register_rules_with_aggregates(
+    builder: SessionStateBuilder,
+    enabled: bool,
+) -> SessionStateBuilder {
+    if enabled {
+        register_rules_with_join_counts(builder, true)
+    } else {
+        physical_rules(builder, false)
+    }
+}
+
+fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionStateBuilder {
     let mut rules = builder
         .physical_optimizers()
         .take()
