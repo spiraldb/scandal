@@ -1140,7 +1140,13 @@ fn generated_cases() {
 use std::sync::{Barrier, mpsc};
 
 #[test]
-fn idle_seat_waits_for_the_chosen_test() {
+fn idle_seat_waits_only_when_a_second_page_cannot_pay() {
+    for overlap in [false, true] {
+        stalled_first_read(overlap);
+    }
+}
+
+fn stalled_first_read(overlap: bool) {
     let session = scandal::session::new_scan_session();
     let dtype = DType::Primitive(PType::I64, NonNullable);
     let root = DType::Struct(
@@ -1173,6 +1179,11 @@ fn idle_seat_waits_for_the_chosen_test() {
         wanted: Wanted::All,
     };
     let mut l = Fixture::new(plan, query, session.clone());
+    // Both inputs cost a byte. Only a link with latency can repay
+    // taking the second before the first predicate has answered.
+    if !overlap {
+        l.config.link.latency_ns = 0;
+    }
     l.config.objects = (0..2)
         .map(|i| crate::execution::Object {
             name: vec![i],
@@ -1211,8 +1222,8 @@ fn idle_seat_waits_for_the_chosen_test() {
         let b = rx.try_recv();
         release.wait();
         assert!(result.is_pending());
-        assert!(b.is_err());
-        assert_ne!(a, rx.recv().unwrap());
+        assert_eq!(b.is_ok(), overlap);
+        assert_ne!(a, b.unwrap_or_else(|_| rx.recv().unwrap()));
     });
     drop(poll);
     assert!(
