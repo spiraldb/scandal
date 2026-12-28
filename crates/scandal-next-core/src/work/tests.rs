@@ -23,19 +23,17 @@ fn sleeping_seats_and_successors() {
                     thread.set(std::thread::current()).unwrap();
                     let mut seed = seat + 1;
                     loop {
-                        match worker.run_io(
-                            |op, r, s, push, _| {
-                                if *op == 0 && r.start == 0 {
-                                    push(1, 0..257);
-                                }
-                                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                                if seed % 3 == 0 {
-                                    std::thread::yield_now()
-                                }
-                                s.extend(r.map(|i| i + op * 8191));
-                                Ok(())
-                            },
-                        ) {
+                        match worker.run_io(|op, r, s, push, _| {
+                            if *op == 0 && r.start == 0 {
+                                push(1, 0..257);
+                            }
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            if seed % 3 == 0 {
+                                std::thread::yield_now()
+                            }
+                            s.extend(r.map(|i| i + op * 8191));
+                            Ok(())
+                        }) {
                             Poll::Pending => std::thread::park(),
                             Poll::Ready(Ok(true)) if seat == 1 => break,
                             Poll::Ready(Ok(true)) => (),
@@ -234,24 +232,20 @@ mod models {
                 seen.store(1, Relaxed);
                 target.land(Arc::from([1]), Resume::landed);
             });
-            let first = worker.run_io(
-                |_, _, _, _, after| {
-                    after.after(Some(1), 0, 0, &[((), input)], &mut vec![]);
-                    Ok(())
-                },
-            );
+            let first = worker.run_io(|_, _, _, _, after| {
+                after.after(Some(1), 0, 0, &[((), input)], &mut vec![]);
+                Ok(())
+            });
             assert!(matches!(first, Poll::Ready(Ok(true))));
             let mut run = || {
-                worker.run_io(
-                    |op, _, _, _, _| {
-                        assert_eq!(*op, 1);
-                        assert_eq!(n.load(Acquire), 1);
-                        let strip = scan.partition().stretch::<(), (), ()>(0..1, Arc::default());
-                        strip.settle((), |_, _| unreachable!());
-                        strip.deliver();
-                        Ok(())
-                    },
-                )
+                worker.run_io(|op, _, _, _, _| {
+                    assert_eq!(*op, 1);
+                    assert_eq!(n.load(Acquire), 1);
+                    let strip = scan.partition().stretch::<(), (), ()>(0..1, Arc::default());
+                    strip.settle((), |_, _| unreachable!());
+                    strip.deliver();
+                    Ok(())
+                })
             };
             let second = run();
             assert!(!matches!(
@@ -288,13 +282,10 @@ mod models {
             let scan = Arc::new(Cursor::<_, _, String>::new(vec![0, 0], |_| {}, (), 0..2, 0));
             let seen = Arc::new(AtomicUsize::new(0));
             let run = |s: Arc<Cursor<(), i32, String>>, bits: Arc<AtomicUsize>, seat| {
-                let _ = s.run(
-                    seat,
-                    |_, r, _, _| {
-                        assert_eq!(bits.fetch_or(1 << r.start, Relaxed) & (1 << r.start), 0);
-                        Ok(())
-                    },
-                );
+                let _ = s.run(seat, |_, r, _, _| {
+                    assert_eq!(bits.fetch_or(1 << r.start, Relaxed) & (1 << r.start), 0);
+                    Ok(())
+                });
             };
             let (s, b) = (scan.clone(), seen.clone());
             let t = thread::spawn(move || run(s, b, 1));
@@ -329,7 +320,10 @@ mod models {
                 assert!(w.run_io(|_, _, _, _, _| Ok(())).is_pending())
             }
             let s = scan.clone();
-            let t = thread::spawn(move || {s.publish((), 0..1); s.retire()});
+            let t = thread::spawn(move || {
+                s.publish((), 0..1);
+                s.retire()
+            });
             drop(leaver);
             t.join().unwrap();
             assert!(scan.available());
@@ -559,7 +553,10 @@ mod models {
             let t = thread::spawn(move || peer.run(1, |_, _, _, _| Ok(())).is_pending());
             scan.publish((), 0..1);
             scan.retire();
-            let _ = scan.run(0, |_, _, _, push| { push((), 0..1); Ok(()) });
+            let _ = scan.run(0, |_, _, _, push| {
+                push((), 0..1);
+                Ok(())
+            });
             if t.join().unwrap() {
                 assert!(heard.load(Acquire) > 0);
             }
@@ -617,7 +614,10 @@ mod models {
             ));
             let _parent = scan.pop().unwrap();
             let s = scan.clone();
-            let t = thread::spawn(move || {s.publish((), 0..1); s.retire()});
+            let t = thread::spawn(move || {
+                s.publish((), 0..1);
+                s.retire()
+            });
             let poll = scan.run(0, |_, _, _, _| Ok(()));
             t.join().unwrap();
             assert!(poll.is_ready() || bell.load(Acquire) == 1);
@@ -638,9 +638,8 @@ fn missing_rows_and_failed_take_are_terminal() {
         ));
         let mut workers: Vec<_> = (0..129).map(|_| scan.seat().unwrap()).collect();
         assert!(scan.seat().is_none());
-        let _ = workers[128].run_io(
-            |_, _, _, _, _| if fail { Err("bad page".into()) } else { Ok(()) },
-        );
+        let _ =
+            workers[128].run_io(|_, _, _, _, _| if fail { Err("bad page".into()) } else { Ok(()) });
         for w in &mut workers {
             match w.run_io(|_, _, _, _, _| unreachable!()) {
                 Poll::Ready(Err(Failure::Lost(r))) if !fail => assert_eq!(r, 0..43),
@@ -676,14 +675,12 @@ fn a_prefetch_cannot_swallow_the_only_maker() {
     let mut worker = scan.seat().unwrap();
     let input = Arc::new(Slot::new(0..1));
     let mut makers = vec![];
-    let result = worker.run_io(
-        |_, _, _, _, after| {
-            let args = [((), input.clone())];
-            after.after(None, 0, 0, &args, &mut makers);
-            after.after(Some(1), 0, 0, &args, &mut makers);
-            Ok(())
-        },
-    );
+    let result = worker.run_io(|_, _, _, _, after| {
+        let args = [((), input.clone())];
+        after.after(None, 0, 0, &args, &mut makers);
+        after.after(Some(1), 0, 0, &args, &mut makers);
+        Ok(())
+    });
     assert!(matches!(result, Poll::Ready(Ok(true))));
     assert_eq!(makers.len(), 1);
     makers
@@ -691,12 +688,10 @@ fn a_prefetch_cannot_swallow_the_only_maker() {
         .unwrap()
         .1
         .land(Arc::<[u8]>::from([7]), Resume::landed);
-    let resumed = worker.run_io(
-        |op, _, _, _, _| {
-            assert_eq!(*op, 1);
-            Ok(())
-        },
-    );
+    let resumed = worker.run_io(|op, _, _, _, _| {
+        assert_eq!(*op, 1);
+        Ok(())
+    });
     assert!(matches!(resumed, Poll::Ready(Ok(true))));
 }
 
@@ -722,20 +717,18 @@ fn replaying_the_first_half_cannot_credit_the_second() {
     let scan = Arc::new(Cursor::<_, _, String>::new(vec![()], |_| {}, 0, 0..1, 8));
     let mut worker = scan.seat().unwrap();
     let pages: Arc<[_]> = Arc::from([Arc::from([Slot::<()>::new(0..8)])]);
-    let turn = worker.run_io(
-        |_, _, _, _, _| {
-            let first = scan.partition().stretch(0..4, pages.clone());
-            first.settle((), |_, _| panic!("page still has four uncovered rows"));
-            first.deliver();
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| scan
-                    .partition()
-                    .stretch::<(), _, _>(0..4, pages)))
-                .is_err()
-            );
-            Ok(())
-        },
-    );
+    let turn = worker.run_io(|_, _, _, _, _| {
+        let first = scan.partition().stretch(0..4, pages.clone());
+        first.settle((), |_, _| panic!("page still has four uncovered rows"));
+        first.deliver();
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| scan
+                .partition()
+                .stretch::<(), _, _>(0..4, pages)))
+            .is_err()
+        );
+        Ok(())
+    });
     assert!(matches!(turn,Poll::Ready(Err(Failure::Lost(rows))) if rows==(0..4)));
 }
 
@@ -758,26 +751,23 @@ fn one_landing_followed_by_one_successor() {
         let input = Arc::new(Slot::new(0..1));
         assert!(
             workers[0]
-                .run_io(
-                    |_, _, _, _, after| {
-                        after.after(Some(1), 0, 0, &[((), input.clone())], &mut vec![]);
-                        Ok(())
-                    },
-                )
+                .run_io(|_, _, _, _, after| {
+                    after.after(Some(1), 0, 0, &[((), input.clone())], &mut vec![]);
+                    Ok(())
+                },)
                 .is_ready()
         );
         for worker in &mut workers {
-            assert!(
-                worker
-                    .run_io(|_, _, _, _, _| unreachable!())
-                    .is_pending()
-            );
+            assert!(worker.run_io(|_, _, _, _, _| unreachable!()).is_pending());
         }
         input.land(Arc::<[u8]>::from([0]), Resume::landed);
         assert_eq!(calls.swap(0, Relaxed), 1);
         assert!(
             workers[0]
-                .run_io(|_, _, _, push, _| { push(2, 0..1); Ok(()) })
+                .run_io(|_, _, _, push, _| {
+                    push(2, 0..1);
+                    Ok(())
+                })
                 .is_ready()
         );
         assert_eq!(calls.load(Relaxed), usize::from(seats > 1));

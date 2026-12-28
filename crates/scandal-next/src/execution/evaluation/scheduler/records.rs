@@ -71,8 +71,7 @@ impl Records {
         #[cfg(any(test, feature = "counters"))]
         {
             self.sample(
-                _l
-                    .query
+                _l.query
                     .conditions
                     .iter()
                     .any(|c| c.is_advice() && c.is_usable()) as usize,

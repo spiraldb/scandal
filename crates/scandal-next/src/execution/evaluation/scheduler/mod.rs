@@ -13,8 +13,12 @@ enum Role {
 impl Program {
     // Deletes and expansion can add tests during binding.
     fn prepare_rates(&mut self) {
-        self.rates.entry(crate::execution::Question::Summaries).or_default();
-        self.rates.entry(crate::execution::Question::Elements).or_default();
+        self.rates
+            .entry(crate::execution::Question::Summaries)
+            .or_default();
+        self.rates
+            .entry(crate::execution::Question::Elements)
+            .or_default();
         for goal in [Goal::Host, Goal::Groups]
             .into_iter()
             .chain((0..self.query.columns.len()).flat_map(|i| [Goal::Field(i), Goal::Open(i)]))

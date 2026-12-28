@@ -104,11 +104,17 @@ impl Program {
             under.try_intersect_by_rank(&c.filter(&batch, &mut self.ctx.clone())?)?
         };
         Event::values_tested.add(evaluated);
-        let (n, cut, full, ns) = (under.len(), under.len() - hits.len(), span.end - span.start, now().saturating_sub(start));
+        let (n, cut, full, ns) = (
+            under.len(),
+            under.len() - hits.len(),
+            span.end - span.start,
+            now().saturating_sub(start),
+        );
         if let Some(buy) = ticket.as_ref().filter(|b| b.version == version) {
             buy.settle(|h| h.sample(n, cut, full, evaluated, ns));
         } else {
-            seat.2.push(((Goal::Test(id), version), n, cut, full, evaluated, ns));
+            seat.2
+                .push(((Goal::Test(id), version), n, cut, full, evaluated, ns));
         }
         Ok(hits)
     }
@@ -160,7 +166,11 @@ impl File {
             }
             let id = facts.1.remove(best);
             facts.0 = d.program.test_rows(
-                (id, d.program.query.conditions.get(id).search().as_ref(), &ticket),
+                (
+                    id,
+                    d.program.query.conditions.get(id).search().as_ref(),
+                    &ticket,
+                ),
                 cols,
                 rows,
                 &facts.0,

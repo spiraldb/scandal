@@ -267,14 +267,19 @@ impl FileOps for Local {
 }
 
 async fn joined<T: 'static>(calls: &mut tokio::task::JoinSet<T>) -> VortexResult<T> {
-    calls.join_next().await.transpose().map_err(|e| vortex_err!("{e}"))?
+    calls
+        .join_next()
+        .await
+        .transpose()
+        .map_err(|e| vortex_err!("{e}"))?
         .ok_or_else(|| vortex_err!("missing I/O task"))
 }
 
 // Tie a pending network call or wake to its originating runtime. A
 // poller on a second runtime sees shutdown as a cancelled join.
 async fn on<T: Send + 'static>(
-    runtime: &Handle, task: impl Future<Output = VortexResult<T>> + Send + 'static,
+    runtime: &Handle,
+    task: impl Future<Output = VortexResult<T>> + Send + 'static,
 ) -> VortexResult<T> {
     let mut calls = tokio::task::JoinSet::new();
     calls.spawn_on(task, runtime);
@@ -284,7 +289,9 @@ async fn on<T: Send + 'static>(
 struct Progress(Notify);
 
 impl std::task::Wake for Progress {
-    fn wake(self: Arc<Self>) { self.0.notify_one() }
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one()
+    }
 }
 
 pub struct Files(
@@ -471,31 +478,58 @@ impl Files {
 
     // Whole metadata and footer suffixes both discover the revision
     // with the GET. Keep the body on the same runtime as the headers.
-    async fn discover(self: &Arc<Self>, i: usize, suffix: bool) -> VortexResult<(Span, ByteBuffer)> {
+    async fn discover(
+        self: &Arc<Self>,
+        i: usize,
+        suffix: bool,
+    ) -> VortexResult<(Span, ByteBuffer)> {
         let files = Arc::clone(self);
         on(&runtime()?, async move {
             let location = &files.0.locations[i];
-            let Location::Object(store, url) = location else { unreachable!() };
+            let Location::Object(store, url) = location else {
+                unreachable!()
+            };
             let options = GetOptions {
                 range: suffix.then_some(GetRange::Suffix(Span::TRAILER_BYTES)),
                 ..Default::default()
             };
             let started = crate::host::now();
-            let result = store.get_opts(url.prefix(), options).await.map_err(|e| vortex_err!("{url}: {e}"))?;
+            let result = store
+                .get_opts(url.prefix(), options)
+                .await
+                .map_err(|e| vortex_err!("{url}: {e}"))?;
             let size = result.meta.size;
             let object = u32::try_from(i)?;
-            let span = if suffix { Span::trailer(object, size) }
-                else { Span { object, offset: 0, len: size.try_into()? } };
+            let span = if suffix {
+                Span::trailer(object, size)
+            } else {
+                Span {
+                    object,
+                    offset: 0,
+                    len: size.try_into()?,
+                }
+            };
             if result.range != (span.offset..size) {
                 vortex_bail!("{url}: {:?} came for {span:?}", result.range)
             }
             files.0.pin(i, Version::Store(result.meta.clone()))?;
             files.0.issue(span);
-            let bytes = result.bytes().await.map_err(|e| vortex_err!("{url}: {e}"))?;
+            let bytes = result
+                .bytes()
+                .await
+                .map_err(|e| vortex_err!("{url}: {e}"))?;
             files.2.land(span.len.into(), started, crate::host::now());
             let bytes = ByteBuffer::from(bytes);
-            Ok((span, if suffix { bytes.aligned(location.format()?.alignment()) } else { bytes }))
-        }).await
+            Ok((
+                span,
+                if suffix {
+                    bytes.aligned(location.format()?.alignment())
+                } else {
+                    bytes
+                },
+            ))
+        })
+        .await
     }
 
     pub(crate) async fn whole<T: Send + Sync + 'static>(
@@ -506,7 +540,12 @@ impl Files {
         let body = match &self.0.locations[0] {
             Location::Object(..) => Some(self.discover(0, false).await?),
             Location::Path(_) => {
-                self.read(Span { object: 0, offset: 0, len: 0 }).await?;
+                self.read(Span {
+                    object: 0,
+                    offset: 0,
+                    len: 0,
+                })
+                .await?;
                 None
             }
         };
@@ -542,31 +581,49 @@ impl Files {
             };
             load.run_async(read, || progress.notified()).await
         };
-        if self.4 { self.drive(task).await } else { on(&runtime()?, task).await }
+        if self.4 {
+            self.drive(task).await
+        } else {
+            on(&runtime()?, task).await
+        }
     }
 
     // A mixed listing can name a local file on any pull. Enter the pool
     // before polling. Give the thread back on a network or credit wait,
     // even on a runtime with a single blocking thread.
     pub(crate) async fn drive<T: Send + 'static>(
-        &self, task: impl Future<Output = VortexResult<T>> + Send + 'static,
+        &self,
+        task: impl Future<Output = VortexResult<T>> + Send + 'static,
     ) -> VortexResult<T> {
-        if !self.4 { return task.await; }
+        if !self.4 {
+            return task.await;
+        }
         let mut calls = tokio::task::JoinSet::new();
         let mut task = Box::pin(task);
         let runtime = runtime()?;
         let wake = Arc::new(Progress(Notify::new()));
         loop {
             let waker = std::task::Waker::from(Arc::clone(&wake));
-            calls.spawn_blocking_on(move || {
-                let poll = task.as_mut().poll(&mut std::task::Context::from_waker(&waker));
-                (task, poll)
-            }, &runtime);
+            calls.spawn_blocking_on(
+                move || {
+                    let poll = task
+                        .as_mut()
+                        .poll(&mut std::task::Context::from_waker(&waker));
+                    (task, poll)
+                },
+                &runtime,
+            );
             let (pending, poll) = joined(&mut calls).await?;
-            if let std::task::Poll::Ready(result) = poll { return result; }
+            if let std::task::Poll::Ready(result) = poll {
+                return result;
+            }
             task = pending;
             let waiting = Arc::clone(&wake);
-            on(&runtime, async move { waiting.0.notified().await; Ok(()) }).await?;
+            on(&runtime, async move {
+                waiting.0.notified().await;
+                Ok(())
+            })
+            .await?;
         }
     }
 
@@ -582,11 +639,18 @@ impl Files {
         let location = &self.0.locations[i];
         let object = u32::try_from(i)?;
         let trailer = if matches!(location, Location::Object(..))
-            && self.1.is_empty() && self.3.is_none() && self.0.version(i).is_none()
+            && self.1.is_empty()
+            && self.3.is_none()
+            && self.0.version(i).is_none()
         {
             Some(self.discover(i, true).await?)
         } else {
-            self.read(Span { object, offset: 0, len: 0 }).await?;
+            self.read(Span {
+                object,
+                offset: 0,
+                len: 0,
+            })
+            .await?;
             None
         };
         let root = self
@@ -939,7 +1003,9 @@ fn a_bind_takes_no_credit_in_the_pool_queue() {
         let url = ListingTableUrl::parse("memory://bucket/input.parquet").unwrap();
         let store = Arc::new(object_store::memory::InMemory::new());
         store.put(url.prefix(), vec![4].into()).await.unwrap();
-        let files = Files::open(vec![Location::Path(path), Location::Object(store, url)]).await.unwrap();
+        let files = Files::open(vec![Location::Path(path), Location::Object(store, url)])
+            .await
+            .unwrap();
         let (release, wait) = std::sync::mpsc::channel();
         let (started, ready) = tokio::sync::oneshot::channel();
         let busy = tokio::task::spawn_blocking(move || {
@@ -948,9 +1014,21 @@ fn a_bind_takes_no_credit_in_the_pool_queue() {
         });
         ready.await.unwrap();
         let bank = Memory::new(2);
-        let byte = |object| Span { object, offset: 0, len: 1 };
-        let root = Cell::read((byte(0), byte(1)), |(a,b)| Ok(scandal_next::plan::Step::Ready(a[0] + b[0], 1)));
-        let load = Load::with_bank(&root, &scandal_datafusion::default_scandal_session(), &[], bank.clone(), || {});
+        let byte = |object| Span {
+            object,
+            offset: 0,
+            len: 1,
+        };
+        let root = Cell::read((byte(0), byte(1)), |(a, b)| {
+            Ok(scandal_next::plan::Step::Ready(a[0] + b[0], 1))
+        });
+        let load = Load::with_bank(
+            &root,
+            &scandal_datafusion::default_scandal_session(),
+            &[],
+            bank.clone(),
+            || {},
+        );
         let bind = files.bind_load(load, Arc::new(Notify::new()));
         tokio::pin!(bind);
         assert!(futures::poll!(&mut bind).is_pending());
@@ -966,14 +1044,20 @@ fn a_bind_takes_no_credit_in_the_pool_queue() {
 #[test]
 fn a_dropped_bind_stops_between_local_reads() {
     let runtime = tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(1).build().unwrap();
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
     runtime.block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("input.parquet");
         std::fs::write(&path, [3, 4]).unwrap();
         let files = Files::open(vec![Location::Path(path)]).await.unwrap();
         let bank = Memory::new(2);
-        let first = Span { object: 0, offset: 0, len: 1 };
+        let first = Span {
+            object: 0,
+            offset: 0,
+            len: 1,
+        };
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let pause = parking_lot::Mutex::new(Some((started, wait)));
@@ -981,11 +1065,20 @@ fn a_dropped_bind_stops_between_local_reads() {
             if let Some((started, wait)) = pause.lock().take() {
                 started.send(()).unwrap();
                 wait.recv().unwrap();
-                return Ok(scandal_next::plan::Step::More(vec![Span {offset: 1, ..first}]));
+                return Ok(scandal_next::plan::Step::More(vec![Span {
+                    offset: 1,
+                    ..first
+                }]));
             }
             Ok(scandal_next::plan::Step::Ready(parts.len(), 1))
         });
-        let load = Load::with_bank(&root, &scandal_datafusion::default_scandal_session(), &[], bank.clone(), || {});
+        let load = Load::with_bank(
+            &root,
+            &scandal_datafusion::default_scandal_session(),
+            &[],
+            bank.clone(),
+            || {},
+        );
         let mut bind = Box::pin(files.bind_load(load, Arc::new(Notify::new())));
         assert!(futures::poll!(&mut bind).is_pending());
         ready.await.unwrap();
@@ -1001,7 +1094,12 @@ fn a_dropped_bind_stops_between_local_reads() {
 #[cfg(test)]
 #[test]
 fn a_pending_bind_observes_runtime_shutdown() {
-    let runtime = || tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    };
     let a = runtime();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("input.parquet");
@@ -1018,6 +1116,11 @@ fn a_pending_bind_observes_runtime_shutdown() {
     });
     drop(a);
     runtime().block_on(async {
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), bind).await.unwrap().is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), bind)
+                .await
+                .unwrap()
+                .is_err()
+        );
     });
 }

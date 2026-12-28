@@ -260,9 +260,12 @@ impl Host {
                 );
             } else {
                 let files = Arc::clone(&self.files);
-                tasks.spawn_on(async move {
-                    let _ = files.drive(reader.remote()).await;
-                }, &runtime);
+                tasks.spawn_on(
+                    async move {
+                        let _ = files.drive(reader.remote()).await;
+                    },
+                    &runtime,
+                );
             }
         }
         Ok(())

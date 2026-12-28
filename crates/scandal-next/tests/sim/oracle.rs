@@ -474,8 +474,7 @@ fn run_case(seed: u64, host: Host) -> Report {
         }
         Box::new(Scan::open(plan, query(filter), config).unwrap())
     } else {
-        let conditions =
-            Conditions::compile(&toy.dtype(), filter.as_ref(), &advice).unwrap();
+        let conditions = Conditions::compile(&toy.dtype(), filter.as_ref(), &advice).unwrap();
         Box::new(Naive::new(
             plan,
             conditions,

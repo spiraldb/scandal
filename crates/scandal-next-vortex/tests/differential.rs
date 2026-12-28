@@ -14,12 +14,12 @@
 
 #[path = "../../scandal-next-parquet/tests/common/mod.rs"]
 mod common;
+#[path = "differential/indexed.rs"]
+mod indexed;
 #[path = "../../scandal-next-parquet/tests/common/readers.rs"]
 mod readers;
 #[path = "differential/serial.rs"]
 mod serial;
-#[path = "differential/indexed.rs"]
-mod indexed;
 #[path = "differential/views.rs"]
 mod views;
 

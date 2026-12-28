@@ -204,8 +204,13 @@ impl Price {
     // Price the predicted union in runs of pages. An in-flight index
     // still exposes its remaining wait before the payload can start.
     pub(crate) fn finer<W>(
-        &self, args: &[scope::Arg<W>], index: &[scope::Arg<W>],
-        span: Range<u64>, live: &RowSet, (width, cpu): (u64, f64), now: u64,
+        &self,
+        args: &[scope::Arg<W>],
+        index: &[scope::Arg<W>],
+        span: Range<u64>,
+        live: &RowSet,
+        (width, cpu): (u64, f64),
+        now: u64,
     ) -> bool {
         let n = span.end - span.start;
         let (covered, runs) = coverage(&span, live, width);
@@ -567,7 +572,9 @@ impl File {
         if chosen.is_none() {
             if let Some(h) = probe {
                 ticket = book[&Work(Goal::Test(state.1[head]))].reserve(h, head);
-                if ticket.is_none() { head = plan.base().0; }
+                if ticket.is_none() {
+                    head = plan.base().0;
+                }
             }
             if head == state.1.len() {
                 for &id in &state.1 {
@@ -722,10 +729,15 @@ impl File {
                 }
             }
         }
-        let Some(w) = winner else { return Some((head, ticket)) };
+        let Some(w) = winner else {
+            return Some((head, ticket));
+        };
         let Offer { map, args, .. } = offers.swap_remove(w);
         let goal = map.map_or(Goal::Entries, Goal::Map);
-        fields.unwrap().wants.push(Want::Evidence(i, goal, args, ticket.unwrap()));
+        fields
+            .unwrap()
+            .wants
+            .push(Want::Evidence(i, goal, args, ticket.unwrap()));
         None
     }
 }

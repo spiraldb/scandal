@@ -387,11 +387,14 @@ fn only_started_calls_have_credit_even_with_a_slow_first_read() {
     let bank = Memory::new(3);
     let load = Load::with_bank(&root, &new_scan_session(), &objects(3), bank.clone(), || {});
     let started = AtomicUsize::new(0);
-    let call = load.run_async(|_| async {
-        let n = started.fetch_add(1, SeqCst);
-        assert_eq!(bank.available(), 2 - n);
-        futures::future::pending().await
-    }, futures::future::pending);
+    let call = load.run_async(
+        |_| async {
+            let n = started.fetch_add(1, SeqCst);
+            assert_eq!(bank.available(), 2 - n);
+            futures::future::pending().await
+        },
+        futures::future::pending,
+    );
     assert_eq!(bank.available(), 3);
     assert!(call.now_or_never().is_none());
     assert_eq!(started.load(SeqCst), 3);
@@ -407,7 +410,8 @@ fn dropped_and_supplied_bytes_change_the_next_join() -> VortexResult<()> {
     assert_eq!(first.span(), part(0, 0, 4));
     drop(first);
     load.supply(part(0, 1, 2), vec![1, 2].into(), futures::future::pending)
-        .now_or_never().unwrap();
+        .now_or_never()
+        .unwrap();
     let a = load.next_read().unwrap();
     let b = load.next_read().unwrap();
     assert_eq!(a.span(), part(0, 0, 1));
@@ -433,11 +437,13 @@ fn a_pull_takes_the_first_connected_unpaid_bytes() {
                     .filter(|x| mask & (1 << x) != 0)
                     .map(|x| part(0, x, 1))
                     .collect();
-                let due = |i: &u64| mask & (1 << i) == 0 &&
-                    needs.iter().any(|s| (s.offset..super::end(s)).contains(i));
-                let want = (0..5).find(due).map(|x| {
-                    part(0, x, (x..5).take_while(due).count() as u32)
-                });
+                let due = |i: &u64| {
+                    mask & (1 << i) == 0
+                        && needs.iter().any(|s| (s.offset..super::end(s)).contains(i))
+                };
+                let want = (0..5)
+                    .find(due)
+                    .map(|x| part(0, x, (x..5).take_while(due).count() as u32));
                 assert_eq!(super::first(&needs, paid), want, "{needs:?} minus {mask:b}");
             }
         }
