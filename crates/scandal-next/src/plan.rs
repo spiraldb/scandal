@@ -1014,23 +1014,22 @@ impl Plan {
         if self.is_dense() {
             return Some(self.rows());
         }
-        self.schema_file().map(|(file, _)| file.rows())
+        self.directory_file(0).map(|(file, _)| file.rows())
     }
 
-    fn schema_file(&self) -> Option<(Arc<Self>, u64)> {
+    fn directory_file(&self, i: usize) -> Option<(Arc<Self>, usize)> {
         let Shape::Concat { row_ends, .. } = self.shape() else {
             return None;
         };
         if row_ends.first() != Some(&Directory::STRIDE) {
             return None;
         }
-        let first = self.get(0).ok()?;
-        let Shape::Unopened(cell) = first.shape() else {
+        let child = self.get(i).ok()?;
+        let Shape::Unopened(cell) = child.shape() else {
             return None;
         };
         let file = cell.resident()?;
-        file.is_dense()
-            .then(|| (Arc::clone(file), row_ends.len() as u64))
+        file.is_dense().then(|| (Arc::clone(file), row_ends.len()))
     }
 
     /// Reuse whole-table zones converted by a host optimizer. The lookup
@@ -1255,8 +1254,8 @@ impl Plan {
         })
     }
 
-    /// Only whole-relation zones supply bounds. The schema file of a
-    /// lazy directory can separately suggest a key count.
+    /// Only whole-relation zones supply bounds. A listing sample can
+    /// suggest a key count without exporting its bounds.
     pub fn column_facts(&self, field: FieldOrdinal, ctx: &mut ExecutionCtx) -> ColumnFacts {
         let Some(dtype) = self
             .dtype()
@@ -1280,16 +1279,21 @@ impl Plan {
                 facts.after_deletes()
             };
         }
-        if let Some((file, files)) = self.schema_file()
-            && let Some(table) = file.resident_zones(field, ctx.session())
+        if let Some((first, files)) = self.directory_file(0)
+            && files > 1
+            && let Some((last, _)) = self.directory_file(files - 1)
+            && let Some(left) = first.resident_zones(field, ctx.session())
+            && let Some(right) = last.resident_zones(field, ctx.session())
         {
-            return table.sample_facts(&dtype, files, ctx);
+            return left
+                .column_facts(&dtype, ctx)
+                .sample(right.column_facts(&dtype, ctx), files as u64);
         }
         ColumnFacts::default()
     }
 
     /// Prefer a certified live count. With unresolved deletes the file
-    /// totals are only a hint. A lazy listing has just its schema file.
+    /// totals are only a hint. Listings sample both ends.
     pub fn resident_cardinality(&self, session: &VortexSession) -> Option<Cardinality> {
         if let Some(rows) = self.resident_rows(session) {
             return Some(Cardinality::Exact(rows));
@@ -1298,10 +1302,13 @@ impl Plan {
         if bound < self.rows() {
             return Some(Cardinality::Estimate(bound));
         }
-        let Shape::Concat { row_ends, .. } = self.shape() else {
-            return None;
-        };
-        Some(Cardinality::Estimate(self.dense_prefix()?).extrapolate(row_ends.len() as u64))
+        let (first, files) = self.directory_file(0)?;
+        let (last, _) = self.directory_file(files - 1)?;
+        Some(Cardinality::listing(
+            first.rows(),
+            last.rows(),
+            files as u64,
+        ))
     }
 
     /// Exact surviving row count certified by resident metadata, without opening leaves or files.

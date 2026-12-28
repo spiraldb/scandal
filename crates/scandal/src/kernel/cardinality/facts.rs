@@ -81,24 +81,31 @@ impl ColumnFacts {
         }
     }
 
-    /// Combine the same column from disjoint inputs. Missing facts in one
-    /// input must never be filled in from a different input.
-    #[must_use]
-    pub fn concat(self, other: Self) -> Self {
-        let disjoint = self
-            .bounds
+    pub(super) fn disjoint(&self, other: &Self) -> bool {
+        self.bounds
             .zip(other.bounds)
             .is_some_and(|((a, b), (c, d))| b < c || d < a)
             || self
                 .string_bounds()
                 .zip(other.string_bounds())
-                .is_some_and(|((a, b), (c, d))| b < c || d < a);
+                .is_some_and(|((a, b), (c, d))| b < c || d < a)
+    }
+
+    /// Combine the same column from disjoint inputs. Missing facts in one
+    /// input must never be filled in from a different input.
+    #[must_use]
+    pub fn concat(self, other: Self) -> Self {
+        let disjoint = self.disjoint(&other);
         Self {
-            distinct: self
-                .distinct
-                .zip(other.distinct)
-                .filter(|_| disjoint)
-                .map(|(a, b)| a.concat(b)),
+            distinct: self.distinct.zip(other.distinct).map(|(a, b)| {
+                if disjoint {
+                    a.concat(b)
+                } else {
+                    // A recurring dictionary is observed in several zones.
+                    // Without a proof of disjointness do not count it twice.
+                    Cardinality::Estimate(a.rows().max(b.rows()))
+                }
+            }),
             nulls: self
                 .nulls
                 .zip(other.nulls)

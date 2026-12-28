@@ -235,11 +235,16 @@ impl NextTable {
                 .map_err(to_df)?;
             Directory::union(plans, columns, &mut ctx, scandal_next::plan::Names::Exact)
         } else {
-            let first = files.load(0, &session, bank).await.map_err(to_df)?;
+            let ends = Directory::sample(files.len());
+            let sample = futures::future::try_join_all(
+                ends.map(|i| files.load(i, &session, Arc::clone(&bank))),
+            )
+            .await
+            .map_err(to_df)?;
             let directory = Arc::clone(&files);
             let recipes = session.clone();
             Directory::with_columns(
-                first,
+                sample,
                 files.len(),
                 move |i| directory.footer(i, &recipes),
                 columns,

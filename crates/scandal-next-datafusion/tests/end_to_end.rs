@@ -357,9 +357,9 @@ async fn a_filter_guards_the_next() {
 }
 
 #[tokio::test]
-async fn planning_reads_only_the_schema_footer() {
+async fn planning_reads_only_the_listing_ends() {
     let dir = TempDir::new().unwrap();
-    let (paths, batches) = write(&dir, 2, 20_001);
+    let (paths, batches) = write(&dir, 3, 20_001);
     let single = NextTable::open(&paths[..1]).await.unwrap();
     let schema_io = single.files().io();
     drop(single);
@@ -377,8 +377,8 @@ async fn planning_reads_only_the_schema_footer() {
     let stats = StatisticsContext::new()
         .compute(plan.as_ref(), &StatisticsArgs::new())
         .unwrap();
-    assert_eq!(before, schema_io);
-    assert_eq!(stats.num_rows, Precision::Inexact(40_002));
+    assert_eq!(before.0, 2 * schema_io.0);
+    assert_eq!(stats.num_rows, Precision::Inexact(60_003));
     assert_eq!(stats.column_statistics[0].null_count, Precision::Absent);
     assert_eq!(stats.column_statistics[1].max_value, Precision::Absent);
     for sql in ["SELECT a FROM t WHERE a > 100", "SELECT a FROM t LIMIT 5"] {

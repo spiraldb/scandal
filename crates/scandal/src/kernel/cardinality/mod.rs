@@ -116,6 +116,7 @@ impl Cardinality {
             dtype,
             lookup: facts,
             cache: FxHashMap::default(),
+            symbols: FxHashMap::default(),
         };
         let mut group = Group::default();
         let mut output = self;
@@ -124,9 +125,24 @@ impl Cardinality {
                 estimator.collect(predicate, false, &mut group);
             }
             let mut rows = group.other.unwrap_or(self.rows());
+            // Repeated predicates on a key have already been combined.
+            // For distinct fields with explicit population evidence model
+            // independent draws. Unpriced predicates retain the tightest
+            // marginal, so missing evidence cannot multiply discounts.
+            let mut draws = self.rows();
             for (&field, set) in &group.fields {
-                rows = rows.min(set.estimate(self.rows(), estimator.facts(field)));
+                let facts = estimator.facts(field);
+                let marginal = set.estimate(self.rows(), facts);
+                if set.counted_keys(facts).is_some() && self.rows() > 0 {
+                    draws = u64::try_from(
+                        (u128::from(draws) * u128::from(marginal))
+                            .div_ceil(u128::from(self.rows())),
+                    )
+                    .unwrap_or(draws);
+                }
+                rows = rows.min(marginal);
             }
+            rows = rows.min(draws);
             output = Self::Estimate(rows.max(1));
         }
         ScanEstimate {
@@ -147,6 +163,7 @@ struct Estimator<'a, F> {
     dtype: &'a DType,
     lookup: F,
     cache: FxHashMap<FieldOrdinal, ColumnFacts>,
+    symbols: FxHashMap<String, i128>,
 }
 
 // Keep comparisons in field coordinates until we have combined overlapping
@@ -263,6 +280,13 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
         }
     }
 
+    // Intern equality literals for this estimate only. The coordinates
+    // have no lexical order and never participate in range comparisons.
+    fn symbol(&mut self, text: &str) -> i128 {
+        let id = self.symbols.len() as i128;
+        *self.symbols.entry(text.to_owned()).or_insert(id)
+    }
+
     fn atomic(&mut self, expr: &Expression, negated: bool) -> Option<Term> {
         if let Some(value) = expr.as_opt::<Literal>() {
             let keep = value.as_bool_opt()?.value() == Some(!negated);
@@ -339,7 +363,12 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
             let keys = values
                 .iter()
                 .filter(|v| !v.is_null())
-                .map(|v| ColumnFacts::coordinate(&dtype, v))
+                .map(|v| {
+                    if matches!(dtype, DType::Utf8(_)) {
+                        return Some(self.symbol(v.as_utf8_opt()?.value()?.as_str()));
+                    }
+                    ColumnFacts::coordinate(&dtype, v)
+                })
                 .collect::<Option<Vec<_>>>()?;
             return Some(Term::Field(field, Selection::membership(keys, negated)));
         }
@@ -355,6 +384,22 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
         };
         if rhs.as_opt::<Literal>().is_some_and(|v| v.is_null()) {
             return Some(Term::Rows(0));
+        }
+        if matches!(op, CompareOperator::Eq | CompareOperator::NotEq)
+            && let Some(text) = rhs.as_opt::<Literal>().and_then(|s| s.as_utf8_opt())
+            && self.facts(field).distinct.is_some()
+        {
+            let text = text.value()?;
+            if self
+                .facts(field)
+                .string_bounds()
+                .is_none_or(|(lo, hi)| lo < hi && lo <= text.as_str() && text.as_str() <= hi)
+            {
+                return Some(Term::Field(
+                    field,
+                    Selection::comparison(op, self.symbol(text.as_str())),
+                ));
+            }
         }
         if let Some(text) = rhs.as_opt::<Literal>().and_then(|s| s.as_utf8_opt())
             && let Some((lo, hi)) = self.facts(field).string_bounds()

@@ -8,6 +8,17 @@ use vortex_array::scalar::Scalar;
 use super::{Cardinality, ColumnFacts, Selection};
 use crate::plan::FieldOrdinal;
 
+impl Cardinality {
+    /// Extrapolate the mean of both ends without rounding each file.
+    #[must_use]
+    pub fn listing(first: u64, last: u64, files: u64) -> Self {
+        let total = (u128::from(first) + u128::from(last))
+            .saturating_mul(u128::from(files))
+            .div_ceil(2);
+        Self::Estimate(u64::try_from(total).unwrap_or(u64::MAX).max(1))
+    }
+}
+
 impl ColumnFacts {
     /// One count covering the entire field. Counts from overlapping
     /// zones cannot be added.
@@ -33,68 +44,37 @@ impl ColumnFacts {
     pub fn from_counted_zones(
         dtype: &DType,
         nulls: Option<u64>,
-        zones: impl IntoIterator<Item = (Option<u64>, Option<(Scalar, Scalar)>)>,
+        zones: impl IntoIterator<Item = (Option<u64>, Option<u64>, Option<(Scalar, Scalar)>)>,
     ) -> Self {
         let mut facts = zones
             .into_iter()
-            .map(|(count, pair)| Self::from_zones(dtype, None, [pair]).with_distinct(count))
+            .map(|(count, hint, pair)| {
+                let mut zone = Self::from_zones(dtype, None, [pair]).with_distinct(count);
+                if count.is_none() {
+                    zone.distinct = hint.filter(|&n| n > 0).map(Cardinality::Estimate);
+                }
+                zone
+            })
             .reduce(Self::concat)
             .unwrap_or_default();
         facts.nulls = if dtype.is_nullable() { nulls } else { Some(0) };
         facts
     }
 
-    /// A schema file samples a directory. If the sum of group diameters
-    /// exceeds the diameter of their envelope, the ranges must overlap.
-    /// Model that envelope as a recurring domain. Using diameters excludes
-    /// runs that merely share the key at a group boundary. Extrapolate a
-    /// growing range only if the groups can jointly populate it. A group
-    /// can contribute at most its non-null rows or its width, whichever
-    /// is smaller. This rejects sparse runs even when other groups have
-    /// enough duplicate rows to mask the gaps in a file-wide count.
-    /// Nothing from this sample can certify table bounds or nullability.
+    /// The ends of an ordered listing observe growth directly. Recurring
+    /// keys share an envelope. Only a population estimate may escape the
+    /// sample, even when the two files happen to be the entire listing.
     #[must_use]
-    pub fn from_sample(
-        dtype: &DType,
-        files: u64,
-        zones: impl IntoIterator<Item = (u64, Option<(Scalar, Scalar)>)>,
-    ) -> Self {
-        let mut covered = 0_u128;
-        let mut envelope = (i128::MAX, i128::MIN);
-        let mut capacity = 0_u64;
-        let mut groups = 0_usize;
-        for (rows, zone) in zones {
-            let Some((lo, hi)) = zone
-                .and_then(|(a, b)| Self::coordinate(dtype, &a).zip(Self::coordinate(dtype, &b)))
-            else {
-                return Self::default();
-            };
-            // Overlap elsewhere cannot fill a gap in an ordered run.
-            if lo > hi
-                || (groups > 0
-                    && (lo > envelope.1.saturating_add(1) || hi < envelope.0.saturating_sub(1)))
-            {
-                return Self::default();
-            }
-            envelope = (envelope.0.min(lo), envelope.1.max(hi));
-            let diameter = hi.abs_diff(lo);
-            covered = covered.saturating_add(diameter);
-            let width = Self::span((lo, hi)).unwrap_or(u64::MAX);
-            capacity = capacity.saturating_add(rows.min(width));
-            groups += 1;
-        }
-        let Some(span) = Self::span(envelope) else {
-            return Self::default();
-        };
-        let distinct = if covered > u128::from(span - 1) {
-            Some(span)
-        } else if groups > 1 && span > 1 && span <= capacity {
-            span.checked_mul(files)
-        } else {
-            None
+    pub fn sample(self, last: Self, files: u64) -> Self {
+        let separate = self.disjoint(&last);
+        let pair = self.concat(last);
+        let keys = match pair.distinct {
+            Some(n) if separate => Some(n.rows().saturating_mul(files).div_ceil(2)),
+            Some(n) => Some(n.rows()),
+            None => pair.bounds.and_then(Self::span),
         };
         Self {
-            distinct: distinct.map(Cardinality::Estimate),
+            distinct: keys.map(Cardinality::Estimate),
             ..Self::default()
         }
     }
@@ -233,31 +213,17 @@ mod tests {
     }
 
     #[test]
-    fn sample_overlap_and_capacity_distinguish_recurring_and_sparse_runs() {
-        let dtype = DType::Primitive(PType::I64, Nullability::NonNullable);
-        let group = |a: i64, b: i64| (4, Some((a.into(), b.into())));
-        let facts = ColumnFacts::from_sample(&dtype, 5, [group(1, 9), group(2, 10)]);
-        assert_eq!(facts.distinct(Estimate(40)), Some(Estimate(10)));
-        assert_eq!(facts.distinct(Estimate(9)), None);
-        assert_eq!(facts.integer_bounds(), None);
-        assert_eq!(facts.null_count(), None);
-        for next in [(4, None), group(9, 15), group(10, 20)] {
-            let runs = ColumnFacts::from_sample(&dtype, 5, [group(1, 9), next]);
-            assert_eq!(runs.distinct(Estimate(40)), None);
-        }
-        // Several passes over smaller ranges can reveal the same
-        // population without any one key common to every group.
-        let cycle = [group(1, 3), group(3, 6), group(6, 9)];
-        let repeated = ColumnFacts::from_sample(&dtype, 5, cycle.iter().cloned().cycle().take(6));
-        assert_eq!(repeated.distinct(Estimate(40)), Some(Estimate(9)));
-        let runs = ColumnFacts::from_sample(&dtype, 5, [group(1, 4), group(4, 7)]);
-        assert_eq!(runs.distinct(Estimate(40)), Some(Estimate(35)));
-        // Even with 14 rows the two groups cannot supply 12 keys.
-        let gap = ColumnFacts::from_sample(&dtype, 5, [group(1, 10), (10, group(11, 12).1)]);
-        assert_eq!(gap.distinct(Estimate(70)), None);
-        let hidden_gap =
-            ColumnFacts::from_sample(&dtype, 5, [group(1, 2), group(1, 2), group(4, 5)]);
-        assert_eq!(hidden_gap.distinct(Estimate(60)), None);
+    fn listing_ends_supply_counts_but_cannot_authorize_pruning() {
+        assert_eq!(super::Cardinality::listing(5, 2, 5), Estimate(18));
+        let recurring = bounds(1, 9).sample(bounds(2, 10), 5);
+        assert_eq!(recurring.distinct(Estimate(40)), Some(Estimate(10)));
+        assert_eq!(recurring.distinct(Estimate(9)), None);
+        assert_eq!(recurring.integer_bounds(), None);
+        assert_eq!(recurring.null_count(), None);
+        let growing = bounds(1, 4).sample(bounds(17, 20), 5);
+        assert_eq!(growing.distinct(Estimate(40)), Some(Estimate(20)));
+        let missing = bounds(1, 4).sample(ColumnFacts::default(), 5);
+        assert_eq!(missing.distinct(Estimate(40)), None);
         let sparse = bounds(1, 1000).with_distinct(Some(7));
         assert_eq!(sparse.distinct(Exact(20)), Some(Exact(7)));
         let scan = Exact(20).estimate(&schema(), [&eq(col("x"), lit(1_i64))], |_| sparse.clone());
@@ -270,7 +236,7 @@ mod tests {
     #[test]
     fn only_live_disjoint_measurements_add_exactly() {
         let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
-        let pair = |a: i64, b: i64| (Some(2), Some((a.into(), b.into())));
+        let pair = |a: i64, b: i64| (Some(2), None, Some((a.into(), b.into())));
         let distinct =
             ColumnFacts::from_counted_zones(&dtype, Some(1), [pair(1, 100), pair(101, 200)]);
         assert_eq!(distinct.distinct(Exact(200)), Some(Exact(4)));

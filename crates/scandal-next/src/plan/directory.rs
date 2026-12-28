@@ -45,6 +45,11 @@ impl Names {
 }
 
 impl Directory {
+    /// A lazy listing binds both endpoints in the same planning round.
+    pub fn sample(files: usize) -> impl ExactSizeIterator<Item = usize> {
+        [0, files.saturating_sub(1)].into_iter().take(files)
+    }
+
     /// Physical records and (when certified) live rows in file order.
     /// Directory addresses remain stable even for files with no survivors.
     pub fn records(counts: impl Iterator<Item = (u64, Option<u64>)>) -> VortexResult<Evidence> {
@@ -111,7 +116,9 @@ impl Directory {
             None
         };
         let mut plan = Self::bind(
-            Arc::clone(&files[0]),
+            Self::sample(files.len())
+                .map(|i| Arc::clone(&files[i]))
+                .collect(),
             files.len(),
             move |i| Some(Cell::ready(Arc::clone(&files[i]))),
             dtype,
@@ -130,13 +137,18 @@ impl Directory {
 
     /// Each column has one value per file in listing order.
     pub fn with_columns(
-        first: Arc<Plan>,
+        sample: Vec<Arc<Plan>>,
         files: usize,
         footer: impl Fn(usize) -> Option<Cell<Arc<Plan>>> + Send + Sync + 'static,
         columns: Vec<(String, Vec<Scalar>)>,
         ctx: &mut ExecutionCtx,
         rule: Names,
     ) -> VortexResult<Arc<Plan>> {
+        vortex_ensure!(
+            sample.len() == Self::sample(files).len() && files > 0,
+            "expected the listing endpoints"
+        );
+        let first = Arc::clone(&sample[0]);
         if files == 1 && columns.is_empty() {
             return Ok(first);
         }
@@ -150,11 +162,11 @@ impl Directory {
                 Nullability::NonNullable,
             );
         }
-        Self::bind(first, files, footer, dtype, columns, ctx, rule)
+        Self::bind(sample, files, footer, dtype, columns, ctx, rule)
     }
 
     fn bind(
-        first: Arc<Plan>,
+        sample: Vec<Arc<Plan>>,
         files: usize,
         footer: impl Fn(usize) -> Option<Cell<Arc<Plan>>> + Send + Sync + 'static,
         physical: DType,
@@ -239,9 +251,16 @@ impl Directory {
             }
             project(file, &dtype, &Arc::new(map))
         };
-        let first = bind(0, &first)?;
+        let first = bind(0, &sample[0])?;
+        let last = sample
+            .get(1)
+            .map(|file| bind(files - 1, file).map(Cell::ready))
+            .transpose()?;
         let bind = Arc::new(bind);
         let root = Self::discover(first, files, move |i| {
+            if i == files - 1 {
+                return last.clone();
+            }
             let cell = footer(i)?;
             let bind = Arc::clone(&bind);
             Some(Cell::read(cell, move |file| {

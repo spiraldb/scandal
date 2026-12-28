@@ -158,6 +158,7 @@ fn widen_zones(
                 max_exact,
                 sum: if same_domain { claim.sum } else { None },
                 distinct_count: claim.distinct_count,
+                estimated_distinct: None,
             });
         }
         ZoneTable::from_zones(target.clone(), row_ends, &zones, &mut ctx)
