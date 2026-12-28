@@ -216,6 +216,9 @@ fn project(
         _ => vortex_bail!("expected a file or row group"),
     };
     plan.dense = file.dense;
+    // Remapping fields changes neither the object namespace nor the held inputs.
+    plan.objects = Arc::clone(&file.objects);
+    plan.held.clone_from(&file.held);
     // Reuse ordinal evidence only while the physical schema is an unchanged prefix.
     if file
         .dtype()
