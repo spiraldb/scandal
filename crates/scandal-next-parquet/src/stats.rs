@@ -20,6 +20,7 @@ use scandal_next::plan::{Cell, Step};
 use scandal_parquet::ParquetStatsExtractor;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::DType;
 use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 
@@ -30,11 +31,11 @@ use crate::pages::PageIndex;
 type Arrow<T> = Result<T, parquet::errors::ParquetError>;
 
 /// How to read the statistics of one leaf column.
-struct Column<'a> {
+pub(crate) struct Column<'a> {
     footer: &'a Footer,
     converter: StatisticsConverter<'a>,
     field: &'a Field,
-    ordinal: FieldOrdinal,
+    dtype: DType,
     leaf: usize,
 }
 
@@ -52,19 +53,33 @@ impl<'a> Column<'a> {
         if leaves.len() != 1 || field.data_type().is_nested() {
             return Ok(None);
         }
+        let dtype = footer
+            .schema
+            .vortex_dtype()
+            .as_struct_fields()
+            .field_by_index(ordinal.0)
+            .ok_or_else(|| vortex_err!("no such field"))?;
+        Self::at(footer, field, dtype, leaves.start).map(Some)
+    }
+
+    pub(crate) fn at(
+        footer: &'a Footer,
+        field: &'a Field,
+        dtype: DType,
+        leaf: usize,
+    ) -> VortexResult<Self> {
         let file = footer.metadata.file_metadata();
-        let converter =
-            StatisticsConverter::from_column_index(leaves.start, field, file.schema_descr())
-                .map_err(|e| vortex_err!("{e}"))?
-                .with_missing_null_counts_as_zero(false)
-                .with_column_orders(file.column_orders().map(Vec::as_slice));
-        Ok(Some(Self {
+        let converter = StatisticsConverter::from_column_index(leaf, field, file.schema_descr())
+            .map_err(|e| vortex_err!("{e}"))?
+            .with_missing_null_counts_as_zero(false)
+            .with_column_orders(file.column_orders().map(Vec::as_slice));
+        Ok(Self {
             footer,
             converter,
             field,
-            ordinal,
-            leaf: leaves.start,
-        }))
+            dtype,
+            leaf,
+        })
     }
 
     fn has_sound_bounds(&self) -> bool {
@@ -82,10 +97,7 @@ impl<'a> Column<'a> {
         unusable: impl Fn(usize) -> bool,
         mut columns: ZoneColumns,
     ) -> VortexResult<ZoneTable> {
-        let dtype = self.footer.schema.vortex_dtype().as_struct_fields();
-        let dtype = dtype
-            .field_by_index(self.ordinal.0)
-            .ok_or_else(|| vortex_err!("no such field"))?;
+        let dtype = self.dtype.clone();
         if let Some(Bounds { min, max }) = bounds {
             // NaN is no bound, and a zone that says NaN on one side is wrong about the other too.
             let (lo, hi) = (nans(&min)?, nans(&max)?);
@@ -157,6 +169,15 @@ pub(crate) fn groups(
     let Some(column) = Column::try_new(footer, field)? else {
         return Ok(None);
     };
+    group_table(footer, column, row_ends, ordinals).map(Some)
+}
+
+pub(crate) fn group_table(
+    footer: &Footer,
+    column: Column<'_>,
+    row_ends: Arc<[u64]>,
+    ordinals: &[usize],
+) -> VortexResult<ZoneTable> {
     let groups: Vec<_> = ordinals
         .iter()
         .map(|&i| footer.metadata.row_group(i))
@@ -203,9 +224,7 @@ pub(crate) fn groups(
         )),
         ..ZoneColumns::default()
     };
-    column
-        .table(row_ends, bounds, deprecated, columns)
-        .map(Some)
+    column.table(row_ends, bounds, deprecated, columns)
 }
 
 /// One zone per page. None if the chunk has no column index.

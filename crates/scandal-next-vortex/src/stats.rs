@@ -14,7 +14,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldPath;
 use vortex_array::stats::Stat;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
-use vortex_error::{VortexResult, vortex_err};
+use vortex_error::VortexResult;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::zoned::Zoned;
 
@@ -23,17 +23,28 @@ use crate::file::File;
 use crate::flat;
 
 /// The whole file as one zone. None if the footer has nothing for the field.
-pub(crate) fn file(file: &File, field: FieldOrdinal) -> VortexResult<Option<ZoneTable>> {
+pub(crate) fn file(file: &File, path: &[FieldOrdinal]) -> VortexResult<Option<ZoneTable>> {
     let (Some(stats), root) = (file.footer.statistics(), file.footer.dtype()) else {
         return Ok(None);
     };
-    let fields = root.as_struct_fields();
-    let name = fields
-        .names()
-        .get(field.0)
-        .ok_or_else(|| vortex_err!("no such field"))?;
+    let mut ty = root.clone();
+    let mut parts = Vec::new();
+    for field in path {
+        let Some(fields) = ty.as_struct_fields_opt() else {
+            return Ok(None);
+        };
+        let Some(child) = fields.field_by_index(field.0) else {
+            return Ok(None);
+        };
+        parts.push(vortex_array::dtype::Field::Name(
+            fields.names()[field.0].clone(),
+        ));
+        ty = child;
+    }
+    // Physical child statistics can include values masked by an ancestor.
+    // path_stats rejects such paths, even for a required leaf.
     let Some((stats, dtype)) =
-        VortexFileZoneSource::path_stats(stats, root, &FieldPath::from_name(name.clone()))
+        VortexFileZoneSource::path_stats(stats, root, &FieldPath::from(parts))
     else {
         return Ok(None);
     };

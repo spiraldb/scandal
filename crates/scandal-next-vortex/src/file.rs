@@ -111,7 +111,9 @@ impl File {
 
         let zones = vec![OnceLock::new(); root.dtype().as_struct_fields().names().len()];
         let evidence = Evidence::Zones(Arc::new(move |path| {
-            let &[field] = path else { return None };
+            let &[field] = path else {
+                return stats::file(&file, path).ok()?.map(Cell::ready);
+            };
             Some(
                 zones
                     .get(field.0)?
@@ -122,7 +124,7 @@ impl File {
                             .get_or_init(|| vec![OnceLock::new(); zones.len()].into());
                         let file = Arc::clone(&file);
                         Cell::derived(Arc::clone(slots), field.0, move || {
-                            stats::file(&file, field)?
+                            stats::file(&file, &[field])?
                                 .ok_or_else(|| vortex_err!("missing column statistics"))
                         })
                     })

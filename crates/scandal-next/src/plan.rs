@@ -1210,11 +1210,15 @@ impl Plan {
         field: FieldOrdinal,
         session: &VortexSession,
     ) -> Option<Arc<ZoneTable>> {
+        self.resident_path(&[field], session)
+    }
+
+    pub(crate) fn resident_path(&self, path: &FieldPath, session: &VortexSession) -> Option<Arc<ZoneTable>> {
         self.evidence().iter().find_map(|offer| {
             let Evidence::Zones(get) = offer else {
                 return None;
             };
-            let cell = get(&[field])?;
+            let cell = get(path)?;
             let table = crate::seam::Load::new(&cell, session, &[])
                 .run(
                     |_| Err(vortex_err!("nonresident statistics")),
