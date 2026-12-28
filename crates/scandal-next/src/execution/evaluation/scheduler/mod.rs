@@ -460,7 +460,7 @@ impl Scheduler {
         }
         // A refund can lift a read refusal while the head still owes memory.
         // Only grow its dependency chain until there is room for other work.
-        if self.io.memory.available() == 0 {
+        if !self.io.memory.available_or_wait(&self.io.wake) {
             return false;
         }
         // Without catalog evidence a heap still needs the descriptions
@@ -786,7 +786,12 @@ impl Scheduler {
                 Ok(Progress::Idle)
             }
             Poll::Ready(Err(_)) => Ok(Progress::Done),
-            Poll::Ready(Ok(true)) => Ok(Progress::Continue),
+            Poll::Ready(Ok(true)) => {
+                // A turn may retire a strip, promote a dependency, advance
+                // planning, change the window or withdraw queued reads.
+                self.settled();
+                Ok(Progress::Continue)
+            }
             Poll::Ready(Ok(false)) => self.finish(),
         }
     }

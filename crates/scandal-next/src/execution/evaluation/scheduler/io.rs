@@ -177,7 +177,9 @@ impl Driver for Scheduler {
                 .is_some_and(|s| s.prune(end, false, cancelled))
     }
     fn settled(&self) {
-        if !self.front.is_empty() && self.need() > self.io.count.load(Acquire) {
+        // CPU turns, reader pulls, landings and bank refunds all
+        // change admission. Never sample the window to suppress a wake.
+        if !self.front.is_empty() {
             self.scan.nudge()
         }
     }

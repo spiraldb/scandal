@@ -30,8 +30,8 @@ impl Scheduler {
         }
         if reads {
             self.changed();
-            self.scan.nudge();
         }
+        self.settled();
     }
 
     // Serialize promotion with the decision to sleep. A release in

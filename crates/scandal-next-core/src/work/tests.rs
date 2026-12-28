@@ -164,6 +164,24 @@ mod models {
     }
 
     #[test]
+    fn loom_a_refund_reopens_admission() {
+        check(|| {
+            let bank = Memory::new(1);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let called = calls.clone();
+            let owner: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                called.fetch_add(1, Relaxed);
+            });
+            let charge = bank.take(1, false, &owner).unwrap();
+            let t = thread::spawn(move || drop(charge));
+            let got = bank.available_or_wait(&owner);
+            t.join().unwrap();
+            assert_eq!(usize::from(got) + calls.load(Relaxed), 1);
+            assert_eq!(bank.peak(), 1);
+        })
+    }
+
+    #[test]
     fn loom_a_second_taker_cannot_hide_a_parking_waiter() {
         check(|| {
             let bank = Memory::new(3);

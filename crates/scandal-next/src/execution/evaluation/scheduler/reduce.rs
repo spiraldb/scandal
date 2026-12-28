@@ -304,10 +304,6 @@ impl File {
         {
             self.signal(d, push, i + 1, Goal::Groups)
         }
-        // Even an empty reduction can let the next stretch enter the window.
-        if !d.front.is_empty() {
-            d.scan.nudge()
-        }
         self.remaining.fetch_sub(1, AcqRel) == 1
     }
 }
