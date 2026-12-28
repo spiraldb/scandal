@@ -170,24 +170,26 @@ impl File {
     }
 
     fn group(self: &Arc<Self>, group: usize) -> VortexResult<(Children, Vec<Evidence>)> {
-        let rows = self.row_ends[group]
-            - group
-                .checked_sub(1)
-                .map_or(0, |before| self.row_ends[before]);
         let file = Arc::clone(self);
         let fields = Children::new(move |field| file.column(group, FieldOrdinal(field), None));
         // A parent concat can prune, but only here is delete visibility known.
         let file = Arc::clone(self);
         let zones = Evidence::Zones(Arc::new(move |path| {
-            let field = file.scalar(root_field(path)?)?;
-            let ordinal = file.groups[group];
-            Some(Cell::zones(
-                Cell::ready(Arc::clone(&file.footer)),
-                move |footer| {
-                    stats::groups(footer, field, [rows].into(), &[ordinal])?
-                        .ok_or_else(|| vortex_err!("missing column statistics"))
-                },
-            ))
+            let table = file.zones(root_field(path)?)?;
+            if file.groups.len() == 1 {
+                return Some(table);
+            }
+            let rows = file.metadata().row_group(file.groups[group]).num_rows() as u64;
+            let session = file.footer.session.clone();
+            Some(Cell::zones(table, move |zones| {
+                let mut ctx = session.create_execution_ctx();
+                ZoneTable::from_zones(
+                    zones.dtype().clone(),
+                    [rows].into(),
+                    &[zones.claim(group, &mut ctx)?],
+                    &mut ctx,
+                )
+            }))
         }));
         let mut evidence = vec![zones];
         let metadata = self.metadata().row_group(self.groups[group]);
@@ -312,7 +314,7 @@ fn column_chunk(
     target: Option<&DType>,
 ) -> VortexResult<Plan<false>> {
     let chunk = Arc::new(Chunk::try_new(footer, group, leaf, dtype, target)?);
-    let index = pages::index(&chunk)?;
+    let index = footer.offsets(group, leaf)?;
     let refine = index
         .as_ref()
         .filter(|_| chunk.has_page_decoder())

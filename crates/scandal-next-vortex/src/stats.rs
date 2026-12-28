@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use scandal::plan::FieldOrdinal;
 use scandal_next::condition::{InclusiveUpper, Zone, ZoneColumns, ZoneTable};
 use scandal_next::plan::Cell;
 use scandal_vortex::{VortexFileZoneSource, VortexZoneTable};
@@ -11,7 +10,6 @@ use vortex_array::aggregate_fn::{AggregateArgs, AggregateFnRef, AggregateFnVTabl
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::FieldPath;
 use vortex_array::stats::Stat;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
@@ -22,24 +20,16 @@ use crate::column::child;
 use crate::file::File;
 use crate::flat;
 
-/// The whole file as one zone. None if the footer has nothing for the field.
-pub(crate) fn file(file: &File, field: FieldOrdinal) -> VortexResult<Option<ZoneTable>> {
-    let (Some(stats), root) = (file.footer.statistics(), file.footer.dtype()) else {
-        return Ok(None);
-    };
-    let fields = root.as_struct_fields();
-    let name = fields
-        .names()
-        .get(field.0)
-        .ok_or_else(|| vortex_err!("no such field"))?;
-    let Some((stats, dtype)) =
-        VortexFileZoneSource::path_stats(stats, root, &FieldPath::from_name(name.clone()))
-    else {
-        return Ok(None);
-    };
+/// The whole file as one zone.
+pub(crate) fn file(file: &File, index: usize) -> VortexResult<ZoneTable> {
+    let (stats, dtype) = file
+        .footer
+        .statistics()
+        .ok_or_else(|| vortex_err!("no statistics"))?
+        .get(index);
     let exact = |stat: Stat| stats.get(&stat.aggregate_fn()?).as_exact();
     let Some(bounds) = VortexFileZoneSource::physical_column_stats(stats, dtype) else {
-        return Ok(None);
+        vortex_error::vortex_bail!("missing column statistics");
     };
     let zone = Zone {
         min: bounds.min,
@@ -64,13 +54,12 @@ pub(crate) fn file(file: &File, field: FieldOrdinal) -> VortexResult<Option<Zone
         }),
         ..Zone::default()
     };
-    let table = ZoneTable::from_zones(
+    ZoneTable::from_zones(
         dtype.clone(),
         [file.footer.row_count()].into(),
         &[zone],
         &mut file.ctx(),
-    )?;
-    Ok(Some(table))
+    )
 }
 
 /// The first zone map of a zoned layout, which is the only one that files have. None if this

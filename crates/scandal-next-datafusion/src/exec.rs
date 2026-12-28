@@ -16,7 +16,6 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
     EquivalenceProperties, Partitioning, PhysicalExpr, split_conjunction,
 };
-use datafusion::physical_plan::coop::cooperative;
 use datafusion::physical_plan::execution_plan::{
     Boundedness, EmissionType, ReplaceChildrenOptions, SchedulingType, apply_expression_roots,
 };
@@ -726,10 +725,10 @@ impl ExecutionPlan for NextExec {
                 metrics.record_output(1);
                 Ok(row)
             });
-            return Ok(Box::pin(cooperative(RecordBatchStreamAdapter::new(
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
                 Arc::clone(&self.schema),
                 Box::pin(stream),
-            ))));
+            )));
         }
         let state = (
             bytes,
@@ -793,10 +792,10 @@ impl ExecutionPlan for NextExec {
                 )))
             },
         );
-        Ok(Box::pin(cooperative(RecordBatchStreamAdapter::new(
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
             Box::pin(stream),
-        ))))
+        )))
     }
 }
 

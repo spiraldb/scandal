@@ -40,6 +40,10 @@ impl std::ops::Deref for Footer {
 }
 
 impl Footer {
+    pub fn ordinal(&self, group: usize, leaf: usize) -> usize {
+        group * self.metadata.file_metadata().schema_descr().num_columns() + leaf
+    }
+
     pub fn need(&self, range: &Range<u64>) -> VortexResult<Span> {
         let len = u32::try_from(range.end - range.start)
             .map_err(|_| vortex_err!("Parquet byte range {range:?} is over 4 GiB"))?;

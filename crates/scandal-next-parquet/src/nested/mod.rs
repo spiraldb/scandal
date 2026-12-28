@@ -219,6 +219,16 @@ impl Nested<'_> {
                 let weight = batch.get_array_memory_size();
                 Ok(Step::Ready(batch, weight))
             });
+            // One physical leaf determines its ancestor path. A list of
+            // structs can instead have a different projection at each bind.
+            let cell = match leaves {
+                &[leaf] => cell.keyed::<RecordBatch>(
+                    self.footer.object,
+                    self.footer.len,
+                    self.footer.ordinal(self.group, leaf),
+                ),
+                _ => cell,
+            };
             let plan = Plan::array(self.rows, dtype, cell.clone(), move |batch| {
                 pack.import(&batch)
             });

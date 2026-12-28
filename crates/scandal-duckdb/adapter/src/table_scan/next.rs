@@ -61,7 +61,7 @@ fn memory(context: cpp::duckdb_client_context) -> (usize, Arc<Memory>) {
     (bytes, Memory::shared(manager, bytes))
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
@@ -91,7 +91,7 @@ impl Bound {
         });
         let mut reader = Reader::default();
         let file = File {
-            files: Arc::clone(&files), start: Instant::now(),
+            files: Arc::clone(&files),
             context: ClientContextPtr(context),
             allocator: DuckDbAllocator::for_read(session.allocator()),
         };
@@ -297,15 +297,10 @@ impl Files {
 pub(crate) struct File {
     files: Arc<Files>,
     allocator: BufferAllocatorRef,
-    start: Instant,
     context: ClientContextPtr,
 }
 
 impl File {
-    pub(super) fn now(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX)
-    }
-
     pub(super) fn interrupted(&self) -> bool {
         // SAFETY: only called within bind, execution or a DuckDB-owned task.
         unsafe { cpp::duckdb_vx_interrupted(self.context.0) }
@@ -376,7 +371,6 @@ pub(super) enum Output {
 pub(super) struct Host {
     pub output: Output,
     pub reading: Readers,
-    local: bool,
     validated: OnceLock<VortexResult<()>>,
 }
 
@@ -406,7 +400,6 @@ impl Host {
         let file = File {
             allocator: DuckDbAllocator::for_read(files.session.allocator()),
             files,
-            start: Instant::now(),
             context: ClientContextPtr(context),
         };
         // Workers read local files themselves, so there are no more reads than workers. Those that
@@ -415,16 +408,10 @@ impl Host {
         let mut pool = None;
         if remote {
             config.link = LinkEstimate::OBJECT_STORE;
-        }
-        // Reproduce the local trial without changing the device estimate or the production path.
-        let trial = cfg!(feature = "_test-harness")
-            && !remote
-            && std::env::var_os("SCANDAL_TEST_LOCAL_ASYNC").is_some();
-        if remote || trial {
             // SAFETY: DuckDB destroys the global state that holds this host before it releases the context.
             if let Some((tasks, threads)) = unsafe { AsyncPool::new(context) } {
                 pool = Some(tasks);
-                config.reads = threads + if trial { config.workers } else { 0 };
+                config.reads = threads;
             }
         }
         let bells = Arc::new(Bells::new(config.workers.max(1)));
@@ -443,7 +430,6 @@ impl Host {
             config.reader = Arc::new(move || more.ring_one());
         }
         Ok(Self {
-            local: !remote,
             reading: Readers::new(Reading::new(open(config)?, file, bells, pool)),
             output,
             validated: OnceLock::new(),
@@ -488,24 +474,26 @@ impl Host {
                         scan.cancel(vortex_err!("DuckDB query interrupted"));
                     }
                     let epoch = bell.epoch();
-                    let progress = local.worker.step(|| file.now());
+                    let progress = local.worker.step(now);
                     self.reading.keep_reading();
                     match progress {
                         Err(error) => return Polled::Ready(Some(Err(error))),
                         Ok(Progress::Done) => break 'drive None,
                         Ok(Progress::Output(batch)) => {
-                            local.worker.handoff(Some(file.now()));
+                            // The seat woken for a read can leave with output instead.
+                            if !self.reading.has_tasks() {
+                                bells.pass(scan.more_reads());
+                            }
+                            local.worker.handoff(Some(now()));
                             break 'drive Some(batch);
                         }
                         Ok(Progress::Idle) => {
-                            let leaves = !self.local && self.reading.has_tasks()
-                                && matches!(waiting, Waiting::Park(_));
-                            if leaves || !self.reading.read_one(&mut reader) {
+                            if self.reading.has_tasks() || !self.reading.read_one(&mut reader) {
                                 break epoch;
                             }
                         }
                         Ok(Progress::Continue) => {
-                            if self.local || !self.reading.has_tasks() {
+                            if !self.reading.has_tasks() && scan.more_reads() > 0 {
                                 self.reading.read_one(&mut reader);
                             }
                         }

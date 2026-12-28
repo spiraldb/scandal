@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
+use arc_swap::ArcSwapOption;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::MemoryLimit;
@@ -13,7 +14,6 @@ use scandal_next::scan::{Batch, Config, Progress, QueuedReader, Read, ReaderQueu
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
-use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -51,50 +51,43 @@ struct Readers {
     checked: Arc<Checked>,
 }
 
-// A descriptor can be lent only while a caller can use it. Neither the
-// shared validation future nor a late completion owns an idle descriptor.
+// An idle consumer never owns a file. Only readers publish, and readers
+// racing the last departure or cancellation retract their own late offer.
 #[derive(Default)]
-pub(crate) struct Checked(Mutex<Loans>);
-
-#[derive(Default)]
-struct Loans {
-    active: usize,
-    file: LocalReader,
-    closed: bool,
+pub(crate) struct Checked {
+    file: ArcSwapOption<LocalReader>,
+    active: AtomicUsize,
+    closed: AtomicBool,
 }
 
-struct Active<'a>(&'a Mutex<Loans>);
+struct Active<'a>(&'a Checked);
 
 impl Checked {
     fn enter(&self) -> Active<'_> {
-        self.0.lock().active += 1;
-        Active(&self.0)
-    }
-
-    fn borrow(&self) -> Option<LocalReader> {
-        self.0.lock().file.lend()
+        self.active.fetch_add(1, SeqCst);
+        Active(self)
     }
 
     pub(crate) fn offer(&self, file: LocalReader) {
-        let mut loans = self.0.lock();
-        if loans.active != 0 && !loans.closed {
-            loans.file = file;
+        if self.active.load(SeqCst) == 0 || self.closed.load(SeqCst) {
+            return;
+        }
+        self.file.store(Some(Arc::new(file)));
+        if self.closed.load(SeqCst) || self.active.load(SeqCst) == 0 {
+            self.file.store(None);
         }
     }
 
     fn close(&self) {
-        let mut loans = self.0.lock();
-        loans.closed = true;
-        loans.file = LocalReader::default();
+        self.closed.store(true, SeqCst);
+        self.file.store(None);
     }
 }
 
 impl Drop for Active<'_> {
     fn drop(&mut self) {
-        let mut loans = self.0.lock();
-        loans.active -= 1;
-        if loans.active == 0 {
-            loans.file = LocalReader::default();
+        if self.0.active.fetch_sub(1, SeqCst) == 1 && self.0.file.load().is_some() {
+            self.0.file.store(None);
         }
     }
 }
@@ -179,44 +172,28 @@ impl Host {
         }
     }
 
-    // One inline attempt costs one step of the same cooperative budget.
-    fn try_local(self: &Arc<Self>) -> VortexResult<bool> {
-        if !self.local || self.scan.more_reads() == 0 {
-            return Ok(false);
+    /// One batch after each step and completion, including the last step before waiting.
+    fn keep_reading(self: &Arc<Self>, budget: Option<&mut usize>) -> VortexResult<()> {
+        if self.scan.more_reads() == 0 {
+            return Ok(());
         }
-        let Some(mut file) = self.readers.checked.borrow() else {
-            return Ok(false);
-        };
-        let Some(read) = self.scan.next_read(now()) else {
-            return Ok(false);
-        };
-        let sent = now();
-        let result = self
-            .files
-            .0
-            .span(&read)
-            .and_then(|span| self.files.try_local(span, &mut file, false));
-        match result {
-            Ok(None) => {
-                let runtime = Handle::try_current()
-                    .map_err(|_| vortex_err!("a scan needs a Tokio runtime"))?;
-                let reader = Reader::new(self, read);
-                let mut tasks = self.readers.tasks.lock();
-                while tasks.try_join_next().is_some() {}
-                if self.failure.get().is_none() {
-                    tasks.spawn_blocking_on(move || reader.run_local(file), &runtime);
+        // Pull on the same checked file while this turn lasts. A short
+        // read moves with its buffer to the blocking pool.
+        let mut resume = None;
+        if let Some(left) = budget
+            && *left != 0 && self.local
+            && let Some(mut file) = self.readers.checked.file.load().as_ref().and_then(|r| r.lend())
+        {
+            while *left > 0 && let Some(read) = self.scan.next_read(now()) {
+                *left -= 1;
+                if let Some(read) = self.local(read, &mut file, false) {
+                    resume = Some((read, file));
+                    break;
                 }
             }
-            Ok(Some(bytes)) => read.complete_timed(sent, now, Ok(bytes)),
-            Err(error) => read.complete_timed(sent, now, Err(error)),
         }
-        Ok(true)
-    }
-
-    /// One batch after each step and completion, including the last step before waiting.
-    fn keep_reading(self: &Arc<Self>) -> VortexResult<()> {
         let batch = self.readers.queue.fill(&self.scan);
-        if batch.len() == 0 {
+        if batch.len() == 0 && resume.is_none() {
             return Ok(());
         }
         let runtime =
@@ -232,53 +209,71 @@ impl Host {
             return Ok(());
         }
         while tasks.try_join_next().is_some() {}
-        for queued in batch {
-            let reader = Reader::new(self, queued);
+        let guard = || OnCancel { host: Arc::clone(self), done: false };
+        if let Some((read, file)) = resume {
+            let reader = Reader { work: read, guard: guard() };
+            tasks.spawn_blocking_on(move || reader.run(file), &runtime);
+        }
+        for work in batch {
+            let reader = Reader { work, guard: guard() };
             if self.local {
-                tasks.spawn_blocking_on(
-                    move || {
-                        if let Some(reader) = reader.start() {
-                            reader.run_local(LocalReader::default());
-                        }
-                    },
-                    &runtime,
-                );
+                tasks.spawn_blocking_on(move || {
+                    if let Some(reader) = reader.start() {
+                        reader.run(LocalReader::default());
+                    }
+                }, &runtime);
             } else {
-                tasks.spawn_on(
-                    async move {
-                        if let Some(reader) = reader.start() {
-                            let sent = now();
-                            let bytes = match reader.files().0.span(&reader.work) {
-                                Ok(span) => reader.files().read(span).await,
-                                Err(e) => Err(e),
-                            };
-                            reader.complete(sent, bytes);
-                        }
-                    },
-                    &runtime,
-                );
+                tasks.spawn_on(reader.remote(), &runtime);
             }
         }
         Ok(())
     }
+
+    fn local(self: &Arc<Self>, read: Read, file: &mut LocalReader, wait: bool) -> Option<Read> {
+        let sent = now();
+        let result = self.files.0.span(&read)
+            .and_then(|span| self.files.try_local(span, file, wait));
+        let bytes = match result {
+            Ok(None) => return Some(read),
+            Ok(Some(bytes)) => Ok(bytes),
+            Err(error) => Err(error),
+        };
+        if wait && let Some(file) = file.lend() {
+            self.readers.checked.offer(file);
+        }
+        read.complete_timed(sent, now, bytes);
+        None
+    }
+
+    // The current reader has first refusal. Recruit only for the remainder.
+    fn another(self: &Arc<Self>) -> Option<Read> {
+        if self.partitions.load(SeqCst) == 0 || self.failure.get().is_some() {
+            return None;
+        }
+        let next = self.scan.next_read(now());
+        if let Err(error) = self.keep_reading(None) {
+            self.abort(crate::to_df(error));
+            return None;
+        }
+        next
+    }
 }
 
-/// Drop order matters on cancellation. Return the queued call or the read (including a
-/// local read) before waking a partition that can schedule its replacement.
+/// Return the queued call before waking a partition to replace a cancelled task.
 struct Reader<T> {
     work: T,
     guard: OnCancel,
 }
 
-impl<T> Reader<T> {
-    fn new(host: &Arc<Host>, work: T) -> Self {
-        Self {
-            work,
-            guard: OnCancel {
-                host: Arc::clone(host),
-                done: false,
-            },
+impl Reader<Read> {
+    fn run(mut self, mut file: LocalReader) {
+        let host = &self.guard.host;
+        loop {
+            host.local(self.work, &mut file, true);
+            let Some(next) = host.another() else { break };
+            self.work = next;
         }
+        self.guard.done = true;
     }
 }
 
@@ -288,58 +283,20 @@ impl Reader<QueuedReader> {
             self.guard.done = true;
             return None;
         };
-        Some(Reader {
-            work,
-            guard: self.guard,
-        })
-    }
-}
-
-impl Reader<Read> {
-    fn run_local(self, mut file: LocalReader) {
-        let Reader {
-            work: mut read,
-            mut guard,
-        } = self;
-        let host = &guard.host;
-        loop {
-            let sent = now();
-            let bytes = host
-                .files
-                .0
-                .span(&read)
-                .and_then(|span| host.files.read_local(span, &mut file));
-            if bytes.is_ok()
-                && let Some(checked) = file.lend()
-            {
-                host.readers.checked.offer(checked);
-            }
-            read.complete_timed(sent, now, bytes);
-            if host.partitions.load(SeqCst) == 0 || host.failure.get().is_some() {
-                break;
-            }
-            // Claim our own next read first. Only outstanding demand
-            // beyond it needs additional blocking workers.
-            let next = host.scan.next_read(now());
-            if let Err(error) = host.keep_reading() {
-                host.abort(crate::to_df(error));
-                break;
-            }
-            let Some(next) = next else { break };
-            read = next;
-        }
-        guard.done = true;
+        Some(Reader { work, guard: self.guard })
     }
 
-    fn files(&self) -> &Arc<Files> {
-        &self.guard.host.files
-    }
-
-    fn complete(mut self, sent: u64, bytes: VortexResult<ByteBuffer>) {
-        self.work.complete_timed(sent, now, bytes);
+    async fn remote(mut self) {
         let host = &self.guard.host;
-        if let Err(error) = host.keep_reading() {
-            host.abort(crate::to_df(error));
+        let mut next = self.work.next_read(&host.scan, now());
+        while let Some(read) = next {
+            let sent = now();
+            let bytes = match host.files.0.span(&read) {
+                Ok(span) => host.files.read(span).await,
+                Err(e) => Err(e),
+            };
+            read.complete_timed(sent, now, bytes);
+            next = host.another();
         }
         self.guard.done = true;
     }
@@ -375,7 +332,7 @@ impl Partition {
     /// The next batch, stepped on the thread that polls. It waits without blocking that thread.
     async fn take(&mut self) -> VortexResult<Option<Batch>> {
         let Self { worker, host, left } = self;
-        let mut active = host.readers.checked.enter();
+        let mut active = host.local.then(|| host.readers.checked.enter());
         host.before.clone().await?;
         loop {
             if *left == 0 {
@@ -386,13 +343,8 @@ impl Partition {
             // Hears of everything from here on, although it is not polled yet.
             let progress = host.progress.notified();
             let done = worker.step(now)?;
-            if *left > 0
-                && matches!(done, Progress::Continue | Progress::Idle)
-                && host.try_local()?
-            {
-                *left -= 1;
-            }
-            host.keep_reading()?;
+            let pull = matches!(done, Progress::Continue | Progress::Idle);
+            host.keep_reading(pull.then_some(&mut *left))?;
             match done {
                 Progress::Output(batch) => {
                     worker.handoff(None);
@@ -408,14 +360,9 @@ impl Partition {
                     if futures::poll!(&mut progress).is_pending() {
                         drop(active);
                         progress.await;
-                        active = host.readers.checked.enter();
+                        active = host.local.then(|| host.readers.checked.enter());
                     }
                 }
-            }
-            // A decode can wake another partition on this runtime. Let it run
-            // before starting another turn. Keep the existing poll ceiling.
-            if host.partitions.load(SeqCst) > 1 {
-                *left = 0;
             }
         }
         // A completed scan can no longer record a failure. Keep the
@@ -507,27 +454,12 @@ fn queued_directory_readers_leave_demand_in_the_scan() {
             tokio::pin!(next);
             for _ in 0..100 {
                 assert!(futures::poll!(&mut next).is_pending());
-                if host.scan.more_reads() > 0 && host.readers.checked.0.lock().active == 0 {
+                if host.scan.more_reads() > 0 {
                     break;
                 }
             }
             assert_eq!(host.scan.stats().reads, 0);
             assert!(host.scan.more_reads() > 0);
-            // The future is parked, still alive. A late offer must close
-            // immediately, even before the next poll or cancellation.
-            let mut reader = LocalReader::default();
-            host.files
-                .read_local(
-                    scandal_next::plan::Span {
-                        object: 0,
-                        offset: 0,
-                        len: 0,
-                    },
-                    &mut reader,
-                )
-                .unwrap();
-            host.readers.checked.offer(reader);
-            assert_eq!(host.readers.checked.0.lock().active, 0);
             #[cfg(target_os = "linux")]
             assert!(
                 !std::fs::read_dir("/proc/self/fd")
@@ -543,7 +475,7 @@ fn queued_directory_readers_leave_demand_in_the_scan() {
         while abandoned.join_next().await.is_some() {}
         // A completion already running when abort_all was called now
         // tries to replenish demand. Nobody is consuming it yet.
-        host.keep_reading().unwrap();
+        host.keep_reading(None).unwrap();
         assert!(host.readers.tasks.lock().is_empty());
         let mut partition = host.partition();
         let mut rows = 0;
@@ -559,6 +491,11 @@ async fn directory(dir: &tempfile::TempDir, workers: usize) -> Arc<Host> {
     let _first = crate::tests::export_table(dir).await;
     let path = dir.path().join("t.parquet");
     let table = crate::NextTable::open([&path, &path]).await.unwrap();
+    test_host(table, workers)
+}
+
+#[cfg(test)]
+fn test_host(table: crate::NextTable, workers: usize) -> Arc<Host> {
     let table = &table.0;
     let query = scandal_next::scan::Query {
         rows: None,
@@ -773,4 +710,51 @@ async fn a_failed_or_abandoned_partition_cannot_leave_a_lent_file() {
         );
         drop(active);
     }
+}
+
+/// A caller may leave an idle stream alive with a waker it will never poll.
+/// The only read must still wake the partition that can drain the scan.
+#[cfg(test)]
+#[test]
+fn a_parked_partition_cannot_keep_the_only_wake() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let host = test_host(crate::tests::export_table(&dir).await, 2);
+            host.before.clone().await.unwrap();
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let busy = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            ready.await.unwrap();
+            let mut first = host.partition();
+            let mut other = host.partition();
+            let mut stalled = std::pin::pin!(first.next(|_| Ok(())));
+            let mut active = std::pin::pin!(async {
+                let mut rows = 0;
+                while let Some(n) = other.next(|b| Ok(b.array.len())).await.unwrap() {
+                    rows += n;
+                }
+                rows
+            });
+            for _ in 0..STEPS {
+                assert!(stalled.as_mut().now_or_never().is_none());
+                assert!(active.as_mut().now_or_never().is_none());
+            }
+            assert!(host.scan.more_reads() > 0);
+            let task = async {
+                assert!(futures::poll!(&mut active).is_pending());
+                release.send(()).unwrap();
+                active.await
+            };
+            let rows = tokio::time::timeout(std::time::Duration::from_secs(10), task).await.unwrap();
+            assert_eq!(rows, 70_000);
+            busy.await.unwrap();
+        });
 }
