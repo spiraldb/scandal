@@ -77,13 +77,15 @@ impl Formats {
             alignment = alignment.max(format.alignment);
             let name = format.name;
             vortex_ensure!(
-                !name.is_empty() && names.insert(name.to_ascii_lowercase()),
-                "empty or duplicate file format {name}"
+                !name.is_empty() && !name.contains('\0') && names.insert(name.to_ascii_lowercase()),
+                "invalid or duplicate file format {name:?}"
             );
             for &ext in format.extensions {
                 vortex_ensure!(
-                    !ext.is_empty() && extensions.insert(ext.to_ascii_lowercase()),
-                    "empty or ambiguous file extension .{ext}"
+                    !ext.is_empty()
+                        && !ext.contains(['.', '/', '\\', '\0'])
+                        && extensions.insert(ext.to_ascii_lowercase()),
+                    "invalid or ambiguous file extension {ext:?}"
                 );
             }
         }

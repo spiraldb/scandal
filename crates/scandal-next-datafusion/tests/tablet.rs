@@ -64,6 +64,8 @@ fn conflicting_readers_fail_before_registration() {
     reader.name = "PARQUET";
     assert!(defaults().with(reader).is_err());
     reader.name = "tablet";
-    reader.extensions = &["tablet", "IpC"];
-    assert!(defaults().with(reader).is_err());
+    for extensions in [&["tablet", "IpC"], &["tablet", ".bad"], &["table\0t", "x"]] {
+        reader.extensions = extensions;
+        assert!(defaults().with(reader).is_err());
+    }
 }
