@@ -25,7 +25,10 @@ pub struct PreaggregateJoinCounts {
 }
 
 /// The original rule for Scandal tables.
-#[allow(non_upper_case_globals, reason = "Preserve the unit constructor for callers.")]
+#[allow(
+    non_upper_case_globals,
+    reason = "Preserve the unit constructor for callers."
+)]
 pub const PreaggregateJoinCounts: PreaggregateJoinCounts = PreaggregateJoinCounts {
     accepts: scandal_scan,
 };

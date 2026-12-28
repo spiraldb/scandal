@@ -280,7 +280,10 @@ mod tests {
             )?;
             let exporter = new_exporter(&arr, &ConversionCache::default())?;
             let mut result = vec![0; len];
-            exporter.as_dictionary().unwrap().write_codes(offset, &mut result)?;
+            exporter
+                .as_dictionary()
+                .unwrap()
+                .write_codes(offset, &mut result)?;
             for (value, code) in result.iter().zip(&input[offset..]) {
                 assert_eq!(*value, code.unwrap_or(3));
             }

@@ -2,7 +2,9 @@
 //! data pages are dictionary-encoded, even when writers (e.g. DuckDB) omit `encoding_stats`.
 
 #[cfg(target_arch = "x86_64")]
-use std::arch::x86_64::{_mm512_mask_compressstoreu_epi32, _mm512_maskz_expandloadu_epi32, _pext_u64};
+use std::arch::x86_64::{
+    _mm512_mask_compressstoreu_epi32, _mm512_maskz_expandloadu_epi32, _pext_u64,
+};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -476,7 +478,12 @@ fn append_nullable_dict_codes(
             let first = codes.len();
             // SAFETY: checked both target features.
             unsafe {
-                expand(&present, Some((&selection, out_valid)), &values[start..], codes);
+                expand(
+                    &present,
+                    Some((&selection, out_valid)),
+                    &values[start..],
+                    codes,
+                );
             }
             if let Some(&max) = codes.as_slice()[first..].iter().max() {
                 check(max)?;
@@ -505,7 +512,9 @@ fn expand(
     codes: &mut BufferMut<u32>,
 ) {
     let first = codes.len();
-    let count = selected.as_ref().map_or(present.len(), |(s, _)| s.true_count());
+    let count = selected
+        .as_ref()
+        .map_or(present.len(), |(s, _)| s.true_count());
     codes.push_n(0, count);
     let mut output = &mut codes.as_mut_slice()[first..];
     let masks = selected.as_ref().map(|(rows, _)| rows.chunks());
@@ -598,10 +607,10 @@ mod tests {
         }
         for seed in 0..2000usize {
             let len = seed % 269;
-            let valid = BitBuffer::collect_bool(len + 3, |i| i % (1 + seed % 19) != 0)
-                .slice(3..len + 3);
-            let rows = BitBuffer::collect_bool(len + 5, |i| i % (1 + seed % 23) != 0)
-                .slice(5..len + 5);
+            let valid =
+                BitBuffer::collect_bool(len + 3, |i| i % (1 + seed % 19) != 0).slice(3..len + 3);
+            let rows =
+                BitBuffer::collect_bool(len + 5, |i| i % (1 + seed % 23) != 0).slice(5..len + 5);
             let values = (1..=valid.true_count() as u32).collect::<Vec<_>>();
             let mut codes = BufferMut::empty();
             let mut out = BitBufferMut::with_capacity(len);
@@ -609,7 +618,10 @@ mod tests {
             unsafe { expand(&valid, Some((&rows, &mut out)), &values, &mut codes) };
             let mut plain = BufferMut::empty();
             let mut validity = BitBufferMut::with_capacity(len);
-            gather_selected(&valid, &rows, 0, &mut plain, &mut validity, |i| Ok(values[i])).unwrap();
+            gather_selected(&valid, &rows, 0, &mut plain, &mut validity, |i| {
+                Ok(values[i])
+            })
+            .unwrap();
             assert_eq!(out.freeze(), validity.freeze());
             assert_eq!(codes.as_slice(), plain.as_slice());
 

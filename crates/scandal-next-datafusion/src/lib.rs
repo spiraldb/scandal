@@ -77,10 +77,7 @@ pub fn register_rules_with_aggregates(
     }
 }
 
-fn physical_rules(
-    mut builder: SessionStateBuilder,
-    enabled: bool,
-) -> SessionStateBuilder {
+fn physical_rules(mut builder: SessionStateBuilder, enabled: bool) -> SessionStateBuilder {
     let mut rules = builder
         .physical_optimizers()
         .take()

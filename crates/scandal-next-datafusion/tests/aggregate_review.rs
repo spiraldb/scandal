@@ -377,7 +377,9 @@ async fn generated_join_counts() {
         );
         let plan = next.sql(&sql).await.unwrap().into_optimized_plan().unwrap();
         assert_eq!(
-            plan.display_indent().to_string().contains("__scandal_counts"),
+            plan.display_indent()
+                .to_string()
+                .contains("__scandal_counts"),
             join == "left" && value == "b.v",
             "{seed}: {plan:?}"
         );
