@@ -159,6 +159,8 @@ bool aggregate_pushdown(ClientContext &, const TableFunctionUngroupedAggregateIn
     return res;
 }
 
+extern "C" bool duckdb_vx_next_rows(const void *bind);
+
 bool grouped_aggregate_pushdown(const LogicalGet &get,
                                 const vector<unique_ptr<Expression>> &keys,
                                 const vector<const char *> &measure_kinds,
@@ -183,7 +185,10 @@ bool grouped_aggregate_pushdown(const LogicalGet &get,
     vector<uint64_t> col_ids;
     col_ids.reserve(get_cols.size());
     for (const auto &c : get_cols) {
-        if (!c.HasPrimaryIndex() || c.HasChildren() || (IsVirtualColumn(c.GetPrimaryIndex()) && c.GetPrimaryIndex() != COLUMN_IDENTIFIER_EMPTY)) {
+        if (!c.HasPrimaryIndex() || (c.HasChildren() &&
+            (!duckdb_vx_next_rows(table_scan_ffi_bind(get.bind_data.get())) ||
+             get.table_filters.HasFilter(ProjectionIndex(col_ids.size())))) ||
+            (IsVirtualColumn(c.GetPrimaryIndex()) && c.GetPrimaryIndex() != COLUMN_IDENTIFIER_EMPTY)) {
             return false;
         }
         col_ids.push_back(c.GetPrimaryIndex());
