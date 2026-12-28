@@ -421,7 +421,19 @@ fn embedded_and_table_deletes_share_physical_positions() -> VortexResult<()> {
     for expected in [vec![2, 3, 4], vec![4]] {
         let plan = table.with_metadata(&session, 10, meta.clone())?;
         // The manifest counts records that the file itself hides.
-        assert_eq!(plan.count(&session).exact(), None);
+        let count = plan.count(&session);
+        let upper = if table.deletes.is_empty() { 4 } else { 1 };
+        assert_eq!((count.lower, count.upper), (0, upper));
+        let (states, reads) = image::reduce(
+            plan.clone(),
+            &session,
+            &table.objects,
+            object,
+            vec![AggRequest::row_count()],
+            None,
+        );
+        assert_eq!(states, vec![(expected.len() as u64).into()]);
+        assert!(reads[0] > 0, "embedded mask must be resolved");
         let result = run_plan(
             &table,
             plan.clone(),

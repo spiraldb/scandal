@@ -1186,7 +1186,7 @@ async fn directory_nullability_includes_later_files() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn iceberg_statistics_use_records_and_keep_deletes_uncertain() {
     let ctx = SessionContext::new();
-    scandal_next_datafusion::register_table_functions(&ctx);
+    scandal_next_datafusion::register_table_functions(&ctx).unwrap();
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../scandal-next-iceberg/tests/data/address/metadata/v2.metadata.json"
