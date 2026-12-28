@@ -92,23 +92,29 @@ impl Plan {
         if file.is_dense() {
             return Ok(self.clone());
         }
+        let mut group = self.clone();
         let mut parts = Vec::new();
         let mut held = Vec::new();
         file.visit(0, &mut |start, node| {
             held.extend_from_slice(&node.held);
             if let Shape::Deletes { deleted, .. } = node.shape() {
-                parts.push((start, deleted.clone()));
+                if deleted.rows == self.rows {
+                    group = Arc::new(Self::deletes(group.clone(), deleted.clone())?);
+                } else {
+                    parts.push((start, deleted.clone()));
+                }
             }
             Ok(true)
         })?;
-        if parts.is_empty() {
-            return Ok(self.clone());
+        if !parts.is_empty() {
+            let flags = ColumnPlan::any_flag(self.rows, parts)?;
+            group = Arc::new(Self::deletes(group, flags)?);
         }
-        let flags = ColumnPlan::any_flag(self.rows, parts)?;
-        let mut group = Self::deletes(self.clone(), flags)?;
-        group.held = held;
-        group.objects = Arc::clone(&self.objects);
-        Ok(Arc::new(group))
+        if let Some(node) = Arc::get_mut(&mut group) {
+            node.held = held;
+            node.objects = Arc::clone(&self.objects);
+        }
+        Ok(group)
     }
 
     /// Bind by storage index. The fragment applies file deletes to all columns

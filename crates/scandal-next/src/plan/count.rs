@@ -1,5 +1,7 @@
 //! Records occupy a prefix of each file's address slot. Mask sizes
 //! constrain the union even when the positions themselves are not here.
+use std::sync::Arc;
+
 use scandal::kernel::RowSet;
 use scandal::operator::scan::Cardinality;
 use vortex_array::ExecutionCtx;
@@ -58,13 +60,10 @@ impl std::iter::Sum for Count {
 impl Plan {
     /// File facts in child order, without constructing the lazy children.
     pub fn with_counts(mut self, counts: Vec<Count>) -> VortexResult<Self> {
-        let Shape::Concat {
-            row_ends,
-            children: Children::Lazy(_),
-        } = self.shape()
-        else {
-            vortex_bail!("file counts require a lazy directory")
+        let Shape::Concat { row_ends, children } = self.shape() else {
+            vortex_bail!("file counts require a directory")
         };
+        vortex_ensure!(matches!(children, Children::Lazy(_)), "expected lazy files");
         vortex_ensure!(row_ends.len() == counts.len(), "missing file count");
         let mut start = 0;
         for (c, &end) in counts.iter().zip(row_ends.iter()) {
@@ -108,22 +107,18 @@ impl Plan {
                 let slice = |start, len| gone.intersect(&RowSet::from_range(start..start + len));
                 match (children, self.records()) {
                     (Children::Resident(parts), _) => {
-                        return starts
-                            .zip(parts.iter())
-                            .map(|(start, p)| {
-                                p.count_in(session, &slice(start, p.rows).shifted_back(start))
-                            })
-                            .sum();
+                        let child = |(start, p): (u64, &Arc<Plan>)| {
+                            p.count_in(session, &slice(start, p.rows).shifted_back(start))
+                        };
+                        return starts.zip(parts.iter()).map(child).sum();
                     }
                     (_, Some(files)) if gone.is_empty() => return files.iter().copied().sum(),
                     (_, Some(files)) => {
-                        return starts
-                            .zip(files)
-                            .map(|(start, c)| {
-                                let n = slice(start, c.physical).len();
-                                c.deleting(n, n)
-                            })
-                            .sum();
+                        let file = |(start, c): (u64, &Count)| {
+                            let n = slice(start, c.physical).len();
+                            c.deleting(n, n)
+                        };
+                        return starts.zip(files).map(file).sum();
                     }
                     _ => Count::unknown(self.rows),
                 }

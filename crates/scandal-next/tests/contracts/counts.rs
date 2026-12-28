@@ -52,7 +52,7 @@ fn check(seed: u64) {
                 _ => draw(1 << rows) as u8,
             };
             deleted |= bits;
-            let flags = if layer < embedded || draw(3) == 0 {
+            let flags = if draw(2) == 0 {
                 for mask in &mut possible {
                     *mask |= bits;
                 }
