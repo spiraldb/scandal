@@ -1,5 +1,5 @@
 //! Price the installed inputs and order the next strip decision.
-use super::finish::{Order, Test, gain, insert, rank, rest};
+use super::finish::{Order, Test, advise, best, gain, rank};
 use super::*;
 use scandal_next_core::link::Estimate;
 use smallvec::SmallVec;
@@ -129,19 +129,15 @@ impl Price {
             cpu: self.cost(data),
             ..Test::default()
         }];
-        let (mut best, mut winner) = (0., None);
-        for (index, spans) in maps {
+        let winner = best(maps.filter_map(|(index, spans)| {
             let args = scope.keyed(spans).0;
             if args.is_empty() {
-                continue;
+                return None;
             }
             let cost = self.cost(self.inputs(&args, now)) + h.recipe() / self.workers;
             let saving = gain(&tests, &[0], &[], &[], 0, (h, h.opportunities, false), cost);
-            if saving > best {
-                best = saving;
-                winner = Some((index, args));
-            }
-        }
+            Some((saving, (index, args)))
+        }));
         if let Some((index, args)) = winner
             && let Some(buy) = rate.reserve(h, index)
         {
@@ -211,7 +207,7 @@ impl Price {
         step.work += cpu / self.workers;
         let mut fine = self.transfer(0., runs as usize);
         fine.work += wire.max(0.) * covered as f64 / n as f64;
-        self.cost(step) + self.cost(fine) < self.cost(coarse)
+        super::finish::refine(self.cost(coarse), self.cost(step), self.cost(fine))
     }
 }
 
@@ -342,26 +338,8 @@ impl File {
         charge(&columns, &mut delivery);
         steps.push(delivery);
         let mut order = rank(&steps, owed);
-        let mut probes = SmallVec::<[(usize, History); 4]>::new();
-        for (k, h) in optional {
-            let base = rest(&steps, &order, &[], None);
-            if insert(&steps, &mut order, k) >= base {
-                order.retain(|&mut i| i != k);
-                let t = &mut steps[k];
-                let cost = rest(std::slice::from_ref(t), &[0], &[], None);
-                if let Some(p) = h.probe(h.opportunities, base - cost, cost) {
-                    t.cut = p;
-                    t.reject = p;
-                    if insert(&steps, &mut order, k) < base {
-                        probes.push((k, h));
-                    } else {
-                        order.retain(|&mut i| i != k);
-                    }
-                }
-            }
-        }
+        advise(&mut steps, &mut order, &mut optional);
         let mut head = order[0];
-        let (mut best, mut winner) = (0., None);
         let mut offers = Vec::new();
         let mut pages = SmallVec::<[(usize, usize, usize, Trip); 4]>::new();
         for (k, &work) in streams.iter().enumerate() {
@@ -392,18 +370,12 @@ impl File {
                     let joined = map.is_some_and(|m| self.cold[m].buyer.lock().strong_count() != 0);
                     let mut trip = price.inputs(args, now);
                     trip.work += map.map_or(0., |m| self.cold[m].initial_cost(history)) / workers;
-                    let prepaid: Order = args.iter().map(|p| Arc::as_ptr(&p.1) as usize).collect();
                     let cost = if joined {
                         (price.latency(trip) - steps[head].wait).max(0.)
                     } else {
                         (price.cost(trip) + history.recipe() / workers) / count
                     };
                     let rate = (history, rates[k].opportunities, joined);
-                    let saving = gain(&steps, &order, &[], &prepaid, k, rate, cost);
-                    if saving > best {
-                        best = saving;
-                        winner = Some(offers.len());
-                    }
                     offers.push(Offer {
                         k,
                         map,
@@ -441,6 +413,10 @@ impl File {
                 }
             }
         }
+        let winner = best(offers.iter().enumerate().map(|(i, a)| {
+            let paid: Order = a.args.iter().map(|p| Arc::as_ptr(&p.1) as usize).collect();
+            (gain(&steps, &order, &[], &paid, a.k, a.rate, a.cost), i)
+        }));
         let mut fields = fields;
         let mut ticket = winner.and_then(|w| {
             let a = &offers[w];
@@ -456,7 +432,7 @@ impl File {
         let winner = winner.filter(|_| ticket.is_some());
         let chosen = winner.map(|w| &offers[w]);
         if chosen.is_none() {
-            while let Some(&(_, h)) = probes.iter().find(|(k, _)| *k == head) {
+            while let Some(&(_, h)) = optional.iter().find(|(k, _)| *k == head) {
                 ticket = book[&Work(Goal::Test(state.1[head]))].reserve(h, head);
                 if ticket.is_some() {
                     break;
@@ -711,6 +687,6 @@ mod review {
             wait: 30.,
             ..Default::default()
         };
-        assert_eq!(rest(&[flight, other], &[0, 1], &[], None), 61.);
+        assert_eq!(super::super::finish::rest(&[flight, other], &[0, 1], &[], None), 61.);
     }
 }
