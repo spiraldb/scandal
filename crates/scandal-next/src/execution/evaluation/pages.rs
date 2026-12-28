@@ -314,7 +314,30 @@ impl Program {
         );
         let mut parts = vec![vec![]; fields.len()];
         let mut found: Found = vec![];
+        // A footer above the groups can rule out entire subtrees. Keep
+        // their coordinates, without building any of their page recipes.
+        let mut live = RowSet::from_range(0..plan.rows());
+        let mut skipped = 0;
+        let gap = |parts: &mut [Vec<Option<Arc<ColumnPlan>>>], rows| {
+            if rows != 0 {
+                for (i, field) in fields[..data].iter().enumerate() {
+                    if !self.winner_only(i) {
+                        parts[i].push(Some(Arc::new(ColumnPlan::constant(
+                            rows,
+                            Scalar::default_value(field.column_dtype()),
+                        ))));
+                    }
+                }
+            }
+        };
         for (start, node) in &nodes {
+            if matches!(node.shape(), Shape::Struct { .. }) {
+                if !live.overlaps_range(*start..*start + node.rows()) {
+                    skipped += node.rows();
+                    continue;
+                }
+                gap(&mut parts, std::mem::take(&mut skipped));
+            }
             for evidence in node.evidence() {
                 if let crate::plan::Evidence::Sorted(keys) = evidence
                     && let Some(key) = keys.first()
@@ -421,9 +444,29 @@ impl Program {
                 );
             }
             if !cells.is_empty() {
+                if matches!(node.shape(), Shape::Concat { .. }) {
+                    let tests = cells
+                        .iter()
+                        .filter(|(i, kind, _)| tested(*i) && *kind == Kind::TreeZones)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if !tests.is_empty() {
+                        let early = vec![(*start..start + node.rows(), tests)];
+                        if self
+                            .zone_inputs(plan.rows(), early, at, true, tables)?
+                            .is_none()
+                        {
+                            return Ok(Some(Default::default()));
+                        }
+                        for (_, _, reject) in &self.judge(tables)?.1 {
+                            live = live.difference(reject);
+                        }
+                    }
+                }
                 found.push((*start..start + node.rows(), cells))
             }
         }
+        gap(&mut parts, skipped);
         if self.query.deletes {
             self.deleted(&nodes, plan.rows(), at, &mut parts[data], &mut found)?
         }

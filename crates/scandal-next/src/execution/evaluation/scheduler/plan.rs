@@ -420,7 +420,7 @@ impl Program {
         ))
     }
 
-    pub(super) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<Answers>> {
+    pub(in crate::execution::evaluation) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<Answers>> {
         let mut ctx = self.ctx.clone();
         let (version, answers, searches) = Arc::make_mut(&mut tables.answers);
         *version = 0;
