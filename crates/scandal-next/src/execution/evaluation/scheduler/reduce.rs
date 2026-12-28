@@ -34,6 +34,10 @@ impl File {
 
     pub(super) fn pieces(&self, d: &Scheduler, index: usize, live: &RowSet) -> usize {
         let n = live.len();
+        // Splitting a fragmented mask repeats rank and filter work. When
+        // the consumer accepts the entire selection, parallelize across
+        // stretches instead. Always respect a finite host batch size.
+        let fragmented = || live.bounds().is_some_and(|r| r.end - r.start != n);
         let waiting = d.scan.stock();
         let mut slots = d.workers.div_ceil(waiting + 1);
         match &d.program.query.projection.as_ref().unwrap().1 {
@@ -42,6 +46,7 @@ impl File {
                     slots = 1;
                 }
                 let batch = match d.program.batch {
+                    u64::MAX if fragmented() => return 1,
                     u64::MAX => n.div_ceil(slots as u64),
                     batch => batch,
                 };
@@ -55,10 +60,7 @@ impl File {
                 slots = slots.min(spans.len());
             }
             Output::Aggregate { keys, .. } => {
-                // A scalar accumulator can consume the selected rows directly.
-                // Splitting a fragmented selection rebuilds overlapping prefixes
-                // of the same mask for each piece. Leave parallelism to strips.
-                if keys.is_empty() && live.bounds().is_some_and(|r| r.end - r.start != n) {
+                if keys.is_empty() && fragmented() {
                     return 1;
                 }
                 slots = slots.min(n as usize);
