@@ -201,7 +201,7 @@ impl Membership {
         // with the pages that can still change an unanswered list.
         if !unknown.is_empty()
             && !cold.is_empty()
-            && let Some((io, workers, maps)) = at.offers
+            && let Some((io, (workers, spans), maps)) = at.offers
         {
             let mut data = vec![];
             let mut shared = vec![];
@@ -222,9 +222,9 @@ impl Membership {
             .is_ok()
             {
                 data.extend(shared);
-                let quote = scheduler::Price::of(io, workers);
+                let quote = scheduler::Price::of(io, workers, spans);
                 if let Some((buy, args)) =
-                    quote.map(at.scope, &at.scope.keyed(data).0, cold.into_iter(), maps)
+                    quote.alternatives(at.scope, &at.scope.keyed(data).0, cold.into_iter(), maps)
                 {
                     at.probe.set(Some(buy));
                     at.missing

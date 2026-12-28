@@ -62,7 +62,12 @@ fn twenty_conditions() {
         .unwrap()
         .drive(
             Config {
-                link: LinkEstimate::OBJECT_STORE,
+                // At 100 MiB/s even 1/1,000 of one map costs more
+                // than the full wait of a strip exposed alone.
+                link: LinkEstimate {
+                    bytes_per_s: 100 << 20,
+                    ..LinkEstimate::OBJECT_STORE
+                },
                 workers: 2,
                 reads: 2,
                 ..Config::new(session)

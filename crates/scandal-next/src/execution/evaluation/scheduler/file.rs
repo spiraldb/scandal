@@ -277,7 +277,7 @@ impl Scheduler {
                 // Step::More may have asked for a new range. Replaying the
                 // declared inputs would bid for the same header indefinitely.
                 let maps = cold.drain(..).map(|(.., missing)| missing);
-                if let Some((probe, map)) = Price::new(self).map(
+                if let Some((probe, map)) = Price::new(self).alternatives(
                     &scope,
                     &data,
                     maps,
@@ -765,7 +765,7 @@ impl File {
                     let mut at = Arrived::new(&read, &program.ctx, &self.scope);
                     at.offers = Some((
                         &d.io,
-                        d.workers,
+                        (d.workers, d.open_spans.load(Relaxed)),
                         &program.rates[&crate::execution::Question::Elements],
                     ));
                     at.probe.set(input.probe.take());
