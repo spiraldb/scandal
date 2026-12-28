@@ -151,108 +151,64 @@ impl Host {
         }
         while tasks.try_join_next().is_some() {}
         for queued in batch {
-            let reader = Reader::new(self, queued);
+            let reader = Reader {
+                queued,
+                guard: OnCancel { host: Arc::clone(self), done: false },
+            };
             if self.local {
-                tasks.spawn_blocking_on(
-                    move || {
-                        if let Some(reader) = reader.start() {
-                            reader.run_local(LocalReader::default());
-                        }
-                    },
-                    &runtime,
-                );
+                tasks.spawn_blocking_on(move || reader.local(), &runtime);
             } else {
-                tasks.spawn_on(
-                    async move {
-                        if let Some(reader) = reader.start() {
-                            let sent = now();
-                            let bytes = match reader.files().0.span(&reader.work) {
-                                Ok(span) => reader.files().read(span).await,
-                                Err(e) => Err(e),
-                            };
-                            reader.complete(sent, bytes);
-                        }
-                    },
-                    &runtime,
-                );
+                tasks.spawn_on(reader.remote(), &runtime);
             }
         }
         Ok(())
     }
+
+    // The current reader has first refusal. Recruit only for the remainder.
+    fn land(self: &Arc<Self>, read: Read, sent: u64, bytes: VortexResult<ByteBuffer>) -> Option<Read> {
+        read.complete_timed(sent, now, bytes);
+        if self.partitions.load(SeqCst) == 0 || self.failure.get().is_some() {
+            return None;
+        }
+        let next = self.scan.next_read(now());
+        if let Err(error) = self.keep_reading() {
+            self.abort(crate::to_df(error));
+            return None;
+        }
+        next
+    }
 }
 
-/// Drop order matters on cancellation. Return the queued call or the read (including a
-/// local read) before waking a partition that can schedule its replacement.
-struct Reader<T> {
-    work: T,
+/// Return the queued call before waking a partition to replace a cancelled task.
+struct Reader {
+    queued: QueuedReader,
     guard: OnCancel,
 }
 
-impl<T> Reader<T> {
-    fn new(host: &Arc<Host>, work: T) -> Self {
-        Self {
-            work,
-            guard: OnCancel {
-                host: Arc::clone(host),
-                done: false,
-            },
-        }
-    }
-}
-
-impl Reader<QueuedReader> {
-    fn start(mut self) -> Option<Reader<Read>> {
-        let Some(work) = self.work.next_read(&self.guard.host.scan, now()) else {
-            self.guard.done = true;
-            return None;
-        };
-        Some(Reader {
-            work,
-            guard: self.guard,
-        })
-    }
-}
-
-impl Reader<Read> {
-    fn run_local(self, mut file: LocalReader) {
-        let Reader {
-            work: mut read,
-            mut guard,
-        } = self;
-        let host = &guard.host;
-        loop {
-            let sent = now();
-            let bytes = host
-                .files
-                .0
-                .span(&read)
-                .and_then(|span| host.files.read_local(span, &mut file));
-            read.complete_timed(sent, now, bytes);
-            if host.partitions.load(SeqCst) == 0 || host.failure.get().is_some() {
-                break;
-            }
-            // Claim our own next read first. Only outstanding demand
-            // beyond it needs additional blocking workers.
-            let next = host.scan.next_read(now());
-            if let Err(error) = host.keep_reading() {
-                host.abort(crate::to_df(error));
-                break;
-            }
-            let Some(next) = next else { break };
-            read = next;
-        }
-        guard.done = true;
-    }
-
-    fn files(&self) -> &Arc<Files> {
-        &self.guard.host.files
-    }
-
-    fn complete(mut self, sent: u64, bytes: VortexResult<ByteBuffer>) {
-        self.work.complete_timed(sent, now, bytes);
+impl Reader {
+    fn local(mut self) {
         let host = &self.guard.host;
-        if let Err(error) = host.keep_reading() {
-            host.abort(crate::to_df(error));
+        let mut file = LocalReader::default();
+        let mut next = self.queued.next_read(&host.scan, now());
+        while let Some(read) = next {
+            let sent = now();
+            let bytes = host.files.0.span(&read)
+                .and_then(|span| host.files.read_local(span, &mut file));
+            next = host.land(read, sent, bytes);
+        }
+        self.guard.done = true;
+    }
+
+    async fn remote(mut self) {
+        let host = &self.guard.host;
+        let mut next = self.queued.next_read(&host.scan, now());
+        while let Some(read) = next {
+            let sent = now();
+            let bytes = match host.files.0.span(&read) {
+                Ok(span) => host.files.read(span).await,
+                Err(e) => Err(e),
+            };
+            next = host.land(read, sent, bytes);
         }
         self.guard.done = true;
     }
