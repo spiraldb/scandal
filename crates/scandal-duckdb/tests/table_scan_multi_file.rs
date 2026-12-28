@@ -2175,7 +2175,7 @@ fn multi_file_octet_length_pushes_byte_length() -> VortexResult<()> {
 }
 
 #[rstest::rstest]
-fn range_estimates_match_native_aggregation_below_join(
+fn distinct_estimates_unlock_partial_aggregate_below_join(
     #[values("scandal_parquet", "next_parquet")] scan: &str,
 ) -> VortexResult<()> {
     let dir = tempdir().map_err(|e| vortex_err!("tempdir: {e}"))?;
@@ -2205,14 +2205,10 @@ fn range_estimates_match_native_aggregation_below_join(
     );
     let explain = rows(&conn, &format!("EXPLAIN {sql}"))?;
     let plan_text = format!("{explain:?}");
-    // A range alone must not trigger the rewrite for measured distinct counts.
-    let native = sql.replace(scan, "read_parquet");
-    let reference = format!("{:?}", rows(&conn, &format!("EXPLAIN {native}"))?);
-    assert_eq!(
-        plan_text.matches("Group By").count(),
-        reference.matches("Group By").count(),
-        "{plan_text}"
-    );
+    // At most 2,000 distinct keys in 20,000 rows let DuckDB group the orders
+    // before the join, as well as after it and in the outer query.
+    let groups = plan_text.matches("Group By").count();
+    assert!(groups >= 3, "found {groups}:\n{plan_text}");
     let actual = rows(&conn, &sql)?;
     let expected = rows(&conn, "SELECT 10::BIGINT, 2000::BIGINT")?;
     assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
