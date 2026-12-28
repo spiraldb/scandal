@@ -27,7 +27,14 @@ pub const FORMAT: Format = Format::new("arrow", &["arrow", "ipc", "feather"], op
 
 pub fn open(object: u32, size: u64, session: VortexSession) -> VortexResult<Cell<Arc<Plan>>> {
     vortex_ensure!(size >= 16, "short IPC file");
-    Ok(open_tail(Span { object, offset: size - 10, len: 10 }, &session))
+    Ok(open_tail(
+        Span {
+            object,
+            offset: size - 10,
+            len: 10,
+        },
+        &session,
+    ))
 }
 
 #[allow(deprecated)] // IPC dictionary IDs are part of the file schema.
@@ -37,7 +44,9 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
     let session = session.clone();
     Cell::read((tail, Vec::<Span>::new()), move |(end, mut inputs)| {
         vortex_ensure!(size >= 16, "short IPC file");
-        let (_, trailer) = end.split_last_chunk::<10>().ok_or_else(|| vortex_err!("short IPC trailer"))?;
+        let (_, trailer) = end
+            .split_last_chunk::<10>()
+            .ok_or_else(|| vortex_err!("short IPC trailer"))?;
         let len = u32::try_from(read_footer_length(*trailer)?)?;
         vortex_ensure!(
             len > 0 && u64::from(len) <= size - 16,
@@ -50,7 +59,8 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
             let len = u32::try_from(tail.offset.saturating_sub(span.offset))
                 .map_or(span.len, |prefix| prefix.min(span.len));
             if len == 0 {
-                let start = usize::try_from(span.offset - tail.offset).vortex_expect("within the suffix");
+                let start =
+                    usize::try_from(span.offset - tail.offset).vortex_expect("within the suffix");
                 return Some(Cow::Borrowed(&end[start..start + span.len as usize]));
             }
             let Some(prefix) = inputs.next() else {
@@ -64,7 +74,11 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
             })
         };
         let offset = size - 10 - u64::from(len);
-        let Some(bytes) = read(Span { object, offset, len }) else {
+        let Some(bytes) = read(Span {
+            object,
+            offset,
+            len,
+        }) else {
             return Ok(Step::More(missing));
         };
         let footer = root_as_footer(&bytes).map_err(|e| vortex_err!("{e}"))?;

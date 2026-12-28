@@ -925,11 +925,7 @@ async fn a_short_inline_read_resumes_on_the_same_descriptor() {
     let (mut local, _) = Local::open(&files, &files.0.locations[0]).unwrap();
     local.partial = Some((span, buf.clone()));
     assert_eq!(
-        local
-            .read(&files, span, true)
-            .unwrap()
-            .unwrap()
-            .as_slice(),
+        local.read(&files, span, true).unwrap().unwrap().as_slice(),
         b"ABcd"
     );
     local.partial = Some((span, buf));
@@ -939,11 +935,7 @@ async fn a_short_inline_read_resumes_on_the_same_descriptor() {
         ..span
     };
     assert_eq!(
-        local
-            .read(&files, other, true)
-            .unwrap()
-            .unwrap()
-            .as_slice(),
+        local.read(&files, other, true).unwrap().unwrap().as_slice(),
         b"bcd"
     );
     if let Some(mut inline) = reader.lend() {

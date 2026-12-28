@@ -11,7 +11,7 @@ use scandal::compile::MembershipClause;
 use scandal::plan::FieldOrdinal;
 use scandal_next::condition::{Membership, ZoneColumns, ZoneTable};
 use scandal_next::plan::{
-    Cell, Children, Evidence, FieldPath, IcebergField, FloatOrder, NullsOrder, Plan, SortDirection,
+    Cell, Children, Evidence, FieldPath, FloatOrder, IcebergField, NullsOrder, Plan, SortDirection,
     SortKey, Step,
 };
 use scandal_parquet::ParquetBloom;

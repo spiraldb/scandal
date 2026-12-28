@@ -89,7 +89,10 @@ impl Formats {
                 );
             }
         }
-        Ok(Self { readers: formats, alignment })
+        Ok(Self {
+            readers: formats,
+            alignment,
+        })
     }
 
     pub fn with(&self, format: Format) -> VortexResult<Self> {
