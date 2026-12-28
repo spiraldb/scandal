@@ -267,12 +267,16 @@ impl Work {
             && g.cached.load(Relaxed) != 0
             && let Some(start) = self.start()
         {
-            let key = (*col, start, start + plan.rows());
-            let paid = g.pages_by_row.lock().get(&key).and_then(Weak::upgrade);
-            if let Some(entry) = paid
-                && let Held::Column(_, array) = &entry.0
-            {
-                return self.distribute(g, *col, array).map(|()| None);
+            let key = (g.columns[*col], start, start + plan.rows());
+            let cached = {
+                let recent = g.recent.lock();
+                match recent.get(&key) {
+                    Some(((Held::Column(a), _), _)) => Some(a.clone()),
+                    _ => None,
+                }
+            };
+            if let Some(array) = cached {
+                return self.distribute(g, *col, &array).map(|()| None);
             }
         }
         // A fixed record can be a legal leaf. Resolve a sparse run by
@@ -536,16 +540,17 @@ impl Work {
                 b.upgrade()
                     .is_some_and(|b| b.positions.iter().any(|r| range.contains(r)))
             };
-            if let Some(next) = future.iter().position(touches) {
+            if future.iter().any(touches) {
+                let key = Some((g.columns[*column], start, range.end));
                 g.covered.fetch_add(plan.rows(), Relaxed);
                 if selected.len() == plan.rows() && array.len() as u64 == plan.rows() {
-                    g.retain(Held::Column(*column, array.clone()), next, Some(range));
+                    g.retain(Held::Column(array.clone()), key);
                 } else if g.ended.load(Acquire) && self.args.len() == 1 {
                     let (addr, slot) = &self.args[0];
                     if addr.source == g.scope.bind(addr.span).source
                         && let Some(Ok(bytes)) = slot.get()
                     {
-                        g.keep(&bytes.0, next, Some(range));
+                        g.retain(Held::Input(bytes.0.clone()), key);
                     }
                 }
             }

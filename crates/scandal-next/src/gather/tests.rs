@@ -1012,9 +1012,8 @@ fn later_short_read_does_not_hide_a_wider_cached_range() {
         let mut credit = g.io.memory.empty();
         assert!(credit.extend(data.len()));
         let bytes = g.io.paid(g.scope.bind(span), data.into(), credit);
-        g.keep(&bytes.0, usize::MAX, None);
+        g.retain(Held::Input(bytes.0), None);
     }
-    g.index_recent(&[]);
     let bytes = g.scope.resident.as_ref().unwrap()(Span {
         object: 0,
         offset: 2,
@@ -1457,10 +1456,10 @@ fn open_stream_retires_the_last_decoded_user() {
     g.announce(0, Arc::from([0, 2])).unwrap();
     g.announce(1, Arc::from([1; 16])).unwrap();
     first_wave(&g);
-    assert_eq!(g.pages_by_row.lock().len(), 1);
+    assert_eq!(g.recent.lock().len(), 1);
     drop(g.pop().unwrap());
     g.cancel(1);
-    assert_eq!(g.pages_by_row.lock().len(), 0);
+    assert_eq!(g.recent.lock().len(), 0);
 }
 
 #[test]
