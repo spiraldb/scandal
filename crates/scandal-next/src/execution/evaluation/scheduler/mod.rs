@@ -268,7 +268,7 @@ impl Program {
             }
         }
         let mut catalog = catalog::Catalog::default();
-        let groups = program.enter(ordered, scope, &mut catalog)?;
+        let mut groups = program.enter(ordered, scope, &mut catalog)?;
         if !program.plan.is_dense() {
             program.query.drop_deleted()?
         }
@@ -305,6 +305,23 @@ impl Program {
         let notify = config.notify.clone();
         let shared = config.ring.is_none();
         let ring = config.ring.unwrap_or_else(|| Arc::new(move |_| notify()));
+        let files = if program.plan.is_dense() {
+            1
+        } else {
+            groups.len() as u64
+        };
+        let before = groups.len();
+        catalog.prune(&program, &mut groups)?;
+        let excluded = (before - groups.len()) as u64;
+        if !program.plan.is_dense() || before == 1 {
+            Event::files_excluded.add(excluded);
+        }
+        // The partition covers only visits. Source coordinates stay in rows.
+        let mut visits = 0;
+        for (_, rows, at, _) in &mut groups {
+            *at = visits;
+            visits += rows.end - rows.start;
+        }
         let scan = Cursor::new(
             (0..workers)
                 .map(|i| (None, Default::default(), vec![], i))
@@ -312,16 +329,12 @@ impl Program {
             move |seat| ring(seat),
             ((0, Goal::Describe), None),
             0..1,
-            program.plan.rows(),
+            visits,
         );
         let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
         let records = Arc::new(Records::new(program.query.columns.len(), tests.len()));
+        records.files.store(excluded, Relaxed);
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
-        let files = if program.plan.is_dense() {
-            1
-        } else {
-            groups.len() as u64
-        };
         let scheduler = Arc::new_cyclic(|weak: &std::sync::Weak<Scheduler>| Scheduler {
             grouping: Default::default(),
             needed: AtomicU64::new(program.limit),

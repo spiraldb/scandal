@@ -193,11 +193,18 @@ impl Reading {
     }
 
     fn complete(&self, read: Read, reader: &mut FileReader<FsFile>) {
+        #[cfg(feature = "_test-harness")]
+        {
+            let active = NATIVE_IO_STATS.active_readers.fetch_add(1, Relaxed) + 1;
+            NATIVE_IO_STATS.peak_readers.fetch_max(active, Relaxed);
+        }
         let sent = now();
         let bytes = catch_unwind(AssertUnwindSafe(|| self.file.fetch_read(&read, reader)))
             .unwrap_or_else(|panic| {
                 Err(vortex_err!("a read panicked: {}", panic_message(&*panic)))
             });
+        #[cfg(feature = "_test-harness")]
+        NATIVE_IO_STATS.active_readers.fetch_sub(1, Relaxed);
         read.complete_timed(sent, now, bytes);
     }
 

@@ -143,6 +143,10 @@ fn read_resolved(
 #[derive(Default)]
 pub struct NativeIoStats {
     #[cfg(feature = "_test-harness")]
+    pub active_readers: AtomicU64,
+    #[cfg(feature = "_test-harness")]
+    pub peak_readers: AtomicU64,
+    #[cfg(feature = "_test-harness")]
     /// First registration in a single-database benchmark process.
     pub first_store: std::sync::OnceLock<std::sync::Weak<scandal_next::values::Store>>,
     /// Requests reaching FileHandle::Read, including bind and pinned handles.

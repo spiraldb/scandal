@@ -1183,7 +1183,15 @@ fn generated_heaps() {
             .plan
             .with_catalog(move |i| (i == 1).then(|| table.clone()))
             .unwrap();
-        let bound = Arc::new(Mutex::new(None::<i64>));
+        let order = |v: &i64| if descending { -v } else { *v };
+        let mut expected: Vec<_> = case.rows.iter().map(|(_, row)| row[0].unwrap()).collect();
+        expected.sort_by_key(order);
+        expected.truncate(k as usize);
+        // Include ordered delivery with deletes. A peer can tighten a usable
+        // bound after the catalog proof but before the first group opens.
+        let early = seed % 4 == 1;
+        let initial = early.then(|| *case.y.iter().max_by_key(|v| order(v)).unwrap());
+        let bound = Arc::new(Mutex::new(initial));
         let read = bound.clone();
         let op = if descending {
             CompareOperator::Gte
@@ -1201,7 +1209,7 @@ fn generated_heaps() {
         let query = Query {
             rows: case.given,
             filter: Some(case.filter),
-            ordered: false,
+            ordered: early,
             wanted: Wanted::Candidates(vec![advice]),
             emit: case.emit,
         };
@@ -1219,7 +1227,9 @@ fn generated_heaps() {
         let workers = config.workers as u64;
         let scan = scan::Scan::open(plan, query, config).unwrap();
         let mut pollers: Vec<_> = (0..workers).map(|_| scan.worker()).collect();
-        let order = |v: &i64| if descending { -v } else { *v };
+        if early {
+            *bound.lock() = expected.last().copied().or(initial);
+        }
         let mut heap = vec![];
         for turn in 0..20000 {
             match pollers[pick(workers) as usize].step(|| 0).unwrap() {
@@ -1231,7 +1241,7 @@ fn generated_heaps() {
                     );
                     heap.sort_by_key(order);
                     heap.truncate(k as usize);
-                    if heap.len() == k as usize {
+                    if !early && heap.len() == k as usize {
                         *bound.lock() = heap.last().copied()
                     }
                 }
@@ -1244,9 +1254,6 @@ fn generated_heaps() {
             }
             assert!(turn < 19999, "seed {seed}");
         }
-        let mut expected: Vec<_> = case.rows.iter().map(|(_, row)| row[0].unwrap()).collect();
-        expected.sort_by_key(order);
-        expected.truncate(k as usize);
         assert_eq!(heap, expected, "seed {seed}");
     }
 }
