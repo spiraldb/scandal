@@ -1,6 +1,6 @@
-# Getting keys and positions from a host
+# Getting keys and late payload from a host
 
-Expose Scan for predicates and Gather for ordered requests on a pinned Rust table sharing its Store.
+See [take](take.md) for positions and shuffled batches.
 SQL rules pass whole shapes. Next prices alternatives, controls admission and joins reads at poll.
 Hosts supply threads, clock, limits and I/O via DuckDB's filesystem or DataFusion's object_store or local files.
 
@@ -51,7 +51,7 @@ and output. Never prune preserved or anti rows with positive IN.
 A streaming index join would owe all matches, misses and completion per input ordinal.
 Neither membership nor Gather supplies that. Avoid a second build or a new wait for keys.
 
-## Late payload and position relations
+## Late payload
 
 DuckDB can clone a GET, project identities through Top-N or LIMIT and semi-join back
 (optimizer/late_materialization.cpp:228–262,333–349). get_row_id_columns declares identity.
@@ -72,16 +72,6 @@ safe expressions and one pinned source. DuckDB can recognise its row-ID semi-joi
 after optimization and retain final sorting. DataFusion can wrap global selection
 including merge and offset. Other host selections need the same surviving row lineage.
 
-A position table from a text or vector index gets an ordinary join where identity is visible.
-Expose a DuckDB rowid alias and DataFusion UInt64 position column scoped to a snapshot.
-Translate file and physical offset to file * Directory::STRIDE + offset only within
-that directory. Require the producing revision for external addresses. Reject stale
-addresses after compaction. Keys can be looked up again against the new snapshot.
-For inner equality on a bare positioned source, replace the join with a DuckDB table
-in/out function or DataFusion execution node feeding positions to Gather. Zip by input
-ordinal, retaining scores and repeats. Skip NULLs and invalid file offsets before announce.
-Omit deleted ordinals. Use Query.rows for set restrictions. Leave outer joins intact.
-
 ## Index binding
 
 Formats discover embedded evidence. Bind Vortex Indexed slot zero for data and
@@ -101,7 +91,6 @@ Lines cover both hosts. Figures measure component potential on warm fixtures. SQ
 
 | Step | Lines | Measured signal |
 |---|---:|---|
-| 2. SQL positions and shared fetch | 550 | [lookups](lookups.md) 100 Vortex positions cost 10.5 vs 36.4 CPU ms for RandomProbe. |
 | 3. Typed key API and complete build sets | 200 | [lookups2](lookups2.md) 100 sorted Parquet keys need two trips, 93 ms vs 97 ms native. Expect parity when IN already reaches Scan. |
 | 4. Optional indexes | 350 + 200 per kind | [index](index.md) one local Parquet key uses 13 vs 34 pages, paired CPU ratio 0.91 (0.76–1.01). At 30 ms the picker skips every sidecar. |
 | 5. Host-selected payload experiment | 450 | [Q23](../probes.md) ten winners saved 211 MB, a limit of 1,024 cost 120 MB extra. Measure against Next ranking first. |
