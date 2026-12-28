@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include "rules/unnest.hpp"
+#include "rules/binding_remap.hpp"
 #include "multi_file_reader.hpp"
 #include "table_function.hpp"
 
@@ -17,6 +18,10 @@
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_unnest.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+#include "scan_state.hpp"
+
+extern "C" bool duckdb_vx_next_rows(const void *bind);
 
 #include <algorithm>
 
@@ -120,47 +125,15 @@ void RemapOperatorProjectionMap(LogicalOperator &op,
     }
 }
 
-class FilterAliasNormalizer final : public LogicalOperatorVisitor {
-public:
-    explicit FilterAliasNormalizer(const LogicalGet &get) : get_(get) {
+bool IsPassThrough(const LogicalOperator &op) {
+    if (op.type != LOGICAL_PROJECTION || op.children.size() != 1) {
+        return false;
     }
-
-    bool Normalize(unique_ptr<Expression> &expr) {
-        VisitExpression(&expr);
-        return valid_ && seen_col_ref_;
-    }
-
-protected:
-    unique_ptr<Expression> VisitReplace(BoundColumnRefExpression &expr, unique_ptr<Expression> *) override {
-        if (!valid_) {
-            return nullptr;
-        }
-        if (expr.Depth() != 0 || expr.Binding().table_index != get_.table_index) {
-            valid_ = false;
-            return nullptr;
-        }
-        const idx_t col_ids_idx = expr.Binding().column_index;
-        const auto &col_ids = get_.GetColumnIds();
-        if (col_ids_idx >= col_ids.size() || !col_ids[col_ids_idx].HasPrimaryIndex() ||
-            col_ids[col_ids_idx].HasChildren()) {
-            valid_ = false;
-            return nullptr;
-        }
-        const idx_t storage_idx = col_ids[col_ids_idx].GetPrimaryIndex();
-        if (IsVirtualColumn(storage_idx) || storage_idx >= get_.names.size()) {
-            valid_ = false;
-            return nullptr;
-        }
-        expr.SetAlias(get_.names[storage_idx]);
-        seen_col_ref_ = true;
-        return nullptr;
-    }
-
-private:
-    const LogicalGet &get_;
-    bool valid_ = true;
-    bool seen_col_ref_ = false;
-};
+    const auto &expressions = op.Cast<LogicalProjection>().expressions;
+    return std::all_of(expressions.begin(), expressions.end(), [](const auto &expr) {
+        return expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
+    });
+}
 
 bool IsSafeFilterConjunct(const Expression &expr) {
     return !expr.HasSubquery() && !expr.IsAggregate() && !expr.IsWindow() && !expr.HasParameter() &&
@@ -328,12 +301,35 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
     if (op->type == LOGICAL_UNNEST && op->children.size() == 1) {
         auto &unnest = op->Cast<LogicalUnnest>();
         if (unnest.expressions.size() != 1 ||
-            unnest.expressions[0]->GetExpressionType() != ExpressionType::BOUND_UNNEST ||
-            unnest.children[0]->type != LOGICAL_GET) {
+            unnest.expressions[0]->GetExpressionType() != ExpressionType::BOUND_UNNEST) {
             return op;
         }
 
-        auto &get = unnest.children[0]->Cast<LogicalGet>();
+        // Views leave pass-through projections between UNNEST and its scan.
+        // Every alias of the list must be consumed solely by the next link.
+        auto *source = unnest.children[0].get();
+        auto *value = unnest.expressions[0]->Cast<BoundUnnestExpression>().Child().get();
+        vector<BoundColumnRefExpression *> aliases;
+        while (IsPassThrough(*source)) {
+            auto &proj = source->Cast<LogicalProjection>();
+            if (value->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+                return op;
+            }
+            auto &ref = value->Cast<BoundColumnRefExpression>();
+            const auto slot = ref.Binding();
+            if (ref.Depth() != 0 || slot.table_index != proj.table_index ||
+                slot.column_index >= proj.expressions.size() || use_counts.CountFor(slot) != 1 ||
+                std::find(exposed_bindings.begin(), exposed_bindings.end(), slot) != exposed_bindings.end()) {
+                return op;
+            }
+            aliases.push_back(&ref);
+            value = proj.expressions[slot.column_index].get();
+            source = proj.children[0].get();
+        }
+        if (source->type != LOGICAL_GET) {
+            return op;
+        }
+        auto &get = source->Cast<LogicalGet>();
         if (!is_table_scan(get.function) || get.bind_data == nullptr || get.ordinality_idx.IsValid() ||
             get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY ||
             get.table_filters.HasMultiColumnFilters()) {
@@ -349,10 +345,13 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
         }
 
         const auto &bound_unnest = unnest.expressions[0]->Cast<BoundUnnestExpression>();
-        if (bound_unnest.Child()->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+        if (!aliases.empty() && !duckdb_vx_next_rows(table_scan_ffi_bind(get.bind_data.get()))) {
             return op;
         }
-        const auto &col_ref = bound_unnest.Child()->Cast<BoundColumnRefExpression>();
+        if (value->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
+            return op;
+        }
+        auto &col_ref = value->Cast<BoundColumnRefExpression>();
         if (col_ref.Depth() != 0 || col_ref.Binding().table_index != get.table_index ||
             use_counts.CountFor(col_ref.Binding()) != 1 ||
             std::find(exposed_bindings.begin(), exposed_bindings.end(), col_ref.Binding()) !=
@@ -394,9 +393,14 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
             get.table_filters.RemoveFilterByColumnIndex(ProjectionIndex(col_ids_idx));
         }
 
+        aliases.push_back(&col_ref);
+        const auto output = aliases.front()->Binding();
+        for (auto *alias : aliases) {
+            alias->SetReturnType(elem_type);
+        }
         rewritten.push_back(RewrittenUnnest {unnest.unnest_index,
-                                             get.table_index,
-                                             col_ref.Binding().column_index,
+                                             output.table_index,
+                                             output.column_index,
                                              storage_idx,
                                              list_col_name,
                                              elem_type,
@@ -405,8 +409,16 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
         return std::move(unnest.children[0]);
     }
 
-    if (op->type == LOGICAL_FILTER && op->children.size() == 1 && op->children[0]->type == LOGICAL_GET) {
-        auto &get = op->children[0]->Cast<LogicalGet>();
+    if (op->type == LOGICAL_FILTER && op->children.size() == 1 && !rewritten.empty()) {
+        auto *source = op->children[0].get();
+        const auto *proj = IsPassThrough(*source) ? &source->Cast<LogicalProjection>() : nullptr;
+        while (IsPassThrough(*source)) {
+            source = source->children[0].get();
+        }
+        if (source->type != LOGICAL_GET) {
+            return op;
+        }
+        auto &get = source->Cast<LogicalGet>();
         const bool is_rewritten_get = std::any_of(
             rewritten.begin(), rewritten.end(), [&](const RewrittenUnnest &r) { return r.get_ptr == &get; });
         if (!is_rewritten_get) {
@@ -418,8 +430,7 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
         for (auto it = filter.expressions.begin(); it != filter.expressions.end();) {
             if (IsSafeFilterConjunct(**it)) {
                 auto copy = (*it)->Copy();
-                FilterAliasNormalizer normalizer(get);
-                if (normalizer.Normalize(copy) && unnest_pushdown_filter(get, *copy)) {
+                if (InlineProjectionRefs(copy, proj, get) && unnest_pushdown_filter(get, *copy)) {
                     it = filter.expressions.erase(it);
                     continue;
                 }
@@ -430,6 +441,11 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
         if (filter.expressions.empty()) {
             if (!filter.HasProjectionMap()) {
                 return std::move(filter.children[0]);
+            }
+            if (proj) {
+                // The map indexes projection outputs, not scan slots.
+                filter.expressions.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+                return op;
             }
             const auto cur_bindings = get.GetColumnBindings();
             vector<ProjectionIndex> next_proj;

@@ -374,6 +374,17 @@ fn next_computed_and_unnested_slots_match_native() -> VortexResult<()> {
         }
         check_rows(&rows(&conn, &native)?, &rows(&conn, &next)?, query);
     }
+    conn.query(&format!("CREATE VIEW v AS SELECT xs AS entries, id FROM next_parquet('{path}')"))?;
+    for (sql, push) in [
+        ("SELECT id,x FROM (SELECT id,unnest(entries) x FROM @) WHERE x>1 ORDER BY id,x", true),
+        ("SELECT id,x,length(entries) FROM (SELECT *,unnest(entries) x FROM @) ORDER BY id,x", false),
+    ] {
+        let native = sql.replace('@', &format!("(SELECT xs AS entries, id FROM read_parquet('{path}'))"));
+        let next = sql.replace('@', "v");
+        let plan = format!("{:?}", rows(&conn, &format!("EXPLAIN {next}"))?);
+        assert_eq!(plan.contains("Unnest: xs"), push, "{plan}");
+        check_rows(&rows(&conn, &native)?, &rows(&conn, &next)?, sql);
+    }
     Ok(())
 }
 
