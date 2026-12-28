@@ -71,6 +71,9 @@ impl Checked {
     }
 
     pub(crate) fn offer(&self, file: LocalReader) {
+        if self.active.load(SeqCst) == 0 || self.closed.load(SeqCst) {
+            return;
+        }
         self.file.store(Some(Arc::new(file)));
         if self.closed.load(SeqCst) || self.active.load(SeqCst) == 0 {
             self.file.store(None);
@@ -173,17 +176,19 @@ impl Host {
 
     /// One batch after each step and completion, including the last step before waiting.
     fn keep_reading(self: &Arc<Self>, budget: Option<&mut usize>) -> VortexResult<()> {
-        // One local attempt is part of the poll budget. On a short read
-        // the same reader and its buffer continue on the blocking pool.
+        // Pull on the same checked file while this turn lasts. A short
+        // read moves with its buffer to the blocking pool.
         let mut resume = None;
         if let Some(left) = budget
             && *left != 0 && self.local && self.scan.more_reads() != 0
             && let Some(mut file) = self.readers.checked.file.load().as_ref().and_then(|r| r.lend())
-            && let Some(read) = self.scan.next_read(now())
         {
-            *left -= 1;
-            if let Some(read) = self.local(read, &mut file, false) {
-                resume = Some((read, file));
+            while *left > 0 && let Some(read) = self.scan.next_read(now()) {
+                *left -= 1;
+                if let Some(read) = self.local(read, &mut file, false) {
+                    resume = Some((read, file));
+                    break;
+                }
             }
         }
         let batch = self.readers.queue.fill(&self.scan);
