@@ -3,6 +3,7 @@
 
 mod list;
 mod pages;
+mod streams;
 mod values;
 
 use std::ops::Range;
@@ -67,7 +68,7 @@ struct Nested<'a> {
 /// the projected value and every nullable ancestor on this path.
 enum Anchor {
     Batch(Cell<RecordBatch>),
-    Levels(Cell<list::Column>),
+    Levels(Cell<streams::Column>),
 }
 
 impl Anchor {
@@ -78,7 +79,7 @@ impl Anchor {
                 let array = descend(&batch, depth);
                 Ok(BoolArray::from_iter((0..array.len()).map(|i| array.is_valid(i))).into_array())
             }),
-            Self::Levels(cell) => list::Column::flags(cell.clone(), depth, rows),
+            Self::Levels(cell) => streams::Column::flags(cell.clone(), depth, rows),
         }
     }
 
