@@ -29,13 +29,14 @@ fn generated_partition_proofs() -> VortexResult<()> {
             7 => ("int", "truncate[7]"),
             _ => ("long", "truncate[7]"),
         };
-        let schema:crate::metadata::Schema=serde_json::from_value(serde_json::json!({"schema-id":1,"fields":[{"id":1,"name":"x","required":false,"type":kind}]})).unwrap();
+        let schema:crate::metadata::Schema=serde_json::from_value(serde_json::json!({"schema-id":1,"fields":[{"id":1,"name":"x","required":false,"type":kind}]})).expect("fixture schema");
         let evolution = schema.evolution(&session)?;
         let ty = &evolution.fields()[0].dtype;
+        let int = |v: i64| i32::try_from(v).expect("generated value fits Iceberg int");
         let text = |n: i64| {
             format!(
                 "é{}{}",
-                char::from_u32(0x400 + n.rem_euclid(17) as u32).unwrap(),
+                char::from_u32(0x400 + u32::try_from(n.rem_euclid(17)).expect("nonnegative remainder")).expect("valid Cyrillic code point"),
                 n
             )
         };
@@ -51,8 +52,8 @@ fn generated_partition_proofs() -> VortexResult<()> {
         };
         let scalar = |v: i64| match kind {
             "string" => Scalar::from(text(v)),
-            "int" | "date" => decode_bound(ty, &(v as i32).to_le_bytes(), true).unwrap(),
-            _ => decode_bound(ty, &v.to_le_bytes(), true).unwrap(),
+            "int" | "date" => decode_bound(ty, &int(v).to_le_bytes(), true).expect("32-bit bound"),
+            _ => decode_bound(ty, &v.to_le_bytes(), true).expect("64-bit bound"),
         };
         let null = pick(11) == 0;
         let value = if null {
@@ -60,10 +61,10 @@ fn generated_partition_proofs() -> VortexResult<()> {
         } else {
             match t {
                 "truncate[2]" => Value::String(text(x).chars().take(2).collect()),
-                "truncate[7]" if kind == "int" => Value::Int((x - x.rem_euclid(7)) as i32),
+                "truncate[7]" if kind == "int" => Value::Int(int(x - x.rem_euclid(7))),
                 "truncate[7]" => Value::Long(x - x.rem_euclid(7)),
                 "bucket[37]" => Value::Int(
-                    ((murmur3::murmur3_32(&mut &x.to_le_bytes()[..], 0).unwrap() & 0x7fffffff) % 37)
+                    ((murmur3::murmur3_32(&mut &x.to_le_bytes()[..], 0).expect("hash in-memory bytes") & 0x7fffffff) % 37)
                         as i32,
                 ),
                 _ => {
@@ -72,10 +73,10 @@ fn generated_partition_proofs() -> VortexResult<()> {
                     } else {
                         x
                     };
-                    let date = DateTime::from_timestamp_micros(micros).unwrap();
+                    let date = DateTime::from_timestamp_micros(micros).expect("generated timestamp");
                     Value::Int(match t {
-                        "hour" => micros.div_euclid(3_600_000_000) as i32,
-                        "day" => micros.div_euclid(86_400_000_000) as i32,
+                        "hour" => int(micros.div_euclid(3_600_000_000)),
+                        "day" => int(micros.div_euclid(86_400_000_000)),
                         "month" => (date.year() - 1970) * 12 + date.month0() as i32,
                         _ => date.year() - 1970,
                     })
@@ -138,14 +139,14 @@ fn generated_partition_proofs() -> VortexResult<()> {
         for c in conditions.iter() {
             let proof = c.prove(
                 0..Directory::STRIDE,
-                &[(c.fields().next().unwrap(), &z)],
+                &[(c.fields().next().expect("predicate on x"), &z)],
                 &mut ctx,
             )?;
             assert!(
                 proof.permits(0, hit),
                 "case {case} {kind} {t} {x} {y} {value:?}"
             );
-            let proof = c.prove(0..1, &[(c.fields().next().unwrap(), &m)], &mut ctx)?;
+            let proof = c.prove(0..1, &[(c.fields().next().expect("predicate on x"), &m)], &mut ctx)?;
             assert!(
                 proof.permits(0, hit),
                 "manifest case {case} {kind} {t} {x} {y} {value:?}"
