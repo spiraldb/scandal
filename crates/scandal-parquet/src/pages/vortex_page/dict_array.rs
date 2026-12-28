@@ -1,6 +1,8 @@
 //! Direct Vortex [`DictArray`] emission when in-memory Parquet page headers prove all touched
 //! data pages are dictionary-encoded, even when writers (e.g. DuckDB) omit `encoding_stats`.
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{_mm512_mask_compressstoreu_epi32, _mm512_maskz_expandloadu_epi32, _pext_u64};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -421,6 +423,12 @@ fn append_nullable_dict_codes(
                     "Dictionary code out of bounds (dict_len = {dict_len})"
                 );
             }
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("bmi2") {
+                // SAFETY: checked the target feature.
+                unsafe { expand(&sub_valid, None, present, codes) };
+                return Ok(());
+            }
             scatter_slice_into(&sub_valid, present, codes);
         } else {
             let mut cursor = SelectedCodes::new(encoded, present_count)?;
@@ -460,6 +468,21 @@ fn append_nullable_dict_codes(
         scratch.clear();
         HybridRleDecoder::decode_u32_append(stream, width, unpack_end, None, scratch)?;
         let values = scratch.as_slice();
+        #[cfg(target_arch = "x86_64")]
+        if dict_len != 0
+            && std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("bmi2")
+        {
+            let first = codes.len();
+            // SAFETY: checked both target features.
+            unsafe {
+                expand(&present, Some((&selection, out_valid)), &values[start..], codes);
+            }
+            if let Some(&max) = codes.as_slice()[first..].iter().max() {
+                check(max)?;
+            }
+            return Ok(());
+        }
         gather_selected(&present, &selection, start, codes, out_valid, |i| {
             check(values[i])
         })
@@ -468,6 +491,59 @@ fn append_nullable_dict_codes(
         gather_selected(&present, &selection, start, codes, out_valid, |i| {
             check(cursor.code(i)?)
         })
+    }
+}
+
+/// Expand physical codes into logical rows and compact the selected lanes.
+/// A short last word is padded with zeros in both masks.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,bmi2")]
+fn expand(
+    present: &BitBuffer,
+    selected: Option<(&BitBuffer, &mut BitBufferMut)>,
+    mut input: &[u32],
+    codes: &mut BufferMut<u32>,
+) {
+    let first = codes.len();
+    let count = selected.as_ref().map_or(present.len(), |(s, _)| s.true_count());
+    codes.push_n(0, count);
+    let mut output = &mut codes.as_mut_slice()[first..];
+    let masks = selected.as_ref().map(|(rows, _)| rows.chunks());
+    let mut keep = masks.as_ref().zip(selected).map(|(rows, (_, validity))| {
+        validity.append_n(true, count);
+        (rows.iter_padded(), validity)
+    });
+    for (i, word) in present.chunks().iter_padded().enumerate() {
+        let n = (present.len() - i * 64).min(64);
+        if n == 0 {
+            break;
+        }
+        let selected = if let Some((rows, validity)) = &mut keep {
+            let rows = rows.next().unwrap_or_default();
+            let base = validity.len() - output.len();
+            let mut nulls = _pext_u64(!word, rows);
+            while nulls != 0 {
+                validity.unset(base + nulls.trailing_zeros() as usize);
+                nulls &= nulls - 1;
+            }
+            rows
+        } else {
+            u64::MAX >> (64 - n)
+        };
+        for shift in (0..n).step_by(16) {
+            let load = (word >> shift) as u16;
+            let store = (selected >> shift) as u16;
+            let (src, rest) = input.split_at(load.count_ones() as usize);
+            input = rest;
+            let (dst, rest) = output.split_at_mut(store.count_ones() as usize);
+            output = rest;
+            // SAFETY: the instructions touch exactly popcount(mask) consecutive
+            // elements, checked by the slice splits, with no alignment requirement.
+            unsafe {
+                let values = _mm512_maskz_expandloadu_epi32(load, src.as_ptr().cast());
+                _mm512_mask_compressstoreu_epi32(dst.as_mut_ptr().cast(), store, values);
+            }
+        }
     }
 }
 
@@ -513,6 +589,38 @@ pub(super) fn gather_selected<T: Copy + Default + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn expand_matches_packed_rows() {
+        if !(std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("bmi2")) {
+            return;
+        }
+        for seed in 0..2000usize {
+            let len = seed % 269;
+            let valid = BitBuffer::collect_bool(len + 3, |i| i % (1 + seed % 19) != 0)
+                .slice(3..len + 3);
+            let rows = BitBuffer::collect_bool(len + 5, |i| i % (1 + seed % 23) != 0)
+                .slice(5..len + 5);
+            let values = (1..=valid.true_count() as u32).collect::<Vec<_>>();
+            let mut codes = BufferMut::empty();
+            let mut out = BitBufferMut::with_capacity(len);
+            // SAFETY: checked both target features.
+            unsafe { expand(&valid, Some((&rows, &mut out)), &values, &mut codes) };
+            let out = out.freeze();
+            assert_eq!(out.len(), rows.true_count());
+            let mut input = values.iter();
+            let mut dst = 0;
+            for (keep, present) in rows.iter().zip(valid.iter()) {
+                let value = if present { *input.next().unwrap() } else { 0 };
+                if keep {
+                    assert_eq!(out.value(dst), present);
+                    assert_eq!(codes.as_slice()[dst], value);
+                    dst += 1;
+                }
+            }
+        }
+    }
 
     #[test]
     fn selected_codes_rank_across_unaligned_words() -> VortexResult<()> {
