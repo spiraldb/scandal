@@ -371,6 +371,16 @@ impl Condition {
         zones: &[(&Path, &ZoneTable)],
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Conclusion> {
+        self.prove_in(rows.start, rows, zones, ctx)
+    }
+
+    pub(crate) fn prove_in(
+        &self,
+        base: u64,
+        rows: Range<u64>,
+        zones: &[(&Path, &ZoneTable)],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Conclusion> {
         let mut facts = Facts::default();
         for &(path, table) in zones {
             let Some(dtype) = self.dtype(path) else {
@@ -382,7 +392,7 @@ impl Condition {
             );
             facts.meet(
                 rows.clone(),
-                &Runs::zones(path.clone(), rows.start, table, ctx)?,
+                &Runs::zones_in(path.clone(), base, table, rows.clone(), ctx)?,
             );
         }
         self.judge(&facts, rows, false, ctx)

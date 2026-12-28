@@ -296,7 +296,7 @@ impl File {
                 let (mut decided, mut rejected) = (0, 0);
                 if let Some(table) = program.table(cell, &at) {
                     tables.bounds.push((range.clone(), vec![(*col, table)]));
-                    let next = program.judge(&mut tables)?;
+                    let next = program.judge_in(&mut tables, before.bounds())?;
                     let (_, accept, reject) = &next.1[id.0 as usize];
                     rejected = before.intersect(reject).len();
                     decided = before.len() - before.difference(reject).difference(accept).len();
