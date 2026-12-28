@@ -1015,6 +1015,7 @@ impl super::TableBindState {
         &self,
         context: cpp::duckdb_client_context,
         state: &mut super::TakeState,
+        fields: &[usize],
         id: u64,
         ids: &[u64],
         chunk: &mut DataChunkRef,
@@ -1055,7 +1056,7 @@ impl super::TableBindState {
                 notify: Arc::new(move || wake.wake_by_ref()),
                 ..Config::new(files.session.clone())
             };
-            let fields = (0..bound.plan.dtype().as_struct_fields().names().len()).collect();
+            let fields = fields.to_vec();
             let gather =
                 scandal_next::gather::Gather::open(Arc::clone(&bound.plan), fields, config)?;
             *state = Some((gather, latch));
@@ -1083,6 +1084,10 @@ impl super::TableBindState {
                 let live = (0..keep.len() as u32).filter(|i| missing.next_if_eq(i).is_none());
                 for (out, i) in keep.iter_mut().zip(live) {
                     *out = i;
+                }
+                if fields.is_empty() {
+                    chunk.set_len(batch.array.len());
+                    return Ok(());
                 }
                 let mut exporter = super::ArrayExporter::try_new_from_array(
                     batch.array,

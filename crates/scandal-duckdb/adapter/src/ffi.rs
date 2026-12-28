@@ -649,6 +649,8 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
     table: *const c_void,
     context: cpp::duckdb_client_context,
     state: *mut c_void,
+    fields: *const usize,
+    nfields: usize,
     id: u64,
     ids: *const u64,
     count: usize,
@@ -677,7 +679,21 @@ pub unsafe extern "C-unwind" fn duckdb_table_take(
         )
     };
     try_or_else(error, (), || {
-        table.take(context, unsafe { &mut *state.cast() }, id, ids, chunk, keep)
+        // SAFETY: local storage owns nfields projected column indices.
+        let fields = if nfields == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(fields, nfields) }
+        };
+        table.take(
+            context,
+            unsafe { &mut *state.cast() },
+            fields,
+            id,
+            ids,
+            chunk,
+            keep,
+        )
     });
 }
 

@@ -164,6 +164,8 @@ extern
 void duckdb_table_take(const void *table,
                        duckdb_client_context context,
                        void *state,
+                       const size_t *fields,
+                       size_t nfields,
                        uint64_t id,
                        const uint64_t *ids,
                        size_t count,
