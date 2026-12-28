@@ -2,11 +2,11 @@
 //! A host steps it, asks for each read when it can start one, and hands over what lands. Nothing
 //! here waits or runs on its own.
 
-use crate::scan::{Memory, Read};
 use super::Bytes;
-use scandal_next_core::seam::Buffer;
+use crate::scan::{Memory, Read};
 use futures::{StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
+use scandal_next_core::seam::Buffer;
 use scandal_next_core::work::Charge;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -103,9 +103,7 @@ impl Landed {
                 .iter()
                 .find(|(s, _)| s.object == span.object && (s.offset..end(s)).contains(&at))?;
             let stop = end(piece).min(end(&span));
-            parts.push(
-                bytes.slice((at - piece.offset) as usize..(stop - piece.offset) as usize),
-            );
+            parts.push(bytes.slice((at - piece.offset) as usize..(stop - piece.offset) as usize));
             at = stop;
         }
         Some(Bytes::concat(&parts))
@@ -352,7 +350,9 @@ impl<T: Send + Sync + 'static> Load<T> {
         mut wait: impl FnMut() -> VortexResult<()>,
     ) -> VortexResult<Arc<T>> {
         loop {
-            if let Some(value) = self.step()? { return Ok(value); }
+            if let Some(value) = self.step()? {
+                return Ok(value);
+            }
             let mut progress = false;
             while let Some(request) = self.next_read() {
                 progress = true;
@@ -363,7 +363,9 @@ impl<T: Send + Sync + 'static> Load<T> {
                     break;
                 }
             }
-            if !progress { wait()? }
+            if !progress {
+                wait()?
+            }
         }
     }
 
@@ -378,7 +380,9 @@ impl<T: Send + Sync + 'static> Load<T> {
     {
         let mut reads = FuturesUnordered::new();
         loop {
-            if let Some(value) = self.step()? { return Ok(value); }
+            if let Some(value) = self.step()? {
+                return Ok(value);
+            }
             while let Some(request) = self.next_read() {
                 let future = read(request.span());
                 reads.push(async move { request.complete(0, future.await) });

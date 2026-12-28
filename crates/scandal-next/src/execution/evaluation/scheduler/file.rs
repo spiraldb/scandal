@@ -316,7 +316,8 @@ impl Scheduler {
                 vortex_ensure!(
                     !index.snapshot.revision.is_empty()
                         && matches!(scope.names.source(index.object), scope::Source::Named(pin, _) if *pin == index.snapshot),
-                    "index snapshot mismatch for object {}", index.object
+                    "index snapshot mismatch for object {}",
+                    index.object
                 );
                 indexes.push((
                     range,

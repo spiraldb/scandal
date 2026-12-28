@@ -660,7 +660,10 @@ fn first_trip(bytes: u64, payload: bool) {
     let config = Config {
         workers: 1,
         reads: 16,
-        link: LinkEstimate { latency_ns: 1_000_000, bytes_per_s: bytes * 1000 },
+        link: LinkEstimate {
+            latency_ns: 1_000_000,
+            bytes_per_s: bytes * 1000,
+        },
         ..Config::new(scandal::session::new_scan_session())
     };
     let scan = scan::Scan::open(plan, query, config).unwrap();

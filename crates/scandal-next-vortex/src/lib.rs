@@ -5,8 +5,8 @@
 
 mod column;
 mod file;
-mod footer;
 mod flat;
+mod footer;
 mod stats;
 
 pub use file::{open, open_tail};

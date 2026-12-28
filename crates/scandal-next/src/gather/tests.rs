@@ -1,5 +1,7 @@
 use super::*;
-use crate::plan::{Bound, Cell, Children, Codec, ColumnPlan, Directory, Object, Opening, Run, Step};
+use crate::plan::{
+    Bound, Cell, Children, Codec, ColumnPlan, Directory, Object, Opening, Run, Step,
+};
 use crate::seam::Load;
 use crate::values::Store;
 use scandal_next_core::Estimate;
@@ -1021,7 +1023,9 @@ fn later_short_read_does_not_hide_a_wider_cached_range() {
     })
     .unwrap();
     let bank = g.io.memory.clone();
-    let crate::plan::Input::Bytes(shared) = bytes.input(true) else { panic!() };
+    let crate::plan::Input::Bytes(shared) = bytes.input(true) else {
+        panic!()
+    };
     drop(g);
     assert_eq!(bank.drawn(), 0);
     assert_eq!(shared.as_slice(), &[2, 3, 4]);
@@ -1490,8 +1494,12 @@ fn endpoints_do_not_request_the_middle() {
 #[test]
 fn repeated_projection_decodes_one_field() {
     let (source, _) = fixture(1 << 20);
-    let g = Gather::open(source.plan.clone(), vec![0, 0],
-        Config::new(scandal::session::new_scan_session())).unwrap();
+    let g = Gather::open(
+        source.plan.clone(),
+        vec![0, 0],
+        Config::new(scandal::session::new_scan_session()),
+    )
+    .unwrap();
     g.announce(0, Arc::from([0, 2])).unwrap();
     first_wave(&g);
     assert_eq!(g.stats().pages_decoded, 1);
@@ -1511,7 +1519,11 @@ impl Codec for RejectMiddle {
         Ok(Step::Ready((), 0))
     }
 
-    fn decode(&self, run: Run<'_, ()>, _: &mut ExecutionCtx) -> VortexResult<vortex_array::ArrayRef> {
+    fn decode(
+        &self,
+        run: Run<'_, ()>,
+        _: &mut ExecutionCtx,
+    ) -> VortexResult<vortex_array::ArrayRef> {
         self.0.fetch_add(1, Relaxed);
         let piece = run.iter().next().unwrap();
         vortex_ensure!(!piece.mask.value(1), "bad middle lane");
@@ -1522,7 +1534,14 @@ impl Codec for RejectMiddle {
 #[test]
 fn a_speculative_lane_cannot_fail_the_head() {
     let codec = Arc::new(RejectMiddle(AtomicUsize::default()));
-    let leaf = codec.leaf(0, Span { object: 0, offset: 0, len: 3 });
+    let leaf = codec.leaf(
+        0,
+        Span {
+            object: 0,
+            offset: 0,
+            len: 3,
+        },
+    );
     let g = one_column(
         Arc::new(ColumnPlan::leaf(3, leaf)),
         Config::new(scandal::session::new_scan_session()),
@@ -1530,7 +1549,9 @@ fn a_speculative_lane_cannot_fail_the_head() {
     g.announce(0, Arc::from([0, 2])).unwrap();
     g.announce(1, Arc::from([1; 16])).unwrap();
     first_wave(&g);
-    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
+        panic!()
+    };
     assert_eq!(values(&batch, &g), [0, 2]);
     assert_eq!(codec.0.load(Relaxed), 2);
     g.cancel(1);
@@ -1543,7 +1564,9 @@ fn a_stream_hands_off_blocks_until_demand_moves() {
         g.announce(id, Arc::from([0, 1, 2])).unwrap();
         if id >= 7 {
             first_wave(&g);
-            let Poll::Ready(Some(out)) = g.pop().unwrap() else { panic!() };
+            let Poll::Ready(Some(out)) = g.pop().unwrap() else {
+                panic!()
+            };
             assert_eq!(out.id, id - 7);
             assert_eq!(values(&out, &g), [0, 1, 2]);
         }

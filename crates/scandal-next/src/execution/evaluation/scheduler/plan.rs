@@ -32,9 +32,12 @@ pub(in crate::execution::evaluation) struct Tables {
 
 impl Tables {
     pub(in crate::execution::evaluation) fn live(&self, rows: u64) -> RowSet {
-        self.answers.1.iter().fold(RowSet::from_range(0..rows), |rows, (_, _, reject)| {
-            rows.difference(reject)
-        })
+        self.answers
+            .1
+            .iter()
+            .fold(RowSet::from_range(0..rows), |rows, (_, _, reject)| {
+                rows.difference(reject)
+            })
     }
 
     pub(in crate::execution::evaluation) fn indexes(&mut self, node: &Plan, range: Range<u64>) {
@@ -459,7 +462,10 @@ impl Program {
         }
     }
 
-    pub(in crate::execution::evaluation) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<Answers>> {
+    pub(in crate::execution::evaluation) fn judge(
+        &self,
+        tables: &mut Tables,
+    ) -> VortexResult<Arc<Answers>> {
         self.judge_in(tables, None)
     }
 

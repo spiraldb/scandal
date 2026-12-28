@@ -70,44 +70,78 @@ impl Host {
             workers: n,
             reads: depth,
             bank: Some(bank),
-            ring: Some(Arc::new(move |i| { ring.fetch_or(1 << i, Relaxed); })),
-            reader: Arc::new(move || { reader.fetch_or(READER, Relaxed); }),
+            ring: Some(Arc::new(move |i| {
+                ring.fetch_or(1 << i, Relaxed);
+            })),
+            reader: Arc::new(move || {
+                reader.fetch_or(READER, Relaxed);
+            }),
             ..Config::new(session.clone())
         };
         let mark = Arc::new(AtomicI64::new(6));
         if matches!(kind, Input::Load) {
-            let spans = (0..3).map(|i| Span { object: 0, offset: i * 100, len: 4 }).collect::<Vec<_>>();
+            let spans = (0..3)
+                .map(|i| Span {
+                    object: 0,
+                    offset: i * 100,
+                    len: 4,
+                })
+                .collect::<Vec<_>>();
             let cell = Cell::read(spans, |_| Ok(Step::Ready((), 0)));
             let bell = ready.clone();
             ready.store(1, Relaxed);
             let load = crate::seam::Load::with_bank(
-                &cell, session, &[], config.bank.unwrap(),
-                move || { bell.fetch_or(READER, Relaxed); },
+                &cell,
+                session,
+                &[],
+                config.bank.unwrap(),
+                move || {
+                    bell.fetch_or(READER, Relaxed);
+                },
             );
             return Self {
-                ready, seats: 1, depth, flying: vec![],
-                job: Job::Load(Box::new(load)), mark, cancelled: false,
+                ready,
+                seats: 1,
+                depth,
+                flying: vec![],
+                job: Job::Load(Box::new(load)),
+                mark,
+                cancelled: false,
             };
         }
-        let files = if matches!(kind, Input::Scan | Input::Directory) { 1 + r.pick(3) } else { 1 };
-        let groups = (0..files).map(|f| {
-            let offset = f as u64 * 1_000_000;
-            let mut col = |base| {
-                let mut ends = vec![];
-                let stride = 1 + r.pick(5) as u64;
-                ends.extend((stride..6).step_by(stride as usize));
-                ends.push(6);
-                ints(0..6, &ends, offset + base)
-            };
-            table(vec![col(0), col(100000)])
-        }).collect::<Vec<_>>();
+        let files = if matches!(kind, Input::Scan | Input::Directory) {
+            1 + r.pick(3)
+        } else {
+            1
+        };
+        let groups = (0..files)
+            .map(|f| {
+                let offset = f as u64 * 1_000_000;
+                let mut col = |base| {
+                    let mut ends = vec![];
+                    let stride = 1 + r.pick(5) as u64;
+                    ends.extend((stride..6).step_by(stride as usize));
+                    ends.push(6);
+                    ints(0..6, &ends, offset + base)
+                };
+                table(vec![col(0), col(100000)])
+            })
+            .collect::<Vec<_>>();
         let dtype = groups[0].dtype().clone();
         let plan = match kind {
             Input::Directory => {
-                let cells = groups.into_iter().enumerate().map(|(i, file)| {
-                    let span = Span { object: 0, offset: 500_000 + i as u64, len: 1 };
-                    Cell::read(span, move |_| Ok(Step::Ready(file.clone(), 0)))
-                }).collect();
+                let cells = groups
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, file)| {
+                        let span = Span {
+                            object: 0,
+                            offset: 500_000 + i as u64,
+                            len: 1,
+                        };
+                        Cell::read(span, move |_| Ok(Step::Ready(file.clone(), 0)))
+                    })
+                    .collect();
                 Arc::new(crate::plan::Directory::plan(dtype, cells))
             }
             Input::Scan => Arc::new(Plan::concat(dtype, groups).unwrap()),
@@ -118,13 +152,20 @@ impl Host {
         if matches!(kind, Input::Gather) {
             let g = crate::gather::Gather::open(plan.clone(), vec![0, 1], config).unwrap();
             for id in 0..3 {
-                let rows = (0..3).map(|_| r.pick(plan.rows() as usize) as u64).collect::<Vec<_>>();
+                let rows = (0..3)
+                    .map(|_| r.pick(plan.rows() as usize) as u64)
+                    .collect::<Vec<_>>();
                 g.announce(id, rows.into()).unwrap();
             }
             g.end();
             return Self {
-                ready, seats, depth, flying: vec![],
-                job: Job::Gather(g), mark, cancelled: false,
+                ready,
+                seats,
+                depth,
+                flying: vec![],
+                job: Job::Gather(g),
+                mark,
+                cancelled: false,
             };
         }
         let wanted = match r.pick(4) {
@@ -146,7 +187,9 @@ impl Host {
         let query = Query {
             rows: None,
             filter: (r.pick(2) == 0).then(|| {
-                vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit(1i64)).bind(root).unwrap()
+                vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit(1i64))
+                    .bind(root)
+                    .unwrap()
             }),
             ordered: r.pick(2) == 0,
             wanted,
@@ -159,7 +202,15 @@ impl Host {
             let seat = worker.seat().unwrap();
             workers[seat] = Some(worker);
         }
-        Self { ready, seats, depth, flying: vec![], job: Job::Scan(Some(scan), workers), mark, cancelled: false }
+        Self {
+            ready,
+            seats,
+            depth,
+            flying: vec![],
+            job: Job::Scan(Some(scan), workers),
+            mark,
+            cancelled: false,
+        }
     }
 
     fn runnable(&self) -> usize {
@@ -262,7 +313,11 @@ impl Host {
             Ok(Progress::Idle) => return Event::Idle(i),
             Ok(p) => {
                 self.ready.fetch_or(bit, Relaxed);
-                return if matches!(p, Progress::Continue) { Event::Again(i) } else { Event::Output(i) };
+                return if matches!(p, Progress::Continue) {
+                    Event::Again(i)
+                } else {
+                    Event::Output(i)
+                };
             }
             Err(e) => panic!("{e}"),
         }
@@ -280,26 +335,34 @@ impl Host {
 fn simulate(seed: u64, session: &VortexSession, inputs: [Input; 2], tick: u64) {
     let mut r = Dice(seed + 1);
     let bank = scan::Memory::new([1, 4, 32, 256, 65536][r.pick(5)]);
-    let mut hosts = (0..1 + r.pick(2)).map(|i| {
-        Host::new(&mut r, bank.clone(), session, inputs[i])
-    }).collect::<Vec<_>>();
+    let mut hosts = (0..1 + r.pick(2))
+        .map(|i| Host::new(&mut r, bank.clone(), session, inputs[i]))
+        .collect::<Vec<_>>();
     let mut log = VecDeque::with_capacity(50);
     let clock = std::cell::Cell::new(0);
     for _ in 0..10000 {
         let first = r.pick(hosts.len());
-        let Some(i) = [first, 0, hosts.len()-1].into_iter().find(|&i| {
-            hosts[i].runnable() != 0 || !hosts[i].flying.is_empty()
-        }) else {
-            if hosts.iter().all(|h| h.seats == 0) { return }
+        let Some(i) = [first, 0, hosts.len() - 1]
+            .into_iter()
+            .find(|&i| hosts[i].runnable() != 0 || !hosts[i].flying.is_empty())
+        else {
+            if hosts.iter().all(|h| h.seats == 0) {
+                return;
+            }
             break;
         };
         clock.set(clock.get() + 1 + r.pick(100_000) as u64);
         let h = &mut hosts[i];
         let event = h.turn(&mut r, &clock, tick);
-        if log.len() == 50 { log.pop_front(); }
+        if log.len() == 50 {
+            log.pop_front();
+        }
         log.push_back((i, event, h.seats, h.runnable(), bank.drawn()));
     }
-    panic!("seed {seed}, bank {}, last turns (host, event, seats, runnable, drawn) {log:?}", bank.capacity());
+    panic!(
+        "seed {seed}, bank {}, last turns (host, event, seats, runnable, drawn) {log:?}",
+        bank.capacity()
+    );
 }
 
 #[test]

@@ -641,7 +641,10 @@ impl File {
                 let peers = if d.io.landed.load(Relaxed) == 0 {
                     d.groups.len() - self.g
                 } else {
-                    1 + d.groups.len().saturating_sub(d.records.files.load(Relaxed) as usize)
+                    1 + d
+                        .groups
+                        .len()
+                        .saturating_sub(d.records.files.load(Relaxed) as usize)
                 } as f64;
                 let mut payload = (left / peers - trip.work).max(0.);
                 let mut survive = live;

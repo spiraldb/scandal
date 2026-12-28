@@ -99,12 +99,18 @@ fn is_deleted_entry(value: &Value) -> bool {
 impl SelectedSnapshot {
     /// Register the required subset before scheduling reads. Delete manifests
     /// can still reference files in an excluded data manifest.
-    pub fn matching_manifests(&mut self, bytes: &[u8], mut keep: impl FnMut(&Manifest) -> bool) -> VortexResult<Vec<Manifest>> {
+    pub fn matching_manifests(
+        &mut self,
+        bytes: &[u8],
+        mut keep: impl FnMut(&Manifest) -> bool,
+    ) -> VortexResult<Vec<Manifest>> {
         let mut manifests = self.manifests(bytes)?;
         let total = manifests.len();
         manifests.retain(|m| m.content != 0 || keep(m));
         self.pruned = total != manifests.len();
-        if !manifests.iter().any(|m| m.content == 0) { manifests.clear(); }
+        if !manifests.iter().any(|m| m.content == 0) {
+            manifests.clear();
+        }
         self.expected = Some(manifests.clone());
         Ok(manifests)
     }

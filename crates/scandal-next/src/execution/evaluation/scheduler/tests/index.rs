@@ -14,27 +14,55 @@ fn run_case(mut seed: u64, stale: bool, cost: u64) -> VortexResult<(Vec<u64>, Ve
     let hits = set();
     let deleted = set();
     let coverage = set();
-    let candidates = if exact { hits.clone() } else { hits.union(&set()) };
+    let candidates = if exact {
+        hits.clone()
+    } else {
+        hits.union(&set())
+    };
     let rows = coverage.intersect(&candidates);
-    let expected: Vec<_> = (0..n).filter(|&r| hits.contains(r) && !deleted.contains(r)).collect();
+    let expected: Vec<_> = (0..n)
+        .filter(|&r| hits.contains(r) && !deleted.contains(r))
+        .collect();
     let key = ColumnPlan::array(
         n,
         DType::Primitive(PType::I64, NonNullable),
-        Span { object: 0, offset: 0, len: 65536 },
+        Span {
+            object: 0,
+            offset: 0,
+            len: 65536,
+        },
         move |_| {
             let values = (0..n).map(|r| i64::from(hits.contains(r)));
             Ok(PrimitiveArray::from_iter(values).into_array())
         },
     );
     let plan = table(vec![Arc::new(key), ints(0..64, &[64], 90000)]);
-    let filter = vortex_expr::eq(vortex_expr::col("a"), vortex_expr::lit(1i64)).bind(plan.dtype())?;
-    let object = Object { name: vec![0], revision: vec![1] };
-    let answer = Cell::read(Span { object: 1, offset: 0, len: 1 }, move |_| {
-        Ok(Step::Ready(Candidates { coverage: coverage.clone(), rows: rows.clone(), exact }, 0))
-    });
+    let filter =
+        vortex_expr::eq(vortex_expr::col("a"), vortex_expr::lit(1i64)).bind(plan.dtype())?;
+    let object = Object {
+        name: vec![0],
+        revision: vec![1],
+    };
+    let answer = Cell::read(
+        Span {
+            object: 1,
+            offset: 0,
+            len: 1,
+        },
+        move |_| {
+            Ok(Step::Ready(
+                Candidates {
+                    coverage: coverage.clone(),
+                    rows: rows.clone(),
+                    exact,
+                },
+                0,
+            ))
+        },
+    );
     let index = Index::new(0, object.clone(), filter.clone(), cost, answer);
-    let plan = Plan::deleting(plan, Cell::ready(deleted))?
-        .with_evidence(Evidence::Index(Arc::new(index)));
+    let plan =
+        Plan::deleting(plan, Cell::ready(deleted))?.with_evidence(Evidence::Index(Arc::new(index)));
     let query = Query {
         rows: None,
         filter: Some(filter),
@@ -45,10 +73,20 @@ fn run_case(mut seed: u64, stale: bool, cost: u64) -> VortexResult<(Vec<u64>, Ve
     let config = Config {
         reads: 1,
         objects: vec![
-            Object { revision: vec![if stale { 2 } else { 1 }], ..object },
-            Object { name: vec![1], revision: vec![1] },
-        ].into(),
-        link: LinkEstimate { latency_ns: 1, bytes_per_s: 1_000_000 },
+            Object {
+                revision: vec![if stale { 2 } else { 1 }],
+                ..object
+            },
+            Object {
+                name: vec![1],
+                revision: vec![1],
+            },
+        ]
+        .into(),
+        link: LinkEstimate {
+            latency_ns: 1,
+            bytes_per_s: 1_000_000,
+        },
         ..Config::new(scandal::session::new_scan_session())
     };
     let scan = scan::Scan::open(Arc::new(plan), query, config)?;
@@ -74,7 +112,12 @@ fn run_case(mut seed: u64, stale: bool, cost: u64) -> VortexResult<(Vec<u64>, Ve
 
 #[test]
 fn index_binding_and_price() {
-    assert!(run_case(1, true, 0).unwrap_err().to_string().contains("snapshot"));
+    assert!(
+        run_case(1, true, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot")
+    );
     assert!(!run_case(1, false, u64::MAX).unwrap().1.contains(&1));
     assert!(run_case(1, false, 1).unwrap().1.contains(&1));
 }
@@ -84,7 +127,10 @@ fn generated_index() {
     let first = std::env::var("SCANDAL_SEED").map_or(0, |s| s.parse().unwrap());
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(64, |s| s.parse().unwrap());
     for seed in first..first + cases {
-        assert!(run_case(seed, false, 1).unwrap().1.contains(&1), "seed {seed}");
+        assert!(
+            run_case(seed, false, 1).unwrap().1.contains(&1),
+            "seed {seed}"
+        );
     }
 }
 
@@ -103,7 +149,10 @@ fn exact_sidecars_save_the_test_and_uninformative_ones_lose_the_bid() {
                 },
                 |_| Ok(PrimitiveArray::from_iter([0i64, 1]).into_array()),
             );
-            let group = table(vec![Arc::new(key), ints([2, 3], &[2], 99999 + u64::from(file))]);
+            let group = table(vec![
+                Arc::new(key),
+                ints([2, 3], &[2], 99999 + u64::from(file)),
+            ]);
             let plan = Plan::concat(group.dtype().clone(), vec![group]).unwrap();
             let filter = vortex_expr::eq(vortex_expr::col("a"), vortex_expr::lit(1i64))
                 .bind(plan.dtype())
@@ -126,13 +175,18 @@ fn exact_sidecars_save_the_test_and_uninformative_ones_lose_the_bid() {
                 },
             );
             let index = Index::new(file, pin(file), filter, 1, cell);
-            files.push(Arc::new(plan.with_evidence(Evidence::Index(Arc::new(index)))));
+            files.push(Arc::new(
+                plan.with_evidence(Evidence::Index(Arc::new(index))),
+            ));
         }
         let root = Plan::concat(files[0].dtype().clone(), files).unwrap();
         let query = Query {
             rows: None,
-            filter: Some(vortex_expr::eq(vortex_expr::col("a"), vortex_expr::lit(1i64))
-                .bind(root.dtype()).unwrap()),
+            filter: Some(
+                vortex_expr::eq(vortex_expr::col("a"), vortex_expr::lit(1i64))
+                    .bind(root.dtype())
+                    .unwrap(),
+            ),
             ordered: true,
             wanted: Wanted::All,
             emit: Path::project(root.dtype(), vec![FieldOrdinal(1).into()]).unwrap(),
@@ -140,7 +194,10 @@ fn exact_sidecars_save_the_test_and_uninformative_ones_lose_the_bid() {
         let config = Config {
             reads: 1,
             objects: (0..64).map(pin).collect(),
-            link: LinkEstimate { latency_ns: 1, bytes_per_s: 1_000_000 },
+            link: LinkEstimate {
+                latency_ns: 1,
+                bytes_per_s: 1_000_000,
+            },
             ..Config::new(scandal::session::new_scan_session())
         };
         let scan = scan::Scan::open(Arc::new(root), query, config).unwrap();

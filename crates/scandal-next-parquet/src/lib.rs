@@ -22,4 +22,4 @@ mod pages;
 mod stats;
 
 pub use file::File;
-pub use footer::{open, open_tail, open_tail_with, open_projected, open_with};
+pub use footer::{open, open_projected, open_tail, open_tail_with, open_with};

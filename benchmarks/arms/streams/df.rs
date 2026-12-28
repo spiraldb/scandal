@@ -1,15 +1,12 @@
-use parking_lot::Mutex;
 use super::*;
 use futures::stream::BoxStream;
 use object_store::{
     self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, local, path::Path as ObjectPath,
 };
+use parking_lot::Mutex;
 use scandal_next::values::Store;
-use std::sync::{
-
-    atomic::{AtomicU64, Ordering::Relaxed},
-};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 #[derive(Debug, Default)]
 struct Counts {
@@ -64,7 +61,11 @@ impl ObjectStore for CountingObjectStore {
         let c = &self.counts;
         if std::env::var_os("TRACE_STREAM").is_some() {
             let method = if options.head { "HEAD" } else { "GET" };
-            eprintln!("{method} {:?} {location} {:?}", Instant::now(), options.range);
+            eprintln!(
+                "{method} {:?} {location} {:?}",
+                Instant::now(),
+                options.range
+            );
         }
         c.peak.fetch_max(c.live.fetch_add(1, Relaxed) + 1, Relaxed);
         let _finish = Finish(c);
@@ -77,8 +78,7 @@ impl ObjectStore for CountingObjectStore {
             c.bytes.fetch_add(len, Relaxed);
             let until = {
                 let mut end = self.until.lock();
-                *end =
-                    (*end).max(Instant::now()) + Duration::from_secs_f64(len as f64 / self.rate);
+                *end = (*end).max(Instant::now()) + Duration::from_secs_f64(len as f64 / self.rate);
                 *end
             };
             tokio::time::sleep_until(until.into()).await;

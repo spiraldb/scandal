@@ -12,7 +12,7 @@ use parking_lot::{Condvar, Mutex};
 use scandal::sync::WaitQueue;
 use scandal_next::files::Reader as FileReader;
 use scandal_next::scan::{QueuedReader, Read, ReaderQueue, Scan};
-use vortex::error::{VortexResult,vortex_err};
+use vortex::error::{VortexResult, vortex_err};
 
 use super::next::{File, now};
 use crate::cpp;
@@ -84,12 +84,16 @@ impl AsyncPool {
         let mut error = ptr::null_mut();
         // SAFETY: DuckDB consumes the task even on failure.
         unsafe {
-            let _ = cpp::duckdb_vx_readers_schedule(self.executor.as_ptr(), task.cast(), &raw mut error);
+            let _ = cpp::duckdb_vx_readers_schedule(
+                self.executor.as_ptr(),
+                task.cast(),
+                &raw mut error,
+            );
             check_vx_error(error)
         }
     }
 
-    pub(super) fn manifest(&self, task: impl FnOnce()+Send+'static) -> VortexResult<()> {
+    pub(super) fn manifest(&self, task: impl FnOnce() + Send + 'static) -> VortexResult<()> {
         self.schedule(Reader::Manifest(Box::new(task)))
     }
 
@@ -228,13 +232,13 @@ impl Reading {
 /// A queued task owns no file. DuckDB executes it once or drops it during cancellation.
 pub(crate) enum Reader {
     Scan(Weak<Reading>, QueuedReader),
-    Manifest(Box<dyn FnOnce()+Send>),
+    Manifest(Box<dyn FnOnce() + Send>),
 }
 
 impl Reader {
     pub(crate) fn execute(self) {
-        let (reading,queued) = match self {
-            Self::Scan(reading,queued) => (reading,queued),
+        let (reading, queued) = match self {
+            Self::Scan(reading, queued) => (reading, queued),
             Self::Manifest(task) => return task(),
         };
         let Some(reading) = reading.upgrade() else {

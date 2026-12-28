@@ -260,15 +260,25 @@ impl Work {
 
     // The field and physical coordinates already identify the decoded
     // result. A hit needs neither a lazy child nor a scheduled worker.
-    fn reuse(g: &Gather, users: &[Weak<Batch>], hits: &[Hit], col: usize, rows: u64) -> VortexResult<bool> {
+    fn reuse(
+        g: &Gather,
+        users: &[Weak<Batch>],
+        hits: &[Hit],
+        col: usize,
+        rows: u64,
+    ) -> VortexResult<bool> {
         if g.cached.load(Relaxed) == 0 {
             return Ok(false);
         }
-        let Some(start) = Self::start(users, hits) else { return Ok(false) };
+        let Some(start) = Self::start(users, hits) else {
+            return Ok(false);
+        };
         let key = (g.columns[col], start, start + rows);
         let (value, lanes) = {
             let recent = g.recent.lock();
-            let Some(((Held::Column(a, lanes), _), _)) = recent.get(&key) else { return Ok(false) };
+            let Some(((Held::Column(a, lanes), _), _)) = recent.get(&key) else {
+                return Ok(false);
+            };
             (a.clone(), lanes.clone())
         };
         if lanes.len() != rows && hits.iter().any(|h| !lanes.contains(h.lane)) {
@@ -479,10 +489,13 @@ impl Work {
             g.expansion.fetch_max(a.nbytes(), Relaxed);
             compact(a, ctx)
         };
-        if validity.is_none() && let Some(all) = self.cover(g, &plan, &selected) {
+        if validity.is_none()
+            && let Some(all) = self.cover(g, &plan, &selected)
+        {
             // A failure on a speculative lane says nothing about the
             // subscribers. Retry just their lanes, including compaction.
-            match at.chunk(&plan, 0, &all, &wanted, &mut ctx)
+            match at
+                .chunk(&plan, 0, &all, &wanted, &mut ctx)
                 .and_then(|a| a.map(|v| pack(v, &mut ctx)).transpose())
             {
                 Ok(array) => return Ok(array.map(|a| (a, all))),
@@ -498,7 +511,9 @@ impl Work {
                 .map(|(a, flags)| ColumnPlan::mask(a, flags, &mut ctx))
                 .transpose()?;
         }
-        array.map(|a| pack(a, &mut ctx).map(|a| (a, selected))).transpose()
+        array
+            .map(|a| pack(a, &mut ctx).map(|a| (a, selected)))
+            .transpose()
     }
 
     fn shared(&self, g: &Gather) -> bool {
@@ -519,9 +534,10 @@ impl Work {
         }
         let start = Self::start(&self.users, &self.hits)?;
         let touches = |from, to| {
-            future.iter().filter_map(Weak::upgrade).any(|b| {
-                !b.cancelled.load(Acquire) && b.touches(start + from..start + to)
-            })
+            future
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|b| !b.cancelled.load(Acquire) && b.touches(start + from..start + to))
         };
         if !self.shared(g) && !touches(0, rows) {
             return None;
@@ -546,7 +562,12 @@ impl Work {
             let mut lanes = Vec::new();
             for b in future.iter().filter_map(Weak::upgrade) {
                 if !b.cancelled.load(Acquire) {
-                    lanes.extend(b.positions.iter().filter(|r| (start..start + rows).contains(r)).map(|r| r - start));
+                    lanes.extend(
+                        b.positions
+                            .iter()
+                            .filter(|r| (start..start + rows).contains(r))
+                            .map(|r| r - start),
+                    );
                 }
             }
             let union = selected.union(&RowSet::from_indices(lanes).ok()?);
@@ -559,18 +580,26 @@ impl Work {
             cover.len().saturating_mul(width as u64)
         } else {
             // Before observing expansion, allow for the payload and its views.
-            let bytes = self.args.iter().map(|(a, _)| u64::from(a.span.len)).sum::<u64>();
+            let bytes = self
+                .args
+                .iter()
+                .map(|(a, _)| u64::from(a.span.len))
+                .sum::<u64>();
             let views = cover.len().saturating_mul(size_of::<BinaryView>() as u64);
             g.expansion.load(Relaxed).max(bytes.saturating_add(views))
         };
-        (cover.len() > selected.len() && estimate <= g.io.memory.available() as u64).then_some(cover)
+        (cover.len() > selected.len() && estimate <= g.io.memory.available() as u64)
+            .then_some(cover)
     }
 
     fn scatter(&mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {
         let Target::Field(column, plan, _) = &self.target else {
             unreachable!()
         };
-        vortex_ensure!(array.len() as u64 == selected.len(), "wrong gather result length");
+        vortex_ensure!(
+            array.len() as u64 == selected.len(),
+            "wrong gather result length"
+        );
         g.pages.fetch_add(1, Relaxed);
         g.make_room(g.headroom());
         if let Some(start) = Self::start(&self.users, &self.hits) {
@@ -584,8 +613,11 @@ impl Work {
                 let key = (g.columns[*column], start, range.end);
                 g.covered.fetch_add(plan.rows(), Relaxed);
                 let decoded = Held::Column(array.clone(), selected.clone());
-                if self.shared(g) || future.iter().filter_map(Weak::upgrade)
-                    .any(|b| !b.cancelled.load(Acquire) && decoded.wanted(&b, key))
+                if self.shared(g)
+                    || future
+                        .iter()
+                        .filter_map(Weak::upgrade)
+                        .any(|b| !b.cancelled.load(Acquire) && decoded.wanted(&b, key))
                 {
                     g.retain(decoded, Some(key));
                 } else if g.ended.load(Acquire) && self.args.len() == 1 {
@@ -601,7 +633,15 @@ impl Work {
         self.args.clear();
         self.cells.clear();
         g.packed.fetch_add(array.nbytes(), Relaxed);
-        Self::distribute(&self.users, &self.hits, g, *column, &array, selected, plan.rows())
+        Self::distribute(
+            &self.users,
+            &self.hits,
+            g,
+            *column,
+            &array,
+            selected,
+            plan.rows(),
+        )
     }
 
     fn distribute(
@@ -616,7 +656,9 @@ impl Work {
         let ranks = (lanes.len() != rows).then(|| lanes.ranks());
         for hits in hits.chunk_by(|a, b| a.batch == b.batch) {
             if let Some(batch) = users[hits[0].batch as usize].upgrade() {
-                batch.put(column, value, hits, |lane| ranks.as_ref().map_or(lane, |r| r.before(lane)));
+                batch.put(column, value, hits, |lane| {
+                    ranks.as_ref().map_or(lane, |r| r.before(lane))
+                });
                 if batch.left.fetch_sub(hits.len(), AcqRel) == hits.len() {
                     if users.len() == 1 {
                         batch.publish(g)?;

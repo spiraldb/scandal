@@ -23,7 +23,9 @@ impl Candidates {
         reject: &mut RowSet,
     ) -> VortexResult<()> {
         vortex_ensure!(
-            self.coverage.bounds().is_none_or(|r| r.end <= range.end - range.start)
+            self.coverage
+                .bounds()
+                .is_none_or(|r| r.end <= range.end - range.start)
                 && self.rows.difference(&self.coverage).is_empty(),
             "index answer outside its coverage or node"
         );

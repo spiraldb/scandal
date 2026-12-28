@@ -7,7 +7,9 @@ pub(super) fn streams(args: &[String]) -> VortexResult<()> {
     let [engine, format, base, n] = args else {
         vortex_bail!("expected reader format root clients")
     };
-    let n: usize = n.parse().map_err(|e| vortex_err!("invalid client count {e}"))?;
+    let n: usize = n
+        .parse()
+        .map_err(|e| vortex_err!("invalid client count {e}"))?;
     let db = Database::open_in_memory()?;
     scandal_duckdb::set_scan_mode(ScanEngineMode::V1);
     scandal_duckdb::initialize(&db)?;

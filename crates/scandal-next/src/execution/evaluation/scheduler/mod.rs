@@ -233,9 +233,11 @@ impl Program {
         if !program.plan.is_dense() {
             program.query.drop_deleted()?
         }
-        program
-            .query
-            .unnest(&program.plan.dtype().clone(), program.limit != u64::MAX, &mut program.ctx.clone())?;
+        program.query.unnest(
+            &program.plan.dtype().clone(),
+            program.limit != u64::MAX,
+            &mut program.ctx.clone(),
+        )?;
 
         let grown = program
             .query
@@ -456,7 +458,10 @@ impl Scheduler {
             && self.program.query.projected > 0
             && !self.first_trip(self.io.link.flying())
             && tests.iter().all(|t| {
-                self.program.rates[&Goal::Test(t.id())].get(t.generation()).trials == 0
+                self.program.rates[&Goal::Test(t.id())]
+                    .get(t.generation())
+                    .trials
+                    == 0
             })
         {
             return false;

@@ -18,9 +18,9 @@ thread_local!(pub(super) static PIECES: std::cell::Cell<usize> = const { std::ce
 thread_local!(pub(super) static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 thread_local!(pub(super) static FULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 mod index;
+mod parking;
 mod proof;
 mod pull;
-mod parking;
 mod topn;
 
 fn top(root: &DType, name: &'static str, descending: bool, limit: u64) -> Wanted {

@@ -132,7 +132,11 @@ pub(crate) fn table_scan_bind(
         remote,
     };
     let (source, dtype, rows, is_remote) = match &registration.source {
-        Source::Next { open, plans, extension } => {
+        Source::Next {
+            open,
+            plans,
+            extension,
+        } => {
             let file = next::Bound::bind(
                 extension == "iceberg",
                 open,
@@ -185,7 +189,10 @@ pub(crate) fn table_scan_bind(
             _ => None,
         };
         bind.revision = revision.filter(|r| !r.is_empty()).unwrap_or_else(|| {
-            UNVERSIONED.fetch_add(1, Ordering::Relaxed).to_le_bytes().to_vec()
+            UNVERSIONED
+                .fetch_add(1, Ordering::Relaxed)
+                .to_le_bytes()
+                .to_vec()
         });
     }
     Ok(TableBindState {

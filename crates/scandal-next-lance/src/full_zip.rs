@@ -255,13 +255,8 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
         "a Lance index of {} bytes for {rows} rows",
         index.len
     );
-    let words = Cell::read(index, |b| {
-        Ok(Step::Ready(
-            b.clone(),
-            b.len(),
-        ))
-    })
-    .keyed_range::<Zipped>(index, 0);
+    let words =
+        Cell::read(index, |b| Ok(Step::Ready(b.clone(), b.len()))).keyed_range::<Zipped>(index, 0);
     whole.with_refine(Cell::read(words, move |words| {
         // One offset per row, and the end of the last.
         let mut offsets = words.chunks_exact(usize::try_from(width)?).map(word);

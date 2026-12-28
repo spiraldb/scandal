@@ -33,8 +33,14 @@ impl Span {
         let files = files.max(1) as u64;
         let queued = (files - 1).saturating_mul(u64::from(tail.len));
         let room = link.round_trip_bytes().saturating_sub(queued) / files;
-        if tail.offset <= room && let Ok(len) = u32::try_from(size) {
-            Self { object, offset: 0, len }
+        if tail.offset <= room
+            && let Ok(len) = u32::try_from(size)
+        {
+            Self {
+                object,
+                offset: 0,
+                len,
+            }
         } else {
             tail
         }

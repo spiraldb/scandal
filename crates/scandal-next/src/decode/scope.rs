@@ -188,9 +188,10 @@ impl<W> Scope<W> {
             store,
             clock: config.clock,
             link: Some(link),
-            resident: config.resident.take().map(|host| {
-                Arc::new(move |span| host(span).map(|b| Bytes::new(b, 0.))) as Loan
-            }),
+            resident: config
+                .resident
+                .take()
+                .map(|host| Arc::new(move |span| host(span).map(|b| Bytes::new(b, 0.))) as Loan),
             names: std::mem::take(&mut config.objects),
             ..Self::default()
         };

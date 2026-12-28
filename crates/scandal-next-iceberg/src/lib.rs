@@ -24,7 +24,14 @@ pub fn plan(
     object: impl Fn(&str) -> VortexResult<u32>,
     session: &VortexSession,
 ) -> VortexResult<Arc<Plan>> {
-    plan_at(selected, manifests, object, |p| Ok(p.to_owned()), session, Default::default())
+    plan_at(
+        selected,
+        manifests,
+        object,
+        |p| Ok(p.to_owned()),
+        session,
+        Default::default(),
+    )
 }
 
 fn plan_at(

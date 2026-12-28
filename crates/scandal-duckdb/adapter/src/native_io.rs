@@ -64,7 +64,8 @@ use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
 
 pub(crate) use self::file_system::{
-    ClientContextPtr, DuckDbFileSystem, FsFile, LocalFileIdentity, SharedLocalFsFile, Snapshot, SnapshotReader,
+    ClientContextPtr, DuckDbFileSystem, FsFile, LocalFileIdentity, SharedLocalFsFile, Snapshot,
+    SnapshotReader,
 };
 use crate::cpp;
 use crate::scan_v3::is_remote_path;

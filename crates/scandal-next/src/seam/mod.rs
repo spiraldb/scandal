@@ -33,12 +33,15 @@ impl Bytes {
         Self(crate::scan::paid(data.clone(), credit), 0., Some(data))
     }
 
-
     /// The bytes as a recipe takes them. What a scheduler claims of their alignment ends here: whether
     /// a span is the whole of a read or a slice of one depends on how reads were joined, and no
     /// reader may see that. A format that needs alignment asks the buffer for it.
     pub(crate) fn input(self, shared: bool) -> crate::plan::Input {
-        let data = if shared { self.2.unwrap_or(self.0) } else { self.0 };
+        let data = if shared {
+            self.2.unwrap_or(self.0)
+        } else {
+            self.0
+        };
         crate::plan::Input::Bytes(data.aligned(Alignment::none()))
     }
 }
@@ -49,7 +52,11 @@ impl Buffer for Bytes {
     }
 
     fn slice(&self, range: Range<usize>) -> Self {
-        Self(self.0.slice_unaligned(range.clone()), self.1, self.2.as_ref().map(|b| b.slice_unaligned(range)))
+        Self(
+            self.0.slice_unaligned(range.clone()),
+            self.1,
+            self.2.as_ref().map(|b| b.slice_unaligned(range)),
+        )
     }
 
     fn concat(parts: &[Self]) -> Self {

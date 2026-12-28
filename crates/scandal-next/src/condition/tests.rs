@@ -863,12 +863,9 @@ fn page_bounds_and_row_group_counts_work_together() -> VortexResult<()> {
     let path = Path::from(FieldOrdinal(0));
     let claims = &crate::tests::work::ZONES;
     let before = claims.get();
-    let result = cs.get(ConditionId(0)).prove_in(
-        5,
-        13..16,
-        &[(&path, &pages)],
-        &mut ctx,
-    )?;
+    let result = cs
+        .get(ConditionId(0))
+        .prove_in(5, 13..16, &[(&path, &pages)], &mut ctx)?;
     assert_eq!(claims.get() - before, 1);
     assert_eq!(result.reject, RowSet::from_range(13..16));
     let runs = [

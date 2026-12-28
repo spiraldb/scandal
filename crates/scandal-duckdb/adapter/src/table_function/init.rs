@@ -243,9 +243,7 @@ fn project_children(
         let Some((name, output)) = children.get_mut(index) else {
             vortex_bail!("invalid DuckDB child index")
         };
-        let child = fields
-            .field_by_index(index)
-            .vortex_expect("checked index");
+        let child = fields.field_by_index(index).vortex_expect("checked index");
         *output = project_children(get_item(name.clone(), expr.clone()), &child, n, tree)?;
     }
     Ok(pack(children, dtype.nullability()))
