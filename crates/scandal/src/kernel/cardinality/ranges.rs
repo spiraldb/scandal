@@ -281,7 +281,8 @@ fn combine_ranges(left: &mut Vec<Range<i256>>, right: Vec<Range<i256>>, union: b
         left.extend(right);
         left.sort_unstable_by_key(|r| r.start);
         left.dedup_by(|later, earlier| {
-            if earlier.end < later.start {
+            // Adjacent equalities retain their identity when priced by key count.
+            if earlier.end <= later.start {
                 return false;
             }
             earlier.end = earlier.end.max(later.end);

@@ -215,6 +215,9 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
             {
                 facts.nulls = Some(0);
             }
+            if facts.distinct.is_some() {
+                facts.distinct = facts.distinct(Cardinality::Estimate(self.rows));
+            }
             facts
         })
     }
@@ -360,16 +363,21 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
             if negated && values.iter().any(|v| v.is_null()) {
                 return Some(Term::Rows(0));
             }
-            let keys = values
-                .iter()
-                .filter(|v| !v.is_null())
-                .map(|v| {
-                    if matches!(dtype, DType::Utf8(_)) {
-                        return Some(self.symbol(v.as_utf8_opt()?.value()?.as_str()));
+            let mut keys = Vec::with_capacity(values.len());
+            for value in values.iter().filter(|v| !v.is_null()) {
+                if matches!(dtype, DType::Utf8(_)) {
+                    let text = value.as_utf8_opt()?.value()?;
+                    if self
+                        .facts(field)
+                        .string_bounds()
+                        .is_none_or(|(lo, hi)| lo <= text.as_str() && text.as_str() <= hi)
+                    {
+                        keys.push(self.symbol(text.as_str()));
                     }
-                    ColumnFacts::coordinate(&dtype, v)
-                })
-                .collect::<Option<Vec<_>>>()?;
+                } else {
+                    keys.push(ColumnFacts::coordinate(&dtype, value)?);
+                }
+            }
             return Some(Term::Field(field, Selection::membership(keys, negated)));
         }
         let [lhs, rhs] = expr.children() else {

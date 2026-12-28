@@ -1262,3 +1262,32 @@ async fn partition_statistics_need_no_sibling_footer() {
     let batches = collect(plan, ctx.task_ctx()).await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
 }
+
+#[tokio::test]
+async fn listing_cannot_silently_drop_an_unseen_column() {
+    let dir = TempDir::new().unwrap();
+    for i in 0..3 {
+        let value = Arc::new(Int64Array::from(vec![i])) as ArrayRef;
+        let mut columns = vec![("id", Arc::clone(&value))];
+        if i == 1 {
+            columns.push(("middle_only", value));
+        }
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let file = std::fs::File::create(dir.path().join(format!("{i}.parquet"))).unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+    let table = NextTable::open([dir.path()]).await.unwrap();
+    assert_eq!(table.files().io().0, 2);
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+    let error = ctx
+        .sql("SELECT id FROM t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("middle_only"), "{error}");
+}

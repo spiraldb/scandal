@@ -73,18 +73,11 @@ impl Directory {
         })
     }
 
-    /// Union needs all schemas at bind. Keep those plans as ready children.
-    pub fn union(
-        files: Vec<Arc<Plan>>,
-        columns: Vec<(String, Vec<Scalar>)>,
-        ctx: &mut ExecutionCtx,
-        rule: Names,
-    ) -> VortexResult<Arc<Plan>> {
-        vortex_ensure!(!files.is_empty(), "union requires files");
+    fn union_schema(files: &[Arc<Plan>], rule: Names) -> VortexResult<DType> {
         let mut names = Vec::new();
         let mut types: Vec<DType> = Vec::new();
         let mut indices = FxHashMap::default();
-        for file in &files {
+        for file in files {
             let fields = file.dtype().as_struct_fields();
             for (name, ty) in fields.names().iter().zip(fields.fields()) {
                 let key = rule.key(name.as_ref());
@@ -108,6 +101,51 @@ impl Directory {
             StructFields::try_new(names.into(), types)?,
             Nullability::NonNullable,
         );
+        Ok(dtype)
+    }
+
+    /// A sorted listing discovers its schema from the two ends. A middle
+    /// file cannot silently introduce columns outside that schema.
+    pub fn listing(
+        sample: Vec<Arc<Plan>>,
+        files: usize,
+        footer: impl Fn(usize) -> Option<Cell<Arc<Plan>>> + Send + Sync + 'static,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Arc<Plan>> {
+        vortex_ensure!(
+            sample.len() == Self::sample(files).len() && files > 0,
+            "expected listing endpoints"
+        );
+        if sample.len() == files {
+            return Self::union(sample, vec![], ctx, Names::Exact);
+        }
+        let dtype = Self::union_schema(&sample, Names::Exact)?;
+        let names = dtype.as_struct_fields().clone();
+        let checked = move |i| {
+            let cell = footer(i)?;
+            let names = names.clone();
+            Some(Cell::read(cell, move |file| {
+                for name in file.dtype().as_struct_fields().names().iter() {
+                    vortex_ensure!(
+                        names.find(name).is_some(),
+                        "file {i} contains {name} outside the listing schema"
+                    );
+                }
+                Ok(Step::Ready(Arc::clone(file.as_ref()), 0))
+            }))
+        };
+        Self::bind(sample, files, checked, dtype, vec![], ctx, Names::Exact)
+    }
+
+    /// Union needs all schemas at bind. Keep those plans as ready children.
+    pub fn union(
+        files: Vec<Arc<Plan>>,
+        columns: Vec<(String, Vec<Scalar>)>,
+        ctx: &mut ExecutionCtx,
+        rule: Names,
+    ) -> VortexResult<Arc<Plan>> {
+        vortex_ensure!(!files.is_empty(), "union requires files");
+        let dtype = Self::union_schema(&files, rule)?;
         let records = if files.len() > 1 && files.iter().all(|file| file.is_dense()) {
             Some(Self::records(
                 files.iter().map(|file| (file.rows(), Some(file.rows()))),
