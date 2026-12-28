@@ -410,9 +410,13 @@ impl Scan {
     ///
     /// Ask after each step and landing, or pull until None before sleeping on the reader wake.
     pub fn next_read(&self, now_ns: u64) -> Option<Read> {
+        self.pull(now_ns, None)
+    }
+
+    pub(crate) fn pull(&self, now_ns: u64, object: Option<u32>) -> Option<Read> {
         self.0.guard(|| {
             self.0
-                .next_read(now_ns)
+                .next_read(now_ns, object)
                 .map(|flight| Read::flight(flight, Arc::downgrade(&self.0)))
         })
     }

@@ -305,7 +305,7 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
     let held = d.active[0].load_full().unwrap();
     let mut outstanding = d.outstanding();
     assert_eq!(outstanding, 2);
-    while let Some(read) = scan.next_read(now()) {
+    while let Some(read) = scan.next_read(now(), None) {
         assert_eq!(
             d.outstanding(),
             outstanding,
@@ -390,7 +390,7 @@ fn advisory_scan(change: u64) -> (u64, u64) {
             Progress::Idle => {
                 let root = scan.root.load_full().unwrap();
                 book.get_or_insert(root);
-                let read = scan.next_read(now()).expect("missing payload");
+                let read = scan.next_read(now(), None).expect("missing payload");
                 let n = read.span().len;
                 clock.fetch_add(u64::from(n), Relaxed);
                 read.land(now(), Ok(vec![0; n as usize].into()));
@@ -526,7 +526,7 @@ fn a_passive_map_retires_when_the_first_test_rejects() {
     let root = scan.root.load_full().unwrap();
     let d = root.as_ref().as_ref().unwrap();
     let file = d.active[0].load_full().unwrap();
-    let mut wave = [scan.next_read(2).unwrap(), scan.next_read(2).unwrap()];
+    let mut wave = [scan.next_read(2, None).unwrap(), scan.next_read(2, None).unwrap()];
     wave.sort_by_key(|read| read.span().offset);
     let [test, map] = wave;
     assert_eq!((test.span().offset, map.span().offset), (0, 100));

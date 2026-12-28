@@ -82,8 +82,13 @@ pub(crate) struct ScanState {
 }
 
 impl ScanState {
-    pub fn next_read(&self, now: u64) -> Option<Flight> {
-        self.root.load().as_deref()?.as_ref().ok()?.next_read(now)
+    pub fn next_read(&self, now: u64, object: Option<u32>) -> Option<Flight> {
+        self.root
+            .load()
+            .as_deref()?
+            .as_ref()
+            .ok()?
+            .next_read(now, object)
     }
     pub fn more_reads(&self) -> usize {
         self.root

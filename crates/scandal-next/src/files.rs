@@ -10,7 +10,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_error::{VortexResult, vortex_bail};
 
 use crate::plan::{Object, Span};
-use crate::scan::Read;
+use crate::scan::{Read, Scan};
 
 /// Name a physical table for both cached objects and saved positions.
 /// Paths cannot contain NUL. Lengths keep argument boundaries unambiguous.
@@ -202,6 +202,12 @@ impl<H> Default for Reader<H> {
 }
 
 impl<H: FileOps> Reader<H> {
+    /// Try the scan's next read without opening a file. A miss leaves the
+    /// normal reader responsible for pulling before the host sleeps.
+    pub fn try_pull(&self, scan: &Scan, now: u64) -> Option<Read> {
+        scan.pull(now, Some(self.0.as_ref()?.1))
+    }
+
     pub fn lend(&self) -> Option<Self> {
         let (bind, id, handle) = self.0.as_ref()?;
         Some(Self(Some((bind.clone(), *id, handle.lend()?))))
