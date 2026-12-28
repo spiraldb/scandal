@@ -8,7 +8,7 @@ use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
 
-use super::{Children, ColumnPlan, Plan, Shape};
+use super::{AnyCell, Children, ColumnPlan, Plan, Shape};
 
 #[derive(Default)]
 pub(super) struct FileFields {
@@ -26,7 +26,9 @@ pub struct IcebergField {
 impl Plan {
     fn check_fields(&self, count: usize) -> VortexResult<()> {
         vortex_ensure!(
-            self.dtype().as_struct_fields_opt().is_some_and(|f| f.nfields() == count),
+            self.dtype()
+                .as_struct_fields_opt()
+                .is_some_and(|f| f.nfields() == count),
             "file field count mismatch"
         );
         Ok(())
@@ -62,7 +64,8 @@ impl Plan {
             "fragment and file row counts differ"
         );
         let mut parts = Vec::new();
-        file.collect_deletes(0, &mut parts)?;
+        let mut held = self.held.clone();
+        file.collect_deletes(0, &mut parts, &mut held)?;
         if parts.is_empty() {
             return Ok(Arc::clone(self));
         }
@@ -75,8 +78,7 @@ impl Plan {
         };
         let flags = ColumnPlan::any_flag(self.rows(), parts)?;
         let mut group = Self::deletes(Arc::clone(child), Arc::new(flags))?;
-        group.held.extend_from_slice(&self.held);
-        group.held.extend_from_slice(&file.held);
+        group.held = held;
         group.objects = Arc::clone(&self.objects);
         Ok(Arc::new(group))
     }
@@ -85,19 +87,21 @@ impl Plan {
         &self,
         mut start: u64,
         parts: &mut Vec<(u64, Arc<ColumnPlan>)>,
+        held: &mut Vec<Arc<dyn AnyCell>>,
     ) -> VortexResult<()> {
+        held.extend_from_slice(&self.held);
         if self.is_dense() {
             return Ok(());
         }
         match self.shape() {
             Shape::Deletes { deleted, child } => {
                 parts.push((start, Arc::clone(deleted)));
-                child.collect_deletes(start, parts)?;
+                child.collect_deletes(start, parts, held)?;
             }
             Shape::Concat { row_ends, .. } => {
                 for i in 0..row_ends.len() {
                     let child = self.get(i)?;
-                    child.collect_deletes(start, parts)?;
+                    child.collect_deletes(start, parts, held)?;
                     start += child.rows();
                 }
             }
