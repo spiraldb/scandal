@@ -1,5 +1,9 @@
 //! Real footers, manifests, and delete files. Object names have no extensions.
+use scandal::kernel::RowSet;
+use scandal_next::gather::Gather;
+use scandal_next::scan::Config;
 use std::sync::Arc;
+use std::task::Poll;
 
 use arrow_array::{Array, Int32Array, RecordBatch, StructArray as ArrowStruct};
 use arrow_ipc::writer::FileWriter;
@@ -259,6 +263,83 @@ fn one_scan_over_snapshot_memory_and_host_bytes() -> VortexResult<()> {
         Some(union.iter().map(|r| i128::from(r.0)).sum())
     );
     Ok(())
+}
+
+#[test]
+fn nested_snapshots_prune_locally_and_addresses_round_trip() -> VortexResult<()> {
+    let session = session();
+    let mut table = fixture(&session, true)?;
+    let snapshot = table.plan(&session)?;
+    let dtype = snapshot.dtype().clone();
+    table.objects.push(15i64.to_le_bytes().to_vec());
+    let join = |parts| Plan::concat(dtype.clone(), parts).map(Arc::new);
+    let dense = join(vec![extra(&dtype, false)?, extra(&dtype, true)?])?;
+    let pair = join(vec![snapshot.clone(), snapshot.clone()])?;
+    let root = join(vec![dense.clone(), pair, dense])?;
+    assert_eq!(root.row_bound(), 14);
+    let fetch = |o: &scandal_next::plan::Object, span: std::ops::Range<u64>| {
+        let id = std::str::from_utf8(&o.name)
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        // Neither the Vortex file in partition 4 nor its delete file is needed.
+        assert_ne!(id, 1);
+        assert_ne!(id, 3);
+        Ok(ByteBuffer::copy_from(
+            &table.objects[id][span.start as usize..span.end as usize],
+        ))
+    };
+    let read = |filter, selected| {
+        let query = Query {
+            rows: selected,
+            filter,
+            emit: Path::project(&dtype, vec![FieldOrdinal(0).into()])?,
+            ordered: true,
+            wanted: Wanted::All,
+        };
+        image::scan(root.clone(), query, &session, Default::default(), fetch)
+    };
+    let out = read(Some(lt(col("part"), lit(3i32)).bind(&dtype)?), None)?;
+    let positions: Vec<_> = out.batches.iter().flat_map(|b| b.positions()).collect();
+    assert_eq!(positions, [2, 2 + snapshot.rows()]);
+    let addresses = vec![1, positions[0], positions[1], root.rows() - 1];
+    let selected = RowSet::from_indices(addresses.clone())?;
+    let out = read(None, Some(selected))?;
+    assert_eq!(
+        out.batches
+            .iter()
+            .flat_map(|b| b.positions())
+            .collect::<Vec<_>>(),
+        addresses
+    );
+    let gather = Gather::open(root, vec![0], Config::new(session.clone()))?;
+    gather.announce(0, addresses.into())?;
+    gather.end();
+    let mut ctx = session.create_execution_ctx();
+    loop {
+        let mut progress = gather.turn()?;
+        while let Some(read) = gather.next_read(0) {
+            let span = read.span();
+            let data = fetch(
+                read.object().unwrap(),
+                span.offset..span.offset + u64::from(span.len),
+            );
+            read.complete(0, data);
+            progress = true;
+        }
+        if let Poll::Ready(Some(batch)) = gather.pop()? {
+            let array = batch.array.execute_arrow(None, &mut ctx)?;
+            let root = array.as_any().downcast_ref::<ArrowStruct>().unwrap();
+            let x = root
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            assert_eq!(x.values(), &[15, 7, 7, 15]);
+            return Ok(());
+        }
+        assert!(progress, "stalled gather");
+    }
 }
 
 #[test]

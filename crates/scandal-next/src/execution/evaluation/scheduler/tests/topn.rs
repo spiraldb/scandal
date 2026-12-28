@@ -8,10 +8,18 @@ use vortex_expr::col;
 fn winners_keep_boundary_ties_and_leave_offset_to_sort() {
     for workers in 1..=8 {
         for complete in [false, true] {
-            let plan = table(vec![
-                ints([3, 2, 2, 0, 1, 2], &[2, 4, 6], 0),
-                ints(0..6, &[3, 6], 100),
-            ]);
+            let run = table(vec![ints([0, 2, 3], &[1, 3], 0), ints(0..3, &[3], 100)]);
+            let dtype = run.dtype().clone();
+            let sorted = Plan::concat(dtype.clone(), vec![run])
+                .unwrap()
+                .with_evidence(Evidence::Sorted(SortKey {
+                    field: FieldOrdinal(0),
+                    direction: SortDirection::Ascending,
+                    nulls: None,
+                    comparator: FloatOrder::TotalOrder,
+                }));
+            let other = table(vec![ints([2, 1, 2], &[2, 3], 200), ints(3..6, &[3], 300)]);
+            let plan = Arc::new(Plan::concat(dtype, vec![Arc::new(sorted), other]).unwrap());
             let wanted = Wanted::TopN(TopN {
                 keys: vec![OrderKey {
                     expr: col("a").bind(plan.dtype()).unwrap(),

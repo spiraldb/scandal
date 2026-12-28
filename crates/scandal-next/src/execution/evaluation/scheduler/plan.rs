@@ -12,7 +12,7 @@ use vortex_array::{
 };
 
 /// A child of the root, its addresses, and its place among those visited.
-pub(super) type Group = (usize, Range<u64>, u64, Arc<Scope>);
+pub(super) type Group = (Option<usize>, Range<u64>, u64, Arc<catalog::Catalog>);
 
 pub(super) type Cold = Vec<(
     Range<u64>,
@@ -75,142 +75,121 @@ impl Tables {
 }
 
 impl Program {
-    /// The files, or the groups of the only one, with their addresses and where they stand in the
-    /// order of visits. A heap takes those with the best known keys first.
-    pub(super) fn enter(
-        &mut self,
-        ordered: bool,
-        mut scope: Scope,
-        catalog: &mut catalog::Catalog,
-    ) -> VortexResult<Vec<Group>> {
-        // A dense indexed root is one file. Preserve its coordinates
-        // when the directory would otherwise split it into row groups.
-        if self.plan.is_dense()
-            && matches!(self.plan.shape(), Shape::Concat { .. })
-            && self.plan.evidence().iter().any(|e| {
-                matches!(e, crate::plan::Evidence::Index(index)
-                    if self.query.conditions.iter().any(|c| index.matches(c)))
-            })
-        {
-            let dtype = self.plan.dtype().clone();
-            self.plan = Arc::new(Plan::concat(dtype, vec![self.plan.clone()])?);
-        }
-        let mut keys = vec![None; self.order.len()];
-        // A catalog over one file or directory adds no rows of its own.
-        while let Shape::Concat { row_ends, .. } = self.plan.shape() {
-            self.each_order(&self.plan, |key| scope.inherit(key));
-            scope.list(self.plan.objects());
-            scope.hold(self.plan.held().to_vec());
-            let tested = |i: &usize| {
-                self.query
-                    .conditions
-                    .iter()
-                    .any(|c| c.input.columns.contains(i))
-            };
-            for i in (0..self.query.columns.len()).filter(tested) {
-                let column = &self.query.columns[i];
-                let at = Arrived::new(&|_| None, &self.ctx, &scope);
-                for table in self
-                    .plan
-                    .zone_cells(&column.path, true)
-                    .filter_map(|(_, cell)| self.table(&cell, &at))
-                {
-                    if !table.dtype().eq_ignore_nullability(&column.dtype) {
-                        continue;
-                    }
-                    catalog.add(self, &scope, i, &column.path, &table)?;
-                }
-            }
-            for (slot, k) in keys.iter_mut().zip(&self.order) {
-                if slot.is_some() {
-                    continue;
-                }
-                let at = Arrived::new(&|_| None, &self.ctx, &scope);
-                *slot = self
-                    .plan
-                    .zone_cells(&self.query.columns[k.col].path, false)
-                    .find_map(|(_, cell)| self.table(&cell, &at));
-            }
-            if row_ends.len() != 1 {
-                break;
-            }
-            let inner = self.plan.get(0)?;
-            if inner.is_dense() && keys.first().is_none_or(Option::is_none)
-                || !matches!(inner.shape(), Shape::Concat { .. })
-            {
-                break;
-            }
-            self.plan = inner;
-        }
-        let root = Arc::new(scope);
-        let mut parents = vec![];
-        // Tables below a table become one list of their files.
-        if let Shape::Concat {
-            children: Children::Resident(nodes),
-            ..
-        } = self.plan.shape()
-            && nodes
-                .iter()
-                .any(|n| !n.is_dense() && matches!(n.shape(), Shape::Concat { .. }))
-        {
-            let (mut start, mut ends, mut files) = (0, vec![], vec![]);
-            for node in nodes.iter() {
-                match node.shape() {
-                    Shape::Concat { row_ends, .. } if !node.is_dense() => {
-                        let mut parent = Scope::below(&root);
-                        self.each_order(node, |key| parent.inherit(key));
-                        parent.list(node.objects());
-                        parent.hold(node.held().to_vec());
-                        parents.extend(std::iter::repeat_n(Arc::new(parent), row_ends.len()));
-                        for (i, end) in row_ends.iter().enumerate() {
-                            ends.push(start + end);
-                            files.push((node.clone(), Some(i)))
-                        }
-                    }
-                    _ => {
-                        ends.push(start + node.rows());
-                        files.push((node.clone(), None));
-                        parents.push(root.clone())
-                    }
-                }
-                start += node.rows();
-            }
-            let get = move |i: usize| match &files[i] {
-                (node, Some(i)) => node.get(*i),
-                (node, None) => Ok(node.clone()),
-            };
-            self.plan = Arc::new(Plan::lazy(self.plan.dtype().clone(), ends.into(), get)?);
-        }
-        let mut groups: Vec<Group> = match self.plan.shape() {
-            Shape::Concat { row_ends, .. } => (0..row_ends.len())
-                .map(|i| {
-                    (
-                        i,
-                        if i == 0 { 0 } else { row_ends[i - 1] }..row_ends[i],
-                        0,
-                        parents.get(i).unwrap_or(&root).clone(),
-                    )
-                })
-                .filter(|g| !g.1.is_empty())
-                .collect(),
-            _ => vec![(0, 0..self.plan.rows(), 0, root)],
-        };
-        if keys.first().is_some_and(Option::is_some) && !ordered && self.limit == u64::MAX {
+    /// A visit points at its declaring concat and child ordinal. Descend
+    /// resident directories without invoking a lazy file provider. Catalogs
+    /// stay in the coordinates and object scopes in which they were written.
+    pub(super) fn enter(&self, ordered: bool, scope: Scope) -> VortexResult<Vec<Group>> {
+        let mut groups = vec![];
+        self.visit(&self.plan, scope, 0, None, &mut groups)?;
+        if !self.order.is_empty() && !ordered && self.limit == u64::MAX {
             let mut runs: Vec<_> = groups
                 .into_iter()
                 .map(|g| {
-                    (
-                        order::tuple(self, |i, k| {
-                            order::bounds(self, keys[i].as_ref()?, g.1.clone(), k)
-                        }),
-                        g,
-                    )
+                    let key = order::tuple(self, |i, k| {
+                        g.3.ancestors().find_map(|catalog| {
+                            order::bounds(
+                                self,
+                                catalog.keys.get(i)?.as_ref()?,
+                                catalog.local(&g.1),
+                                k,
+                            )
+                        })
+                    });
+                    (key, g)
                 })
                 .collect();
             order::sort(&mut runs);
             groups = runs.into_iter().map(|(_, g)| g).collect();
         }
         Ok(groups)
+    }
+
+    fn visit(
+        &self,
+        node: &Arc<Plan>,
+        mut scope: Scope,
+        base: u64,
+        parent: Option<Arc<catalog::Catalog>>,
+        groups: &mut Vec<Group>,
+    ) -> VortexResult<()> {
+        let Shape::Concat { row_ends, children } = node.shape() else {
+            groups.push((
+                None,
+                base..base + node.rows(),
+                0,
+                Arc::new(catalog::Catalog::new(node.clone(), scope, base, parent)),
+            ));
+            return Ok(());
+        };
+        self.each_order(node, |key| scope.inherit(key));
+        scope.list(node.objects());
+        scope.hold(node.held().to_vec());
+        let mut catalog = catalog::Catalog::new(node.clone(), scope, base, parent);
+        let scope = catalog.scope.clone();
+        let at = Arrived::new(&|_| None, &self.ctx, &scope);
+        for (i, column) in self
+            .query
+            .columns
+            .iter()
+            .enumerate()
+            .take(self.query.columns.len() - usize::from(self.query.deletes))
+        {
+            if self
+                .query
+                .conditions
+                .iter()
+                .any(|c| c.input.columns.contains(&i))
+            {
+                for (kind, cell) in node.zone_cells(&column.path, true) {
+                    at.missing.borrow_mut().clear();
+                    if let Some(table) = self.table(&cell, &at)
+                        && table.dtype().eq_ignore_nullability(&column.dtype)
+                    {
+                        catalog.add(self, i, &column.path, &table)?;
+                    } else if !at.missing.borrow().is_empty() {
+                        catalog.cold.push((i, kind, cell, at.missing.take()));
+                    }
+                }
+            }
+        }
+        for k in &self.order {
+            catalog.keys.push(
+                node.zone_cells(&self.query.columns[k.col].path, false)
+                    .find_map(|(_, cell)| self.table(&cell, &at)),
+            );
+        }
+        scope.keep(at.cells.take());
+        drop(at);
+        catalog.prepare(self)?;
+        let catalog = Arc::new(catalog);
+        let mut start = base;
+        for (i, end) in row_ends.iter().enumerate() {
+            let rows = start..base + end;
+            start = rows.end;
+            if rows.is_empty() {
+                continue;
+            }
+            if let Children::Resident(parts) = children
+                && let part = &parts[i]
+                && matches!(part.shape(), Shape::Concat { .. })
+                && (!part.is_dense()
+                    || part.child_objects()
+                    || catalog
+                        .ancestors()
+                        .any(|c| c.keys.first().is_some_and(Option::is_some)))
+            {
+                self.visit(
+                    part,
+                    Scope::below(&scope),
+                    rows.start,
+                    Some(catalog.clone()),
+                    groups,
+                )?;
+            } else {
+                groups.push((Some(i), rows, 0, catalog.clone()));
+            }
+        }
+        Ok(())
     }
 
     /// Tables at hand and optional evidence for tests still undecided. None if no row can

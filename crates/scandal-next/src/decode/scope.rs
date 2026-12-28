@@ -192,7 +192,7 @@ impl<W> Scope<W> {
         link: Arc<scandal_next_core::Link>,
     ) -> Self {
         let store = config.store.take().or_else(|| {
-            (!plan.objects().is_empty())
+            (plan.has_objects() || !matches!(config.objects, Sources::Numbered))
                 .then(|| crate::values::Store::with_workers(config.memory, config.workers))
         });
         let mut scope = Self {
@@ -586,7 +586,8 @@ fn distinct_handles_share_ranges_and_decodes_only_with_a_revision() {
 mod tests {
     use super::*;
     use crate::plan::{Cell, Step};
-    use crate::values::Store;
+    use crate::scan::Config;
+    use vortex_array::dtype::DType;
 
     #[test]
     fn a_declared_block_survives_the_page_that_only_fetched_it() {
@@ -613,16 +614,22 @@ mod tests {
 
     #[test]
     fn planned_hit_survives_eviction() {
-        let store = Store::new(1024);
-        let scope = Scope::<()> {
-            names: vec![Object {
-                name: vec![1],
-                revision: vec![2],
-            }]
-            .into(),
-            store: Some(store.clone()),
-            ..Default::default()
+        let object = Object {
+            name: vec![1],
+            revision: vec![2],
         };
+        let file = Plan::concat(DType::Null, vec![])
+            .unwrap()
+            .with_objects([(0, object)])
+            .unwrap();
+        let plan = Plan::concat(DType::Null, vec![Arc::new(file)]).unwrap();
+        let mut config = Config::new(scandal::session::new_scan_session());
+        config.memory = 1024;
+        let (_, link) = config.resources();
+        let root = Arc::new(Scope::<()>::execution(&mut config, &plan, link));
+        let mut scope = Scope::below(&root);
+        scope.list(plan.get(0).unwrap().objects());
+        let store = root.store.as_ref().unwrap();
         let span = Span {
             object: 0,
             offset: 1,

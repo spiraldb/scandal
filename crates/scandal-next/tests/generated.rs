@@ -335,19 +335,22 @@ impl Random {
         };
         let s = nested(self.annotate(child, &x), valid);
         let a = PrimitiveArray::from_iter(k.clone()).into_array();
-        let key = Arc::new(ColumnPlan::array(
-            n as u64,
-            a.dtype().clone(),
-            Span {
-                object: 0,
-                offset: start as u64 * 128,
-                len: 64,
-            },
-            move |_| Ok(a.clone()),
-        ));
+        // Local handles can overlap across arbitrary pieces of a concat.
+        let local = start % 3 != 1;
+        let span = Span {
+            object: 0,
+            offset: if local { 0 } else { start as u64 * 128 },
+            len: 64,
+        };
+        let ty = a.dtype().clone();
+        let cell =
+            Cell::read(span, move |_| Ok(Step::Ready(a.clone(), 0))).keyed_range::<()>(span, 0);
+        let key = Arc::new(ColumnPlan::array(n as u64, ty, cell.clone(), |v| {
+            Ok(v.as_ref().clone())
+        }));
         let key = self.annotate(key, &k.into_iter().map(Some).collect::<Vec<_>>());
         let p = group(&["d", "s", "k"], vec![dict, s, key]);
-        if deletes == 0 {
+        let p = if deletes == 0 {
             p
         } else if deletes == 1 {
             Arc::new(Plan::deleting(p, Cell::ready(RowSet::from_indices(gone).unwrap())).unwrap())
@@ -376,6 +379,12 @@ impl Random {
                 flags = flags.with_evidence(Evidence::zones(Cell::ready(t)));
             }
             Arc::new(Plan::deletes(p, Arc::new(flags)).unwrap())
+        };
+        if local {
+            let node = Arc::into_inner(p).unwrap().holding(&cell);
+            Arc::new(node.with_objects((0..).zip(image::one(b"live"))).unwrap())
+        } else {
+            p
         }
     }
 }
@@ -408,7 +417,17 @@ fn case(seed: u64, paged: bool) -> Result<(), String> {
     let groups: Vec<_> = (0..1 + rng.draw(4))
         .map(|_| rng.block(&mut rows, paged))
         .collect();
-    let p = Arc::new(Plan::concat(groups[0].dtype().clone(), groups).unwrap());
+    let dtype = groups[0].dtype().clone();
+    let join = |parts| Arc::new(Plan::concat(dtype.clone(), parts).unwrap());
+    let mut tree = Random(seed);
+    let mut groups = groups;
+    for _ in 0..tree.draw(5) {
+        let from = tree.draw(groups.len());
+        let to = from + 1 + tree.draw(groups.len() - from);
+        let part = join(groups.drain(from..to).collect());
+        groups.insert(from, part);
+    }
+    let p = join(groups);
     let schema = p.dtype();
     let mode = rng.draw(6);
     let grouped = mode == 4;
@@ -676,7 +695,7 @@ fn mixed() {
             .unwrap_or(default)
     };
     let start = var("START", 0);
-    let n = var("CASES", 20000);
+    let n = var("CASES", var("SCANDAL_CASE_COUNT", 20000));
     let mut failed = 0;
     for seed in start..start + n {
         if seed % 1000 == 0 {

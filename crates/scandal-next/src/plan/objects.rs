@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use vortex_error::{VortexResult, vortex_ensure};
 
-use super::Plan;
+use super::{Children, Plan, Shape};
 
 /// An object as a scheduler knows it: what it is called, and which of its revisions is read. The
 /// same name and revision are the same bytes, in any scan.
@@ -15,6 +15,21 @@ pub struct Object {
 }
 
 impl Plan {
+    pub(crate) fn has_objects(&self) -> bool {
+        !self.objects.is_empty() || self.child_objects()
+    }
+
+    pub(crate) fn child_objects(&self) -> bool {
+        match &self.shape {
+            Shape::Concat {
+                children: Children::Resident(parts),
+                ..
+            } => parts.iter().any(|p| p.has_objects()),
+            Shape::Deletes { child, .. } => child.has_objects(),
+            _ => false,
+        }
+    }
+
     /// List the object numbers used by this directory or file and its descendants.
     /// A file can shadow directory numbers. Cells bind where they are held.
     /// Column and row-group recipes must use their file's numbering.

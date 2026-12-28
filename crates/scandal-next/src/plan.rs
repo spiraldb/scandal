@@ -25,8 +25,8 @@ use crate::ledger::Kind;
 mod deletes;
 mod directory;
 mod file;
-pub use file::IcebergField;
 pub use directory::Names;
+pub use file::IcebergField;
 mod index;
 mod list;
 pub use index::{Candidates, Index};
@@ -1003,12 +1003,17 @@ impl Plan {
     /// A bound for arithmetic on the input cardinality. Even without
     /// catalog evidence each address contributes at most one row.
     pub fn row_bound(&self) -> u64 {
-        self.evidence
-            .iter()
-            .fold(self.rows, |n, offer| match offer {
-                Evidence::RowBound(bound) => n.min(*bound),
-                _ => n,
-            })
+        let bound = match &self.shape {
+            Shape::Concat {
+                children: Children::Resident(parts),
+                ..
+            } => parts.iter().map(|p| p.row_bound()).sum(),
+            _ => self.rows,
+        };
+        self.evidence.iter().fold(bound, |n, offer| match offer {
+            Evidence::RowBound(bound) => n.min(*bound),
+            _ => n,
+        })
     }
 
     /// Every address exists and no descendant can hide it.

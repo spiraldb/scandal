@@ -231,7 +231,7 @@ pub(crate) struct Scheduler {
     needed: AtomicU64,
     until: AtomicU64,
     tail: AtomicU64,
-    catalog: catalog::Catalog,
+    has_catalog: bool,
     retry: SegQueue<Resume>,
     notify: Arc<dyn Fn() + Send + Sync>,
     /// What is wanted, how many reads the host says it can have under way, and those that are.
@@ -267,8 +267,6 @@ impl Program {
                 });
             }
         }
-        let mut catalog = catalog::Catalog::default();
-        let mut groups = program.enter(ordered, scope, &mut catalog)?;
         if !program.plan.is_dense() {
             program.query.drop_deleted()?
         }
@@ -278,6 +276,10 @@ impl Program {
             &mut program.ctx.clone(),
         )?;
 
+        let mut groups = program.enter(ordered, scope)?;
+        let has_catalog = groups
+            .iter()
+            .any(|g| g.3.ancestors().any(|c| !c.is_empty()));
         let grown = program
             .query
             .columns
@@ -311,14 +313,14 @@ impl Program {
             groups.len() as u64
         };
         let before = groups.len();
-        catalog.prune(&program, &mut groups)?;
+        groups.retain(|g| g.3.ancestors().all(|c| c.keep(&program, &g.1)));
         let excluded = (before - groups.len()) as u64;
         if !program.plan.is_dense() || before == 1 {
             Event::files_excluded.add(excluded);
         }
         // The partition covers only visits. Source coordinates stay in rows.
         let mut visits = 0;
-        for (_, rows, at, _) in &mut groups {
+        for (_, rows, at, ..) in &mut groups {
             *at = visits;
             visits += rows.end - rows.start;
         }
@@ -364,7 +366,7 @@ impl Program {
             front: Default::default(),
             history: Default::default(),
             tail: Default::default(),
-            catalog,
+            has_catalog,
             retry: Default::default(),
             io: Reads::new(
                 bank.clone(),
@@ -509,7 +511,7 @@ impl Scheduler {
         }
         // Without catalog evidence a heap still needs the descriptions
         // after a bound arrives. They occupy reader capacity, no row bets.
-        if lead > 0 && self.heap() && self.catalog.is_empty() {
+        if lead > 0 && self.heap() && !self.has_catalog {
             return lead <= self.reads && !self.io.blocked.load(Acquire);
         }
         if self.prefix {

@@ -1623,7 +1623,7 @@ fn a_moving_bound_does_not_repeat_the_set_proof() -> VortexResult<()> {
     };
     let program = Program::new(plan, query, scandal::session::new_scan_session())?;
     let mut tables = plan::Tables::default();
-    let catalog = catalog::Catalog::default();
+    let catalog = catalog::Catalog::new(program.plan.clone(), Scope::default(), 0, None);
     assert!(!catalog.excludes(&program, 0..2, &mut tables)?);
     let column = |i| {
         program
