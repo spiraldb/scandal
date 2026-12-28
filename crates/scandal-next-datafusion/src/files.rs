@@ -108,7 +108,7 @@ impl Version {
         }
     }
 
-    pub(crate) fn len(&self) -> u64 {
+    fn len(&self) -> u64 {
         match self {
             Self::Local(n, ..) => *n,
             Self::Store(meta) => meta.size,
@@ -401,6 +401,34 @@ impl Files {
             .map_err(|e| vortex_err!("{url}: {e}"))?;
         self.0.pin(i, observed)?;
         Ok(ByteBuffer::from(bytes).aligned(alignment))
+    }
+
+    /// A complete metadata object of unknown size. Discover its size
+    /// with the same GET that pays for the cell input.
+    pub(crate) async fn whole<T: Send + Sync + 'static>(
+        self: &Arc<Self>, session: &VortexSession,
+        cell: impl FnOnce(u64) -> VortexResult<Cell<T>>,
+    ) -> VortexResult<Arc<T>> {
+        let mut span = Span {object:0,offset:0,len:0};
+        let body = match &self.0.locations[0] {
+            Location::Object(store,url) => {
+                let result = store.get(url.prefix()).await.map_err(|e| vortex_err!("{url}: {e}"))?;
+                span.len = u32::try_from(result.meta.size)?;
+                self.0.pin(0, Version::Store(result.meta.clone()))?;
+                self.0.issue(span);
+                Some(ByteBuffer::from(result.bytes().await.map_err(|e| vortex_err!("{url}: {e}"))?))
+            }
+            Location::Path(_) => {
+                self.read(span).await?;
+                None
+            }
+        };
+        let root = cell(self.0.version(0).ok_or_else(|| vortex_err!("missing metadata version"))?.len())?;
+        let mut load = Load::new(&root,session,&[]);
+        if let Some(body) = body {
+            load.supply(span,body,|| async {}).await;
+        }
+        load.run_async(|span| self.read(span), || async {}).await
     }
 
     /// Both formats start with the same suffix. Its response pins the

@@ -85,18 +85,23 @@ impl Bound {
         let session = input.session.clone();
         let current = super::files::Query::current(context);
 
-        let paths = if iceberg && input.paths.len()!=1 {
-            vec![open::latest(input.paths.iter().cloned())?]
-        } else {input.paths.to_vec()};
-        let files = Arc::new(Files {
+        let make_files = |paths:Vec<String>| Arc::new(Files {
             connection: current.map(|q| q.connection),
+            footers: paths.iter().map(|_| OnceLock::new()).collect(),
             list: scandal_next::files::Files::new(paths, |p| object_name(p, input.args)),
-            footers: input.paths.iter().map(|_| OnceLock::new()).collect(),
             open: Arc::clone(open),
             session: session.clone(),
             args: input.args.to_vec(),
             remote: input.remote,
         });
+        let files = if iceberg && (input.paths.len()!=1 || input.paths[0].ends_with("version-hint.text")) {
+            let hint = if let Some(path) = input.paths.iter().find(|p| p.ends_with("/version-hint.text")) {
+                let file = File {files:make_files(vec![path.clone()]), context:ClientContextPtr(context),
+                    allocator:DuckDbAllocator::for_read(session.allocator())};
+                Some(*file.load(&open::hint(file.size()?)?)?)
+            } else { None };
+            make_files(vec![open::latest(input.paths.iter().cloned(),hint)?])
+        } else { make_files(input.paths.to_vec()) };
         if input.paths.is_empty() {
             let dtype = DType::Struct(StructFields::new(["empty"].into_iter().collect(),
                 vec![DType::Bool(Nullability::Nullable)]), Nullability::NonNullable);

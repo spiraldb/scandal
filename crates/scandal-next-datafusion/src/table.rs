@@ -285,7 +285,7 @@ impl TableProvider for NextTable {
         );
         let partitions = state.config().target_partitions();
         let table = match &self.0.iceberg {
-            Some(t) if t.list.is_some() => self.directory(state, t, &filters).await?,
+            Some(t) => self.directory(state, t, &filters).await?,
             _ => self.clone(),
         };
         Ok(Arc::new(NextExec::try_new(

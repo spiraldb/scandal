@@ -183,10 +183,17 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
             files.push_back(path);
         } else {
             auto reader = MultiFileReader::CreateDefault(info.name);
-            auto list = reader->CreateFileList(context, Value(path + "/metadata/*.json*"),
+            auto list = reader->CreateFileList(context, Value(path + "/metadata/*"),
                                                FileGlobInput(FileGlobOptions::DISALLOW_EMPTY, "json"));
             for (const auto &file : list->GetAllFiles()) {
-                files.push_back(file.path);
+                if (StringUtil::EndsWith(file.path, "/version-hint.text") ||
+                    StringUtil::EndsWith(file.path, ".metadata.json") ||
+                    StringUtil::EndsWith(file.path, ".metadata.json.gz")) {
+                    files.push_back(file.path);
+                }
+            }
+            if (files.empty()) {
+                throw BinderException("No Iceberg metadata at %s", path);
             }
         }
     } else if (info.lists_files) {

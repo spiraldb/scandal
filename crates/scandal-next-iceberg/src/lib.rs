@@ -23,14 +23,14 @@ pub fn plan(
     object: impl Fn(&str) -> VortexResult<u32>,
     session: &VortexSession,
 ) -> VortexResult<Arc<Plan>> {
-    plan_at(selected, manifests, object, str::to_owned, session)
+    plan_at(selected, manifests, object, |p| Ok(p.to_owned()), session)
 }
 
 fn plan_at(
     selected: SelectedSnapshot,
     manifests: Vec<DecodedManifest>,
     object: impl Fn(&str) -> VortexResult<u32>,
-    resolve: impl Fn(&str) -> String,
+    resolve: impl Fn(&str) -> VortexResult<String>,
     session: &VortexSession,
 ) -> VortexResult<Arc<Plan>> {
     let (snapshot, positions) = ResolvedSnapshot::resolve_with_positions(selected, manifests)?;
@@ -40,7 +40,7 @@ fn plan_at(
     let object = |path: &str| -> VortexResult<u32> {
         let number = object(path)?;
         let named = Object {
-            name: resolve(path).into_bytes(),
+            name: resolve(path)?.into_bytes(),
             revision: b"iceberg-immutable".to_vec(),
         };
         let same = *listed
