@@ -22,6 +22,7 @@
 7. **Declarative format lowering**
    - Formats describe physical structure, dependencies, available evidence, legal boundaries and decoding capabilities. Scandal decides which optional work to perform, when to perform it and how much to run concurrently. Hosts supply resources and drive progress. Keeping metadata across scans must never imply fetching optional metadata.
    - A format exposes each natural layout it has, coarse to fine, as refinements, and a refinement can have its own. It never groups, sizes or picks a level for speed. The engine alone decides whether to split and how far. A slowdown caused by a finer refinement is an engine defect.
+   - For listing estimates, open only the first and last files together through the shared store. Use catalog facts when available. A sample or dictionary estimate can guide planning but can never prove a result.
    - A format answers for its statistics. Wrong statistics give wrong results, and the engine needs no defence against them.
    - For every read or scheduling decision, ask whether another operation could eliminate it or Scandal could schedule it independently. Expose those dependencies to the planner. Keep snapshot, coordinate and decoding prerequisites explicit.
    - Recover eager performance through scheduling, coalescing and caching. Remove superseded paths. Require independent architectural review, correctness tests and paired measurements of physical work and performance. Document measured justification for exceptions.

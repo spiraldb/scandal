@@ -265,7 +265,7 @@ fn listing_footers_overlap_on_duckdb_workers() -> VortexResult<()> {
     );
     let gates = [&slow.server.gate, &other.gate];
     for gate in gates {
-        *gate.held.lock().expect("gate poisoned") = 0..usize::MAX;
+        *gate.held.lock().map_err(|_| vortex_err!("gate poisoned"))? = 0..usize::MAX;
     }
     thread::scope(|scope| {
         let query = scope.spawn(|| rows(conn, &sql).map(|_| ()));
