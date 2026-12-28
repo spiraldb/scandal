@@ -47,7 +47,7 @@ fn gallop_skips_zones_without_losing_ties() -> VortexResult<()> {
             ZoneTable::from_zones(column.dtype().clone(), (1..=n).collect(), &zones, &mut ctx)?;
         for test in [expr.clone(), not(expr)] {
             let bound = test.bind(rows.dtype())?;
-            let tests = Conditions::compile(rows.dtype(), Some(&bound), &[], &session)?;
+            let tests = Conditions::compile(rows.dtype(), Some(&bound), &[])?;
             let c = tests.iter().next().unwrap();
             let mut search = c.search().unwrap();
             search.declare(
@@ -112,7 +112,7 @@ fn byte_dictionary_order_is_checked_on_rows() -> VortexResult<()> {
         let column = DictArray::try_new(codes, values.clone())?.into_array();
         let rows = StructArray::try_from_iter([("x", column.clone())])?.into_array();
         let bound = expr.clone().bind(rows.dtype())?;
-        let tests = Conditions::compile(rows.dtype(), Some(&bound), &[], &session)?;
+        let tests = Conditions::compile(rows.dtype(), Some(&bound), &[])?;
         let condition = tests.iter().next().unwrap();
         let found = condition
             .search()
@@ -181,7 +181,7 @@ fn bytewise_order_and_sql_nulls() -> VortexResult<()> {
         );
         for test in [expr.clone(), not(expr)] {
             let bound = test.bind(rows.dtype())?;
-            let tests = Conditions::compile(rows.dtype(), Some(&bound), &[], &session)?;
+            let tests = Conditions::compile(rows.dtype(), Some(&bound), &[])?;
             let c = tests.iter().next().unwrap();
             let expected = c.filter(&rows, &mut ctx)?;
             for input in [&column, &chunks] {
@@ -242,7 +242,7 @@ fn equal_prefix_does_not_settle_a_struct_key() -> VortexResult<()> {
     );
     let expr = in_list(col("x"), lit(list)).bind(rows.dtype())?;
     let keys = Keys::new(&expr).unwrap();
-    let tests = Conditions::compile(rows.dtype(), Some(&expr), &[], &session)?;
+    let tests = Conditions::compile(rows.dtype(), Some(&expr), &[])?;
     let expected = tests.iter().next().unwrap().filter(&rows, &mut ctx)?;
     for (i, x) in points.into_iter().enumerate() {
         assert_eq!(
@@ -276,7 +276,7 @@ fn sequence_positions_match_materialized_rows() -> VortexResult<()> {
             );
             for test in [expr.clone(), not(expr)] {
                 let bound = test.bind(rows.dtype())?;
-                let tests = Conditions::compile(rows.dtype(), Some(&bound), &[], &session)?;
+                let tests = Conditions::compile(rows.dtype(), Some(&bound), &[])?;
                 let c = tests.iter().next().unwrap();
                 let expected = c.filter(&rows, &mut ctx)?;
                 let actual = c.search().unwrap().filter(

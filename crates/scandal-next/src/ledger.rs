@@ -1,5 +1,5 @@
-use crate::condition::ConditionId;
 use parking_lot::Mutex;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -11,17 +11,56 @@ pub enum Kind {
     Refinement,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Default, Clone)]
+pub(crate) struct Ledger(Arc<Mutex<History>>);
+
+/// One reservation per purchase. Subscribers to a shared map own it
+/// together. The last cancellation returns it without a sample.
 pub(crate) struct Purchase {
-    pub id: ConditionId,
+    pub index: usize,
     pub version: u64,
+    owner: Mutex<Option<Ledger>>,
 }
 
-/// One independent entry per question. Never hold the lock while pricing.
-#[derive(Default)]
-pub(crate) struct Ledger(Mutex<History>);
+impl Purchase {
+    pub fn settle(&self, sample: impl FnOnce(&mut History)) {
+        if let Some(rate) = self.owner.lock().take() {
+            rate.update(self.version, |h| {
+                h.buyers -= 1;
+                sample(h)
+            });
+        }
+    }
+
+    pub fn finish(&self, hit: f64, rejected: f64, cpu: u64, age: Option<u64>) {
+        self.settle(|h| {
+            h.rejects += rejected;
+            h.opportunities += u64::from(age.is_none());
+            h.record(hit, cpu, 1, age.unwrap_or(h.opportunities));
+        });
+    }
+}
+
+impl Drop for Purchase {
+    fn drop(&mut self) {
+        if let Some(rate) = self.owner.get_mut() {
+            rate.update(self.version, |h| h.buyers -= 1);
+        }
+    }
+}
 
 impl Ledger {
+    pub fn reserve(&self, priced: History, index: usize) -> Option<Arc<Purchase>> {
+        let mut won = false;
+        self.update(priced.version, |h| {
+            won = *h == priced;
+            h.buyers += u64::from(won);
+        });
+        won.then(|| Arc::new(Purchase {
+            index, version: priced.version, owner: Mutex::new(Some(self.clone())),
+        }))
+    }
+
     pub fn get(&self, version: u64) -> History {
         let h = self.0.lock();
         if h.version == version {
@@ -48,41 +87,12 @@ impl Ledger {
         f(&mut h);
     }
 
-    pub fn reserve(&self, priced: History) -> bool {
-        let mut won = false;
-        self.update(priced.version, |h| {
-            won = *h == priced;
-            h.buyers += u64::from(won);
-        });
-        won
-    }
-
-    pub fn withdraw(&self, buy: Purchase) {
-        self.update(buy.version, |h| h.buyers -= 1);
-    }
-
     pub fn skip(&self, version: u64) {
         self.update(version, |h| h.opportunities += 1);
     }
 
-    pub fn observe(&self, buy: Purchase, hit: f64, rejected: f64, cpu: u64, age: u64) {
-        self.update(buy.version, |h| {
-            h.rejects += rejected;
-            h.record(hit, cpu, 1, age);
-        });
-    }
-
     pub fn sample(&self, version: u64, rows: u64, cut: u64, full: u64, units: u64, ns: u64) {
-        self.update(version, |h| {
-            h.opportunities += 1;
-            h.record(cut as f64 / rows.max(1) as f64, ns, units, h.opportunities);
-            h.rows += rows;
-            h.rejected += cut;
-            if rows == cut {
-                h.empty += 1;
-                h.cleared += rows as f64 / full.max(1) as f64;
-            }
-        });
+        self.update(version, |h| h.sample(rows, cut, full, units, ns));
     }
 
     // Discount elapsed time and contributing input rows together.
@@ -121,8 +131,18 @@ pub(crate) struct History {
 }
 
 impl History {
+    pub fn sample(&mut self, rows: u64, cut: u64, full: u64, units: u64, ns: u64) {
+        self.opportunities += 1;
+        self.record(cut as f64 / rows.max(1) as f64, ns, units, self.opportunities);
+        self.rows += rows;
+        self.rejected += cut;
+        if rows == cut {
+            self.empty += 1;
+            self.cleared += rows as f64 / full.max(1) as f64;
+        }
+    }
+
     fn record(&mut self, hit: f64, ns: u64, units: u64, age: u64) {
-        self.buyers = self.buyers.saturating_sub(1);
         self.trials += 1;
         self.hits += hit;
         self.last = self.last.max(age);
@@ -220,29 +240,24 @@ mod tests {
     #[test]
     fn a_probe_spends_once_and_new_opportunities_fund_recovery() {
         let s = Ledger::default();
-        let b = Purchase {
-            id: ConditionId(0),
-            version: 0,
-        };
         let initial = s.get(0);
         assert!(initial.probe(0, 1., 10.).is_some());
-        assert!(s.reserve(initial));
-        assert!(!s.reserve(initial));
+        let b = s.reserve(initial, 0).unwrap();
+        assert!(s.reserve(initial, 0).is_none());
         assert!(s.get(0).probe(500, 1., 1.).is_none());
-        s.withdraw(b);
-        assert!(s.reserve(initial));
-        s.observe(b, 0., 0., 100, 1);
+        drop(b);
+        let b = s.reserve(initial, 0).unwrap();
+        b.finish(0., 0., 100, Some(1));
         let miss = s.get(0);
         assert_eq!(miss.rates(), (0., 0.));
         assert!(miss.probe(2, 1e9, 1.).is_none());
         assert!(miss.probe(7, 1., 1.).is_some());
-        assert!(s.reserve(miss));
-        s.observe(b, 1., 0.5, 200, 7);
+        s.reserve(miss, 0).unwrap().finish(1., 0.5, 200, Some(7));
         assert_eq!(s.get(0).rates(), (0.5, 0.25));
-        assert!(s.reserve(s.get(0)));
+        let b = s.reserve(s.get(0), 0).unwrap();
         assert_eq!(s.get(0).rates(), (1. / 3., 0.5 / 3.));
-        assert!(s.reserve(s.get(1)));
-        s.observe(b, 1., 1., 0, 8);
+        let _next = s.reserve(s.get(1), 0).unwrap();
+        b.finish(1., 1., 0, Some(8));
         assert_eq!(s.get(1).rates(), (0., 0.));
     }
 

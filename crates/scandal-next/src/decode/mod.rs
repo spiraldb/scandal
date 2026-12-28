@@ -26,12 +26,30 @@ use vortex_array::{Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{vortex_bail, vortex_ensure, vortex_err};
 /// A cell that several pages use, and its value once one of them has made it.
 pub(crate) type Shared = (Arc<dyn AnyCell>, Slot<plan::Value>);
+
+// Only intern on a hit when pricing. A declined cold offer owns nothing.
+fn reuse(
+    cache: Option<(&Arc<crate::values::Store>, crate::values::Key)>,
+    slot: impl FnOnce() -> Arc<Shared>,
+) -> Option<Arc<Shared>> {
+    let (store, key) = cache?;
+    let value = store.get(&key)?;
+    let slot = slot();
+    let Ok(_) = slot.1.try_make(|| {
+        crate::scan::profile::Event::store_hits.add(1);
+        Ok::<_, std::convert::Infallible>(Some(value))
+    });
+    Some(slot)
+}
+
 /// What a take can see. It collects the spans it lacks, and the take runs again when they are there.
 pub(crate) struct Arrived<'a, W> {
     read: &'a Read<'a>,
     ctx: &'a ExecutionCtx,
     // Gather can keep a resolved cell across turns. The shared slot
     // owns that charge. Unshared opens last through the codec call.
+    pub offers: Option<(&'a crate::reads::Reads<W>, usize, &'a crate::ledger::Ledger)>,
+    pub probe: std::cell::Cell<Option<Arc<crate::ledger::Purchase>>>,
     pub storage: Option<&'a dyn Fn(usize) -> VortexResult<Charge>>,
     opened: RefCell<Vec<Charge>>,
     pub scope: &'a Scope<W>,
@@ -52,6 +70,8 @@ impl<'a, W> Arrived<'a, W> {
             read,
             ctx,
             scope,
+            offers: None,
+            probe: Default::default(),
             storage: None,
             opened: Default::default(),
             cells: Default::default(),
@@ -203,30 +223,20 @@ impl<'a, W> Arrived<'a, W> {
                 parent
             };
             loop {
-                let hit = || -> VortexResult<Option<plan::Value>> {
-                    if let Some(value) = shared.1.get() {
-                        return Ok(Some(value.clone()));
-                    }
-                    if let Some((store, key)) = &cache
-                        && let Some(value) = store.get(key)
-                    {
-                        return Ok(shared
-                            .1
-                            .try_make(|| {
-                                crate::scan::profile::Event::store_hits.add(1);
-                                Ok::<_, vortex_error::VortexError>(Some(value))
-                            })?
-                            .cloned());
-                    }
-                    Ok(None)
+                let hit = || {
+                    shared
+                        .1
+                        .get()
+                        .cloned()
+                        .or_else(|| reuse(cache.clone(), || shared.clone())?.1.get().cloned())
                 };
-                if let Some(value) = hit()? {
+                if let Some(value) = hit() {
                     return Ok(Some(value));
                 }
                 if !self.inputs(owner, &needs, &mut args, cost.as_deref_mut())? {
                     break;
                 }
-                if let Some(value) = hit()? {
+                if let Some(value) = hit() {
                     return Ok(Some(value));
                 }
                 let mut made = None;

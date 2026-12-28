@@ -7,7 +7,7 @@ pub(super) type Args = scope::Args<Resume<Op>>;
 pub(super) fn fetch(
     d: &Scheduler,
     from: u64,
-    after: &scandal_next_core::work::Await<'_, Op, Seat, ScanTypes>,
+    after: &scandal_next_core::work::Await<'_, Op, Seat, vortex_error::VortexError>,
     wants: &mut Args,
     op: Option<Op>,
     i: usize,
@@ -100,7 +100,7 @@ impl Scheduler {
 
     // Independent transfers can cover a wait until they land.
     pub(super) fn outstanding(&self) -> u64 {
-        self.io.bytes.load(Relaxed) + self.io.traffic.flying.load(Relaxed) as u64
+        self.io.outstanding()
     }
 
     // Only the queue left after one trip can hide a dependent wave.
@@ -179,7 +179,7 @@ impl Driver for Scheduler {
         let path = self.history.lock();
         move |u| {
             u.waiting()
-                .is_some_and(|&(op, i)| self.urgent(&path, op, i))
+                .is_some_and(|&((op, _), i)| self.urgent(&path, op, i))
         }
     }
     const CONTINUATION: Option<fn(&Self::User) -> bool> = Some(|user| user.waiting().is_some());

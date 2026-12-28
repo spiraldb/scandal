@@ -1551,15 +1551,12 @@ fn sorted_catalog_skips_unopened_groups() {
         ))
     })
     .unwrap()
-    .with_evidence(Evidence::Sorted(
-        [SortKey {
+    .with_evidence(Evidence::Sorted(SortKey {
             field: FieldOrdinal(0),
             direction: SortDirection::Ascending,
             nulls: None,
             comparator: FloatOrder::TotalOrder,
-        }]
-        .into(),
-    ))
+        }))
     .with_evidence(Evidence::Zones(Arc::new(move |path| {
         (path == [FieldOrdinal(0)]).then(|| bounds.clone())
     })));
@@ -1676,7 +1673,8 @@ fn tightening_replaces_the_old_selectivity() -> VortexResult<()> {
         wanted: Wanted::Candidates(vec![Advice::new(hint.bind(plan.dtype())?)?]),
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()])?,
     };
-    let program = Program::new(plan, query, scandal::session::new_scan_session())?;
+    let mut program = Program::new(plan, query, scandal::session::new_scan_session())?;
+    program.prepare_rates();
     let test = program.query.conditions.get(ConditionId(0));
     let before = test.generation();
     let goal = Goal::Test(test.id());
@@ -1686,7 +1684,7 @@ fn tightening_replaces_the_old_selectivity() -> VortexResult<()> {
     program.publish_samples(&mut vec![((goal, test.generation()), 100, 99, 100, 100, 1)]);
     // A previous worker can finish after the new generation.
     program.publish_samples(&mut vec![((goal, before), 100, 0, 100, 100, 1)]);
-    assert!(program.rates[&goal].get(test.generation()).rejection().0 > 0.95);
+    assert!(program.rates[&Work(goal)].get(test.generation()).rejection().0 > 0.95);
     Ok(())
 }
 
@@ -1735,7 +1733,7 @@ fn a_deferred_skip_observes_the_generation_it_priced() -> VortexResult<()> {
         .publish_samples(&mut vec![((goal, version), 100, 0, 100, 100, 100)]);
     file.pick(d, 0, &mut state, None);
     assert!(state.1.is_empty());
-    assert_eq!(d.program.rates[&goal].get(version).opportunities, 2);
+    assert_eq!(d.program.rates[&Work(goal)].get(version).opportunities, 2);
     assert_eq!(state.2[0].generation, version);
     Ok(())
 }

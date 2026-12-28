@@ -5,7 +5,6 @@
 //! Byte slots hold their subscribers through the gap between two CPU turns.
 //! A landing has the slots themselves.
 use super::{AtomicUsize, Cursor, DONE, Slot};
-use crate::seam::Kinds;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -57,6 +56,7 @@ impl<B, T> Slot<B, Resume<T>> {
             if user.from < end {
                 live = true
             } else if let Some(cancel) = user.action.take() {
+                user.waiting.take();
                 cancelled.push(Resume {
                     action: Some(cancel),
                     waiting: None,
@@ -73,9 +73,9 @@ impl<B, T> Slot<B, Resume<T>> {
 pub type Input<B, T> = Arc<Slot<B, Resume<T>>>;
 
 /// Only a running take can create a continuation.
-pub struct Await<'a, T, S, K: Kinds>(&'a Arc<Cursor<T, S, K>>);
+pub struct Await<'a, T, S, E>(&'a Arc<Cursor<T, S, E>>);
 
-impl<T: Clone + Send + Sync + 'static, S: Send + 'static, K: Kinds> Await<'_, T, S, K> {
+impl<T: Clone + Send + Sync + 'static, S: Send + 'static, E: Clone + Send + Sync + 'static> Await<'_, T, S, E> {
     /// Called inside a take. Count the blocked continuation before subscribing
     /// even one input. A synchronous hit can be the last arrival.
     pub fn after<M: Clone, B>(
@@ -88,7 +88,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static, K: Kinds> Await<'_, T,
     ) {
         if inputs.is_empty() {
             if let Some(op) = op {
-                self.0.publish(op, index..index + 1, 1);
+                self.0.publish(op, index..index + 1);
             }
             return;
         }
@@ -117,7 +117,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static, K: Kinds> Await<'_, T,
                         } else if waiting.1.try_update(AcqRel, Acquire, |n| n.checked_sub(1))
                             == Ok(1)
                         {
-                            scan.publish(waiting.0.clone(), index..index + 1, 1);
+                            scan.publish(waiting.0.clone(), index..index + 1);
                             scan.retire();
                         }
                     })),
@@ -138,7 +138,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static, K: Kinds> Await<'_, T,
             from: 0,
             action: Some(Box::new(move |landed| {
                 if landed {
-                    scan.publish(op, index..index + 1, 1)
+                    scan.publish(op, index..index + 1)
                 }
                 scan.retire();
             })),
@@ -146,7 +146,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static, K: Kinds> Await<'_, T,
     }
 }
 
-impl<T, S, K: Kinds> Cursor<T, S, K> {
+impl<T, S, E> Cursor<T, S, E> {
     /// Any remaining caller can collect the partials of departed seats.
     pub fn drain(&self, seat: usize) -> S
     where
@@ -157,7 +157,7 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
     }
 }
 
-impl<T: Clone + Send + Sync + 'static, S: Send + 'static, K: Kinds> crate::Worker<T, S, K> {
+impl<T: Clone + Send + Sync + 'static, S: Send + 'static, E: Clone + Send + Sync + 'static> crate::Worker<T, S, E> {
     /// Only a live take may subscribe. Neither the publication right nor
     /// the obligation to finish is ever handed to the device or host.
     pub fn run_io(
@@ -167,15 +167,13 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static, K: Kinds> crate::Worke
             Range<usize>,
             &mut S,
             &super::Push<'_, T>,
-            &Await<'_, T, S, K>,
-        ) -> Result<(), K::Error>,
-        last: impl FnOnce(&T, &super::Push<'_, T>),
-    ) -> std::task::Poll<Result<bool, crate::seam::Failure<K>>> {
+            &Await<'_, T, S, E>,
+        ) -> Result<(), E>,
+    ) -> std::task::Poll<Result<bool, crate::seam::Failure<E>>> {
         let (id, scan) = (self.id, &self.scan);
         let result = scan.run(
             id,
             |op, r, s, push| take(op, r, s, push, &Await(scan)),
-            last,
         );
         self.parked = result.is_pending();
         result

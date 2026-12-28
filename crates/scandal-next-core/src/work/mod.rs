@@ -3,8 +3,8 @@
     reason = "Preserve poisoning of seats and of the free list."
 )]
 //! Prefix work. A take may publish immediately or subscribe to a landing.
-//! Both the last finisher and the landing stay counted as they publish.
-use crate::seam::{Failure, Kinds};
+//! Both the take and the landing stay counted as they publish.
+use crate::seam::Failure;
 #[cfg(not(all(loom, feature = "loom")))]
 use crossbeam_queue::SegQueue;
 use std::collections::VecDeque;
@@ -24,23 +24,23 @@ use std::sync::atomic::AtomicUsize;
 const DONE: usize = 1;
 const CANCELLED: usize = 2;
 
-type Run<T> = (T, usize, usize, AtomicUsize, AtomicUsize);
-pub type Push<'a, T> = dyn Fn(T, Range<usize>, usize) + 'a;
+type Run<T> = (T, Range<usize>);
+pub type Push<'a, T> = dyn Fn(T, Range<usize>) + 'a;
 
 /// The right of one caller at a time to work on a seat of a scan.
-pub struct Worker<T, S, K: Kinds> {
+pub struct Worker<T, S, E> {
     id: usize,
-    scan: Arc<Cursor<T, S, K>>,
+    scan: Arc<Cursor<T, S, E>>,
     parked: bool,
 }
 
-impl<T, S, K: Kinds> Worker<T, S, K> {
+impl<T, S, E> Worker<T, S, E> {
     pub fn id(&self) -> usize {
         self.id
     }
 }
 
-impl<T, S, K: Kinds> Drop for Worker<T, S, K> {
+impl<T, S, E> Drop for Worker<T, S, E> {
     #[expect(
         clippy::unwrap_used,
         reason = "A poisoned seat or free list cannot be reused."
@@ -62,8 +62,8 @@ impl<T, S, K: Kinds> Drop for Worker<T, S, K> {
 
 /// Each seat has a stable doorbell. The host must latch a ring until
 /// its next poll. A caller may leave between polls, even after Pending.
-pub struct Cursor<T, S, K: Kinds> {
-    ready: SegQueue<Arc<Run<T>>>,
+pub struct Cursor<T, S, E> {
+    ready: SegQueue<Run<T>>,
     seats: Vec<Mutex<Option<S>>>,
     shared: bool,
     waiting: AtomicUsize,
@@ -74,17 +74,16 @@ pub struct Cursor<T, S, K: Kinds> {
     // the initial workers while earlier ones are already returning.
     free: Mutex<VecDeque<usize>>,
     partition: Partition,
-    cause: OnceLock<Failure<K>>,
+    cause: OnceLock<Failure<E>>,
     ring: Box<dyn Fn(usize) + Send + Sync>,
 }
 
-impl<T, S, K: Kinds> Cursor<T, S, K> {
+impl<T, S, E> Cursor<T, S, E> {
     pub fn new(
         seats: Vec<S>,
         ring: impl Fn(usize) + Send + Sync + 'static,
         op: T,
         units: Range<usize>,
-        floor: usize,
         rows: u64,
     ) -> Self {
         assert!(!seats.is_empty());
@@ -103,7 +102,7 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
             cause: OnceLock::new(),
             ring: Box::new(ring),
         };
-        scan.publish(op, units, floor);
+        scan.publish(op, units);
         scan
     }
 
@@ -118,15 +117,21 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
 
     // Model the FIFO's release/acquire contract. Crossbeam's own
     // atomics are invisible to Loom.
-    fn push(&self, run: Arc<Run<T>>) {
+    fn push(&self, run: Run<T>) {
         let queue = &self.ready;
         #[cfg(all(loom, feature = "loom"))]
         queue.lock().unwrap().push_back(run);
         #[cfg(not(all(loom, feature = "loom")))]
         queue.push(run);
+        // Both this wake and close exchange the first armed word. Either
+        // cancellation sees this run or this publisher sees cancellation.
+        self.nudge();
+        if self.ended() {
+            self.discard();
+        }
     }
 
-    fn pop(&self) -> Option<Arc<Run<T>>> {
+    fn pop(&self) -> Option<Run<T>> {
         #[cfg(all(loom, feature = "loom"))]
         return self.ready.lock().unwrap().pop_front();
         #[cfg(not(all(loom, feature = "loom")))]
@@ -146,23 +151,14 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
         }
     }
 
-    fn publish(&self, op: T, units: Range<usize>, floor: usize) {
+    fn publish(&self, op: T, units: Range<usize>) {
         assert!(!units.is_empty());
         if self.end.load(Acquire) != 0 {
             return;
         }
-        self.live.fetch_add(1, Relaxed);
+        self.live.fetch_add(units.len(), Relaxed);
         self.waiting.fetch_add(units.len(), Relaxed);
-        let floor = floor.max(1);
-        self.push(Arc::new((
-            op,
-            units.end,
-            floor,
-            AtomicUsize::new(units.start),
-            AtomicUsize::new(units.len()),
-        )));
-        // The taker republishes any suffix and rings the next seat.
-        self.nudge();
+        self.push((op, units));
     }
 
     // Even an empty mask needs an RMW. An arm after it must see the push.
@@ -194,7 +190,7 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
     }
 
     /// The host checks the same first cause before handing over queued output.
-    pub fn failure(&self) -> Option<&Failure<K>> {
+    pub fn failure(&self) -> Option<&Failure<E>> {
         // Only the winner of close publishes a result. A concurrent failure
         // may have prepared its cause just before the last take retired.
         if self.end.load(Acquire) == CANCELLED {
@@ -204,13 +200,20 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
         }
     }
 
-    pub fn fail(&self, cause: Failure<K>) {
+    pub fn fail(&self, cause: Failure<E>) {
         if self.ended() {
             return;
         }
         let _ = self.cause.set(cause);
         self.close(CANCELLED);
-        while self.pop().is_some() {}
+        self.discard();
+    }
+
+    fn discard(&self) {
+        while let Some((_, units)) = self.pop() {
+            self.waiting.fetch_sub(units.len(), Relaxed);
+            self.live.fetch_sub(units.len(), Relaxed);
+        }
     }
 
     fn retire(&self) {
@@ -232,7 +235,7 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
         clippy::unwrap_used,
         reason = "A poisoned seat or free list cannot be reused."
     )]
-    pub fn seat(self: &Arc<Self>) -> Option<Worker<T, S, K>> {
+    pub fn seat(self: &Arc<Self>) -> Option<Worker<T, S, E>> {
         let id = self.free.lock().unwrap().pop_front()?;
         Some(Worker {
             id,
@@ -257,17 +260,7 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
         self.fail(Failure::Cancelled)
     }
 
-    fn finish(&self, run: &Run<T>, n: usize, last: impl FnOnce(&T, &Push<'_, T>)) {
-        if run.4.fetch_sub(n, AcqRel) == n {
-            if self.end.load(Acquire) == 0 {
-                last(&run.0, &|op, units, floor| self.publish(op, units, floor));
-            }
-            self.retire();
-        }
-    }
-
     /// Ready(true) means poll again, Ready(false) means successful end.
-    /// All seat state is returned before the last-finisher callback.
     #[expect(
         clippy::unwrap_used,
         reason = "A poisoned seat or free list cannot be reused."
@@ -275,9 +268,12 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
     fn run(
         &self,
         seat: usize,
-        take: impl FnOnce(&T, Range<usize>, &mut S, &Push<'_, T>) -> Result<(), K::Error>,
-        last: impl FnOnce(&T, &Push<'_, T>),
-    ) -> Poll<Result<bool, Failure<K>>> {
+        take: impl FnOnce(&T, Range<usize>, &mut S, &Push<'_, T>) -> Result<(), E>,
+    ) -> Poll<Result<bool, Failure<E>>>
+    where
+        T: Clone,
+        E: Clone,
+    {
         let bits = usize::BITS as usize;
         let seat_bit = if self.shared { 0 } else { seat };
         let armed = &self.armed[seat_bit / bits];
@@ -309,29 +305,21 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
         if !self.shared {
             armed.fetch_and(!bit, AcqRel);
         }
-        let (op, end, floor, next, _) = &*run;
-        // Only the queue entry owns the suffix. Give it back before
-        // entering user code so the next prefix can run concurrently.
-        let start = next.load(Relaxed);
-        let mut size = ((end - start) / (2 * self.seats.len()))
-            .max(*floor)
-            .min(end - start);
-        if end - start - size < *floor {
-            size = end - start;
-        }
-        self.waiting.fetch_sub(size, Relaxed);
-        next.store(start + size, Relaxed);
+        let (op, mut units) = run;
+        let start = units.start;
+        units.start += 1;
+        self.waiting.fetch_sub(1, Relaxed);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            if start + size < *end {
-                self.push(Arc::clone(&run));
-                self.nudge()
+            // The taker owns the suffix. Publish it before executing this unit.
+            if !units.is_empty() {
+                self.push((op.clone(), units));
             }
             if self.end.load(Acquire) == 0 {
                 // The worker owns this seat until finish. Its callbacks
                 // may release credit and wake another scheduler.
                 let mut state = self.seats[seat].lock().unwrap().take().unwrap();
-                let result = take(op, start..start + size, &mut state, &|op, units, floor| {
-                    self.publish(op, units, floor)
+                let result = take(&op, start..start + 1, &mut state, &|op, units| {
+                    self.publish(op, units)
                 });
                 *self.seats[seat].lock().unwrap() = Some(state);
                 if let Err(e) = result {
@@ -342,9 +330,8 @@ impl<T, S, K: Kinds> Cursor<T, S, K> {
         if result.is_err() {
             self.cancel()
         }
-        let finished = catch_unwind(AssertUnwindSafe(|| self.finish(&run, size, last)));
-        if let (Err(error), _) | (_, Err(error)) = (result, finished) {
-            self.cancel();
+        self.retire();
+        if let Err(error) = result {
             resume_unwind(error)
         }
         Poll::Ready(if self.end.load(Acquire) == CANCELLED {

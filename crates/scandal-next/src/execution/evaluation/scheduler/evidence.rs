@@ -1,7 +1,6 @@
 //! Until a slot is required, the coarse spans are a price, not a subscription.
 use super::*;
 use crate::plan::Cell;
-use smallvec::SmallVec;
 
 pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) plan: Arc<ColumnPlan>,
@@ -12,6 +11,7 @@ pub(in crate::execution::evaluation::scheduler) struct Inputs {
     pub(super) new_bytes: usize,
     pub(super) retry_bytes: usize,
     pub(super) held: Vec<Arc<crate::decode::Shared>>,
+    pub(super) probe: Ticket,
     pub(super) finer: Option<Cell<Arc<ColumnPlan>>>,
 }
 
@@ -63,6 +63,7 @@ impl Inputs {
             new_bytes,
             retry_bytes: 0,
             held: scope.share(cells),
+            probe: None,
             finer,
         })
     }
@@ -79,13 +80,10 @@ impl Inputs {
         let read = |s: &Address| io::bytes(&args, s);
         let at = Arrived::new(&read, &d.program.ctx, scope);
         let local = rows.shifted_back(self.base);
-        let coarse = |input: &mut Self| {
-            *input = Self::new(input.plan.clone(), input.base, &local, scope)?;
-            input.finer = None;
-            Ok(())
-        };
         let Some(fine) = at.plan(&cell).ok().flatten() else {
-            return coarse(self);
+            *self = Self::new(self.plan.clone(), self.base, &local, scope)?;
+            self.finer = None;
+            return Ok(());
         };
         let (stream, mask) = match self.plan.shape() {
             Shape::Validity { child, valid } => (child, Some(valid)),
@@ -98,12 +96,10 @@ impl Inputs {
         };
         // A single block gives no spacing between internal boundaries.
         if pages > 1 {
-            d.program.rates[&Goal::Field(col)].record_width(fine.rows().div_ceil(pages as u64));
+            d.program.rates[&Work(Goal::Field(col))]
+                .record_width(fine.rows().div_ceil(pages as u64));
         }
         let records = matches!(fine.shape(), Shape::Concat { .. }) && pages as u64 == stream.rows();
-        if records && d.io.whole(stream, self.base, rows) {
-            return coarse(self);
-        }
         let fine = match mask {
             Some(valid) => Arc::new(ColumnPlan::nullable(fine, valid.clone())?),
             None => fine,
@@ -133,19 +129,19 @@ impl File {
         &self,
         d: &Scheduler,
         fields: Fields,
-        after: &Await<'_, Op, Seat, ScanTypes>,
+        after: &Await<'_, Op, Seat, vortex_error::VortexError>,
     ) -> Args {
         let mut pending = vec![];
         for want in fields.wants {
             let (col, i, open) = match want {
                 Want::Page(col, i, open) => (col, i, open),
-                Want::Evidence(i, goal, args) => {
+                Want::Evidence(i, goal, args, buy) => {
                     io::fetch(
                         d,
                         self.position(i),
                         after,
                         &mut pending,
-                        Some((self.g, goal)),
+                        Some(((self.g, goal), Some(buy))),
                         i,
                         &args,
                     );
@@ -176,18 +172,14 @@ impl File {
                 let input = guard.as_mut().unwrap();
                 let n = page.rows.end - page.rows.start;
                 if !live.is_empty() && live.len() < n {
-                    let mut spans = SmallVec::<[Address; 4]>::new();
-                    let mut cells = SmallVec::<[Arc<dyn AnyCell>; 4]>::new();
-                    crate::decode::needs(
-                        &[crate::plan::Need::Value(cell.erase())],
-                        &self.scope,
-                        &mut spans,
-                        &mut cells,
-                    );
-                    let index = spans.iter().filter_map(|a| self.scope.unpaid(a));
-                    if input.refinement_pays(d, key, &page.rows, &live, index, fields.at) {
+                    let mut spans = vec![];
+                    crate::decode::needs(&[crate::plan::Need::Value(cell.erase())], &self.scope, &mut spans, &mut vec![]);
+                    let index = self.scope.keyed(spans).0;
+                    let h = d.program.rates[&Work(Goal::Field(key))].get(0);
+                    if Price::new(d).finer(&input.args[..input.direct], &index, page.rows.clone(),
+                        &live, (h.width.unwrap_or(1), h.recipe()), fields.at) {
                         input.direct = 0;
-                        input.args = self.scope.keyed(spans.into_vec()).0;
+                        input.args = index;
                         goal = Goal::Field(key);
                     }
                 }
@@ -200,7 +192,7 @@ impl File {
                 self.at + page.rows.start,
                 after,
                 &mut pending,
-                open.then_some((self.g, goal)),
+                open.then_some(((self.g, goal), None)),
                 i,
                 &guard.as_ref().unwrap().args,
             );
@@ -255,8 +247,29 @@ impl File {
             let at = Arrived::new(&read, &d.program.ctx, &self.scope);
             if let Some(entries) = at.value(&values.entries().erase())? {
                 let dict = entries.downcast::<Dictionary>().unwrap();
-                let proof =
-                    test.prove_values(page.clone(), &dict.array, &mut d.program.ctx.clone())?;
+                // A shared verdict must hold for every page of this dictionary.
+                let zone = if shared {
+                    None
+                } else {
+                    self.tables.try_lock().and_then(|t| {
+                        t.bounds.iter().find_map(|(r, group)| {
+                            if r.start > page.start || r.end < page.end {
+                                return None;
+                            }
+                            group
+                                .iter()
+                                .find(|(c, _, _)| *c == col)
+                                .map(|(_, table, _)| (r.start, table.clone()))
+                        })
+                    })
+                };
+                let proof = test.entries(
+                    page.clone(),
+                    dict.local(),
+                    zone.as_ref().map(|(base, t)| (*base, t.as_ref())),
+                    false,
+                    &mut d.program.ctx.clone(),
+                )?;
                 if shared
                     && domain
                         .set(proof.reject.len() == page.end - page.start)
@@ -287,50 +300,48 @@ impl File {
         before.difference(&tests[id.0 as usize].1)
     }
 
+    pub(super) fn apply_entries(
+        &self,
+        d: &Scheduler,
+        i: usize,
+        buy: &Purchase,
+        now: &dyn Fn() -> u64,
+    ) -> VortexResult<()> {
+        let strip = self.strip(i);
+        let id = ConditionId(buy.index as u32);
+        let start = now();
+        let mut state = strip.state.lock();
+        let hit = self.dictionary(d, i, id, &mut state.0)?;
+        let seen = &mut state.2[id.0 as usize];
+        seen.entries = true;
+        drop(state);
+        let age = d.program.rates[&Work(Goal::Test(id))]
+            .get(buy.version)
+            .opportunities;
+        buy.finish(hit, hit, now().saturating_sub(start), Some(age));
+        Ok(())
+    }
+
     pub(super) fn apply_proof(
         &self,
         d: &Scheduler,
         push: &SendWork<'_>,
         fields: &mut Fields,
         i: usize,
+        (index, buy): (usize, &Arc<Purchase>),
         now: &dyn Fn() -> u64,
     ) -> VortexResult<()> {
         let strip = self.strip(i);
-        let trial = strip.trial.lock().take().unwrap();
-        let index = match trial {
-            Trial::Map(index) => index,
-            Trial::Entries(buy, col) => {
-                let start = now();
-                let mut state = strip.state.lock();
-                let hit = self.dictionary(d, i, buy.id, &mut state.0)?;
-                let seen = &mut state.2[buy.id.0 as usize];
-                seen.entries = true;
-                drop(state);
-                let age = d.program.rates[&Goal::Test(buy.id)]
-                    .get(buy.version)
-                    .opportunities;
-                d.learning[&(buy.id, col, Kind::Dictionary)].observe(
-                    buy,
-                    hit,
-                    hit,
-                    now().saturating_sub(start),
-                    age,
-                );
-                return self.choose(d, push, fields, Goal::Entries, i, None);
-            }
-        };
         let Table {
             range,
             col,
             kind,
             cell,
             args,
-            buyer,
             installed,
             ..
         } = &self.cold[index];
-        let buy = *buyer.get().unwrap();
-        let id = buy.id;
+        let id = ConditionId(buy.index as u32);
         let program = &d.program;
         // Install the table once, under the same lock as a moving bound's
         // refresh. All later stretches see it through the ordinary proofs.
@@ -367,6 +378,14 @@ impl File {
                 } else {
                     None
                 };
+                let more = at.missing.take();
+                if !more.is_empty() {
+                    let mut wave = inputs.clone();
+                    wave.extend(self.scope.keyed(more).0);
+                    *args.lock() = wave.clone();
+                    fields.wants.push(Want::Evidence(i, Goal::Map(index), wave, buy.clone()));
+                    return Ok(());
+                }
                 if let Some(next) = next {
                     let (_, accept, reject) = &next.1[id.0 as usize];
                     rejected = before.intersect(reject).len();
@@ -377,21 +396,17 @@ impl File {
                 drop(tables);
                 let elapsed = now().saturating_sub(started);
                 Event::map_ns.add(elapsed);
-                let history = &d.learning[&(id, *col, *kind)];
                 if !before.is_empty() {
                     let rows = before.len() as f64;
-                    let age = program.rates[&Goal::Test(id)]
+                    let age = program.rates[&Work(Goal::Test(id))]
                         .get(buy.version)
                         .opportunities;
-                    history.observe(
-                        buy,
+                    buy.finish(
                         decided as f64 / rows,
                         rejected as f64 / rows,
                         elapsed,
-                        age,
+                        Some(age),
                     );
-                } else {
-                    history.withdraw(buy);
                 }
             }
         }
@@ -404,7 +419,7 @@ impl File {
         let (live, pending, ..) = &mut *state;
         pending.retain(|id| !live.difference(&tests[id.0 as usize].1).is_empty());
         drop(state);
-        self.choose(d, push, fields, Goal::Entries, i, None)
+        self.choose(d, push, fields, false, i, None)
     }
 }
 

@@ -16,16 +16,24 @@ use crate::query::{BoundQuery, Output};
 use crate::scan;
 #[cfg(test)]
 use crate::seam::Object;
-use crate::seam::{Bytes, ScanTypes};
+use crate::seam::Bytes;
 
-type Book = rustc_hash::FxHashMap<Goal, Ledger>;
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Question {
+    Summaries,
+    Elements,
+    Work(Goal),
+    Evidence((ConditionId, usize, crate::ledger::Kind)),
+}
 
-/// One kind of work of a cursor, and the key of its price. A number is a column, a strip or a turn.
+type Book = rustc_hash::FxHashMap<Question, Ledger>;
+
+/// One kind of work of a cursor. A number is a column, a strip or a turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Goal {
-    Visible(usize),
+    Visible,
     Test(ConditionId),
-    Advice(ConditionId),
+    Advice,
     Rank,
     Winners,
     Groups,
@@ -36,7 +44,7 @@ pub(crate) enum Goal {
     Field(usize),
     Open(usize),
     Entries,
-    Map,
+    Map(usize),
 }
 
 struct VisitKey {
@@ -63,14 +71,10 @@ pub struct Program {
 impl Program {
     pub fn new(plan: Arc<Plan>, scan: scan::Query, session: VortexSession) -> VortexResult<Self> {
         let (query, limit) = BoundQuery::bind(plan.dtype(), scan, &session)?;
-        let membership = evaluation::Membership::bind(&query, &session);
+        let membership = evaluation::Membership::bind(&query);
         let extrema = evaluation::extrema(&query, limit);
         Ok(Self {
-            rates: query
-                .conditions
-                .iter()
-                .map(|t| (Goal::Test(t.id()), Ledger::default()))
-                .collect(),
+            rates: Book::default(),
             plan,
             query,
             membership,

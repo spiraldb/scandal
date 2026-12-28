@@ -271,7 +271,10 @@ fn held_tail_serves_pages() {
         let want = expected(&batch, None, &[0], &session);
         let (got, stats) = scan(&mut Rng(0), open, &file, None, &[0], &session).unwrap();
         assert!(same_rows(&concat(got, &want, &session), &want));
-        let prefix = file.len().saturating_sub(65536) as u64;
+        let prefix = file
+            .len()
+            .saturating_sub(scandal_next::plan::Span::TRAILER_BYTES as usize)
+            as u64;
         assert_eq!(
             (stats.reads, stats.bytes_read),
             (u64::from(prefix > 0), prefix)
@@ -361,8 +364,8 @@ fn damaged_full_zip_run() {
     let Shape::Concat { row_ends, .. } = plan.shape() else {
         unreachable!()
     };
-    assert_eq!(&**row_ends, &[3, 4]);
-    let last = plan.get(1).unwrap();
+    assert_eq!(&**row_ends, &[1, 2, 3, 4]);
+    let last = plan.get(3).unwrap();
     let Shape::Leaf(leaf) = last.shape() else {
         unreachable!()
     };

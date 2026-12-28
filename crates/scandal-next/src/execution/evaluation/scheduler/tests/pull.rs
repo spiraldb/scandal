@@ -898,7 +898,7 @@ fn a_panicking_clock_ends_the_scan() {
 }
 
 #[test]
-fn filtered_records_use_the_same_whole_page_price_as_positions() {
+fn filtered_records_skip_a_suffix_without_an_extra_trip() {
     let ty = DType::Primitive(PType::I64, NonNullable);
     let root = DType::Struct(
         StructFields::new(["p", "v"].into(), vec![ty.clone(); 2]),
@@ -969,7 +969,8 @@ fn filtered_records_use_the_same_whole_page_price_as_positions() {
         }
     }
     assert_eq!(rows, (0..16).collect::<Vec<_>>());
-    assert_eq!(spans, [256]);
+    // One contiguous run either way. The suffix adds bytes but saves no call.
+    assert_eq!(spans, [128]);
 }
 
 #[test]
@@ -1185,10 +1186,9 @@ fn parked_gate<R>(change: impl FnOnce(&Arc<Scheduler>) -> R) {
     assert!(matches!(
         a.worker.run_io(
             |op, _, _, _, after| {
-                d.front.push((1, None, after.delay(*op, 0)));
+                d.front.push((1, None, after.delay(op.clone(), 0)));
                 Ok(())
             },
-            |_, _| {}
         ),
         Poll::Ready(Ok(true))
     ));

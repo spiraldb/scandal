@@ -32,7 +32,7 @@ pub(crate) struct Domain {
 
 pub(crate) struct Dictionary {
     pub array: Arc<ArrayRef>,
-    pub(crate) strings: OnceLock<ArrayRef>,
+    pub(crate) strings: Arc<OnceLock<ArrayRef>>,
     masks: Mutex<Vec<(ConditionId, Generation, Mask, Truth)>>,
     /// Valid entries with their positions, for looking up the bounds of a zone.
     sorted: Arc<OnceLock<Vec<(Scalar, usize)>>>,
@@ -42,10 +42,15 @@ impl Dictionary {
     pub fn new(array: Arc<ArrayRef>) -> Self {
         Self {
             array,
-            strings: OnceLock::new(),
+            strings: Arc::default(),
             sorted: Arc::default(),
             masks: Mutex::default(),
         }
+    }
+
+    // Entries may be stored across scans. Test ids belong to this query.
+    pub(crate) fn local(&self) -> Arc<Self> {
+        Arc::new(Self { strings: self.strings.clone(), sorted: self.sorted.clone(), ..Self::new(self.array.clone()) })
     }
 
     pub fn from_array(array: &ArrayRef) -> Arc<Self> {
@@ -127,7 +132,6 @@ impl Dictionary {
         &self,
         c: &Condition,
         p: &Proofs,
-        selected: Option<usize>,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<(Mask, Truth)>> {
         let mut masks = self.masks.lock();
@@ -137,7 +141,7 @@ impl Dictionary {
         {
             return Ok(Some((hits.clone(), *truth)));
         }
-        if selected.is_some_and(|n| n < self.array.len()) || self.array.is::<ScalarFn>() {
+        if self.array.is::<ScalarFn>() {
             return Ok(None);
         }
         #[cfg(test)]
@@ -267,7 +271,7 @@ impl Domain {
     ) -> VortexResult<Truth> {
         let mut result = Truth::BOTH;
         for d in &self.dictionaries {
-            let Some((hits, mut truth)) = d.mask(c, p, None, ctx)? else {
+            let Some((hits, mut truth)) = d.mask(c, p, ctx)? else {
                 continue;
             };
             if truth == Truth::BOTH
@@ -542,10 +546,10 @@ mod tests {
             Advice::new(lt(col("x"), lit("z")).bind(&root)?)?,
             Advice::new(lt(col("x"), lit("b")).bind(&root)?)?,
         ];
-        let filters = Conditions::compile(&root, Some(&filter), &advice, &session)?;
+        let filters = Conditions::compile(&root, Some(&filter), &advice)?;
         assert_eq!(filters.len(), 3);
         for (i, condition) in filters.iter().enumerate() {
-            dict.mask(condition, &condition.proofs(), Some(4), &mut ctx)?
+            dict.mask(condition, &condition.proofs(), &mut ctx)?
                 .unwrap();
             let out = gather()?;
             let entries = out.as_::<Dict>().values().clone();
