@@ -78,24 +78,28 @@ fn slow_files_are_read_by_async_threads_or_by_workers() -> VortexResult<()> {
         conn.query(&format!("SET async_threads={tasks}"))?;
         {
             slow.server.gate.most.store(0, SeqCst);
+            IO.peak_readers.store(0, Relaxed);
             let (elsewhere, inline) = (
                 IO.reads_elsewhere.load(Relaxed),
                 IO.inline_reads.load(Relaxed),
             );
             assert_eq!(format!("{:?}", rows(&conn, &sql)?), expected);
             let most = slow.server.gate.most.load(SeqCst);
+            let readers = IO.peak_readers.load(Relaxed);
             let (elsewhere, inline) = (
                 IO.reads_elsewhere.load(Relaxed) - elsewhere,
                 IO.inline_reads.load(Relaxed) - inline,
             );
             eprintln!(
-                "threads={threads} async={tasks} {most} together, {elsewhere} by tasks, {inline} by workers"
+                "threads={threads} async={tasks} {most} HTTP requests together, {readers} readers, {elsewhere} by tasks, {inline} by workers"
             );
-            assert!(most <= if tasks == 0 { threads } else { tasks }, "{most}");
+            // httpfs can split a single handle read into concurrent requests.
+            let limit = if tasks == 0 { threads } else { tasks };
+            assert!((1..=limit).contains(&readers), "{readers}");
             assert!(if tasks == 0 {
                 elsewhere == 0 && inline > 0
             } else {
-                elsewhere > 0 && most > 1
+                elsewhere > 0 && readers > 1 && most > 1
             });
         }
     }
