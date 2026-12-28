@@ -21,6 +21,9 @@ use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::common::ScalarValue;
 use datafusion::common::stats::Precision;
 use datafusion::datasource::MemTable;
+use datafusion::datasource::listing::{
+    ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
@@ -31,6 +34,8 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use scandal_next_datafusion::{NextExec, NextTable};
 use tempfile::TempDir;
+use vortex_datafusion::{VortexFormat, VortexFormatFactory};
+use vortex_io::session::RuntimeSessionExt;
 
 /// `a` ascends, `b` is spread out and is zero or null in places.
 fn batch(from: i64, rows: i64) -> RecordBatch {
@@ -767,4 +772,72 @@ async fn later_files_are_pinned_only_when_requested() {
     std::fs::write(&paths[1], []).unwrap();
     let result = ctx.sql(sql).await.unwrap().collect().await.unwrap_err();
     assert!(result.to_string().contains("changed"), "{result}");
+}
+
+#[tokio::test]
+async fn null_group_with_raw_state_names_matches_native_readers() {
+    let dir = TempDir::new().unwrap();
+    let sql = "SELECT k0, avg(a0) AS a0, sum(a1) AS a1 FROM t GROUP BY k0 ORDER BY k0";
+    for format in ["parquet", "vortex"] {
+        let path = dir.path().join(format!("groups.{format}"));
+        let session = scandal_datafusion::new_scandal_session().with_tokio();
+        let mut builder = SessionStateBuilder::new().with_default_features();
+        builder.file_formats().as_mut().unwrap().push(Arc::new(
+            VortexFormatFactory::new_with_session(session.clone()),
+        ));
+        let native = SessionContext::new_with_state(builder.build());
+        let copy = format!(
+            "COPY (SELECT * FROM (VALUES (1,NULL,NULL),(1,NULL,NULL),(2,2,3),(2,4,5)) \
+             AS t(k0,a0,a1)) TO '{}' STORED AS {format}",
+            path.display()
+        );
+        native.sql(&copy).await.unwrap().collect().await.unwrap();
+        if format == "parquet" {
+            native
+                .register_parquet("t", path.to_str().unwrap(), Default::default())
+                .await
+                .unwrap();
+        } else {
+            let options = ListingOptions::new(Arc::new(VortexFormat::new(session)))
+                .with_file_extension(".vortex");
+            let config =
+                ListingTableConfig::new(ListingTableUrl::parse(path.to_string_lossy()).unwrap())
+                    .with_listing_options(options)
+                    .infer_schema(&native.state())
+                    .await
+                    .unwrap();
+            native
+                .register_table("t", Arc::new(ListingTable::try_new(config).unwrap()))
+                .unwrap();
+        }
+        let ours = SessionContext::new_with_state(
+            scandal_next_datafusion::register_rules(
+                SessionStateBuilder::new().with_default_features(),
+            )
+            .build(),
+        );
+        ours.register_table("t", Arc::new(NextTable::open([path]).await.unwrap()))
+            .unwrap();
+        let plan = ours
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let explain = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(explain.contains("emit=group_by"), "{format}: {explain}");
+        let batches = collect(plan, ours.task_ctx()).await.unwrap();
+        assert_eq!(
+            pretty_format_batches(&batches).unwrap().to_string(),
+            text(&native, sql).await,
+            "{format}"
+        );
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        let first = batches.iter().find(|b| b.num_rows() > 0).unwrap();
+        assert!(
+            first.column(1).is_null(0) && first.column(2).is_null(0),
+            "{format}"
+        );
+    }
 }
