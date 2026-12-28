@@ -105,6 +105,7 @@ pub struct BindState {
     // Whether the bound scan spans multiple files (first-file cardinality is then an estimate).
     pub multi_file: bool,
     pub(crate) pinned_reader: bool,
+    pub(crate) positions: Option<scandal::kernel::RowSet>,
     // Optional extension-owned executor choice, preserved across bind copies and replay.
     pub extension_mode: Option<u32>,
     // Non-None iff `TryPushdownUnnest` (`v3+opt`) rewrote a `LOGICAL_UNNEST` into this scan.
@@ -117,6 +118,7 @@ assert_impl_all!(BindState: Send, Clone);
 impl BindState {
     pub(crate) fn needs_survivor_limit(&self) -> bool {
         !self.pinned_reader
+            || self.positions.is_some()
             || self.first_cardinality.exact_rows().is_none()
             || !self.filters.required.is_empty()
     }
@@ -133,6 +135,7 @@ impl BindState {
             multi_file: false,
             revision: Vec::new(),
             pinned_reader: false,
+            positions: None,
             extension_mode: None,
             unnest: None,
             topk_zone_order: None,
@@ -163,6 +166,7 @@ impl BindState {
             multi_file: false,
             revision: Vec::new(),
             pinned_reader: false,
+            positions: None,
             extension_mode: None,
             unnest: None,
             topk_zone_order: None,

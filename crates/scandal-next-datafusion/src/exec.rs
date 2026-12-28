@@ -1,5 +1,6 @@
 //! The leaf of a physical plan.
 
+pub(crate) mod position;
 pub(crate) mod probe;
 mod reduce;
 pub(crate) mod topk;
@@ -9,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
+use datafusion::arrow::array::{RecordBatch, UInt64Array};
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, Statistics, internal_err};
@@ -66,6 +68,9 @@ pub struct NextExec {
     top_n: Option<TopN>,
     limit: Option<usize>,
     aggregate_rows: Option<std::ops::Range<u64>>,
+    addresses: Option<RowSet>,
+    // The Arrow output may insert an address absent from the physical projection.
+    position_slot: Option<usize>,
     emit: ScanEmit,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
@@ -105,6 +110,8 @@ impl NextExec {
             emit: ScanEmit::Columns,
             limit,
             aggregate_rows: None,
+            addresses: None,
+            position_slot: None,
             schema,
             properties: Arc::new(properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -123,6 +130,8 @@ impl NextExec {
             emit: self.emit.clone(),
             limit: self.limit,
             aggregate_rows: self.aggregate_rows.clone(),
+            addresses: self.addresses.clone(),
+            position_slot: self.position_slot,
             schema: Arc::clone(&self.schema),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -130,8 +139,13 @@ impl NextExec {
         }
     }
 
+    fn positioned(&self) -> bool {
+        self.position_slot.is_some() || self.addresses.is_some()
+    }
+
     fn can_emit(&self) -> bool {
-        self.table.projection_pushdown()
+        !self.positioned()
+            && self.table.projection_pushdown()
             && matches!(self.emit, ScanEmit::Columns)
             && self.top_n.is_none()
     }
@@ -217,7 +231,7 @@ impl NextExec {
             (None, None) => Wanted::Candidates(advice),
         };
         Ok(Query {
-            rows,
+            rows: rows.or_else(|| self.addresses.clone()),
             filter: PushedPredicate::bind_conjunction(&self.filters, table.plan.dtype())
                 .map_err(to_df)?,
             emit: self.bind_output()?,
@@ -303,7 +317,9 @@ impl AggregateSource for NextExec {
         next
     }
     fn can_reduce(&self) -> bool {
-        !self.filters.iter().any(PushedPredicate::has_residual) && !self.needs_survivor_limit()
+        !self.positioned()
+            && !self.filters.iter().any(PushedPredicate::has_residual)
+            && !self.needs_survivor_limit()
     }
     fn distinct_keys(&self) -> bool {
         true
@@ -387,8 +403,8 @@ impl fmt::Debug for NextExec {
 
 impl DisplayAs for NextExec {
     fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let names: Vec<_> = self
-            .schema
+        let schema = self.schema();
+        let names: Vec<_> = schema
             .fields()
             .iter()
             .map(|field| field.name().as_str())
@@ -400,7 +416,7 @@ impl DisplayAs for NextExec {
             names.join(", ")
         )?;
         write!(f, ", files={}", self.table.0.files.len())?;
-        if matches!(self.emit, ScanEmit::Columns) {
+        if matches!(self.emit, ScanEmit::Columns) && !self.positioned() {
             let stats = self.table.statistics(
                 &self.projection,
                 &self.schema,
@@ -588,6 +604,7 @@ impl ExecutionPlan for NextExec {
         let answer = FilterPushdownPropagation::with_parent_pushdown_result(answer);
         // They apply after the limit, and here they would come before it.
         if phase != FilterPushdownPhase::Post
+            || self.positioned()
             || self.limit.is_some()
             || self.top_n.is_some()
             || matches!(self.emit, ScanEmit::Aggregate(_) | ScanEmit::GroupBy(_))
@@ -660,6 +677,7 @@ impl ExecutionPlan for NextExec {
     ) -> Result<Arc<Statistics>> {
         // How rows fall to partitions is decided at run time.
         let statistics = if args.partition().is_some()
+            || self.positioned()
             || self.top_n.is_some()
             || !matches!(self.emit, ScanEmit::Columns)
         {
@@ -696,12 +714,14 @@ impl ExecutionPlan for NextExec {
         partition: usize,
         task: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        let position = self.position_slot;
+        let schema = self.schema();
         let share = self.join(partition, &task)?;
         let session = &self.table.0.session;
         let export = ArrowBatchExport::identity(Arc::clone(&self.schema), session);
         let metrics = BaselineMetrics::new(&self.metrics, partition);
         let bytes = MetricBuilder::new(&self.metrics).counter("encoded_bytes", partition);
-        let schema = self.schema();
+        let stream_schema = Arc::clone(&schema);
         let output = self.emit.clone();
         if let ScanEmit::Aggregate(agg) = &output
             && !agg.streams_partials()
@@ -777,9 +797,20 @@ impl ExecutionPlan for NextExec {
                                     &schema,
                                 )?
                             }
-                            _ => export
-                                .export(batch.array, &options, &mut ctx)
-                                .map_err(to_df)?,
+                            _ => {
+                                let ids =
+                                    position.map(|i| (i, UInt64Array::from(batch.positions())));
+                                let result = export
+                                    .export(batch.array, &options, &mut ctx)
+                                    .map_err(to_df)?;
+                                if let Some((i, ids)) = ids {
+                                    let mut columns = result.columns().to_vec();
+                                    columns.insert(i, Arc::new(ids));
+                                    RecordBatch::try_new(Arc::clone(&schema), columns)?
+                                } else {
+                                    result
+                                }
+                            }
                         };
                         Ok(batch)
                     })
@@ -798,7 +829,7 @@ impl ExecutionPlan for NextExec {
             },
         );
         Ok(Box::pin(RecordBatchStreamAdapter::new(
-            self.schema(),
+            stream_schema,
             Box::pin(stream),
         )))
     }

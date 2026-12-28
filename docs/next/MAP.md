@@ -35,7 +35,7 @@ Approximate code lines excluding tests, blanks and comments. Entries overlap. S 
 | Partition, Stretch, Slot | Verify contiguous claims and delivery, settle once, count coverage. Slots also serialize makers and collect waiters. | K work/coverage | 200 |
 | Await, Resume | Subscribe a continuation to all its inputs, park one explicitly or leave a passive hint. | K work/reads | 160 |
 | Ring, notify, Ask, ReaderQueue | Wake one armed seat or all, latch reader demand separately, count queued host calls until they start. | K work/ask, scan/readers | 105 |
-| Memory, Charge, Waiter | Shared bank, ordinary credit, one borrowing owner and refund or promotion wakeups. | K work/memory | 240 |
+| Memory, Charge, Waiter | Each client may borrow for its own head and dependencies. Other work waits for a refund or local promotion. | K work/memory | 230 |
 | Backing, Paid | Retain the physical allocation through slices. Compact survivors and attach credit at export. | decode/backing, prepare | 245 |
 | Read, Completion, Bytes | Return tokens to Scan, Gather or Load. Only the scan view of shared parser bytes prolongs the loan. | scan/host, seam | 185 |
 | Link, Estimate | Fit transfer and startup, measure drain over busy time, count Scan and Gather flights. | K link | 195 |
@@ -55,8 +55,10 @@ Approximate code lines excluding tests, blanks and comments. Entries overlap. S 
 | Visit, Order, Cut, Best, Ranking | Visit promising ranges first. Local winners tighten advice. Final merge determines payload rows and ties. | S/order, winners, execution/topn, rank | 800 |
 | Spans, pieces, Seat | Split survivors at batch and page ends, price handoffs, assemble or reduce, retire after the last piece. | S/reduce | 285 |
 | Partials, extrema | Answer measures from exact statistics or accumulate per seat. Attained bounds can eliminate later work. | aggregate, evaluation/pages | 400 |
-| Gather, Ready, Recent | Admit announced batches in order, queue blocks and publications, park for credit, retain through the last interested batch. | gather/mod | 720 |
-| Hit, Block, Delivery | Route physical lanes through files and deletes. Scatter by original ordinal, preserving repeats and reporting holes. | gather/block, output | 880 |
+| Gather, Ready, Recent | Admit announced batches in order, queue blocks and publications, retain through the last interested batch and retire on delivery or cancellation. | gather/mod | 725 |
+| Hit, Block, Delivery | Route physical lanes through files and deletes. Scatter by original ordinal, preserving repeats and reporting holes. | gather/block, output | 1,030 |
+| Take, TakeBatch | Announce and cancel between calls to next_batch. The caller polls reads. Return Arrow rows and missing ordinals. | scandal-next-datafusion/src/take | 180 |
+| NextExec, PositionJoin, PositionGather | A scan can emit a named position. A bare inner address equality can feed Gather from one input. | scandal-next-datafusion/src/exec/position | 270 |
 | Load, Bind, Landed | A parser names missing inputs. Each host pull subtracts delivered and flying bytes, joins one range and takes credit. Only started calls can wait. | seam/load | 340 |
 | Traffic, Records, Event, Stats | Read bills, seat-local totals and optional operator counters for the host and cost feedback. | scan/profile, S/records | 225 |
 

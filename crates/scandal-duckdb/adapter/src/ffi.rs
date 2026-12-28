@@ -49,6 +49,7 @@ use scandal_next::scan::{OrderKey, TopN};
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
+use vortex::scan::selection::Selection;
 
 use crate::TableScan;
 use crate::native_io::ReaderScan;
@@ -425,6 +426,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
     arg_count: usize,
     uses_snapshot: *mut bool,
     has_row_ids: *mut bool,
+    positioned: bool,
     result: cpp::duckdb_bind_result,
     error: *mut cpp::duckdb_vx_error,
 ) -> cpp::duckdb_vx_data {
@@ -440,6 +442,7 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_bind(
             paths,
             args,
             !uses_snapshot.is_null(),
+            positioned,
             result,
         )?;
         // SAFETY: only a live binder can promise to rebind on EXECUTE.
@@ -629,4 +632,134 @@ pub unsafe extern "C-unwind" fn duckdb_table_scan_scan(
         global.cancel();
     }
     status
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_take_init(
+    error: *mut cpp::duckdb_vx_error,
+) -> cpp::duckdb_vx_data {
+    // SAFETY: the caller provides one writable error slot.
+    try_or_null(unsafe { &mut *error }, || {
+        let state: crate::table_scan::TakeState = None;
+        Ok(Data::from(Box::new(state)).as_ptr())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_table_take(
+    table: *const c_void,
+    context: cpp::duckdb_client_context,
+    state: *mut c_void,
+    fields: *const usize,
+    nfields: usize,
+    id: u64,
+    ids: *const u64,
+    count: usize,
+    chunk: cpp::duckdb_data_chunk,
+    keep: *mut u32,
+    previous: usize,
+    error: *mut cpp::duckdb_vx_error,
+) {
+    // SAFETY: DuckDB exclusively lends the local from take_init. The input
+    // has count entries and the output map holds the previous input length.
+    let (table, ids, chunk, keep, error) = unsafe {
+        (
+            &*table.cast::<TableBindState>(),
+            if count == 0 {
+                &[]
+            } else {
+                std::slice::from_raw_parts(ids, count)
+            },
+            DataChunk::borrow_mut(chunk),
+            if previous == 0 {
+                &mut []
+            } else {
+                std::slice::from_raw_parts_mut(keep, previous)
+            },
+            &mut *error,
+        )
+    };
+    try_or_else(error, (), || {
+        // SAFETY: local storage owns nfields projected column indices.
+        let fields = if nfields == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(fields, nfields) }
+        };
+        table.take(
+            context,
+            unsafe { &mut *state.cast() },
+            fields,
+            id,
+            ids,
+            chunk,
+            keep,
+        )
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_position_expression(
+    bind: *mut c_void,
+    expr: cpp::duckdb_vx_expr,
+) -> bool {
+    // SAFETY: the optimizer lends this expression for this callback.
+    let expr = unsafe { Expression::borrow(expr) };
+    // An exact pushdown must cover the entire expression. A conjunction
+    // can be partially useful only when DuckDB retains it.
+    if matches!(
+        expr.as_class(),
+        Some(crate::duckdb::ExpressionClass::BoundConjunction(_))
+    ) {
+        return false;
+    }
+    // SAFETY: this is the mutable bind of the same logical GET.
+    let bind = unsafe { &mut *bind.cast::<BindState>() };
+    let Ok((ids, range)) = crate::convert::try_from_v2_virtual_column_filter(expr) else {
+        return false;
+    };
+    let rows = match ids {
+        Selection::IncludeByIndex(ids) => {
+            let Ok(rows) = scandal::kernel::RowSet::from_indices(
+                ids.as_slice()
+                    .iter()
+                    .copied()
+                    .filter(|i| *i != u64::MAX)
+                    .collect(),
+            ) else {
+                return false;
+            };
+            rows
+        }
+        _ => match range {
+            Some(r) => scandal::kernel::RowSet::from_range(r),
+            None => return false,
+        },
+    };
+    bind.positions = Some(match bind.positions.take() {
+        None => rows,
+        Some(old) => old.intersect(&rows),
+    });
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn duckdb_position_revision(
+    context: cpp::duckdb_client_context,
+    table: *const c_void,
+    map: cpp::duckdb_vx_string_map,
+    error: *mut cpp::duckdb_vx_error,
+) {
+    // SAFETY: the bind owns the table and lends a writable map and error slot.
+    let (table, map, error) = unsafe {
+        (
+            &*table.cast::<TableBindState>(),
+            DuckdbStringMap::borrow_mut(map),
+            &mut *error,
+        )
+    };
+    try_or_else(error, (), || {
+        map.push("revision", &table.position_revision(context)?);
+        Ok(())
+    });
 }

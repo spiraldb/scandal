@@ -78,6 +78,7 @@ enum Ready {
 
 pub struct Gather {
     recent: Mutex<Recent>,
+    deletes: AtomicBool,
     inputs: SegQueue<Paid>,
     active: AtomicBool,
     head: std::sync::atomic::AtomicPtr<Batch>,
@@ -85,6 +86,7 @@ pub struct Gather {
     columns: Vec<usize>,
     widths: Vec<AtomicU64>,
     projection: Option<Vec<usize>>,
+    position: Option<vortex_array::dtype::FieldName>,
     ctx: ExecutionCtx,
     scope: Arc<Scope<User>>,
     io: Reads<User>,
@@ -94,6 +96,8 @@ pub struct Gather {
     expansion: AtomicU64,
     notify: Arc<dyn Fn() + Send + Sync>,
     order: Mutex<VecDeque<Arc<Batch>>>,
+    // One strong reference per unfinished Work, including parked blocks.
+    blocks: Arc<()>,
     ready: SegQueue<Ready>,
     parked: SegQueue<Ready>,
     epoch: AtomicU64,
@@ -111,17 +115,17 @@ pub struct Gather {
     packed: AtomicU64,
 }
 
-impl Drop for Gather {
-    fn drop(&mut self) {
-        self.io.memory.handoff(&self.io.wake)
-    }
-}
-
 impl Gather {
-    pub fn open(
+    pub fn open(plan: Arc<Plan>, columns: Vec<usize>, config: Config) -> VortexResult<Arc<Self>> {
+        Self::open_with_position(plan, columns, config, None)
+    }
+
+    /// A named position is the virtual field immediately after the payload.
+    pub fn open_with_position(
         plan: Arc<Plan>,
         columns: Vec<usize>,
         mut config: Config,
+        mut position: Option<vortex_array::dtype::FieldName>,
     ) -> VortexResult<Arc<Self>> {
         let (memory, link) = config.resources();
         let workers = config.workers.max(1);
@@ -134,32 +138,39 @@ impl Gather {
             }) as Arc<dyn Fn() + Send + Sync>,
             None => config.notify,
         };
-        vortex_ensure!(
-            !columns.is_empty() && plan.dtype().is_struct(),
-            "expected projected fields"
-        );
+        vortex_ensure!(plan.dtype().is_struct(), "expected projected fields");
         let fields = plan.dtype().as_struct_fields();
         vortex_ensure!(
-            columns.iter().all(|&i| i < fields.names().len()),
+            columns
+                .iter()
+                .all(|&i| i < fields.names().len() + usize::from(position.is_some())),
             "unknown field"
         );
         // Request each field once. Restore duplicate outputs at handoff.
+        let address = fields.names().len();
         let mut columns = columns;
-        let projection = columns
-            .iter()
-            .enumerate()
-            .any(|(i, c)| columns[..i].contains(c))
-            .then(|| {
-                let mut seen = FxHashMap::default();
-                let mut indices = Vec::with_capacity(columns.len());
-                columns.retain(|&c| {
-                    let n = seen.len();
-                    let index = *seen.entry(c).or_insert(n);
-                    indices.push(index);
-                    index == n
-                });
-                indices
-            });
+        let mut indices = FxHashMap::default();
+        let mut projection = Vec::with_capacity(columns.len());
+        columns.retain(|&i| {
+            if i == address {
+                projection.push(usize::MAX);
+                return false;
+            }
+            let n = indices.len();
+            let index = *indices.entry(i).or_insert(n);
+            projection.push(index);
+            index == n
+        });
+        if !projection.contains(&usize::MAX) {
+            position = None;
+        } else {
+            for index in &mut projection {
+                if *index == usize::MAX {
+                    *index = columns.len();
+                }
+            }
+        }
+        let projection = (projection.len() != columns.len()).then_some(projection);
         scope.list(plan.objects());
         scope.hold(plan.held().to_vec());
         Ok(Arc::new_cyclic(|weak: &Weak<Self>| {
@@ -180,9 +191,11 @@ impl Gather {
                 widths: columns.iter().map(|_| AtomicU64::new(1)).collect(),
                 columns,
                 projection,
+                position,
                 active: false.into(),
                 head: Default::default(),
                 recent: Default::default(),
+                deletes: false.into(),
                 inputs: Default::default(),
                 scope: Arc::new(scope),
                 ctx: ExecutionCtx::new(config.session),
@@ -191,8 +204,9 @@ impl Gather {
                 workers: config.workers.max(1),
                 expansion: 0.into(),
                 notify,
-                batch_rows: config.batch_rows.max(1),
+                batch_rows: config.batch_rows.clamp(1, u32::MAX as usize),
                 order: Default::default(),
+                blocks: Arc::new(()),
                 ready: Default::default(),
                 parked: Default::default(),
                 epoch: 0.into(),
@@ -220,11 +234,7 @@ impl Gather {
 
     fn enqueue(&self, id: u64, positions: Arc<[u64]>) -> VortexResult<()> {
         vortex_ensure!(
-            positions.iter().all(|&r| r < self.plan.rows()),
-            "position outside file"
-        );
-        vortex_ensure!(
-            positions.len() <= self.batch_rows.min(u32::MAX as usize),
+            positions.len() <= self.batch_rows,
             "batch too large"
         );
         let batch = Arc::new(Batch::new(id, positions, self));
@@ -276,7 +286,6 @@ impl Gather {
             }
             drop(batch);
             if i == 0 {
-                self.io.memory.handoff(&self.io.wake);
                 self.retry();
             }
             self.io.blocked.store(false, Release);
@@ -389,14 +398,7 @@ impl Gather {
                 if !users.is_empty() {
                     break;
                 }
-                credit = match self.io.memory.take(cost, true, &self.io.wake) {
-                    Ok(credit) => credit,
-                    Err(waiter) => {
-                        drop(q);
-                        waiter.park();
-                        return Ok(false);
-                    }
-                };
+                credit = self.io.memory.borrow(cost);
             }
             *batch.credit.lock() = Some(credit);
             batch.admitted.store(true, Release);
@@ -421,14 +423,23 @@ impl Gather {
             return Ok(false);
         }
         let users: Arc<[_]> = users.into();
+        let (ranges, parts) = self.resident();
         for (i, user) in users.iter().enumerate() {
             let Some(batch) = user.upgrade() else {
                 continue;
             };
             if batch.positions.is_empty() {
                 batch.publish(self)?;
+                continue;
+            }
+            if batch.route(self, &ranges, &parts) {
+                continue;
             }
             for (j, &row) in batch.positions.iter().enumerate() {
+                if row >= self.plan.rows() {
+                    batch.exclude(self, j as u32);
+                    continue;
+                }
                 let (group, lane) = match self.plan.shape() {
                     Shape::Concat { row_ends, .. } => locate(row_ends, row),
                     _ => (0, row),
@@ -464,9 +475,16 @@ impl Gather {
         };
         drop(abandoned);
         self.clear_recent();
-        self.io.memory.handoff(&self.io.wake);
         (self.notify)();
         e
+    }
+
+    fn open_blocks(&self) -> usize {
+        Arc::strong_count(&self.blocks) - 1
+    }
+
+    pub fn max_batch_rows(&self) -> usize {
+        self.batch_rows
     }
 
     pub fn abort(&self, error: VortexError) {
@@ -543,7 +561,6 @@ impl Gather {
         drop(q);
         drop(old);
         drop(retired);
-        self.io.memory.handoff(&self.io.wake);
         self.retry();
         self.changed();
         (self.notify)();
@@ -659,7 +676,7 @@ impl Gather {
     }
 
     // Only a job with a subscriber at the delivery head may borrow.
-    // Others wait for promotion. A competing borrower wakes the head.
+    // Others wait for promotion.
     fn storage(&self, bytes: usize, job: &Ready) -> Option<Charge> {
         let mut credit = self.io.memory.empty();
         if credit.extend(bytes) {
@@ -679,12 +696,7 @@ impl Gather {
                 .iter()
                 .any(|b| Arc::as_ptr(b) == w.as_ptr()),
         };
-        if !needed {
-            return None;
-        }
-        let result = self.io.memory.take(bytes, true, &self.io.wake);
-        drop(q);
-        result.map_err(|w| w.park()).ok()
+        needed.then(|| self.io.memory.borrow(bytes))
     }
 
     /// Read traffic, link, bank and ready work use scan units. Counters

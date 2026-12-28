@@ -2,6 +2,7 @@
 //! single reference to a decoded array per batch using it.
 use super::*;
 use crate::decode::{backing, lists};
+use crate::plan::Directory;
 use scandal_next_core::work::Charge;
 use std::sync::atomic::AtomicUsize;
 use vortex_array::{
@@ -15,8 +16,8 @@ use vortex_array::{
 
 #[derive(Default)]
 struct Column {
-    parts: Vec<ArrayRef>,
-    lanes: Vec<(u32, u64)>,
+    parts: Arc<Vec<ArrayRef>>,
+    lanes: Arc<Vec<(u32, u64)>>,
 }
 
 pub(crate) struct Batch {
@@ -63,7 +64,7 @@ impl Batch {
             _receipt: receipt,
             unfunded,
             id,
-            left: (positions.len() * columns).into(),
+            left: (positions.len() * columns.max(1)).into(),
             positions,
             output: Default::default(),
             admitted: false.into(),
@@ -77,7 +78,11 @@ impl Batch {
 
     pub(super) fn exclude(self: &Arc<Self>, g: &Gather, ordinal: u32) {
         self.missing.lock().push(ordinal);
-        if self.left.fetch_sub(g.columns.len(), AcqRel) == g.columns.len() {
+        self.complete(g, g.columns.len().max(1));
+    }
+
+    pub(super) fn complete(self: &Arc<Self>, g: &Gather, n: usize) {
+        if self.left.fetch_sub(n, AcqRel) == n {
             g.ready.push(Ready::Batch(Arc::downgrade(self)));
         }
     }
@@ -91,13 +96,14 @@ impl Batch {
     ) {
         let mut dest = self.columns[col].lock();
         let part = dest.parts.len() as u32;
-        if dest.lanes.is_empty() {
-            dest.lanes.resize(self.positions.len(), (0, 0));
+        let lanes = Arc::make_mut(&mut dest.lanes);
+        if lanes.is_empty() {
+            lanes.resize(self.positions.len(), (0, 0));
         }
         for hit in hits {
-            dest.lanes[hit.ordinal as usize] = (part, offset(hit.lane));
+            lanes[hit.ordinal as usize] = (part, offset(hit.lane));
         }
-        dest.parts.push(value.clone());
+        Arc::make_mut(&mut dest.parts).push(value.clone());
     }
 
     // The last block builds the output. A stalled consumer need only
@@ -121,22 +127,41 @@ impl Batch {
         let mut names = vec![];
         for (&i, col) in g.columns.iter().zip(&self.columns) {
             let dtype = schema.field_by_index(i).unwrap();
+
             names.push(schema.names()[i].clone());
             // The last subscriber owns this column. Borrow the block
             // owners once and leave them intact for a possible retry.
             let column = std::mem::take(&mut *col.lock());
-            let parts = &column.parts;
-            let mut skip = missing.iter().copied().peekable();
-            let lanes =
-                column.lanes.iter().enumerate().filter_map(|(i, &lane)| {
-                    skip.next_if_eq(&(i as u32)).is_none().then_some(lane)
-                });
+            let parts = column.parts.as_ref();
+            // Keep the common lane walk exact-sized. Missing ordinals
+            // are sparse and the original map must survive a credit retry.
+            let live;
+            let map = if missing.is_empty() {
+                column.lanes.as_slice()
+            } else {
+                let mut skip = missing.iter().copied().peekable();
+                live = column
+                    .lanes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &lane)| skip.next_if_eq(&(i as u32)).is_none().then_some(lane))
+                    .collect::<Vec<_>>();
+                live.as_slice()
+            };
+            let lanes = map.iter().copied();
             let array = if parts.is_empty() {
                 lists::empty(&dtype)
             } else {
+                let mut masks = || {
+                    parts
+                        .iter()
+                        .map(|a| a.validity()?.execute_mask(a.len(), &mut ctx))
+                        .collect::<VortexResult<Vec<_>>>()
+                };
                 // The destination already knows its source and lane. A
                 // chunked take would sort them back into source order.
                 if matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
+                    let masks = masks()?;
                     let mut out = VarBinViewBuilder::with_capacity_in(
                         dtype.clone(),
                         column.lanes.len() - missing.len(),
@@ -151,7 +176,7 @@ impl Batch {
                     for (source, lane) in lanes {
                         let a = &values[source as usize];
                         let i = lane as usize;
-                        if dtype.is_nullable() && parts[source as usize].is_invalid(i, &mut ctx)? {
+                        if !masks[source as usize].value(i) {
                             out.append_null();
                         } else {
                             let view = &a.views()[i];
@@ -164,22 +189,22 @@ impl Batch {
                         }
                     }
                     out.finish_into_varbinview().into_array()
-                } else if let DType::Primitive(
-                    ptype,
-                    vortex_array::dtype::Nullability::NonNullable,
-                ) = dtype
-                {
-                    match_each_native_ptype!(ptype, |T| {
-                        let owners = parts
-                            .iter()
-                            .map(|p| p.as_opt::<Primitive>().unwrap())
-                            .collect::<Vec<_>>();
-                        let slices = owners.iter().map(|a| a.as_slice::<T>()).collect::<Vec<_>>();
-                        PrimitiveArray::from_iter(
-                            lanes.map(|(s, i)| slices[s as usize][i as usize]),
+                } else if let DType::Primitive(ptype, _) = dtype {
+                    let validity = if !dtype.is_nullable() {
+                        Validity::NonNullable
+                    } else if parts.iter().all(|p| {
+                        matches!(p.validity(), Ok(Validity::AllValid | Validity::NonNullable))
+                    }) {
+                        Validity::AllValid
+                    } else {
+                        let masks = masks()?;
+                        Validity::from_iter(
+                            lanes
+                                .clone()
+                                .map(|(s, i)| masks[s as usize].value(i as usize)),
                         )
-                        .into_array()
-                    })
+                    };
+                    match_each_native_ptype!(ptype, |T| { primitive::<T>(parts, map, validity) })
                 } else {
                     let (sources, indices): (Vec<_>, Vec<_>) = lanes.unzip();
                     let parts = parts.clone();
@@ -187,7 +212,7 @@ impl Batch {
                         parts[0]
                             .clone()
                             .take(PrimitiveArray::from_iter(indices).into_array())?
-                    } else if dtype.is_primitive() || dtype.is_boolean() || dtype.is_decimal() {
+                    } else if dtype.is_boolean() || dtype.is_decimal() {
                         PrimitiveArray::from_iter(sources)
                             .into_array()
                             .interleave(parts, PrimitiveArray::from_iter(indices).into_array())?
@@ -215,6 +240,19 @@ impl Batch {
             };
             *col.lock() = column;
             arrays.push(array);
+        }
+        if let Some(name) = &g.position {
+            let mut skip = missing.iter().copied().peekable();
+            names.push(name.clone());
+            arrays.push(
+                PrimitiveArray::from_iter(
+                    self.positions
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &r)| skip.next_if_eq(&(i as u32)).is_none().then_some(r)),
+                )
+                .into_array(),
+            );
         }
         if let Some(projection) = &g.projection {
             names = projection.iter().map(|&i| names[i].clone()).collect();
@@ -257,4 +295,106 @@ impl Batch {
         (g.notify)();
         Ok(())
     }
+}
+
+// Resolve an announcement against the already paid blocks before opening
+// children again. Only complete, aligned ranges can share an ordinal map.
+impl Gather {
+    pub(super) fn resident(&self) -> (Vec<(u64, u64)>, Vec<Arc<Vec<ArrayRef>>>) {
+        let Some(&first) = self.columns.first() else {
+            return Default::default();
+        };
+        let held = self.recent.lock();
+        if self.deletes.load(Acquire) {
+            return Default::default();
+        }
+        let mut ranges = held.keys().filter_map(|&(col,start,end)| {
+            (col==first && self.columns.iter().all(|&field| matches!(
+                held.get(&(field,start,end)), Some(((Held::Column(_,rows),_),_)) if rows.len()==end-start
+            ))).then_some((start,end))
+        }).collect::<Vec<_>>();
+        if ranges.is_empty() {
+            return Default::default();
+        }
+        ranges.sort_unstable();
+        let parts = self
+            .columns
+            .iter()
+            .map(|&field| {
+                Arc::new(
+                    ranges
+                        .iter()
+                        .map(|&(start, end)| {
+                            let Held::Column(a, _) = &held[&(field, start, end)].0.0 else {
+                                unreachable!()
+                            };
+                            a.clone()
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        (ranges, parts)
+    }
+}
+
+impl Batch {
+    pub(super) fn route(
+        self: &Arc<Self>,
+        g: &Gather,
+        ranges: &[(u64, u64)],
+        parts: &[Arc<Vec<ArrayRef>>],
+    ) -> bool {
+        if ranges.is_empty() || ranges.len() > u32::MAX as usize {
+            return false;
+        }
+        let mut lanes = Vec::with_capacity(self.positions.len());
+        // File-sized blocks already have a source index in each address.
+        let direct = ranges.iter().enumerate().all(|(i, &(start, end))| {
+            Directory::locate(start) == (i, 0) && end - start <= Directory::STRIDE
+        });
+        for &row in self.positions.iter() {
+            let i = if direct {
+                Directory::locate(row).0
+            } else {
+                ranges.partition_point(|r| r.1 <= row)
+            };
+            let Some(&(start, end)) = ranges.get(i) else {
+                return false;
+            };
+            if !(start..end).contains(&row) {
+                return false;
+            }
+            lanes.push((i as u32, row - start));
+        }
+        let lanes = Arc::new(lanes);
+        for (col, source) in self.columns.iter().zip(parts) {
+            *col.lock() = Column {
+                parts: source.clone(),
+                lanes: lanes.clone(),
+            };
+        }
+        self.complete(g, self.positions.len() * self.columns.len());
+        true
+    }
+}
+
+// Keep this loop independent of the type dispatch and credit retry.
+// The exact-size walk can issue independent source loads in parallel.
+#[inline(never)]
+fn primitive<T: vortex_array::dtype::NativePType>(
+    parts: &[ArrayRef],
+    lanes: &[(u32, u64)],
+    validity: Validity,
+) -> ArrayRef {
+    let owners = parts
+        .iter()
+        .map(|p| p.as_opt::<Primitive>().unwrap())
+        .collect::<Vec<_>>();
+    let slices = owners.iter().map(|a| a.as_slice::<T>()).collect::<Vec<_>>();
+    let data = lanes
+        .iter()
+        .map(|&(s, i)| slices[s as usize][i as usize])
+        .collect::<vortex_buffer::Buffer<T>>();
+    PrimitiveArray::new(data, validity).into_array()
 }

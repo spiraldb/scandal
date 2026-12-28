@@ -332,21 +332,30 @@ impl Host {
     }
 }
 
-fn simulate(seed: u64, session: &VortexSession, inputs: [Input; 2], tick: u64) {
+fn simulate(seed: u64, session: &VortexSession, inputs: [Input; 2], tick: u64, pause: bool) {
     let mut r = Dice(seed + 1);
     let bank = scan::Memory::new([1, 4, 32, 256, 65536][r.pick(5)]);
-    let mut hosts = (0..1 + r.pick(2))
+    let count = if pause { 2 } else { 1 + r.pick(2) };
+    let mut hosts = (0..count)
         .map(|i| Host::new(&mut r, bank.clone(), session, inputs[i]))
         .collect::<Vec<_>>();
     let mut log = VecDeque::with_capacity(50);
     let clock = std::cell::Cell::new(0);
-    for _ in 0..10000 {
+    // Keep every handle, worker and outstanding read of the stopped client alive.
+    let stop = pause.then(|| (r.pick(2), r.pick(32)));
+    for turn in 0..10000 {
+        let paused = stop.filter(|&(_, at)| turn >= at).map(|(i, _)| i);
         let first = r.pick(hosts.len());
         let Some(i) = [first, 0, hosts.len() - 1]
             .into_iter()
+            .filter(|&i| Some(i) != paused)
             .find(|&i| hosts[i].runnable() != 0 || !hosts[i].flying.is_empty())
         else {
-            if hosts.iter().all(|h| h.seats == 0) {
+            if hosts
+                .iter()
+                .enumerate()
+                .all(|(i, h)| Some(i) == paused || h.seats == 0)
+            {
                 return;
             }
             break;
@@ -367,6 +376,15 @@ fn simulate(seed: u64, session: &VortexSession, inputs: [Input; 2], tick: u64) {
 
 #[test]
 fn generated_parking() {
+    generated(false)
+}
+
+#[test]
+fn generated_paused_client() {
+    generated(true)
+}
+
+fn generated(pause: bool) {
     let first = std::env::var("SCANDAL_SEED").map_or(0, |s| s.parse().unwrap());
     let cases = std::env::var("SCANDAL_CASE_COUNT").map_or(2000, |s| s.parse().unwrap());
     let session = scandal::session::new_scan_session();
@@ -384,7 +402,7 @@ fn generated_parking() {
             _ => Input::Group,
         };
         let tick = [0, 100, 100_000][(seed % 3) as usize];
-        simulate(seed, &session, [primary, peer], tick);
+        simulate(seed, &session, [primary, peer], tick, pause);
     }
 }
 
@@ -393,6 +411,6 @@ fn last_pull_and_top_n_retirement() {
     let session = scandal::session::new_scan_session();
     // Dead queue entry, refused pull, ranker leaving with one peer parked.
     for seed in [6, 11, 49228] {
-        simulate(seed, &session, [Input::Scan; 2], 0);
+        simulate(seed, &session, [Input::Scan; 2], 0, false);
     }
 }

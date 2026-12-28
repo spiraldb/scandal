@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{ColumnStatistics, Result};
 use datafusion::common::{ScalarValue, plan_datafusion_err};
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion::physical_plan::ExecutionPlan;
@@ -32,10 +33,11 @@ use crate::to_df;
 
 /// A table over Parquet or Vortex files of one type.
 #[derive(Clone)]
-pub struct NextTable(pub(crate) Arc<Inner>, bool);
+pub struct NextTable(pub(crate) Arc<Inner>, bool, Option<SchemaRef>);
 
 pub(crate) struct Inner {
-    pub iceberg: Option<Arc<scandal_next_iceberg::open::Table>>,
+    pub positions: tokio::sync::OnceCell<NextTable>,
+    pub iceberg: Option<(Arc<scandal_next_iceberg::open::Table>, Arc<RuntimeEnv>)>,
     pub files: Arc<Files>,
     pub plan: Arc<Plan>,
     pub schema: SchemaRef,
@@ -252,7 +254,7 @@ impl NextTable {
         files: Arc<Files>,
         plan: Arc<Plan>,
         session: VortexSession,
-        iceberg: Option<Arc<scandal_next_iceberg::open::Table>>,
+        iceberg: Option<(Arc<scandal_next_iceberg::open::Table>, Arc<RuntimeEnv>)>,
     ) -> Result<Self> {
         let schema = Arc::new(
             session
@@ -266,6 +268,7 @@ impl NextTable {
         Ok(Self(
             Arc::new(Inner {
                 iceberg,
+                positions: Default::default(),
                 files,
                 plan,
                 schema,
@@ -273,6 +276,7 @@ impl NextTable {
                 columns,
             }),
             true,
+            None,
         ))
     }
 
@@ -286,11 +290,27 @@ impl NextTable {
         self.1
     }
 
+    /// Register this pinned directory with a named physical address column.
+    pub async fn with_position(mut self, name: &str) -> Result<Self> {
+        self = self.position_source().await?;
+        let schema = &self.0.schema;
+        if name.is_empty() || schema.index_of(name).is_ok() || self.2.is_some() {
+            return datafusion::common::plan_err!("invalid position column {name}");
+        }
+        let mut fields = schema.fields().to_vec();
+        fields.push(Arc::new(Field::new(name, DataType::UInt64, false)));
+        self.2 = Some(Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            schema.metadata().clone(),
+        )));
+        Ok(self)
+    }
+
     pub fn files(&self) -> &Files {
         &self.0.files
     }
 
-    fn translate(&self, filter: &Expr) -> TranslatedFilter {
+    pub(crate) fn translate(&self, filter: &Expr) -> TranslatedFilter {
         // The optimizer asks with the name of the table on every column.
         let filter = &unnormalize_col(filter.clone());
         let translated = translate_logical_expr(filter, &self.0.schema, &self.0.session);
@@ -309,7 +329,7 @@ impl NextTable {
 #[async_trait]
 impl TableProvider for NextTable {
     fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.0.schema)
+        self.2.clone().unwrap_or_else(|| Arc::clone(&self.0.schema))
     }
     fn table_type(&self) -> TableType {
         TableType::Base
@@ -323,6 +343,15 @@ impl TableProvider for NextTable {
         // A filter that can fail may rely on those before it, so all of them have to be here in full.
         let mut guarded = true;
         Ok(filters.iter().map(|filter| {
+            if let Some(schema) = &self.2 {
+                if crate::exec::position::restriction(schema, filter).is_some() {
+                    return TableProviderFilterPushDown::Exact;
+                }
+                if filter.column_refs().iter().any(|c| c.name == *schema.field(self.0.schema.fields().len()).name()) {
+                    guarded = false;
+                    return TableProviderFilterPushDown::Unsupported;
+                }
+            }
             let translated = self.translate(filter);
             let safe = guarded || matches!(&translated, TranslatedFilter::Exact(p) | TranslatedFilter::Inexact(p) if is_infallible(p.expr()));
             let support = match translated {
@@ -343,6 +372,11 @@ impl TableProvider for NextTable {
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         self.0.files.validate(None).await.map_err(to_df)?;
+        if let Some(schema) = &self.2 {
+            let mut base = self.clone();
+            base.2 = None;
+            return NextExec::position_scan(base, schema, state, projection, filters, limit);
+        }
         let translated: Vec<_> = filters
             .iter()
             .map(|filter| self.translate(filter))
@@ -359,7 +393,7 @@ impl TableProvider for NextTable {
         );
         let partitions = state.config().target_partitions();
         let table = match &self.0.iceberg {
-            Some(t) => self.directory(state, t, &filters).await?,
+            Some((t, _)) => self.directory(state, t, &filters).await?,
             _ => self.clone(),
         };
         Ok(Arc::new(NextExec::try_new(

@@ -148,12 +148,15 @@ fn cancelled_flight_does_not_feed_a_later_batch() {
     while g.turn().unwrap() {}
     let before = g.io.memory.drawn();
     let old = g.next_read(0).unwrap();
+    assert_eq!(g.open_blocks(), 1);
     assert_eq!(g.io.memory.drawn() - before, old.span().len as usize);
     g.cancel(1);
+    assert_eq!(g.open_blocks(), 0);
     g.announce(2, Arc::from([0])).unwrap();
     g.end();
     while g.turn().unwrap() {}
     old.complete(1, Err(VortexError::external("obsolete read")));
+    assert_eq!(g.open_blocks(), 1);
     land(g.next_read(1).unwrap());
     while g.turn().unwrap() {}
     let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
@@ -1032,8 +1035,8 @@ fn later_short_read_does_not_hide_a_wider_cached_range() {
 }
 
 #[test]
-fn a_scan_returns_the_shared_bank_to_a_waiting_gather() {
-    let (g, calls) = fixture(1);
+fn a_gather_finishes_while_a_scan_holds_a_loan() {
+    let (g, _) = fixture(1);
     let query = crate::scan::Query {
         rows: None,
         filter: None,
@@ -1051,10 +1054,6 @@ fn a_scan_returns_the_shared_bank_to_a_waiting_gather() {
     assert!(g.stats().debt_bytes > 0);
     g.announce(1, Arc::from([2, 0, 2])).unwrap();
     g.end();
-    assert!(!g.turn().unwrap());
-    let before = calls.load(Relaxed);
-    drop((worker, scan, read));
-    assert!(calls.load(Relaxed) > before);
     while g.turn().unwrap() {}
     land(g.next_read(2).unwrap());
     while g.turn().unwrap() {}
@@ -1062,7 +1061,7 @@ fn a_scan_returns_the_shared_bank_to_a_waiting_gather() {
         panic!("missing delivery")
     };
     assert_eq!(values(&batch, &g), [2, 0, 2]);
-    drop(batch);
+    drop((worker, scan, read, batch));
     assert_eq!(g.io.memory.drawn(), 0);
 }
 
@@ -1242,6 +1241,7 @@ fn text_scatter_preserves_nulls_and_repeated_long_values() {
         Config::new(scandal::session::new_scan_session()),
     );
     g.announce(1, Arc::from([1, 0, 1])).unwrap();
+    g.announce(2, Arc::from([0, 0])).unwrap();
     g.end();
     while g.turn().unwrap() {}
     let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
@@ -1258,6 +1258,14 @@ fn text_scatter_preserves_nulls_and_repeated_long_values() {
     for i in [0, 2] {
         assert_eq!(text.bytes_at(i).as_slice(), long.as_bytes());
     }
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(nulls)) = g.pop().unwrap() else {
+        panic!()
+    };
+    let a = nulls.array.execute::<StructArray>(ctx).unwrap();
+    assert_eq!(a.len(), 2);
+    assert!(a.unmasked_field(0).is_invalid(0, ctx).unwrap());
+    assert!(a.unmasked_field(0).is_invalid(1, ctx).unwrap());
 }
 
 #[test]

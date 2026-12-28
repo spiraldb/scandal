@@ -425,7 +425,6 @@ impl ScanState {
 impl Drop for Scheduler {
     fn drop(&mut self) {
         self.scan.cancel();
-        self.io.memory.handoff(&self.io.wake)
     }
 }
 

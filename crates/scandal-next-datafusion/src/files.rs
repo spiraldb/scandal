@@ -79,7 +79,7 @@ impl Version {
         Ok(Self::Local(meta.len(), meta.modified()?, id))
     }
 
-    fn revision(&self) -> Vec<u8> {
+    pub(crate) fn revision(&self) -> Vec<u8> {
         match self {
             Version::Local(len, modified, id) => {
                 let changed = u32::try_from(id[3]).ok().and_then(|ns| {
@@ -407,8 +407,32 @@ impl Files {
         reader.read(&self.0, &(), span, wait)
     }
 
-    // Discovery only. Load and Scan enter drive before the pull.
-    async fn read(self: &Arc<Self>, span: Span) -> VortexResult<ByteBuffer> {
+    pub(crate) async fn pin_positions(self: &Arc<Self>) -> VortexResult<()> {
+        futures::future::try_join_all(self.0.locations.iter().enumerate().map(
+            |(i, loc)| async move {
+                if let Location::Object(store, url) = loc {
+                    let meta = store
+                        .head(url.prefix())
+                        .await
+                        .map_err(|e| vortex_err!("{url}: {e}"))?;
+                    self.0.pin(i, Version::Store(meta))?;
+                } else if self.0.version(i).is_none() {
+                    self.read(Span {
+                        object: u32::try_from(i)?,
+                        offset: 0,
+                        len: 0,
+                    })
+                    .await?;
+                }
+                Ok::<_, vortex_error::VortexError>(())
+            },
+        ))
+        .await?;
+        self.validate(None).await
+    }
+
+    // Discovery and caller-driven Gather. Load and Scan enter drive before the pull.
+    pub(crate) async fn read(self: &Arc<Self>, span: Span) -> VortexResult<ByteBuffer> {
         let files = Arc::clone(self);
         let call = async move { files.start(span).await };
         match self.0.locations[span.object as usize] {
@@ -543,7 +567,7 @@ impl Files {
         )?;
         let mut load = Load::new(&root, session, &[]);
         if let Some((span, body)) = body {
-            load.supply(span, body, || async {}).await;
+            load.supply(span, body);
         }
         self.bind_load(load, Arc::new(Notify::new())).await
     }
@@ -652,7 +676,7 @@ impl Files {
             Arc::clone(&self.0.pinned),
         );
         if let Some((span, bytes)) = trailer {
-            load.supply(span, bytes, || progress.notified()).await;
+            load.supply(span, bytes);
         }
         self.bind_load(load, progress)
             .await
