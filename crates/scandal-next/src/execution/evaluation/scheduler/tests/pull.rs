@@ -1154,8 +1154,9 @@ fn a_live_trailer_slice_lends_a_bridged_payload_until_its_last_owner_drops() {
 
 /// Consume the original exposure and park the only other worker. The
 /// producer can leave immediately after the transition under test.
-fn parked_gate(change: impl FnOnce(&Arc<Scheduler>)) {
-    let plan = direct_plan();
+fn parked_gate<R>(change: impl FnOnce(&Arc<Scheduler>) -> R) {
+    let group = direct_plan();
+    let plan = Arc::new(Plan::concat(group.dtype().clone(), vec![group.clone(); 3]).unwrap());
     let query = Query {
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
         rows: None,
@@ -1184,7 +1185,7 @@ fn parked_gate(change: impl FnOnce(&Arc<Scheduler>)) {
     d.width.store(1, Release);
     assert!(matches!(state.step(&mut b, &||0).unwrap(), Progress::Idle));
     rings.store(0, Relaxed);
-    change(d);
+    let _keep_alive = change(d);
     assert_ne!(rings.load(Relaxed) & (1 << b.seat()), 0);
     assert!(d.schedule(true, None));
 }
@@ -1195,7 +1196,7 @@ fn admission_hears_a_refund_even_after_another_request_clears_blocked() {
         parked_gate(|d| {
             d.width.store(2, Release);
             let bank = &d.io.memory;
-            let credit = bank.take(bank.capacity(), false, &d.io.wake).ok().unwrap();
+            let credit = bank.take(bank.capacity(), false, &d.io.wake).unwrap();
             if refused {
                 d.io.blocked.store(true, Release);
                 bank.take(1, false, &d.io.wake).err().unwrap().park();
@@ -1218,12 +1219,13 @@ fn a_pull_without_a_flight_reopens_the_frontier() {
                 source: scope::Source::Number(0), shared: false, record: false,
             };
             d.subscribe(vec![(addr, slot.clone())]);
-            let _credit = d.io.memory.take(d.io.memory.capacity()-1, false, &d.io.wake).ok().unwrap();
+            let credit = d.io.memory.take(d.io.memory.capacity()-1, false, &d.io.wake).unwrap();
             let _live = blocked.then_some(slot);
             d.history.lock().get(&0).unwrap().store(2, Release);
             assert!(!d.schedule(true, None));
             assert!(d.next_read(0).is_none());
             assert_eq!(d.io.blocked.load(Acquire), blocked);
+            credit
         });
     }
 }
@@ -1234,4 +1236,40 @@ fn promoting_the_next_dependency_wakes_a_parked_seat() {
         d.history.lock().get(&0).unwrap().store(2, Release);
         d.promoted();
     });
+}
+
+#[test]
+fn advancing_to_the_next_file_releases_a_description() {
+    parked_gate(|d| {
+        let (_, _, gate) = d.front.pop().unwrap();
+        d.front.push((16, Some(2), gate));
+        d.width.store(usize::MAX, Release);
+        assert!(!d.schedule(true, None));
+        d.advance(1, &|_, _, _, _| unreachable!());
+    });
+}
+
+#[test]
+fn a_cpu_handoff_rechecks_non_head_retirement_and_withdrawal() {
+    for withdraw in [false, true] {
+        parked_gate(|d| {
+            d.width.store(2, Release);
+            if withdraw {
+                let slot = Arc::new(Slot::new(0..1));
+                let addr = scope::Address {
+                    span: Span { object: 0, offset: 0, len: 1 },
+                    source: scope::Source::Number(0), shared: false, record: false,
+                };
+                d.subscribe(vec![(addr, slot.clone())]);
+                assert!(!d.schedule(true, None));
+                d.cut(8, &mut vec![]);
+                assert_eq!(d.io.count.load(Acquire), 0);
+            } else {
+                d.history.lock().insert(1, Arc::default());
+                assert!(!d.schedule(true, None));
+                d.retired(1);
+            }
+            d.settled();
+        });
+    }
 }
