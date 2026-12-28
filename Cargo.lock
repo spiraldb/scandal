@@ -6710,6 +6710,7 @@ dependencies = [
  "scandal-next",
  "scandal-next-duckdb",
  "scandal-next-iceberg",
+ "scandal-next-lance-table",
  "scandal-next-parquet",
  "scandal-next-vortex",
  "scandal-tokio",

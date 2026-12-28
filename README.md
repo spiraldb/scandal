@@ -207,6 +207,8 @@ The reader targets rectangular files in versions 2.0, 2.1 and 2.2. Projection se
 
 ### Read a Lance table
 
+In the new engine, register the table functions and use `SELECT * FROM next_lance('dir')` in DataFusion or DuckDB. This pins the latest committed manifest at bind. Select a particular version with `next_lance('dir', 4)` in DataFusion or `next_lance('dir', version=4)` in DuckDB. The [table reader](crates/scandal-next-lance-table) supports flat schemas in structural files (2.1 and 2.2), including added columns and deletes.
+
 List the immediate children of `_versions/` in the host. `LanceTable::select_manifest` accepts a version or selects the latest committed snapshot from that listing. Supply its object descriptor to [`LanceTable::open`](crates/scandal-lance-table/src/lib.rs) along with a resolver for dataset-relative paths. The resolver returns an `ObjectSpec` for each referenced object and performs no I/O. Use immutable identities for the lifetime of the snapshot. Pass `table.plan()` to the same scan API as a file.
 
 A snapshot can contain multiple fragments, separate files for different columns and fragment-local deletion vectors. The reader maps fields by ID across renames and drops. Fields split across files below the top level, external base paths and overlay files are unsupported. Scans do not use Lance secondary indexes or expose system columns.

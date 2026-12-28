@@ -20,6 +20,7 @@ use scandal_next::scan::{Config, LinkEstimate, Memory, Progress, Query, Scan, Wa
 use scandal_next::seam::Load;
 use scandal_next::values::Store;
 use scandal_next_iceberg::open::{self, Selector, Table};
+use scandal_next_lance_table::open as lance;
 use static_assertions::assert_impl_all;
 use vortex::aggregate_fn::fns::first::First;
 use vortex::array::ExecutionCtx;
@@ -35,7 +36,7 @@ use vortex::session::VortexSession;
 use super::readers::{AsyncPool, Bells, Readers, Reading};
 use super::reduction::Reduction;
 use super::statistics::Summary;
-use super::{Engine, ReaderScan};
+use super::{Cardinality, Engine, ReaderScan};
 use crate::duckdb::{DataChunkRef, TableInitInput};
 use crate::native_io::{
     ClientContextPtr, FsFile, IoWait, Latch, NATIVE_IO_STATS, Polled, SharedLocalFsFile, Snapshot,
@@ -49,7 +50,7 @@ use crate::{BindInput, DuckDbAllocator, cpp};
 pub(super) struct Bound {
     iceberg: Option<Arc<Table>>,
     pub plan: Arc<Plan>,
-    pub(super) estimated_rows: u64,
+    pub(super) rows: Cardinality,
     files: Arc<Files>,
     pub(super) query: Option<super::files::Query>,
     store: Option<Arc<Store>>,
@@ -80,7 +81,7 @@ impl Bound {
     }
 
     pub fn bind(
-        iceberg: bool,
+        extension: &str,
         open: &Arc<NextOpen>,
         cache: Option<&OnceLock<Arc<Store>>>,
         result: &BindResultRef,
@@ -88,6 +89,7 @@ impl Bound {
         context: cpp::duckdb_client_context,
         allow_statistics: bool,
     ) -> VortexResult<Self> {
+        let iceberg = extension == "iceberg";
         let session = input.session.clone();
         let current = super::files::Query::current(context);
 
@@ -107,7 +109,16 @@ impl Bound {
                 remote: input.remote,
             })
         };
-        let files = if iceberg
+        let manifest = if extension == "lance" {
+            let version = input.args.first().map(|v| v.parse()).transpose()
+                .map_err(|_| vortex_err!("invalid Lance version"))?;
+            Some(lance::select(input.paths.iter().cloned(), version)?)
+        } else {
+            None
+        };
+        let files = if let Some((_, path)) = &manifest {
+            make_files(vec![path.clone()])
+        } else if iceberg
             && (input.paths.len() != 1 || input.paths[0].ends_with("version-hint.text"))
         {
             let hint = if let Some(path) = input
@@ -135,7 +146,7 @@ impl Bound {
             return Ok(Self {
                 iceberg: None,
                 plan: Arc::new(Plan::concat(dtype, vec![])?),
-                estimated_rows: 0,
+                rows: Cardinality::Estimate(0),
                 files,
                 query: None,
                 store: None,
@@ -157,7 +168,7 @@ impl Bound {
             return Ok(Self {
                 iceberg: Some(table),
                 plan,
-                estimated_rows: 1,
+                rows: Cardinality::Estimate(1),
                 files,
                 query: None,
                 store: None,
@@ -184,6 +195,23 @@ impl Bound {
         } else {
             LinkEstimate::LOCAL_DISK
         };
+        if let Some((version, path)) = manifest {
+            let manifest = file.load(&lance::manifest(file.size()?, version)?)?;
+            let mut snapshot = lance::Snapshot::new(&path, &manifest)?;
+            let mut paths = Vec::new();
+            for (name, len) in &mut snapshot.files {
+                if len.is_none() {
+                    *len = Some(file.context.sidecar_size(name)?);
+                }
+                paths.push(name.clone());
+            }
+            let files = if paths.is_empty() { files } else { make_files(paths) };
+            let rows = snapshot.rows;
+            let plan = snapshot.plan(&files.list.pinned, &session, link)?;
+            let rows = rows.map_or_else(|| Cardinality::Estimate(plan.rows()), Cardinality::Exact);
+            let query = current.filter(|_| allow_statistics);
+            return Ok(Self::new(files, plan, rows, query, store));
+        }
         // SAFETY: the bind result and its values live until this call returns.
         let union = unsafe { cpp::duckdb_vx_union_by_name(result.as_ptr()) };
         let mut plans = Vec::new();
@@ -262,20 +290,30 @@ impl Bound {
             )?
         };
         let query = current.filter(|_| allow_statistics);
+        Ok(Self::new(files, plan, estimated_rows.into(), query, store))
+    }
+
+    fn new(
+        files: Arc<Files>,
+        plan: Arc<Plan>,
+        rows: Cardinality,
+        query: Option<super::files::Query>,
+        store: Option<Arc<Store>>,
+    ) -> Self {
         let columns = plan
             .dtype()
             .as_struct_fields_opt()
             .map_or(0, |s| s.nfields());
         let facts = (0..columns).map(|_| OnceLock::new()).collect();
-        Ok(Self {
+        Self {
             iceberg: None,
             plan,
-            estimated_rows,
+            rows,
             files,
             query,
             store,
             facts,
-        })
+        }
     }
 
     fn directory(

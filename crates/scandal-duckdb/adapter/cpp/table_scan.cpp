@@ -240,7 +240,19 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
         }
         input.named_parameters.erase(rev);
     }
-    if (info.name == "next_iceberg") {
+    if (info.name == "next_lance") {
+        auto version = input.named_parameters.find(Identifier("version"));
+        if (version != input.named_parameters.end()) {
+            arg_values.push_back(version->second.ToString());
+        }
+        auto path = StringValue::Get(input.inputs.at(0));
+        auto reader = MultiFileReader::CreateDefault(info.name);
+        auto list = reader->CreateFileList(context, Value(path + "/_versions/*.manifest"),
+                                           FileGlobInput(FileGlobOptions::DISALLOW_EMPTY, "manifest"));
+        for (const auto &file : list->GetAllFiles()) {
+            files.push_back(file.path);
+        }
+    } else if (info.name == "next_iceberg") {
         if (input.named_parameters.size() > 1) {
             throw BinderException("Choose one Iceberg snapshot selector");
         }
@@ -856,6 +868,10 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     if (info->name == "next_duckdb" || info->name == "next_iceberg" ||
         info->name == "next_parquet" || info->name == "next_vortex") {
         PositionOptions(fn, info);
+    } else if (info->name == "next_lance") {
+        fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
+            options.Add("version", LogicalType::UBIGINT);
+        });
     }
     fn.function_info = info;
     fn.init_global = TableScanInitGlobal;
@@ -920,7 +936,9 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
         TableFunctionSet functions {Identifier(name)};
         if (info->lists_files) {
             functions.AddFunction(MakeTableScan(info, extra_args, {LogicalType::VARCHAR}, replayable));
-            functions.AddFunction(MakeTableScan(info, extra_args, {LogicalType::LIST(LogicalType::VARCHAR)}, replayable));
+            if (info->name != "next_lance") {
+                functions.AddFunction(MakeTableScan(info, extra_args, {LogicalType::LIST(LogicalType::VARCHAR)}, replayable));
+            }
         } else {
             functions.AddFunction(MakeTableScan(info, extra_args, {}, false));
         }

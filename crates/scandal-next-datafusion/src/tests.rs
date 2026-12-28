@@ -724,3 +724,32 @@ async fn explain_scan_work() {
         }
     }
 }
+
+#[path = "../../scandal-next-lance-table/tests/data/mod.rs"]
+mod lance_fixture;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lance_snapshot() {
+    let dir = TempDir::new().unwrap();
+    lance_fixture::stage(dir.path()).unwrap();
+    let ctx = SessionContext::new();
+    crate::register_table_functions(&ctx);
+    let source = format!("next_lance('{}')", dir.path().display());
+    let sql = format!("SELECT derived FROM {source} ORDER BY key_id");
+    let pinned = ctx.sql(&sql).await.unwrap();
+    lance_fixture::publish(dir.path()).unwrap();
+    let old = format!("SELECT count(*) FROM next_lance('{}', 4)", dir.path().display());
+    for (frame, expected) in [
+        (pinned, vec![3, 6, 9, 12]),
+        (ctx.sql(&old).await.unwrap(), vec![4]),
+        (ctx.sql(&format!("SELECT 1 FROM {source}")).await.unwrap(), vec![1, 1]),
+        (ctx.sql(&sql).await.unwrap(), vec![3, 9]),
+        (ctx.sql(&format!("SELECT count(*) FROM {source}")).await.unwrap(), vec![2]),
+    ] {
+        let batches = frame.collect().await.unwrap();
+        let values: Vec<_> = batches.iter().flat_map(|b| {
+            b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().iter().map(Option::unwrap)
+        }).collect();
+        assert_eq!(values, expected);
+    }
+}

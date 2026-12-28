@@ -3,7 +3,9 @@
 use super::*;
 use crate::decode::prepare::compact;
 use crate::decode::{Arrived, Shared, scope::Args};
-use crate::plan::{ColumnPlan, Cuts};
+use crate::execution::evaluation::scheduler::Price;
+use crate::plan::{ColumnPlan, Cuts, Need};
+use rustc_hash::FxHashSet;
 use std::cell::Cell;
 use std::sync::atomic::AtomicUsize;
 use vortex_array::ArrayRef;
@@ -30,8 +32,7 @@ fn layout(
     {
         return true;
     }
-    let price =
-        crate::execution::evaluation::scheduler::Price::of(&g.io, g.workers, g.open_blocks());
+    let price = Price::of(&g.io, g.workers, g.open_blocks());
     price.refine(
         &at.scope.keyed(spans).0,
         &at.scope.keyed(at.missing.borrow().clone()).0,
@@ -442,6 +443,8 @@ impl Work {
         };
         let selection = || RowSet::from_indices(hits.iter().map(|h| h.lane).collect());
         let mut selected = None;
+        let mut whole = false;
+        let mut account = None;
         loop {
             at.hold(&plan);
             if let Shape::Validity { child, valid } = plan.shape() {
@@ -471,6 +474,16 @@ impl Work {
                         && row_ends.len() > 1
                     {
                         width.store(fine.rows().div_ceil(row_ends.len() as u64), Relaxed);
+                        if matches!(plan.shape(), Shape::Leaf(_))
+                            && let Some((key, past, visits)) =
+                                self.visits(g, &plan, row_ends, hits, column)
+                        {
+                            if Price::keep_leaf(plan.rows(), past.saturating_add(visits)) {
+                                whole = true;
+                                break;
+                            }
+                            account = Some((key, past));
+                        }
                         if row_ends.len() as u64 == plan.rows()
                             && !layout(g, at, &plan, selected.insert(selection()?), width)
                         {
@@ -513,6 +526,9 @@ impl Work {
                 if Work::reuse(g, &self.users, &hits, column, row_ends[i] - start)? {
                     continue;
                 }
+                if let Some((_, paid)) = &mut account {
+                    *paid = paid.saturating_add(row_ends[i] - start);
+                }
                 let flags = validity
                     .as_ref()
                     .map(|(valid, base)| (valid.clone(), base + start));
@@ -523,6 +539,9 @@ impl Work {
                     Target::Field(column, plan.get(i)?, flags),
                     hits,
                 );
+            }
+            if let Some((key, paid)) = account {
+                g.retain(Held::Visits(paid), Some(key));
             }
             (g.notify)();
             return Ok(None);
@@ -547,7 +566,12 @@ impl Work {
             }
             array.map(|a| pack(a, &mut ctx)).transpose()
         };
-        if let Some(all) = self.cover(g, &plan, &selected, hits) {
+        let cover = if whole {
+            Some(RowSet::from_range(0..plan.rows()))
+        } else {
+            self.cover(g, &plan, &selected, hits)
+        };
+        if let Some(all) = cover {
             // Apply validity to the same lanes. A failure on a speculative
             // lane says nothing about the subscribers. Retry just their lanes.
             match decode(&all) {
@@ -583,16 +607,26 @@ impl Work {
             return None;
         }
         let start = Self::start(&self.users, hits)?;
-        let touches = |from, to| {
-            future
-                .iter()
-                .filter_map(Weak::upgrade)
-                .any(|b| !b.cancelled.load(Acquire) && b.touches(start + from..start + to))
-        };
-        if !Self::shared(g, hits) && !touches(0, rows) {
+        let range = start..start + rows;
+        if !Self::shared(g, hits)
+            && !future.iter().filter_map(Weak::upgrade)
+                .any(|b| !b.cancelled.load(Acquire) && b.touches(range.clone()))
+        {
             return None;
         }
+        // Make one union before walking the unit boundaries. Before the
+        // index lands there may be one boundary per row.
+        let demand = || {
+            let mut lanes = vec![];
+            for b in future.iter().filter_map(Weak::upgrade) {
+                if !b.cancelled.load(Acquire) {
+                    lanes.extend(b.positions.iter().filter(|r| range.contains(r)).map(|r| r - start));
+                }
+            }
+            Some(selected.union(&RowSet::from_indices(lanes).ok()?))
+        };
         let cover = if leaf.codec().block_end(leaf.part, 0).is_some() {
+            let demand = demand()?;
             let mut ranges = vec![];
             let mut from = 0;
             while from < rows {
@@ -600,7 +634,7 @@ impl Work {
                 if end <= from || end > rows {
                     return None;
                 }
-                if selected.overlaps_range(from..end) || touches(from, end) {
+                if demand.overlaps_range(from..end) {
                     ranges.push(from..end);
                 }
                 from = end;
@@ -609,25 +643,64 @@ impl Work {
         } else if leaf.cuts(None) == Cuts::Whole {
             RowSet::from_range(0..rows)
         } else {
-            let mut lanes = Vec::new();
-            for b in future.iter().filter_map(Weak::upgrade) {
-                if !b.cancelled.load(Acquire) {
-                    lanes.extend(
-                        b.positions
-                            .iter()
-                            .filter(|r| (start..start + rows).contains(r))
-                            .map(|r| r - start),
-                    );
-                }
-            }
-            let union = selected.union(&RowSet::from_indices(lanes).ok()?);
+            let union = demand()?;
             if union.len() != rows {
                 return None;
             }
             union
         };
+        (cover.len() > selected.len() && self.fits(g, plan, cover.len())).then_some(cover)
+    }
+
+    // Fine addresses are still optional. Count each demanded unit once,
+    // including later batches outside this wave. Only actual misses add
+    // to the running cost when we split, never a retry or a cache hit.
+    fn visits(
+        &self,
+        g: &Gather,
+        plan: &ColumnPlan,
+        ends: &[u64],
+        hits: &[Hit],
+        column: usize,
+    ) -> Option<(Key, u64, u64)> {
+        let future = g.future.load();
+        if (future.is_empty() && !Self::shared(g, hits)) || !self.fits(g, plan, plan.rows()) {
+            return None;
+        }
+        let start = Self::start(&self.users, hits)?;
+        let key = (g.columns[column], start, start + plan.rows());
+        let past = match g.recent.lock().get(&key) {
+            Some(((Held::Visits(rows), _), _)) => *rows,
+            _ => 0,
+        };
+        let mut seen = FxHashSet::default();
+        let mut visits = 0u64;
+        let mut visit = |lane| {
+            let (i, offset) = locate(ends, lane);
+            if seen.insert(i) {
+                visits = visits.saturating_add(ends[i] - (lane - offset));
+            }
+        };
+        for h in hits {
+            visit(h.lane);
+        }
+        let mut later = Self::shared(g, hits);
+        for b in future.iter().filter_map(Weak::upgrade) {
+            if !b.cancelled.load(Acquire) {
+                for &r in b.positions.iter() {
+                    if (start..key.2).contains(&r) {
+                        later = true;
+                        visit(r - start);
+                    }
+                }
+            }
+        }
+        later.then_some((key, past, visits))
+    }
+
+    fn fits(&self, g: &Gather, plan: &ColumnPlan, rows: u64) -> bool {
         let estimate = if let Some(width) = plan.dtype().element_size() {
-            cover.len().saturating_mul(width as u64)
+            rows.saturating_mul(width as u64)
         } else {
             // Before observing expansion, allow for the payload and its views.
             let bytes = self
@@ -635,11 +708,17 @@ impl Work {
                 .iter()
                 .map(|(a, _)| u64::from(a.span.len))
                 .sum::<u64>();
-            let views = cover.len().saturating_mul(size_of::<BinaryView>() as u64);
+            let bytes = match plan.shape() {
+                Shape::Leaf(leaf) => bytes.max(leaf.inputs().iter().map(|n| match n {
+                    Need::Bytes(s) => u64::from(s.len),
+                    Need::Value(_) => 0,
+                }).sum()),
+                _ => bytes,
+            };
+            let views = rows.saturating_mul(size_of::<BinaryView>() as u64);
             g.expansion.load(Relaxed).max(bytes.saturating_add(views))
         };
-        (cover.len() > selected.len() && estimate <= g.io.memory.available() as u64)
-            .then_some(cover)
+        estimate <= g.io.memory.available() as u64
     }
 
     fn scatter(&mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {

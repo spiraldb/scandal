@@ -253,7 +253,9 @@ async fn context(
             _ => {
                 ctx.register_table(
                     name.as_str(),
-                    Arc::new(if let Some(store) = &store {
+                    Arc::new(if paths.len() == 1 && paths[0].extension().is_some_and(|e| e == "lance") {
+                        NextTable::lance(&ctx.state(), &paths[0].display().to_string(), None).await?
+                    } else if let Some(store) = &store {
                         NextTable::open_in_with_store(
                             &ctx.state(),
                             paths.iter().map(|p| p.display().to_string()),

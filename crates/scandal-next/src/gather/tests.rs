@@ -1734,3 +1734,66 @@ fn failed_speculation_cannot_subscribe_to_private_flags() {
     assert!(g.next_read(1).is_none());
     assert!(matches!(g.pop().unwrap(), Poll::Ready(Some(_))));
 }
+
+#[test]
+fn generated_epochs() {
+    let count = std::env::var("SCANDAL_CASE_COUNT").map_or(32, |s| s.parse().unwrap());
+    let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());
+    let session = scandal::session::new_scan_session();
+    for seed in first..first + count {
+        // One coarse leaf or its independently addressable blocks. Each
+        // pass takes one lane per block, in shuffled order.
+        let blocks = 2 + seed % 17;
+        let width = 3 + seed / 17 % 13;
+        let leaf = |from: u64, len: u64| {
+            let values = PrimitiveArray::from_iter((from..from + len).map(|i| i as i64));
+            let array = values.into_array();
+            ColumnPlan::array(len, array.dtype().clone(), Cell::ready(array), |a| {
+                Ok(a.as_ref().clone())
+            })
+        };
+        let children = (0..blocks)
+            .map(|i| Arc::new(leaf(i * width, width)))
+            .collect();
+        let coarse = leaf(0, blocks * width);
+        let fine = ColumnPlan::concat(coarse.dtype().clone(), children).unwrap();
+        let page = Arc::new(coarse.with_refine(Cell::ready(Arc::new(fine))).unwrap());
+        for size in [blocks, 1] {
+            let mut config = Config::new(session.clone());
+            config.reads = 1;
+            let g = one_column(page.clone(), config);
+            let batches = blocks * width / size;
+            let batch = |id: u64| {
+                (id * size..(id + 1) * size)
+                    .map(|i| {
+                        let b = (i + seed) % blocks;
+                        b * width + (b + i / blocks + seed) % width
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // Slide two announcements. With one lane at a time no single
+            // window covers a long leaf. Splits must still amortize.
+            g.announce(0, batch(0).into()).unwrap();
+            for id in 0..batches {
+                if id + 1 < batches {
+                    g.announce(id + 1, batch(id + 1).into()).unwrap();
+                } else {
+                    g.end();
+                }
+                while g.turn().unwrap() {}
+                let Poll::Ready(Some(out)) = g.pop().unwrap() else {
+                    panic!("stalled epoch {seed}");
+                };
+                assert_eq!(out.id, id);
+                let want = batch(id).into_iter().map(|v| v as i64).collect::<Vec<_>>();
+                assert_eq!(values(&out, &g), want);
+            }
+            let decoded = g.stats().pages_decoded;
+            if size == blocks {
+                assert_eq!(decoded, 1, "epoch {seed}");
+            } else {
+                assert!(decoded <= blocks + 1, "epoch {seed} decoded {decoded}");
+            }
+        }
+    }
+}

@@ -41,6 +41,7 @@ prost = "0.14"
 scandal = { path = "../../scandal", default-features = false }
 scandal-next = { path = "../../scandal-next", features = ["gather"] }
 scandal-next-iceberg = { path = "../../scandal-next-iceberg" }
+scandal-next-lance-table = { path = "../../scandal-next-lance-table" }
 scandal-next-core = { path = "../../scandal-next-core" }
 static_assertions = "1.1"
 tracing = { version = "0.1.41", default-features = false }

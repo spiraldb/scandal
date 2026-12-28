@@ -5,7 +5,7 @@ use std::thread;
 
 use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
+use scandal_duckdb_adapter::extension::native_io::{BEFORE_SCAN, NATIVE_IO_STATS as IO};
 
 use super::*;
 use ExtractedValue::{BigInt, Double, HugeInt, Integer, Null, Varchar};
@@ -836,5 +836,41 @@ fn separate_slots_for_struct_extracts() -> VortexResult<()> {
         let next = query.replace('@', &format!("next_parquet('{path}')"));
         check_rows(&rows(&conn, &native)?, &rows(&conn, &next)?, query);
     }
+    Ok(())
+}
+
+#[path = "../../../scandal-next-lance-table/tests/data/mod.rs"]
+mod lance_fixture;
+
+#[test]
+fn lance_snapshot() -> VortexResult<()> {
+    let dir = tempdir()?;
+    lance_fixture::stage(dir.path())?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let source = format!("next_lance('{}')", dir.path().display());
+    let sql = format!("SELECT derived FROM {source} ORDER BY key_id");
+    // EXECUTE binds again. Publish after the actual bind, just before the scan.
+    conn.query("SET threads=1")?;
+    BEFORE_SCAN.set(Some(|data| {
+        let root = Path::new(data).parent().unwrap().parent().unwrap();
+        lance_fixture::publish(root).unwrap();
+    }));
+    let pinned = rows(&conn, &sql)?;
+    check_rows(&rows(&conn, "select i*3 from range(1,5) t(i)")?, &pinned, "pinned");
+    let old = format!("SELECT count(*) FROM next_lance('{}', version=4)", dir.path().display());
+    check_rows(&[vec![BigInt(4)]], &rows(&conn, &old)?, &old);
+    check_rows(&[vec![BigInt(3)], vec![BigInt(9)]], &rows(&conn, &sql)?, &sql);
+    conn.query("SET debug_verify_serializer=true")?;
+    let filtered = format!(
+        "SELECT avg(derived) FROM {source} WHERE derived > 3
+         UNION ALL SELECT avg(derived) FROM {source} ORDER BY 1"
+    );
+    check_rows(&[vec![Double(6.)], vec![Double(9.)]], &rows(&conn, &filtered)?, &filtered);
+    let empty = format!("SELECT 1 FROM {source}");
+    check_rows(&[vec![Integer(1)], vec![Integer(1)]], &rows(&conn, &empty)?, &empty);
+    let count = format!("SELECT count(*) FROM {source}");
+    check_rows(&[vec![BigInt(2)]], &rows(&conn, &count)?, &count);
     Ok(())
 }

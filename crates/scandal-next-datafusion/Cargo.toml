@@ -25,6 +25,7 @@ scandal-datafusion = { workspace = true }
 scandal-next = { path = "../scandal-next", features = ["gather"] }
 scandal-next-parquet = { path = "../scandal-next-parquet" }
 scandal-next-iceberg = { path = "../scandal-next-iceberg" }
+scandal-next-lance-table = { path = "../scandal-next-lance-table" }
 scandal-next-duckdb = { path = "../scandal-next-duckdb" }
 scandal-next-vortex = { path = "../scandal-next-vortex" }
 # Only its conversion of batches.

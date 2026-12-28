@@ -24,13 +24,16 @@ impl DatabaseExt for DatabaseRef {
             unsafe { cpp::duckdb_vx_register_table_functions(self.as_ptr()) },
             "Failed to register table functions"
         );
-        self.register_table_scan(
-            "next_iceberg",
-            crate::TableScan::next("iceberg", 0, |_, _, _| {
-                Err(vortex_err!("Iceberg file plans come from the snapshot"))
+        let snapshot = |kind| {
+            crate::TableScan::next(kind, 0, |_, _, _| {
+                Err(vortex_err!("file plans come from the snapshot"))
             })
-            .with_session(crate::SESSION.clone()),
-        )?;
+            .with_session(crate::SESSION.clone())
+        };
+        self.register_table_scan("next_iceberg", snapshot("iceberg"))?;
+        // Immutable manifest names and the version argument suffice for replay.
+        // DuckDB compares the serialized predicates when sharing subplans.
+        self.register_table_scan("next_lance", snapshot("lance").with_file_replay())?;
         for (name, format) in TABLE_SCAN_FUNCTIONS {
             self.register_table_scan(name, format.registration())?;
             self.register_table_scan(&format!("next_{}", format.extension()), format.next())?;
