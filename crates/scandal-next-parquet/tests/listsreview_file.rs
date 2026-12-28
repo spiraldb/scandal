@@ -28,7 +28,7 @@ use parquet::file::properties::WriterProperties;
 use scandal::plan::{Emit, FieldPath, UnnestNullHandling, UnnestSpec};
 use scandal_next::plan::Plan;
 use scandal_next::scan::{Query, Wanted};
-use scandal_next_parquet::open_apart;
+use scandal_next_parquet::open;
 use std::sync::Arc;
 use vortex_array::dtype::{Field as VField, Nullability::NonNullable};
 use vortex_expr::{Lambda, col, eq, get_item, gt, lit, pack, var};
@@ -54,7 +54,7 @@ fn write(
     writer.write(&batch).unwrap();
     let bytes = Bytes::from(writer.into_inner().unwrap());
     let p = common::resolve(
-        &open_apart(0, bytes.len() as u64, s),
+        &open(0, bytes.len() as u64, s),
         &bytes,
         &mut common::Rng(5),
         s,

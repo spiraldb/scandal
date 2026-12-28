@@ -56,12 +56,6 @@ pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
     open_with(object, len, session, File::plan)
 }
 
-/// Lists of scalars and structs of scalars as offsets and independent element
-/// columns. For whole lists use [`open`].
-pub fn open_apart(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
-    open_file(object, len, session, None, true, File::plan)
-}
-
 /// Open a narrower schema using physical Parquet leaf ordinals, in file order.
 /// Include filter inputs as well as outputs. Query paths are relative to the
 /// resulting schema. This can project struct children inside repeated fields,
@@ -72,7 +66,7 @@ pub fn open_projected(
     session: &VortexSession,
     leaves: Vec<usize>,
 ) -> Cell<Arc<Plan>> {
-    open_file(object, len, session, Some(leaves), false, File::plan)
+    open_file(object, len, session, Some(leaves), File::plan)
 }
 
 /// Bind the physical file to a table while the footer and field IDs are available.
@@ -82,7 +76,7 @@ pub fn open_with(
     session: &VortexSession,
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
-    open_file(object, len, session, None, false, bind)
+    open_file(object, len, session, None, bind)
 }
 
 fn open_file(
@@ -90,7 +84,6 @@ fn open_file(
     len: u64,
     session: &VortexSession,
     leaves: Option<Vec<usize>>,
-    apart: bool,
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
     scandal_parquet::pages::vortex_page::register_parquet_page_kernels(session);
@@ -155,7 +148,7 @@ fn open_file(
             parsed: Arc::clone(&parsed),
             session: session.clone(),
         };
-        let mut plan = bind(File::new(Arc::new(footer), leaves.as_deref(), apart)?)?;
+        let mut plan = bind(File::new(Arc::new(footer), leaves.as_deref())?)?;
         if let Some(bytes) = &parsed.payload {
             plan = plan.holding_bytes(object, Span::trailer(object, len).offset, bytes.clone());
         }

@@ -242,7 +242,7 @@ fn split_points_against_arrow() {
         writer.write(&batch).unwrap();
         let bytes = Bytes::from(writer.into_inner().unwrap());
         oracle::projections(
-            scandal_next_parquet::open_apart,
+            scandal_next_parquet::open,
             &bytes,
             &batch,
             &session,
