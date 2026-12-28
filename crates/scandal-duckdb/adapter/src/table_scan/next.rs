@@ -68,6 +68,10 @@ pub(super) fn now() -> u64 {
 }
 
 impl Bound {
+    pub(super) fn revision(&self) -> Option<Vec<u8>> {
+        Some(self.files.snapshot(0).ok()?.revision(self.query?.connection))
+    }
+
     pub fn bind(
         open: &Arc<NextOpen>,
         cache: Option<&OnceLock<Arc<Store>>>,

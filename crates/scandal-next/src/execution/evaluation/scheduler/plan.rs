@@ -421,6 +421,14 @@ impl Program {
     }
 
     pub(super) fn judge(&self, tables: &mut Tables) -> VortexResult<Arc<Answers>> {
+        self.judge_in(tables, None)
+    }
+
+    pub(super) fn judge_in(
+        &self,
+        tables: &mut Tables,
+        live: Option<Range<u64>>,
+    ) -> VortexResult<Arc<Answers>> {
         let mut ctx = self.ctx.clone();
         let (version, answers, searches) = Arc::make_mut(&mut tables.answers);
         *version = 0;
@@ -446,8 +454,8 @@ impl Program {
                 }
                 searches[i] = next;
             }
-            for (range, tables) in &tables.bounds[*through..] {
-                let zones: Vec<_> = tables
+            for (j, (range, group)) in tables.bounds.iter().enumerate().skip(*through) {
+                let zones: Vec<_> = group
                     .iter()
                     .filter(|(i, _)| c.input.columns.contains(i))
                     .map(|(i, table)| (&self.query.columns[*i].path, &**table))
@@ -462,7 +470,17 @@ impl Program {
                 };
                 let proof = match ordered {
                     Some(proof) => proof,
-                    None => c.prove(0..range.end - range.start, &zones, &mut ctx)?,
+                    None => {
+                        // Only the incoming map has this focus. A generation
+                        // refresh also revisits older maps on their own spans.
+                        let mut span = 0..range.end - range.start;
+                        if let Some(live) = &live
+                            && j + 1 == tables.bounds.len()
+                        {
+                            span = live.start - range.start..live.end - range.start;
+                        }
+                        c.prove_in(0, span, &zones, &mut ctx)?
+                    }
                 };
                 *accept = accept.union(&proof.accept.shifted_forward(range.start)?);
                 *reject = reject.union(&proof.reject.shifted_forward(range.start)?);

@@ -174,6 +174,19 @@ pub(crate) fn table_scan_bind(
     let mut bind = BindState::from_dtype(dtype, rows, session.clone(), is_remote, result)?;
     bind.pinned_reader = matches!(source, BoundSource::Next(_));
     bind.multi_file = paths.len() > 1;
+    if registration.replayable {
+        // A lazy directory has no validator for its unopened siblings.
+        // Copies share their binding, independent opens must stay separate.
+        static UNVERSIONED: AtomicU64 = AtomicU64::new(0);
+        let revision = match &source {
+            BoundSource::Next(file) if !bind.multi_file => file.revision(),
+            BoundSource::Files(files) => files.revision(),
+            _ => None,
+        };
+        bind.revision = revision.filter(|r| !r.is_empty()).unwrap_or_else(|| {
+            UNVERSIONED.fetch_add(1, Ordering::Relaxed).to_le_bytes().to_vec()
+        });
+    }
     Ok(TableBindState {
         bind,
         source: Arc::new(source),

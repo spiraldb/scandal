@@ -23,6 +23,9 @@ use super::reduction::Reduction;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub(super) struct SerializedBindState {
+    // Part of DuckDB's common-subplan key only. Replay binds fresh files.
+    #[prost(bytes, tag = "22")]
+    revision: Vec<u8>,
     // Tag 1 retired. The serialized predicates identify scan-owned filters.
     #[prost(message, repeated, tag = "2")]
     pub(super) filters: Vec<expr_pb::Expr>,
@@ -55,6 +58,7 @@ pub(super) struct SerializedBindState {
 
 pub fn serialize(bind_data: &BindState) -> VortexResult<Vec<u8>> {
     let mut state = SerializedBindState {
+        revision: bind_data.revision.clone(),
         extension_mode: bind_data.extension_mode,
         reduction: bind_data.reduction.as_ref().map(|r| r.description.clone()),
         ..Default::default()
