@@ -12,7 +12,7 @@ use vortex_layout::sequence::{
 };
 use vortex_layout::session::LayoutSessionExt;
 use vortex_layout::{
-    DynLayout, Layout, LayoutBuildContext, LayoutChildType, LayoutDeserialization, LayoutId,
+    DynLayout, EmptyLayoutData, Layout, LayoutBuildContext, LayoutChildType, LayoutDeserialization, LayoutId,
     LayoutParts, LayoutPlugin, LayoutReaderContext, LayoutReaderRef, LayoutSerialization,
     LayoutStrategy, LayoutWriterContext, VTable, layout_children,
 };
@@ -21,17 +21,8 @@ use vortex_session::registry::CachedId;
 #[derive(Clone, Debug)]
 struct Views;
 
-#[derive(Clone, Debug)]
-struct EmptyData;
-
-impl std::fmt::Display for EmptyData {
-    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        Ok(())
-    }
-}
-
 impl VTable for Views {
-    type LayoutData = EmptyData;
+    type LayoutData = EmptyLayoutData;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.listview");
@@ -108,7 +99,7 @@ impl LayoutPlugin for Views {
         parts: LayoutDeserialization<'_>,
         _: &LayoutBuildContext<'_>,
     ) -> VortexResult<LayoutRef> {
-        Ok(parts.into_layout(self, EmptyData))
+        Ok(parts.into_layout(self, EmptyLayoutData))
     }
 }
 
@@ -138,7 +129,7 @@ impl LayoutStrategy for Children {
             .map(|i| Ok(table.slot(StructLayout::field_slot(i))?.unwrap()))
             .collect::<VortexResult<Vec<_>>>()?;
         Ok(LayoutParts::new(
-            Views, dtype, table.row_count(), vec![], layout_children(children), EmptyData,
+            Views, dtype, table.row_count(), vec![], layout_children(children), EmptyLayoutData,
         ).into_layout())
     }
 }
@@ -148,10 +139,11 @@ fn overlapping_views_match_an_ordinary_list_file() -> VortexResult<()> {
     let session = session();
     session.layouts().register(&Views as &dyn LayoutPlugin);
     let start = |i: u32| (i * 37) % 103 * 8;
-    let size = |i: u32| i % 17;
+    let size = |i: u32| (i + 3) % 17;
     let valid = |i: u32| i % 7 != 3;
+    let elements = Int32Array::from_iter((0..1000).map(|i| (i != 999).then_some(i)));
     let parts = RecordBatch::try_from_iter([
-        ("values", Arc::new(Int32Array::from_iter((0..1000).map(|i| (i != 999).then_some(i)))) as ArrayRef),
+        ("values", Arc::new(elements) as ArrayRef),
         ("starts", Arc::new(UInt32Array::from_iter_values((0..1000).map(start))) as ArrayRef),
         ("sizes", Arc::new(UInt32Array::from_iter_values((0..1000).map(size))) as ArrayRef),
         ("valid", Arc::new(BooleanArray::from_iter((0..1000).map(valid))) as ArrayRef),

@@ -12,7 +12,7 @@ use vortex_array::dtype::DType;
 use vortex_array::serde::SerializedArray;
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_buffer::ByteBuffer;
-use vortex_error::{VortexResult, vortex_bail};
+use vortex_error::VortexResult;
 use vortex_layout::LayoutRef;
 use vortex_layout::layouts::chunked::Chunked;
 use vortex_layout::layouts::flat::Flat;
@@ -40,18 +40,21 @@ fn parse(
     Ok((array, parts))
 }
 
-fn flats(layout: &LayoutRef, out: &mut Vec<LayoutRef>) -> VortexResult<()> {
+// Only flat statistics and their concatenation can become a zone
+// table here. Other layouts still have a perfectly usable data child.
+fn flats(layout: &LayoutRef, out: &mut Vec<LayoutRef>) -> VortexResult<bool> {
     if layout.is::<Flat>() {
         out.push(Arc::clone(layout));
     } else if layout.is::<Chunked>() {
-        (0..layout.nslots()).try_for_each(|chunk| flats(&child(layout, chunk)?, out))?;
+        for i in 0..layout.nslots() {
+            if !flats(&child(layout, i)?, out)? {
+                return Ok(false);
+            }
+        }
     } else {
-        vortex_bail!(
-            "a {} layout for statistics is not supported",
-            layout.encoding_id()
-        );
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Statistics from all rows of a layout.
@@ -59,9 +62,11 @@ pub(crate) fn array<T: Send + Sync + 'static>(
     file: &Arc<File>,
     layout: &LayoutRef,
     make: impl Fn(ArrayRef, &mut ExecutionCtx) -> VortexResult<T> + Send + Sync + 'static,
-) -> VortexResult<Cell<T>> {
+) -> VortexResult<Option<Cell<T>>> {
     let mut blocks = vec![];
-    flats(layout, &mut blocks)?;
+    if !flats(layout, &mut blocks)? {
+        return Ok(None);
+    }
     let needs = blocks
         .iter()
         .map(|block| {
@@ -73,7 +78,7 @@ pub(crate) fn array<T: Send + Sync + 'static>(
         })
         .collect::<VortexResult<Vec<_>>>()?;
     let (file, dtype) = (Arc::clone(file), layout.dtype().clone());
-    Ok(Cell::read(needs, move |inputs| {
+    Ok(Some(Cell::read(needs, move |inputs| {
         let mut arrays = blocks
             .iter()
             .zip(inputs)
@@ -89,7 +94,7 @@ pub(crate) fn array<T: Send + Sync + 'static>(
         let mut ctx = file.ctx();
         let weight = usize::try_from(array.nbytes()).vortex_expect("buffer fits the address space");
         Ok(Step::Ready(make(array, &mut ctx)?, weight))
-    }))
+    })))
 }
 
 /// Decodes the flat chunks of `layout`, or `layout` itself if it is flat.

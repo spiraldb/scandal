@@ -1,4 +1,5 @@
 use super::*;
+use vortex_array::dtype::FieldPath;
 use vortex_layout::layouts::indexed::IndexedLayout;
 use vortex_layout::segments::SegmentSinkRef;
 use vortex_layout::sequence::{SendableSequentialStream, SequencePointer};
@@ -38,7 +39,22 @@ fn indexed_table_and_list_children() -> VortexResult<()> {
     ]).unwrap();
     let flat = || Arc::new(Indexed(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())));
     let table = TableStrategy::new(flat(), flat()).with_list_layout();
+    // Statistics are themselves a table. Reading the data must not require
+    // the zone table to have the flat layout used by the default writer.
+    let stats = TableStrategy::new(flat(), flat());
+    let zones = ZonedStrategy::new(
+        FlatLayoutStrategy::default(),
+        stats,
+        ZonedLayoutOptions {
+            block_size: 100.try_into().unwrap(),
+            ..Default::default()
+        },
+    );
+    let table = table.with_field_writer(FieldPath::from_name("k"), Arc::new(Indexed(zones)));
     let file = write_table(batch.clone(), Indexed(table), &session)?;
+    let mut seen = BTreeMap::new();
+    layouts(&file, &session, &mut seen);
+    assert!(seen.contains_key("vortex.zoned"), "{seen:?}");
     check(&file, &file, &session)?;
     let table = TableStrategy::new(flat(), flat()).with_list_layout();
     let data = to_array(batch, &session)?;

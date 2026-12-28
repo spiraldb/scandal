@@ -72,7 +72,8 @@ impl Column {
                 Self::new(&self.file, &node).plan(&node).map(Arc::new)
             };
             if layout.is::<Dict>() {
-                return Plan::dict(part(1)?, part(0)?);
+                return Plan::dict(part(1)?, part(0)?)
+                    .map_err(|e| e.with_context("vortex.dict"));
             }
             let list = Plan::list(
                 self.dtype.as_nonnullable(),
@@ -174,7 +175,7 @@ impl Column {
 
     fn leaf(&self, codec: &Arc<Blocks>, part: usize, layout: &LayoutRef) -> VortexResult<Plan> {
         if self.dtype.is_struct() {
-            vortex_bail!("a struct in a flat layout is not supported");
+            vortex_bail!("a struct in a vortex.flat layout is not supported");
         }
         let span = self.file.segment(layout.as_::<Flat>().segment_id())?;
         Ok(Plan::leaf(
