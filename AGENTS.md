@@ -26,6 +26,7 @@
 8. **What the engine owns and what a host owns**
    - Hosts supply CPU, perform the I/O they are asked for, lower expressions, export batches and push down everything they can. Scandal makes every decision, the same way for all hosts. An adapter holds no price, threshold or strategy. Where a host's planner doesn't push something down, add an optimizer rule that recognizes the shape and hands it over whole.
    - Scandal spawns no threads, tasks or runtimes, helper crates included. Hosts pull reads when they can start one, so joining and dropping reads happens as late as possible. Scandal still decides how many reads are outstanding, which, and how large.
+   - Tell a host's planner at least as much as its own reader would. A plan may differ from the one that reader gets only because our estimate is closer to the true row or distinct count. Any other difference in join order is a defect of ours, to be explained and repaired.
    - Float comparison, pruning, min/max and sums follow the host's float order. Tests draw the order per case.
    - No global lock. Workers keep steady roles, guided by queue lengths and drain speeds.
    - **No tuned numbers.** Thread counts, sizes and factors are found while running. A constant may only be a definition, a limit stated by the host, or a first guess that measurement soon replaces. The result must hold with that guess ten times too small or too large. Never fit code to one machine, benchmark or query.
