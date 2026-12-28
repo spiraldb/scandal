@@ -3,7 +3,7 @@
 use super::*;
 use crate::decode::prepare::compact;
 use crate::decode::{Arrived, Shared, scope::Args};
-use crate::plan::ColumnPlan;
+use crate::plan::{ColumnPlan, Cuts};
 use scandal::kernel::RowSet;
 use std::cell::Cell;
 use std::sync::atomic::AtomicUsize;
@@ -267,12 +267,16 @@ impl Work {
             && g.cached.load(Relaxed) != 0
             && let Some(start) = self.start()
         {
-            let key = (*col, start, start + plan.rows());
-            let paid = g.pages_by_row.lock().get(&key).and_then(Weak::upgrade);
-            if let Some(entry) = paid
-                && let Held::Column(_, array) = &entry.0
-            {
-                return self.distribute(g, *col, array).map(|()| None);
+            let key = (g.columns[*col], start, start + plan.rows());
+            let cached = {
+                let recent = g.recent.lock();
+                match recent.get(&key) {
+                    Some(((Held::Column(a), _), _)) => Some(a.clone()),
+                    _ => None,
+                }
+            };
+            if let Some(array) = cached {
+                return self.distribute(g, *col, &array).map(|()| None);
             }
         }
         // A fixed record can be a legal leaf. Resolve a sparse run by
@@ -459,15 +463,26 @@ impl Work {
             return Ok(None);
         }
 
-        let mut selected = selected.map_or_else(selection, Ok)?;
-        if validity.is_none()
-            && matches!(plan.shape(), Shape::Leaf(_))
-            && self.share_whole(g, &plan, &selected)
-        {
-            selected = RowSet::from_range(0..plan.rows());
-        }
+        let selected = selected.map_or_else(selection, Ok)?;
         let wanted = vec![FieldMask::All].into();
         let mut ctx = g.ctx.clone();
+        let pack = |a: ArrayRef, ctx: &mut ExecutionCtx| {
+            g.decoded.fetch_add(a.nbytes(), Relaxed);
+            g.expansion.fetch_max(a.nbytes(), Relaxed);
+            compact(a, ctx)
+        };
+        if validity.is_none() && self.share_whole(g, &plan, &selected) {
+            let all = RowSet::from_range(0..plan.rows());
+            // A failure on a speculative lane says nothing about the
+            // subscribers. Retry just their lanes, including compaction.
+            match at.chunk(&plan, 0, &all, &wanted, &mut ctx)
+                .and_then(|a| a.map(|v| pack(v, &mut ctx)).transpose())
+            {
+                Ok(array) => return Ok(array.map(|a| (a, all))),
+                Err(e) if short.get() => return Err(e),
+                Err(_) => (),
+            }
+        }
         let mut array = at.chunk(&plan, 0, &selected, &wanted, &mut ctx)?;
         if let Some((valid, base)) = validity {
             let lanes = selected.shifted_forward(base)?;
@@ -476,43 +491,59 @@ impl Work {
                 .map(|(a, flags)| ColumnPlan::mask(a, flags, &mut ctx))
                 .transpose()?;
         }
-        Ok(array.map(|a| (a, selected)))
+        array.map(|a| pack(a, &mut ctx).map(|a| (a, selected))).transpose()
     }
 
-    // Compare one whole traversal with the spans of separate takes.
-    // A span estimates decoder work, even for codecs that skip holes.
-    // Only widen within an already selected leaf, never into another read.
+    fn shared(&self, g: &Gather) -> bool {
+        !g.ended.load(Acquire) && self.hits.first().map(|h| h.batch) != self.hits.last().map(|h| h.batch)
+    }
+
+    // A whole take must visit no more decode blocks than the union
+    // of the announced takes. Repeated positions cannot fill a hole.
     fn share_whole(&self, g: &Gather, plan: &ColumnPlan, selected: &RowSet) -> bool {
+        let Shape::Leaf(leaf) = plan.shape() else { return false };
         let future = g.future.load();
-        if future.is_empty() {
-            return false;
-        }
-        let Some(start) = self.start() else {
-            return false;
-        };
-        let Some(bounds) = selected.bounds() else {
-            return false;
-        };
         let rows = plan.rows();
-        if let Some(width) = plan.dtype().element_size()
-            && rows.saturating_mul(width as u64) > g.io.memory.available() as u64
-        {
+        if selected.len() == rows || future.is_empty() && !self.shared(g) {
             return false;
         }
-        let mut extra = rows - (bounds.end - bounds.start);
-        let range = start..start + rows;
-        for batch in future.iter().filter_map(Weak::upgrade) {
-            let (mut lo, mut hi) = (range.end, start);
-            for &r in batch.positions.iter().filter(|r| range.contains(r)) {
-                lo = lo.min(r);
-                hi = hi.max(r + 1);
-                if hi - lo >= extra {
+        let Some(start) = self.start() else { return false };
+        let estimate = plan.dtype().element_size().map_or_else(
+            || g.expansion.load(Relaxed).max(self.args.iter().map(|(a, _)| u64::from(a.span.len)).sum()),
+            |width| rows.saturating_mul(width as u64),
+        );
+        if estimate > g.io.memory.available() as u64 {
+            return false;
+        }
+        let touches = |from, to| {
+            future.iter().filter_map(Weak::upgrade).any(|b| {
+                !b.cancelled.load(Acquire) && b.touches((0, start + from, start + to))
+            })
+        };
+        if !self.shared(g) && !touches(0, rows) {
+            return false;
+        }
+        let mut from = 0;
+        while from < rows {
+            let Some(end) = leaf.codec().block_end(leaf.part, from) else {
+                if leaf.cuts(None) == Cuts::Whole {
                     return true;
                 }
+                let mut lanes = Vec::new();
+                for batch in future.iter().filter_map(Weak::upgrade) {
+                    if !batch.cancelled.load(Acquire) {
+                        lanes.extend(batch.positions.iter().filter(|r| (start..start + rows).contains(r)).map(|r| r - start));
+                    }
+                }
+                return lanes.len() as u64 + selected.len() >= rows
+                    && RowSet::from_indices(lanes).is_ok_and(|s| selected.union(&s).len() == rows);
+            };
+            if end <= from || end > rows || !selected.overlaps_range(from..end) && !touches(from, end) {
+                return false;
             }
-            extra -= hi.saturating_sub(lo);
+            from = end;
         }
-        false
+        true
     }
 
     fn scatter(&mut self, g: &Gather, array: ArrayRef, selected: &RowSet) -> VortexResult<()> {
@@ -520,15 +551,7 @@ impl Work {
             unreachable!()
         };
         g.pages.fetch_add(1, Relaxed);
-        g.decoded.fetch_add(array.nbytes(), Relaxed);
-        // A sparse take can still reference the entire page.
-        g.expansion.fetch_max(array.nbytes(), Relaxed);
         g.make_room(g.headroom());
-        // Resolve dictionary references before keeping even one lane.
-        // Normal string compaction can still slice a contiguous value
-        // and keep its entire page alive through the last batch.
-        let mut ctx = g.ctx.clone();
-        let array = compact(array, &mut ctx)?;
         if let Some(start) = self.start() {
             let range = start..start + plan.rows();
             let future = g.future.load();
@@ -536,16 +559,17 @@ impl Work {
                 b.upgrade()
                     .is_some_and(|b| b.positions.iter().any(|r| range.contains(r)))
             };
-            if let Some(next) = future.iter().position(touches) {
+            if self.shared(g) || future.iter().any(touches) {
+                let key = Some((g.columns[*column], start, range.end));
                 g.covered.fetch_add(plan.rows(), Relaxed);
                 if selected.len() == plan.rows() && array.len() as u64 == plan.rows() {
-                    g.retain(Held::Column(*column, array.clone()), next, Some(range));
+                    g.retain(Held::Column(array.clone()), key);
                 } else if g.ended.load(Acquire) && self.args.len() == 1 {
                     let (addr, slot) = &self.args[0];
                     if addr.source == g.scope.bind(addr.span).source
                         && let Some(Ok(bytes)) = slot.get()
                     {
-                        g.keep(&bytes.0, next, Some(range));
+                        g.retain(Held::Input(bytes.0.clone()), key);
                     }
                 }
             }

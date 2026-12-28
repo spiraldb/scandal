@@ -190,6 +190,19 @@ struct Block {
 impl Codec for Chunks {
     type Inputs = (Span, Option<Cell<Index>>);
     type Opened = Block;
+
+    fn block_end(&self, part: u32, row: u64) -> Option<u64> {
+        let Some((index, ends)) = &self.runs else {
+            // Without the index, assume every row can be skipped.
+            return Some(row + 1);
+        };
+        let first = (part as usize).checked_sub(1).map_or(0, |i| ends[i]);
+        let base = index.start(first).0;
+        let chunks = &index.0[first..ends[part as usize]];
+        let i = chunks.partition_point(|&(end, _)| end <= base + row);
+        Some(chunks[i].0 - base)
+    }
+
     fn dtype(&self) -> DType {
         if let Some(ptype) = self.codes {
             DType::Primitive(ptype, self.pages.dtype.nullability())

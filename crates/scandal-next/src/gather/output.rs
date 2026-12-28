@@ -50,6 +50,10 @@ impl Delivery {
 }
 
 impl Batch {
+    pub(super) fn touches(&self, (_, start, end): Key) -> bool {
+        self.positions.iter().any(|r| (start..end).contains(r))
+    }
+
     pub fn new(id: u64, positions: Arc<[u64]>, g: &Gather) -> Self {
         let columns = g.columns.len();
         let size = size_of::<Self>() + columns * size_of::<Mutex<Column>>();
@@ -205,6 +209,10 @@ impl Batch {
             };
             *col.lock() = column;
             arrays.push(array);
+        }
+        if let Some(projection) = &g.projection {
+            names = projection.iter().map(|&i| names[i].clone()).collect();
+            arrays = projection.iter().map(|&i| arrays[i].clone()).collect();
         }
         let array = StructArray::try_new(
             names.into(),

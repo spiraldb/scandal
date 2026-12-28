@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan::{Cell, Children, ColumnPlan, Directory, Object, Step};
+use crate::plan::{Bound, Cell, Children, Codec, ColumnPlan, Directory, Object, Opening, Run, Step};
 use crate::seam::Load;
 use crate::values::Store;
 use scandal_next_core::Estimate;
@@ -1012,9 +1012,8 @@ fn later_short_read_does_not_hide_a_wider_cached_range() {
         let mut credit = g.io.memory.empty();
         assert!(credit.extend(data.len()));
         let bytes = g.io.paid(g.scope.bind(span), data.into(), credit);
-        g.keep(&bytes.0, usize::MAX, None);
+        g.retain(Held::Input(bytes.0), None);
     }
-    g.index_recent(&[]);
     let bytes = g.scope.resident.as_ref().unwrap()(Span {
         object: 0,
         offset: 2,
@@ -1445,4 +1444,94 @@ fn a_decoded_column_yields_its_credit_and_can_be_remade() {
     };
     assert_eq!(values(&batch, &g), [1; 16]);
     assert_eq!(g.stats().pages_decoded, 2);
+}
+
+fn first_wave(g: &Arc<Gather>) {
+    while g.turn().unwrap() {}
+    while let Some(read) = g.next_read(0) {
+        land(read);
+    }
+    while g.turn().unwrap() {}
+}
+
+#[test]
+fn open_stream_retires_the_last_decoded_user() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    g.announce(1, Arc::from([1; 16])).unwrap();
+    first_wave(&g);
+    assert_eq!(g.recent.lock().len(), 1);
+    drop(g.pop().unwrap());
+    g.cancel(1);
+    assert_eq!(g.recent.lock().len(), 0);
+}
+
+#[test]
+fn head_spends_cached_bytes_before_borrowing() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    g.announce(1, Arc::from([1; 16])).unwrap();
+    first_wave(&g);
+    let job = Ready::Batch(Arc::downgrade(&g.order.lock()[0]));
+    let charge = g.storage(g.io.memory.available() + 1, &job).unwrap();
+    assert_eq!(g.io.memory.debt(), 0);
+    drop(charge);
+}
+
+#[test]
+fn endpoints_do_not_request_the_middle() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    g.announce(1, Arc::from([0; 16])).unwrap();
+    first_wave(&g);
+    assert_eq!(g.packed.load(Relaxed), 2 * 8);
+}
+
+#[test]
+fn repeated_projection_decodes_one_field() {
+    let (source, _) = fixture(1 << 20);
+    let g = Gather::open(source.plan.clone(), vec![0, 0],
+        Config::new(scandal::session::new_scan_session())).unwrap();
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    first_wave(&g);
+    assert_eq!(g.stats().pages_decoded, 1);
+}
+
+struct RejectMiddle(AtomicUsize);
+
+impl Codec for RejectMiddle {
+    type Inputs = Span;
+    type Opened = ();
+
+    fn dtype(&self) -> DType {
+        DType::Primitive(PType::I64, NonNullable)
+    }
+
+    fn open(&self, _: u32, _: Bound<'_, Span>) -> VortexResult<Opening<Self>> {
+        Ok(Step::Ready((), 0))
+    }
+
+    fn decode(&self, run: Run<'_, ()>, _: &mut ExecutionCtx) -> VortexResult<vortex_array::ArrayRef> {
+        self.0.fetch_add(1, Relaxed);
+        let piece = run.iter().next().unwrap();
+        vortex_ensure!(!piece.mask.value(1), "bad middle lane");
+        Ok(PrimitiveArray::from_iter([0i64, 2]).into_array())
+    }
+}
+
+#[test]
+fn a_speculative_lane_cannot_fail_the_head() {
+    let codec = Arc::new(RejectMiddle(AtomicUsize::default()));
+    let leaf = codec.leaf(0, Span { object: 0, offset: 0, len: 3 });
+    let g = one_column(
+        Arc::new(ColumnPlan::leaf(3, leaf)),
+        Config::new(scandal::session::new_scan_session()),
+    );
+    g.announce(0, Arc::from([0, 2])).unwrap();
+    g.announce(1, Arc::from([1; 16])).unwrap();
+    first_wave(&g);
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else { panic!() };
+    assert_eq!(values(&batch, &g), [0, 2]);
+    assert_eq!(codec.0.load(Relaxed), 2);
+    g.cancel(1);
 }
