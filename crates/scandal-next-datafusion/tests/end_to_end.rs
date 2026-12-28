@@ -841,3 +841,19 @@ async fn null_group_with_raw_state_names_matches_native_readers() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sources_directory_and_glob() {
+    let dir = TempDir::new().unwrap();
+    write(&dir, 3, 15);
+    let path = dir.path().display();
+    let ctx = SessionContext::new();
+    scandal_next_datafusion::register_table_functions(&ctx);
+    ctx.register_parquet("native", path.to_string(), Default::default()).await.unwrap();
+    let expected = text(&ctx, "select sum(a) as val, count(b) as n from native").await;
+    for pattern in [path.to_string(), format!("{path}/*.parquet")] {
+        assert_eq!(text(&ctx, &format!("select sum(a) as val, count(b) as n from next_parquet('{pattern}')")).await, expected);
+    }
+    let error = ctx.sql(&format!("select * from next_parquet('{path}/absent*.parquet')")).await.err().unwrap();
+    assert!(error.to_string().contains("absent*.parquet"), "{error}");
+}

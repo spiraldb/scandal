@@ -22,7 +22,8 @@ use vortex_arrow::ArrowSessionExt;
 use vortex_session::VortexSession;
 
 use crate::exec::NextExec;
-use crate::files::{Files, Location};
+use crate::files::{Files, Location, Version};
+use crate::sources::{Input, expand};
 use crate::to_df;
 
 /// A table over Parquet or Vortex files of one type.
@@ -59,15 +60,17 @@ impl NextTable {
         paths: impl IntoIterator<Item = impl Into<PathBuf>>,
         store: Arc<Store>,
     ) -> Result<Self> {
-        Self::open_all(
-            paths
-                .into_iter()
-                .map(|path| Location::Path(path.into()))
-                .collect(),
-            Memory::new(usize::MAX),
-            store,
-        )
-        .await
+        let mut inputs = Vec::new();
+        for path in paths {
+            let path = path.into();
+            if path.is_dir() || path.to_string_lossy().contains(['*', '?', '[']) {
+                let state = datafusion::prelude::SessionContext::new().state();
+                inputs.extend(expand(&state, [path.to_string_lossy()], None).await?);
+            } else {
+                inputs.push((Location::Path(path), None));
+            }
+        }
+        Self::open_all(inputs, Memory::new(usize::MAX), store, None).await
     }
 
     /// The same for anything that the session has an object store for.
@@ -90,22 +93,28 @@ impl NextTable {
         locations: impl IntoIterator<Item = impl AsRef<str>>,
         store: Arc<Store>,
     ) -> Result<Self> {
-        let pool = &state.runtime_env().memory_pool;
-        let limit = crate::host::memory_limit(pool.memory_limit());
-        Self::open_all(
-            locations
-                .into_iter()
-                .map(|location| Location::parse(state, location.as_ref()))
-                .collect::<Result<_>>()?,
-            Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit),
-            store,
-        )
-        .await
+        Self::bind(state, expand(state, locations, None).await?, Some(store), None).await
     }
 
-    async fn open_all(places: Vec<Location>, bank: Arc<Memory>, store: Arc<Store>) -> Result<Self> {
+    pub(crate) async fn bind(state: &dyn Session, inputs: Vec<Input>, store: Option<Arc<Store>>, table: Option<String>) -> Result<Self> {
+        let pool = &state.runtime_env().memory_pool;
+        let limit = crate::host::memory_limit(pool.memory_limit());
+        let store = store.unwrap_or_else(|| Store::with_workers(limit, state.config().target_partitions()));
+        Self::open_all(inputs, Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit), store, table).await
+    }
+
+    async fn open_all(inputs: Vec<Input>, bank: Arc<Memory>, store: Arc<Store>, table: Option<String>) -> Result<Self> {
         let session = default_scandal_session();
-        let files = Files::new(places, store).map_err(to_df)?;
+        let (places, metadata): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
+        if table.is_none() && places.iter().any(|p| matches!(p.format(), Ok(crate::Format::DuckDb))) {
+            return datafusion::common::plan_err!("use next_duckdb(path, table)");
+        }
+        let files = Files::new(places, store, table).map_err(to_df)?;
+        for (i, meta) in metadata.into_iter().enumerate() {
+            if let Some(meta) = meta && matches!(files.0.locations[i], Location::Object(..)) {
+                files.0.pin(i, Version::Store(meta)).map_err(to_df)?;
+            }
+        }
         let first = files.first(&session, bank).await.map_err(to_df)?;
         let directory = Arc::clone(&files);
         let recipes = session.clone();
