@@ -10,7 +10,7 @@ use scandal_parquet::pages::decompress::FastPageDecompressor as Fast;
 use scandal_parquet::pages::{PageValidity, SparseChunkReader};
 use scandal_parquet::shredded_pack::nested_pages;
 use vortex_array::IntoArray;
-use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::{BoolArray, ConstantArray};
 use vortex_array::dtype::{DType, Nullability::NonNullable};
 use vortex_error::{VortexExpect, VortexResult, vortex_ensure, vortex_err};
 
@@ -241,7 +241,7 @@ impl Window {
             "inconsistent Parquet levels"
         );
         weight += lists.offsets.len() * 8 + lists.valid.len() + flags.as_ref().map_or(0, Vec::len);
-        let valid = |bits| Plan::resident(BoolArray::from_iter(bits).into_array());
+        let valid = |bits: Vec<bool>| Plan::resident(validity(&bits));
         weight += parents.iter().map(Vec::len).sum::<usize>();
         let column = Column {
             parents: parents.into_iter().map(valid).collect(),
@@ -272,6 +272,14 @@ impl Column {
     }
 
     pub(super) fn valid(&self) -> vortex_array::ArrayRef {
-        BoolArray::from_iter(self.lists.valid.iter().copied()).into_array()
+        validity(&self.lists.valid)
+    }
+}
+
+fn validity(bits: &[bool]) -> vortex_array::ArrayRef {
+    if bits.iter().all(|&v| v) {
+        ConstantArray::new(true, bits.len()).into_array()
+    } else {
+        BoolArray::from_iter(bits.iter().copied()).into_array()
     }
 }
