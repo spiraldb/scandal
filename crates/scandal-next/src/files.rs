@@ -66,6 +66,9 @@ impl<L, V: Eq> Files<L, V> {
     /// A persistent position table needs the ordered directory, not just
     /// its first file. Empty validators only identify a single live binding.
     pub fn position_revision(&self, revision: impl Fn(&V) -> Vec<u8>) -> VortexResult<String> {
+        if self.objects.is_empty() {
+            vortex_bail!("empty position directory has no revision")
+        }
         let mut key = String::new();
         for (i, object) in self.objects.iter().enumerate() {
             let version = self.version(i).map(&revision).unwrap_or_default();

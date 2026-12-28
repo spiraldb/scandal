@@ -728,6 +728,7 @@ pub unsafe extern "C-unwind" fn duckdb_position_expression(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn duckdb_position_revision(
+    context: cpp::duckdb_client_context,
     table: *const c_void,
     map: cpp::duckdb_vx_string_map,
     error: *mut cpp::duckdb_vx_error,
@@ -741,7 +742,7 @@ pub unsafe extern "C-unwind" fn duckdb_position_revision(
         )
     };
     try_or_else(error, (), || {
-        map.push("revision", &table.position_revision()?);
+        map.push("revision", &table.position_revision(context)?);
         Ok(())
     });
 }

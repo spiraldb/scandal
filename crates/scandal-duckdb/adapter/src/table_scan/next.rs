@@ -547,6 +547,17 @@ impl Files {
         Ok(())
     }
 
+    fn validate_positions(&self, context: &ClientContextPtr) -> VortexResult<()> {
+        for (i, path) in self.list.locations.iter().enumerate() {
+            if self.snapshot(i)?.local() {
+                self.check(i, context)?;
+            } else {
+                self.list.pin(i, Snapshot::open(context, path)?.1)?;
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self, context: &ClientContextPtr) -> VortexResult<()> {
         (0..self.list.locations.len()).try_for_each(|i| self.check(i, context))
     }
@@ -984,10 +995,14 @@ mod tests {
 }
 
 impl super::TableBindState {
-    pub(crate) fn position_revision(&self) -> VortexResult<String> {
+    pub(crate) fn position_revision(
+        &self,
+        context: cpp::duckdb_client_context,
+    ) -> VortexResult<String> {
         let super::BoundSource::Next(bound) = self.source.as_ref() else {
             vortex_bail!("expected a Next table")
         };
+        bound.files.validate_positions(&ClientContextPtr(context))?;
         bound
             .files
             .list
@@ -1019,7 +1034,7 @@ impl super::TableBindState {
             allocator: DuckDbAllocator::for_read(files.session.allocator()),
         };
         if state.is_none() {
-            files.validate(&file.context)?;
+            files.validate_positions(&file.context)?;
             let (memory, bank) = memory(context);
             let latch = Arc::new(Latch::default());
             let wake = Arc::clone(&latch);

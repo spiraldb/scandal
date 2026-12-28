@@ -175,7 +175,8 @@ void duckdb_table_take(const void *table,
 extern bool duckdb_position_expression(void *bind, duckdb_vx_expr expr);
 
 extern
-void duckdb_position_revision(const void *table,
+void duckdb_position_revision(duckdb_client_context context,
+                              const void *table,
                               duckdb_vx_string_map map,
                               duckdb_vx_error *error);
 

@@ -19,6 +19,7 @@ fn positions() -> VortexResult<()> {
                 .is_err()
         );
         let table = format!("next_{format}('{path}', position='addr')");
+        conn.query(&format!("select * from next_take_{format}('{path}',(select 0::ubigint x),position='x',union_by_name=true)"))?;
         let input =
             "(select i::ubigint addr,s from (values(6,0),(1,1),(6,2),(null,3),(8,4)) t(i,s))";
         let other = dir.path().join(format!("other.{format}"));
@@ -102,7 +103,7 @@ fn positions() -> VortexResult<()> {
     let (a, b) = (a.display(), b.display());
     let mut token = String::new();
     for chunk in conn.query(&format!(
-        "select revision from next_revision_parquet(['{a}','{b}'])"
+        "select revision from next_revision_parquet(['{a}','{b}'],union_by_name=true)"
     ))? {
         let ExtractedValue::Varchar(value) = chunk
             .get_vector(0)
