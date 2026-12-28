@@ -86,13 +86,14 @@ fn plan_at(
     }
     // Vectors are unique and validated by the resolver. Position files
     // can overlap and one file can target many paths.
-    let records = Directory::records(snapshot.files.iter().zip(&inputs).map(|(data, positions)| {
-        let rows = data.row_count;
-        let live = positions
-            .is_empty()
-            .then(|| rows - data.dv.as_ref().map_or(0, |dv| dv.row_count));
-        (rows, live)
-    }))?;
+    let records =
+        Directory::records(snapshot.files.iter().zip(&inputs).map(|(data, positions)| {
+            let rows = data.row_count;
+            let live = positions
+                .is_empty()
+                .then(|| rows - data.dv.as_ref().map_or(0, |dv| dv.row_count));
+            (rows, live)
+        }))?;
     for (data, positions) in snapshot.files.iter().zip(inputs) {
         vortex_ensure!(
             data.file_format.eq_ignore_ascii_case("parquet"),

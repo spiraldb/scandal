@@ -429,7 +429,8 @@ fn random_snapshots() {
                 Some(table.positions(part, Some(file), &positions))
             };
             physical.push((base, part, n));
-            live = live.filter(|_| is_dv || removed.is_empty())
+            live = live
+                .filter(|_| is_dv || removed.is_empty())
                 .map(|sum| sum + n - removed.len() as u64);
             let excluded = match kind {
                 0 | 1 => base >= cutoff,

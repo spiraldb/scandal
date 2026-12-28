@@ -91,7 +91,10 @@ struct Summary {
 impl Summary {
     fn estimated_rows(&self) -> Option<u64> {
         let records = self.total_records.as_str()?.parse::<u64>().ok()?;
-        let positions = self.total_position_deletes.as_str().and_then(|s| s.parse().ok());
+        let positions = self
+            .total_position_deletes
+            .as_str()
+            .and_then(|s| s.parse().ok());
         Some(records.saturating_sub(positions.unwrap_or(0)))
     }
 }

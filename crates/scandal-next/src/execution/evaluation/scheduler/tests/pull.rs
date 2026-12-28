@@ -786,7 +786,9 @@ fn an_unavailable_handle_leaves_the_read_unissued() {
     assert!(scan.pull(0, Some(1)).is_none());
     assert_eq!(scan.stats().reads, 0);
     assert!(scan.more_reads() > 0);
-    scan.pull(1, Some(0)).unwrap().complete(2, Ok(vec![0].into()));
+    scan.pull(1, Some(0))
+        .unwrap()
+        .complete(2, Ok(vec![0].into()));
     assert_eq!(finish(&scan, &mut worker).unwrap(), [0]);
     assert_eq!(scan.stats().bytes_read, 1);
 }

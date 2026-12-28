@@ -24,7 +24,9 @@ impl NextTable {
     ) -> Statistics {
         let mut stats = Statistics::new_unknown(schema);
         let plan = &self.0.plan;
-        let input = self.0.known_rows
+        let input = self
+            .0
+            .known_rows
             .map(|n| Cardinality::Exact(n as u64))
             .or_else(|| plan.resident_cardinality(&self.0.session));
         let live = input.and_then(Cardinality::exact_rows);
@@ -73,8 +75,8 @@ impl NextTable {
             }
         }
         let bound = plan.row_bound();
-        let selected = filtered || dynamic || live != Some(bound)
-            || limit.is_some_and(|n| (n as u64) < bound);
+        let selected =
+            filtered || dynamic || live != Some(bound) || limit.is_some_and(|n| (n as u64) < bound);
         for (&index, out) in projection.iter().zip(&mut stats.column_statistics) {
             let column = column(index);
             *out = if selected {
@@ -96,7 +98,8 @@ impl NextTable {
         if let Some(table) = plan.resident_zones(FieldOrdinal(index), &self.0.session) {
             let mut stats = Self::summarize(&table, field, ctx);
             // Without record counts an all-null partition spans holes.
-            if !plan.is_dense() && plan.row_bound() == plan.rows()
+            if !plan.is_dense()
+                && plan.row_bound() == plan.rows()
                 && stats.null_count != Precision::Exact(0)
             {
                 stats.null_count = Precision::Absent;
@@ -169,7 +172,8 @@ impl NextTable {
                 other => other,
             }
         };
-        let precision: fn(ScalarValue) -> Precision<ScalarValue> = if table.exact_bounds().is_some() {
+        let precision: fn(ScalarValue) -> Precision<ScalarValue> = if table.exact_bounds().is_some()
+        {
             Precision::Exact
         } else {
             Precision::Inexact

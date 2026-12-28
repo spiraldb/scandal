@@ -669,7 +669,10 @@ pub enum Evidence {
     RowBound(u64),
     /// Cumulative physical records per file, without reserved addresses.
     /// Live rows are known only when deletes have a certified cardinality.
-    FileRows { ends: Arc<[u64]>, live: Option<u64> },
+    FileRows {
+        ends: Arc<[u64]>,
+        live: Option<u64>,
+    },
     /// An ordered run. Separate declarations are independent orders.
     /// Only the leading key orders rows independently.
     Sorted(SortKey),

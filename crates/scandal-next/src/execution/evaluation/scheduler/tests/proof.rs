@@ -526,7 +526,10 @@ fn a_passive_map_retires_when_the_first_test_rejects() {
     let root = scan.root.load_full().unwrap();
     let d = root.as_ref().as_ref().unwrap();
     let file = d.active[0].load_full().unwrap();
-    let mut wave = [scan.next_read(2, None).unwrap(), scan.next_read(2, None).unwrap()];
+    let mut wave = [
+        scan.next_read(2, None).unwrap(),
+        scan.next_read(2, None).unwrap(),
+    ];
     wave.sort_by_key(|read| read.span().offset);
     let [test, map] = wave;
     assert_eq!((test.span().offset, map.span().offset), (0, 100));

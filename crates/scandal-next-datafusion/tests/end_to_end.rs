@@ -1250,8 +1250,14 @@ async fn partition_statistics_need_no_sibling_footer() {
         .unwrap();
     assert_eq!(stats.num_rows, Precision::Inexact(10));
     let year = &stats.column_statistics[0];
-    assert_eq!(year.min_value, Precision::Inexact(ScalarValue::Int64(Some(1999))));
-    assert_eq!(year.max_value, Precision::Inexact(ScalarValue::Int64(Some(2000))));
+    assert_eq!(
+        year.min_value,
+        Precision::Inexact(ScalarValue::Int64(Some(1999)))
+    );
+    assert_eq!(
+        year.max_value,
+        Precision::Inexact(ScalarValue::Int64(Some(2000)))
+    );
     assert_eq!(table.files().io(), before);
     let batches = collect(plan, ctx.task_ctx()).await.unwrap();
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
