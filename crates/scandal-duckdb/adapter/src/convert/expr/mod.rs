@@ -10,7 +10,7 @@ pub use self::aggregate::try_from_projection_aggregate;
 pub use self::functions::can_push_expression;
 pub use self::functions::try_from_projection_expression;
 
-use self::functions::can_push_cast;
+use self::functions::integer_cast;
 use self::functions::try_from_bound_function;
 
 use scandal::compile::membership::in_list_of;
@@ -27,7 +27,6 @@ use vortex::expr::ScalarFnExprExt;
 use vortex::expr::and;
 use vortex::expr::and_collect;
 use vortex::expr::cast;
-use vortex::expr::col;
 use vortex::expr::is_not_null;
 use vortex::expr::is_null;
 use vortex::expr::lit;
@@ -62,33 +61,37 @@ use crate::duckdb::ExpressionClass::BoundRef;
 use crate::duckdb::ExpressionRef;
 use crate::projection::DuckdbField;
 
-/// Context threaded through expression conversion.
+/// Table filters bind before projection pushdown. Residuals and measures
+/// refer to the values produced by the scan.
 #[derive(Clone, Copy)]
-struct ConvertCtx<'a> {
-    /// Substituted for `BoundRef` references when converting scan-scoped table filters.
-    col_sub: Option<&'a Expression>,
-    /// Root scan dtype used to check whether a substituted `col_sub` matches a `BoundRef`'s
-    /// DuckDB return type (e.g. after `compressed_materialization` pushes a narrowing cast).
-    scope_dtype: Option<&'a DType>,
-    /// The scan's fields, when known.
-    fields: Option<&'a [DuckdbField]>,
-    /// When true, substitute `field.projection_expr` for `BoundColumnRef` hits.
-    use_projection_exprs: bool,
+pub(crate) enum ConvertCtx<'a> {
+    Stored(&'a Expression),
+    Output(&'a [DuckdbField]),
+    Measure(&'a [DuckdbField]),
+}
+
+impl<'a> ConvertCtx<'a> {
+    fn fields(self) -> Option<&'a [DuckdbField]> {
+        match self {
+            Self::Stored(_) => None,
+            Self::Output(fields) | Self::Measure(fields) => Some(fields),
+        }
+    }
+
+    fn output(self, name: &str) -> Option<Expression> {
+        match self.fields()?.iter().find(|field| field.name == name) {
+            Some(field) => Some(field.expression()),
+            None if name == "file_row_number" => Some(row_idx()),
+            None => None,
+        }
+    }
 }
 
 pub fn try_from_bound_expression(
     value: &ExpressionRef,
     fields: &[DuckdbField],
 ) -> VortexResult<Option<Expression>> {
-    try_from_expression_inner(
-        value,
-        ConvertCtx {
-            col_sub: None,
-            scope_dtype: None,
-            fields: Some(fields),
-            use_projection_exprs: false,
-        },
-    )
+    try_from_expression_inner(value, ConvertCtx::Output(fields))
 }
 
 /// Converts a grouped aggregate key or measure expression, forwarding any
@@ -114,31 +117,14 @@ pub fn try_from_grouped_expression(
         };
         return Ok(Some(vortex::expr::case_when(test, a, b)));
     }
-    try_from_expression_inner(
-        value,
-        ConvertCtx {
-            col_sub: None,
-            scope_dtype: None,
-            fields: Some(fields),
-            use_projection_exprs: true,
-        },
-    )
+    try_from_expression_inner(value, ConvertCtx::Measure(fields))
 }
 
 pub(super) fn try_from_bound_expression_with_col_sub(
     value: &ExpressionRef,
     col_sub: &Expression,
-    scope_dtype: &DType,
 ) -> VortexResult<Option<Expression>> {
-    try_from_expression_inner(
-        value,
-        ConvertCtx {
-            col_sub: Some(col_sub),
-            scope_dtype: Some(scope_dtype),
-            fields: None,
-            use_projection_exprs: false,
-        },
-    )
+    try_from_expression_inner(value, ConvertCtx::Stored(col_sub))
 }
 
 impl FilterConjuncts {
@@ -147,15 +133,13 @@ impl FilterConjuncts {
     pub(crate) fn collect_bound_filter(
         &mut self,
         value: &ExpressionRef,
-        col_sub: Option<&Expression>,
-        scope_dtype: Option<&DType>,
-        fields: Option<&[DuckdbField]>,
+        ctx: ConvertCtx<'_>,
     ) -> VortexResult<bool> {
         if let Some(BoundConjunction(conj)) = value.as_class()
             && conj.op == DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_CONJUNCTION_AND
         {
             for child in conj.children() {
-                if !self.collect_bound_filter(child, col_sub, scope_dtype, fields)? {
+                if !self.collect_bound_filter(child, ctx)? {
                     return Ok(false);
                 }
             }
@@ -164,25 +148,17 @@ impl FilterConjuncts {
         let optional = matches!(value.as_class(), Some(ExpressionClass::BoundFunction(_)))
             && value.is_optional_filter();
         if optional
-            && let Some(col) = col_sub
+            && let ConvertCtx::Stored(col) = ctx
             && let Some(filter) = super::join_filter::bind(value, col)
         {
             self.push(filter, true);
             return Ok(true);
         }
-        if let Some(expr) = try_from_expression_inner(
-            value,
-            ConvertCtx {
-                col_sub,
-                scope_dtype,
-                fields,
-                use_projection_exprs: false,
-            },
-        )? {
+        if let Some(expr) = try_from_expression_inner(value, ctx)? {
             self.push(expr, optional);
             return Ok(true);
         }
-        if col_sub.is_none() {
+        if !matches!(ctx, ConvertCtx::Stored(_)) {
             return Ok(false);
         }
         if !optional {
@@ -220,43 +196,12 @@ fn try_from_expression_inner(
     };
     Ok(Some(match class {
         BoundRef => {
-            let Some(col) = ctx.col_sub else {
-                vortex_bail!("BoundRef requested but no column supplied");
+            let ConvertCtx::Stored(col) = ctx else {
+                return Ok(None);
             };
-            if let Some(scope_dtype) = ctx.scope_dtype
-                && let Ok(col_dtype) = col.return_dtype(scope_dtype)
-                && let Ok(expected) =
-                    DType::from_logical_type(value.return_type(), col_dtype.nullability())
-                && !col_dtype.eq_ignore_nullability(&expected)
-            {
-                return Ok(Some(cast(col.clone(), expected)));
-            }
             col.clone()
         }
-        BoundColumnRef(col_ref) => {
-            let name = col_ref.name.as_ref();
-            if name == "file_row_number"
-                && !ctx
-                    .fields
-                    .is_some_and(|fields| fields.iter().any(|field| field.name == name))
-            {
-                return Ok(Some(row_idx()));
-            }
-
-            // Duckdb generates some columns (e.g. hive partitions) after we
-            // load file data, so filters on these columns can't be evaluated
-            if let Some(fields) = ctx.fields {
-                let Some(field) = fields.iter().find(|field| field.name == name) else {
-                    return Ok(None);
-                };
-                if ctx.use_projection_exprs
-                    && let Some(proj_expr) = &field.projection_expr
-                {
-                    return Ok(Some(proj_expr.clone()));
-                }
-            }
-            col(name)
-        }
+        BoundColumnRef(col_ref) => return Ok(ctx.output(col_ref.name.as_ref())),
         BoundConstant(const_) => lit(Scalar::try_from(const_.value)?),
         BoundComparison(comparison) => {
             let dtype = operand_dtype(comparison.left);
@@ -320,7 +265,12 @@ fn try_from_expression_inner(
             {
                 return Ok(Some(lit(value)));
             }
-            if !can_push_cast(&cast_inner, target) {
+            // Group keys and measures are computed only after the filters.
+            // A checked cast there (including DuckDB's key compression)
+            // cannot run ahead of a guard. Filters must be infallible.
+            if (cast_inner.can_throw && !matches!(ctx, ConvertCtx::Measure(_)))
+                || !integer_cast(&cast_inner, target)
+            {
                 return Ok(None);
             }
             let Some(child) = try_from_expression_inner(cast_inner.child, ctx)? else {

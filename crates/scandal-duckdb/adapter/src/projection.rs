@@ -59,7 +59,7 @@ pub struct DuckdbField {
 }
 
 impl DuckdbField {
-    /// The value DuckDB sees in this slot, including for late table filters.
+    /// The value DuckDB sees in this slot, after projection pushdown.
     pub(crate) fn expression(&self) -> Expression {
         self.projection_expr
             .clone()
@@ -253,7 +253,7 @@ impl Filter {
                     continue;
                 }
                 let field = column_fields.get(col_idx).vortex_expect("exists");
-                filters.collect_table_filter(ex, &field.expression(), dtype)?;
+                filters.collect_table_filter(ex, &field.name, dtype)?;
             }
         }
 

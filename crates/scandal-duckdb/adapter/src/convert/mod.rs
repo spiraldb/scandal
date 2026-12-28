@@ -13,6 +13,7 @@ mod vector;
 
 #[cfg(any(test, feature = "_extension"))]
 pub use dtype::FromLogicalType;
+pub(crate) use expr::ConvertCtx;
 pub use expr::PushedAggregate;
 pub use expr::can_push_expression;
 pub use expr::try_from_bound_expression;

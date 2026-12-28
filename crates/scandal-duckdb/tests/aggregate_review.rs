@@ -53,21 +53,36 @@ fn generated_aggregates() -> VortexResult<()> {
     let mut failures = 0;
     let mut errors = 0;
     let seeds = cases::seeds();
-    let comparisons = seeds.len() * 50;
+    let mut comparisons = 0;
     for seed in seeds {
-        let path = dir.path().join(format!("{seed}.parquet"));
+        let path = dir.path().join(format!("{seed}-a.parquet"));
         drop(cases::input(seed, &path));
-        for (j, sql) in cases::queries(seed, true).iter().enumerate() {
+        let first = path.display();
+        let other = dir.path().join(format!("{seed}-b.parquet"));
+        conn.query(&format!(
+            "COPY (SELECT * REPLACE (NULL::BIGINT AS i) FROM read_parquet('{first}') LIMIT 1) TO '{}' (FORMAT PARQUET)",
+            other.display()
+        ))?;
+        let mut queries = cases::queries(seed, true);
+        queries.extend([
+            "select cast(i as tinyint) from t where i < 128".into(),
+            "select strlen(s) from t where s <> 'x'".into(),
+            "select i from t where i < 128 and cast(i as tinyint) = k".into(),
+            "select count(*) from files where i is null".into(),
+        ]);
+        for (j, sql) in queries.iter().enumerate() {
             let query = |reader| {
-                sql.replace(
-                    "from t",
-                    &format!("from {reader}_parquet('{}')", path.display()),
-                )
+                sql.replace("from t", &format!("from {reader}_parquet('{first}')"))
+                    .replace(
+                        "from files",
+                        &format!("from {reader}_parquet(['{first}', '{}'])", other.display()),
+                    )
             };
             let native = run(&query("read"));
             let next = run(&query("next"));
+            comparisons += 1;
             errors += usize::from(native.is_err() && next.is_err());
-            if !cases::compare(seed * 50 + j, sql, native, next) {
+            if !cases::compare(seed * queries.len() + j, sql, native, next) {
                 failures += 1;
             }
         }

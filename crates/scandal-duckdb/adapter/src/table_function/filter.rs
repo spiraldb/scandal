@@ -5,6 +5,7 @@ use tracing::debug;
 use vortex::error::VortexResult;
 use vortex::expr::Expression;
 
+use crate::convert::ConvertCtx;
 use crate::convert::FilterConjuncts;
 use crate::convert::try_from_projection_expression;
 use crate::duckdb::ExpressionRef;
@@ -17,7 +18,7 @@ pub fn pushdown_complex_filter(
     expr: &ExpressionRef,
 ) -> VortexResult<bool> {
     let mut filters = FilterConjuncts::default();
-    if !filters.collect_bound_filter(expr, None, None, Some(&bind_data.columns))? {
+    if !filters.collect_bound_filter(expr, ConvertCtx::Output(&bind_data.columns))? {
         return Ok(false);
     }
     // Commit only after every conjunct binds. DuckDB retains the whole
@@ -73,9 +74,8 @@ pub(super) fn convert_table_filters(
     for (scan_index, filter) in table_filters {
         let column_id = column_id_at(scan_index);
         let field = bind_data.columns.get(column_id)?;
-        let column = field.expression();
         filters
-            .collect_table_filter(filter, &column, &bind_data.dtype)
+            .collect_table_filter(filter, &field.name, &bind_data.dtype)
             .ok()?;
     }
     // DuckDB still checks optional bounds (including Top-N on a group

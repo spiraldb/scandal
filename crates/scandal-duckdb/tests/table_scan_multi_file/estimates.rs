@@ -1,0 +1,174 @@
+use super::{ArrayRef, ArrowWriter, Database, File, Path, RecordBatch, rows, tempdir};
+use arrow_array::{Int32Array, StructArray};
+use arrow_schema::{DataType, Field};
+use std::sync::Arc;
+
+#[rstest::rstest]
+#[case::projection(
+    "SELECT cx FROM (SELECT CAST(x AS TINYINT) cx, y, z FROM @) WHERE y % 2 = 0 AND cx = z"
+)]
+#[case::guard("SELECT x FROM @ WHERE y % 2 = 0 AND CAST(x AS TINYINT) = y")]
+#[case::guarded_projection(
+    "SELECT cx FROM (SELECT CAST(x AS TINYINT) cx, y, z FROM @) WHERE sign(y) = 0 AND cx = z"
+)]
+#[case::guarded_comparison("SELECT x FROM @ WHERE sign(y) = 0 AND CAST(x AS TINYINT) = y")]
+#[case::two_pushed("SELECT x FROM @ WHERE y = 0 AND CAST(x AS TINYINT) = y")]
+#[case::raw("SELECT CAST(x AS TINYINT) FROM @ WHERE x<100")]
+#[case::length("SELECT strlen(b) FROM @ WHERE b <> 'no'")]
+fn residuals(#[case] sql: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().display();
+    let (start, y_type) = if sql.contains("cx") {
+        (1, "INT")
+    } else {
+        (0, "BIGINT")
+    };
+    for format in ["parquet", "vortex"] {
+        conn.query(&format!("COPY (SELECT x::BIGINT x,y::{y_type} y,1::TINYINT z,b FROM (VALUES ({start},0,'ok'),(1000,1,'no')) t(x,y,b)) TO '{path}/t.{format}' (FORMAT {format})"))?;
+    }
+    let query = |scan: &str, format: &str| {
+        rows(
+            &conn,
+            &sql.replace('@', &format!("{scan}('{path}/t.{format}')")),
+        )
+    };
+    // DuckDB can evaluate the cast before the modulo. When it throws,
+    // it must be DuckDB's own conversion error, never a scan-time overflow.
+    let native = query("read_parquet", "parquet");
+    if !sql.contains('%') {
+        assert!(
+            matches!(&native, Ok(rows) if rows.len() == 1),
+            "{sql}: {native:?}"
+        );
+    }
+    for (scan, format) in [("next_parquet", "parquet"), ("read_vortex", "vortex")] {
+        match (&native, query(scan, format)) {
+            (Err(reference), Err(error)) => {
+                assert!(reference.to_string().contains("Conversion Error"));
+                assert!(error.to_string().contains("Conversion Error"), "{error}");
+            }
+            (Ok(reference), Ok(actual)) => {
+                assert_eq!(format!("{actual:?}"), format!("{reference:?}"))
+            }
+            (expected, actual) => {
+                return Err(format!("{sql} on {scan}: {actual:?}, expected {expected:?}").into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write(path: &Path, nullable: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let child = Arc::new(Field::new("a", DataType::Int32, false));
+    let nested = StructArray::new(
+        vec![child].into(),
+        vec![Arc::new(Int32Array::from(vec![1]))],
+        nullable.then(|| vec![false].into()),
+    );
+    let scalar = Int32Array::from(vec![(!nullable).then_some(1)]);
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        ("x", Arc::new(scalar) as ArrayRef, nullable),
+        ("s", Arc::new(nested), nullable),
+    ])?;
+    let mut writer = ArrowWriter::try_new(File::create(path)?, batch.schema(), None)?;
+    writer.write(&batch)?;
+    writer.close()?;
+    Ok(())
+}
+
+#[rstest::rstest]
+fn directory(
+    #[values("scandal_parquet", "next_parquet")] scan: &str,
+    #[values("x IS NULL", "s IS NULL", "true")] predicate: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    write(&dir.path().join("a.parquet"), false)?;
+    write(&dir.path().join("b.parquet"), true)?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let projection = if predicate == "true" {
+        "x,s IS NULL"
+    } else {
+        "count(*)"
+    };
+    let sql = format!(
+        "SELECT {projection} FROM @('{}/*.parquet') WHERE {predicate} ORDER BY ALL",
+        dir.path().display()
+    );
+    let result = rows(&conn, &sql.replace('@', scan));
+    // The original scanner requires matching schemas. It must open and
+    // reject the second file even if the first has no qualifying rows.
+    if scan == "scandal_parquet"
+        && let Err(error) = &result
+    {
+        assert!(
+            error.to_string().contains("does not match the directory"),
+            "{error}"
+        );
+        return Ok(());
+    }
+    let actual = result?;
+    assert_eq!(
+        format!("{actual:?}"),
+        format!("{:?}", rows(&conn, &sql.replace('@', "read_parquet"))?)
+    );
+    Ok(())
+}
+
+#[test]
+fn replay() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let path = dir.path().join("x.parquet");
+    write(&path, false)?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET debug_verify_serializer=true")?;
+    conn.query(&format!("PREPARE q AS WITH t AS NOT MATERIALIZED (SELECT * FROM next_parquet('{}')) SELECT count(*) FROM t WHERE x IS NULL",path.display()))?;
+    write(&path, true)?;
+    let actual = rows(&conn, "EXECUTE q")?;
+    assert_eq!(
+        format!("{actual:?}"),
+        format!("{:?}", rows(&conn, "SELECT 1::BIGINT")?)
+    );
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::ordinality(
+    "SELECT * FROM (VALUES (1,2),(5,5)) v(x,y)",
+    "SELECT x,y,ord FROM @ WITH ORDINALITY AS t(x,y,ord) WHERE x=y",
+    "SELECT 5,5,2::BIGINT"
+)]
+#[case::mapping(
+    "SELECT * FROM (VALUES (1,'ok',1),(2,'no',3)) v(a,b,c)",
+    "SELECT b FROM @ WHERE a=c",
+    "SELECT 'ok'"
+)]
+fn mapped_output(
+    #[case] input: &str,
+    #[case] query: &str,
+    #[case] expected: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().display();
+    conn.query(&format!(
+        "COPY ({input}) TO '{path}/t.parquet' (FORMAT parquet)"
+    ))?;
+    let actual = rows(
+        &conn,
+        &query.replace('@', &format!("next_parquet('{path}/t.parquet')")),
+    )?;
+    assert_eq!(
+        format!("{actual:?}"),
+        format!("{:?}", rows(&conn, expected)?)
+    );
+    Ok(())
+}

@@ -188,16 +188,14 @@ extern "C" void duckdb_vx_expr_get_bound_function(duckdb_vx_expr ffi_expr,
     out->bind_info = expr.BindInfoMutable().get();
 }
 
-extern "C" duckdb_vx_expr duckdb_vx_expr_get_bound_cast_child(duckdb_vx_expr ffi_expr) {
+extern "C" duckdb_vx_expr duckdb_vx_expr_get_bound_cast(duckdb_vx_expr ffi_expr, bool *can_throw) {
     D_ASSERT(ffi_expr);
     auto &expr = reinterpret_cast<Expression *>(ffi_expr)->Cast<BoundFunctionExpression>();
+    if (BoundCastExpression::IsTryCast(expr)) {
+        return nullptr;
+    }
+    *can_throw = expr.CanThrow();
     return reinterpret_cast<duckdb_vx_expr>(BoundCastExpression::ChildMutable(expr).get());
-}
-
-extern "C" bool duckdb_vx_expr_get_bound_cast_is_try(duckdb_vx_expr ffi_expr) {
-    D_ASSERT(ffi_expr);
-    auto &expr = reinterpret_cast<Expression *>(ffi_expr)->Cast<BoundFunctionExpression>();
-    return BoundCastExpression::IsTryCast(expr);
 }
 
 extern "C" duckdb_vx_agg_func duckdb_vx_expr_get_bound_aggregate_function(duckdb_vx_expr ffi_expr) {

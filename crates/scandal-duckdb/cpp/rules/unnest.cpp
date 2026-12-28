@@ -140,6 +140,29 @@ bool IsSafeFilterConjunct(const Expression &expr) {
            !expr.IsVolatile() && !expr.CanThrow();
 }
 
+// A native scan can run a guard that our reader leaves to DuckDB. In one
+// filter DuckDB may try a derived predicate on a throwing cast first, or
+// reorder conjuncts at runtime. Keep the guard on the input of that filter.
+void SeparateGuards(LogicalFilter &filter) {
+    auto &terms = filter.expressions;
+    if (terms.size() < 2 ||
+        std::any_of(terms.begin(), terms.end(), [](const auto &e) { return e->IsVolatile(); })) {
+        return;
+    }
+    const auto first_guard = std::stable_partition(terms.begin(), terms.end(),
+                                                   [](const auto &e) { return e->CanThrow(); });
+    if (first_guard == terms.begin() || first_guard == terms.end()) {
+        return;
+    }
+    auto guard = make_uniq<LogicalFilter>();
+    for (auto it = first_guard; it != terms.end(); ++it) {
+        guard->expressions.push_back(std::move(*it));
+    }
+    terms.erase(first_guard, terms.end());
+    guard->children.push_back(std::move(filter.children[0]));
+    filter.children[0] = std::move(guard);
+}
+
 bool CanClearListColumnTableFilter(const LogicalGet &get, ProjectionIndex col_ids_idx) {
     const auto tf = get.table_filters.TryGetFilterByColumnIndex(col_ids_idx);
     if (!tf) {
@@ -330,8 +353,7 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
             return op;
         }
         auto &get = source->Cast<LogicalGet>();
-        if (!is_table_scan(get.function) || get.bind_data == nullptr || get.ordinality_idx.IsValid() ||
-            get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY ||
+        if (!is_table_scan(get.function) || get.bind_data == nullptr || has_ordinality(get) ||
             get.table_filters.HasMultiColumnFilters()) {
             return op;
         }
@@ -409,7 +431,7 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
         return std::move(unnest.children[0]);
     }
 
-    if (op->type == LOGICAL_FILTER && op->children.size() == 1 && !rewritten.empty()) {
+    if (op->type == LOGICAL_FILTER && op->children.size() == 1) {
         auto *source = op->children[0].get();
         const auto *proj = IsPassThrough(*source) ? &source->Cast<LogicalProjection>() : nullptr;
         while (IsPassThrough(*source)) {
@@ -422,6 +444,9 @@ LogicalOperatorPtr RewriteUnnest(ClientContext &context,
         const bool is_rewritten_get = std::any_of(
             rewritten.begin(), rewritten.end(), [&](const RewrittenUnnest &r) { return r.get_ptr == &get; });
         if (!is_rewritten_get) {
+            if (is_scandal_scan(get.function)) {
+                SeparateGuards(op->Cast<LogicalFilter>());
+            }
             return op;
         }
 

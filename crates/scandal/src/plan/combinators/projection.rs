@@ -232,14 +232,13 @@ impl SchemaProjection {
     }
 
     pub(super) fn compatible(from: &DType, to: &DType) -> bool {
-        if from == to {
+        // Widening only the outer validity preserves even a nested
+        // value's entire layout, including the nullability of its children.
+        if from == to || from.as_nullable() == *to {
             return true;
         }
         if from.is_nested() || to.is_nested() || (from.is_nullable() && !to.is_nullable()) {
             return false;
-        }
-        if from.as_nullable() == *to {
-            return true;
         }
         if let (DType::Decimal(a, _), DType::Decimal(b, _)) = (from, to) {
             return a.scale() == b.scale() && a.precision() <= b.precision();

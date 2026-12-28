@@ -1099,3 +1099,52 @@ async fn generated_streams() {
     }
     assert!(store.hits() > 0);
 }
+
+#[tokio::test]
+async fn directory_nullability_includes_later_files() {
+    let dir = TempDir::new().unwrap();
+    let mut paths = Vec::new();
+    for nullable in [false, true] {
+        let x = Int64Array::from(vec![(!nullable).then_some(1)]);
+        let l = ListArray::from_iter_primitive::<Int64Type, _, _>([
+            (!nullable).then_some(vec![Some(1)])
+        ]);
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("x", Arc::new(x) as ArrayRef, nullable),
+            ("l", Arc::new(l), nullable),
+        ])
+        .unwrap();
+        let path = dir.path().join(format!("{}.parquet", paths.len()));
+        let mut writer =
+            ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), batch.schema(), None)
+                .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        paths.push(path);
+    }
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(NextTable::open(paths).await.unwrap()))
+        .unwrap();
+    for field in ["l", "x"] {
+        assert_eq!(
+            text(
+                &ctx,
+                &format!("SELECT count(*) n FROM t WHERE {field} IS NULL")
+            )
+            .await,
+            text(&ctx, "SELECT 1 AS n").await
+        );
+    }
+    assert_eq!(
+        text(
+            &ctx,
+            "SELECT x,l IS NULL AS missing FROM t ORDER BY x NULLS LAST"
+        )
+        .await,
+        text(
+            &ctx,
+            "SELECT * FROM (VALUES (1,false),(NULL,true)) t(x,missing)"
+        )
+        .await
+    );
+}

@@ -77,7 +77,7 @@ impl TableBindState {
     }
 
     pub(crate) fn statistics(&self, column: usize) -> Option<DuckDbScanStats> {
-        if !self.bind.aggregates().is_empty() || self.bind.unnest.is_some() {
+        if self.bind.multi_file || self.bind.has_reduction() || self.bind.unnest.is_some() {
             return None;
         }
         let root = &self.bind.dtype;
@@ -85,6 +85,16 @@ impl TableBindState {
         let dtype = root.as_struct_fields_opt()?.field_by_index(column)?;
         if root.is_nullable() {
             return None;
+        }
+        // Only a pinned, single-file binding can prove anything about execution.
+        match self.source.as_ref() {
+            BoundSource::Files(files) => {
+                files.snapshot()?;
+            }
+            BoundSource::Next(file) => {
+                file.query?;
+            }
+            BoundSource::Plan(_) => return None,
         }
         // DuckDB infers join domains from complete integer bounds. Read
         // the requested field across the bound snapshot, even when a cheap

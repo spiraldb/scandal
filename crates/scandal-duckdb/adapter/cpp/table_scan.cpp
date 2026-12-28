@@ -594,7 +594,7 @@ void TableScanPushdownComplexFilter(ClientContext &,
         }
         // Leave single-column IS [NOT] NULL in DuckDB's filters when
         // TableScanStatistics proves `no_nulls` (single-file `null_count == 0`
-        // or multi-file non-nullable schema). DuckDB knows exact selectivity
+        // or a pinned non-nullable schema). DuckDB knows exact selectivity
         // (1.0 / 0.0) and simplifies `IS NOT DISTINCT FROM` to `=` (unlocking
         // dynamic join filters, e.g. TPC-H Q4). Nullable columns MUST be erased
         // into Scandal so DuckDB does not multiply its default 0.2 selectivity
@@ -868,6 +868,10 @@ void set_table_scan_limit(FunctionData *bind_data, idx_t output_limit, idx_t est
     auto &bind = bind_data->Cast<TableScanBindData>();
     bind.output_limit = output_limit;
     bind.estimated_matches = estimated_matches;
+}
+
+bool has_ordinality(const LogicalGet &get) {
+    return get.ordinality_idx.IsValid() || get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY;
 }
 
 bool is_table_scan(const BoundTableFunction &function) {

@@ -35,6 +35,8 @@ use vortex::dtype::{DType, Nullability, PType, StructFields};
 use vortex::scalar::Scalar;
 use vortex_error::{VortexResult, vortex_err};
 
+#[path = "table_scan_multi_file/estimates.rs"]
+mod estimates;
 #[path = "table_scan_multi_file/limit.rs"]
 mod limit;
 #[path = "table_scan_multi_file/next.rs"]

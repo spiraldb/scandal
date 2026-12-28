@@ -36,8 +36,7 @@ void ApplyScanLimit(LogicalLimit &limit, ScanLimitPass pass) {
     auto &get = child->Cast<LogicalGet>();
     if (!is_table_scan(get.function) || !get.bind_data || get.dynamic_filters ||
         get.table_filters.HasMultiColumnFilters() || get.extra_info.sample_options ||
-        get.row_group_order_options || get.ordinality_idx.IsValid() ||
-        get.source_ordinality != OrdinalityType::WITHOUT_ORDINALITY) {
+        get.row_group_order_options || has_ordinality(get)) {
         return;
     }
 

@@ -62,7 +62,7 @@ impl Directory {
                 let key = rule.key(name.as_ref());
                 let next = names.len();
                 let i = *indices.entry(key).or_insert(next);
-                let ty = if ty.is_nested() { ty } else { ty.as_nullable() };
+                let ty = ty.as_nullable();
                 if i == next {
                     names.push(name.clone());
                     types.push(ty);
@@ -107,10 +107,7 @@ impl Directory {
         if files > 1 {
             // A later file can omit even a required field of the first file.
             let fields = dtype.as_struct_fields();
-            let types = fields
-                .fields()
-                .map(|ty| if ty.is_nested() { ty } else { ty.as_nullable() })
-                .collect();
+            let types = fields.fields().map(|ty| ty.as_nullable()).collect();
             dtype = DType::Struct(
                 StructFields::new(fields.names().clone(), types),
                 Nullability::NonNullable,

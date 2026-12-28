@@ -87,7 +87,7 @@ fn returns_a_list(expr: &ExpressionRef) -> bool {
 
 /// Struct field table filters skip `can_push_expression`, so fail rather than drop them.
 fn unsupported_struct_access(ctx: ConvertCtx<'_>, what: &str) -> VortexResult<Option<Expression>> {
-    if ctx.col_sub.is_some() {
+    if matches!(ctx, ConvertCtx::Stored(_)) {
         vortex_bail!("{what} is not supported");
     }
     Ok(None)
@@ -116,8 +116,8 @@ fn list_length_input<'a>(func: &BoundFunction<'a>) -> Option<&'a ExpressionRef> 
 // TODO(connor): Send extension literals from the DuckDB and DataFusion converters, and map
 // truncating DuckDB casts to named functions, as the DataFusion converter does for timestamps
 // (item RU3 of https://github.com/vortex-data/vortex/issues/11114).
-pub(super) fn can_push_cast(cast: &duckdb::BoundCast<'_>, target: &duckdb::LogicalTypeRef) -> bool {
-    !cast.is_try && target.is_primitive_integer() && cast.child.return_type().is_primitive_integer()
+pub(super) fn integer_cast(cast: &duckdb::BoundCast<'_>, target: &duckdb::LogicalTypeRef) -> bool {
+    target.is_primitive_integer() && cast.child.return_type().is_primitive_integer()
 }
 
 /// Returns the Vortex [`NumericOperator`] when a DuckDB `+`/`-`/`*` call matches Vortex's
@@ -249,7 +249,7 @@ pub(super) fn try_from_bound_function(
         }
         name => {
             let children: Vec<_> = func.children().collect();
-            if ctx.use_projection_exprs {
+            if matches!(ctx, ConvertCtx::Measure(_)) {
                 let minute = match (name, children.as_slice()) {
                     ("minute", [t]) => Some((MinuteOp::Extract, *t)),
                     ("date_trunc", [unit, t])
@@ -342,7 +342,9 @@ pub fn can_push_expression(value: &ExpressionRef) -> bool {
         BoundColumnRef(_) => true,
         BoundConstant(_) => true,
         BoundCast(cast) => {
-            can_push_cast(&cast, value.return_type()) && can_push_expression(cast.child)
+            !cast.can_throw
+                && integer_cast(&cast, value.return_type())
+                && can_push_expression(cast.child)
         }
         BoundRef => true,
         BoundComparison(comp) => can_push_expression(comp.left) && can_push_expression(comp.right),
@@ -417,7 +419,7 @@ pub fn try_from_projection_expression(
         }
         BoundCast(c) => {
             let target = value.return_type();
-            if !can_push_cast(&c, target) {
+            if c.can_throw || !integer_cast(&c, target) {
                 None
             } else {
                 let dtype = DType::from_logical_type(target, field.dtype.nullability())?;

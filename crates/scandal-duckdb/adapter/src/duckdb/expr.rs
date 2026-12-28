@@ -145,14 +145,17 @@ impl ExpressionRef {
                             upper_inclusive: out.upper_inclusive,
                         })
                     } else if unsafe { cpp::duckdb_vx_expr_is_cast(self.as_ptr()) } {
+                        let mut can_throw = false;
                         let child = unsafe {
-                            Expression::borrow(cpp::duckdb_vx_expr_get_bound_cast_child(
-                                self.as_ptr(),
-                            ))
+                            cpp::duckdb_vx_expr_get_bound_cast(self.as_ptr(), &raw mut can_throw)
                         };
-                        let is_try =
-                            unsafe { cpp::duckdb_vx_expr_get_bound_cast_is_try(self.as_ptr()) };
-                        ExpressionClass::BoundCast(BoundCast { child, is_try })
+                        if child.is_null() {
+                            return None;
+                        }
+                        ExpressionClass::BoundCast(BoundCast {
+                            child: unsafe { Expression::borrow(child) },
+                            can_throw,
+                        })
                     } else {
                         let mut out = cpp::duckdb_vx_expr_bound_function {
                             children: ptr::null_mut(),
@@ -209,7 +212,7 @@ pub enum ExpressionClass<'a> {
 
 pub struct BoundCast<'a> {
     pub child: &'a ExpressionRef,
-    pub is_try: bool,
+    pub can_throw: bool,
 }
 
 pub struct BoundColumnRef {

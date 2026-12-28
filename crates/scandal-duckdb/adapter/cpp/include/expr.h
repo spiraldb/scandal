@@ -284,9 +284,8 @@ typedef struct {
 
 void duckdb_vx_expr_get_bound_function(duckdb_vx_expr expr, duckdb_vx_expr_bound_function *out);
 
-duckdb_vx_expr duckdb_vx_expr_get_bound_cast_child(duckdb_vx_expr expr);
-
-bool duckdb_vx_expr_get_bound_cast_is_try(duckdb_vx_expr expr);
+// Returns the child of a checked cast, or null for TRY_CAST.
+duckdb_vx_expr duckdb_vx_expr_get_bound_cast(duckdb_vx_expr expr, bool *can_throw);
 
 duckdb_vx_agg_func duckdb_vx_expr_get_bound_aggregate_function(duckdb_vx_expr expr);
 
