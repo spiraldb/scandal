@@ -14,7 +14,13 @@ use vortex_array::{
 /// A child of the root, its addresses, and its place among those visited.
 pub(super) type Group = (usize, Range<u64>, u64, Arc<Scope>);
 
-pub(super) type Cold = Vec<(Range<u64>, usize, Kind, Arc<dyn AnyCell>, (usize, Vec<Address>))>;
+pub(super) type Cold = Vec<(
+    Range<u64>,
+    usize,
+    Kind,
+    Arc<dyn AnyCell>,
+    (usize, Vec<Address>),
+)>;
 
 type Bounds = (Range<u64>, Vec<(usize, Arc<ZoneTable>, Kind)>);
 

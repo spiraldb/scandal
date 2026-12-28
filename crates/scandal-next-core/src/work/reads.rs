@@ -75,7 +75,9 @@ pub type Input<B, T> = Arc<Slot<B, Resume<T>>>;
 /// Only a running take can create a continuation.
 pub struct Await<'a, T, S, E>(&'a Arc<Cursor<T, S, E>>);
 
-impl<T: Clone + Send + Sync + 'static, S: Send + 'static, E: Clone + Send + Sync + 'static> Await<'_, T, S, E> {
+impl<T: Clone + Send + Sync + 'static, S: Send + 'static, E: Clone + Send + Sync + 'static>
+    Await<'_, T, S, E>
+{
     /// Called inside a take. Count the blocked continuation before subscribing
     /// even one input. A synchronous hit can be the last arrival.
     pub fn after<M: Clone, B>(
@@ -157,7 +159,9 @@ impl<T, S, E> Cursor<T, S, E> {
     }
 }
 
-impl<T: Clone + Send + Sync + 'static, S: Send + 'static, E: Clone + Send + Sync + 'static> crate::Worker<T, S, E> {
+impl<T: Clone + Send + Sync + 'static, S: Send + 'static, E: Clone + Send + Sync + 'static>
+    crate::Worker<T, S, E>
+{
     /// Only a live take may subscribe. Neither the publication right nor
     /// the obligation to finish is ever handed to the device or host.
     pub fn run_io(
@@ -171,10 +175,7 @@ impl<T: Clone + Send + Sync + 'static, S: Send + 'static, E: Clone + Send + Sync
         ) -> Result<(), E>,
     ) -> std::task::Poll<Result<bool, crate::seam::Failure<E>>> {
         let (id, scan) = (self.id, &self.scan);
-        let result = scan.run(
-            id,
-            |op, r, s, push| take(op, r, s, push, &Await(scan)),
-        );
+        let result = scan.run(id, |op, r, s, push| take(op, r, s, push, &Await(scan)));
         self.parked = result.is_pending();
         result
     }

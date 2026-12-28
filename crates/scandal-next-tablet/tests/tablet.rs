@@ -221,7 +221,11 @@ fn link_prices() {
         // The suffix holds the third vocabulary. With no exposed wait,
         // check the other two vocabularies alone. Otherwise read the city
         // streams directly, but never fetch a projected column on a miss.
-        let mut expected = vec![data.len() - Span::TRAILER_BYTES as usize..data.len(), 32000..32036, 134251..134287];
+        let mut expected = vec![
+            data.len() - Span::TRAILER_BYTES as usize..data.len(),
+            32000..32036,
+            134251..134287,
+        ];
         if link.latency_ns != 0 {
             expected.extend([32036..40036, 40036..41176, 134287..139287, 139287..140000]);
         }

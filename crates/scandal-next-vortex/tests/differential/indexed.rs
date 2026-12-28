@@ -26,18 +26,27 @@ impl<T: LayoutStrategy> LayoutStrategy for Indexed<T> {
 #[test]
 fn indexed_table_and_list_children() -> VortexResult<()> {
     let session = session();
-    let lists = ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>(
-        (0..1000).map(|i| match i % 7 {
-            1 => None,
-            2 => Some(vec![]),
-            _ => Some(vec![Some(i), None, Some(i + 1)]),
-        }),
-    );
+    let lists =
+        ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>((0..1000).map(|i| {
+            match i % 7 {
+                1 => None,
+                2 => Some(vec![]),
+                _ => Some(vec![Some(i), None, Some(i + 1)]),
+            }
+        }));
     let batch = RecordBatch::try_from_iter([
-        ("k", Arc::new(Int32Array::from_iter_values(0..1000)) as ArrayRef),
+        (
+            "k",
+            Arc::new(Int32Array::from_iter_values(0..1000)) as ArrayRef,
+        ),
         ("xs", Arc::new(lists) as ArrayRef),
-    ]).unwrap();
-    let flat = || Arc::new(Indexed(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())));
+    ])
+    .unwrap();
+    let flat = || {
+        Arc::new(Indexed(ChunkedLayoutStrategy::new(
+            FlatLayoutStrategy::default(),
+        )))
+    };
     let table = TableStrategy::new(flat(), flat()).with_list_layout();
     // Statistics are themselves a table. Reading the data must not require
     // the zone table to have the flat layout used by the default writer.
@@ -62,7 +71,11 @@ fn indexed_table_and_list_children() -> VortexResult<()> {
         vec![data.slice(0..345)?, data.slice(345..1000)?],
         data.dtype().clone(),
     )?;
-    let file = encode(chunks.into_array(), ChunkedLayoutStrategy::new(Indexed(table)), &session)?;
+    let file = encode(
+        chunks.into_array(),
+        ChunkedLayoutStrategy::new(Indexed(table)),
+        &session,
+    )?;
     let mut seen = BTreeMap::new();
     layouts(&file, &session, &mut seen);
     assert!(seen.contains_key("vortex.chunked"));
@@ -79,7 +92,9 @@ pub(super) fn write_table(
 
 fn to_array(batch: RecordBatch, session: &VortexSession) -> VortexResult<vortex_array::ArrayRef> {
     let schema = Field::new("", DataType::Struct(batch.schema().fields().clone()), false);
-    session.arrow().from_arrow_array(Arc::new(StructArray::from(batch)), &schema)
+    session
+        .arrow()
+        .from_arrow_array(Arc::new(StructArray::from(batch)), &schema)
 }
 
 fn encode(
@@ -89,10 +104,14 @@ fn encode(
 ) -> VortexResult<Bytes> {
     let mut out = ByteBufferMut::empty();
     block_on(|handle| async {
-        session.clone().with_handle(handle).write_options()
+        session
+            .clone()
+            .with_handle(handle)
+            .write_options()
             .disable_editions()
             .with_strategy(Arc::new(table))
-            .write(&mut out, a.to_array_stream()).await
+            .write(&mut out, a.to_array_stream())
+            .await
     })?;
     Ok(Bytes::copy_from_slice(out.freeze().as_slice()))
 }
@@ -106,7 +125,10 @@ pub(super) fn check(file: &Bytes, oracle: &Bytes, session: &VortexSession) -> Vo
         assert_eq!(got.iter().map(|a| a.len()).sum::<usize>(), n as usize);
         if n > 0 {
             let form = arrow(want[0].clone(), session);
-            assert!(same_rows(&concat(got, &form, session), &concat(want, &form, session)));
+            assert!(same_rows(
+                &concat(got, &form, session),
+                &concat(want, &form, session)
+            ));
         }
     }
     Ok(())

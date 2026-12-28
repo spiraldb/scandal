@@ -17,14 +17,28 @@ pub(super) struct Hit {
     pub lane: u64,
 }
 
-fn layout(g: &Gather, at: &Arrived<'_, User>, plan: &Arc<ColumnPlan>, rows: &RowSet, width: &AtomicU64) -> bool {
+fn layout(
+    g: &Gather,
+    at: &Arrived<'_, User>,
+    plan: &Arc<ColumnPlan>,
+    rows: &RowSet,
+    width: &AtomicU64,
+) -> bool {
     let mut spans = vec![];
-    if crate::decode::page_inputs(plan, rows, at.scope, &mut spans, &mut vec![], &mut vec![]).is_err() {
+    if crate::decode::page_inputs(plan, rows, at.scope, &mut spans, &mut vec![], &mut vec![])
+        .is_err()
+    {
         return true;
     }
     let price = crate::execution::evaluation::scheduler::Price::of(&g.io, g.workers);
-    price.finer(&at.scope.keyed(spans).0, &at.scope.keyed(at.missing.borrow().clone()).0,
-        0..plan.rows(), rows, (width.load(Relaxed), 0.), (at.scope.clock)())
+    price.finer(
+        &at.scope.keyed(spans).0,
+        &at.scope.keyed(at.missing.borrow().clone()).0,
+        0..plan.rows(),
+        rows,
+        (width.load(Relaxed), 0.),
+        (at.scope.clock)(),
+    )
 }
 
 pub struct Block {
@@ -444,7 +458,9 @@ impl Work {
                     fine
                 }
                 Err(e) if short.get() => return Err(e),
-                Ok(None) if layout(g, at, &plan, selected.insert(selection()?), width) => return Ok(None),
+                Ok(None) if layout(g, at, &plan, selected.insert(selection()?), width) => {
+                    return Ok(None);
+                }
                 _ => {
                     at.missing.take();
                     break;

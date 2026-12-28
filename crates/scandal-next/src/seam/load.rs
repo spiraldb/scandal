@@ -73,7 +73,8 @@ impl Bind {
         let mut io = io.lock();
         io.flying.retain(|s| *s != span);
         let Some(result) = result else { return };
-        io.completed.push((span, result.map(|bytes| Bytes::charged(bytes, self.credit))));
+        io.completed
+            .push((span, result.map(|bytes| Bytes::charged(bytes, self.credit))));
     }
 }
 
@@ -95,7 +96,8 @@ impl Landed {
                 .iter()
                 .find(|(s, _)| s.object == span.object && (s.offset..end(s)).contains(&at))?;
             let stop = end(piece).min(end(&span));
-            let mut part = bytes.slice((at - piece.offset) as usize..(stop - piece.offset) as usize);
+            let mut part =
+                bytes.slice((at - piece.offset) as usize..(stop - piece.offset) as usize);
             part.1 = (stop - at) as f64 / f64::from(piece.len);
             parts.push(part);
             at = stop;
@@ -135,7 +137,11 @@ fn first(missing: &[Span], mut known: Vec<Span>) -> Option<Span> {
         }
         if start < stop {
             let len = (stop - start).min(u32::MAX.into()) as u32;
-            return Some(Span { object, offset: start, len });
+            return Some(Span {
+                object,
+                offset: start,
+                len,
+            });
         }
     }
     None
@@ -274,11 +280,20 @@ impl<T: Send + Sync + 'static> Load<T> {
     /// Only the caller about to start a read joins and pays for it.
     /// Dropping a read uncovers its logical inputs again.
     pub fn next_read(&mut self) -> Option<Read> {
-        if self.missing.is_empty() { return None; }
-        let timing = self.scope.link.clone()
+        if self.missing.is_empty() {
+            return None;
+        }
+        let timing = self
+            .scope
+            .link
+            .clone()
             .map(|link| (link, self.scope.clock, (self.scope.clock)()));
         let mut io = self.io.lock();
-        let known = self.landed.0.iter().map(|(span, _)| *span)
+        let known = self
+            .landed
+            .0
+            .iter()
+            .map(|(span, _)| *span)
             .chain(io.flying.iter().copied())
             .chain(io.completed.iter().map(|(s, _)| *s))
             .collect();
@@ -363,7 +378,9 @@ impl<T: Send + Sync + 'static> Load<T> {
                     std::task::Poll::Pending => reads.push(call),
                     std::task::Poll::Ready(failed) => {
                         landed = true;
-                        if failed { break; }
+                        if failed {
+                            break;
+                        }
                     }
                 }
             }

@@ -223,12 +223,9 @@ impl Membership {
             {
                 data.extend(shared);
                 let quote = scheduler::Price::of(io, workers);
-                if let Some((buy, args)) = quote.map(
-                    at.scope,
-                    &at.scope.keyed(data).0,
-                    cold.into_iter(),
-                    maps,
-                ) {
+                if let Some((buy, args)) =
+                    quote.map(at.scope, &at.scope.keyed(data).0, cold.into_iter(), maps)
+                {
                     at.probe.set(Some(buy));
                     at.missing
                         .borrow_mut()

@@ -14,9 +14,9 @@ use crate::condition::{ConditionId, ZoneTable};
 use crate::plan::{Plan, Shape};
 use crate::query::{BoundQuery, Output};
 use crate::scan;
+use crate::seam::Bytes;
 #[cfg(test)]
 use crate::seam::Object;
-use crate::seam::Bytes;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Question {

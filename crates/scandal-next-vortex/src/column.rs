@@ -72,8 +72,7 @@ impl Column {
                 Self::new(&self.file, &node).plan(&node).map(Arc::new)
             };
             if layout.is::<Dict>() {
-                return Plan::dict(part(1)?, part(0)?)
-                    .map_err(|e| e.with_context("vortex.dict"));
+                return Plan::dict(part(1)?, part(0)?).map_err(|e| e.with_context("vortex.dict"));
             }
             let list = Plan::list(
                 self.dtype.as_nonnullable(),
@@ -148,7 +147,11 @@ impl Column {
                 move |i| Self::table(&file, &child(&chunks, i)?).map(Arc::new),
             );
         }
-        vortex_bail!("expected a Vortex table, got {} ({})", layout.encoding_id(), layout.dtype())
+        vortex_bail!(
+            "expected a Vortex table, got {} ({})",
+            layout.encoding_id(),
+            layout.dtype()
+        )
     }
 
     fn chunks(&self, layout: &LayoutRef) -> VortexResult<Plan> {

@@ -1184,12 +1184,10 @@ fn parked_gate<R>(change: impl FnOnce(&Arc<Scheduler>) -> R) {
     let mut a = state.driver().unwrap();
     let mut b = state.driver().unwrap();
     assert!(matches!(
-        a.worker.run_io(
-            |op, _, _, _, after| {
-                d.front.push((1, None, after.delay(op.clone(), 0)));
-                Ok(())
-            },
-        ),
+        a.worker.run_io(|op, _, _, _, after| {
+            d.front.push((1, None, after.delay(op.clone(), 0)));
+            Ok(())
+        },),
         Poll::Ready(Ok(true))
     ));
     d.history.lock().insert(0, Arc::default());

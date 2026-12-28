@@ -56,9 +56,13 @@ impl Ledger {
             won = *h == priced;
             h.buyers += u64::from(won);
         });
-        won.then(|| Arc::new(Purchase {
-            index, version: priced.version, owner: Mutex::new(Some(self.clone())),
-        }))
+        won.then(|| {
+            Arc::new(Purchase {
+                index,
+                version: priced.version,
+                owner: Mutex::new(Some(self.clone())),
+            })
+        })
     }
 
     pub fn get(&self, version: u64) -> History {
@@ -133,7 +137,12 @@ pub(crate) struct History {
 impl History {
     pub fn sample(&mut self, rows: u64, cut: u64, full: u64, units: u64, ns: u64) {
         self.opportunities += 1;
-        self.record(cut as f64 / rows.max(1) as f64, ns, units, self.opportunities);
+        self.record(
+            cut as f64 / rows.max(1) as f64,
+            ns,
+            units,
+            self.opportunities,
+        );
         self.rows += rows;
         self.rejected += cut;
         if rows == cut {

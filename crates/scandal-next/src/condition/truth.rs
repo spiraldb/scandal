@@ -64,12 +64,7 @@ impl Truth {
 }
 
 impl Condition {
-    pub(super) fn truth(
-        &self,
-        p: &Proofs,
-        expr: &BoundExpression,
-        inputs: &[Domain],
-    ) -> Truth {
+    pub(super) fn truth(&self, p: &Proofs, expr: &BoundExpression, inputs: &[Domain]) -> Truth {
         let column = |e: &BoundExpression| self.fields.iter().position(|f| f.matches(e));
         let child = |i| self.truth(p, expr.child(i), inputs);
         let term = |e: &BoundExpression| {
@@ -77,9 +72,7 @@ impl Condition {
                 .map(|i| inputs[i].clone())
                 .or_else(|| Some(Domain::point(e.as_opt::<Literal>()?.clone())))
         };
-        if let Some(op @ (BooleanOperator::And | BooleanOperator::Or)) =
-            expr.as_opt::<Boolean>()
-        {
+        if let Some(op @ (BooleanOperator::And | BooleanOperator::Or)) = expr.as_opt::<Boolean>() {
             let (a, b) = (child(0), child(1));
             if *op == BooleanOperator::And {
                 a.and(b)

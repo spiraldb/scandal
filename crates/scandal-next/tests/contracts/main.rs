@@ -85,7 +85,10 @@ fn run(
 }
 
 // Isolate transfer cost in tests that need an optional map to win.
-const NO_WAIT: LinkEstimate = LinkEstimate { latency_ns: 0, ..LinkEstimate::LOCAL_DISK };
+const NO_WAIT: LinkEstimate = LinkEstimate {
+    latency_ns: 0,
+    ..LinkEstimate::LOCAL_DISK
+};
 
 fn run_on(
     plan: Arc<Plan>,

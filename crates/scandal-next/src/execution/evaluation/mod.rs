@@ -1,5 +1,5 @@
 //! A cursor usually offers one operation, and workers take prefixes when a grouped handoff offers several row pieces.
-use super::{Question::Work, Bytes, ConditionId, Goal, Output, Program, Shape, ZoneTable};
+use super::{Bytes, ConditionId, Goal, Output, Program, Question::Work, Shape, ZoneTable};
 use crate::condition::Dictionary;
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;

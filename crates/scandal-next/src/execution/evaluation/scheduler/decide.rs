@@ -340,9 +340,7 @@ impl File {
             }
         }
         if early {
-            let (early, late) = ready
-                .into_iter()
-                .partition(|(col, _)| d.advice[*col]);
+            let (early, late) = ready.into_iter().partition(|(col, _)| d.advice[*col]);
             *self.strip(i).deferred.lock() = late;
             ready = early;
             if self.strip(i).missing.fetch_sub(1, AcqRel) == 1 {

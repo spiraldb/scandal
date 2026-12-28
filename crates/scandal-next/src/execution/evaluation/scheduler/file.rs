@@ -97,7 +97,9 @@ impl Scheduler {
                 .plan
                 .scalar_partial(requests, &mut program.ctx.clone())
         {
-            if let Some(credit) = self.output_credit(op, &answer, &[], || after.delay((op, None), 0)) {
+            if let Some(credit) =
+                self.output_credit(op, &answer, &[], || after.delay((op, None), 0))
+            {
                 Event::rows_considered.add(program.plan.rows());
                 self.scan.partition().finish();
                 self.enqueue(0, 0., RowSet::empty(), answer, credit);
@@ -247,7 +249,12 @@ impl Scheduler {
                 if let Some((.., (_, spans))) = cold.iter_mut().find(|t| t.4.0 == buy.index) {
                     wave.extend(scope.keyed(std::mem::take(spans)).0);
                 } else if wave.is_empty() {
-                    buy.finish(f64::from(partial.is_some()), 0., (scope.clock)().saturating_sub(judging.unwrap()), None);
+                    buy.finish(
+                        f64::from(partial.is_some()),
+                        0.,
+                        (scope.clock)().saturating_sub(judging.unwrap()),
+                        None,
+                    );
                     tables.probe = None;
                 }
             }
@@ -270,9 +277,12 @@ impl Scheduler {
                 // Step::More may have asked for a new range. Replaying the
                 // declared inputs would bid for the same header indefinitely.
                 let maps = cold.drain(..).map(|(.., missing)| missing);
-                if let Some((probe, map)) =
-                    Price::new(self).map(&scope, &data, maps, &program.rates[&crate::execution::Question::Summaries])
-                {
+                if let Some((probe, map)) = Price::new(self).map(
+                    &scope,
+                    &data,
+                    maps,
+                    &program.rates[&crate::execution::Question::Summaries],
+                ) {
                     wave = map;
                     tables.probe = Some(probe);
                 }
@@ -319,7 +329,12 @@ impl Scheduler {
                 );
                 let cell = index.answer.erase();
                 let mut spans = vec![];
-                crate::decode::needs(&[crate::plan::Need::Value(cell.clone())], &scope, &mut spans, &mut vec![]);
+                crate::decode::needs(
+                    &[crate::plan::Need::Value(cell.clone())],
+                    &scope,
+                    &mut spans,
+                    &mut vec![],
+                );
                 indexes.push((
                     range,
                     col,
@@ -660,7 +675,9 @@ impl File {
 
         'units: for i in range {
             match goal {
-                Goal::Map(index) => self.apply_proof(d, push, fields, i, (index, ticket.as_ref().unwrap()), now)?,
+                Goal::Map(index) => {
+                    self.apply_proof(d, push, fields, i, (index, ticket.as_ref().unwrap()), now)?
+                }
                 Goal::Entries => {
                     self.apply_entries(d, i, ticket.as_ref().unwrap(), now)?;
                     self.choose(d, push, fields, false, i, None)?;
@@ -737,14 +754,19 @@ impl File {
                     let op = (self.g, goal);
                     let estimate = (estimate as usize).max(input.retry_bytes);
                     drop(slot);
-                    let Some(credit) = d.decode(op, i, estimate, || after.delay((op, None), i)) else {
+                    let Some(credit) = d.decode(op, i, estimate, || after.delay((op, None), i))
+                    else {
                         continue;
                     };
                     let mut input = self.inputs[col][i].lock().take().unwrap();
                     let start = now();
                     let read = crate::reads::indexed(&input.args);
                     let mut at = Arrived::new(&read, &program.ctx, &self.scope);
-                    at.offers = Some((&d.io, d.workers, &program.rates[&crate::execution::Question::Elements]));
+                    at.offers = Some((
+                        &d.io,
+                        d.workers,
+                        &program.rates[&crate::execution::Question::Elements],
+                    ));
                     at.probe.set(input.probe.take());
                     let decoded = program.decode_page(col, input.base, &input.plan, rows, &at)?;
                     let (missing, edges) = (at.missing.take(), at.edges.take());
@@ -859,7 +881,11 @@ impl File {
                     let c = tests.get(id);
                     let version = c.generation();
                     let hits = match program.test_rows(
-                        (id, facts.as_ref().unwrap().2[id.0 as usize].as_ref(), ticket),
+                        (
+                            id,
+                            facts.as_ref().unwrap().2[id.0 as usize].as_ref(),
+                            ticket,
+                        ),
                         cols,
                         &strip.rows,
                         &under,

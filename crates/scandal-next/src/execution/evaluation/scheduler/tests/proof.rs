@@ -854,7 +854,11 @@ fn optional_summaries_spend_only_on_remaining_work_and_recover() {
             let map = ZoneTable::from_zones(ty.clone(), [3].into(), &[zone], &mut ctx).unwrap();
             let cell = Cell::read(vec![span(2_000_000, 16)], move |parts| {
                 if parts.len() == 1 {
-                    return Ok(Step::More(vec![Span { object: 0, offset: file * 4_000_000 + 3_000_000, len: 17 }]));
+                    return Ok(Step::More(vec![Span {
+                        object: 0,
+                        offset: file * 4_000_000 + 3_000_000,
+                        len: 17,
+                    }]));
                 }
                 Ok(Step::Ready(map.clone(), 0))
             });
@@ -925,18 +929,37 @@ fn a_cut_returns_the_map_reservation() {
     let plan = table(vec![pages(0)]);
     let query = Query {
         filter: Some(small_keys().bind(plan.dtype()).unwrap()),
-        rows: None, ordered: false, wanted: Wanted::All,
+        rows: None,
+        ordered: false,
+        wanted: Wanted::All,
         emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
     };
     let session = scandal::session::new_scan_session();
-    let scan = Program::new(plan, query, session.clone()).unwrap().drive(Config {
-        reads: 2, link: LinkEstimate::OBJECT_STORE, ..Config::new(session)
-    }, false).unwrap();
+    let scan = Program::new(plan, query, session.clone())
+        .unwrap()
+        .drive(
+            Config {
+                reads: 2,
+                link: LinkEstimate::OBJECT_STORE,
+                ..Config::new(session)
+            },
+            false,
+        )
+        .unwrap();
     let mut worker = scan.driver().unwrap();
     while !matches!(scan.step(&mut worker, &|| 0).unwrap(), Progress::Idle) {}
     let root = scan.root.load();
     let d = root.as_deref().unwrap().as_ref().unwrap();
-    let buyers = || d.program.rates.values().map(|l| l.get(d.program.query.conditions.get(ConditionId(0)).generation()).buyers).sum::<u64>();
+    let buyers = || {
+        d.program
+            .rates
+            .values()
+            .map(|l| {
+                l.get(d.program.query.conditions.get(ConditionId(0)).generation())
+                    .buyers
+            })
+            .sum::<u64>()
+    };
     assert_eq!(buyers(), 1);
     d.cut(0, &mut vec![]);
     assert_eq!(buyers(), 0);

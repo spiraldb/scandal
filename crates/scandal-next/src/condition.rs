@@ -420,16 +420,18 @@ impl Condition {
             return Ok(Conclusion::default());
         };
         vortex_ensure!(
-            self.fields[0].dtype.eq_ignore_nullability(values.array.dtype()),
+            self.fields[0]
+                .dtype
+                .eq_ignore_nullability(values.array.dtype()),
             "wrong dictionary type"
         );
         let mut facts = Facts::default();
-        facts.meet(
-            rows.clone(),
-            &Runs::values(path.clone(), rows.end, values),
-        );
+        facts.meet(rows.clone(), &Runs::values(path.clone(), rows.end, values));
         if let Some((base, table)) = zone {
-            facts.meet(rows.clone(), &Runs::zones_in(path.clone(), base, table, rows.clone(), ctx)?);
+            facts.meet(
+                rows.clone(),
+                &Runs::zones_in(path.clone(), base, table, rows.clone(), ctx)?,
+            );
         }
         self.judge(&facts, rows, valid, ctx)
     }
@@ -736,9 +738,7 @@ pub(crate) fn fields_read(
     let mut fields = SmallVec::<[Arc<Binding>; 2]>::new();
     for mask in masks {
         let field = match &mask {
-            FieldMask::Exact(path) | FieldMask::Prefix(path) => {
-                schema.named(path.parts())?
-            }
+            FieldMask::Exact(path) | FieldMask::Prefix(path) => schema.named(path.parts())?,
             FieldMask::All => schema.root.clone(),
         };
         if field.path.is_empty() {

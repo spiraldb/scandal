@@ -1552,11 +1552,11 @@ fn sorted_catalog_skips_unopened_groups() {
     })
     .unwrap()
     .with_evidence(Evidence::Sorted(SortKey {
-            field: FieldOrdinal(0),
-            direction: SortDirection::Ascending,
-            nulls: None,
-            comparator: FloatOrder::TotalOrder,
-        }))
+        field: FieldOrdinal(0),
+        direction: SortDirection::Ascending,
+        nulls: None,
+        comparator: FloatOrder::TotalOrder,
+    }))
     .with_evidence(Evidence::Zones(Arc::new(move |path| {
         (path == [FieldOrdinal(0)]).then(|| bounds.clone())
     })));
@@ -1684,7 +1684,13 @@ fn tightening_replaces_the_old_selectivity() -> VortexResult<()> {
     program.publish_samples(&mut vec![((goal, test.generation()), 100, 99, 100, 100, 1)]);
     // A previous worker can finish after the new generation.
     program.publish_samples(&mut vec![((goal, before), 100, 0, 100, 100, 1)]);
-    assert!(program.rates[&Work(goal)].get(test.generation()).rejection().0 > 0.95);
+    assert!(
+        program.rates[&Work(goal)]
+            .get(test.generation())
+            .rejection()
+            .0
+            > 0.95
+    );
     Ok(())
 }
 

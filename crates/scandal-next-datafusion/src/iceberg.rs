@@ -144,7 +144,11 @@ impl NextTable {
                 .collect::<Result<Vec<_>>>()
         };
         let manifests = Files::new(locations(&listing.paths)?, store(), None).map_err(to_df)?;
-        let plan = manifests.bind_load(Load::new(&listing.directory, session, &[]), Arc::new(tokio::sync::Notify::new()))
+        let plan = manifests
+            .bind_load(
+                Load::new(&listing.directory, session, &[]),
+                Arc::new(tokio::sync::Notify::new()),
+            )
             .await
             .map_err(to_df)?;
         if plan.objects().is_empty() {

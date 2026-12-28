@@ -173,11 +173,22 @@ impl File {
                 let n = page.rows.end - page.rows.start;
                 if !live.is_empty() && live.len() < n {
                     let mut spans = vec![];
-                    crate::decode::needs(&[crate::plan::Need::Value(cell.erase())], &self.scope, &mut spans, &mut vec![]);
+                    crate::decode::needs(
+                        &[crate::plan::Need::Value(cell.erase())],
+                        &self.scope,
+                        &mut spans,
+                        &mut vec![],
+                    );
                     let index = self.scope.keyed(spans).0;
                     let h = d.program.rates[&Work(Goal::Field(key))].get(0);
-                    if Price::new(d).finer(&input.args[..input.direct], &index, page.rows.clone(),
-                        &live, (h.width.unwrap_or(1), h.recipe()), fields.at) {
+                    if Price::new(d).finer(
+                        &input.args[..input.direct],
+                        &index,
+                        page.rows.clone(),
+                        &live,
+                        (h.width.unwrap_or(1), h.recipe()),
+                        fields.at,
+                    ) {
                         input.direct = 0;
                         input.args = index;
                         goal = Goal::Field(key);
@@ -383,7 +394,9 @@ impl File {
                     let mut wave = inputs.clone();
                     wave.extend(self.scope.keyed(more).0);
                     *args.lock() = wave.clone();
-                    fields.wants.push(Want::Evidence(i, Goal::Map(index), wave, buy.clone()));
+                    fields
+                        .wants
+                        .push(Want::Evidence(i, Goal::Map(index), wave, buy.clone()));
                     return Ok(());
                 }
                 if let Some(next) = next {

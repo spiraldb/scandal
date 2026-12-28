@@ -170,8 +170,15 @@ fn a_skipped_advisory_trial_releases_its_buyer() {
     let rate = &book[&Work(Goal::Test(id))];
     rate.sample(0, 100, 0, 100, 100, 1);
     book[&Work(Goal::Host)].returned(100., 100_000);
-    for _ in 0..100 { rate.skip(0); }
-    let mut state = (RowSet::from_range(0..100), vec![id], vec![Seen::default()], None);
+    for _ in 0..100 {
+        rate.skip(0);
+    }
+    let mut state = (
+        RowSet::from_range(0..100),
+        vec![id],
+        vec![Seen::default()],
+        None,
+    );
     let mut fields = Fields::default();
     let chosen = file.pick(d, 0, &mut state, Some(&mut fields));
     assert!(!state.1.is_empty() && chosen.is_some());

@@ -50,7 +50,11 @@ impl Dictionary {
 
     // Entries may be stored across scans. Test ids belong to this query.
     pub(crate) fn local(&self) -> Arc<Self> {
-        Arc::new(Self { strings: self.strings.clone(), sorted: self.sorted.clone(), ..Self::new(self.array.clone()) })
+        Arc::new(Self {
+            strings: self.strings.clone(),
+            sorted: self.sorted.clone(),
+            ..Self::new(self.array.clone())
+        })
     }
 
     pub fn from_array(array: &ArrayRef) -> Arc<Self> {

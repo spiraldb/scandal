@@ -12,8 +12,8 @@ use vortex_layout::sequence::{
 };
 use vortex_layout::session::LayoutSessionExt;
 use vortex_layout::{
-    DynLayout, EmptyLayoutData, Layout, LayoutBuildContext, LayoutChildType, LayoutDeserialization, LayoutId,
-    LayoutParts, LayoutPlugin, LayoutReaderContext, LayoutReaderRef, LayoutSerialization,
+    DynLayout, EmptyLayoutData, Layout, LayoutBuildContext, LayoutChildType, LayoutDeserialization,
+    LayoutId, LayoutParts, LayoutPlugin, LayoutReaderContext, LayoutReaderRef, LayoutSerialization,
     LayoutStrategy, LayoutWriterContext, VTable, layout_children,
 };
 use vortex_session::registry::CachedId;
@@ -124,13 +124,20 @@ impl LayoutStrategy for Children {
         );
         let flat = || Arc::new(FlatLayoutStrategy::default());
         let table = TableStrategy::new(flat(), flat())
-            .write_stream(ctx, sink, stream.sendable(), eof, session).await?;
+            .write_stream(ctx, sink, stream.sendable(), eof, session)
+            .await?;
         let children = (0..4)
             .map(|i| Ok(table.slot(StructLayout::field_slot(i))?.unwrap()))
             .collect::<VortexResult<Vec<_>>>()?;
         Ok(LayoutParts::new(
-            Views, dtype, table.row_count(), vec![], layout_children(children), EmptyLayoutData,
-        ).into_layout())
+            Views,
+            dtype,
+            table.row_count(),
+            vec![],
+            layout_children(children),
+            EmptyLayoutData,
+        )
+        .into_layout())
     }
 }
 
@@ -144,22 +151,44 @@ fn overlapping_views_match_an_ordinary_list_file() -> VortexResult<()> {
     let elements = Int32Array::from_iter((0..1000).map(|i| (i != 999).then_some(i)));
     let parts = RecordBatch::try_from_iter([
         ("values", Arc::new(elements) as ArrayRef),
-        ("starts", Arc::new(UInt32Array::from_iter_values((0..1000).map(start))) as ArrayRef),
-        ("sizes", Arc::new(UInt32Array::from_iter_values((0..1000).map(size))) as ArrayRef),
-        ("valid", Arc::new(BooleanArray::from_iter((0..1000).map(valid))) as ArrayRef),
-    ]).unwrap();
+        (
+            "starts",
+            Arc::new(UInt32Array::from_iter_values((0..1000).map(start))) as ArrayRef,
+        ),
+        (
+            "sizes",
+            Arc::new(UInt32Array::from_iter_values((0..1000).map(size))) as ArrayRef,
+        ),
+        (
+            "valid",
+            Arc::new(BooleanArray::from_iter((0..1000).map(valid))) as ArrayRef,
+        ),
+    ])
+    .unwrap();
     let schema = Field::new("", DataType::Struct(parts.schema().fields().clone()), false);
-    let parts = session.arrow().from_arrow_array(Arc::new(StructArray::from(parts)), &schema)?;
+    let parts = session
+        .arrow()
+        .from_arrow_array(Arc::new(StructArray::from(parts)), &schema)?;
     let lists = ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>(
         (0..1000).map(|i| valid(i).then(|| (start(i)..start(i) + size(i)).map(|v| Some(v as i32)))),
     );
     let batch = RecordBatch::try_from_iter([
-        ("k", Arc::new(Int32Array::from_iter_values(0..1000)) as ArrayRef),
+        (
+            "k",
+            Arc::new(Int32Array::from_iter_values(0..1000)) as ArrayRef,
+        ),
         ("xs", Arc::new(lists) as ArrayRef),
-    ]).unwrap();
+    ])
+    .unwrap();
     let oracle = super::serial::shredded(&batch, &session);
-    let writer = TableStrategy::new(Arc::new(FlatLayoutStrategy::default()), Arc::new(Children(parts)))
-        .with_field_writer(vortex_array::dtype::FieldPath::from_name("k"), Arc::new(FlatLayoutStrategy::default()));
+    let writer = TableStrategy::new(
+        Arc::new(FlatLayoutStrategy::default()),
+        Arc::new(Children(parts)),
+    )
+    .with_field_writer(
+        vortex_array::dtype::FieldPath::from_name("k"),
+        Arc::new(FlatLayoutStrategy::default()),
+    );
     let file = write_table(batch, writer, &session)?;
     check(&file, &oracle, &session)
 }
