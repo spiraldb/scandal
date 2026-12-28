@@ -136,11 +136,11 @@ impl Store {
             }
         };
         // An independent read is worth saving immediately. For a byproduct,
-        // compare the space it would pin with a separate read of its range
-        // (including a trip, in equivalent bytes). Only remember the key
+        // keep a compact representation or one that fits the bytes
+        // we would read to avoid another trip. Only remember the key
         // for a more expensive expansion until we see reuse.
-        let keep =
-            again || shared_wait.is_none_or(|wait| weight as u64 <= key.1.len.saturating_add(wait));
+        let keep = again || shared_wait.is_none_or(|wait| weight as u64 <= key.1.len.max(wait));
+        let value = keep.then_some(value);
         let bytes = if keep { bytes } else { overhead };
         let priority = f64::from_bits(self.floor.load(Relaxed)) + density;
         // No shard owns a quota. Under pressure compare only the heads of
@@ -188,7 +188,7 @@ impl Store {
         state.values.insert(
             key,
             Entry {
-                value: keep.then_some(value),
+                value,
                 bytes,
                 density,
                 hits: 1,
@@ -327,12 +327,14 @@ mod tests {
         };
         let large = Arc::new(42usize);
         let released = Arc::downgrade(&large);
-        store.insert(key(0), large, 4096, 100., Some(128));
+        // The bytes of the next range are already in hand. Only the
+        // avoidable wait (128), not wait plus range (192), can pay for it.
+        store.insert(key(0), large, 160, 100., Some(128));
         assert!(released.upgrade().is_none());
         // Rechecking a miss while resolving prerequisites cannot promote it.
         assert!(store.get(&key(0)).is_none());
         assert!(store.get(&key(0)).is_none());
-        store.insert(key(0), Arc::new(42usize), 4096, 100., Some(128));
+        store.insert(key(0), Arc::new(42usize), 160, 100., Some(128));
         assert!(store.get(&key(0)).is_some());
     }
 
