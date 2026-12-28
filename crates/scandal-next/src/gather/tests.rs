@@ -1396,3 +1396,49 @@ fn scatter_keeps_alignment_padding_but_detaches_a_small_slice() {
     let part = compact(buffer.slice(0..1), &mut ctx);
     assert_ne!(part.as_slice::<u8>().as_ptr(), buffer.as_ptr());
 }
+
+#[test]
+fn a_later_batch_can_take_other_lanes_from_a_decoded_block() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(1, Arc::from([0, 2])).unwrap();
+    g.announce(2, Arc::from([1; 16])).unwrap();
+    g.end();
+    for expected in [vec![0, 2], vec![1; 16]] {
+        while g.turn().unwrap()
+            || g.next_read(0).is_some_and(|read| {
+                land(read);
+                true
+            })
+        {}
+        let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
+            panic!()
+        };
+        assert_eq!(values(&batch, &g), expected);
+    }
+    assert_eq!(g.stats().pages_decoded, 1);
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(None)));
+    assert_eq!(g.io.memory.drawn(), 0);
+}
+
+#[test]
+fn a_decoded_column_yields_its_credit_and_can_be_remade() {
+    let (g, _) = fixture(1 << 20);
+    g.announce(1, Arc::from([0, 2])).unwrap();
+    g.announce(2, Arc::from([1; 16])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    land(g.next_read(0).unwrap());
+    while g.turn().unwrap() {}
+    assert!(matches!(g.pop().unwrap(), Poll::Ready(Some(_))));
+    let before = g.io.memory.drawn();
+    g.make_room(g.io.memory.capacity());
+    assert!(before >= g.io.memory.drawn() + 3 * size_of::<i64>());
+    while g.turn().unwrap() {}
+    land(g.next_read(1).unwrap());
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(batch)) = g.pop().unwrap() else {
+        panic!()
+    };
+    assert_eq!(values(&batch, &g), [1; 16]);
+    assert_eq!(g.stats().pages_decoded, 2);
+}

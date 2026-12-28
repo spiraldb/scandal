@@ -32,9 +32,24 @@ use vortex_error::{VortexError, VortexResult, vortex_ensure};
 // ownership of a block or acquiring the announcement lock.
 type User = Arc<(Weak<Block>, Arc<[Weak<Batch>]>, Box<[u32]>)>;
 
-// Only store spans in the pinned root namespace. Files may rebind numbers. The
-// underlying paid allocation owns the credit, even across evictions.
-type Paid = (ByteBuffer, Charge, Option<std::ops::Range<u64>>);
+// Inputs use the pinned root namespace. Decoded values use output
+// ordinal and absolute physical rows within this Gather, across waves.
+enum Held {
+    Input(ByteBuffer),
+    Column(usize, vortex_array::ArrayRef),
+}
+
+impl Held {
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Input(b) => b.len() as u64,
+            Self::Column(_, a) => a.nbytes(),
+        }
+    }
+}
+
+type Paid = (Held, Charge, Option<std::ops::Range<u64>>);
+type Pages = FxHashMap<(usize, u64, u64), Weak<Paid>>;
 type Recent = Vec<(usize, Arc<Paid>)>;
 
 // Scatter can finish many batches on one landing. Let the same
@@ -46,6 +61,7 @@ enum Ready {
 
 pub struct Gather {
     recent: Mutex<Recent>,
+    pages_by_row: Mutex<Pages>,
     incoming: SegQueue<(usize, Arc<Paid>)>,
     active: AtomicBool,
     head: std::sync::atomic::AtomicPtr<Batch>,
@@ -129,6 +145,7 @@ impl Gather {
                 columns,
                 active: false.into(),
                 head: Default::default(),
+                pages_by_row: Default::default(),
                 recent: Default::default(),
                 incoming: Default::default(),
                 scope: Arc::new(scope),
@@ -507,17 +524,41 @@ impl Gather {
     }
 
     fn keep(&self, bytes: &ByteBuffer, next: usize, rows: Option<std::ops::Range<u64>>) {
+        self.retain(Held::Input(bytes.clone()), next, rows);
+    }
+
+    fn retain(&self, value: Held, next: usize, rows: Option<std::ops::Range<u64>>) {
+        // Read buffers carry their own credit. A detached column needs its own.
         let mut credit = self.io.memory.empty();
-        if !credit.extend(size_of::<(Paid, usize)>()) {
+        let weight = match &value {
+            Held::Input(_) => 0,
+            Held::Column(_, a) => a.nbytes() as usize,
+        };
+        if !credit.extend(weight.saturating_add(size_of::<(Paid, usize)>())) {
             return;
         }
-        self.cached.fetch_add(bytes.len() as u64, Relaxed);
-        let paid = Arc::new((bytes.clone(), credit, rows));
+        self.cached.fetch_add(value.bytes(), Relaxed);
+        let paid = Arc::new((value, credit, rows));
+        if let (Held::Column(col, _), _, Some(rows)) = &*paid {
+            self.pages_by_row
+                .lock()
+                .insert((*col, rows.start, rows.end), Arc::downgrade(&paid));
+        }
         self.incoming.push((next, paid));
     }
 
     fn forget(&self, entry: &Arc<Paid>) {
-        self.cached.fetch_sub(entry.0.len() as u64, Relaxed);
+        if let (Held::Column(col, _), _, Some(rows)) = &**entry {
+            let mut pages = self.pages_by_row.lock();
+            let key = (*col, rows.start, rows.end);
+            if pages
+                .get(&key)
+                .is_some_and(|p| p.as_ptr() == Arc::as_ptr(entry))
+            {
+                pages.remove(&key);
+            }
+        }
+        self.cached.fetch_sub(entry.0.bytes(), Relaxed);
     }
 
     // Weak entries never extend a reservation after eviction.
