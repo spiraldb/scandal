@@ -893,3 +893,27 @@ fn lance_snapshot() -> VortexResult<()> {
     check_rows(&[vec![BigInt(2)]], &rows(&conn, &count)?, &count);
     Ok(())
 }
+
+#[test]
+fn lance_snapshot_empty_survives_pruning() -> VortexResult<()> {
+    let dir = tempdir()?;
+    lance_fixture::stage(dir.path())?;
+    lance_fixture::replace(dir.path(), "empty")?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    conn.query("SET threads=1")?;
+    thread_local! {
+        static MANIFEST: std::cell::OnceCell<PathBuf> = const { std::cell::OnceCell::new() };
+    }
+    MANIFEST.with(|p| {
+        p.set(dir.path().join("_versions/18446744073709551611.manifest"))
+            .unwrap()
+    });
+    BEFORE_SCAN.set(Some(|_| {
+        MANIFEST.with(|p| std::fs::remove_file(p.get().unwrap()).unwrap())
+    }));
+    let sql = format!("SELECT key_id FROM next_lance('{}')", dir.path().display());
+    assert!(rows(&conn, &sql)?.is_empty());
+    Ok(())
+}

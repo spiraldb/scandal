@@ -130,16 +130,21 @@ impl Codec for Zipped {
         let (mut repetition, mut definition) = (vec![], vec![]);
         // The fixed payload is known exactly. Spare capacity from geometric
         // growth would follow the vectors into scatter or force another copy.
-        let selected: usize = run.iter().map(|p| p.mask.true_count()).sum();
+        let selected = run
+            .iter()
+            .try_fold(0usize, |n, p| n.checked_add(p.mask.true_count()))
+            .ok_or_else(|| vortex_err!("Lance selection overflow"))?;
         if let Kind::Fixed { stride, .. } = self.kind {
             let bytes = selected
                 .checked_mul(stride - self.control)
                 .ok_or_else(|| vortex_err!("Lance vector size overflow"))?;
             data.try_reserve_exact(bytes).map_err(external)?;
         } else if let Kind::Variable { width, .. } = self.kind {
-            offsets
-                .try_reserve_exact((selected + 1) * width)
-                .map_err(external)?;
+            let bytes = selected
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(width))
+                .ok_or_else(|| vortex_err!("Lance offsets overflow"))?;
+            offsets.try_reserve_exact(bytes).map_err(external)?;
         }
         for piece in run.iter() {
             let bytes = piece.opened;
@@ -149,8 +154,8 @@ impl Codec for Zipped {
                 && all
                 && let Kind::Fixed { stride, .. } = self.kind
             {
-                let start = usize::try_from(piece.rows.start)? * stride;
-                let end = usize::try_from(piece.rows.end)? * stride;
+                let start = byte_offset(piece.rows.start, stride)?;
+                let end = byte_offset(piece.rows.end, stride)?;
                 data.extend_from_slice(
                     bytes
                         .get(start..end)
@@ -166,7 +171,7 @@ impl Codec for Zipped {
                     if !keep {
                         continue;
                     }
-                    at = usize::try_from(row)? * stride;
+                    at = byte_offset(row, stride)?;
                 }
                 let value =
                     self.record(bytes, &mut at, &mut repetition, &mut definition, u16::MAX)?;
@@ -243,6 +248,11 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
     let codec = Arc::new(zipped(pages, layout)?);
     let data = pages.buffer(page, 0)?;
     let stride = if let Kind::Fixed { stride, .. } = codec.kind {
+        // Bound all refined row offsets before building the per-row layout.
+        vortex_ensure!(
+            byte_offset(rows, stride)? <= data.len as usize,
+            "short Lance fixed page"
+        );
         Some(stride as u64)
     } else {
         None
@@ -409,4 +419,15 @@ pub(crate) fn nested(
             data.len() + usize::try_from(items)? * 16 + (usize::try_from(rows)? + 1) * 8,
         ))
     }))
+}
+
+fn byte_offset(row: u64, stride: usize) -> VortexResult<usize> {
+    usize::try_from(row)?
+        .checked_mul(stride)
+        .ok_or_else(|| vortex_err!("Lance byte offset overflow"))
+}
+
+#[test]
+fn fixed_range_cannot_wrap_into_a_short_page() {
+    assert!(byte_offset((usize::MAX / 8) as u64 + 1, 8).is_err());
 }

@@ -47,7 +47,7 @@ impl NextTable {
                     Precision::Exact(n.min(limit.unwrap_or(n)))
                 }
                 Some(n) => Precision::Inexact(n.min(limit.unwrap_or(n))),
-                None => Precision::Inexact(rows.min(limit.unwrap_or(rows))),
+                None => Precision::Absent,
             };
             stats.calculate_total_byte_size(schema);
             return stats;

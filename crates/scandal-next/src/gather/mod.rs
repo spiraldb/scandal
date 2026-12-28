@@ -606,11 +606,20 @@ impl Gather {
         let Some(last) = q.iter().rev().find(|b| value.wanted(b, key)) else {
             return;
         };
+        let mut recent = self.recent.lock();
+        // A split can finish after cancellation admitted another wave.
+        // Add only this split's misses. Paid data always wins.
+        if let Held::Visits(delta) = value
+            && let Some(((held, _), _)) = recent.get_mut(&key)
+        {
+            if let Held::Visits(total) = held {
+                *total = total.saturating_add(delta);
+            }
+            return;
+        }
         self.cached.fetch_add(value.bytes(), Relaxed);
-        let old = self
-            .recent
-            .lock()
-            .insert(key, ((value, credit), Arc::downgrade(last)));
+        let old = recent.insert(key, ((value, credit), Arc::downgrade(last)));
+        drop(recent);
         drop(q);
         if let Some((paid, _)) = old {
             self.release(paid);

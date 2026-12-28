@@ -209,14 +209,10 @@ impl Bound {
                 }
                 paths.push(name.clone());
             }
-            let files = if paths.is_empty() {
-                files
-            } else {
-                make_files(paths)
-            };
+            let files = make_files(paths);
             let rows = snapshot.rows;
             let plan = snapshot.plan(&files.list.pinned, &session, link)?;
-            let rows = rows.map_or_else(|| Cardinality::Estimate(plan.rows()), Cardinality::Exact);
+            let rows = rows.map_or(Cardinality::Estimate(0), Cardinality::Exact);
             let query = current.filter(|_| allow_statistics);
             return Ok(Self::new(files, plan, rows, query, store));
         }
@@ -425,7 +421,7 @@ impl Bound {
         let bind = input.bind_data();
         #[cfg(feature = "_test-harness")]
         if let Some(edit) = crate::native_io::BEFORE_SCAN.take() {
-            edit(&self.files.list.locations[0]);
+            edit(self.files.list.locations.first().map_or("", String::as_str));
         }
         let (filter, advisory, emit, row_number) = bind_output(input, true, output, &[])?;
         let context = input.client_context();

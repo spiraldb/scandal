@@ -79,7 +79,9 @@ impl<'a> Snapshot<'a> {
                     None,
                 ));
             }
-            rows = rows.zip(f.num_rows()).map(|(total, n)| total + n as u64);
+            rows = rows
+                .zip(f.num_rows().filter(|_| f.physical_rows != Some(0)))
+                .map(|(total, n)| total + n as u64);
         }
         Ok(Self {
             root,

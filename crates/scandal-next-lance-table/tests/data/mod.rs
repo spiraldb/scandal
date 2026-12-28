@@ -25,3 +25,13 @@ pub fn publish(root: &Path) -> io::Result<()> {
     let path = root.join("_versions/18446744073709551610.manifest");
     fs::rename(path.with_extension("pending"), path)
 }
+
+// Version 4 with no fragments, or only its first file and no physical_rows.
+pub fn replace(root: &Path, name: &str) -> io::Result<()> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scandal-next-lance-table/tests/data");
+    fs::copy(
+        src.join(name),
+        root.join("_versions/18446744073709551611.manifest"),
+    )?;
+    Ok(())
+}
