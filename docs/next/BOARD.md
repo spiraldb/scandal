@@ -1149,7 +1149,7 @@ Target: at most 8 shared updates for each row group of LIKE, of which none is ma
 - **D103** The full comparison (`rounds/suite.md` on ngates/sn-suite) compares the two engines of scandal-next only. The next full run also has the current Scandal (`old`), DataFusion's and DuckDB's own readers, and Vortex V1 and V2 as arms, and reports name the arms so: *first engine*, *new core*, *current Scandal*.
 - **D104** Gathering dictionaries before they reach the host (`rounds/handed.md` on ngates/sn-handed, 061ff4dc) is refused. The new core hands Parquet joins 2 to 6 times the bytes, 99.3% of it whole dictionaries that the same handoff names several times and nobody copies. Output fell 57% and wall and CPU stayed as they were (7,548 and 7,610 ms, 37,091 and 37,226), DuckDB T9 lost 5.7% CPU. Bytes handed over by reference aren't a cost; they aren't counted as one again. The CPU that DuckDB Parquet loses is elsewhere: in the replay it is the engine's own user time and goes with the number of turns (`duel/real.md`), and the prototype of `duel-joint.md` doesn't have it on P-T6 (353 and 196 ms).
 
-## D90: one price inside a file, and reading ahead stays a rule of its own
+## D105: one price inside a file, and reading ahead stays a rule of its own
 
 What a strip does next is one comparison (`finish.rs`: `rest`, `rank`, `insert`, `gain`): the step that begins the cheapest expected way to finish its rows. Zone maps, finer pages, dictionary entries, summaries, proofs and advice from the host are steps in it. A new kind of evidence states its cost and what it settles. It brings no comparison of its own.
 
