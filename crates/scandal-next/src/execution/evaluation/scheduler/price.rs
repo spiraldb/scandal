@@ -151,7 +151,7 @@ struct Offer {
     history: learn::History,
     joined: bool,
     proof: Proof,
-    wire: f64,
+    count: f64,
 }
 
 // The input stream shares transfer and CPU over its visits. A wave
@@ -285,7 +285,7 @@ impl File {
                 omitted,
                 ..Default::default()
             }, test.is_advice() && required);
-            if fields.is_some() && !test.can_fail() && work.bytes > 0. {
+            if fields.is_some() && !test.can_fail() && (work.bytes > 0. || !self.cold.is_empty()) {
                 streams.push((k, work));
             }
         }
@@ -327,8 +327,9 @@ impl File {
                 let j = page_at(column, bounds.start);
                 let slot = self.inputs[col][j].lock();
                 let Some(input) = slot.as_ref() else { continue };
-                if input.finer.is_none() && !terms[k].omitted {
-                    pages.push((k, col, j, work.bytes));
+                if work.bytes > 0. && input.finer.is_none() && !terms[k].omitted {
+                    let page = price.inputs(input.args.iter().filter(|a| unpaid(a)).map(|a| a.0.span.len));
+                    pages.push((k, col, j, link.cost_ns(page.bytes, 0., 0, page.cpu_ns)));
                 }
                 let mut offer = |map: Option<usize>, kind, args: &[Piece], count: f64| {
                     let key = (id, col, kind);
@@ -344,6 +345,7 @@ impl File {
                             rest.cpu_ns -= step.cpu_ns - history.cpu / workers;
                         }
                     }
+                    if work.bytes == 0. && step.bytes > 0. { return }
                     let proof = price.offer(step, rest, visits, count, history.rates());
                     let ready = joined && bills[head].is_empty();
                     let age = book.at(Goal::Test(id), history.version).opportunities;
@@ -353,8 +355,7 @@ impl File {
                         best = q;
                         winner = Some(offers.len());
                     }
-                    let wire = link.cost_ns(step.bytes, 0., 0, step.cpu_ns) / count;
-                    offers.push(Offer { k, map, args: args.to_vec(), key, history, joined, proof, wire });
+                    offers.push(Offer { k, map, args: args.to_vec(), key, history, joined, proof, count });
                 };
                 if program.dictionary_column(id) == Some(col) && let Some(entries) = input.entries(d) {
                     let shared = matches!(column.1.shape(), Shape::Dict { .. });
@@ -377,30 +378,44 @@ impl File {
         // A shared map prices all its visits at purchase. A subscriber
         // must not spend that same trip again for each page in turn.
         let exact = winner.is_none();
-        let flight = winner.map_or_else(|| queued > 0 || pages.iter().any(|p| p.0 == head),
-            |w| !offers[w].joined && offers[w].args.iter().any(|a| a.1.get().is_none()));
-        let mut room = d.reads.saturating_sub(d.io.link.flying() + 1);
-        if let Some(out) = &mut fields && room > 0 && wait > 0. && flight {
+        let start = winner.map_or_else(|| pages.iter().any(|p| p.0 == head),
+            |w| offers[w].args.iter().any(unpaid));
+        let flying = d.io.link.flying();
+        let mut room = d.reads.saturating_sub(flying + usize::from(start));
+        if let Some(out) = &mut fields && room > 0 && wait > 0.
+            && winner.is_none_or(|w| !offers[w].joined)
+        {
+            // A fresh read covers a trip. An older one covers only
+            // the time still left to its estimated landing.
+            let trip = wait * visits;
+            let paid = if start || !out.wants.is_empty() || d.io.count.load(Acquire) != 0 {
+                trip
+            } else if flying != 0 {
+                (trip - out.at.saturating_sub(d.io.traffic.started.load(Relaxed)) as f64).max(0.)
+            } else { 0. };
+            let out = &mut out.wants;
             let mut live = 1. - winner.map_or(terms[head].reject, |w| {
                 let h = offers[w].history;
                 if h.trials == 0 { 0.5 } else { h.rates().1 }
             });
             for (index, a) in offers.iter().enumerate() {
-                if room == 0 || live <= 0. { break }
-                if winner == Some(index) || a.joined || a.proof.step <= a.wire { continue }
-                let mut proof = Proof { step: a.wire / live, ..a.proof };
+                if room == 0 || paid == 0. || live <= 0. { break }
+                if winner == Some(index) || a.joined || !a.args.iter().any(unpaid) { continue }
+                let cost = (a.proof.step - paid / a.count).max(0.);
+                let mut proof = Proof { step: cost / live, ..a.proof };
                 // The exact winner has already paid for its first inputs.
                 // A proof can still save later pages or the decoding.
-                let paid = winner.is_none() && a.k == head;
-                if paid {
-                    let Some(&(_, _, _, bytes)) = pages.iter().find(|p| p.0 == head) else { continue };
-                    let cost = wait + link.cost_ns(bytes, 0., 0, request) / visits;
-                    proof.step = cost + a.wire;
-                    proof.residual = (proof.residual - cost).max(0.);
+                let prepaid = winner.is_none() && a.k == head;
+                if prepaid {
+                    let first = pages.iter().filter(|p| p.0 == head).map(|p| p.3).sum::<f64>();
+                    if first == 0. { continue }
+                    let sunk = wait + first / visits;
+                    proof.step = sunk + cost;
+                    proof.residual = (proof.residual - sunk).max(0.);
                 }
                 let age = book.at(Goal::Test(a.key.0), a.history.version).opportunities;
                 if proof.bid(&plan, a.k, a.history, age, false, false).is_some() {
-                    if paid {
+                    if prepaid {
                         winner = Some(index);
                         for &(_, col, j, _) in pages.iter().filter(|p| p.0 == head) {
                             out.push(Want::Page(col, j, false));
@@ -411,10 +426,9 @@ impl File {
                     room -= 1;
                 }
             }
-            for (k, col, j, bytes) in pages {
+            for (k, col, j, wire) in pages {
                 if room == 0 || exact && k == head { continue }
-                let wire = link.cost_ns(bytes, 0., 0, request);
-                if live * wait > (1. - live) * wire {
+                if live * paid / visits > (1. - live) * (wire + (trip - paid) / visits) {
                     out.push(Want::Page(col, j, false));
                     room -= 1;
                 }
@@ -460,7 +474,7 @@ impl File {
         } else {
             (Goal::Entries, Trial::Entries(buy, key.1))
         };
-        fields.unwrap().push(Want::Evidence(i, Some(goal), args));
+        fields.unwrap().wants.push(Want::Evidence(i, Some(goal), args));
         *self.strip(i).trial.lock() = Some(trial);
         None
     }

@@ -81,7 +81,7 @@ impl File {
                 for (col, c) in cols.iter().enumerate() {
                     for j in covering(c, &strip.rows) {
                         if state.0.overlaps_range(c.2[j].rows.clone()) {
-                            fields.push(Want::Page(col, j, false))
+                            fields.wants.push(Want::Page(col, j, false))
                         }
                     }
                 }
@@ -159,7 +159,7 @@ impl File {
             self.send(push, goal, i..i + 1)
         }
         for (col, j) in need {
-            cols[col].2[j].require((Some(goal), i), fields, &Want::Page(col, j, true), |u| {
+            cols[col].2[j].require((Some(goal), i), &mut fields.wants, &Want::Page(col, j, true), |u| {
                 self.resume(push, u, col)
             });
         }
@@ -339,7 +339,7 @@ impl File {
                     if c.2[j].rows.end > strip.rows.end
                         && state.0.overlaps_range(c.2[j].rows.clone())
                     {
-                        fields.push(Want::Page(col, j, false));
+                        fields.wants.push(Want::Page(col, j, false));
                     }
                 }
             }
@@ -399,7 +399,7 @@ impl File {
         used: bool,
     ) {
         if used {
-            self.cols[col].2[j].require((None, j), fields, &Want::Page(col, j, true), |u| {
+            self.cols[col].2[j].require((None, j), &mut fields.wants, &Want::Page(col, j, true), |u| {
                 self.resume(push, u, col)
             })
         } else {

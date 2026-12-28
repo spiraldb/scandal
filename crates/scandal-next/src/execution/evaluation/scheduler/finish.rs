@@ -60,22 +60,17 @@ impl<'a> Finish<'a> {
             if t.omitted {
                 continue;
             }
-            if force.is_some_and(|(k, _)| k != i) {
-                if self.shared.is_empty() {
-                    prefix = prefix.then(t);
-                }
-                continue;
-            }
+            let legal = force.is_none_or(|(k, _)| k == i) && (best.0 == usize::MAX || !t.guarded);
             if self.shared.is_empty() {
                 // Swapping past the prefix leaves both survival products
                 // unchanged. The suffix cancels from the difference in F.
                 let original = prefix.then(t);
                 let delta = t.then(prefix).total() - original.total();
-                if best.0 == usize::MAX || !t.guarded && delta < best.1 {
+                if legal && (best.0 == usize::MAX || delta < best.1) {
                     best = (i, delta);
                 }
                 prefix = original;
-            } else if best.0 == usize::MAX || !t.guarded {
+            } else if legal {
                 // A move may change the first buyer of an input.
                 let mut sum = Term::default();
                 for j in std::iter::once(i).chain((0..self.terms.len()).filter(|&j| j != i)) {

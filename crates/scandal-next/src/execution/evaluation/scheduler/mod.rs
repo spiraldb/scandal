@@ -140,7 +140,11 @@ enum Want {
     Page(usize, usize, bool),
     Evidence(usize, Option<Goal>, Args),
 }
-type Fields = Vec<Want>;
+#[derive(Default)]
+struct Fields {
+    at: u64,
+    wants: Vec<Want>,
+}
 
 fn halfway(mean: u64, ns: u64) -> u64 {
     if mean == 0 { ns } else { mean.midpoint(ns) }
@@ -673,7 +677,7 @@ impl Scheduler {
                 if matches!(goal, Goal::Describe) {
                     self.describe(g, &expose, after)?;
                 } else if let Some(file) = self.active[g].load_full() {
-                    let mut fields = vec![];
+                    let mut fields = Fields { at: begin, wants: vec![] };
                     file.run(
                         self,
                         goal,
@@ -685,7 +689,7 @@ impl Scheduler {
                         seat,
                         now,
                     )?;
-                    if !fields.is_empty() {
+                    if !fields.wants.is_empty() {
                         self.offer(file.offer(self, fields, after))
                     }
                 }

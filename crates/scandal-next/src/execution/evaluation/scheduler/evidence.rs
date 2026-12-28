@@ -123,7 +123,7 @@ impl File {
         after: &Await<'_, Op, Seat, ScanTypes>,
     ) -> Args {
         let mut pending = vec![];
-        for want in fields {
+        for want in fields.wants {
             let (col, i, open) = match want {
                 Want::Page(col, i, open) => (col, i, open),
                 Want::Evidence(i, goal, args) => {

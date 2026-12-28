@@ -19,6 +19,7 @@ pub(crate) struct Traffic {
     /// Reads and bytes of the scan, for the host's metrics.
     pub issued: [AtomicU64; 3],
     pub flying: AtomicUsize,
+    pub started: AtomicU64,
     pub overlap: AtomicU64,
     pub withdrawn: AtomicU64,
     pub abandoned: AtomicU64,
@@ -612,6 +613,7 @@ pub(crate) trait Driver: Sized {
             drop(queue);
             return None;
         }
+        self.reads().traffic.started.store(now, Relaxed);
         self.reads().link.issue();
         self.reads().traffic.issue(len, bridged);
         self.reads().traffic.flying.fetch_add(len as usize, Relaxed);

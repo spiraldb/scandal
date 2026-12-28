@@ -29,20 +29,13 @@ impl Learn {
     }
 
     fn update(&self, version: u64, change: impl Fn(&mut History) -> bool) -> bool {
-        loop {
-            let old = self.0.load();
-            if old.as_ref().is_some_and(|h| h.version > version) {
-                return false;
-            }
-            let mut h = Self::at(&old, version);
-            if !change(&mut h) {
-                return false;
-            }
-            let previous = self.0.compare_and_swap(&old, Some(Arc::new(h)));
-            if previous.as_ref().map(Arc::as_ptr) == old.as_ref().map(Arc::as_ptr) {
-                return true;
-            }
-        }
+        let mut won = false;
+        self.0.rcu(|old| {
+            let mut h = Self::at(old, version);
+            won = old.as_ref().is_none_or(|o| o.version <= version) && change(&mut h);
+            if won { Some(Arc::new(h)) } else { old.clone() }
+        });
+        won
     }
 
     pub fn reserve(&self, priced: History) -> bool {

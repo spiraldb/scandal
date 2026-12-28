@@ -159,24 +159,21 @@ impl<K: Eq + Hash + Copy> Rates<K> {
 }
 
 impl Filter {
-    // Unlike a required term, an untried option gets its prior only
-    // through the probe budget. An observed zero stays zero.
+    // A short residual supplies real row observations even if it
+    // says little about clearing a page. Only required tests use a
+    // prior. For optional work the probe budget funds exploration.
     pub fn observed(&self) -> (f64, f64) {
-        let cut = self.rejected as f64 / self.rows.max(1) as f64;
-        let empty = self.cleared / (self.cleared + (self.history.trials - self.empty) as f64).max(1.);
-        (cut, empty.min(cut))
+        self.estimate(0.)
     }
 
-    /// Compare stretches at the point the condition actually ran.
     pub(crate) fn rejection(&self) -> (f64, f64) {
-        let f = self;
-        if f.history.trials == 0 {
-            return (0.5, 0.5);
-        };
-        // A short residual supplies real row observations even if
-        // it says very little about clearing an entire page.
-        let cut = (f.rejected as f64 + 0.5) / (f.rows as f64 + 1.);
-        let empty = (f.cleared + 0.5) / (f.cleared + (f.history.trials - f.empty) as f64 + 1.);
+        self.estimate(1.)
+    }
+
+    fn estimate(&self, prior: f64) -> (f64, f64) {
+        let fraction = |n: f64, total: f64| (n + prior / 2.) / (total + prior).max(1.);
+        let cut = fraction(self.rejected as f64, self.rows as f64);
+        let empty = fraction(self.cleared, self.cleared + (self.history.trials - self.empty) as f64);
         (cut, empty.min(cut))
     }
 
