@@ -239,11 +239,12 @@ fn project_children(
             vortex_bail!("incomplete DuckDB projection")
         };
         *tree = rest;
-        let Some((name, output)) = children.get_mut(index as usize) else {
+        let index = usize::try_from(index)?;
+        let Some((name, output)) = children.get_mut(index) else {
             vortex_bail!("invalid DuckDB child index")
         };
         let child = fields
-            .field_by_index(index as usize)
+            .field_by_index(index)
             .vortex_expect("checked index");
         *output = project_children(get_item(name.clone(), expr.clone()), &child, n, tree)?;
     }
@@ -263,7 +264,8 @@ pub(crate) fn bind_output(
     let mut tree = init_input.extracts();
     while let Some((&[index, count], rest)) = tree.split_first() {
         tree = rest;
-        let field = &mut columns.to_mut()[index as usize];
+        let field = columns.to_mut().get_mut(usize::try_from(index)?)
+            .ok_or_else(|| vortex_error::vortex_err!("invalid DuckDB projection column"))?;
         field.projection_expr = Some(project_children(
             field.expression(),
             &field.dtype,
