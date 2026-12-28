@@ -46,7 +46,7 @@
     - Then run one real query that contains it, to see that the gain arrives. Stop when the answer is clear. Treat differences under about 3% as none.
     - Never wait for a quiet machine, and don't sweep queries, formats, hosts and worker counts to look for problems. The full comparison runs once, on the merged branch, with repeats only where the difference is over 10%.
     - Measure from one worker up to the core count, never beyond it.
-    - Published numbers use scale factor 10 or larger for TPC-H and TPC-DS, and all 100 million rows for ClickBench, on local disks and on object storage alike. Smaller data is for development only: there fixed costs and single round trips decide, not scanning. Say when object storage was simulated.
+    - Published numbers use scale factor 10 or larger for TPC-H and TPC-DS, and all 100 million rows for ClickBench, on local disks and on object storage alike. Smaller data is for development only: there fixed costs and single round trips decide, not scanning. Say when object storage was simulated. Tables have several files each, as real ones do: one file per table hides what the planner and the pushdowns lose when footers are still unread.
     - Judge remote storage by reads, bytes and the number of waits in sequence.
 11. **Working with several agents**
     - The orchestrator decides, checks claims against code and data, and integrates. Before accepting a design, compare it line by line with `docs/next/owner.md` where that page exists. Departing from it is a question for the owner.
