@@ -1,8 +1,12 @@
+#![cfg(test)]
+
 use std::fs::File;
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Int64Type, UInt64Type};
 use arrow_array::{Int64Array, RecordBatch};
-use datafusion::common::Result;
+use datafusion::common::{Result, exec_datafusion_err};
 use datafusion::execution::TaskContext;
 use futures::TryStreamExt;
 use parquet::arrow::ArrowWriter;
@@ -24,7 +28,7 @@ async fn independent_epochs() -> Result<()> {
     let task = TaskContext::default();
     let (table, task) = (&table, &task);
     let epoch = |i: u64| async move {
-        let mut take = table.take(vec![0], &task).await?;
+        let mut take = table.take(vec![0], task).await?;
         take.announce(1, Arc::from([i, i]))?;
         take.announce(
             2,
@@ -39,7 +43,11 @@ async fn independent_epochs() -> Result<()> {
         take.cancel(1);
         take.announce(3, Arc::from([9]))?;
         take.end();
-        let (id, rows, missing) = take.arrow().try_next().await?.unwrap();
+        let (id, rows, missing) = take
+            .arrow()
+            .try_next()
+            .await?
+            .ok_or_else(|| exec_datafusion_err!("missing announced batch"))?;
         assert_eq!(id, 2);
         assert_eq!(missing, [1, 3]);
         assert_eq!(
@@ -47,7 +55,13 @@ async fn independent_epochs() -> Result<()> {
             &Int64Array::from(vec![107, i as i64, i as i64])
         );
         if i != 0 {
-            assert_eq!(take.try_next().await?.unwrap().id, 3);
+            assert_eq!(
+                take.try_next()
+                    .await?
+                    .ok_or_else(|| exec_datafusion_err!("missing announced batch"))?
+                    .id,
+                3
+            );
             assert!(take.try_next().await?.is_none());
         }
         Ok::<_, datafusion::common::DataFusionError>(())
@@ -103,7 +117,7 @@ async fn sql_positions() -> Result<()> {
             vec![1, 6],
         ),
         (
-            format!("select cast(p as bigint) from t where x=6"),
+            "select cast(p as bigint) from t where x=6".into(),
             vec![high as i64],
         ),
         ("select x from t where p=2".into(), vec![2]),
@@ -134,9 +148,7 @@ async fn sql_positions() -> Result<()> {
             .iter()
             .flat_map(|b| {
                 b.column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
+                    .as_primitive::<Int64Type>()
                     .values()
                     .iter()
                     .copied()
@@ -180,9 +192,7 @@ async fn iceberg_keeps_physical_lanes() -> Result<()> {
         .iter()
         .flat_map(|b| {
             b.column(0)
-                .as_any()
-                .downcast_ref::<arrow_array::UInt64Array>()
-                .unwrap()
+                .as_primitive::<UInt64Type>()
                 .values()
                 .iter()
                 .copied()
@@ -193,7 +203,11 @@ async fn iceberg_keeps_physical_lanes() -> Result<()> {
     let mut take = table.take(vec![0], &ctx.task_ctx()).await?;
     take.announce(1, Arc::from([live, live - 1, live, u64::MAX]))?;
     take.end();
-    let (_, batch, missing) = take.arrow().try_next().await?.unwrap();
+    let (_, batch, missing) = take
+        .arrow()
+        .try_next()
+        .await?
+        .ok_or_else(|| exec_datafusion_err!("missing announced batch"))?;
     assert_eq!(missing, [1, 3]);
     assert_eq!(batch.column(0).as_ref(), &Int64Array::from(vec![14, 14]));
     Ok(())
