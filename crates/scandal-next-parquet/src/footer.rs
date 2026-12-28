@@ -110,7 +110,16 @@ pub fn open_with(
     session: &VortexSession,
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
-    open_file(Span::trailer(object, len), session, None, false, true, bind)
+    open_tail_with(Span::trailer(object, len), session, bind)
+}
+
+/// Bind a table from a suffix priced across its data files.
+pub fn open_tail_with(
+    tail: Span,
+    session: &VortexSession,
+    bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
+) -> Cell<Arc<Plan>> {
+    open_file(tail, session, None, false, true, bind)
 }
 
 /// Parse the selected suffix, retaining any bytes before the metadata.

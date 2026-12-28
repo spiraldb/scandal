@@ -125,7 +125,8 @@ impl NextTable {
         let filter = PushedPredicate::bind_conjunction(filters, &table.dtype).map_err(to_df)?;
         let listing = list
             .whole(session, |size| {
-                table.manifests(size, filter.as_ref(), session)
+                let link = if list.are_local() { Default::default() } else { list.2.estimate() };
+                table.manifests_with_link(size, filter.as_ref(), session, link)
             })
             .await
             .map_err(to_df)?;
