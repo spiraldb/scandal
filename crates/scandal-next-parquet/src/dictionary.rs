@@ -4,6 +4,7 @@ use std::sync::Arc;
 use vortex_error::VortexExpect;
 
 use bytes::Bytes;
+use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::file::metadata::ColumnChunkMetaData;
 use scandal_next::plan::{Buffer, Cell, ColumnPlan, Span, Step};
@@ -27,6 +28,62 @@ pub(crate) struct Dictionary {
 }
 
 impl Dictionary {
+    /// Estimate the population of a string dictionary from the footer alone.
+    /// A b-bit packed stream suggests between 2^(b-1)+1 and 2^b entries.
+    /// RLE can make the stream much smaller, and page headers, levels or a
+    /// plain fallback can make it larger. This supplies no bound.
+    pub(crate) fn estimated_distinct(chunk: &ColumnChunkMetaData) -> Option<u64> {
+        let stats = chunk.statistics()?;
+        if stats.distinct_count_opt().is_some()
+            || !chunk.encodings_mask().is_set(Encoding::RLE_DICTIONARY)
+            || chunk
+                .page_encoding_stats_mask()
+                .is_some_and(|pages| !pages.is_only(Encoding::RLE_DICTIONARY))
+        {
+            return None;
+        }
+        let rows = u64::try_from(chunk.num_values())
+            .ok()?
+            .checked_sub(stats.null_count_opt()?)?;
+        let dictionary = u64::try_from(
+            chunk
+                .data_page_offset()
+                .checked_sub(chunk.dictionary_page_offset()?)?,
+        )
+        .ok()?;
+        let raw = u64::try_from(chunk.uncompressed_size()).ok()?;
+        let compressed = u64::try_from(chunk.compressed_size()).ok()?;
+        // Start with the on-disk dictionary size. Compression may hide
+        // some of its cost, but every PLAIN string needs a u32 prefix.
+        let width = raw
+            .checked_sub(dictionary)?
+            .checked_mul(8)?
+            .checked_div(rows)?;
+        if width > u64::from(u32::BITS) || (1_u64 << width) > rows {
+            return None;
+        }
+        let prefix = u64::from(u32::BITS / 8);
+        let bits = raw.checked_mul(8)?;
+        let width = (1..=width).rev().find(|&b| {
+            let minimum = (1_u64 << (b - 1)) + 1;
+            bits - b * rows >= 8 * prefix * minimum
+        })?;
+        let capacity = 1_u64 << width;
+        // Decline a compressed stream fitting a narrower width, or a
+        // dictionary too large for this many typical strings. The longer
+        // endpoint is just a sample of their length.
+        let len = stats
+            .min_bytes_opt()?
+            .len()
+            .max(stats.max_bytes_opt()?.len());
+        let entry = prefix.checked_add(u64::try_from(len).ok()?)?;
+        let data_bits = compressed.checked_sub(dictionary)?.checked_mul(8)?;
+        if data_bits <= (width - 1) * rows || dictionary > capacity.checked_mul(entry)? {
+            return None;
+        }
+        Some(capacity.midpoint(capacity / 2 + 1))
+    }
+
     pub fn new(
         span: Span,
         embedded: Option<Cell<ByteBuffer>>,

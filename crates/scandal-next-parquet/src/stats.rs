@@ -25,6 +25,7 @@ use vortex_array::{ArrayRef, IntoArray};
 use vortex_error::{VortexResult, vortex_err};
 
 use crate::chunk::Chunk;
+use crate::dictionary::Dictionary;
 use crate::footer::Footer;
 use crate::pages::PageIndex;
 
@@ -227,6 +228,13 @@ pub(crate) fn group_table(
         ),
         null_count: Some(counts(nulls.iter())),
         nan_count: Some(counts(nans.iter())),
+        estimated_distinct: matches!(column.dtype, DType::Utf8(_)).then(|| {
+            counts(
+                groups
+                    .iter()
+                    .map(|g| Dictionary::estimated_distinct(g.column(leaf))),
+            )
+        }),
         distinct_count: Some(counts(
             groups
                 .iter()
