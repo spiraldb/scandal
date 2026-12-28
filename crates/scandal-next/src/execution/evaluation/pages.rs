@@ -269,8 +269,19 @@ impl Program {
                     let Some(top) = req.top_field_ordinal() else {
                         return false;
                     };
-                    field.path.first() != Some(&top)
-                        || req.func().is::<NullCount>()
+                    if field.path.first() != Some(&top) {
+                        return true;
+                    }
+                    // A placeholder may stand in for descendants of a counted
+                    // struct, never for the counted child or its ancestors.
+                    if field.path.len() > 1
+                        && req
+                            .pure_field_path()
+                            .is_some_and(|p| p.parts().len() >= field.path.len())
+                    {
+                        return false;
+                    }
+                    req.func().is::<NullCount>()
                         || req.func().is::<Count>() && !req.input_dtype().is_float()
                 })
             {
