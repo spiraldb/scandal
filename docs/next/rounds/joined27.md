@@ -12,7 +12,7 @@ fuzz with 16 codegen units and debug assertions. Seeds run in disjoint
 processes. The Iceberg generator advances one continuous random stream.
 Host aggregates count 40 inputs × 50 SQL comparisons each.
 
-## Gate so far
+## Gate
 
 Elapsed times include builds. Stages overlap. Eight workspace failures passed
 in 11 targeted tests, including the new multi-input regression.
@@ -41,3 +41,16 @@ in 11 targeted tests, including the new multi-input regression.
   the tighter global guard requirement for multiple partitions.
 * Check the actual footer suffix through shared cells and test that a useless
   Bloom filter is tried then skipped without prescribing a retry schedule.
+
+## Optimised campaigns
+
+|Step|Result|Build|Run|
+|---|---|---:|---:|
+|Workspace|31 generators, 121 parts passed|42m13s|7m42s|
+|DuckDB aggregate|4 parts passed|11m19s|7s|
+|Ignored mixed differential|2,000 each with and without pages|reused|3s|
+
+All 32 regular campaigns covered 2,000 cases each. Both aggregate campaigns
+passed 2,000 SQL comparisons over 40 seeds. The DuckDB workspace needed its
+own fuzz profile. Final format and DuckDB lint checks passed in 6s and 69s.
+Total elapsed from merge start through last test 62m30s. No query comparison.
