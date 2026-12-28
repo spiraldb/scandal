@@ -48,7 +48,7 @@ impl NextExec {
         if !self.filters.is_empty() {
             return true;
         }
-        if self.exact_rows().is_some() || range.start == 0 {
+        if self.table.0.plan.is_dense() || range.start == 0 {
             return false;
         }
         // An offset is a physical address only through the known dense prefix.

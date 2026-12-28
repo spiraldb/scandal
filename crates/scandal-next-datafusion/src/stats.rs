@@ -23,39 +23,15 @@ impl NextTable {
         limit: Option<usize>,
     ) -> Statistics {
         let mut stats = Statistics::new_unknown(schema);
-        // Directory addresses include holes. Their extent says nothing about cardinality.
-        if self.0.files.len() > 1 && self.0.known_rows.is_none() {
-            return stats;
-        }
-        let Ok(rows) = usize::try_from(self.0.plan.rows()) else {
-            return stats;
-        };
-        let Some(columns) = &self.0.columns else {
-            let live = self.0.known_rows.or_else(|| {
-                self.0
-                    .plan
-                    .resident_rows(&self.0.session)
-                    .and_then(|n| usize::try_from(n).ok())
-            });
-            for (field, column) in schema.fields().iter().zip(&mut stats.column_statistics) {
-                if !field.is_nullable() {
-                    column.null_count = Precision::Exact(0);
-                }
-            }
-            stats.num_rows = match live {
-                Some(n) if filters.is_empty() && !dynamic => {
-                    Precision::Exact(n.min(limit.unwrap_or(n)))
-                }
-                Some(n) => Precision::Inexact(n.min(limit.unwrap_or(n))),
-                None => Precision::Absent,
-            };
-            stats.calculate_total_byte_size(schema);
-            return stats;
-        };
+        let plan = &self.0.plan;
+        let input = self.0.known_rows
+            .map(|n| Cardinality::Exact(n as u64))
+            .or_else(|| plan.resident_cardinality(&self.0.session));
+        let live = input.and_then(Cardinality::exact_rows);
         // The first lookup visits the footer through the store and
         // publishes its zones for both planning and execution.
         let column = |index: usize| {
-            columns[index].get_or_init(|| {
+            self.0.columns[index].get_or_init(|| {
                 let field = self.0.schema.field(index);
                 let mut ctx = self.0.session.create_execution_ctx();
                 let mut stats = self.column(&self.0.plan, index, field, &mut ctx);
@@ -69,34 +45,39 @@ impl NextTable {
         let filtered = !filters.is_empty();
         // Selection precedes LIMIT. Price only predicates the host no
         // longer costs, including on fields absent from the projection.
-        let estimate = Cardinality::Exact(rows as u64).filtered(
-            dtype,
-            filters
-                .iter()
-                .filter(|p| !p.has_residual())
-                .map(PushedPredicate::expr),
-            |field| {
-                let Some(dtype) = dtype.as_struct_fields().field_by_index(field.0) else {
-                    return Default::default();
+        if let Some(input) = input {
+            let estimate = input.filtered(
+                dtype,
+                filters
+                    .iter()
+                    .filter(|p| !p.has_residual())
+                    .map(PushedPredicate::expr),
+                |field| {
+                    let Some(dtype) = dtype.as_struct_fields().field_by_index(field.0) else {
+                        return Default::default();
+                    };
+                    let Some(table) = plan.resident_zones(field, &self.0.session) else {
+                        return Default::default();
+                    };
+                    table.column_facts(&dtype, &mut self.0.session.create_execution_ctx())
+                },
+            );
+            if let Ok(rows) = usize::try_from(estimate.rows()) {
+                let count = rows.min(limit.unwrap_or(rows));
+                stats.num_rows = if filtered || dynamic || live.is_none() {
+                    Precision::Inexact(count)
+                } else {
+                    Precision::Exact(count)
                 };
-                let Some(table) = self.0.plan.resident_zones(field, &self.0.session) else {
-                    return Default::default();
-                };
-                table.column_facts(&dtype, &mut self.0.session.create_execution_ctx())
-            },
-        );
-        let count = usize::try_from(estimate.rows())
-            .unwrap_or(rows)
-            .min(limit.unwrap_or(rows));
-        stats.num_rows = if filtered || dynamic {
-            Precision::Inexact(count)
-        } else {
-            Precision::Exact(count)
-        };
-        stats.calculate_total_byte_size(schema);
+                stats.calculate_total_byte_size(schema);
+            }
+        }
+        let bound = plan.row_bound();
+        let selected = filtered || dynamic || live != Some(bound)
+            || limit.is_some_and(|n| (n as u64) < bound);
         for (&index, out) in projection.iter().zip(&mut stats.column_statistics) {
             let column = column(index);
-            *out = if filtered || dynamic || count < rows {
+            *out = if selected {
                 column.clone().to_inexact()
             } else {
                 column.clone()
@@ -113,7 +94,17 @@ impl NextTable {
         ctx: &mut ExecutionCtx,
     ) -> ColumnStatistics {
         if let Some(table) = plan.resident_zones(FieldOrdinal(index), &self.0.session) {
-            return Self::summarize(&table, field, ctx);
+            let mut stats = Self::summarize(&table, field, ctx);
+            // Without record counts an all-null partition spans holes.
+            if !plan.is_dense() && plan.row_bound() == plan.rows()
+                && stats.null_count != Precision::Exact(0)
+            {
+                stats.null_count = Precision::Absent;
+            }
+            return stats;
+        }
+        if !plan.is_dense() {
+            return ColumnStatistics::new_unknown();
         }
         // Multiple files have a common concat above their individual footer evidence.
         let Shape::Concat { row_ends, .. } = plan.shape() else {
@@ -143,7 +134,7 @@ impl NextTable {
         {
             stats.null_count = Precision::Exact(n);
         }
-        let Some((min, max)) = table.exact_bounds() else {
+        let Some((min, max)) = table.bounds() else {
             return stats;
         };
         let field = field.clone().with_nullable(true);
@@ -178,8 +169,13 @@ impl NextTable {
                 other => other,
             }
         };
-        stats.min_value = bound(min, true).map_or(Precision::Absent, Precision::Exact);
-        stats.max_value = bound(max, false).map_or(Precision::Absent, Precision::Exact);
+        let precision: fn(ScalarValue) -> Precision<ScalarValue> = if table.exact_bounds().is_some() {
+            Precision::Exact
+        } else {
+            Precision::Inexact
+        };
+        stats.min_value = bound(min, true).map_or(Precision::Absent, precision);
+        stats.max_value = bound(max, false).map_or(Precision::Absent, precision);
         stats
     }
 }
@@ -280,7 +276,6 @@ mod tests {
         {
             let inner = Arc::get_mut(&mut table.0).unwrap();
             inner.plan = Arc::new(Plan::deletes(Arc::clone(&inner.plan), Arc::new(flags)).unwrap());
-            inner.columns = None;
         }
 
         let stats = table.statistics(&[], &Schema::empty(), &[], false, None);

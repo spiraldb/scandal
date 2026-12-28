@@ -1210,6 +1210,11 @@ impl Plan {
         field: FieldOrdinal,
         session: &VortexSession,
     ) -> Option<Arc<ZoneTable>> {
+        // Deletion only narrows the input domain. These are physical
+        // statistics, and a selection cannot claim the extrema still occur.
+        if let Shape::Deletes { child, .. } = self.shape() {
+            return child.resident_zones(field, session);
+        }
         let zones = self.resident_path(&[field], session)?;
         // Execution proofs use addresses. Planning counts records, including
         // for an all-null zone whose proof spans an entire reserved slot.

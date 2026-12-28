@@ -384,7 +384,7 @@ async fn planning_reads_only_the_schema_footer() {
         .compute(plan.as_ref(), &StatisticsArgs::new())
         .unwrap();
     assert_eq!(before, schema_io);
-    assert_eq!(stats.num_rows, Precision::Absent);
+    assert_eq!(stats.num_rows, Precision::Inexact(40_002));
     assert_eq!(stats.column_statistics[0].null_count, Precision::Absent);
     assert_eq!(stats.column_statistics[1].max_value, Precision::Absent);
     for sql in ["SELECT a FROM t WHERE a > 100", "SELECT a FROM t LIMIT 5"] {
@@ -896,6 +896,17 @@ async fn sources_union_by_name() {
         .await
         .unwrap();
     }
+    let plan = ctx
+        .sql(&format!("select id from next_parquet('{base}')"))
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let stats = StatisticsContext::new()
+        .compute(leaf(&plan), &StatisticsArgs::new())
+        .unwrap();
+    assert_eq!(stats.num_rows, Precision::Exact(2));
     let expected = text(&ctx, "select * from (values (42::bigint,'a',null::int),(9000000000,'b',3)) as t(id,v,n) order by id").await;
     let actual = text(
         &ctx,
@@ -1147,4 +1158,78 @@ async fn directory_nullability_includes_later_files() {
         )
         .await
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iceberg_statistics_use_records_and_keep_deletes_uncertain() {
+    let ctx = SessionContext::new();
+    scandal_next_datafusion::register_table_functions(&ctx);
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../scandal-next-iceberg/tests/data/address/metadata/v2.metadata.json"
+    );
+    for (selector, count) in [(",9", Precision::Exact(2)), ("", Precision::Inexact(2))] {
+        let sql = format!("SELECT * FROM next_iceberg('{path}'{selector})");
+        let plan = ctx
+            .sql(&sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let stats = StatisticsContext::new()
+            .compute(leaf(&plan), &StatisticsArgs::new())
+            .unwrap();
+        assert_eq!(stats.num_rows, count);
+        if selector.is_empty() {
+            let part = &stats.column_statistics[3];
+            let seven = Precision::Inexact(ScalarValue::Int32(Some(7)));
+            assert_eq!(part.min_value, seven);
+            assert_eq!(part.max_value, seven);
+            // No manifest metric distinguishes a stored value from a schema default.
+            assert_eq!(stats.column_statistics[2].max_value, Precision::Absent);
+        }
+    }
+}
+
+#[tokio::test]
+async fn partition_statistics_need_no_sibling_footer() {
+    let dir = TempDir::new().unwrap();
+    let (paths, _) = write(&dir, 2, 10);
+    let mut locations = vec![];
+    for (year, path) in [1999, 2000].into_iter().zip(paths) {
+        let base = dir.path().join(format!("year={year}"));
+        std::fs::create_dir(&base).unwrap();
+        let file = base.join("a.parquet");
+        std::fs::rename(path, &file).unwrap();
+        locations.push(file.to_string_lossy().into_owned());
+    }
+    let ctx = SessionContext::new();
+    let table = NextTable::open_partitioned(
+        &ctx.state(),
+        locations,
+        &[("year".to_string(), arrow_schema::DataType::Int64)],
+        None,
+    )
+    .await
+    .unwrap();
+    let before = table.files().io();
+    ctx.register_table("p", Arc::new(table.clone())).unwrap();
+    let plan = ctx
+        .sql("SELECT year FROM p WHERE year=1999")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let stats = StatisticsContext::new()
+        .compute(leaf(&plan), &StatisticsArgs::new())
+        .unwrap();
+    assert_eq!(stats.num_rows, Precision::Inexact(10));
+    let year = &stats.column_statistics[0];
+    assert_eq!(year.min_value, Precision::Inexact(ScalarValue::Int64(Some(1999))));
+    assert_eq!(year.max_value, Precision::Inexact(ScalarValue::Int64(Some(2000))));
+    assert_eq!(table.files().io(), before);
+    let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
 }

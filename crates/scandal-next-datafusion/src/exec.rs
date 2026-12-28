@@ -162,14 +162,6 @@ impl NextExec {
             && self.top_n.is_none()
     }
 
-    fn exact_rows(&self) -> Option<u64> {
-        self.table
-            .0
-            .columns
-            .as_ref()
-            .map(|_| self.table.0.plan.rows())
-    }
-
     fn partitions(&self) -> usize {
         self.properties.partitioning.partition_count()
     }
@@ -227,7 +219,7 @@ impl NextExec {
         // gaps instead of treating a LIMIT as an address in the first file.
         let mut limit = self.limit;
         let rows = self.aggregate_rows.clone().map(|range| {
-            if self.exact_rows().is_some() {
+            if table.plan.is_dense() {
                 return RowSet::from_range(range);
             }
             limit = Some(usize::try_from(range.end - range.start).unwrap_or(usize::MAX));
