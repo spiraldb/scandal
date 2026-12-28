@@ -237,9 +237,12 @@ impl File {
         };
         if d.prefix {
             self.claim(d, i);
+        }
+        let last = d.rank(&mut state.0, places.as_deref());
+        if d.prefix && !state.0.is_empty() {
             d.ranked_prefix.fetch_add(1, Relaxed);
         }
-        if d.rank(&mut state.0, places.as_deref()) {
+        if last {
             d.cut(self.base + strip.rows.end, &mut cancelled);
             self.through.store(i + 1, Release);
             let suffix = self.strips.len() - i - 1;

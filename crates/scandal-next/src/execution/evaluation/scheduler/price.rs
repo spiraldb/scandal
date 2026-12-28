@@ -246,7 +246,7 @@ impl File {
         let tests = &program.query.conditions;
         // Attribute shared inputs over their remaining uses in this file.
         // A prefix or an explicit selection promises no subsequent visit.
-        let stream = !d.prefix && self.selected.is_none();
+        let stream = !d.prefix && program.query.rows.is_none();
         let visits = if stream {
             1. + self.unvisited.load(Relaxed) as f64
         } else {

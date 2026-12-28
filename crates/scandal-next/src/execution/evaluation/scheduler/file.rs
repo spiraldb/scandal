@@ -376,6 +376,14 @@ impl Scheduler {
         {
             Event::files_excluded.add(1);
         }
+        // A row ruled out by the resident evidence can never return.
+        // Freeze this initial selection for both counting and retirement.
+        let selected_rows = if tables.excluded.is_empty() {
+            selected_rows
+        } else {
+            let wanted = selected_rows.unwrap_or_else(|| RowSet::from_range(0..rows));
+            Some(wanted.difference(&tables.excluded))
+        };
         let proofs = ArcSwapOption::from(Some(answers));
         let strips: planning::Layout = strips.into_iter().map(|r| (r, OnceLock::new())).collect();
         let through = AtomicUsize::new(strips.len());
@@ -431,7 +439,15 @@ impl Scheduler {
             top.requesting.fetch_add(file.strips.len() - 1, Relaxed);
             top.left.fetch_add(file.strips.len() - 1, Relaxed);
         }
-        self.open_spans.fetch_add(file.strips.len(), Relaxed);
+        let demand = if file.selected.is_none() && rows != 0 {
+            file.strips.len()
+        } else {
+            file.strips
+                .iter()
+                .filter(|(r, _)| file.requested(r))
+                .count()
+        };
+        self.open_spans.fetch_add(demand, Relaxed);
         self.layouts.fetch_add(1, Release);
         self.active[g].store(Some(file));
         self.begin_file(g, expose);
@@ -444,6 +460,13 @@ impl File {
         self.visits
             .get()
             .map_or_else(|| self.at + self.strips[i].0.start, |v| v[i].at)
+    }
+    fn requested(&self, rows: &Range<u64>) -> bool {
+        !rows.is_empty()
+            && self
+                .selected
+                .as_ref()
+                .is_none_or(|set| set.overlaps_range(rows.clone()))
     }
     fn strip(&self, i: usize) -> &Strip {
         self.strips[i].1.get_or_init(|| {
