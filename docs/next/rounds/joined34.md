@@ -15,3 +15,21 @@ Projected Parquet groups keep physical leaf ordinals. Vortex indexes
 nested partials lazily and stops at nullable parents. EXPLAIN tests count
 the directory's all-valid constant at either page granularity. The deleted
 object fixture forces a GET so a cached snapshot cannot mask the deletion.
+A metadata reduction now publishes attained extrema before flushing.
+The timestamp fixture decodes no page for a witnessed bound and reads
+the page when the directional bound lies beyond the witness.
+
+## Gate
+
+| Part | Passed | Skipped |
+|---|---:|---:|
+| Workspace, including retests | 2,600 | 49 |
+| No default features | 1,060 | 21 |
+| DuckDB parallel and serial | 334 + 75 | 3 |
+| Doc tests | 15 | 0 |
+| Loom with log checks | 8 + 1 + 20 | 0 |
+
+Both format checks and both Clippy commands passed. Renderer, 19 Python
+tests, five controls, ten replays, three saved cases and both negative
+replay checks passed. Counts include the four workspace failures retested
+in the 713-test Next run and its timestamp failure retested separately.
