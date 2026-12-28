@@ -141,7 +141,7 @@ fn open_file(
             let bytes: ByteBuffer = if let Some(rest) = prefix {
                 [&rest[..], &last[..end]].concat().into()
             } else if size <= end {
-                ByteBuffer::copy_from(&last[end - size..end])
+                last.slice_unaligned(end - size..end)
             } else {
                 let missing = u32::try_from(size - end)?;
                 let offset = start
@@ -172,7 +172,7 @@ fn open_file(
                     metadata,
                     index,
                     schema,
-                    payload: (payload > 0).then(|| ByteBuffer::copy_from(&last[..payload])),
+                    payload: (payload > 0).then(|| last.slice_unaligned(..payload)),
                 },
                 weight,
             ))

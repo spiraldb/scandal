@@ -4146,6 +4146,8 @@ dependencies = [
 name = "scandal-next-vortex"
 version = "0.1.0"
 dependencies = [
+ "flatbuffers",
+ "prost",
  "scandal",
  "scandal-next",
  "scandal-vortex",

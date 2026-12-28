@@ -257,7 +257,7 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &FullZipLayout) -> Vo
     );
     let words = Cell::read(index, |b| {
         Ok(Step::Ready(
-            vortex_buffer::ByteBuffer::copy_from(b.as_slice()),
+            b.clone(),
             b.len(),
         ))
     })

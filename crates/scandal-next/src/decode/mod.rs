@@ -91,7 +91,7 @@ impl<'a, W> Arrived<'a, W> {
                                 .find_map(|c| {
                                     c.ready()?.downcast_ref::<plan::Retained>()?.lend(*span)
                                 })
-                                .map(|b| Bytes(b, 0.))
+                                .map(|b| Bytes::new(b, 0.))
                                 .filter(|_| self.scope.bind(*span) == addr)
                         })
                         .map(Ok)
@@ -104,7 +104,7 @@ impl<'a, W> Arrived<'a, W> {
                                 work.0 += b.0.len();
                                 work.1 += b.1;
                             }
-                            b.input()
+                            b.input(addr.shared)
                         })
                         .or_else(|| {
                             self.missing.borrow_mut().push(addr);

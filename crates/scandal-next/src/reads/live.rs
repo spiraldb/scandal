@@ -50,7 +50,7 @@ impl Index {
         let owner = self.covering(key).find_map(Weak::upgrade)?;
         let at = (key.span.offset - owner.key.span.offset) as usize;
         let data = owner.data.slice_unaligned(at..at + key.span.len as usize);
-        Some(Bytes(crate::scan::paid(data, owner), 0.))
+        Some(Bytes::charged(data, owner))
     }
 }
 
@@ -87,6 +87,6 @@ impl<W> Reads<W> {
             .ranges
             .insert((key, Arc::as_ptr(&owner).addr()), Arc::downgrade(&owner));
         drop(index);
-        Bytes(crate::scan::paid(data, owner), 0.)
+        Bytes::charged(data, owner)
     }
 }

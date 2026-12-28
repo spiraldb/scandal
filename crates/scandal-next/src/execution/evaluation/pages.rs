@@ -4,7 +4,7 @@ use super::*;
 use crate::condition::{InclusiveUpper, Zone};
 use crate::decode::needs;
 use crate::ledger::Kind;
-use crate::plan::{AnyCell, Cuts, Need, Plan};
+use crate::plan::{AnyCell, Cuts, Evidence, Need, Plan, SortKey};
 use rustc_hash::FxHashMap;
 use scandal::plan::AggRequest;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_count::NullCount};
@@ -116,6 +116,30 @@ pub(in crate::execution) fn extrema(
 }
 
 impl Program {
+    pub(super) fn each_order(&self, node: &Plan, mut declare: impl FnMut(SortKey)) {
+        for evidence in node.evidence() {
+            match evidence {
+                Evidence::Sorted(keys) => {
+                    if let Some(key) = keys.first() {
+                        declare(*key);
+                    }
+                }
+                Evidence::FieldOrder(order) => {
+                    for condition in self.query.conditions.iter() {
+                        let mut fields = condition.fields();
+                        if let Some([field]) = fields.next().map(|path| &path[..])
+                            && fields.next().is_none()
+                            && let Some(key) = order(*field)
+                        {
+                            declare(key);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     // Ranking settles before projection. A field used only by the winners
     // needs neither a layout nor evidence while we are comparing keys.
     pub(super) fn winner_only(&self, i: usize) -> bool {
@@ -336,13 +360,7 @@ impl Program {
         let mut parts = vec![vec![]; fields.len()];
         let mut found: Found = vec![];
         for (start, node) in &nodes {
-            for evidence in node.evidence() {
-                if let crate::plan::Evidence::Sorted(keys) = evidence
-                    && let Some(key) = keys.first()
-                {
-                    tables.declare(self, *start..start + node.rows(), *key);
-                }
-            }
+            self.each_order(node, |key| tables.declare(self, *start..start + node.rows(), key));
             let mut cells = vec![];
             // Columns below one field share the cells of a single visit.
             let mut tops = FxHashMap::<usize, Arc<ColumnPlan>>::default();
