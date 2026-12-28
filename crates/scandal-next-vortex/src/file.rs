@@ -79,7 +79,7 @@ impl File {
         if file.parsed.columns.is_none() {
             return Ok(plan);
         }
-        let order = file.clone();
+        let order = Arc::clone(&file);
         let plan = plan.with_evidence(Evidence::FieldOrder(Arc::new(move |field| {
             let columns = order.parsed.columns.as_ref()?;
             columns
