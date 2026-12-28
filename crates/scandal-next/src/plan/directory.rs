@@ -50,34 +50,18 @@ impl Directory {
         [0, files.saturating_sub(1)].into_iter().take(files)
     }
 
-    /// Physical records and (when certified) live rows in file order.
-    /// Directory addresses remain stable even for files with no survivors.
-    pub fn records(counts: impl Iterator<Item = (u64, Option<u64>)>) -> VortexResult<Evidence> {
-        let mut ends = Vec::with_capacity(counts.size_hint().0);
-        let mut total = 0;
-        let mut live = Some(0);
-        for (rows, survivors) in counts {
-            vortex_ensure!(
-                ends.len() < Self::MAX_FILES
-                    && rows <= Self::STRIDE
-                    && survivors.is_none_or(|n| n <= rows),
-                "invalid directory record counts"
-            );
-            total += rows;
-            ends.push(total);
-            live = live.zip(survivors).map(|(sum, n)| sum + n);
-        }
-        Ok(Evidence::FileRows {
-            ends: ends.into(),
-            live,
-        })
-    }
-
-    fn union_schema(files: &[Arc<Plan>], rule: Names) -> VortexResult<DType> {
+    /// Union needs all schemas at bind. Keep those plans as ready children.
+    pub fn union(
+        files: Vec<Arc<Plan>>,
+        columns: Vec<(String, Vec<Scalar>)>,
+        ctx: &mut ExecutionCtx,
+        rule: Names,
+    ) -> VortexResult<Arc<Plan>> {
+        vortex_ensure!(!files.is_empty(), "union requires files");
         let mut names = Vec::new();
         let mut types: Vec<DType> = Vec::new();
         let mut indices = FxHashMap::default();
-        for file in files {
+        for file in &files {
             let fields = file.dtype().as_struct_fields();
             for (name, ty) in fields.names().iter().zip(fields.fields()) {
                 let key = rule.key(name.as_ref());
@@ -101,25 +85,7 @@ impl Directory {
             StructFields::try_new(names.into(), types)?,
             Nullability::NonNullable,
         );
-        Ok(dtype)
-    }
-
-    /// Union needs all schemas at bind. Keep those plans as ready children.
-    pub fn union(
-        files: Vec<Arc<Plan>>,
-        columns: Vec<(String, Vec<Scalar>)>,
-        ctx: &mut ExecutionCtx,
-        rule: Names,
-    ) -> VortexResult<Arc<Plan>> {
-        vortex_ensure!(!files.is_empty(), "union requires files");
-        let dtype = Self::union_schema(&files, rule)?;
-        let records = if files.len() > 1 && files.iter().all(|file| file.is_dense()) {
-            Some(Self::records(
-                files.iter().map(|file| (file.rows(), Some(file.rows()))),
-            )?)
-        } else {
-            None
-        };
+        let counts = files.iter().map(|p| p.count(ctx.session())).collect();
         let mut plan = Self::bind(
             Self::sample(files.len())
                 .map(|i| Arc::clone(&files[i]))
@@ -131,11 +97,12 @@ impl Directory {
             ctx,
             rule,
         )?;
-        if let Some(records) = records {
-            Arc::get_mut(&mut plan)
-                .expect("fresh directory")
-                .evidence
-                .push(records);
+        if plan.rows() > Directory::STRIDE {
+            plan = Arc::new(
+                Arc::into_inner(plan)
+                    .expect("fresh directory")
+                    .with_counts(counts)?,
+            );
         }
         Ok(plan)
     }
@@ -313,11 +280,17 @@ fn project(
     let fields = dtype.as_struct_fields().clone();
     let nested = session.clone();
     let mut plan = match file.shape() {
-        Shape::Concat { row_ends, .. } => {
+        Shape::Concat { children, row_ends } => {
             let schema = dtype.clone();
-            Plan::lazy(dtype.clone(), Arc::clone(row_ends), move |i| {
-                project(&source.get(i)?, &schema, &map, &nested)
-            })?
+            let group = move |i| project(&source.get(i)?, &schema, &map, &nested);
+            if !file.is_dense() && matches!(children, Children::Resident(_)) {
+                let groups = (0..row_ends.len())
+                    .map(group)
+                    .collect::<VortexResult<_>>()?;
+                Plan::concat(dtype.clone(), groups)?
+            } else {
+                Plan::lazy(dtype.clone(), Arc::clone(row_ends), group)?
+            }
         }
         Shape::Struct { .. } => Plan::group(
             rows,
@@ -348,6 +321,9 @@ fn project(
         _ => vortex_bail!("expected a file or row group"),
     };
     plan.dense = file.dense;
+    if let Some(counts) = file.file_metadata.as_ref().and_then(|f| f.counts.clone()) {
+        plan.file_metadata.get_or_insert_default().counts = Some(counts);
+    }
     // Remapping fields changes neither the object namespace nor the held inputs.
     plan.objects = Arc::clone(&file.objects);
     plan.held.clone_from(&file.held);

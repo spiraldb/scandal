@@ -41,7 +41,6 @@ pub(crate) struct Inner {
     pub plan: Arc<Plan>,
     pub schema: SchemaRef,
     pub session: VortexSession,
-    pub known_rows: Option<usize>,
     pub columns: Vec<OnceLock<ColumnStatistics>>,
     pub facts: Vec<OnceLock<ColumnFacts>>,
 }
@@ -276,7 +275,7 @@ impl NextTable {
             )
         }
         .map_err(to_df)?;
-        Self::from_plan(files, plan, session, None, None)
+        Self::from_plan(files, plan, session, None)
     }
 
     pub(crate) fn from_plan(
@@ -284,7 +283,6 @@ impl NextTable {
         plan: Arc<Plan>,
         session: VortexSession,
         iceberg: Option<(Arc<scandal_next_iceberg::open::Table>, Arc<RuntimeEnv>)>,
-        known_rows: Option<usize>,
     ) -> Result<Self> {
         let schema = Arc::new(
             session
@@ -296,7 +294,6 @@ impl NextTable {
         Ok(Self(
             Arc::new(Inner {
                 iceberg,
-                known_rows,
                 positions: Default::default(),
                 files,
                 plan,

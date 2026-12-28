@@ -100,6 +100,25 @@ indexes and row alignment. A fragment column must be available as one
 flat column over the same physical rows. Deletes in any fragment file
 hide those positions in its siblings, including for count-only queries.
 
+## Row counts
+
+`Plan::rows()` gives the address space, including gaps between files.
+`Plan::count(session)` gives the physical record count or its ceiling and
+inclusive bounds on live rows. The count is exact when the bounds meet.
+
+Use `Count::new(rows).file(format)` for a manifest entry. Each
+`.deleting(min, max)` adds the size bounds of one mask. A deletion vector
+has a declared size. A position file can repeat positions or cover other
+files, so its row count supplies only an upper bound. A file that can
+hide rows may exclude any number of positions until opened.
+
+`Plan::deletes` combines resident masks by position. With unresolved
+masks, the union covers at least the largest known minimum and at most
+the sum of the maxima, capped by the physical rows. A lazy directory
+supplies one `Count` per file through `Plan::with_counts`. An unfiltered
+`COUNT(*)` uses exact totals directly and resolves visibility only for
+files whose bounds differ.
+
 ## Combine sources
 
 ```rust

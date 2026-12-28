@@ -255,9 +255,28 @@ fn shared_positions_and_empty_projection() -> VortexResult<()> {
     let session = new_scan_session();
     let plan = table.plan(&session)?;
     // Three files of twelve rows, with holes and both kinds of deletes.
-    assert_eq!(plan.row_bound(), 36);
-    assert!(plan.rows() > plan.row_bound());
+    assert_eq!(plan.count(&session).physical, 36);
+    assert!(plan.rows() > plan.count(&session).physical);
     assert!(!plan.is_dense());
+    let counts = plan.count(&session);
+    assert_eq!((counts.lower, counts.upper), (28, 34));
+    let (states, reads) = image::reduce(
+        plan.clone(),
+        &session,
+        &table.objects,
+        object,
+        vec![AggRequest::row_count()],
+        None,
+    );
+    assert_eq!(states[0], 31u64.into());
+    assert_eq!(reads[shared], 1);
+    assert!(
+        reads
+            .iter()
+            .enumerate()
+            .all(|(i, &n)| i == shared || n == 0),
+        "{reads:?}"
+    );
     let (states, reads) = image::reduce(
         plan,
         &session,
@@ -443,7 +462,7 @@ fn random_snapshots() {
         }
         let session = new_scan_session();
         let plan = table.plan(&session).unwrap();
-        assert_eq!(plan.resident_rows(&session), live, "case {case}");
+        assert_eq!(plan.count(&session).exact(), live, "case {case}");
         let x = plan.resident_zones(FieldOrdinal(0), &session).unwrap();
         let part = plan.resident_zones(FieldOrdinal(3), &session).unwrap();
         let mut ctx = session.create_execution_ctx();
@@ -461,7 +480,7 @@ fn random_snapshots() {
             assert_eq!(range.min, Some(base.into()));
             assert!(range.upper.is_none());
         }
-        assert_eq!(plan.row_bound(), end);
+        assert_eq!(plan.count(&session).physical, end);
         let out =
             scan(&table, Some(filter.clone()), true).unwrap_or_else(|e| panic!("case {case}: {e}"));
         assert_eq!(out.rows, naive, "case {case}");
@@ -1229,8 +1248,8 @@ fn count_star_over_deletes_uses_puffin_manifest_counts_without_io() -> VortexRes
     let pos_a = table.positions(2, Some(f3), &[(f3, 0), (f3, 2)]);
     let pos_b = table.positions(2, Some(f3), &[(f3, 2), (f3, 5), (f3, 9)]);
 
-    // Unfiltered COUNT(*) over all 4 files: files 0..=2 answer from metadata (0 reads),
-    // file 3 has two v2 position-delete files (no exact sum) so it opens f3's footer + pos_a + pos_b.
+    // Only the two overlapping masks need reads. The manifest gives the
+    // physical extent of f3 and the format guarantees dense positions.
     let full_all = scan(&table, None, false)?;
     assert_eq!(full_all.count, 19);
     let (states, reads) = image::reduce(
@@ -1242,13 +1261,10 @@ fn count_star_over_deletes_uses_puffin_manifest_counts_without_io() -> VortexRes
         None,
     );
     assert_eq!(states, vec![19u64.into()]);
-    for (id, &r) in reads.iter().enumerate() {
-        if id == f3 || id == pos_a || id == pos_b {
-            assert_eq!(r, 1, "expected 1 read on object {id}");
-        } else {
-            assert_eq!(r, 0, "unexpected read on object {id}");
-        }
-    }
+    let mut expected = vec![0; table.objects.len()];
+    expected[pos_a] = 1;
+    expected[pos_b] = 1;
+    assert_eq!(reads, expected);
 
     // COUNT(nullable_col `y`) must go the normal way and match row-by-row counting.
     let plan = table.plan(&session)?;

@@ -107,6 +107,6 @@ fn fragment_visibility_keeps_the_bytes_held_by_each_file_group() {
         })
         .collect();
     let file = Plan::concat(dtype, groups).unwrap();
-    let plan = fragment.with_file_deletes(&file).unwrap();
+    let plan = fragment.with_file_deletes(&Arc::new(file)).unwrap();
     assert_eq!(run(plan, None), (vec![1, 2], 0));
 }

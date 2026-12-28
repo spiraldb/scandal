@@ -276,7 +276,7 @@ fn nested_snapshots_prune_locally_and_addresses_round_trip() -> VortexResult<()>
     let dense = join(vec![extra(&dtype, false)?, extra(&dtype, true)?])?;
     let pair = join(vec![snapshot.clone(), snapshot.clone()])?;
     let root = join(vec![dense.clone(), pair, dense])?;
-    assert_eq!(root.row_bound(), 14);
+    assert_eq!(root.count(&session).physical, 14);
     let fetch = |o: &scandal_next::plan::Object, span: std::ops::Range<u64>| {
         let id = std::str::from_utf8(&o.name)
             .unwrap()
@@ -421,7 +421,19 @@ fn embedded_and_table_deletes_share_physical_positions() -> VortexResult<()> {
     for expected in [vec![2, 3, 4], vec![4]] {
         let plan = table.with_metadata(&session, 10, meta.clone())?;
         // The manifest counts records that the file itself hides.
-        assert_eq!(plan.resident_rows(&session), None);
+        let count = plan.count(&session);
+        let upper = if table.deletes.is_empty() { 4 } else { 1 };
+        assert_eq!((count.lower, count.upper), (0, upper));
+        let (states, reads) = image::reduce(
+            plan.clone(),
+            &session,
+            &table.objects,
+            object,
+            vec![AggRequest::row_count()],
+            None,
+        );
+        assert_eq!(states, vec![(expected.len() as u64).into()]);
+        assert!(reads[0] > 0, "embedded mask must be resolved");
         let result = run_plan(
             &table,
             plan.clone(),

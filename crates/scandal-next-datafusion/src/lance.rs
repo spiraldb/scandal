@@ -65,10 +65,9 @@ impl NextTable {
             places.push(place);
         }
         let files = Files::snapshot(places, cache, formats);
-        let rows = snapshot.rows.and_then(|n| usize::try_from(n).ok());
         let plan = snapshot
             .plan(&files.0.pinned, &session, files.2.estimate())
             .map_err(to_df)?;
-        Self::from_plan(files, plan, session, None, rows)
+        Self::from_plan(files, plan, session, None)
     }
 }
