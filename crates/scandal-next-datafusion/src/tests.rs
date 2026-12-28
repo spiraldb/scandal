@@ -772,3 +772,36 @@ async fn lance_snapshot() {
         assert_eq!(values, expected);
     }
 }
+
+#[tokio::test]
+async fn lance_snapshot_without_extent() {
+    let dir = TempDir::new().unwrap();
+    lance_fixture::stage(dir.path()).unwrap();
+    let ctx = SessionContext::new();
+    crate::register_table_functions(&ctx);
+    let path = dir.path().to_str().unwrap();
+    lance_fixture::replace(dir.path(), "legacy").unwrap();
+    let table = NextTable::lance(&ctx.state(), path, None).await.unwrap();
+    let stats = table.statistics(&[], &Schema::empty(), &[], false, None);
+    assert_eq!(stats.num_rows, datafusion::common::stats::Precision::Absent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lance_snapshot_empty_survives_pruning() {
+    let dir = TempDir::new().unwrap();
+    lance_fixture::stage(dir.path()).unwrap();
+    lance_fixture::replace(dir.path(), "empty").unwrap();
+    let ctx = SessionContext::new();
+    crate::register_table_functions(&ctx);
+    let sql = format!("SELECT key_id FROM next_lance('{}')", dir.path().display());
+    let pinned = ctx.sql(&sql).await.unwrap();
+    std::fs::remove_file(dir.path().join("_versions/18446744073709551611.manifest")).unwrap();
+    assert!(
+        pinned
+            .collect()
+            .await
+            .unwrap()
+            .iter()
+            .all(|b| b.num_rows() == 0)
+    );
+}

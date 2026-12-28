@@ -323,13 +323,25 @@ impl Files {
         store: Arc<Store>,
         table: Option<String>,
     ) -> VortexResult<Arc<Self>> {
+        if places.is_empty() {
+            vortex_bail!("a table needs a file")
+        }
+        Ok(Self::snapshot(places, store, table))
+    }
+
+    // A bound snapshot can have no data objects. Its manifest has already been read.
+    pub(crate) fn snapshot(
+        places: Vec<Location>,
+        store: Arc<Store>,
+        table: Option<String>,
+    ) -> Arc<Self> {
         let link = if places.iter().all(|p| matches!(p, Location::Path(_))) {
             LinkEstimate::LOCAL_DISK
         } else {
             LinkEstimate::OBJECT_STORE
         };
         let blocking = places.iter().any(|p| matches!(p, Location::Path(_)));
-        let files = Arc::new(Self(
+        Arc::new(Self(
             scandal_next::files::Files::new(places, |location| match location {
                 Location::Path(path) => {
                     object_name(path.as_os_str().as_encoded_bytes(), table.as_slice())
@@ -342,11 +354,7 @@ impl Files {
             Arc::new(Link::new(link)),
             table,
             blocking,
-        ));
-        if files.len() == 0 {
-            vortex_bail!("a table needs a file")
-        }
-        Ok(files)
+        ))
     }
 
     pub(crate) fn footer(&self, i: usize, session: &VortexSession) -> Option<Cell<Arc<Plan>>> {

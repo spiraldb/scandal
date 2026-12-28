@@ -32,7 +32,7 @@ impl NextTable {
         let session = default_scandal_session();
         let limit = crate::host::memory_limit(state.runtime_env().memory_pool.memory_limit());
         let cache = Store::with_workers(limit, state.config().target_partitions());
-        let mut files = Files::new(
+        let files = Files::new(
             vec![Location::parse(state, &path)?],
             Arc::clone(&cache),
             None,
@@ -54,9 +54,7 @@ impl NextTable {
             }
             places.push(place);
         }
-        if !places.is_empty() {
-            files = Files::new(places, cache, None).map_err(to_df)?;
-        }
+        let files = Files::snapshot(places, cache, None);
         let rows = snapshot.rows.and_then(|n| usize::try_from(n).ok());
         let plan = snapshot
             .plan(&files.0.pinned, &session, files.2.estimate())
