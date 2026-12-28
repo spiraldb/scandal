@@ -764,7 +764,8 @@ fn explain_scan_work() -> VortexResult<()> {
             panic!()
         };
         // Each uncompressed i64 page has a 23-byte header. The second
-        // file also needs discovery and its 64 KiB footer window.
+        // file also needs discovery and the shared trailer window,
+        // sized for the largest Vortex terminal record.
         let plan = plan.as_str();
         // The optional index cuts the first group in half.
         let indexed = plan.contains("zones_index:");
@@ -780,7 +781,7 @@ fn explain_scan_work() -> VortexResult<()> {
                 ("rows_considered", 65536),
                 ("rows_delivered", 100),
                 ("reads", 3),
-                ("bytes_read", pages * 65559 + 65536),
+                ("bytes_read", pages * 65559 + u64::from(u16::MAX)),
             ]
         } else {
             [
