@@ -42,8 +42,19 @@ impl Plan {
         if parts.is_empty() {
             return Ok(Arc::clone(self));
         }
+        let child = match self.shape() {
+            Shape::Deletes { child, deleted } => {
+                parts.push((0, Arc::clone(deleted)));
+                child
+            }
+            _ => self,
+        };
         let flags = ColumnPlan::any_flag(self.rows(), parts)?;
-        Ok(Arc::new(Self::deletes(Arc::clone(self), Arc::new(flags))?))
+        let mut group = Self::deletes(Arc::clone(child), Arc::new(flags))?;
+        group.held.extend_from_slice(&self.held);
+        group.held.extend_from_slice(&file.held);
+        group.objects = Arc::clone(&self.objects);
+        Ok(Arc::new(group))
     }
 
     fn collect_deletes(

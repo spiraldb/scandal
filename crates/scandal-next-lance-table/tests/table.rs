@@ -184,7 +184,10 @@ fn scan_with(
                 }
                 return Ok(output);
             }
-            Progress::Idle => panic!("no outstanding reads"),
+            Progress::Idle => panic!(
+                "no outstanding reads for {project:?}, issued {:?}",
+                output.reads
+            ),
         }
     }
 }
