@@ -186,7 +186,7 @@ impl Bound {
             columns.push((name.as_string().to_string(), values));
             pos += input.paths.len();
         }
-        let mut ctx = ExecutionCtx::new(session.clone());
+        let mut ctx = ExecutionCtx::new(session);
         let plan = if union {
             Directory::union(plans, columns, &mut ctx)?
         } else {
