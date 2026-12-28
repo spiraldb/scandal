@@ -50,6 +50,7 @@ struct TableScanSource {
     vector<string> files;
     vector<string> args;
     vector<Value> constants;
+    bool union_by_name = false;
     vector<LogicalType> types;
     vector<string> names;
     bool positioned = false;
@@ -105,7 +106,7 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
                                         vector<string> arg_values,
                                         vector<LogicalType> &return_types,
                                         vector<Identifier> &names,
-                                        optional_ptr<Binder> binder = nullptr, vector<Value> constants = {}) {
+                                        optional_ptr<Binder> binder = nullptr, vector<Value> constants = {}, bool union_by_name = false) {
     vector<const char *> paths;
     vector<size_t> path_lens;
     paths.reserve(files.size());
@@ -122,7 +123,7 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
         arg_lens.push_back(arg.size());
     }
 
-    VortexBindResult result = {return_types, names, &constants};
+    VortexBindResult result = {return_types, names, &constants, union_by_name};
     bool uses_snapshot = false;
     bool has_row_ids = false;
     duckdb_vx_error error = nullptr;
@@ -152,6 +153,7 @@ unique_ptr<TableScanBindData> BindSource(ClientContext &context,
         return name.GetIdentifierName() == "file_row_number";
     });
     source->files = std::move(files);
+    source->union_by_name = union_by_name;
     source->constants = std::move(constants);
     source->args = std::move(arg_values);
     source->types = return_types;
@@ -166,6 +168,7 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
     const TableScanInfo &info = input.info->Cast<TableScanInfo>();
     vector<string> files;
     vector<Value> constants;
+    bool union_by_name = false;
     if (info.lists_files) {
         auto reader = MultiFileReader::CreateDefault(info.name);
         MultiFileOptions options;
@@ -173,6 +176,8 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
             reader->ParseOption(kv.first, kv.second, options, context);
         }
         FileGlobInput glob(FileGlobOptions::DISALLOW_EMPTY, info.extension);
+        glob.allow_empty = options.allow_empty;
+        union_by_name = options.union_by_name;
         auto list = reader->CreateFileList(context, input.inputs.at(0), glob);
         for (const auto &file : list->GetAllFiles()) {
             files.push_back(file.path);
@@ -194,7 +199,7 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
                         if (values.size() != keys.size() || !values.count(key.first)) {
                             throw BinderException("Hive partition mismatch in %s", path);
                         }
-                        constants.push_back(options.GetHivePartitionValue(key.first, values.at(key.first), context));
+                        constants.push_back(options.GetHivePartitionValue(values.at(key.first), key.first, context));
                     }
                 }
             }
@@ -207,7 +212,7 @@ unique_ptr<FunctionData> TableScanBind(ClientContext &context,
         }
         arg_values.push_back(StringValue::Get(input.inputs[idx]));
     }
-    auto bind = BindSource(context, info, std::move(files), std::move(arg_values), return_types, names, input.binder, std::move(constants));
+    auto bind = BindSource(context, info, std::move(files), std::move(arg_values), return_types, names, input.binder, std::move(constants), union_by_name);
     // Only a single snapshot with exact physical positions has a stable
     // identity shared by the key scan and DuckDB's deferred payload fetch.
     if (bind->source->positioned) {
@@ -234,6 +239,7 @@ void TableScanSerialize(Serializer &serializer, const optional_ptr<FunctionData>
     serializer.WriteProperty(103, "names", bind.source->names);
     serialize_scan_state(serializer, bind.ffi_bind);
     serializer.WriteProperty(106, "constants", bind.source->constants);
+    serializer.WriteProperty(107, "union_by_name", bind.source->union_by_name);
 }
 
 unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundTableFunction &function) {
@@ -252,7 +258,8 @@ unique_ptr<FunctionData> TableScanDeserialize(Deserializer &deserializer, BoundT
     vector<LogicalType> types;
     vector<Identifier> names;
     auto constants = deserializer.ReadPropertyWithDefault<vector<Value>>(106, "constants");
-    auto bind = BindSource(context, info, std::move(files), std::move(args), types, names, nullptr, std::move(constants));
+    bool union_by_name = deserializer.ReadPropertyWithDefault<bool>(107, "union_by_name");
+    auto bind = BindSource(context, info, std::move(files), std::move(args), types, names, nullptr, std::move(constants), union_by_name);
     if (bind->source->types != expected_types || bind->source->names != expected_names) {
         throw SerializationException("Scandal table schema changed since the scan was bound");
     }
@@ -531,7 +538,8 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     TableFunction fn(Identifier(info->name), std::move(arguments), TableScanFunction, TableScanBind);
     if (info->name == "next_parquet" || info->name == "next_vortex") {
         fn.GetSignature().WithTypedKwargs("options", [](TypedKwargs &options) {
-            options.Add("filename", LogicalType::ANY).Add("hive_partitioning", LogicalType::BOOLEAN);
+            options.Add("filename", LogicalType::ANY).Add("hive_partitioning", LogicalType::BOOLEAN)
+                .Add("allow_empty", LogicalType::BOOLEAN).Add("union_by_name", LogicalType::BOOLEAN);
         });
     }
     fn.function_info = info;
@@ -611,4 +619,9 @@ extern "C" duckdb_state duckdb_vx_register_table_scan(duckdb_database ffi_db,
 extern "C" duckdb_value duckdb_vx_file_constant(duckdb_bind_result result, size_t index) {
     auto *values = reinterpret_cast<VortexBindResult *>(result)->constants;
     return values && index < values->size() ? reinterpret_cast<duckdb_value>(&(*values)[index]) : nullptr;
+}
+
+
+extern "C" bool duckdb_vx_union_by_name(duckdb_bind_result result) {
+    return reinterpret_cast<VortexBindResult *>(result)->union_by_name;
 }

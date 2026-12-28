@@ -90,7 +90,7 @@ impl ColumnPlan {
     /// One value in every row, with the zone that says so.
     pub fn constant(rows: u64, value: Scalar) -> Self {
         let table = Cell::bind(Cell::ready(value.clone()), move |value, session| {
-            let zone = Zone::constant(&value, rows);
+            let zone = Zone::from_constant(&value, rows);
             Ok(Step::Ready(
                 ZoneTable::from_zones(
                     value.dtype().clone(),

@@ -2,7 +2,8 @@
 //! opening a file, and as fields of each row group when it is visited.
 use std::sync::Arc;
 
-use scandal::plan::FieldMapping;
+use scandal::plan::{FieldMapping, SchemaEvolution};
+use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::{DType, Nullability, StructFields};
 use vortex_array::scalar::Scalar;
@@ -12,6 +13,43 @@ use super::{Cell, Children, ColumnPlan, Directory, Evidence, FieldOrdinal, Plan,
 use crate::condition::{Zone, ZoneTable};
 
 impl Directory {
+    /// Union needs all schemas at bind. Keep those plans as ready children.
+    pub fn union(
+        files: Vec<Arc<Plan>>,
+        columns: Vec<(String, Vec<Scalar>)>,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Arc<Plan>> {
+        vortex_ensure!(!files.is_empty(), "union requires files");
+        let mut names = Vec::new();
+        let mut types: Vec<DType> = Vec::new();
+        let mut indices = std::collections::HashMap::new();
+        for file in &files {
+            let fields = file.dtype().as_struct_fields();
+            for (name, ty) in fields.names().iter().zip(fields.fields()) {
+                let key = name.to_string();
+                let next = names.len();
+                let i = *indices.entry(key).or_insert(next);
+                let ty = if ty.is_nested() { ty } else { ty.as_nullable() };
+                if i == next {
+                    names.push(name.clone());
+                    types.push(ty);
+                } else if SchemaEvolution::is_safe_promotion(&types[i], &ty) {
+                    types[i] = ty;
+                } else {
+                    vortex_ensure!(SchemaEvolution::is_safe_promotion(&ty, &types[i]), "incompatible types for {name}");
+                }
+            }
+        }
+        let dtype = DType::Struct(StructFields::try_new(names.into(), types)?, Nullability::NonNullable);
+        let table = SchemaEvolution::new(dtype.clone())?;
+        let mut bound = Vec::with_capacity(files.len());
+        for file in files {
+            let mapping = table.resolve_mappings(file.dtype(), None)?;
+            bound.push(project(&file, &dtype, &Arc::new(mapping))?);
+        }
+        Self::with_columns(Arc::clone(&bound[0]), bound.len(), move |i| Some(Cell::ready(Arc::clone(&bound[i]))), columns, ctx)
+    }
+
     /// Each column has one value per file in listing order.
     pub fn with_columns(
         first: Arc<Plan>,
@@ -37,7 +75,7 @@ impl Directory {
             vortex_ensure!(fields.find(&name).is_none(), "duplicate column {name}");
             names.push(name.into());
             types.push(ty.clone());
-            let zones = column.iter().map(|v| Zone::constant(v, Self::STRIDE)).collect::<Vec<_>>();
+            let zones = column.iter().map(|v| Zone::from_constant(v, Self::STRIDE)).collect::<Vec<_>>();
             evidence.push(Some(Cell::ready(ZoneTable::from_zones(ty, Arc::clone(&ends), &zones, ctx)?)));
             values.push(column);
         }
@@ -70,6 +108,7 @@ fn project(file: &Arc<Plan>, dtype: &DType, mapping: &Arc<Vec<FieldMapping>>) ->
     let source = Arc::clone(file);
     let map = Arc::clone(mapping);
     let rows = file.rows();
+    let fields = dtype.as_struct_fields().clone();
     let mut plan = match file.shape() {
         Shape::Concat { row_ends, .. } => {
             let schema = dtype.clone();
@@ -77,7 +116,19 @@ fn project(file: &Arc<Plan>, dtype: &DType, mapping: &Arc<Vec<FieldMapping>>) ->
         }
         Shape::Struct { .. } => Plan::group(rows, dtype.clone(), Children::new(move |i| {
             match &map[i] {
-                FieldMapping::Physical(field) => source.field(field.0),
+                FieldMapping::Physical(field) => {
+                    let child = source.field(field.0)?;
+                    let target = fields.field_by_index(i).expect("mapped field");
+                    if child.dtype() == &target {
+                        Ok(child)
+                    } else if child.dtype().as_nullable() == target {
+                        ColumnPlan::nullable(child, Arc::new(ColumnPlan::constant(rows, Scalar::from(true)))).map(Arc::new)
+                    } else {
+                        Ok(Arc::new(ColumnPlan::array(rows, target.clone(), child.array_value()?, move |array| {
+                            array.as_ref().clone().cast(target.clone())
+                        })))
+                    }
+                },
                 FieldMapping::Constant(s) => Ok(Arc::new(ColumnPlan::constant(rows, s.clone()))),
                 _ => vortex_bail!("unsupported directory field"),
             }
@@ -85,6 +136,12 @@ fn project(file: &Arc<Plan>, dtype: &DType, mapping: &Arc<Vec<FieldMapping>>) ->
         _ => vortex_bail!("expected a file or row group"),
     };
     plan.dense = file.dense;
-    plan.evidence.clone_from(&file.evidence);
+    // Reuse ordinal evidence only while the physical schema is an unchanged prefix.
+    if file.dtype().as_struct_fields().fields().enumerate().all(|(i, ty)| {
+        matches!(mapping.get(i), Some(FieldMapping::Physical(field)) if field.0 == i)
+            && dtype.as_struct_fields().field_by_index(i) == Some(ty)
+    }) {
+        plan.evidence.clone_from(&file.evidence);
+    }
     Ok(Arc::new(plan))
 }

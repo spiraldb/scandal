@@ -574,3 +574,23 @@ fn sources_path_columns() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn sources_empty_and_union() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let path = dir.path().display();
+    for format in ["parquet", "vortex"] {
+        let empty = format!("SELECT empty FROM next_{format}('{path}/*.{format}', allow_empty=true)");
+        assert!(rows(&conn, &empty)?.is_empty());
+        for (i, select) in ["42::INTEGER AS id, 'a' AS v", "'b' AS v, 9000000000::BIGINT AS id, 3 AS n"].iter().enumerate() {
+            conn.query(&format!("COPY (SELECT {select}) TO '{path}/{i}.{format}' (FORMAT {format})"))?;
+        }
+        let sql = format!("SELECT id, v, n FROM next_{format}('{path}/*.{format}', union_by_name=true) ORDER BY id");
+        let native = format!("SELECT id, v, n FROM read_parquet('{path}/*.parquet', union_by_name=true) ORDER BY id");
+        check_rows(&rows(&conn, &native)?, &rows(&conn, &sql)?, &sql);
+    }
+    Ok(())
+}

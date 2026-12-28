@@ -26,7 +26,7 @@ use vortex::array::memory::MemorySessionExt;
 use vortex::array::arrays::{PrimitiveArray, StructArray};
 use vortex::array::{ArrayRef, IntoArray, VortexSessionExecute};
 use vortex::buffer::{Alignment, BufferAllocatorRef, ByteBuffer};
-use vortex::dtype::FieldNames;
+use vortex::dtype::{DType, FieldNames, Nullability, StructFields};
 use vortex::array::scalar::Scalar;
 use vortex::array::ExecutionCtx;
 use crate::duckdb::{BindResultRef, Value};
@@ -78,9 +78,7 @@ impl Bound {
         context: cpp::duckdb_client_context,
         allow_statistics: bool,
     ) -> VortexResult<Self> {
-        if input.paths.is_empty() {
-            vortex_bail!("expected at least one file")
-        }
+
         let session = input.session.clone();
         let current = super::files::Query::current(context);
 
@@ -93,39 +91,50 @@ impl Bound {
             args: input.args.to_vec(),
             remote: input.remote,
         });
+        if input.paths.is_empty() {
+            let dtype = DType::Struct(StructFields::new(["empty"].into_iter().collect(),
+                vec![DType::Bool(Nullability::Nullable)]), Nullability::NonNullable);
+            return Ok(Self {
+                plan: Arc::new(Plan::concat(dtype, vec![])?), estimated_rows: 0,
+                files, query: None, store: None, facts: vec![OnceLock::new()],
+            });
+        }
         let mut reader = Reader::default();
         let file = File {
             files: Arc::clone(&files),
             context: ClientContextPtr(context),
             allocator: DuckDbAllocator::for_read(session.allocator()),
         };
-        file.fetch(Span { object: 0, offset: 0, len: 0 }, &mut reader)?;
-        let snapshot = files.snapshot(0)?;
-        let root = files.footer(&file.context, 0, snapshot.len())?;
         let (limit, bank) = memory(context);
         let store = cache.zip(current).map(|(store, _)| Arc::clone(store.get_or_init(|| {
             Store::with_workers(limit, vortex_utils::parallelism::get_available_parallelism().unwrap_or(1))
         })));
         let link = if files.remote { LinkEstimate::OBJECT_STORE } else { LinkEstimate::LOCAL_DISK };
-        let latch = Arc::new(Latch::default());
-        let wake = Arc::clone(&latch);
-        let load = Load::with_bank(&root, &session, &[], bank, move || {
-            wake.wake_by_ref()
-        });
-        let source = &file;
-        let read = move |span| {
-            if source.interrupted() {
-                vortex_bail!("DuckDB query interrupted")
+        // SAFETY: the bind result and its values live until this call returns.
+        let union = unsafe { cpp::duckdb_vx_union_by_name(result.as_ptr()) };
+        let mut plans = Vec::new();
+        for i in 0..if union { input.paths.len() } else { 1 } {
+            let object = u32::try_from(i)?;
+            file.fetch(Span { object, offset: 0, len: 0 }, &mut reader)?;
+            let root = files.footer(&file.context, object, files.snapshot(i)?.len())?;
+            let latch = Arc::new(Latch::default());
+            let wake = Arc::clone(&latch);
+            let load = Load::with_bank(&root, &session, &[], Arc::clone(&bank), move || wake.wake_by_ref());
+            let read = |span| {
+                if file.interrupted() {
+                    vortex_bail!("DuckDB query interrupted")
+                }
+                file.fetch(span, &mut reader)
+            };
+            let wait = || latch.wait_interruptible(|| file.interrupted());
+            plans.push(Arc::unwrap_or_clone(load.with_store(store.clone(), link, now, Arc::clone(&files.list.pinned)).run(read, wait)?));
+            #[cfg(feature = "_test-harness")]
+            if files.list.io().0 == 0 && let Some(edit) = crate::native_io::AFTER_PLAN_HIT.take() {
+                edit(&input.paths[i]);
             }
-            source.fetch(span, &mut reader)
-        };
-        let wait = || latch.wait_interruptible(|| file.interrupted());
-        let first = load.with_store(store.clone(), link, now, Arc::clone(&files.list.pinned)).run(read, wait)?;
-        #[cfg(feature = "_test-harness")]
-        if files.list.io().0 == 0 && let Some(edit) = crate::native_io::AFTER_PLAN_HIT.take() {
-            edit(&input.paths[0]);
+            files.check(i, &file.context)?;
         }
-        files.check(0, &file.context)?;
+        let first = &plans[0];
         let estimated_rows = first.rows().saturating_mul(input.paths.len() as u64);
         let directory = Arc::clone(&files);
         // Each typed column is its name followed by one value per file.
@@ -144,9 +153,14 @@ impl Bound {
             columns.push((name.as_string().to_string(), values));
             pos += input.paths.len();
         }
-        let plan = Directory::with_columns(Arc::clone(&first), input.paths.len(), move |index| {
-            directory.footers[index].get().cloned()
-        }, columns, &mut ExecutionCtx::new(session.clone()))?;
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let plan = if union {
+            Directory::union(plans, columns, &mut ctx)?
+        } else {
+            Directory::with_columns(Arc::clone(first), input.paths.len(), move |index| {
+                directory.footers[index].get().cloned()
+            }, columns, &mut ctx)?
+        };
         let query = current.filter(|_| allow_statistics);
         let columns = plan
             .dtype()
@@ -369,7 +383,7 @@ pub(super) struct Metadata {
     files: Arc<Files>,
     context: ClientContextPtr,
     columns: Vec<ColumnAggregate>,
-    values: Mutex<Option<Vec<vortex::scalar::Scalar>>>,
+    values: Mutex<Option<Vec<Scalar>>>,
 }
 
 impl Metadata {

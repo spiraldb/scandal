@@ -73,7 +73,7 @@ pub struct Zone {
 }
 
 impl Zone {
-    pub fn constant(value: &Scalar, rows: u64) -> Self {
+    pub fn from_constant(value: &Scalar, rows: u64) -> Self {
         let known = (!value.is_null()).then(|| value.clone());
         let nan = value.dtype().is_float() && value.as_primitive().is_nan();
         Self {
