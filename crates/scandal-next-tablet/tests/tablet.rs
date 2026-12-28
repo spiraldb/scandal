@@ -12,6 +12,7 @@
 )]
 mod common;
 use common::*;
+use scandal_next::plan::Span;
 use scandal_next::scan::LinkEstimate;
 use vortex_array::{
     ExecutionCtx, IntoArray,
@@ -220,7 +221,11 @@ fn link_prices() {
         // The suffix holds the third vocabulary. With no exposed wait,
         // check the other two vocabularies alone. Otherwise read the city
         // streams directly, but never fetch a projected column on a miss.
-        let mut expected = vec![data.len() - 65536..data.len(), 32000..32036, 134251..134287];
+        let mut expected = vec![
+            data.len() - Span::TRAILER_BYTES as usize..data.len(),
+            32000..32036,
+            134251..134287,
+        ];
         if link.latency_ns != 0 {
             expected.extend([32036..40036, 40036..41176, 134287..139287, 139287..140000]);
         }
@@ -245,7 +250,7 @@ fn link_prices() {
 #[test]
 fn count_uses_only_the_footer() {
     let data = write(&sample(), &[]);
-    assert_eq!(count(&data).unwrap(), (11500, 65536));
+    assert_eq!(count(&data).unwrap(), (11500, Span::TRAILER_BYTES));
 }
 
 #[path = "../../scandal-next/tests/support/shares.rs"]

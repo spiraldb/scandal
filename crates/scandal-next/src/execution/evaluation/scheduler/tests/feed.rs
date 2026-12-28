@@ -901,8 +901,7 @@ fn a_contiguous_projection_releases_unused_page_buffers() {
 }
 
 #[test]
-fn fragmented_scalar_input_is_reduced_once() {
-    PIECES.set(0);
+fn fragmented_input_is_delivered_once_when_the_consumer_accepts_it() {
     let column = ColumnPlan::resident(PrimitiveArray::from_iter(0..4096i64).into_array());
     let plan = table(vec![column]);
     let sum = AggRequest::top_field(
@@ -911,25 +910,29 @@ fn fragmented_scalar_input_is_reduced_once() {
         Sum.bind(NumericalAggregateOpts::default()),
     )
     .unwrap();
-    let query = Query {
-        rows: Some(RowSet::from_ranges((0..4096).step_by(2).map(|i| i..i + 1))),
-        filter: None,
-        ordered: false,
-        wanted: Wanted::All,
-        emit: Emit::scalar_aggregate(vec![sum]),
-    };
-    let scan = scan::Scan::open(
-        plan,
-        query,
-        Config {
-            workers: 8,
-            ..Config::new(scandal::session::new_scan_session())
-        },
-    )
-    .unwrap();
-    let mut worker = scan.worker();
-    assert!(matches!(advance(&mut worker).unwrap(), Progress::Output(_)));
-    assert_eq!(PIECES.get(), 1);
+    let project = Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap();
+    for emit in [Emit::scalar_aggregate(vec![sum]), project] {
+        PIECES.set(0);
+        let query = Query {
+            rows: Some(RowSet::from_ranges((0..4096).step_by(2).map(|i| i..i + 1))),
+            filter: None,
+            ordered: false,
+            wanted: Wanted::All,
+            emit,
+        };
+        let scan = scan::Scan::open(
+            plan.clone(),
+            query,
+            Config {
+                workers: 8,
+                ..Config::new(scandal::session::new_scan_session())
+            },
+        )
+        .unwrap();
+        let mut worker = scan.worker();
+        assert!(matches!(advance(&mut worker).unwrap(), Progress::Output(_)));
+        assert_eq!(PIECES.get(), 1);
+    }
 }
 
 #[test]

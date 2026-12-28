@@ -261,7 +261,13 @@ fn failed_element_zone_is_only_lost_evidence() {
         .unwrap()
         .with_evidence(Evidence::zones(stats));
     let p = lists(Arc::new(elements), &[0, 1, 4]);
-    let (rows, reads) = run(p.clone(), project(&p, quantifier(true)), None, Wanted::All);
+    let (rows, reads) = run_on(
+        p.clone(),
+        project(&p, quantifier(true)),
+        None,
+        Wanted::All,
+        NO_WAIT,
+    );
     assert_eq!(rows, [vec![false.into()], vec![true.into()]]);
     assert_eq!(reads, [20_000, 0]);
 }
@@ -417,7 +423,13 @@ fn a_fetched_element_proof_applies_only_to_elements() {
         .unwrap()
         .with_evidence(Evidence::zones(cold));
     let p = lists(Arc::new(elements), &[0, 1, 4]);
-    let (rows, reads) = run(p.clone(), project(&p, quantifier(true)), None, Wanted::All);
+    let (rows, reads) = run_on(
+        p.clone(),
+        project(&p, quantifier(true)),
+        None,
+        Wanted::All,
+        NO_WAIT,
+    );
     assert_eq!(rows, [vec![true.into()], vec![true.into()]]);
     assert_eq!(reads, [20_000]);
 }

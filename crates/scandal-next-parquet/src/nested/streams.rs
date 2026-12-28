@@ -157,7 +157,8 @@ impl Window {
             }
         }
         let rows = self.rows.end - self.rows.start;
-        let keep = RowSet::from_range(0..rows);
+        // The complete stream establishes the parent count, checked below.
+        let keep = RowSet::from_range(0..u64::MAX);
         let mut carry = Carry::default();
         let mut lists = Layer {
             valid: vec![],
@@ -277,7 +278,8 @@ impl Column {
 }
 
 fn validity(bits: &[bool]) -> vortex_array::ArrayRef {
-    if bits.iter().all(|&v| v) {
+    // A reduction allows vectorization even when the entire mask is true.
+    if bits.iter().fold(true, |all, &v| all & v) {
         ConstantArray::new(true, bits.len()).into_array()
     } else {
         BoolArray::from_iter(bits.iter().copied()).into_array()

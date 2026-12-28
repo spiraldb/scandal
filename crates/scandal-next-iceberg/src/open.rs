@@ -189,7 +189,7 @@ impl Table {
             .clone()
             .ok_or_else(|| vortex_err!("no snapshot"))?;
         let fields = self.dtype.as_struct_fields().fields().collect::<Vec<_>>();
-        let conditions = Conditions::compile(&self.dtype, filter, &[], session)?;
+        let conditions = Conditions::compile(&self.dtype, filter, &[])?;
         let base = self.base.clone();
         let session = session.clone();
         Ok(Cell::read(span(0, size)?, move |bytes| {

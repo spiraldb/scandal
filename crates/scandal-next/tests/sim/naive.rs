@@ -201,7 +201,8 @@ fn check_proofs(
         {
             continue;
         }
-        let proof = condition.prove_values(span.clone(), array, ctx)?;
+        let proof = condition.prove_values(span.clone(), array, false, ctx)?;
+        let valid = condition.prove_values(span.clone(), array, true, ctx)?;
         for (&row, hit) in rows
             .iter()
             .zip(mask.iter())
@@ -209,7 +210,7 @@ fn check_proofs(
         {
             if found.table.value(*field, row).is_some() {
                 assert!(
-                    proof.permits_value(found.addresses[row], hit),
+                    valid.permits(found.addresses[row], hit),
                     "wrong implication on value at {row}: {}",
                     condition.expr()
                 );

@@ -8,7 +8,7 @@ use crate::plan::{AnyCell, Cuts, Evidence, Need, Plan, SortKey};
 use rustc_hash::FxHashMap;
 use scandal::plan::AggRequest;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_count::NullCount};
-use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::{ConstantArray, MaskedArray};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
@@ -129,11 +129,7 @@ impl Program {
     pub(super) fn each_order(&self, node: &Plan, mut declare: impl FnMut(SortKey)) {
         for evidence in node.evidence() {
             match evidence {
-                Evidence::Sorted(keys) => {
-                    if let Some(key) = keys.first() {
-                        declare(*key);
-                    }
-                }
+                Evidence::Sorted(key) => declare(*key),
                 Evidence::FieldOrder(order) => {
                     for condition in self.query.conditions.iter() {
                         let mut fields = condition.fields();
@@ -789,6 +785,13 @@ impl Program {
     ) -> VortexResult<Option<Decoded>> {
         let mut ctx = self.ctx.clone();
         let mut wanted = self.query.wanted(index, self.limit);
+        wanted.validity_only = index < self.query.projected
+            && self.membership.is_none()
+            && matches!(
+                plan.dtype(),
+                DType::Utf8(_) | DType::Binary(_) | DType::Primitive(..) | DType::Bool(_)
+            )
+            && self.only_validity(index, false);
         wanted.lengths = matches!(
             self.query.columns[index].dtype,
             DType::Utf8(_) | DType::Binary(_)
@@ -810,6 +813,19 @@ impl Program {
             .map(Arc::new);
         let plan = flags.as_ref().unwrap_or(plan);
         let mut array = at.chunk(plan, base, &selected, &wanted, &mut ctx)?;
+        // Extract the mask before a slice or ancestor mask expands an
+        // encoded payload. Keep the bound expression and its dtype intact.
+        if wanted.validity_only
+            && let Some(a) = &array
+            && a.dtype().is_nullable()
+            && !a.is_canonical()
+        {
+            let values =
+                ConstantArray::new(Scalar::default_value(&a.dtype().as_nonnullable()), a.len());
+            array = Some(
+                MaskedArray::try_new(values.into_array(), a.validity()?, &mut ctx)?.into_array(),
+            );
+        }
         if let Some(test) = membership
             && wanted.membership.is_none()
         {

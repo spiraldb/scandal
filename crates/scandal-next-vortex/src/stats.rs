@@ -103,7 +103,6 @@ pub(crate) fn zones(file: &Arc<File>, layout: &LayoutRef) -> VortexResult<Option
             .collect();
         ZoneTable::try_new(dtype.clone(), row_ends, columns, ctx)
     })
-    .map(Some)
 }
 
 /// Zone maps store partials. Let SumV2 mask empty and overflowing

@@ -302,7 +302,7 @@ fn projection_keeps_only_the_leading_sort_keys() {
     let mut writer = ArrowWriter::try_new(vec![], batch.schema(), Some(props)).unwrap();
     writer.write(&batch).unwrap();
     let bytes = Bytes::from(writer.into_inner().unwrap());
-    for (leaves, count) in [(vec![1, 2], 2), (vec![1], 1), (vec![2], 0)] {
+    for (leaves, count) in [(vec![1, 2], 1), (vec![1], 1), (vec![2], 0)] {
         let root = open_projected(0, bytes.len() as u64, &session, leaves);
         let file = common::resolve(&root, &bytes, &mut rng, &session).unwrap();
         let group = file.get(0).unwrap();
@@ -310,7 +310,7 @@ fn projection_keeps_only_the_leading_sort_keys() {
             .evidence()
             .iter()
             .find_map(|e| match e {
-                Evidence::Sorted(keys) => Some(keys.as_ref()),
+                Evidence::Sorted(key) => Some(std::slice::from_ref(key)),
                 _ => None,
             })
             .unwrap_or_default();

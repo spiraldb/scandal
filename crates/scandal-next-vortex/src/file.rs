@@ -9,7 +9,6 @@ use vortex_array::dtype::session::DTypeSession;
 use vortex_array::session::ArraySession;
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_file::{DeserializeStep, Footer};
-use vortex_layout::layouts::struct_::Struct;
 use vortex_layout::segments::SegmentId;
 use vortex_layout::session::LayoutSession;
 use vortex_session::{SessionExt, VortexSession};
@@ -66,15 +65,9 @@ impl File {
     }
 
     fn plan(self) -> VortexResult<Plan> {
-        let root = Arc::clone(self.footer.layout());
-        if !root.is::<Struct>() {
-            vortex_bail!(
-                "a Vortex file with a {} layout at its root is not supported",
-                root.encoding_id()
-            );
-        }
         let file = Arc::new(self);
-        let plan = Column::structure(&file, &root)?;
+        let root = file.footer.layout();
+        let plan = Column::table(&file, root)?;
         // One zone for the whole file, from the footer.
         if file.parsed.columns.is_none() {
             return Ok(plan);

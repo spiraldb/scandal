@@ -898,7 +898,7 @@ fn a_panicking_clock_ends_the_scan() {
 }
 
 #[test]
-fn filtered_records_use_the_same_whole_page_price_as_positions() {
+fn filtered_records_skip_a_suffix_without_an_extra_trip() {
     let ty = DType::Primitive(PType::I64, NonNullable);
     let root = DType::Struct(
         StructFields::new(["p", "v"].into(), vec![ty.clone(); 2]),
@@ -969,7 +969,8 @@ fn filtered_records_use_the_same_whole_page_price_as_positions() {
         }
     }
     assert_eq!(rows, (0..16).collect::<Vec<_>>());
-    assert_eq!(spans, [256]);
+    // One contiguous run either way. The suffix adds bytes but saves no call.
+    assert_eq!(spans, [128]);
 }
 
 #[test]
@@ -1183,13 +1184,10 @@ fn parked_gate<R>(change: impl FnOnce(&Arc<Scheduler>) -> R) {
     let mut a = state.driver().unwrap();
     let mut b = state.driver().unwrap();
     assert!(matches!(
-        a.worker.run_io(
-            |op, _, _, _, after| {
-                d.front.push((1, None, after.delay(*op, 0)));
-                Ok(())
-            },
-            |_, _| {}
-        ),
+        a.worker.run_io(|op, _, _, _, after| {
+            d.front.push((1, None, after.delay(op.clone(), 0)));
+            Ok(())
+        },),
         Poll::Ready(Ok(true))
     ));
     d.history.lock().insert(0, Arc::default());
@@ -1297,5 +1295,22 @@ fn a_cpu_handoff_rechecks_non_head_retirement_and_withdrawal() {
             }
             d.settled();
         });
+    }
+}
+
+#[test]
+fn adjacent_inputs_only_split_for_exposed_transfer() {
+    for (rate, reads) in [(250_000_000, 2), (1_000_000_000, 1)] {
+        let mut cfg = config();
+        cfg.link.latency_ns = 1;
+        cfg.link.bytes_per_s = rate;
+        let scan = paged(1, 2, Wanted::All, cfg);
+        let mut worker = scan.worker();
+        assert!(matches!(advance(&mut worker), Ok(Progress::Idle)));
+        let first = scan.next_read(1).unwrap();
+        let data = bytes(&first);
+        first.complete(2, Ok(data));
+        assert_eq!(finish(&scan, &mut worker).unwrap(), [0, 1]);
+        assert_eq!(scan.stats().reads, reads, "rate {rate}");
     }
 }

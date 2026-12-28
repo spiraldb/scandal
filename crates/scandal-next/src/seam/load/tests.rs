@@ -377,3 +377,75 @@ fn pinned_load_issues_the_revision_it_uses_for_reuse() -> VortexResult<()> {
     files.span(&read)?;
     Ok(())
 }
+
+#[test]
+fn only_started_calls_have_credit_even_with_a_slow_first_read() {
+    let roots = (0..3)
+        .map(|i| Cell::read(part(i, 0, 1), |b| Ok(Step::Ready(b[0], 1))))
+        .collect::<Vec<_>>();
+    let root = Cell::read(roots, |_| Ok(Step::Ready((), 0)));
+    let bank = Memory::new(3);
+    let load = Load::with_bank(&root, &new_scan_session(), &objects(3), bank.clone(), || {});
+    let started = AtomicUsize::new(0);
+    let call = load.run_async(
+        |_| async {
+            let n = started.fetch_add(1, SeqCst);
+            assert_eq!(bank.available(), 2 - n);
+            futures::future::pending().await
+        },
+        futures::future::pending,
+    );
+    assert_eq!(bank.available(), 3);
+    assert!(call.now_or_never().is_none());
+    assert_eq!(started.load(SeqCst), 3);
+    assert_eq!(bank.available(), 3);
+}
+
+#[test]
+fn dropped_and_supplied_bytes_change_the_next_join() -> VortexResult<()> {
+    let root = Cell::read((part(0, 0, 2), part(0, 2, 2)), |_| Ok(Step::Ready((), 0)));
+    let mut load = Load::new(&root, &new_scan_session(), &objects(1));
+    assert!(load.step()?.is_none());
+    let first = load.next_read().unwrap();
+    assert_eq!(first.span(), part(0, 0, 4));
+    drop(first);
+    load.supply(part(0, 1, 2), vec![1, 2].into(), futures::future::pending)
+        .now_or_never()
+        .unwrap();
+    let a = load.next_read().unwrap();
+    let b = load.next_read().unwrap();
+    assert_eq!(a.span(), part(0, 0, 1));
+    assert_eq!(b.span(), part(0, 3, 1));
+    assert!(load.next_read().is_none());
+    b.complete(0, Ok(vec![3].into()));
+    a.complete(0, Ok(vec![0].into()));
+    assert!(load.step()?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_pull_takes_the_first_connected_unpaid_bytes() {
+    let ranges = (0..5)
+        .flat_map(|i| (i + 1..=5).map(move |j| part(0, i, (j - i) as u32)))
+        .collect::<Vec<_>>();
+    for &a in &ranges {
+        for &b in &ranges {
+            let mut needs = [a, b];
+            needs.sort_unstable();
+            for mask in 0..32 {
+                let paid = (0..5)
+                    .filter(|x| mask & (1 << x) != 0)
+                    .map(|x| part(0, x, 1))
+                    .collect();
+                let due = |i: &u64| {
+                    mask & (1 << i) == 0
+                        && needs.iter().any(|s| (s.offset..super::end(s)).contains(i))
+                };
+                let want = (0..5)
+                    .find(due)
+                    .map(|x| part(0, x, (x..5).take_while(due).count() as u32));
+                assert_eq!(super::first(&needs, paid), want, "{needs:?} minus {mask:b}");
+            }
+        }
+    }
+}

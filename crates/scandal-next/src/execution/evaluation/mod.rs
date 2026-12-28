@@ -1,5 +1,5 @@
 //! A cursor usually offers one operation, and workers take prefixes when a grouped handoff offers several row pieces.
-use super::{Bytes, ConditionId, Goal, Output, Program, ScanTypes, Shape, ZoneTable};
+use super::{Bytes, ConditionId, Goal, Output, Program, Question::Work, Shape, ZoneTable};
 use crate::condition::Dictionary;
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
@@ -61,7 +61,8 @@ fn decoded(rows: RowSet, array: ArrayRef) -> Decoded {
     }))
 }
 
-type User = (Option<Goal>, usize);
+type Ticket = Option<Arc<crate::ledger::Purchase>>;
+type User = (Option<Goal>, usize, Ticket);
 type Page = Slot<Decoded, User>;
 #[derive(Clone, Default)]
 struct Seen {

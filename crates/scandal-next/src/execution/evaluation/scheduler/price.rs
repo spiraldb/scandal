@@ -6,10 +6,6 @@ use smallvec::SmallVec;
 
 type Piece = (Address, Input<VortexResult<Bytes>, Op>);
 
-fn unpaid((_, slot): &Piece) -> bool {
-    slot.get().is_none() && !slot.any_waiter(|_| true)
-}
-
 /// Scan nanoseconds. A trip exposes one remaining wait, regardless of
 /// the input count. Wire and setup still cost work under cover.
 #[derive(Clone, Copy, Default)]
@@ -42,7 +38,7 @@ impl Trip {
     }
 }
 
-pub(super) struct Price {
+pub(crate) struct Price {
     link: Estimate,
     queued: u64,
     piece: f64,
@@ -51,11 +47,15 @@ pub(super) struct Price {
 
 impl Price {
     pub(super) fn new(d: &Scheduler) -> Self {
-        let workers = d.workers as f64;
+        Self::of(&d.io, d.workers)
+    }
+
+    pub(crate) fn of<W>(io: &Reads<W>, workers: usize) -> Self {
+        let workers = workers as f64;
         Self {
-            link: d.io.link.estimate(),
-            queued: d.outstanding(),
-            piece: d.io.traffic.piece_ns() / workers,
+            link: io.link.estimate(),
+            queued: io.outstanding(),
+            piece: io.traffic.piece_ns() / workers,
             workers,
         }
     }
@@ -76,7 +76,7 @@ impl Price {
         }
     }
 
-    fn input(&self, (addr, slot): &Piece, now: u64) -> Trip {
+    fn input<W>(&self, (addr, slot): &scope::Arg<W>, now: u64) -> Trip {
         if slot.get().is_some() {
             return Trip::default();
         }
@@ -94,7 +94,7 @@ impl Price {
         }
     }
 
-    fn inputs(&self, args: &[Piece], now: u64) -> Trip {
+    fn inputs<W>(&self, args: &[scope::Arg<W>], now: u64) -> Trip {
         let mut trip = Trip::default();
         for p in args {
             trip.add(self.input(p, now), 1.);
@@ -102,8 +102,43 @@ impl Price {
         trip
     }
 
-    pub(super) fn wave(&self, args: &[Piece]) -> f64 {
-        self.inputs(args, 0).cost(1.)
+    // A single exact alternative is the one-term case of the same offer.
+    fn saving(&self, h: History, mut step: Trip, data: Trip, age: u64) -> Option<f64> {
+        let base = data.cost(1.);
+        step.work += h.recipe() / self.workers;
+        let proof = self.offer(step, data, 1., 1., h.rates());
+        let after = |p: f64| proof.step + (1. - p) * proof.residual;
+        let cost = h.bid(base, proof.step, age, false, after(proof.p), after)?;
+        Some(base - cost)
+    }
+
+    pub(crate) fn map<W>(
+        &self,
+        scope: &scope::Scope<W>,
+        data: &[scope::Arg<W>],
+        maps: impl Iterator<Item = (usize, Vec<Address>)>,
+        rate: &Ledger,
+    ) -> Option<(Arc<Purchase>, scope::Args<W>)> {
+        let now = (scope.clock)();
+        let data = self.inputs(data, now);
+        let h = rate.get(0);
+        let best = maps
+            .filter_map(|(index, spans)| {
+                let args = scope.keyed(spans).0;
+                if args.is_empty() {
+                    return None;
+                }
+                let saved = self.saving(h, self.inputs(&args, now), data, h.opportunities)?;
+                Some((saved, index, args))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, index, args)) = best
+            && let Some(buy) = rate.reserve(h, index)
+        {
+            return Some((buy, args));
+        }
+        rate.skip(0);
+        None
     }
 
     fn offer(
@@ -165,37 +200,28 @@ fn coverage(span: &Range<u64>, live: &RowSet, width: u64) -> (u64, u64) {
     (covered, runs)
 }
 
-impl Inputs {
-    // Here the selection is already known. Predict the fine continuation
-    // by the covered runs of pages. Adjacent pages take one request.
-    pub(super) fn refinement_pays(
+impl Price {
+    // Price the predicted union in runs of pages. An in-flight index
+    // still exposes its remaining wait before the payload can start.
+    pub(crate) fn finer<W>(
         &self,
-        d: &Scheduler,
-        key: usize,
-        span: &Range<u64>,
+        args: &[scope::Arg<W>],
+        index: &[scope::Arg<W>],
+        span: Range<u64>,
         live: &RowSet,
-        index: impl Iterator<Item = u32>,
+        (width, cpu): (u64, f64),
         now: u64,
     ) -> bool {
-        let price = Price::new(d);
-        let book = &d.program.rates;
-        let width = book[&Goal::Field(key)].get(0).width.unwrap_or(1);
         let n = span.end - span.start;
-        let (covered, runs) = coverage(span, live, width);
-        let args = &self.args[..self.direct];
-        let bytes = args
-            .iter()
-            .filter(|p| unpaid(p))
-            .map(|p| f64::from(p.0.span.len))
-            .sum::<f64>();
-        let coarse = price.inputs(args, now);
-        let mut step = Trip::default();
-        for size in index {
-            step.add(price.transfer(size.into(), 1), 1.);
-        }
-        step.work += book[&Goal::Field(key)].get(0).recipe() / price.workers;
-        let fine = price.transfer(bytes * covered as f64 / n as f64, runs as usize);
-        let proof = price.offer(step, fine, 1., 1., (0., 0.));
+        let (covered, runs) = coverage(&span, live, width);
+        let coarse = self.inputs(args, now);
+        // Only transfer scales with coverage. Pay setup per resulting run.
+        let wire = coarse.work - self.piece * coarse.slots as f64;
+        let mut step = self.inputs(index, now);
+        step.work += cpu / self.workers;
+        let mut fine = self.transfer(0., runs as usize);
+        fine.work += wire.max(0.) * covered as f64 / n as f64;
+        let proof = self.offer(step, fine, 1., 1., (0., 0.));
         proof.step + proof.residual < coarse.cost(1.)
     }
 }
@@ -223,7 +249,7 @@ impl File {
         i: usize,
         state: &mut Facts,
         fields: Option<&mut Fields>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, Ticket)> {
         let program = &d.program;
         let book = &program.rates;
         let price = Price::new(d);
@@ -244,11 +270,11 @@ impl File {
             !t.is_advice() && !t.must_follow().contains(&first)
         });
         let bounds = state.0.bounds().unwrap();
-        let cpu = |goal| book[&goal].get(0).recipe() / workers;
+        let cpu = |goal| book[&Work(goal)].get(0).recipe() / workers;
         let mut terms = SmallVec::<[Term; 8]>::new();
         let mut streams = SmallVec::<[Trip; 8]>::new();
         let mut bills = SmallVec::<[Bill; 8]>::new();
-        let host = book[&Goal::Host].get(0).filter().0;
+        let host = book[&Work(Goal::Host)].get(0).filter().0;
         let mut optional = SmallVec::<[(usize, History); 4]>::new();
         // A handoff has the same inputs and shared bill as any other
         // continuation. Charge both sides of the handoff per survivor.
@@ -300,7 +326,7 @@ impl File {
         };
         for (k, &id) in state.1.iter().enumerate() {
             let test = tests.get(id);
-            let rate = book[&Goal::Test(id)].get(test.generation());
+            let rate = book[&Work(Goal::Test(id))].get(test.generation());
             state.2[id.0 as usize].generation = rate.version;
             // Until both sides have a price, keep trying the test.
             // A measured zero cut cannot save even an unknown host cost.
@@ -424,8 +450,9 @@ impl File {
                 }
                 let mut offer = |map: Option<usize>, kind, args: &[Piece], count: f64| {
                     let key = (id, col, kind);
-                    let history = d.learning[&key].get(state.2[id.0 as usize].generation);
-                    let joined = map.is_some_and(|m| self.cold[m].buyer.get().is_some());
+                    let history =
+                        d.program.rates[&ProofRate(key)].get(state.2[id.0 as usize].generation);
+                    let joined = map.is_some_and(|m| self.cold[m].buyer.lock().strong_count() != 0);
                     let mut trip = price.inputs(args, now);
                     trip.work += map.map_or(0., |m| self.cold[m].initial_cost(history)) / workers;
                     if work.slots == 0 && trip.slots > 0 {
@@ -477,7 +504,9 @@ impl File {
                             proof.residual = (rest.work - extra.work).max(0.) / visits;
                         }
                     }
-                    let age = book[&Goal::Test(id)].get(history.version).opportunities;
+                    let age = book[&Work(Goal::Test(id))]
+                        .get(history.version)
+                        .opportunities;
                     if let Some(q) = proof.bid(&plan, k, history, age, joined)
                         && (q < best || q == best && winner.is_none())
                     {
@@ -527,25 +556,32 @@ impl File {
             }
         }
         let mut fields = fields;
-        if let Some(w) = winner {
+        let mut ticket = winner.and_then(|w| {
             let a = &offers[w];
-            if !a.joined && !d.learning[&a.key].reserve(a.history) {
-                winner = None
-            }
-        }
+            let reserve = || book[&ProofRate(a.key)].reserve(a.history, a.key.0.0 as usize);
+            let Some(m) = a.map else { return reserve() };
+            let mut owner = self.cold[m].buyer.lock();
+            owner.upgrade().or_else(|| {
+                let bought = reserve()?;
+                *owner = Arc::downgrade(&bought);
+                Some(bought)
+            })
+        });
+        let winner = winner.filter(|_| ticket.is_some());
         let chosen = winner.map(|w| &offers[w]);
         if chosen.is_none() {
-            if let Some(h) = probe
-                && !book[&Goal::Test(state.1[head])].reserve(h)
-            {
-                head = plan.base().0;
+            if let Some(h) = probe {
+                ticket = book[&Work(Goal::Test(state.1[head]))].reserve(h, head);
+                if ticket.is_none() {
+                    head = plan.base().0;
+                }
             }
             if head == state.1.len() {
                 for &id in &state.1 {
-                    book[&Goal::Test(id)].skip(state.2[id.0 as usize].generation);
+                    book[&Work(Goal::Test(id))].skip(state.2[id.0 as usize].generation);
                 }
                 state.1.clear();
-                return Some(head);
+                return Some((head, ticket));
             }
         }
         let trip = chosen.map_or_else(
@@ -586,7 +622,7 @@ impl File {
                     {
                         continue;
                     }
-                    let age = book[&Goal::Test(a.key.0)]
+                    let age = book[&Work(Goal::Test(a.key.0))]
                         .get(a.history.version)
                         .opportunities;
                     let cost = (a.proof.step - trip.wait.min(a.trip.wait) / a.count) / live;
@@ -603,7 +639,7 @@ impl File {
                 // already share a trip, price those pages on the same flight.
                 if chosen.is_none()
                     && (d.io.link.flying() > 0
-                        || book[&Goal::Test(state.1[head])]
+                        || book[&Work(Goal::Test(state.1[head]))]
                             .get(tests.get(state.1[head]).generation())
                             .trials
                             > 0)
@@ -611,7 +647,11 @@ impl File {
                     && room > 0
                     && state.1.iter().all(|&id| {
                         let test = tests.get(id);
-                        book[&Goal::Test(id)].get(test.generation()).filter().2 != Some(1.)
+                        book[&Work(Goal::Test(id))]
+                            .get(test.generation())
+                            .filter()
+                            .2
+                            != Some(1.)
                     })
                 {
                     for (col, column) in self.known.iter().enumerate() {
@@ -689,30 +729,15 @@ impl File {
                 }
             }
         }
-        let Some(w) = winner else { return Some(head) };
-        let Offer {
-            key,
-            history,
-            joined,
-            map,
-            args,
-            ..
-        } = offers.swap_remove(w);
-        let learn = &d.learning[&key];
-        let buy = Purchase {
-            id: key.0,
-            version: history.version,
+        let Some(w) = winner else {
+            return Some((head, ticket));
         };
-        let (goal, trial) = if let Some(index) = map {
-            if !joined && self.cold[index].buyer.set(buy).is_err() {
-                learn.withdraw(buy);
-            }
-            (Goal::Map, Trial::Map(index))
-        } else {
-            (Goal::Entries, Trial::Entries(buy, key.1))
-        };
-        fields.unwrap().wants.push(Want::Evidence(i, goal, args));
-        *self.strip(i).trial.lock() = Some(trial);
+        let Offer { map, args, .. } = offers.swap_remove(w);
+        let goal = map.map_or(Goal::Entries, Goal::Map);
+        fields
+            .unwrap()
+            .wants
+            .push(Want::Evidence(i, goal, args, ticket.unwrap()));
         None
     }
 }
@@ -852,10 +877,6 @@ mod tests {
     #[test]
     fn even_an_expensive_probe_can_return() {
         let h = Ledger::default();
-        let buy = Purchase {
-            id: ConditionId(0),
-            version: 0,
-        };
         let terms = [Term {
             cost: 10.,
             ..Default::default()
@@ -867,8 +888,7 @@ mod tests {
             step: 9.,
             residual: 10.,
         };
-        assert!(h.reserve(h.get(0)));
-        h.observe(buy, 0., 0., 0, 0);
+        h.reserve(h.get(0), 0).unwrap().finish(0., 0., 0, Some(0));
         let quote = |n| offer.bid(&plan, 0, h.get(0), n, false);
         assert!(quote(1).is_none());
         assert!(quote(1000).is_some());
@@ -876,7 +896,6 @@ mod tests {
 
     #[test]
     fn a_free_miss_cannot_lock_the_map_out() {
-        let id = ConditionId(0);
         let h = Ledger::default();
         let terms = [Term {
             cost: 10.,
@@ -892,8 +911,7 @@ mod tests {
         for _ in 0..3 {
             let snapshot = h.get(0);
             assert!(offer.bid(&plan, 0, snapshot, 0, false).is_some());
-            assert!(h.reserve(snapshot));
-            h.observe(Purchase { id, version: 0 }, 0., 0., 0, 0);
+            h.reserve(snapshot, 0).unwrap().finish(0., 0., 0, Some(0));
         }
     }
 

@@ -118,6 +118,13 @@ impl Nested<'_> {
             (field.data_type(), &dtype)
         {
             let mut plans = Vec::with_capacity(children.len());
+            // A complete non-repeated path witnesses every ancestor.
+            let complete = nullability.is_nullable()
+                && leaves.iter().any(|&i| {
+                    let c = group.column(i);
+                    c.column_descr().max_rep_level() == 0
+                        && c.statistics().and_then(|s| s.null_count_opt()) == Some(0)
+                });
             let mut source = None;
             let mut path = ancestors.to_vec();
             path.push(Node::Struct(field.is_nullable()));
@@ -127,8 +134,8 @@ impl Nested<'_> {
                     .field_by_index(i)
                     .ok_or_else(|| vortex_err!("missing struct child"))?;
                 let end = start + count_arrow_leaves(child.data_type());
-                let anchor =
-                    (start..end).contains(&cheapest) && (share || nullability.is_nullable());
+                let anchor = (start..end).contains(&cheapest)
+                    && (share || nullability.is_nullable() && !complete);
                 let (plan, cell) = self.lower(
                     Arc::clone(child),
                     child_type,
@@ -142,7 +149,9 @@ impl Nested<'_> {
                 plans.push(Arc::new(plan));
                 start = end;
             }
-            let validity = if nullability.is_nullable() {
+            let validity = if complete {
+                Some(Arc::new(Plan::constant(self.rows, true.into())))
+            } else if nullability.is_nullable() {
                 let cell = source
                     .as_ref()
                     .ok_or_else(|| vortex_err!("no definition levels for {}", field.name()))?;

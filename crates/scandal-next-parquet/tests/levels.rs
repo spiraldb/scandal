@@ -291,3 +291,25 @@ fn packed_word_cuts_and_rejected_continuations() {
             .is_err()
     );
 }
+
+#[test]
+fn fully_defined_run_keeps_a_list_crossing_the_page_boundary() {
+    let path = Path::new(&[List(true), Struct(true), Leaf(true)]).unwrap();
+    let keep = RowSet::from_range(0..100);
+    let first = v1(&[(0, 4)]);
+    let mut prefix = path.decode(&first, Carry::default(), &keep).unwrap();
+    // Two continuations, two new parents, then a run of continuations.
+    let page = Page::DataPage {
+        buf: Bytes::from_static(&[7, 0, 0, 0, 4, 1, 4, 0, 132, 1, 1, 3, 0, 0, 0, 140, 1, 4]),
+        num_values: 70,
+        encoding: Encoding::PLAIN,
+        def_level_encoding: Encoding::RLE,
+        rep_level_encoding: Encoding::RLE,
+        statistics: None,
+    };
+    assert!(path.decode(&page, Carry::default(), &keep).is_err());
+    let tail = path.decode(&page, prefix.carry, &keep).unwrap();
+    prefix.layers[0].append(tail.layers[0].clone());
+    assert_eq!(prefix.layers[0].offsets, [0, 3, 4, 71]);
+    assert_eq!(tail.layers[2].valid, vec![true; 70]);
+}

@@ -250,54 +250,49 @@ impl File {
             None => self.metadata().row_group(ordinal).sorting_columns(),
         };
         if let Some(order) = order {
-            // SortingColumn numbers physical leaves. A missing component
-            // ends the prefix, even if later components survive projection.
-            let keys: Vec<_> = order
-                .iter()
-                .map_while(|key| {
-                    let leaf = usize::try_from(key.column_idx).ok()?;
-                    let schema = self.metadata().file_metadata().schema_descr();
-                    if leaf >= schema.num_columns() {
-                        return None;
-                    }
-                    let column = schema.column(leaf);
-                    if !ParquetStatsExtractor::has_sound_bounds(
-                        &self.footer.schema,
-                        self.metadata(),
-                        leaf,
-                    ) {
-                        return None;
-                    }
-                    if column.path().parts().len() != 1 || column.max_rep_level() != 0 {
-                        return None;
-                    }
-                    let original = schema.get_column_root_idx(leaf);
-                    let i = match &self.projection {
-                        Some(p) => p.roots.iter().position(|r| *r == original)?,
-                        None => original,
-                    };
-                    let dtype = self.dtype.as_struct_fields().field_by_index(i)?;
-                    if !dtype.is_int() && !matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
-                        return None;
-                    }
-                    Some(SortKey {
-                        field: FieldOrdinal(i),
-                        direction: if key.descending {
-                            SortDirection::Descending
-                        } else {
-                            SortDirection::Ascending
-                        },
-                        nulls: Some(if key.nulls_first {
-                            NullsOrder::First
-                        } else {
-                            NullsOrder::Last
-                        }),
-                        comparator: FloatOrder::TotalOrder,
-                    })
+            // Only the leading physical leaf independently orders rows.
+            if let Some(key) = order.first().and_then(|key| {
+                let leaf = usize::try_from(key.column_idx).ok()?;
+                let schema = self.metadata().file_metadata().schema_descr();
+                if leaf >= schema.num_columns() {
+                    return None;
+                }
+                let column = schema.column(leaf);
+                if !ParquetStatsExtractor::has_sound_bounds(
+                    &self.footer.schema,
+                    self.metadata(),
+                    leaf,
+                ) {
+                    return None;
+                }
+                if column.path().parts().len() != 1 || column.max_rep_level() != 0 {
+                    return None;
+                }
+                let original = schema.get_column_root_idx(leaf);
+                let i = match &self.projection {
+                    Some(p) => p.roots.iter().position(|r| *r == original)?,
+                    None => original,
+                };
+                let dtype = self.dtype.as_struct_fields().field_by_index(i)?;
+                if !dtype.is_int() && !matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
+                    return None;
+                }
+                Some(SortKey {
+                    field: FieldOrdinal(i),
+                    direction: if key.descending {
+                        SortDirection::Descending
+                    } else {
+                        SortDirection::Ascending
+                    },
+                    nulls: Some(if key.nulls_first {
+                        NullsOrder::First
+                    } else {
+                        NullsOrder::Last
+                    }),
+                    comparator: FloatOrder::TotalOrder,
                 })
-                .collect();
-            if !keys.is_empty() {
-                evidence.push(Evidence::Sorted(keys.into()));
+            }) {
+                evidence.push(Evidence::Sorted(key));
             }
         }
         Ok((fields, evidence))

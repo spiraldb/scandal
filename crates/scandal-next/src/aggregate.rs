@@ -1,7 +1,7 @@
 use scandal::compile::ZoneStats;
 use scandal::kernel::AccumulatorSet;
 use scandal::kernel::group_by::group_by_field_names;
-use scandal::plan::{AggRequest, FieldOrdinal, IntegerSum, TotalOrderFloatExtremum};
+use scandal::plan::{AggRequest, IntegerSum, TotalOrderFloatExtremum};
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, sum::Sum, sum_v2::SumV2};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -187,6 +187,7 @@ impl Plan {
         };
         let mut state = AccumulatorSet::try_new(requests).ok()?;
         state.add_row_count(rows).ok()?;
+        let mut schema = crate::fields::Fields::new(self.dtype());
         let mut fields = std::collections::BTreeMap::new();
         for (slot, req) in requests.iter().enumerate() {
             if req.is_row_count() {
@@ -200,18 +201,10 @@ impl Plan {
             }
             // Only root evidence describes the entire logical path. Never
             // substitute statistics on a child below a nullable struct.
-            let mut dtype = self.dtype().clone();
-            let mut path = Vec::new();
-            for part in req.pure_field_path()?.parts() {
-                let vortex_array::dtype::Field::Name(name) = part else {
-                    return None;
-                };
-                let children = dtype.as_struct_fields_opt()?;
-                let i = children.find(name)?;
-                path.push(FieldOrdinal(i));
-                dtype = children.field_by_index(i)?;
-            }
-            if path.is_empty() {
+            let input = req.pure_field_path()?;
+            let field = schema.named(input.parts()).ok()?;
+            let path = field.path.clone();
+            if path.is_empty() || path.len() != input.parts().len() {
                 return None;
             }
             let table = fields

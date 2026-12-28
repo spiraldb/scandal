@@ -323,7 +323,12 @@ fn a_thousand_keys_charge_the_next_map_for_judging() {
         }
     }
     assert!(held.released_map_inputs());
-    assert!(d.learning.values().any(|s| s.get(0).recipe() >= 50_000.));
+    assert!(
+        d.program
+            .rates
+            .iter()
+            .any(|(key, s)| matches!(key, ProofRate(_)) && s.get(0).recipe() >= 50_000.)
+    );
 }
 
 // The host will check a again. Its page is needed either way. Only
@@ -398,7 +403,8 @@ fn advisory_scan(change: u64) -> (u64, u64) {
     output.sort_unstable();
     assert!(output.starts_with(&(0..change).collect::<Vec<_>>()));
     let root = book.unwrap();
-    let rate = root.as_ref().as_ref().unwrap().program.rates[&Goal::Test(ConditionId(0))].get(0);
+    let rate =
+        root.as_ref().as_ref().unwrap().program.rates[&Work(Goal::Test(ConditionId(0)))].get(0);
     assert_eq!(rate.opportunities, 256);
     (rate.trials, output.len() as u64)
 }
@@ -819,4 +825,142 @@ fn one_hit_in_a_thousand_wide_files() {
     assert_eq!(rows, 1);
     eprintln!("wide lookup {bytes} bytes");
     assert!(bytes <= 11_000_000 + LinkEstimate::OBJECT_STORE.round_trip_bytes());
+}
+
+#[test]
+fn optional_summaries_spend_only_on_remaining_work_and_recover() {
+    for bytes in [1, 1_000_000] {
+        let session = scandal::session::new_scan_session();
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let ty = DType::Primitive(PType::I64, NonNullable);
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let mut files = vec![];
+        for file in 0u64..64 {
+            let span = |offset: u64, len| Span {
+                object: 0,
+                offset: file * 4_000_000 + offset,
+                len,
+            };
+            let count = decodes.clone();
+            let data = Plan::array(3, ty.clone(), span(0, bytes), move |_| {
+                count.fetch_add(1, Relaxed);
+                Ok(PrimitiveArray::from_iter([2_i64; 3]).into_array())
+            });
+            let zone = if file < 16 {
+                Zone::default()
+            } else {
+                Zone::from_constant(&2_i64.into(), 3)
+            };
+            let map = ZoneTable::from_zones(ty.clone(), [3].into(), &[zone], &mut ctx).unwrap();
+            let cell = Cell::read(vec![span(2_000_000, 16)], move |parts| {
+                if parts.len() == 1 {
+                    return Ok(Step::More(vec![Span {
+                        object: 0,
+                        offset: file * 4_000_000 + 3_000_000,
+                        len: 17,
+                    }]));
+                }
+                Ok(Step::Ready(map.clone(), 0))
+            });
+            files.push(table(vec![Arc::new(
+                data.with_evidence(Evidence::zones(cell)),
+            )]));
+        }
+        let root = files[0].dtype().clone();
+        let request =
+            AggRequest::top_field(&root, FieldOrdinal(0), IntegerSum.bind(SumWidth::Wide)).unwrap();
+        let query = Query {
+            rows: None,
+            filter: None,
+            ordered: false,
+            wanted: Wanted::All,
+            emit: Emit::scalar_aggregate(vec![request]),
+        };
+        let plan = Plan::concat(root, files).unwrap();
+        let config = Config {
+            reads: 1,
+            ..Config::new(session)
+        };
+        let scan = scan::Scan::open(Arc::new(plan), query, config).unwrap();
+        let mut worker = scan.worker();
+        let (mut trips, mut probes, mut skipped, mut total) = (0, 0, 0, 0);
+        loop {
+            match worker.step(|| 0).unwrap() {
+                Progress::Continue => (),
+                Progress::Idle => {
+                    let read = scan.next_read(0).unwrap();
+                    let span = read.span();
+                    trips += 1;
+                    if span.len == 16 {
+                        if span.offset / 4_000_000 < 16 {
+                            probes += 1
+                        } else {
+                            skipped += 1
+                        }
+                    }
+                    read.complete(0, Ok(vec![0; span.len as usize].into()));
+                }
+                Progress::Output(batch) => {
+                    let state =
+                        crate::execution::evaluation::tests::partial(&batch.array, 0, &mut ctx)
+                            .unwrap();
+                    total += IntegerSum::wide_value(&state).unwrap().unwrap();
+                }
+                Progress::Done => break,
+            }
+        }
+        let exact = decodes.load(Relaxed);
+        eprintln!(
+            "{bytes} bytes: {trips} trips, {probes} misses, {skipped} hits, {exact} evaluations"
+        );
+        assert_eq!(total, 64 * 6);
+        assert_eq!(trips, 64 + 2 * probes + skipped);
+        assert_eq!(exact + skipped, 64);
+        if bytes == 1 {
+            assert_eq!((probes, skipped), (0, 0));
+        } else {
+            assert!((1..16).contains(&probes) && skipped > 0);
+        }
+    }
+}
+
+#[test]
+fn a_cut_returns_the_map_reservation() {
+    let plan = table(vec![pages(0)]);
+    let query = Query {
+        filter: Some(small_keys().bind(plan.dtype()).unwrap()),
+        rows: None,
+        ordered: false,
+        wanted: Wanted::All,
+        emit: Path::project(plan.dtype(), vec![FieldOrdinal(0).into()]).unwrap(),
+    };
+    let session = scandal::session::new_scan_session();
+    let scan = Program::new(plan, query, session.clone())
+        .unwrap()
+        .drive(
+            Config {
+                reads: 2,
+                link: LinkEstimate::OBJECT_STORE,
+                ..Config::new(session)
+            },
+            false,
+        )
+        .unwrap();
+    let mut worker = scan.driver().unwrap();
+    while !matches!(scan.step(&mut worker, &|| 0).unwrap(), Progress::Idle) {}
+    let root = scan.root.load();
+    let d = root.as_deref().unwrap().as_ref().unwrap();
+    let buyers = || {
+        d.program
+            .rates
+            .values()
+            .map(|l| {
+                l.get(d.program.query.conditions.get(ConditionId(0)).generation())
+                    .buyers
+            })
+            .sum::<u64>()
+    };
+    assert_eq!(buyers(), 1);
+    d.cut(0, &mut vec![]);
+    assert_eq!(buyers(), 0);
 }
