@@ -163,17 +163,6 @@ pub fn eval_u64_codes(codes: &[u64], val_bits: &BitBuffer, val_len: usize) -> Bi
     )
 }
 
-#[inline]
-fn pack_lut_u64(val_bits: &BitBuffer, val_len: usize) -> u64 {
-    let mut lut = 0u64;
-    for i in 0..val_len.min(64) {
-        if val_bits.value(i) {
-            lut |= 1u64 << i;
-        }
-    }
-    lut
-}
-
 #[inline(always)]
 fn eval_unsigned_codes<T: Copy>(
     codes: &[T],
@@ -185,48 +174,16 @@ fn eval_unsigned_codes<T: Copy>(
     if len == 0 || val_len == 0 {
         return BitBuffer::new_unset(len);
     }
-    let num_words = len.div_ceil(64);
-    let mut words = BufferMut::<u64>::with_capacity(num_words);
 
-    #[inline(always)]
-    fn gather<T>(
-        codes: &[T],
-        words: &mut BufferMut<u64>,
-        to_idx: impl Fn(&T) -> usize,
-        lookup: impl Fn(usize) -> bool,
-    ) {
-        #[cfg(test)]
-        GATHERED.set(GATHERED.get() + codes.len());
-        for chunk in codes.chunks(64) {
-            let mut word = 0u64;
-            for (i, code) in chunk.iter().enumerate() {
-                word |= u64::from(lookup(to_idx(code))) << i;
-            }
-            words.push(word);
-        }
-    }
-    if val_len <= 64 {
-        let lut = pack_lut_u64(val_bits, val_len);
-        gather(codes, &mut words, to_idx, |i| i < 64 && (lut >> i) & 1 != 0);
-    } else if val_len <= 256 {
-        let mut lut = [false; 256];
-        for (idx, slot) in lut.iter_mut().take(val_len).enumerate() {
-            *slot = val_bits.value(idx);
-        }
-        gather(codes, &mut words, to_idx, |i| {
-            lut.get(i).copied().unwrap_or(false)
-        });
-    } else if val_bits.offset() == 0 {
-        let bytes = val_bits.inner().as_slice();
-        gather(codes, &mut words, to_idx, |i| {
-            i < val_len && bytes.get(i >> 3).is_some_and(|&b| (b >> (i & 7)) & 1 != 0)
-        });
-    } else {
-        gather(codes, &mut words, to_idx, |i| {
-            i < val_len && val_bits.value(i)
-        });
-    }
-    BitBuffer::new(words.freeze().into_byte_buffer(), len)
+    #[cfg(test)]
+    GATHERED.set(GATHERED.get() + len);
+
+    // Expand each dictionary bit once. Each row then needs just one
+    // indexed byte load before the shared word packer.
+    let hits: Vec<bool> = val_bits.iter().take(val_len).collect();
+    compare_codes(codes, |code| {
+        hits.get(to_idx(&code)).copied().unwrap_or(false)
+    })
 }
 
 #[cfg(test)]
@@ -439,7 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn branchless_lut_handles_oob_codes_and_nonzero_offset() {
+    fn lookup_handles_oob_codes_and_nonzero_offset() {
         use super::eval_unsigned_codes;
         let val_bits = BitBuffer::from_iter([false, false, false, true, false, true, false]);
         let sliced = val_bits.slice(3..7);
