@@ -41,7 +41,7 @@ impl Scheduler {
         self.retry()
     }
 
-    pub(super) fn retired(&self, at: u64) {
+    pub(in crate::execution::evaluation::scheduler) fn retired(&self, at: u64) {
         let mut path = self.history.lock();
         let head = path
             .first_key_value()

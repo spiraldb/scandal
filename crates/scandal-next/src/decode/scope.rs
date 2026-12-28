@@ -615,7 +615,7 @@ mod tests {
         let (args, _) = first.keyed(vec![first.bind(span)]);
         args[0]
             .1
-            .land(Ok(Bytes(vec![1].into(), 0.)), |_| unreachable!());
+            .land(Ok(Bytes::new(vec![1].into(), 0.)), |_| unreachable!());
         drop(args);
         drop(first);
         let next = Scope::below(&file);
