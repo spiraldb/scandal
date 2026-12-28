@@ -187,14 +187,12 @@ fn explicit_mapping_resolves_missing_ids_without_overriding_embedded_ids()
         TableMetadata::parse(&serde_json::to_vec(&changed)?)?.select(SnapshotSelector::Current)?;
     let id = snapshot.schema.fields[0].id;
     assert!(
-        NameMapping::physical_ids(
-            Some(&snapshot.file_mapping),
-            &dtype,
-            Some(vec![Some(id), Some(14)]),
-            |_| false
-        )
-        .is_err()
+        snapshot
+            .file_mapping
+            .check_children(id, &[Some(10)])
+            .is_err()
     );
+    snapshot.file_mapping.check_children(id, &[Some(11)])?;
     let ignored = NameMapping::parse(r#"[{"names":["legacy","n"]}]"#)?;
     assert_eq!(
         NameMapping::physical_ids(Some(&ignored), &dtype, None, |_| false)?,

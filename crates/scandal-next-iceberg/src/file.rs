@@ -14,9 +14,18 @@ pub fn bind(
     mapping: &NameMapping,
     session: &VortexSession,
 ) -> VortexResult<Arc<Plan>> {
-    let embedded = file
-        .iceberg_ids()
-        .map(|fields| fields.iter().map(|field| field.id).collect());
+    let embedded = if let Some(fields) = file.iceberg_ids() {
+        let mut ids = Vec::with_capacity(fields.len());
+        for field in fields {
+            if let Some(id) = field.id {
+                mapping.check_children(id, &field.child_ids)?;
+            }
+            ids.push(field.id);
+        }
+        Some(ids)
+    } else {
+        None
+    };
     let ids = NameMapping::physical_ids(Some(mapping), file.dtype(), embedded, |id| {
         table.missing_default(id).is_some()
     })?;

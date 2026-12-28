@@ -33,6 +33,7 @@ pub struct TableMetadata {
     partition_specs: Vec<partition::PartitionSpec>,
     table_uuid: String,
     current_schema_id: i32,
+    last_column_id: Option<i32>,
     schemas: Vec<Schema>,
     next_row_id: Option<i64>,
     current_snapshot_id: Option<i64>,
@@ -255,11 +256,7 @@ impl TableMetadata {
         Ok(SelectedSnapshot {
             table_uuid: self.table_uuid.clone(),
             name_mapping: self.properties.mapping.as_ref().map(Arc::clone),
-            file_mapping: NameMapping::for_files(
-                self.properties.mapping.as_ref(),
-                schema,
-                &self.schemas,
-            ),
+            file_mapping: NameMapping::for_files(self, schema)?,
             snapshot_id: id,
             sequence_number: snapshot.sequence_number,
             schema: schema.clone(),
