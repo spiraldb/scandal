@@ -2,6 +2,8 @@
 //! Decode the row groups directly into its builders, preserving both flags.
 //! Leave schema, logical types, column orders and file annotations to parquet-rs.
 
+use std::sync::Arc;
+use parquet::schema::types::{SchemaDescriptor, Type as SchemaType};
 use parquet::basic::{CompressionCodec, EncodingMask, Type};
 use parquet::data_type::{ByteArray, FixedLenByteArray, Int96};
 use parquet::file::metadata::{
@@ -13,7 +15,40 @@ use parquet::schema::types::{ColumnDescPtr, SchemaDescPtr};
 
 use super::compact::{BINARY, Compact, FALSE, I16, I32, I64, LIST, STRUCT, TRUE};
 
-pub(super) fn decode(bytes: &[u8]) -> Option<ParquetMetaData> {
+/// For flat columns the consumer of row-group statistics needs just one
+/// leaf. Keep its location in the compact footer until that leaf is named.
+pub(crate) struct Index {
+    bytes: Vec<u8>,
+    pub rows: Vec<i64>,
+    starts: Vec<u32>,
+}
+
+impl Index {
+    pub fn weight(&self) -> usize {
+        self.bytes.capacity() + self.rows.capacity() * 8 + self.starts.capacity() * 4
+    }
+
+    pub fn column(&self, metadata: &ParquetMetaData, leaf: usize) -> Option<Vec<RowGroupMetaData>> {
+        let schema = metadata.file_metadata().schema_descr();
+        let desc = schema.column(leaf);
+        let field = Arc::clone(&schema.root_schema().get_fields()[leaf]);
+        let root = SchemaType::group_type_builder(schema.root_schema().name())
+            .with_fields(vec![field]).build().ok()?;
+        let projected = Arc::new(SchemaDescriptor::new(Arc::new(root)));
+        self.rows.iter().enumerate().map(|(i, &rows)| {
+            let pos = self.starts[i * schema.num_columns() + leaf] as usize;
+            let col = Compact(&self.bytes[pos..]).column(&desc)?;
+            RowGroupMetaData::builder(Arc::clone(&projected))
+                .set_num_rows(rows).set_column_metadata(vec![col]).build().ok()
+        }).collect()
+    }
+
+    pub fn fallback(&self) -> parquet::errors::Result<ParquetMetaData> {
+        legacy(&self.bytes)
+    }
+}
+
+pub(super) fn decode(bytes: &[u8], full: bool) -> Option<(ParquetMetaData, Option<Index>)> {
     let mut input = Compact(bytes);
     let mut id = 0;
     // Keep the file envelope, replacing the two lists already decoded
@@ -34,6 +69,34 @@ pub(super) fn decode(bytes: &[u8]) -> Option<ParquetMetaData> {
                 let schema = schema?;
                 envelope.extend_from_slice(&start[..start.len() - input.0.len()]);
                 envelope.push(STRUCT);
+                let flat = schema.root_schema().get_fields().iter().all(|t| t.is_primitive());
+                if !full && flat {
+                    let mut starts = Vec::new();
+                    let mut rows = Vec::new();
+                    for _ in input.list(STRUCT)? {
+                        let mut id = 0;
+                        if input.field(&mut id)?? != (1, LIST)
+                            || input.list(STRUCT)?.len() != schema.num_columns() { return None; }
+                        for _ in 0..schema.num_columns() {
+                            starts.push(u32::try_from(bytes.len() - input.0.len()).ok()?);
+                            input.skip(STRUCT)?;
+                        }
+                        let mut count = None;
+                        while let Some((field, ty)) = input.field(&mut id)? {
+                            match (field, ty) {
+                                (3, I64) => count = Some(input.int()?),
+                                // A declared order belongs to the original schema.
+                                (4, LIST) => return decode(bytes, true),
+                                _ => input.skip(ty)?,
+                            }
+                        }
+                        rows.push(count?);
+                    }
+                    envelope.extend_from_slice(input.0);
+                    let opts = ParquetMetaDataOptions::default().with_schema(schema);
+                    let metadata = ParquetMetaDataReader::decode_metadata_with_options(&envelope, Some(&opts)).ok()?;
+                    return Some((metadata, Some(Index { bytes: bytes.to_vec(), rows, starts })));
+                }
                 let mut groups = Vec::new();
                 for _ in input.list(STRUCT)? {
                     groups.push(input.group(&schema)?)
@@ -56,7 +119,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<ParquetMetaData> {
                 let metadata =
                     ParquetMetaDataReader::decode_metadata_with_options(&envelope, Some(&opts))
                         .ok()?;
-                return Some(metadata.into_builder().set_row_groups(groups).build());
+                return Some((metadata.into_builder().set_row_groups(groups).build(), None));
             }
             _ => input.skip(ty)?,
         }

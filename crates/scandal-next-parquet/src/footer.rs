@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 use vortex_buffer::ByteBuffer;
 
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
-use parquet::file::metadata::{FooterTail, ParquetMetaData};
+use parquet::file::metadata::{FooterTail, ParquetMetaData, RowGroupMetaData, ColumnChunkMetaData};
 use scandal_next::plan::{Cell, Plan, Span, Step};
 use scandal_parquet::ParquetSchemaMap;
 use vortex_error::{VortexResult, vortex_err};
@@ -22,10 +22,12 @@ pub(crate) struct Footer {
     pub object: u32,
     pub len: u64,
     pub parsed: Arc<Parsed>,
+    columns: Vec<OnceLock<VortexResult<Vec<RowGroupMetaData>>>>,
     pub session: VortexSession,
 }
 
 pub(crate) struct Parsed {
+    pub index: Option<groups::Index>,
     pub metadata: Arc<ParquetMetaData>,
     pub schema: ParquetSchemaMap,
     pub zones: Arc<[OnceLock<Arc<ZoneTable>>]>,
@@ -40,6 +42,37 @@ impl std::ops::Deref for Footer {
 }
 
 impl Footer {
+    pub fn projected(&self, leaf: usize) -> usize {
+        if self.index.is_some() { 0 } else { leaf }
+    }
+
+    pub fn groups(&self, leaf: usize) -> VortexResult<&[RowGroupMetaData]> {
+        let Some(index) = &self.index else { return Ok(self.metadata.row_groups()) };
+        self.columns[leaf].get_or_init(|| {
+            if let Some(groups) = index.column(&self.metadata, leaf) {
+                return Ok(groups);
+            }
+            // Unsupported extensions still use the conservative decoder.
+            let full = index.fallback().map_err(|e| vortex_err!("{e}"))?;
+            let mut groups = Vec::new();
+            for group in full.row_groups() {
+                let col = group.column(leaf).clone();
+                let schema = full.file_metadata().schema_descr();
+                let ty = Arc::clone(&schema.root_schema().get_fields()[leaf]);
+                let root = parquet::schema::types::Type::group_type_builder("root")
+                    .with_fields(vec![ty]).build().map_err(|e| vortex_err!("{e}"))?;
+                let desc = parquet::schema::types::SchemaDescriptor::new(Arc::new(root));
+                groups.push(RowGroupMetaData::builder(Arc::new(desc)).set_num_rows(group.num_rows())
+                    .set_column_metadata(vec![col]).build().map_err(|e| vortex_err!("{e}"))?);
+            }
+            Ok(groups)
+        }).as_deref().map_err(Clone::clone)
+    }
+
+    pub fn column(&self, group: usize, leaf: usize) -> VortexResult<&ColumnChunkMetaData> {
+        Ok(self.groups(leaf)?[group].column(self.projected(leaf)))
+    }
+
     pub fn ordinal(&self, group: usize, leaf: usize) -> usize {
         group * self.metadata.file_metadata().schema_descr().num_columns() + leaf
     }
@@ -57,13 +90,13 @@ impl Footer {
 
 /// The plan of one file of `len` bytes.
 pub fn open(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
-    open_with(object, len, session, File::plan)
+    open_file(object, len, session, None, false, false, File::plan)
 }
 
 /// Lists of scalars and structs of scalars as offsets and independent element
 /// columns. For whole lists use [`open`].
 pub fn open_apart(object: u32, len: u64, session: &VortexSession) -> Cell<Arc<Plan>> {
-    open_file(object, len, session, None, true, File::plan)
+    open_file(object, len, session, None, true, false, File::plan)
 }
 
 /// Open a narrower schema using physical Parquet leaf ordinals, in file order.
@@ -76,7 +109,7 @@ pub fn open_projected(
     session: &VortexSession,
     leaves: Vec<usize>,
 ) -> Cell<Arc<Plan>> {
-    open_file(object, len, session, Some(leaves), false, File::plan)
+    open_file(object, len, session, Some(leaves), false, false, File::plan)
 }
 
 /// Bind the physical file to a table while the footer and field IDs are available.
@@ -86,7 +119,7 @@ pub fn open_with(
     session: &VortexSession,
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
-    open_file(object, len, session, None, false, bind)
+    open_file(object, len, session, None, false, true, bind)
 }
 
 fn open_file(
@@ -95,6 +128,7 @@ fn open_file(
     session: &VortexSession,
     leaves: Option<Vec<usize>>,
     apart: bool,
+    full: bool,
     bind: impl Fn(Arc<File>) -> VortexResult<Plan> + Send + Sync + 'static,
 ) -> Cell<Arc<Plan>> {
     scandal_parquet::pages::vortex_page::register_parquet_page_kernels(session);
@@ -130,20 +164,20 @@ fn open_file(
                     len: missing,
                 }));
             };
-            let metadata = Arc::new(
-                groups::decode(bytes)
-                    .map(Ok)
-                    .unwrap_or_else(|| groups::legacy(bytes))
-                    .map_err(|e| vortex_err!("{e}"))?,
-            );
+            let (metadata, index) = match groups::decode(bytes, full) {
+                Some(parsed) => parsed,
+                None => (groups::legacy(bytes).map_err(|e| vortex_err!("{e}"))?, None),
+            };
+            let metadata = Arc::new(metadata);
             // Only bytes before the Thrift metadata can serve subsequent reads.
             let payload = end.saturating_sub(size);
-            let weight = metadata.memory_size() + payload;
+            let weight = metadata.memory_size() + payload + index.as_ref().map_or(0, groups::Index::weight);
             let schema = ParquetSchemaMap::try_new(&metadata, ArrowReaderOptions::new(), &decode)?;
             Ok(Step::Ready(
                 Parsed {
                     zones: vec![OnceLock::new(); schema.arrow_schema().fields().len()].into(),
                     metadata,
+                    index,
                     schema,
                     payload: (payload > 0).then(|| ByteBuffer::copy_from(&last[..payload])),
                 },
@@ -151,12 +185,13 @@ fn open_file(
             ))
         },
     )
-    .keyed::<Parsed>(object, len, 0);
+    .keyed::<Parsed>(object, len, usize::from(full));
     Cell::read(parsed, move |parsed| {
         let footer = Footer {
             object,
             len,
             parsed: Arc::clone(&parsed),
+            columns: (0..parsed.index.as_ref().map_or(0, |_| parsed.metadata.file_metadata().schema_descr().num_columns())).map(|_| OnceLock::new()).collect(),
             session: session.clone(),
         };
         let mut plan = bind(File::new(Arc::new(footer), leaves.as_deref(), apart)?)?;
