@@ -46,3 +46,8 @@ varied by 12% in the first pair. Median GETs, CPU ms and wall ms respectively
 were C41 37 → 34, 153 → 145, 411 → 441 and T9 204 → 203, 1477 → 1467,
 1167 → 1220. Remote wall medians rose with overlapping ranges and both
 directions in paired runs. Parity is unproven. C41 returned no rows on dq10.
+
+Eight further alternating pairs counted HEAD requests. Every run had two
+for C41 and fourteen for T9. Median wall was 446 → 456 and 1126 → 1153 ms,
+CPU 165 → 172 and 1530 → 1488 ms. Neither shows a consistent wall loss.
+All 22 targeted tests passed, plus 2,000 aggregate comparisons (51 shared errors).
