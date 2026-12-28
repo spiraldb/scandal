@@ -370,12 +370,17 @@ impl ZoneTable {
         let nulls = self
             .null_counts()
             .and_then(|counts| counts.iter().try_fold(0_u64, |sum, &n| sum.checked_add(n?)));
-        let distinct = match self.distinct_count.as_deref() {
-            Some([count]) => *count,
-            _ => None,
-        };
-        ColumnFacts::from_zones(dtype, nulls, self.endpoints(ctx).map(|(_, pair)| pair))
-            .with_distinct(distinct)
+        let zones = self.endpoints(ctx);
+        if let Some(counts) = &self.distinct_count
+            && counts.iter().any(Option::is_some)
+        {
+            return ColumnFacts::from_counted_zones(
+                dtype,
+                nulls,
+                zones.map(|(i, _, pair)| (counts[i], pair)),
+            );
+        }
+        ColumnFacts::from_zones(dtype, nulls, zones.map(|(_, _, pair)| pair))
     }
 
     pub(crate) fn sample_facts(
@@ -387,13 +392,20 @@ impl ZoneTable {
         if !self.dtype.eq_ignore_nullability(dtype) || self.row_ends.len() < 2 {
             return ColumnFacts::default();
         }
-        ColumnFacts::from_sample(dtype, files, self.endpoints(ctx))
+        ColumnFacts::from_sample(
+            dtype,
+            files,
+            self.endpoints(ctx).map(|(i, rows, pair)| {
+                let keys = self.distinct_count.as_ref().and_then(|counts| counts[i]);
+                (keys.unwrap_or(rows), pair)
+            }),
+        )
     }
 
     fn endpoints(
         &self,
         ctx: &mut ExecutionCtx,
-    ) -> impl Iterator<Item = (u64, Option<(Scalar, Scalar)>)> {
+    ) -> impl Iterator<Item = (usize, u64, Option<(Scalar, Scalar)>)> {
         (0..self.row_ends.len()).filter_map(move |i| {
             let rows =
                 self.zone_len(i) - self.null_counts().and_then(|counts| counts[i]).unwrap_or(0);
@@ -410,7 +422,7 @@ impl ZoneTable {
                         max.execute_scalar(i, ctx).ok()?,
                     ))
                 });
-            Some((rows, bounds))
+            Some((i, rows, bounds))
         })
     }
 

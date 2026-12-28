@@ -17,6 +17,33 @@ impl ColumnFacts {
         self
     }
 
+    /// Keep physical key counts as estimates when the snapshot can
+    /// hide records. Only a zero null count survives arbitrary deletes.
+    #[must_use]
+    pub fn after_deletes(mut self) -> Self {
+        self.distinct = self.distinct.map(|n| Cardinality::Estimate(n.rows()));
+        self.nulls = self.nulls.filter(|n| *n == 0);
+        self.exact_extrema = false;
+        self
+    }
+
+    /// Combine measured counts only across disjoint domains. Missing
+    /// counts leave the range available for inference.
+    #[must_use]
+    pub fn from_counted_zones(
+        dtype: &DType,
+        nulls: Option<u64>,
+        zones: impl IntoIterator<Item = (Option<u64>, Option<(Scalar, Scalar)>)>,
+    ) -> Self {
+        let mut facts = zones
+            .into_iter()
+            .map(|(count, pair)| Self::from_zones(dtype, None, [pair]).with_distinct(count))
+            .reduce(Self::concat)
+            .unwrap_or_default();
+        facts.nulls = if dtype.is_nullable() { nulls } else { Some(0) };
+        facts
+    }
+
     /// A schema file samples a directory. If the sum of group diameters
     /// exceeds the diameter of their envelope, the ranges must overlap.
     /// Model that envelope as a recurring domain. Using diameters excludes
@@ -42,7 +69,11 @@ impl ColumnFacts {
             else {
                 return Self::default();
             };
-            if lo > hi {
+            // Overlap elsewhere cannot fill a gap in an ordered run.
+            if lo > hi
+                || (groups > 0
+                    && (lo > envelope.1.saturating_add(1) || hi < envelope.0.saturating_sub(1)))
+            {
                 return Self::default();
             }
             envelope = (envelope.0.min(lo), envelope.1.max(hi));
@@ -149,7 +180,7 @@ impl ScanEstimate {
 
 #[cfg(test)]
 mod tests {
-    use vortex_array::dtype::{DType, Nullability, PType};
+    use vortex_array::dtype::{DType, Nullability, PType, StructFields};
     use vortex_expr::{and, col, eq, gt_eq, lit, lt, or};
     use vortex_functions::expr::is_null;
 
@@ -224,6 +255,9 @@ mod tests {
         // Even with 14 rows the two groups cannot supply 12 keys.
         let gap = ColumnFacts::from_sample(&dtype, 5, [group(1, 10), (10, group(11, 12).1)]);
         assert_eq!(gap.distinct(Estimate(70)), None);
+        let hidden_gap =
+            ColumnFacts::from_sample(&dtype, 5, [group(1, 2), group(1, 2), group(4, 5)]);
+        assert_eq!(hidden_gap.distinct(Estimate(60)), None);
         let sparse = bounds(1, 1000).with_distinct(Some(7));
         assert_eq!(sparse.distinct(Exact(20)), Some(Exact(7)));
         let scan = Exact(20).estimate(&schema(), [&eq(col("x"), lit(1_i64))], |_| sparse.clone());
@@ -231,5 +265,39 @@ mod tests {
             scan.distinct(FieldOrdinal(0), &sparse, None),
             Some(Estimate(1))
         );
+    }
+
+    #[test]
+    fn only_live_disjoint_measurements_add_exactly() {
+        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+        let pair = |a: i64, b: i64| (Some(2), Some((a.into(), b.into())));
+        let distinct =
+            ColumnFacts::from_counted_zones(&dtype, Some(1), [pair(1, 100), pair(101, 200)]);
+        assert_eq!(distinct.distinct(Exact(200)), Some(Exact(4)));
+        let surviving = distinct.after_deletes();
+        assert_eq!(surviving.distinct(Exact(199)), Some(Estimate(4)));
+        assert_eq!(surviving.null_count(), None);
+        let overlap = ColumnFacts::from_counted_zones(&dtype, None, [pair(1, 100), pair(100, 200)]);
+        assert_ne!(overlap.distinct(Exact(200)), Some(Exact(4)));
+    }
+
+    #[test]
+    fn text_equality_limits_keys_even_without_extrema() {
+        let predicate = eq(col("x"), lit("Alice"));
+        let name = FieldOrdinal(0);
+        let dtype = DType::Struct(
+            StructFields::new(
+                ["x"].into_iter().collect(),
+                vec![DType::Utf8(Nullability::Nullable)],
+            ),
+            Nullability::NonNullable,
+        );
+        for facts in [
+            ColumnFacts::default(),
+            ColumnFacts::default().with_distinct(Some(8)),
+        ] {
+            let scan = Exact(100).estimate(&dtype, [&predicate], |_| facts.clone());
+            assert_eq!(scan.distinct(name, &facts, None), Some(Estimate(1)));
+        }
     }
 }

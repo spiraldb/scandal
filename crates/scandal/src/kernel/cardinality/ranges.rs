@@ -20,7 +20,7 @@ const MAX_SPANS: usize = 64;
 #[derive(Debug)]
 enum Values {
     Ranges(Vec<Range<i256>>),
-    Typical { negated: bool },
+    Typical { negated: bool, singleton: bool },
 }
 
 fn universe() -> Range<i256> {
@@ -81,7 +81,20 @@ impl Selection {
 
     pub fn typical(negated: bool) -> Self {
         Self {
-            values: Values::Typical { negated },
+            values: Values::Typical {
+                negated,
+                singleton: false,
+            },
+            nulls: false,
+        }
+    }
+
+    pub fn opaque_comparison(op: CompareOperator) -> Self {
+        Self {
+            values: Values::Typical {
+                negated: op == CompareOperator::NotEq,
+                singleton: op == CompareOperator::Eq,
+            },
             nulls: false,
         }
     }
@@ -112,17 +125,44 @@ impl Selection {
                 let budget = MAX_SPANS.max(left.len()).max(right.len());
                 combine_ranges(left, right, union);
                 if left.len() > budget {
-                    self.values = Values::Typical { negated: false };
+                    self.values = Values::Typical {
+                        negated: false,
+                        singleton: false,
+                    };
                 }
             }
-            (Values::Typical { negated: a }, Values::Typical { negated: b }) => {
+            (
+                Values::Typical {
+                    negated: a,
+                    singleton,
+                },
+                Values::Typical {
+                    negated: b,
+                    singleton: other,
+                },
+            ) => {
+                *singleton = !union && (*singleton || other);
                 *a = if union { *a || b } else { *a && b };
             }
-            _ => self.values = Values::Typical { negated: false },
+            _ => {
+                self.values = Values::Typical {
+                    negated: false,
+                    singleton: false,
+                }
+            }
         }
     }
 
     pub fn distinct(&self, before: Option<u64>, facts: &ColumnFacts) -> Option<u64> {
+        if matches!(
+            self.values,
+            Values::Typical {
+                singleton: true,
+                ..
+            }
+        ) {
+            return Some(before.unwrap_or(1).min(1));
+        }
         if let Some(n) = before
             && facts.bounds.is_some()
         {
@@ -178,7 +218,7 @@ impl Values {
             }
         };
         let spans = match self {
-            Self::Typical { negated } => return fallback(*negated),
+            Self::Typical { negated, .. } => return fallback(*negated),
             Self::Ranges(spans) => spans,
         };
         let Some((lo, hi)) = facts.bounds else {

@@ -88,7 +88,11 @@ impl ColumnFacts {
         let disjoint = self
             .bounds
             .zip(other.bounds)
-            .is_some_and(|((a, b), (c, d))| b < c || d < a);
+            .is_some_and(|((a, b), (c, d))| b < c || d < a)
+            || self
+                .string_bounds()
+                .zip(other.string_bounds())
+                .is_some_and(|((a, b), (c, d))| b < c || d < a);
         Self {
             distinct: self
                 .distinct

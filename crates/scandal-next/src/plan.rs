@@ -1263,7 +1263,19 @@ impl Plan {
             return ColumnFacts::default();
         };
         if let Some(table) = self.resident_zones(field, ctx.session()) {
-            return table.column_facts(&dtype, ctx);
+            let facts = table.column_facts(&dtype, ctx);
+            let complete = self.is_dense()
+                || self.evidence().iter().any(|e| {
+                    matches!(
+                        e,
+                        Evidence::FileRows { ends, live: Some(live) } if ends.last() == Some(live)
+                    )
+                });
+            return if complete {
+                facts
+            } else {
+                facts.after_deletes()
+            };
         }
         if let Some((file, files)) = self.schema_file()
             && let Some(table) = file.resident_zones(field, ctx.session())

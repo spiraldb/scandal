@@ -2,6 +2,9 @@
 
 A scan has an input population and an output population. The same distinction
 applies to non-null keys. A distinct count covering the column is a measurement.
+Scandal adds measured counts across zones only when bounds prove that
+their domains are disjoint. Deletes can remove the last copy of a key,
+so physical counts on a snapshot with deletes are estimates.
 A discrete range narrow enough to fit in the non-null population suggests a
 dense domain. A wider range supplies no estimate of distinct keys. Even a
 range that fits may contain gaps. The estimate proves neither uniqueness nor
@@ -15,7 +18,8 @@ population check. Runs that only meet at their boundaries contribute no
 overlap. For a varying range without that overlap, Scandal extrapolates
 the span across files only if the groups can populate it. Each group can
 supply at most its width or its non-null row count, whichever is smaller.
-A single group cannot distinguish the two patterns.
+Scandal declines the sample if a group starts beyond a gap in the range
+seen so far. A single group cannot distinguish the two patterns.
 
 The sample supplies no table extrema or null counts and cannot prune.
 Recurring ranges can drift across files and ordered runs may repeat.

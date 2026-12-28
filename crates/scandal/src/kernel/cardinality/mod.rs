@@ -371,10 +371,7 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
                 CompareOperator::Gt if lo > v || hi <= v => lo > v,
                 CompareOperator::Gte if lo >= v || hi < v => lo >= v,
                 _ => {
-                    return Some(Term::Field(
-                        field,
-                        Selection::typical(op == CompareOperator::NotEq),
-                    ));
+                    return Some(Term::Field(field, Selection::opaque_comparison(op)));
                 }
             };
             return Some(if all {
@@ -387,9 +384,7 @@ impl<F: FnMut(FieldOrdinal) -> ColumnFacts> Estimator<'_, F> {
             field,
             match literal(field, rhs) {
                 Some(value) => Selection::comparison(op, value),
-                None if rhs.as_opt::<Literal>().is_some() => {
-                    Selection::typical(op == CompareOperator::NotEq)
-                }
+                None if rhs.as_opt::<Literal>().is_some() => Selection::opaque_comparison(op),
                 None => return None,
             },
         ))
