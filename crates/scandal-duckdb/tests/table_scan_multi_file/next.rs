@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::io::{Seek, SeekFrom};
 use std::thread;
 
+use parquet::file::properties::WriterProperties;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS as IO;
 
@@ -689,15 +690,15 @@ fn explain_scan_work() -> VortexResult<()> {
             "x",
             Arc::new(Int64Array::from_iter_values(start..start + 32768)) as ArrayRef,
         )])
-        .unwrap();
-        let props = parquet::file::properties::WriterProperties::builder()
+        .map_err(|e| vortex_err!("{e}"))?;
+        let props = WriterProperties::builder()
             .set_max_row_group_row_count(Some(16384))
             .set_data_page_row_count_limit(8192)
             .set_dictionary_enabled(false)
             .build();
-        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
-        writer.write(&batch).unwrap();
-        writer.close().unwrap();
+        let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).map_err(|e| vortex_err!("{e}"))?;
+        writer.write(&batch).map_err(|e| vortex_err!("{e}"))?;
+        writer.close().map_err(|e| vortex_err!("{e}"))?;
     }
     for suffix in ["", " LIMIT 3"] {
         let query = format!(
