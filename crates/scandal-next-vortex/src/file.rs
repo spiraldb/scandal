@@ -5,8 +5,7 @@ use std::sync::{Arc, OnceLock};
 use scandal::plan::FieldOrdinal;
 use scandal_next::plan::{Cell, Evidence, FloatOrder, Plan, SortDirection, SortKey, Span, Step};
 use vortex_array::VortexSessionExecute;
-use vortex_array::aggregate_fn::AggregateFnVTableExt;
-use vortex_array::aggregate_fn::fns::is_sorted::{IsSorted, IsSortedOptions};
+use vortex_array::aggregate_fn::fns::is_sorted::IsSorted;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::dtype::Field;
 use vortex_array::dtype::session::DTypeSession;
@@ -91,19 +90,16 @@ impl File {
             };
             let Some(i) = fields.find(name) else { continue };
             let (column, dtype) = stats.get(index);
-            if fields.field_by_index(i).as_ref() != Some(dtype) {
-                continue;
-            }
             if !root.dtype().is_nullable() {
                 positions[i] = Some(index);
             }
-            if [false, true].into_iter().any(|strict| {
-                column
-                    .get(&IsSorted.bind(IsSortedOptions { strict }))
-                    .as_exact()
-                    .and_then(|v| v.as_bool_opt()?.value())
-                    == Some(true)
-            }) {
+            // Both strict and non-strict sortedness imply ascending order.
+            // Inspect the stored functions without binding a pair per field.
+            if column.iter().any(|entry| {
+                entry.aggregate_fn().is::<IsSorted>()
+                    && entry.value().as_ref().as_exact()
+                        .and_then(|v| v.as_bool_opt()?.value()) == Some(true)
+            }) && fields.field_by_index(i).as_ref() == Some(dtype) {
                 plan = plan.with_evidence(Evidence::Sorted(
                     [SortKey {
                         field: FieldOrdinal(i),
@@ -119,6 +115,10 @@ impl File {
         let evidence = Evidence::Zones(Arc::new(move |path| {
             let &[field] = path else { return None };
             let index = (*positions.get(field.0)?)?;
+            let fields = file.footer.layout().dtype().as_struct_fields();
+            if &fields.field_by_index(field.0)? != file.footer.statistics()?.get(index).1 {
+                return None;
+            }
             let slots = file
                 .parsed
                 .zones
