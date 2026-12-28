@@ -563,7 +563,7 @@ impl<'a, W> Arrived<'a, W> {
                     array.dtype() == plan.dtype() && array.len() == count,
                     "invalid decoded page"
                 );
-                Some(if anywhere || wanted.lengths {
+                Some(if anywhere || wanted.lengths || wanted.validity_only {
                     array
                 } else {
                     array.execute::<Canonical>(ctx)?.into_array()
