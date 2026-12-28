@@ -74,7 +74,7 @@ impl Bound {
     pub(super) fn cardinality(&self) -> Cardinality {
         if self.query.is_some() {
             self.plan
-                .resident_cardinality(&self.files.session)
+                .cardinality(&self.files.session)
                 .unwrap_or(self.rows)
         } else {
             self.rows
@@ -221,9 +221,10 @@ impl Bound {
                 paths.push(name.clone());
             }
             let files = make_files(paths);
-            let rows = snapshot.rows;
             let plan = snapshot.plan(&files.list.pinned, &session, link)?;
-            let rows = rows.map_or(Cardinality::Estimate(0), Cardinality::Exact);
+            let rows = plan
+                .cardinality(&session)
+                .unwrap_or(Cardinality::Estimate(0));
             let query = current.filter(|_| allow_statistics);
             return Ok(Self::new(files, plan, rows, query, store));
         }

@@ -119,7 +119,6 @@ impl NextTable {
             Arc::new(empty),
             session,
             Some((table, Arc::clone(state.runtime_env()))),
-            None,
         )
     }
 
@@ -185,7 +184,7 @@ impl NextTable {
             files.0.pinned[*i as usize].get_or_init(|| Arc::new(o.clone()));
         }
         Ok(
-            Self::from_plan(files, Arc::clone(&plan), session.clone(), None, None)?
+            Self::from_plan(files, Arc::clone(&plan), session.clone(), None)?
                 .with_projection_pushdown(self.projection_pushdown()),
         )
     }

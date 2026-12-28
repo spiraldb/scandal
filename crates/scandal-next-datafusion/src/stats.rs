@@ -24,11 +24,7 @@ impl NextTable {
     ) -> Statistics {
         let mut stats = Statistics::new_unknown(schema);
         let plan = &self.0.plan;
-        let input = self
-            .0
-            .known_rows
-            .map(|n| Cardinality::Exact(n as u64))
-            .or_else(|| plan.resident_cardinality(&self.0.session));
+        let input = plan.cardinality(&self.0.session);
         let live = input.and_then(Cardinality::exact_rows);
         // The first lookup visits the footer through the store and
         // publishes its zones for both planning and execution.
@@ -74,7 +70,7 @@ impl NextTable {
                 stats.calculate_total_byte_size(schema);
             }
         }
-        let bound = plan.row_bound();
+        let bound = plan.count(&self.0.session).physical;
         let selected =
             filtered || dynamic || live != Some(bound) || limit.is_some_and(|n| (n as u64) < bound);
         for (&index, out) in projection.iter().zip(&mut stats.column_statistics) {
@@ -99,7 +95,7 @@ impl NextTable {
             let mut stats = Self::summarize(&table, field, ctx);
             // Without record counts an all-null partition spans holes.
             if !plan.is_dense()
-                && plan.row_bound() == plan.rows()
+                && plan.count(&self.0.session).physical == plan.rows()
                 && stats.null_count != Precision::Exact(0)
             {
                 stats.null_count = Precision::Absent;

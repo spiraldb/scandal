@@ -286,7 +286,7 @@ impl AggregateSource for NextExec {
         &self.table.0.session
     }
     fn can_sum_decimal(&self, _: bool) -> bool {
-        AggregateEmit::can_merge_decimal(Some(self.table.0.plan.row_bound()))
+        AggregateEmit::can_merge_decimal(Some(self.table.0.plan.count(&self.table.0.session).upper))
     }
     fn dynamic_filters(&self) -> &[Arc<dyn PhysicalExpr>] {
         &self.dynamic
@@ -712,7 +712,10 @@ impl ExecutionPlan for NextExec {
         {
             let emit = self.bind_output()?;
             let mut merge = PartialMerger::new(emit.aggregates(), |req| {
-                AggregateEmit::accepts_parallel(req, Some(self.table.0.plan.row_bound()))
+                AggregateEmit::accepts_parallel(
+                    req,
+                    Some(self.table.0.plan.count(&self.table.0.session).upper),
+                )
             })
             .map_err(to_df)?;
             let agg = agg.clone();
