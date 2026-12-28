@@ -30,7 +30,7 @@ pub fn pushdown_complex_filter(
         }
     }
     debug!(%expr, "pushed down expression");
-    bind_data.filters.required.extend(filters.required);
+    bind_data.required_mut().extend(filters.required);
     bind_data.filters.advisory.extend(filters.advisory);
     Ok(true)
 }

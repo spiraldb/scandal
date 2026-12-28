@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use super::{Cardinality, ColumnFacts, cardinality};
 use prost::Message;
+use scandal::compile::membership::integer_in_list;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
@@ -11,6 +13,8 @@ use vortex::error::vortex_err;
 use vortex::expr::col;
 use vortex::expr::gt;
 use vortex::expr::lit;
+use vortex::scalar::Scalar;
+use vortex::scalar_fn::builtin::operators::{CompareMode, FloatOrder};
 
 use super::reduction::{Measure, Reduction};
 use crate::projection::extract_schema_from_dtype;
@@ -77,5 +81,39 @@ fn test_bind_state_clone_preserves_filters_and_mode() -> VortexResult<()> {
     assert_eq!(decoded.extension_mode, Some(4));
     assert_eq!(decoded.filters.required, state.filters.required);
     assert_eq!(decoded.filters.advisory, state.filters.advisory);
+    Ok(())
+}
+
+#[test]
+fn join_search_reuses_long_membership_until_filters_change() -> VortexResult<()> {
+    let ty = DType::Primitive(PType::I32, Nullability::NonNullable);
+    let mut state = BindState::empty();
+    state.dtype = DType::Struct(
+        StructFields::from_iter([("a", ty.clone())]),
+        Nullability::NonNullable,
+    );
+    state.first_cardinality = Cardinality::Exact(200_000);
+    let facts = |_| {
+        ColumnFacts::from_zones(
+            &ty,
+            Some(0),
+            [Some((Scalar::from(0i32), Scalar::from(199_999i32)))],
+        )
+    };
+    state.required_mut().push(integer_in_list(
+        col("a"),
+        (0..100_000).map(|i| i * 2).collect(),
+        CompareMode::new(FloatOrder::Canonical),
+    )?);
+    assert_eq!(cardinality(&state, 1, facts).rows(), 100_000);
+    assert_eq!(
+        cardinality(&state.clone(), 1, |_| unreachable!()).rows(),
+        100_000
+    );
+    assert_eq!(cardinality(&state, 2, facts).rows(), 200_000);
+    state.required_mut().push(gt(col("a"), lit(99_998i32)));
+    assert_eq!(cardinality(&state, 1, facts).rows(), 50_000);
+    state.required_mut().push(gt(col("a"), lit(199_990i32)));
+    assert_eq!(cardinality(&state, 1, facts).rows(), 4);
     Ok(())
 }

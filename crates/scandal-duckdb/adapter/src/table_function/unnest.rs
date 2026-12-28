@@ -112,7 +112,7 @@ pub fn pushdown_unnest_filter(
             if vx_expr.return_dtype(&bind_data.dtype).is_err() {
                 return Ok(false);
             }
-            bind_data.filters.required.push(vx_expr);
+            bind_data.required_mut().push(vx_expr);
             Ok(true)
         }
         (true, true) => {

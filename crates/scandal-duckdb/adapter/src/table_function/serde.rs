@@ -112,7 +112,7 @@ pub fn deserialize(
         .iter()
         .map(|expr| Expression::from_proto(expr, &bind_data.session))
         .collect::<VortexResult<Vec<_>>>()?;
-    bind_data.filters.required = state
+    *bind_data.required_mut() = state
         .filters
         .iter()
         .map(|expr| Expression::from_proto(expr, &bind_data.session))

@@ -127,7 +127,7 @@ pub fn pushdown_projection_aggregates(
     if !Reduction::new(bind_data, vec![], measures, None)?.bind(bind_data)? {
         return Ok(false);
     }
-    bind_data.filters.required.extend(filters);
+    bind_data.required_mut().extend(filters);
     Ok(true)
 }
 
