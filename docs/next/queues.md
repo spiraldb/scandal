@@ -23,7 +23,7 @@ are stages with a queue each. Numbers are from `examples/floor` (`rounds/floor.m
 | Surprising results mean a wrong model | The floor's first timings were void, an inlined loop moved results 2 to 5%, and my pipeline's device hand-over cost 4 µs a read | All three found before a number was believed |
 | Common formats and queries first | The steady path of a batch: 1 allocation, 13 locks, 1 wake (318 entries: 221 locks, 2 wakes) | Retry, refusal and failure take locks and allocate |
 
-**Taken where the owner's words leave it open** (the simpler choice each time): a scope is a plan node, and formats
+**Taken where `owner.md` leaves it open** (the simpler choice each time): a scope is a plan node, and formats
 never write a key's value; memory is freed by scope and, under pressure, from entries nobody holds, with no other
 cache policy; a chain cheaper than a packet (1 ms) that nobody else could do a part of is one piece of work; a row is
 named by its position in the root plan of the pinned revision; values are not shared between scans; a dictionary

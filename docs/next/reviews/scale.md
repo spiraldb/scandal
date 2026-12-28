@@ -145,7 +145,7 @@ removed: D74's question is still asked at each step. Added and not counted: type
 fragment per path, shape tags in a format's declaration, the four states of an activated slot, the
 window over an equal-shape prefix, the cache. I count about 60. That is acceptable if the instructions
 fall as predicted, but the document should say 60 and that the format's declaration gains tags (owner
-line 3: "Format APIs should be very simple").
+line 3 requires simple format APIs).
 
 **The seven steps.**
 

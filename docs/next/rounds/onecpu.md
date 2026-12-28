@@ -26,7 +26,7 @@ serial2.sql and four files, asserting max/min Ir per group ≤1.10.
 Fixed M Ir/group at 12, 49, 196, 1465 (no warmup or comparison work)
 are QJ 5.96 5.65 5.57 5.58 and QG 9.94 9.73 9.75 9.76. Both pass.
 
-Separate breach of “not so far ahead” and drain speeds. Many regions can
+Separate breach of bounded lookahead and drain speeds. Many regions can
 subscribe to one flight without filling the device. Count excess waiters
 against CPU refill in constant time, one worker wave cold, then measured
 cover. With 2,048 potential subscribers one worker stops after one
