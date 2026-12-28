@@ -107,14 +107,6 @@ impl<'a> Finish<'a> {
         self.best
     }
 
-    pub fn exposed(&self, ready: bool) -> f64 {
-        if ready {
-            self.terms[self.best.0].total().min(self.wait)
-        } else {
-            0.
-        }
-    }
-
     pub fn changed(&self, i: usize, t: Term) -> f64 {
         self.rank(Some((i, t))).1
     }
@@ -283,7 +275,7 @@ mod tests {
         let plan = Finish::new(&terms, &[], 30.);
         let (head, base) = plan.base();
         assert_eq!(head, 0);
-        assert!(paid.after(&plan, 1) + plan.exposed(true) > base);
+        assert!(paid.after(&plan, 1) + terms[head].total().min(30.) > base);
     }
 
     #[test]

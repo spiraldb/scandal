@@ -6,6 +6,7 @@
     reason = "Partitions check their size at construction. Gaps, overlaps and poisoned subscriber lists violate coverage invariants."
 )]
 //! Settlement covers each known page exactly once per intersection.
+use std::sync::atomic::AtomicU64;
 use super::{AcqRel, Arc, AtomicUsize, OnceLock, Range};
 
 #[cfg(all(loom, feature = "loom"))]
@@ -174,6 +175,8 @@ pub struct Slot<T, W = std::convert::Infallible> {
     pub(super) users: Mutex<Vec<W>>,
     pub rows: Range<u64>,
     value: OnceLock<T>,
+    /// Issue time plus one, zero until pulled. Only byte slots use this estimate.
+    pub issued: AtomicU64,
     left: AtomicUsize,
 }
 
@@ -188,6 +191,7 @@ impl<T, W> Slot<T, W> {
             ),
             rows,
             value: OnceLock::new(),
+            issued: AtomicU64::new(0),
         }
     }
 
