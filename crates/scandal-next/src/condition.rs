@@ -1,5 +1,6 @@
 //! Exact conjuncts and their conservative evaluation over possible values.
 mod domain;
+mod extension;
 mod keys;
 pub(crate) use keys::Search;
 mod truth;
@@ -108,6 +109,7 @@ pub struct Condition {
 }
 
 struct Proofs {
+    range: OnceLock<Option<BoundExpression>>,
     generation: Generation,
     /// As it was in this generation.
     expr: BoundExpression,
@@ -473,6 +475,9 @@ impl Condition {
         let [d] = inputs else {
             return Ok(self.truth(p, &p.expr, inputs, None).0);
         };
+        if self.disjoint(p, d, ctx) == Some(true) {
+            return Ok(Truth::NO);
+        }
         // For a single input, all mentions see the same validity. In
         // particular, x IS NULL OR x >= n passes under a lower bound of n.
         let kinds = d.kinds;
@@ -614,6 +619,7 @@ impl Proofs {
         Self {
             generation,
             sets,
+            range: OnceLock::new(),
             nulls: fields
                 .first()
                 .into_iter()
