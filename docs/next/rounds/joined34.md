@@ -7,3 +7,11 @@ window. The queued-only check and separate dense projection offer are gone.
 Filter and projected pages compete for one remaining wait. The queue
 checks physical capacity again when subscribing. An index enters the
 ordinary map auction and nested Parquet uses the selected suffix.
+
+A shared predicate page used two seats for three columns. With b < 3,
+b < a and a test on c, only a and b went out. Each page now gets one
+offer at first use, excluding every column the winner already needs.
+Projected Parquet groups keep physical leaf ordinals. Vortex indexes
+nested partials lazily and stops at nullable parents. EXPLAIN tests count
+the directory's all-valid constant at either page granularity. The deleted
+object fixture forces a GET so a cached snapshot cannot mask the deletion.
