@@ -1,47 +1,43 @@
-# Join work on coarse pages
+# Sharing a coarse scan
 
-SF1, eight workers on 24–31. Three alternating fresh-process pairs per query,
-median wall ms. Trunk ea340ea3c and this branch use the same DuckDB 2 library
-and, for DataFusion, the SQL binding from 2658e57db in both builds.
-The last three columns are a separate comparison under different load.
-Native means DuckDB Vortex or the Lance 15 provider. Parquet uses Next.
+At file description every stretch competes for the workers left by the open
+stretches and the estimated work in unopened files. Cut again if reducing
+row work from W/k to W/(k+1) pays for dispatching the tests, assembly and
+delivery. W uses requested rows and the fastest sampled ns/row for each
+condition generation and assembly. Cold guesses are 1 ns per operation per
+row and 1 µs per dispatch until polling measures it. This estimates all tests
+running and omits downstream host cost. The host batch limit still cuts output.
+A page has one read and decode. Neither decode nor a cached whole-page
+predicate becomes parallel just because more stretches use the result.
 
-| Query | Trunk | Split (pair) | Split (provider run) | Native | Parquet |
-|---|---:|---:|---:|---:|---:|
-| DuckDB Q26 |84|65|95|54| |
-| Q29 |102|72|89|75| |
-| Q50 |104|58|82|64| |
-| DataFusion T11 |109|83|99|44|48|
-| T2 |124|97|118|91|71|
-| T16 |84|58|102|85|74|
-| T22 |82|67|98|66|87|
-| T18 |403|389|488|617| |
-| ClickBench COUNT |10.7|10.4|12.4|4.8| |
+Eight workers on cores 20–31. Fresh alternating pairs against ea340ea3c,
+three rounds total if wall or CPU moved over 5% (327 of 464). All hashes
+matched. Sums of medians in seconds, trunk and candidate. Loss counts are
+wall and CPU above 1.05, including noise. D is DuckDB, F DataFusion.
+Raw pairs in bench/slowtail/rounds. The explicit-position cost correction
+does not apply to these SQL requests. Lance uses binding 2658e57db on both.
 
-The tested column with fewest pages sets the stretch boundaries. A fragmented
-projection can stay with one consumer. For join advice the scan divides each
-stretch among spare workers before testing, retaining one read and decode per
-page. The divisor comes from workers and outstanding stretches including unopened files.
+| Queries | Format | Wall | CPU | Losses |
+|---|---|---:|---:|---:|
+| D TPC-DS SF1 | Vortex | 10.32 → 9.32 | 33.53 → 34.37 | 17 / 50 |
+| D TPC-DS SF1 | Parquet | 10.68 → 10.66 | 42.87 → 43.40 | 22 / 23 |
+| D TPC-H + ClickBench | Vortex | 39.88 → 39.82 | 297.20 → 296.41 | 21 / 9 |
+| D TPC-H + ClickBench | Parquet | 56.48 → 56.15 | 428.82 → 425.78 | 10 / 6 |
+| F TPC-H + ClickBench | Vortex | 53.95 → 55.37 | 358.20 → 362.51 | 15 / 9 |
+| F TPC-H + ClickBench | Parquet | 64.91 → 65.32 | 440.76 → 445.21 | 10 / 7 |
+| F T2/11/16/22/18, C0 | Lance | 1.25 → 1.05 | 4.44 → 4.43 | 0 / 1 |
 
-* DuckDB. From first pread on Q26, one thread exported at 33–44 ms then ran
-  DuckDB joins and aggregation while seven sat idle. Catalog sales delivered
-  285,956 of 1,441,548 rows in both plans. Even split, two threads drained most
-  of this phase. Q29 and Q50 had bursts of only two workers testing or compacting
-  pages. Q50 had 29 CPU samples in run decoding, SIMD and filtering under
-  prepare::selected alone. The stored samples also lose CPU on all three.
-  Splitting raises median local reads from 38/68/40 to 46/93/57 at similar bytes.
-* Lance. Eight advertised partitions, one key page for 800,000 partsupp rows.
-  T11 ran all 34 filter samples on one thread, then 37 across eight with the
-  split. Both visits passed 31,680 rows. T16 had 35 of 36 samples on one thread.
-  T22 tested 1.5M orders on just three pages.
-  The remaining T11 tail includes one worker decoding mini-blocks for 20 ms.
-  T2 spent 10–12% more CPU. The first consumer can decode a shared page while
-  other selections are pending (642 outputs, 6.43 vs 7.23–11.19 MB decoded).
-  Waiting for all selections would trade overlap for less decoding.
-* T18 had 1,852/2,317 samples in DataFusion outside the scheduler. Its native
-  loss did not repeat. COUNT becomes a constant. Cold session construction
-  took five samples, warm registration through collection 3.4 ms, one 64,631
-  byte manifest and no data reads. No host or lookup changes.
-* Control wall ratios Q37/Q15/Q45 and T1/T6/T14 were 1.02/0.98/0.89 and
-  1.02/0.95/1.00. Q45 spent 10–11% more CPU, the rest within 3% on rounding.
-  Answer hashes agreed. Traces and scripts are in bench/slowtail.
+* D Vortex Q26/29/50 wall ratios 0.89/0.77/0.61. Q45 CPU 1.04.
+  Q88 wall 1.21. Its 208 pages decoded in 85/80 ms summed, but local
+  reads rose 145 → 181. CPU samples in tests and other scheduler work
+  outside decode and preparation rose 99 → 126. D Parquet Q36 wall 1.41
+  narrowed to 41.5/47.4 ms in the trace, decode 115/122 ms.
+* F Vortex C32 accounts for 1.16 of 1.42 s lost. In a separate operator
+  trace the 100M-group final aggregate took 41.70/45.07 summed seconds,
+  scan decode 119/94 ms. Hash repartition emitted 1,820/1,600 batches.
+* Lance T2 wall 0.77, CPU 1.09. For 642 outputs, 1,603,875 values tested,
+  three pages and 15.99 MB read on both, decode rose 6.43 → 12.00 MB
+  and 7.8 → 16.4 ms. Ordinary payload already waits for coverage. A key
+  needed by a test can be demanded before neighbouring tests finish.
+  Queue order cannot guarantee those tests finish first. Waiting would
+  need dependencies across stretches with potentially opposing test orders.
