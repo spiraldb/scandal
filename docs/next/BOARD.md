@@ -1156,3 +1156,15 @@ What a strip does next is one comparison (`finish.rs`: `rest`, `rank`, `insert`,
 Reading ahead keeps the rule it has: survival and the remaining wait against the bytes that would be wasted. Choosing all early reads by one number and the bytes waiting behind an answer was built on `ngates/sn-ahead` and not taken (`rounds/byneed.md`, `rounds/byneed-why.md`). On a slow link ClickBench 23 took three times as long, a lookup in 32 files a second round trip, and the engine grew by 91 lines. The formula needs every open candidate, and the engine finds its work gradually. A row's chance of reaching a top-N isn't a strip's chance of being read.
 
 Known and accepted: a thousand files with wide output and one match read 40 MB where 11 would do.
+
+## D106: Scandal owns a pushed filter and is the only one to estimate it
+
+The host never sees the filter again and adds no guess of its own. The variant that kept filters visible to DuckDB until its joins were ordered was built and dropped: plans came closer to the native reader's, but several queries used 1.4 to 3.6 times the CPU, and two sources of estimates were mixed. Our reports are true bounds, null proofs that hold for the whole pinned input, rows after the filter, and distinct counts labelled as what they are. An inferred count is never labelled as measured, although that costs TPC-H 13 a partial aggregation (`rounds/estimates.md`).
+
+## D107: one rule for sharing the work of a file, asked twice
+
+A stretch is divided when another worker saves more than handing over costs, by the engine's own measurements. The question is asked when a file is described, with the rows that are requested, and again after the tests, with the rows that survived. A division never repeats a read or a decode. Dividing only for join filters, and only before the tests, were both tried and lose where survivors sit in few stretches (`rounds/slowtail.md`).
+
+## D108: survivors have one owner
+
+When a stretch starts to project, its surviving rows move from the state that late advice may change into the projection. No neighbour that shares a page can test or empty them afterwards, by construction and not by a check.
