@@ -75,7 +75,7 @@ impl Window {
             for (offset, raw, count) in raw_pages {
                 let rows = u64::from(count);
                 let window = Window {
-                    pack: pack.clone(),
+                    pack: Arc::clone(pack),
                     rows: start..start + rows,
                     indexes: Arc::from([]),
                 };
@@ -92,7 +92,7 @@ impl Window {
                 for (depth, columns) in validity.iter_mut().enumerate() {
                     columns.push(Arc::new(Column::flags(path.clone(), depth, rows)));
                 }
-                let page = Cell::read(path, |p| Ok(Step::Ready(p.values.clone(), 0)));
+                let page = Cell::read(path, |p| Ok(Step::Ready(Arc::clone(&p.values), 0)));
                 parts.push(Arc::new(Plan::packed(rows, dtype.clone(), page)));
             }
             vortex_ensure!(start == self.rows.end, "inconsistent scalar page lengths");
@@ -116,7 +116,7 @@ impl Window {
         for (offset, raw, _) in raw_pages {
             if let Some(page) = Fast::v2_levels(&raw)? {
                 let prefix = page.buffer().len();
-                let footer = pack.footer.clone();
+                let footer = Arc::clone(&pack.footer);
                 let group = pack.group;
                 let inflate: Arc<dyn Fn() -> VortexResult<Bytes> + Send + Sync> =
                     Arc::new(move || {
@@ -266,7 +266,7 @@ impl Column {
             rows,
             DType::Bool(NonNullable),
             Cell::read(path, move |path| {
-                Ok(Step::Ready(path.parents[depth].clone(), 0))
+                Ok(Step::Ready(Arc::clone(&path.parents[depth]), 0))
             }),
         )
     }

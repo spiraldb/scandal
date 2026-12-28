@@ -117,7 +117,7 @@ impl Values {
                 })
                 .collect::<VortexResult<Vec<_>>>()?;
             let values = if leaves.len() == 1 {
-                leaves[0].clone()
+                Arc::clone(&leaves[0])
             } else {
                 Arc::new(Plan::concat(dtype, leaves)?)
             };
@@ -269,7 +269,7 @@ impl Codec for Selected {
                     v.validity.logical_len(),
                     &v.validity,
                     None,
-                    p.rows.start as usize,
+                    usize::try_from(p.rows.start)?,
                     p.mask.len(),
                     (!p.mask.all_true()).then_some(&p.mask),
                 )?;
@@ -282,7 +282,7 @@ impl Codec for Selected {
                 out.append(
                     &p.opened.1,
                     &v.validity,
-                    p.rows.start as usize,
+                    usize::try_from(p.rows.start)?,
                     p.mask.len(),
                     (!p.mask.all_true()).then_some(&p.mask),
                 )?;

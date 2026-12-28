@@ -155,7 +155,7 @@ impl Window {
         let anchor = paths[index].clone();
         if !pack.dtype.is_list() {
             let values = Cell::read(anchor.clone(), |column| {
-                Ok(Step::Ready(column.values.clone(), 0))
+                Ok(Step::Ready(Arc::clone(&column.values), 0))
             });
             let child = Plan::packed(rows, dtype.as_nonnullable(), values);
             let plan = if dtype.is_nullable() {
