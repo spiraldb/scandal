@@ -88,6 +88,18 @@ impl Scheduler {
         self.io.bytes.load(Relaxed) + self.io.traffic.flying.load(Relaxed) as u64
     }
 
+    // Before the first completion the host rate describes one transfer.
+    // Concurrent transfers overlap. Once we measure the aggregate drain,
+    // price all the bytes against it.
+    pub(super) fn backlog(&self) -> u64 {
+        let bytes = self.outstanding();
+        if self.io.landed.load(Relaxed) == 0 {
+            bytes / self.io.link.flying().max(1) as u64
+        } else {
+            bytes
+        }
+    }
+
     // Only the queue left after one trip can hide a dependent wave.
     pub(super) fn after_wave(outstanding: u64, link: scandal_next_core::Estimate) -> u64 {
         outstanding.saturating_sub(link.round_trip_bytes())

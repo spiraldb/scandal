@@ -462,6 +462,18 @@ impl Scheduler {
     }
 
     fn need(&self) -> usize {
+        // Before the first landing there is no CPU sample per read.
+        // An idle worker can still fill the exposed trip with independent
+        // work. Recheck queued and in-flight bytes after each turn.
+        let flying = self.io.link.flying();
+        if flying > 0
+            && !self.speculative
+            && self.io.landed.load(Relaxed) == 0
+            && self.scan.stock() < self.workers
+            && self.backlog() < self.io.link.estimate().round_trip_bytes()
+        {
+            return self.reads.saturating_sub(flying);
+        }
         self.refill(true)
     }
 
