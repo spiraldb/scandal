@@ -746,7 +746,7 @@ impl Gather {
                     .saturating_add(self.io.traffic.flying.load(Relaxed)),
             );
         }
-        Driver::next_read(self, now).map(|f| Read::gather(f, Arc::downgrade(self)))
+        Driver::next_read(self, now, None).map(|f| Read::gather(f, Arc::downgrade(self)))
     }
     pub fn more_reads(&self) -> usize {
         self.guarded(|| self.io.ask.arm(|| self.more()))

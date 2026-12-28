@@ -203,15 +203,11 @@ impl Host {
                 .and_then(|r| r.lend())
         {
             while *left > 0
-                && let Some(read) = self.scan.next_read(now())
+                && let Some(read) = file.try_pull(&self.scan, now())
             {
                 *left -= 1;
                 if let Some(read) = self.local(read, &mut file, false) {
-                    // A handle mismatch never started the read. Drop it so
-                    // the pool can pull afresh. Only resume a started call.
-                    if file.lend().is_some() {
-                        resume = Some((read, file));
-                    }
+                    resume = Some((read, file));
                     break;
                 }
             }
