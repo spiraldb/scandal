@@ -41,3 +41,19 @@ Count under crates including bindings. Tests include inline tests. Take at 2bad4
 
 Ohm, up to twelve build jobs. Workspace 2,628, no-default 1,060, DuckDB 335 parallel and 75 serial,
 15 doc tests and all 29 Loom models passed. Both Clippies and both format checks passed.
+35 generators ×2,000 (host aggregates 40 seeds ×50), both mixed modes ×2,000,
+parking and paused client ×50,000 passed. After sharing revision encoding, 339 Scan,
+Gather and DataFusion tests and seven DuckDB tests passed again on the changed paths.
+
+Open plans, 512 shuffled batches of 1,024, eight announced. Three alternating runs.
+Medians below are joined37 / take4. Local rounds count completions. Remote is 30 ms, 100 MiB/s.
+
+| Epoch | Local ms | MB | Reads | Remote ms | MB | Reads | Waits |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Parquet | 273/199 | 1.10 | 64 | 286/223 | 1.10 | 64 | 2 |
+| Vortex | 261/194 | 3.90 | 96 | 291/225 | 3.90 | 96 | 1 |
+| Lance | 4155/3422 | 11.06/11.11 | 1138/1250 | 4730/4080 | 12.90/12.85 | 508/623 | 11 |
+Lance used more requests. One remote run took 17 waits. All 36 epoch outputs matched in order.
+
+Oneall, eight workers. All 260 hashes match joined37 and the stored answers.
+Geometric means vs joined37 are CPU 1.010, wall 1.012, reads 1.006 and bytes 0.9995.
