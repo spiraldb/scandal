@@ -168,6 +168,11 @@ pub struct Listing {
 }
 
 impl Table {
+    /// Available before reading the manifest list. Delete records need not be unique.
+    pub fn estimated_rows(&self) -> Option<u64> {
+        self.selected.as_ref()?.estimated_rows
+    }
+
     pub fn manifests(
         &self,
         size: u64,

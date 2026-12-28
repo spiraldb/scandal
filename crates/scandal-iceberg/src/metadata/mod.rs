@@ -70,12 +70,30 @@ struct LogEntry {
 #[serde(rename_all = "kebab-case")]
 struct Snapshot {
     snapshot_id: i64,
+    summary: Option<Summary>,
     schema_id: Option<i32>,
     sequence_number: i64,
     manifest_list: String,
     first_row_id: Option<i64>,
     added_rows: Option<i64>,
     key_id: Option<String>,
+}
+
+/// Snapshot summary properties are optional strings supplied by the writer.
+/// Keep only planning hints. Position records can repeat or reference stale files.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+struct Summary {
+    total_records: Value,
+    total_position_deletes: Value,
+}
+
+impl Summary {
+    fn estimated_rows(&self) -> Option<u64> {
+        let records = self.total_records.as_str()?.parse::<u64>().ok()?;
+        let positions = self.total_position_deletes.as_str().and_then(|s| s.parse().ok());
+        Some(records.saturating_sub(positions.unwrap_or(0)))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -105,6 +123,8 @@ pub enum SnapshotSelector<'a> {
 
 #[derive(Clone, Debug)]
 pub struct SelectedSnapshot {
+    /// Writer hint for planning before manifest resolution, never an exact count.
+    pub estimated_rows: Option<u64>,
     pub table_uuid: String,
     pub name_mapping: Option<Arc<NameMapping>>,
     pub snapshot_id: i64,
@@ -251,6 +271,7 @@ impl TableMetadata {
             _ => vortex_bail!("invalid row lineage for snapshot {id}"),
         }
         Ok(SelectedSnapshot {
+            estimated_rows: snapshot.summary.as_ref().and_then(Summary::estimated_rows),
             table_uuid: self.table_uuid.clone(),
             name_mapping: self.properties.mapping.as_ref().map(Arc::clone),
             snapshot_id: id,
