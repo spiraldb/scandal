@@ -28,10 +28,19 @@ impl Names {
     }
 
     fn schema(self, ty: &DType) -> VortexResult<DType> {
-        if self == Self::Exact { return Ok(ty.clone()) }
+        if self == Self::Exact {
+            return Ok(ty.clone());
+        }
         let fields = ty.as_struct_fields();
-        let keys = fields.names().iter().map(|n| self.key(n.as_ref())).collect();
-        Ok(DType::Struct(StructFields::try_new(keys, fields.fields().collect())?, Nullability::NonNullable))
+        let keys = fields
+            .names()
+            .iter()
+            .map(|n| self.key(n.as_ref()))
+            .collect();
+        Ok(DType::Struct(
+            StructFields::try_new(keys, fields.fields().collect())?,
+            Nullability::NonNullable,
+        ))
     }
 }
 
@@ -67,9 +76,19 @@ impl Directory {
                 }
             }
         }
-        let dtype = DType::Struct(StructFields::try_new(names.into(), types)?, Nullability::NonNullable);
-        Self::bind(Arc::clone(&files[0]), files.len(), move |i| Some(Cell::ready(Arc::clone(&files[i]))),
-            dtype, columns, ctx, rule)
+        let dtype = DType::Struct(
+            StructFields::try_new(names.into(), types)?,
+            Nullability::NonNullable,
+        );
+        Self::bind(
+            Arc::clone(&files[0]),
+            files.len(),
+            move |i| Some(Cell::ready(Arc::clone(&files[i]))),
+            dtype,
+            columns,
+            ctx,
+            rule,
+        )
     }
 
     /// Each column has one value per file in listing order.
@@ -118,7 +137,9 @@ impl Directory {
         let mut types = fields.fields().collect::<Vec<_>>();
         if rule == Names::Exact {
             // DataFusion appends partition columns after removing their stored namesakes.
-            let mut keep = (0..names.len()).filter(|&i| !columns.iter().any(|(k, _)| k == names[i].as_ref())).collect::<Vec<_>>();
+            let mut keep = (0..names.len())
+                .filter(|&i| !columns.iter().any(|(k, _)| k == names[i].as_ref()))
+                .collect::<Vec<_>>();
             types = keep.iter().map(|&i| types[i].clone()).collect();
             names = keep.drain(..).map(|i| names[i].clone()).collect();
         }
@@ -128,8 +149,14 @@ impl Directory {
         for (name, column) in columns {
             vortex_ensure!(column.len() == files, "expected {files} values for {name}");
             let ty = column[0].dtype().clone();
-            vortex_ensure!(column.iter().all(|s| s.dtype() == &ty), "inconsistent type for {name}");
-            let index = names.iter().position(|n| rule.key(n.as_ref()) == rule.key(&name)).unwrap_or(names.len());
+            vortex_ensure!(
+                column.iter().all(|s| s.dtype() == &ty),
+                "inconsistent type for {name}"
+            );
+            let index = names
+                .iter()
+                .position(|n| rule.key(n.as_ref()) == rule.key(&name))
+                .unwrap_or(names.len());
             if index == names.len() {
                 names.push(name.into());
                 types.push(ty.clone());
@@ -138,16 +165,35 @@ impl Directory {
                 vortex_ensure!(evidence[index].is_none(), "duplicate column {name}");
                 types[index] = ty.clone();
             }
-            let zones = column.iter().map(|v| Zone::from_constant(v, Self::STRIDE)).collect::<Vec<_>>();
-            evidence[index] = Some(Cell::ready(ZoneTable::from_zones(ty, Arc::clone(&ends), &zones, ctx)?));
+            let zones = column
+                .iter()
+                .map(|v| Zone::from_constant(v, Self::STRIDE))
+                .collect::<Vec<_>>();
+            evidence[index] = Some(Cell::ready(ZoneTable::from_zones(
+                ty,
+                Arc::clone(&ends),
+                &zones,
+                ctx,
+            )?));
             values.push((index, column));
         }
-        let dtype = DType::Struct(StructFields::try_new(names.into(), types)?, Nullability::NonNullable);
+        let dtype = DType::Struct(
+            StructFields::try_new(names.into(), types)?,
+            Nullability::NonNullable,
+        );
         let fields = dtype.as_struct_fields();
-        let stored = (0..fields.nfields()).filter(|&j| evidence[j].is_none()).collect::<Vec<_>>();
-        let target = StructFields::try_new(stored.iter().map(|&j| fields.names()[j].clone()).collect(),
-            stored.iter().map(|&j| fields.field_by_index(j).expect("stored field")).collect())?;
-        let table = SchemaEvolution::new(rule.schema(&DType::Struct(target, Nullability::NonNullable))?)?;
+        let stored = (0..fields.nfields())
+            .filter(|&j| evidence[j].is_none())
+            .collect::<Vec<_>>();
+        let target = StructFields::try_new(
+            stored.iter().map(|&j| fields.names()[j].clone()).collect(),
+            stored
+                .iter()
+                .map(|&j| fields.field_by_index(j).expect("stored field"))
+                .collect(),
+        )?;
+        let table =
+            SchemaEvolution::new(rule.schema(&DType::Struct(target, Nullability::NonNullable))?)?;
         values.sort_by_key(|(j, _)| *j);
         let bind = move |i: usize, file: &Arc<Plan>| {
             if file.dtype() == &dtype && values.is_empty() {

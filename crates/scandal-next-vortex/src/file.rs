@@ -79,7 +79,7 @@ impl File {
         if file.parsed.columns.is_none() {
             return Ok(plan);
         }
-        let order = file.clone();
+        let order = Arc::clone(&file);
         let plan = plan.with_evidence(Evidence::FieldOrder(Arc::new(move |field| {
             let columns = order.parsed.columns.as_ref()?;
             columns
@@ -96,7 +96,10 @@ impl File {
         }
         let count = root.dtype().as_struct_fields().nfields();
         let evidence = Evidence::Zones(Arc::new(move |path| {
-            let &[field] = path else { return None };
+            let &[field] = path else {
+                let (values, dtype) = file.parsed.columns.as_ref()?.nested(path, file.footer.dtype(), &file.session)?;
+                return stats::file(&file, &values, &dtype).ok().map(Cell::ready);
+            };
             let dtype = file
                 .footer
                 .dtype()
@@ -136,43 +139,39 @@ pub fn open_tail(tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
     let len = tail.offset + u64::from(tail.len);
     let session = session.clone();
     let decode = session.clone();
-    let parsed = Cell::read(
-        (tail, None::<Span>),
-        move |(tail, prefix)| {
-            let tail: vortex_buffer::ByteBuffer = match prefix {
-                Some(head) => [head.as_slice(), tail.as_slice()].concat().into(),
-                None => tail.clone(),
-            };
-            let (step, columns, extra) =
-                crate::footer::read(&tail, len, metadata_session(&decode))?;
-            let footer = match step {
-                DeserializeStep::Done(footer) => footer,
-                DeserializeStep::NeedFileSize => vortex_bail!("missing Vortex file size"),
-                DeserializeStep::NeedMoreData { offset, .. } => {
-                    let start = len - tail.len() as u64;
-                    vortex_ensure!(
-                        prefix.is_none() && offset < start,
-                        "incomplete Vortex footer"
-                    );
-                    return Ok(Step::More(Span {
-                        object,
-                        offset,
-                        len: u32::try_from(start - offset)?,
-                    }));
-                }
-            };
-            let weight = tail.len() + extra;
-            Ok(Step::Ready(
-                Parsed {
-                    footer,
-                    columns,
-                    tail,
-                    zones: OnceLock::new(),
-                },
-                weight,
-            ))
-        },
-    )
+    let parsed = Cell::read((tail, None::<Span>), move |(tail, prefix)| {
+        let tail: vortex_buffer::ByteBuffer = match prefix {
+            Some(head) => [head.as_slice(), tail.as_slice()].concat().into(),
+            None => tail.clone(),
+        };
+        let (step, columns, extra) = crate::footer::read(&tail, len, metadata_session(&decode))?;
+        let footer = match step {
+            DeserializeStep::Done(footer) => footer,
+            DeserializeStep::NeedFileSize => vortex_bail!("missing Vortex file size"),
+            DeserializeStep::NeedMoreData { offset, .. } => {
+                let start = len - tail.len() as u64;
+                vortex_ensure!(
+                    prefix.is_none() && offset < start,
+                    "incomplete Vortex footer"
+                );
+                return Ok(Step::More(Span {
+                    object,
+                    offset,
+                    len: u32::try_from(start - offset)?,
+                }));
+            }
+        };
+        let weight = tail.len() + extra;
+        Ok(Step::Ready(
+            Parsed {
+                footer,
+                columns,
+                tail,
+                zones: OnceLock::new(),
+            },
+            weight,
+        ))
+    })
     .keyed::<Parsed>(object, len, 0);
     Cell::read(parsed, move |parsed| {
         let tail = &parsed.tail;

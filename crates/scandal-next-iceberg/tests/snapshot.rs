@@ -1322,10 +1322,8 @@ fn address_prunes_before_manifest_reads() -> VortexResult<()> {
         for (part, expected) in [(outside, 0), (inside, 2)] {
             let filter = eq(col("part"), lit(part)).bind(&table.dtype)?;
             let cell = table.manifests(list.len() as u64, Some(&filter), &session)?;
-            let manifests = scandal_next::seam::Load::new(&cell, &session, &[]).run(
-                |_| Ok(ByteBuffer::copy_from(list)),
-                || unreachable!(),
-            )?;
+            let manifests = scandal_next::seam::Load::new(&cell, &session, &[])
+                .run(|_| Ok(ByteBuffer::copy_from(list)), || unreachable!())?;
             let mut load = scandal_next::seam::Load::new(&manifests.directory, &session, &[]);
             let _ = load.step()?;
             let reads = std::iter::from_fn(|| load.next_read()).collect::<Vec<_>>();

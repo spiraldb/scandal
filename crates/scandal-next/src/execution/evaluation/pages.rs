@@ -68,8 +68,15 @@ fn ends(plan: &ColumnPlan, grid: &[Range<u64>]) -> VortexResult<Vec<u64>> {
 }
 
 /// Every node of rows with its place.
-fn visit(plan: &Arc<Plan>, start: u64, nodes: &mut Vec<(u64, Arc<Plan>)>, enter: &mut impl FnMut(u64, &Plan) -> VortexResult<bool>) -> VortexResult<bool> {
-    if !enter(start, plan)? { return Ok(false); }
+fn visit(
+    plan: &Arc<Plan>,
+    start: u64,
+    nodes: &mut Vec<(u64, Arc<Plan>)>,
+    enter: &mut impl FnMut(u64, &Plan) -> VortexResult<bool>,
+) -> VortexResult<bool> {
+    if !enter(start, plan)? {
+        return Ok(false);
+    }
     nodes.push((start, plan.clone()));
     match plan.shape() {
         Shape::Struct { .. } => (),
@@ -77,7 +84,9 @@ fn visit(plan: &Arc<Plan>, start: u64, nodes: &mut Vec<(u64, Arc<Plan>)>, enter:
         Shape::Concat { row_ends, .. } => {
             for (i, end) in row_ends.iter().enumerate() {
                 let child = plan.get(i)?;
-                if !visit(&child, start + end - child.rows(), nodes, enter)? { return Ok(false); }
+                if !visit(&child, start + end - child.rows(), nodes, enter)? {
+                    return Ok(false);
+                }
             }
         }
         _ => vortex_bail!("unsupported scan input: {plan:?} below a file"),
@@ -340,27 +349,42 @@ impl Program {
                 .iter()
                 .any(|c| c.input.columns.contains(&i))
         };
-        let membership = |i| self.query.conditions.iter().any(|c| c.input.columns.contains(&i) && c.membership().is_some());
+        let membership = |i| {
+            self.query
+                .conditions
+                .iter()
+                .any(|c| c.input.columns.contains(&i) && c.membership().is_some())
+        };
         let mut live = RowSet::from_range(0..plan.rows());
         let mut nodes = vec![];
         let mut headers = vec![];
         // Ask each enclosing table before descending, and each group before
         // opening its columns. Reuse these cells for synthesis and cold reads.
-        if !visit(plan, 0, &mut nodes, &mut |start,node| {
+        if !visit(plan, 0, &mut nodes, &mut |start, node| {
             at.hold(node);
-            let range = start..start+node.rows();
+            let range = start..start + node.rows();
             let mut header = vec![];
             if live.overlaps_range(range.clone()) {
                 self.each_order(node, |key| tables.declare(self, range.clone(), key));
                 for (i, field) in fields[..data].iter().enumerate() {
                     if tested(i) && !self.winner_only(i) {
-                        header.extend(node.zone_cells(&field.path, membership(i)).map(|(kind,cell)| (i,kind,cell)));
+                        header.extend(
+                            node.zone_cells(&field.path, membership(i))
+                                .map(|(kind, cell)| (i, kind, cell)),
+                        );
                     }
                 }
-                let facts = header.iter().filter(|(_,_,cell)|cell.inputs().is_empty()).cloned().collect::<Vec<_>>();
+                let facts = header
+                    .iter()
+                    .filter(|(_, _, cell)| cell.inputs().is_empty())
+                    .cloned()
+                    .collect::<Vec<_>>();
                 if !facts.is_empty() {
-                    if self.zone_inputs(plan.rows(),vec![(range,facts)],at,true,tables)?.is_none() {
-                        return Ok(false)
+                    if self
+                        .zone_inputs(plan.rows(), vec![(range, facts)], at, true, tables)?
+                        .is_none()
+                    {
+                        return Ok(false);
                     }
                     live = tables.live(plan.rows());
                 }
@@ -391,7 +415,7 @@ impl Program {
                 }
             }
         };
-        for ((start, node),mut cells) in nodes.iter().zip(headers) {
+        for ((start, node), mut cells) in nodes.iter().zip(headers) {
             if matches!(node.shape(), Shape::Struct { .. }) {
                 if !live.overlaps_range(*start..*start + node.rows()) {
                     skipped += node.rows();
@@ -406,7 +430,11 @@ impl Program {
                 if self.winner_only(i) {
                     continue;
                 }
-                let mut zones = if tested(i) { vec![] } else { node.zone_cells(&field.path, false).collect() };
+                let mut zones = if tested(i) {
+                    vec![]
+                } else {
+                    node.zone_cells(&field.path, false).collect()
+                };
                 if matches!(node.shape(), Shape::Struct { .. }) {
                     let (top, rest) = field.path.split_first().expect("column of the root");
                     if let std::collections::hash_map::Entry::Vacant(slot) = tops.entry(top.0) {

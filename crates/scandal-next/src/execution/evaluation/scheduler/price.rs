@@ -635,7 +635,17 @@ impl File {
                 let mut left = trip.wait;
                 // Leave the same opportunity to the unopened files. A
                 // speculative projection must not crowd their tests out.
-                let peers = d.groups.len().saturating_sub(self.g).max(1) as f64;
+                // Before a landing even a ready plan still owes its
+                // first test. Once reads overlap, count opens already
+                // paid for even if planning visits files out of order.
+                let peers = if d.io.landed.load(Relaxed) == 0 {
+                    d.groups.len() - self.g
+                } else {
+                    1 + d
+                        .groups
+                        .len()
+                        .saturating_sub(d.records.files.load(Relaxed) as usize)
+                } as f64;
                 let mut payload = (left / peers - trip.work).max(0.);
                 let mut survive = live;
                 let mut next = 0;

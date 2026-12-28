@@ -562,11 +562,17 @@ impl SnapshotReader {
             Self::Pinned(reader) => {
                 let id = reader.file.local_stats().ok()??;
                 cacheable_local_version(id)?;
-                Some(format!("pinned:{connection}:{:?}", (id.dev, id.ino, id.len, id.mtime_us)).into_bytes())
+                Some(
+                    format!(
+                        "pinned:{connection}:{:?}",
+                        (id.dev, id.ino, id.len, id.mtime_us)
+                    )
+                    .into_bytes(),
+                )
             }
-            Self::Version(_, _, revision, len) => {
-                Some(Snapshot(FooterVersion::Remote(revision.clone(), *len), None).revision(connection))
-            }
+            Self::Version(_, _, revision, len) => Some(
+                Snapshot(FooterVersion::Remote(revision.clone(), *len), None).revision(connection),
+            ),
         }
     }
 

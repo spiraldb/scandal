@@ -706,12 +706,16 @@ async fn explain_scan_work() {
                 "limit=3",
             ]
         };
-        for text in expected.into_iter().chain([
+        // Match the work to the chosen granularity, page or row group.
+        let work = if plan.contains("zones_index=") {
+            assert!(plan.contains("zones_index=1"), "{plan}");
+            ["bytes_decoded=65.54 K", "values_tested=8.19 K"]
+        } else {
+            ["bytes_decoded=131.07 K", "values_tested=16.38 K"]
+        };
+        for text in expected.into_iter().chain(work).chain([
             "files=2",
-            "zones_index=1",
             "pages_decoded=1",
-            "bytes_decoded=65.54 K",
-            "values_tested=8.19 K",
             "decode_ns=",
             "read_ns=",
             "store_hits=0",

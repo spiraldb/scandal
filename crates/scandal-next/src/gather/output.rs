@@ -82,7 +82,13 @@ impl Batch {
         }
     }
 
-    pub(super) fn put(&self, col: usize, value: &ArrayRef, hits: &[Hit], offset: impl Fn(u64) -> u64) {
+    pub(super) fn put(
+        &self,
+        col: usize,
+        value: &ArrayRef,
+        hits: &[Hit],
+        offset: impl Fn(u64) -> u64,
+    ) {
         let mut dest = self.columns[col].lock();
         let part = dest.parts.len() as u32;
         if dest.lanes.is_empty() {

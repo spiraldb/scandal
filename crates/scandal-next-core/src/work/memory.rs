@@ -130,7 +130,11 @@ impl Memory {
             return true;
         }
         let id = Arc::downgrade(owner);
-        if !b.waiting.iter().any(|w| w.owner.ptr_eq(&id) && w.ready.load(Acquire)) {
+        if !b
+            .waiting
+            .iter()
+            .any(|w| w.owner.ptr_eq(&id) && w.ready.load(Acquire))
+        {
             b.waiting.push(Waiter {
                 owner: id,
                 ready: Arc::new(AtomicBool::new(true)),

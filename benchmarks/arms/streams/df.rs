@@ -4,11 +4,9 @@ use object_store::{
     self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, local, path::Path as ObjectPath,
 };
+use parking_lot::Mutex;
 use scandal_next::values::Store;
-use std::sync::{
-    Mutex,
-    atomic::{AtomicU64, Ordering::Relaxed},
-};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 #[derive(Debug, Default)]
 struct Counts {
@@ -63,7 +61,11 @@ impl ObjectStore for CountingObjectStore {
         let c = &self.counts;
         if std::env::var_os("TRACE_STREAM").is_some() {
             let method = if options.head { "HEAD" } else { "GET" };
-            eprintln!("{method} {:?} {location} {:?}", Instant::now(), options.range);
+            eprintln!(
+                "{method} {:?} {location} {:?}",
+                Instant::now(),
+                options.range
+            );
         }
         c.peak.fetch_max(c.live.fetch_add(1, Relaxed) + 1, Relaxed);
         let _finish = Finish(c);
@@ -75,9 +77,8 @@ impl ObjectStore for CountingObjectStore {
             let len = result.range.end - result.range.start;
             c.bytes.fetch_add(len, Relaxed);
             let until = {
-                let mut end = self.until.lock().unwrap();
-                *end =
-                    (*end).max(Instant::now()) + Duration::from_secs_f64(len as f64 / self.rate);
+                let mut end = self.until.lock();
+                *end = (*end).max(Instant::now()) + Duration::from_secs_f64(len as f64 / self.rate);
                 *end
             };
             tokio::time::sleep_until(until.into()).await;
@@ -125,7 +126,7 @@ pub(super) async fn run(args: Args, n: usize) -> Result<()> {
         let server = root.as_ref().map(|r| {
             Arc::new(CountingObjectStore {
                 inner: local::LocalFileSystem::new_with_prefix(r).unwrap(),
-                counts: counts.clone(),
+                counts: Arc::clone(&counts),
                 delay: Duration::from_millis(delay),
                 rate,
                 until: Mutex::new(Instant::now()),
@@ -135,7 +136,7 @@ pub(super) async fn run(args: Args, n: usize) -> Result<()> {
             &args,
             &args.engines[0],
             None,
-            Some(store.clone()),
+            Some(Arc::clone(&store)),
             server.map(|s| s as Arc<dyn ObjectStore>),
         )
     }))
@@ -158,7 +159,7 @@ pub(super) async fn run(args: Args, n: usize) -> Result<()> {
         .into_iter()
         .enumerate()
         .map(|(id, ctx)| {
-            let queries = queries.clone();
+            let queries = Arc::clone(&queries);
             tokio::spawn(async move {
                 for j in 0..queries.len() {
                     let (q, sql) = &queries[(id + j * (1 + id / queries.len())) % queries.len()];

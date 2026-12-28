@@ -42,8 +42,13 @@ enum Held {
 
 impl Held {
     fn wanted(&self, batch: &Batch, (_, start, end): Key) -> bool {
-        if let Self::Column(_, lanes) = self && lanes.len() != end - start {
-            batch.positions.iter().any(|&r| r >= start && lanes.contains(r - start))
+        if let Self::Column(_, lanes) = self
+            && lanes.len() != end - start
+        {
+            batch
+                .positions
+                .iter()
+                .any(|&r| r >= start && lanes.contains(r - start))
         } else {
             batch.touches(start..end)
         }
@@ -139,17 +144,21 @@ impl Gather {
         );
         // Request each field once. Restore duplicate outputs at handoff.
         let mut columns = columns;
-        let projection = columns.iter().enumerate().any(|(i, c)| columns[..i].contains(c)).then(|| {
-            let mut seen = FxHashMap::default();
-            let mut indices = Vec::with_capacity(columns.len());
-            columns.retain(|&c| {
-                let n = seen.len();
-                let index = *seen.entry(c).or_insert(n);
-                indices.push(index);
-                index == n
+        let projection = columns
+            .iter()
+            .enumerate()
+            .any(|(i, c)| columns[..i].contains(c))
+            .then(|| {
+                let mut seen = FxHashMap::default();
+                let mut indices = Vec::with_capacity(columns.len());
+                columns.retain(|&c| {
+                    let n = seen.len();
+                    let index = *seen.entry(c).or_insert(n);
+                    indices.push(index);
+                    index == n
+                });
+                indices
             });
-            indices
-        });
         scope.list(plan.objects());
         scope.hold(plan.held().to_vec());
         Ok(Arc::new_cyclic(|weak: &Weak<Self>| {
@@ -571,7 +580,10 @@ impl Gather {
             return;
         };
         self.cached.fetch_add(value.bytes(), Relaxed);
-        let old = self.recent.lock().insert(key, ((value, credit), Arc::downgrade(last)));
+        let old = self
+            .recent
+            .lock()
+            .insert(key, ((value, credit), Arc::downgrade(last)));
         drop(q);
         if let Some((paid, _)) = old {
             self.release(paid);
@@ -582,19 +594,23 @@ impl Gather {
         if self.cached.load(Relaxed) == 0 {
             return vec![];
         }
-        self.recent.lock().extract_if(|&key, ((value, _), last)| {
-            if last.as_ptr() != Arc::as_ptr(gone) {
-                return false;
-            }
-            if let Some(batch) = q.iter().rev().find(|b| value.wanted(b, key)) {
-                *last = Arc::downgrade(batch);
-                return false;
-            }
-            true
-        }).map(|(_, (paid, _))| {
-            self.cached.fetch_sub(paid.0.bytes(), Relaxed);
-            paid
-        }).collect()
+        self.recent
+            .lock()
+            .extract_if(|&key, ((value, _), last)| {
+                if last.as_ptr() != Arc::as_ptr(gone) {
+                    return false;
+                }
+                if let Some(batch) = q.iter().rev().find(|b| value.wanted(b, key)) {
+                    *last = Arc::downgrade(batch);
+                    return false;
+                }
+                true
+            })
+            .map(|(_, (paid, _))| {
+                self.cached.fetch_sub(paid.0.bytes(), Relaxed);
+                paid
+            })
+            .collect()
     }
 
     fn release(&self, paid: Paid) {

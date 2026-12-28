@@ -8,7 +8,7 @@ use vortex_expr::{col, eq, lit, lt};
 use vortex_functions::expr::{in_list, is_null};
 
 #[test]
-fn generated_partition_proofs() -> VortexResult<()> {
+fn generated_partition_proofs() -> Result<(), Box<dyn std::error::Error>> {
     let session = new_scan_session();
     let mut ctx = ExecutionCtx::new(session.clone());
     let mut seed = 12_u64;
@@ -29,15 +29,14 @@ fn generated_partition_proofs() -> VortexResult<()> {
             7 => ("int", "truncate[7]"),
             _ => ("long", "truncate[7]"),
         };
-        let schema:crate::metadata::Schema=serde_json::from_value(serde_json::json!({"schema-id":1,"fields":[{"id":1,"name":"x","required":false,"type":kind}]})).unwrap();
+        let schema: crate::metadata::Schema = serde_json::from_value(
+            serde_json::json!({"schema-id":1,"fields":[{"id":1,"name":"x","required":false,"type":kind}]}),
+        )?;
         let evolution = schema.evolution(&session)?;
         let ty = &evolution.fields()[0].dtype;
-        let text = |n: i64| {
-            format!(
-                "é{}{}",
-                char::from_u32(0x400 + n.rem_euclid(17) as u32).unwrap(),
-                n
-            )
+        let text = |n: i64| -> Option<String> {
+            let ch = char::from_u32(0x400 + u32::try_from(n.rem_euclid(17)).ok()?)?;
+            Some(format!("é{ch}{n}"))
         };
         let scale = match kind {
             "timestamp" | "timestamptz" => 3_600_000_000,
@@ -49,22 +48,29 @@ fn generated_partition_proofs() -> VortexResult<()> {
         } else {
             (pick(40000) - 20000) * scale
         };
-        let scalar = |v: i64| match kind {
-            "string" => Scalar::from(text(v)),
-            "int" | "date" => decode_bound(ty, &(v as i32).to_le_bytes(), true).unwrap(),
-            _ => decode_bound(ty, &v.to_le_bytes(), true).unwrap(),
+        let scalar = |v: i64| -> Option<Scalar> {
+            match kind {
+                "string" => Some(Scalar::from(text(v)?)),
+                "int" | "date" => decode_bound(ty, &i32::try_from(v).ok()?.to_le_bytes(), true),
+                _ => decode_bound(ty, &v.to_le_bytes(), true),
+            }
         };
         let null = pick(11) == 0;
         let value = if null {
             Value::Null
         } else {
             match t {
-                "truncate[2]" => Value::String(text(x).chars().take(2).collect()),
-                "truncate[7]" if kind == "int" => Value::Int((x - x.rem_euclid(7)) as i32),
+                "truncate[2]" => Value::String(
+                    text(x)
+                        .ok_or("invalid character")?
+                        .chars()
+                        .take(2)
+                        .collect(),
+                ),
+                "truncate[7]" if kind == "int" => Value::Int(i32::try_from(x - x.rem_euclid(7))?),
                 "truncate[7]" => Value::Long(x - x.rem_euclid(7)),
                 "bucket[37]" => Value::Int(
-                    ((murmur3::murmur3_32(&mut &x.to_le_bytes()[..], 0).unwrap() & 0x7fffffff) % 37)
-                        as i32,
+                    ((murmur3::murmur3_32(&mut &x.to_le_bytes()[..], 0)? & 0x7fffffff) % 37) as i32,
                 ),
                 _ => {
                     let micros = if kind == "date" {
@@ -72,10 +78,11 @@ fn generated_partition_proofs() -> VortexResult<()> {
                     } else {
                         x
                     };
-                    let date = DateTime::from_timestamp_micros(micros).unwrap();
+                    let date =
+                        DateTime::from_timestamp_micros(micros).ok_or("invalid timestamp")?;
                     Value::Int(match t {
-                        "hour" => micros.div_euclid(3_600_000_000) as i32,
-                        "day" => micros.div_euclid(86_400_000_000) as i32,
+                        "hour" => i32::try_from(micros.div_euclid(3_600_000_000))?,
+                        "day" => i32::try_from(micros.div_euclid(86_400_000_000))?,
                         "month" => (date.year() - 1970) * 12 + date.month0() as i32,
                         _ => date.year() - 1970,
                     })
@@ -109,12 +116,15 @@ fn generated_partition_proofs() -> VortexResult<()> {
         )?;
         let predicate = pick(4);
         let (expr, hit) = match predicate {
-            0 => (eq(col("x"), lit(scalar(y))), !null && x == y),
+            0 => (
+                eq(col("x"), lit(scalar(y).ok_or("invalid bound")?)),
+                !null && x == y,
+            ),
             1 => (
-                lt(col("x"), lit(scalar(y))),
+                lt(col("x"), lit(scalar(y).ok_or("invalid bound")?)),
                 !null
                     && if kind == "string" {
-                        text(x) < text(y)
+                        text(x).ok_or("invalid character")? < text(y).ok_or("invalid character")?
                     } else {
                         x < y
                     },
@@ -123,8 +133,11 @@ fn generated_partition_proofs() -> VortexResult<()> {
                 in_list(
                     col("x"),
                     lit(Scalar::list(
-                        scalar(y).dtype().clone(),
-                        vec![scalar(y), scalar(y + 1)],
+                        scalar(y).ok_or("invalid bound")?.dtype().clone(),
+                        vec![
+                            scalar(y).ok_or("invalid bound")?,
+                            scalar(y + 1).ok_or("invalid bound")?,
+                        ],
                         vortex_array::dtype::Nullability::NonNullable,
                     )),
                 ),
@@ -138,14 +151,18 @@ fn generated_partition_proofs() -> VortexResult<()> {
         for c in conditions.iter() {
             let proof = c.prove(
                 0..Directory::STRIDE,
-                &[(c.fields().next().unwrap(), &z)],
+                &[(c.fields().next().ok_or("missing predicate field")?, &z)],
                 &mut ctx,
             )?;
             assert!(
                 proof.permits(0, hit),
                 "case {case} {kind} {t} {x} {y} {value:?}"
             );
-            let proof = c.prove(0..1, &[(c.fields().next().unwrap(), &m)], &mut ctx)?;
+            let proof = c.prove(
+                0..1,
+                &[(c.fields().next().ok_or("missing predicate field")?, &m)],
+                &mut ctx,
+            )?;
             assert!(
                 proof.permits(0, hit),
                 "manifest case {case} {kind} {t} {x} {y} {value:?}"

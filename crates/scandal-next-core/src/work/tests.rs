@@ -434,8 +434,13 @@ mod models {
             let seen = rings.clone();
             let scan = Arc::new(Cursor::<_, _, Toy>::new(
                 vec![(), ()],
-                move |i| { seen.fetch_or(1 << i, Relaxed); },
-                (), 0..1, 1, 0,
+                move |i| {
+                    seen.fetch_or(1 << i, Relaxed);
+                },
+                (),
+                0..1,
+                1,
+                0,
             ));
             let _parent = scan.pop().unwrap();
             let mut leaver = scan.seat().unwrap();

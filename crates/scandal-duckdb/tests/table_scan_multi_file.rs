@@ -1432,8 +1432,7 @@ fn common_subplans_distinguish_pushed_filters() -> VortexResult<()> {
     conn.query("SET debug_verify_serializer=true")?;
     // Let the pinned reader trust the version, so only the pushed filters
     // can distinguish these branches to the common-subplan optimizer.
-    File::open(path.to_string())?
-        .set_modified(SystemTime::now() - Duration::from_secs(5))?;
+    File::open(path.to_string())?.set_modified(SystemTime::now() - Duration::from_secs(5))?;
     // Reduced TPC-H Q22. DuckDB can share the two aggregates if the scan's serialized
     // identity omits the pushed comparison, returning 25.5 twice instead of 0 and 25.5.
     for function in ["scandal_parquet", "next_parquet"] {

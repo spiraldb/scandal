@@ -173,7 +173,6 @@ impl Scheduler {
                     && program.query.conditions.len() == usize::from(program.query.deletes)
                     && let Some(Output::Aggregate { keys, requests }) = program.query.aggregate()
                     && keys.is_empty()
-                    && requests.iter().all(scandal::plan::AggRequest::is_row_count)
                     && let Some(a) = root.scalar_partial(requests, &mut program.ctx.clone())
                 {
                     partial = Some(a);
@@ -316,7 +315,8 @@ impl Scheduler {
                 vortex_ensure!(
                     !index.snapshot.revision.is_empty()
                         && matches!(scope.names.source(index.object), scope::Source::Named(pin, _) if *pin == index.snapshot),
-                    "index snapshot mismatch for object {}", index.object
+                    "index snapshot mismatch for object {}",
+                    index.object
                 );
                 indexes.push((
                     range,

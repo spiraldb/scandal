@@ -360,7 +360,9 @@ impl File {
                         None
                     }
                 } else if let Some(table) = program.table(cell, &at) {
-                    tables.bounds.push((range.clone(), vec![(*col, table, *kind)]));
+                    tables
+                        .bounds
+                        .push((range.clone(), vec![(*col, table, *kind)]));
                     Some(program.judge_in(&mut tables, before.bounds())?)
                 } else {
                     None

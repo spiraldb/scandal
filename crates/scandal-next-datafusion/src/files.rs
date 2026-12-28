@@ -192,7 +192,9 @@ impl FileOps for Local {
         let file = File::open(path).map_err(|e| vortex_err!("{}: {e}", path.display()))?;
         let version = Version::local(file.metadata()?)?;
         let handle = Self {
-            alignment: location.format().map_or(Alignment::none(), Format::alignment),
+            alignment: location
+                .format()
+                .map_or(Alignment::none(), Format::alignment),
             // Only ext4 and XFS can use this inline metadata check.
             #[cfg(target_os = "linux")]
             eligible: rustix::fs::fstatfs(&file)
@@ -325,7 +327,12 @@ impl Files {
         self.open_footer(i, session, None)
     }
 
-    fn open_footer(&self, i: usize, session: &VortexSession, supplied: Option<Span>) -> Option<Cell<Arc<Plan>>> {
+    fn open_footer(
+        &self,
+        i: usize,
+        session: &VortexSession,
+        supplied: Option<Span>,
+    ) -> Option<Cell<Arc<Plan>>> {
         // Another occurrence may have opened this path. Publish under
         // this occurrence's number even if it needed no discovery read.
         let version = self.0.version(i)?;
@@ -333,7 +340,9 @@ impl Files {
         let object = u32::try_from(i).ok()?;
         let tail = supplied.unwrap_or_else(|| match &self.0.locations[i] {
             Location::Path(_) => Span::trailer(object, version.len()),
-            Location::Object(..) => Span::first(object, version.len(), self.len(), self.2.estimate()),
+            Location::Object(..) => {
+                Span::first(object, version.len(), self.len(), self.2.estimate())
+            }
         });
         Some(self.0.locations[i].format().ok()?.open(
             tail,
@@ -377,12 +386,17 @@ impl Files {
                 .await
                 .map_err(|e| vortex_err!("{e}"))?;
         };
-        let alignment = location.format().map_or(Alignment::none(), Format::alignment);
+        let alignment = location
+            .format()
+            .map_or(Alignment::none(), Format::alignment);
         // When the plan already knows the range, the response itself
         // pins the version. Only a discovery request needs a HEAD.
         if span.len == 0 {
             if self.0.version(i).is_none() {
-                let meta = store.head(url.prefix()).await.map_err(|e| vortex_err!("{url}: {e}"))?;
+                let meta = store
+                    .head(url.prefix())
+                    .await
+                    .map_err(|e| vortex_err!("{url}: {e}"))?;
                 self.0.pin(i, Version::Store(meta))?;
             }
             return Ok(ByteBuffer::empty());
@@ -414,27 +428,45 @@ impl Files {
     /// A complete metadata object of unknown size. Discover its size
     /// with the same GET that pays for the cell input.
     pub(crate) async fn whole<T: Send + Sync + 'static>(
-        self: &Arc<Self>, session: &VortexSession,
+        self: &Arc<Self>,
+        session: &VortexSession,
         cell: impl FnOnce(u64) -> VortexResult<Cell<T>>,
     ) -> VortexResult<Arc<T>> {
-        let mut span = Span {object:0,offset:0,len:0};
+        let mut span = Span {
+            object: 0,
+            offset: 0,
+            len: 0,
+        };
         let body = match &self.0.locations[0] {
-            Location::Object(store,url) => {
-                let result = store.get(url.prefix()).await.map_err(|e| vortex_err!("{url}: {e}"))?;
+            Location::Object(store, url) => {
+                let result = store
+                    .get(url.prefix())
+                    .await
+                    .map_err(|e| vortex_err!("{url}: {e}"))?;
                 span.len = u32::try_from(result.meta.size)?;
                 self.0.pin(0, Version::Store(result.meta.clone()))?;
                 self.0.issue(span);
-                Some(ByteBuffer::from(result.bytes().await.map_err(|e| vortex_err!("{url}: {e}"))?))
+                Some(ByteBuffer::from(
+                    result
+                        .bytes()
+                        .await
+                        .map_err(|e| vortex_err!("{url}: {e}"))?,
+                ))
             }
             Location::Path(_) => {
                 self.read(span).await?;
                 None
             }
         };
-        let root = cell(self.0.version(0).ok_or_else(|| vortex_err!("missing metadata version"))?.len())?;
-        let mut load = Load::new(&root,session,&[]);
+        let root = cell(
+            self.0
+                .version(0)
+                .ok_or_else(|| vortex_err!("missing metadata version"))?
+                .len(),
+        )?;
+        let mut load = Load::new(&root, session, &[]);
         if let Some(body) = body {
-            load.supply(span,body,|| async {}).await;
+            load.supply(span, body, || async {}).await;
         }
         load.run_async(|span| self.read(span), || async {}).await
     }

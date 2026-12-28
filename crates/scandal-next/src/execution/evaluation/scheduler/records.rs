@@ -11,7 +11,7 @@ pub(crate) fn add(_c: &Counts, _i: usize, _n: u64) {
 #[derive(Default)]
 pub(crate) struct Records {
     pub(crate) traffic: Arc<crate::reads::Traffic>,
-    files: AtomicU64,
+    pub(super) files: AtomicU64,
     // The first stretch has a single decision owner. Sample its actual
     // choices, including changes after each test, without tracing the scan.
     pub(super) order: Vec<AtomicUsize>,

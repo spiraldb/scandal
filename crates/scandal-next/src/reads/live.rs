@@ -56,11 +56,7 @@ impl Index {
 
 impl<W> Reads<W> {
     #[cfg(feature = "gather")]
-    pub(crate) fn loans(
-        &self,
-        names: scope::Sources,
-        host: Option<scope::Loan>,
-    ) -> scope::Loan {
+    pub(crate) fn loans(&self, names: scope::Sources, host: Option<scope::Loan>) -> scope::Loan {
         let live = self.live.clone();
         Arc::new(move |span| {
             let key = Address {

@@ -398,10 +398,12 @@ fn v2_sequence_inheritance_and_deletes() -> Result<(), Box<dyn std::error::Error
     });
     let table = TableMetadata::parse(&serde_json::to_vec(&table)?)?;
     let mut schema: Value = serde_json::from_str(MANIFEST)?;
-    let fields = schema["fields"].as_array_mut().unwrap();
+    let fields = schema["fields"]
+        .as_array_mut()
+        .ok_or("missing fixture fields")?;
     fields[1]["type"]["fields"]
         .as_array_mut()
-        .unwrap()
+        .ok_or("missing fixture fields")?
         .retain(|f| {
             !matches!(
                 f["name"].as_str(),
@@ -417,7 +419,10 @@ fn v2_sequence_inheritance_and_deletes() -> Result<(), Box<dyn std::error::Error
         fields.push(json!({"name":name,"type":["null","long"]}));
     }
     let mut list: Value = serde_json::from_str(LIST)?;
-    list["fields"].as_array_mut().unwrap().pop();
+    list["fields"]
+        .as_array_mut()
+        .ok_or("missing fixture fields")?
+        .pop();
     let file = |content, path, seq: Option<i64>| {
         json!({
             "status":if seq.is_some(){0}else{1},"snapshot_id":seq,"sequence_number":seq,"file_sequence_number":seq,
@@ -447,7 +452,13 @@ fn v2_sequence_inheritance_and_deletes() -> Result<(), Box<dyn std::error::Error
             vec![manifests[0].decode(&data)?, manifests[1].decode(&deletes)?],
         );
         if content == 2 {
-            assert!(result.unwrap_err().to_string().contains("equality deletes"));
+            assert!(
+                result
+                    .err()
+                    .ok_or("accepted equality deletes")?
+                    .to_string()
+                    .contains("equality deletes")
+            );
             continue;
         }
         let (snapshot, positions) = result?;

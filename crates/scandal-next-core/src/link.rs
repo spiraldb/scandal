@@ -147,7 +147,10 @@ impl Link {
     /// Sum of flight durations. Unlike the throughput estimate this retains
     /// past waves and counts simultaneous transfers separately.
     pub fn elapsed_ns(&self) -> u64 {
-        self.totals.lock().unwrap_or_else(|e| e.into_inner()).elapsed_ns
+        self.totals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed_ns
     }
 
     pub fn land(&self, bytes: u64, started: u64, landed: u64) {
@@ -188,11 +191,14 @@ impl Link {
         let shared = begun.min(self.prior.latency_ns as f64);
         let transfer = (t.busy - shared).max(t.reads.size / rate.max(drain));
         let delivery = t.reads.size * t.reads.n / transfer;
-        for (told, now) in
-            self.told
-                .iter()
-                .zip([begun, t.reads.size, drain, t.reads.ns, rate.max(drain), delivery])
-        {
+        for (told, now) in self.told.iter().zip([
+            begun,
+            t.reads.size,
+            drain,
+            t.reads.ns,
+            rate.max(drain),
+            delivery,
+        ]) {
             told.store(now.to_bits(), Relaxed);
         }
     }

@@ -23,8 +23,8 @@ use scandal_datafusion::rules::{AggregatePushdownRule, ScalarInputs, ScandalUnne
 
 mod exec;
 mod files;
-mod iceberg;
 mod host;
+mod iceberg;
 mod sources;
 pub use sources::register_table_functions;
 mod stats;

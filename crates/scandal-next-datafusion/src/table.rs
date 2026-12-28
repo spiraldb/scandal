@@ -227,18 +227,33 @@ impl NextTable {
             let plans = stream::iter(0..files.len())
                 .map(|i| files.load(i, &session, Arc::clone(&bank)))
                 .buffered(concurrency.max(1))
-                .try_collect().await.map_err(to_df)?;
+                .try_collect()
+                .await
+                .map_err(to_df)?;
             Directory::union(plans, columns, &mut ctx, scandal_next::plan::Names::Exact)
         } else {
             let first = files.load(0, &session, bank).await.map_err(to_df)?;
             let directory = Arc::clone(&files);
             let recipes = session.clone();
-            Directory::with_columns(first, files.len(), move |i| directory.footer(i, &recipes), columns, &mut ctx, scandal_next::plan::Names::Exact)
-        }.map_err(to_df)?;
+            Directory::with_columns(
+                first,
+                files.len(),
+                move |i| directory.footer(i, &recipes),
+                columns,
+                &mut ctx,
+                scandal_next::plan::Names::Exact,
+            )
+        }
+        .map_err(to_df)?;
         Self::from_plan(files, plan, session, None)
     }
 
-    pub(crate) fn from_plan(files: Arc<Files>, plan: Arc<Plan>, session: VortexSession, iceberg: Option<Arc<scandal_next_iceberg::open::Table>>) -> Result<Self> {
+    pub(crate) fn from_plan(
+        files: Arc<Files>,
+        plan: Arc<Plan>,
+        session: VortexSession,
+        iceberg: Option<Arc<scandal_next_iceberg::open::Table>>,
+    ) -> Result<Self> {
         let schema = Arc::new(
             session
                 .arrow()
@@ -348,11 +363,7 @@ impl TableProvider for NextTable {
             _ => self.clone(),
         };
         Ok(Arc::new(NextExec::try_new(
-            table,
-            projection,
-            filters,
-            limit,
-            partitions,
+            table, projection, filters, limit, partitions,
         )?))
     }
 }

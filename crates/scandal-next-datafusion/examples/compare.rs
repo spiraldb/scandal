@@ -179,7 +179,7 @@ async fn context(
     if let Some(server) = &remote {
         ctx.register_object_store(
             ListingTableUrl::parse("test://tables/")?.get_url(),
-            server.clone(),
+            Arc::clone(server),
         );
     }
     for (name, paths) in args
@@ -235,7 +235,7 @@ async fn context(
                     let object = server.head(&key).await?;
                     ScandalTableProvider::try_from_object_store(
                         format,
-                        server.clone(),
+                        Arc::clone(server),
                         [object],
                         Default::default(),
                     )
@@ -257,7 +257,7 @@ async fn context(
                         NextTable::open_in_with_store(
                             &ctx.state(),
                             paths.iter().map(|p| p.display().to_string()),
-                            store.clone(),
+                            Arc::clone(store),
                         )
                         .await?
                     } else {

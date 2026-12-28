@@ -1169,21 +1169,32 @@ fn parked_gate<R>(change: impl FnOnce(&Arc<Scheduler>) -> R) {
     let cfg = Config {
         workers: 2,
         reads: 1,
-        ring: Some(Arc::new(move |i| { seen.fetch_or(1 << i, Relaxed); })),
+        ring: Some(Arc::new(move |i| {
+            seen.fetch_or(1 << i, Relaxed);
+        })),
         ..config()
     };
-    let state = Program::new(plan, query, cfg.session.clone()).unwrap().drive(cfg, true).unwrap();
+    let state = Program::new(plan, query, cfg.session.clone())
+        .unwrap()
+        .drive(cfg, true)
+        .unwrap();
     let root = state.root.load();
     let d = root.as_deref().unwrap().as_ref().unwrap();
     let mut a = state.driver().unwrap();
     let mut b = state.driver().unwrap();
-    assert!(matches!(a.worker.run_io(|op,_,_,_,after| {
-        d.front.push((1, None, after.delay(*op, 0)));
-        Ok(())
-    }, |_,_|{}), Poll::Ready(Ok(true))));
+    assert!(matches!(
+        a.worker.run_io(
+            |op, _, _, _, after| {
+                d.front.push((1, None, after.delay(*op, 0)));
+                Ok(())
+            },
+            |_, _| {}
+        ),
+        Poll::Ready(Ok(true))
+    ));
     d.history.lock().insert(0, Arc::default());
     d.width.store(1, Release);
-    assert!(matches!(state.step(&mut b, &||0).unwrap(), Progress::Idle));
+    assert!(matches!(state.step(&mut b, &|| 0).unwrap(), Progress::Idle));
     rings.store(0, Relaxed);
     let _keep_alive = change(d);
     assert_ne!(rings.load(Relaxed) & (1 << b.seat()), 0);
@@ -1215,11 +1226,20 @@ fn a_pull_without_a_flight_reopens_the_frontier() {
         parked_gate(|d| {
             let slot = Arc::new(Slot::new(0..1));
             let addr = scope::Address {
-                span: Span { object: 0, offset: 0, len: 2 },
-                source: scope::Source::Number(0), shared: false, record: false,
+                span: Span {
+                    object: 0,
+                    offset: 0,
+                    len: 2,
+                },
+                source: scope::Source::Number(0),
+                shared: false,
+                record: false,
             };
             d.subscribe(vec![(addr, slot.clone())]);
-            let credit = d.io.memory.take(d.io.memory.capacity()-1, false, &d.io.wake).unwrap();
+            let credit =
+                d.io.memory
+                    .take(d.io.memory.capacity() - 1, false, &d.io.wake)
+                    .unwrap();
             let _live = blocked.then_some(slot);
             d.history.lock().get(&0).unwrap().store(2, Release);
             assert!(!d.schedule(true, None));
@@ -1257,8 +1277,14 @@ fn a_cpu_handoff_rechecks_non_head_retirement_and_withdrawal() {
             if withdraw {
                 let slot = Arc::new(Slot::new(0..1));
                 let addr = scope::Address {
-                    span: Span { object: 0, offset: 0, len: 1 },
-                    source: scope::Source::Number(0), shared: false, record: false,
+                    span: Span {
+                        object: 0,
+                        offset: 0,
+                        len: 1,
+                    },
+                    source: scope::Source::Number(0),
+                    shared: false,
+                    record: false,
                 };
                 d.subscribe(vec![(addr, slot.clone())]);
                 assert!(!d.schedule(true, None));

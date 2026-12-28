@@ -96,7 +96,11 @@ fn day(unit: &str, v: i64) -> Option<i64> {
         "year" => (v, 1),
         _ => return None,
     };
-    let date = NaiveDate::from_ymd_opt((1970 + year).try_into().ok()?, month as u32, 1)?;
+    let date = NaiveDate::from_ymd_opt(
+        year.checked_add(1970)?.try_into().ok()?,
+        month.try_into().ok()?,
+        1,
+    )?;
     Some((date - NaiveDate::from_ymd_opt(1970, 1, 1)?).num_days())
 }
 
