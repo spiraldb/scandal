@@ -17,7 +17,6 @@ pub use scandal_next_core::link;
 #[cfg(feature = "counters")]
 pub mod counters;
 pub mod plan;
-mod policy;
 mod query;
 mod reads;
 mod recipes;

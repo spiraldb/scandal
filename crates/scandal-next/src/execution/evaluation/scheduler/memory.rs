@@ -6,7 +6,7 @@ use crate::decode::backing::retain;
 impl Scheduler {
     pub(super) fn output_credit(
         &self,
-        op: Op,
+        op: (usize, Goal),
         array: &ArrayRef,
         inputs: &[Backing],
         park: impl FnOnce() -> Resume,
@@ -54,7 +54,7 @@ impl Scheduler {
         self.retry();
     }
 
-    pub(in super::super) fn urgent(&self, path: &Path, (g, goal): Op, i: usize) -> bool {
+    pub(in super::super) fn urgent(&self, path: &Path, (g, goal): (usize, Goal), i: usize) -> bool {
         if self.top.as_ref().is_some_and(|t| t.left.load(Acquire) == 0) {
             return true;
         }
@@ -80,7 +80,7 @@ impl Scheduler {
                 if file.position(j) == at {
                     return true;
                 }
-                self.advice[col].is_some()
+                self.advice[col]
                     && file.strip(j).deferred.lock().iter().any(|(c, run)| {
                         run.clone().any(|p| {
                             file.users(&file.cols[*c].2[p])
@@ -106,7 +106,7 @@ impl Scheduler {
             return decision(i);
         };
         let page = &file.cols[col].2[i];
-        page.any_waiter(|&(test, k)| {
+        page.any_waiter(|&(test, k, _)| {
             if test.is_some() {
                 decision(k)
             } else {
@@ -117,7 +117,7 @@ impl Scheduler {
 
     pub(super) fn decode(
         &self,
-        op: Op,
+        op: (usize, Goal),
         i: usize,
         bytes: usize,
         park: impl FnOnce() -> Resume,

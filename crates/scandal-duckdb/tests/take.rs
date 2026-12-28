@@ -1,4 +1,8 @@
+#![cfg(test)]
+
 use scandal_duckdb::{Database, ExtractedValue};
+use scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS;
+use std::sync::atomic::Ordering;
 use tempfile::tempdir;
 use vortex_error::VortexResult;
 
@@ -74,8 +78,8 @@ fn positions() -> VortexResult<()> {
                 vec![60, 11, 62],
             ),
         ] {
-            let count = &scandal_duckdb_adapter::extension::native_io::NATIVE_IO_STATS.next_rows;
-            let before = count.load(std::sync::atomic::Ordering::Relaxed);
+            let count = &NATIVE_IO_STATS.next_rows;
+            let before = count.load(Ordering::Relaxed);
             let mut got = vec![];
             for chunk in conn.query(&sql)? {
                 for i in 0..chunk.len() {
@@ -92,7 +96,7 @@ fn positions() -> VortexResult<()> {
             }
             assert_eq!(got, expected, "{sql}");
             if sql.ends_with("where addr=3") && sql.starts_with("select x ") {
-                assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed) - before, 1);
+                assert_eq!(count.load(Ordering::Relaxed) - before, 1);
             }
         }
     }

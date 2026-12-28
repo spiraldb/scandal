@@ -11,7 +11,7 @@ use lance_encoding::compression::{
 use lance_encoding::data::{DataBlock, DataBlockBuilder};
 use lance_encoding::decoder::PageInfo;
 use lance_encoding::format::metadata::MiniBlockLayout;
-use scandal_next::plan::{Bound, Cell, Codec, ColumnPlan as Plan, Leaf, Opening, Run, Span, Step};
+use scandal_next::plan::{Bound, Cell, Codec, ColumnPlan as Plan, Opening, Run, Span, Step};
 use vortex_array::dtype::{DType, PType};
 use vortex_array::{ArrayRef, Canonical, ExecutionCtx, IntoArray};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
@@ -171,13 +171,12 @@ impl Decoder {
     }
 }
 
-/// Decodes a whole page as one leaf, or its runs of chunks once the index is known.
+/// Decodes a whole page as one leaf, or individual chunks once the index is known.
 struct Chunks {
     codes: Option<PType>,
     pages: Pages,
     decoder: Arc<Decoder>,
-    /// The chunk at which each run ends. None for the whole page, whose index is an input.
-    runs: Option<(Arc<Index>, Vec<usize>)>,
+    index: Option<Arc<Index>>,
 }
 
 struct Block {
@@ -192,15 +191,12 @@ impl Codec for Chunks {
     type Opened = Block;
 
     fn block_end(&self, part: u32, row: u64) -> Option<u64> {
-        let Some((index, ends)) = &self.runs else {
-            // Without the index, assume every row can be skipped.
+        // Before the index arrives assume every row can be skipped.
+        let Some(index) = &self.index else {
             return Some(row + 1);
         };
-        let first = (part as usize).checked_sub(1).map_or(0, |i| ends[i]);
-        let base = index.start(first).0;
-        let chunks = &index.0[first..ends[part as usize]];
-        let i = chunks.partition_point(|&(end, _)| end <= base + row);
-        Some(chunks[i].0 - base)
+        let i = part as usize;
+        Some(index.0[i].0 - index.start(i).0)
     }
 
     fn dtype(&self) -> DType {
@@ -217,12 +213,8 @@ impl Codec for Chunks {
         (data, index): Bound<'_, Self::Inputs>,
     ) -> VortexResult<Opening<Self>> {
         let part = part as usize;
-        let (index, first, end) = match &self.runs {
-            Some((index, ends)) => (
-                Arc::clone(index),
-                part.checked_sub(1).map_or(0, |prev| ends[prev]),
-                ends[part],
-            ),
+        let (index, first, end) = match &self.index {
+            Some(index) => (Arc::clone(index), part, part + 1),
             None => {
                 let index = index.ok_or_else(|| vortex_err!("missing chunk index"))?;
                 let end = index.0.len();
@@ -326,27 +318,22 @@ pub(crate) fn plan(pages: &Pages, page: &PageInfo, layout: &MiniBlockLayout) -> 
         codes,
         pages: pages.clone(),
         decoder: Arc::clone(&decoder),
-        runs: None,
+        index: None,
     });
     let whole = codec.leaf(0, (data, Some(index.clone())));
     let dtype = codec.dtype();
     let pages = pages.clone();
     let refine = Cell::read(index, move |index| {
-        let runs = Leaf::runs(index.0.iter().copied());
-        let row_ends: Arc<[u64]> = runs.iter().map(|run| run.0).collect();
-        let ends = row_ends
-            .iter()
-            .map(|&row| index.0.partition_point(|end| end.0 < row) + 1)
-            .collect();
-        let weight = runs.len() * 24;
+        let row_ends: Arc<[u64]> = index.0.iter().map(|chunk| chunk.0).collect();
+        let weight = size_of_val(&*row_ends);
         let codec = Arc::new(Chunks {
             codes,
             pages: pages.clone(),
             decoder: Arc::clone(&decoder),
-            runs: Some((index, ends)),
+            index: Some(Arc::clone(&index)),
         });
         let children = move |i: usize| {
-            let (start, end) = (i.checked_sub(1).map_or((0, 0), |prev| runs[prev]), runs[i]);
+            let (start, end) = (index.start(i), index.0[i]);
             let bytes = part(data, start.1..end.1)?;
             let leaf = codec.leaf(u32::try_from(i)?, (bytes, None));
             let rows = end.0 - start.0;

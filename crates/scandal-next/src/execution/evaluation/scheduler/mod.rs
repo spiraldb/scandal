@@ -10,11 +10,46 @@ enum Role {
     Cpu,
 }
 
+impl Program {
+    // Deletes and expansion can add tests during binding.
+    fn prepare_rates(&mut self) {
+        self.rates
+            .entry(crate::execution::Question::Summaries)
+            .or_default();
+        self.rates
+            .entry(crate::execution::Question::Elements)
+            .or_default();
+        for goal in [Goal::Host, Goal::Groups]
+            .into_iter()
+            .chain((0..self.query.columns.len()).flat_map(|i| [Goal::Field(i), Goal::Open(i)]))
+        {
+            self.rates.entry(Work(goal)).or_default();
+        }
+        for test in self.query.conditions.iter() {
+            self.rates.entry(Work(Goal::Test(test.id()))).or_default();
+            for &col in &test.input.columns {
+                for kind in [
+                    Kind::TreeZones,
+                    Kind::ColumnZones,
+                    Kind::Membership,
+                    Kind::Index,
+                    Kind::Dictionary,
+                    Kind::Refinement,
+                ] {
+                    self.rates
+                        .entry(ProofRate((test.id(), col, kind)))
+                        .or_default();
+                }
+            }
+        }
+    }
+}
+
 type OpeningSlot = Mutex<Option<(Arc<Plan>, Args, Scope, Box<plan::Tables>)>>;
 
 pub(crate) struct WorkerState {
     last: Option<Role>,
-    worker: Worker<Op, Seat, ScanTypes>,
+    worker: Worker<Op, Seat, vortex_error::VortexError>,
     left: Option<(u64, f64)>,
 }
 
@@ -127,22 +162,23 @@ use io::Args;
 use scandal_next_core::{Link, work::Memory};
 use std::collections::BTreeMap;
 
-pub(crate) type Op = (usize, Goal);
-type WorkCursor = Cursor<Op, Seat, ScanTypes>;
+pub(crate) type Op = ((usize, Goal), Ticket);
+type WorkCursor = Cursor<Op, Seat, vortex_error::VortexError>;
 type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 
 type Answers = (u64, Tests, Vec<Option<crate::condition::Search>>);
 mod catalog;
 
+use crate::execution::Question::Evidence as ProofRate;
 use crate::ledger::{History, Kind, Ledger, Purchase};
-use rustc_hash::FxHashMap;
 use scandal_next_core::work::Input;
 mod file;
 pub(super) mod plan;
 pub(super) mod records;
 use file::File;
 pub(super) use file::Strip;
+pub(crate) use file::price::Price;
 use records::Records;
 pub(crate) use scope::Address;
 pub(crate) type Scope = scope::Scope<Resume<Op>>;
@@ -156,7 +192,7 @@ type SendWork<'a> = Push<'a, Op>;
 #[derive(Clone)]
 enum Want {
     Page(usize, usize, bool),
-    Evidence(usize, Goal, Args),
+    Evidence(usize, Goal, Args, Arc<Purchase>),
 }
 #[derive(Default)]
 struct Fields {
@@ -178,7 +214,7 @@ pub(crate) struct Scheduler {
     ordered: bool,
     prefix: bool,
     speculative: bool,
-    advice: Vec<Option<ConditionId>>,
+    advice: Vec<bool>,
     records: Arc<Records>,
     groups: Vec<plan::Group>,
     active: Vec<ArcSwapOption<File>>,
@@ -197,7 +233,6 @@ pub(crate) struct Scheduler {
     /// What is wanted, how many reads the host says it can have under way, and those that are.
     io: Reads<Resume<Op>>,
     reads: usize,
-    learning: FxHashMap<(ConditionId, usize, Kind), Ledger>,
     spent: [AtomicU64; 2],
     grown: Vec<[AtomicU64; 2]>,
     movement: AtomicU64,
@@ -245,17 +280,13 @@ impl Program {
             .iter()
             .map(|_| Default::default())
             .collect();
+        program.prepare_rates();
         let tests = &program.query.conditions;
         let advice: Vec<_> = (0..program.query.projected)
             .map(|col| {
-                tests
-                    .iter()
-                    .find(|c| {
-                        program.query.top.is_none()
-                            && c.is_advice()
-                            && c.input.columns.contains(&col)
-                    })
-                    .map(|c| c.id())
+                tests.iter().any(|c| {
+                    program.query.top.is_none() && c.is_advice() && c.input.columns.contains(&col)
+                })
             })
             .collect();
         let prefix = program.limit != u64::MAX;
@@ -275,36 +306,13 @@ impl Program {
                 .map(|i| (None, Default::default(), vec![], i))
                 .collect(),
             move |seat| ring(seat),
-            (0, Goal::Describe),
+            ((0, Goal::Describe), None),
             0..1,
-            1,
             program.plan.rows(),
         );
         let scan = Arc::new(if shared { scan.shared_bell() } else { scan });
         let records = Arc::new(Records::new(program.query.columns.len(), tests.len()));
         let (notify, reader) = (config.notify.clone(), config.reader.clone());
-        for goal in [Goal::Host, Goal::Groups]
-            .into_iter()
-            .chain((0..program.query.columns.len()).flat_map(|i| [Goal::Field(i), Goal::Open(i)]))
-            .chain(tests.iter().map(|t| Goal::Test(t.id())))
-        {
-            program.rates.entry(goal).or_default();
-        }
-        let mut learning = FxHashMap::default();
-        for test in tests.iter() {
-            for &col in &test.input.columns {
-                for kind in [
-                    Kind::TreeZones,
-                    Kind::ColumnZones,
-                    Kind::Membership,
-                    Kind::Index,
-                    Kind::Dictionary,
-                    Kind::Refinement,
-                ] {
-                    learning.insert((test.id(), col, kind), Ledger::default());
-                }
-            }
-        }
         let files = if program.plan.is_dense() {
             1
         } else {
@@ -322,7 +330,6 @@ impl Program {
                 .top
                 .as_ref()
                 .map(|_| file::winners::Ranking::new(groups.len(), workers)),
-            learning,
             program,
             ordered,
             scan,
@@ -457,7 +464,7 @@ impl Scheduler {
             && self.program.query.projected > 0
             && !self.first_trip(self.io.link.flying())
             && tests.iter().all(|t| {
-                self.program.rates[&Goal::Test(t.id())]
+                self.program.rates[&Work(Goal::Test(t.id()))]
                     .get(t.generation())
                     .trials
                     == 0
@@ -483,7 +490,7 @@ impl Scheduler {
                 .query
                 .conditions
                 .iter()
-                .map(|c| book[&Goal::Test(c.id())].get(c.generation()).filter())
+                .map(|c| book[&Work(Goal::Test(c.id()))].get(c.generation()).filter())
                 .filter(|(_, _, seen)| !self.program.query.deletes || seen.is_some())
                 .map(|(_, cut, _)| 1. - cut)
                 .product::<f64>();
@@ -553,9 +560,7 @@ impl Scheduler {
         };
         // 4. Until a bound arrives, none of the observed work includes its
         // pruning. Replace a missing turn but risk only one further read.
-        let unpriced = self.speculative
-            && self.advice.iter().any(Option::is_some)
-            && self.proof_version() == 0;
+        let unpriced = self.speculative && self.advice.contains(&true) && self.proof_version() == 0;
         let extra = if unpriced { extra.min(1) } else { extra };
         deficit
             .saturating_add(extra)
@@ -701,7 +706,7 @@ impl Scheduler {
     fn begin_file(&self, k: usize, expose: &Expose<'_>) {
         if k == 0 || self.boundaries[k].fetch_or(4, AcqRel) & 4 != 0 {
             let (g, i) = self.first(k);
-            expose(g, Goal::Visible(0), i, self.groups[k].2);
+            expose(g, Goal::Visible, i, self.groups[k].2);
         }
     }
     fn poll(&self, driver: &mut WorkerState, now: &dyn Fn() -> u64) -> VortexResult<Progress> {
@@ -715,7 +720,7 @@ impl Scheduler {
             self.host
                 .store(halfway(self.host.load(Relaxed), ns), Relaxed);
             if self.speculative && self.top.is_none() && !self.prefix {
-                self.program.rates[&Goal::Host].returned(rows, ns);
+                self.program.rates[&Work(Goal::Host)].returned(rows, ns);
             }
         }
         if let Some((out, _, inputs)) = self.output.pop() {
@@ -727,69 +732,66 @@ impl Scheduler {
             return Ok(Progress::Continue);
         }
         let polled = now();
-        let result = worker.run_io(
-            |&(g, goal), range, seat, push, after| {
-                *last = Some(
-                    if matches!(goal, Goal::Visible(_) | Goal::Entries | Goal::Describe) {
-                        Role::Frontier
-                    } else {
-                        Role::Cpu
-                    },
-                );
-                let begin = now();
-                self.movement.store(
-                    halfway(self.movement.load(Relaxed), begin.saturating_sub(polled)),
-                    Relaxed,
-                );
-                let Some(&(_, _, base, _)) = self.groups.get(g) else {
-                    return Ok(());
+        let result = worker.run_io(|&((g, goal), ref ticket), range, seat, push, after| {
+            *last = Some(
+                if matches!(goal, Goal::Visible | Goal::Entries | Goal::Describe) {
+                    Role::Frontier
+                } else {
+                    Role::Cpu
+                },
+            );
+            let begin = now();
+            self.movement.store(
+                halfway(self.movement.load(Relaxed), begin.saturating_sub(polled)),
+                Relaxed,
+            );
+            let Some(&(_, _, base, _)) = self.groups.get(g) else {
+                return Ok(());
+            };
+            if self.program.plan.rows() == 0 || base >= self.until.load(Acquire) {
+                return Ok(());
+            }
+            let expose = |g, op, i, start| {
+                let gate = after.delay(((g, op), None), i);
+                self.front
+                    .push((start, (op == Goal::Describe).then_some(g), gate));
+                self.scan.nudge();
+            };
+            if matches!(goal, Goal::Describe) {
+                self.describe(g, &expose, after)?;
+            } else if let Some(file) = self.active[g].load_full() {
+                let mut fields = Fields {
+                    at: begin,
+                    ..Default::default()
                 };
-                if self.program.plan.rows() == 0 || base >= self.until.load(Acquire) {
-                    return Ok(());
+                file.run(
+                    self,
+                    (goal, ticket),
+                    range,
+                    after,
+                    push,
+                    &expose,
+                    &mut fields,
+                    seat,
+                    now,
+                )?;
+                let companions = std::mem::take(&mut fields.companions);
+                if !fields.wants.is_empty() {
+                    self.offer(file.offer(self, fields, after))
                 }
-                let expose = |g, op, i, start| {
-                    let gate = after.delay((g, op), i);
-                    self.front
-                        .push((start, (op == Goal::Describe).then_some(g), gate));
-                    self.scan.nudge();
-                };
-                if matches!(goal, Goal::Describe) {
-                    self.describe(g, &expose, after)?;
-                } else if let Some(file) = self.active[g].load_full() {
-                    let mut fields = Fields {
-                        at: begin,
-                        ..Default::default()
-                    };
-                    file.run(
-                        self,
-                        goal,
-                        range,
-                        after,
-                        push,
-                        &expose,
-                        &mut fields,
-                        seat,
-                        now,
-                    )?;
-                    let companions = std::mem::take(&mut fields.companions);
-                    if !fields.wants.is_empty() {
-                        self.offer(file.offer(self, fields, after))
-                    }
-                    if !companions.is_empty() {
-                        self.ride(companions)
-                    }
+                if !companions.is_empty() {
+                    self.ride(companions)
                 }
-                // The reads include file descriptions, so their work
-                // must contribute to CPU per landing too.
-                let took = now().saturating_sub(begin);
-                if !matches!(goal, Goal::Visible(_) | Goal::Entries) {
-                    self.spent[0].fetch_add(took, Relaxed);
-                    self.spent[1].fetch_add(1, Relaxed);
-                }
-                Ok(())
-            },
-            |_, _| {},
-        );
+            }
+            // The reads include file descriptions, so their work
+            // must contribute to CPU per landing too.
+            let took = now().saturating_sub(begin);
+            if !matches!(goal, Goal::Visible | Goal::Entries) {
+                self.spent[0].fetch_add(took, Relaxed);
+                self.spent[1].fetch_add(1, Relaxed);
+            }
+            Ok(())
+        });
         if self.scan.failure().is_some() {
             return Ok(Progress::Done);
         }

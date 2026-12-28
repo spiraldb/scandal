@@ -981,19 +981,6 @@ fn object_name(path: &str, args: &[String]) -> Vec<u8> {
     name
 }
 
-#[cfg(test)]
-mod tests {
-    use super::object_name;
-
-    #[test]
-    fn argument_boundaries_distinguish_table_objects() {
-        assert_ne!(
-            object_name("a.db", &["a".into(), "bc".into()]),
-            object_name("a.db", &["ab".into(), "c".into()])
-        );
-    }
-}
-
 impl super::TableBindState {
     pub(crate) fn position_revision(
         &self,
@@ -1083,7 +1070,9 @@ impl super::TableBindState {
                     files.validate(&file.context)?;
                 }
                 let mut missing = batch.missing().iter().copied().peekable();
-                let live = (0..keep.len() as u32).filter(|i| missing.next_if_eq(i).is_none());
+                let count = u32::try_from(keep.len())
+                    .map_err(|_| vortex_err!("position batch too large"))?;
+                let live = (0..count).filter(|i| missing.next_if_eq(i).is_none());
                 for (out, i) in keep.iter_mut().zip(live) {
                     *out = i;
                 }
@@ -1107,5 +1096,18 @@ impl super::TableBindState {
                 latch.wait_interruptible(|| file.interrupted())?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::object_name;
+
+    #[test]
+    fn argument_boundaries_distinguish_table_objects() {
+        assert_ne!(
+            object_name("a.db", &["a".into(), "bc".into()]),
+            object_name("a.db", &["ab".into(), "c".into()])
+        );
     }
 }

@@ -64,40 +64,26 @@ impl Truth {
 }
 
 impl Condition {
-    pub(super) fn truth(
-        &self,
-        p: &Proofs,
-        expr: &BoundExpression,
-        inputs: &[Domain],
-        watch: Option<usize>,
-    ) -> (Truth, bool) {
+    pub(super) fn truth(&self, p: &Proofs, expr: &BoundExpression, inputs: &[Domain]) -> Truth {
         let column = |e: &BoundExpression| self.fields.iter().position(|f| f.matches(e));
-        let child = |i| self.truth(p, expr.child(i), inputs, watch);
+        let child = |i| self.truth(p, expr.child(i), inputs);
         let term = |e: &BoundExpression| {
             column(e)
                 .map(|i| inputs[i].clone())
                 .or_else(|| Some(Domain::point(e.as_opt::<Literal>()?.clone())))
         };
-        let mut depends = true;
-        let result = if let Some(op @ (BooleanOperator::And | BooleanOperator::Or)) =
-            expr.as_opt::<Boolean>()
-        {
-            let (a, x) = child(0);
-            let (b, y) = child(1);
-            depends = x || y;
+        if let Some(op @ (BooleanOperator::And | BooleanOperator::Or)) = expr.as_opt::<Boolean>() {
+            let (a, b) = (child(0), child(1));
             if *op == BooleanOperator::And {
                 a.and(b)
             } else {
                 a.or(b)
             }
         } else if expr.is::<Not>() {
-            let (t, x) = child(0);
-            depends = x;
-            t.not()
+            child(0).not()
         } else if (expr.is::<IsNull>() || expr.is::<IsNotNull>())
             && let Some(i) = column(expr.child(0))
         {
-            depends = watch == Some(i);
             match inputs[i].kinds {
                 NULL => Truth::boolean(expr.is::<IsNull>()),
                 k if k & NULL == 0 => Truth::boolean(expr.is::<IsNotNull>()),
@@ -128,23 +114,16 @@ impl Condition {
         } else if let Some(cmp) = expr.as_opt::<Compare>()
             && let (Some(a), Some(b)) = (term(expr.child(0)), term(expr.child(1)))
         {
-            depends =
-                watch.is_some_and(|i| expr.children().iter().any(|e| self.fields[i].matches(e)));
             compare(&a, cmp.operator(), cmp.compare_mode().float_order(), &b)
         } else if let Some(keys) = p.sets.iter().find(|set| set.matches(expr))
             && let Some(i) = column(expr.child(usize::from(!expr.is::<InList>())))
         {
-            depends = watch == Some(i);
             keys.truth(&inputs[i])
         } else if let Some(value) = expr.as_opt::<Literal>().and_then(|s| s.as_bool_opt()) {
             value.value().map_or(Truth::NULL, Truth::boolean)
         } else {
             Truth::ANY
-        };
-        (
-            result,
-            depends && !matches!(result, Truth::YES | Truth::NO | Truth::NULL),
-        )
+        }
     }
 }
 

@@ -17,6 +17,30 @@ pub(super) struct Hit {
     pub lane: u64,
 }
 
+fn layout(
+    g: &Gather,
+    at: &Arrived<'_, User>,
+    plan: &Arc<ColumnPlan>,
+    rows: &RowSet,
+    width: &AtomicU64,
+) -> bool {
+    let mut spans = vec![];
+    if crate::decode::page_inputs(plan, rows, at.scope, &mut spans, &mut vec![], &mut vec![])
+        .is_err()
+    {
+        return true;
+    }
+    let price = crate::execution::evaluation::scheduler::Price::of(&g.io, g.workers);
+    price.finer(
+        &at.scope.keyed(spans).0,
+        &at.scope.keyed(at.missing.borrow().clone()).0,
+        0..plan.rows(),
+        rows,
+        (width.load(Relaxed), 0.),
+        (at.scope.clock)(),
+    )
+}
+
 pub struct Block {
     owner: Weak<Gather>,
     left: AtomicUsize,
@@ -432,31 +456,32 @@ impl Work {
                 plan = plan.refined(open)?;
                 continue;
             }
-            if let Some(cell) = plan.refinement() {
-                match at.plan(cell) {
-                    Ok(Some(fine)) => {
-                        let fine = plan.refined(fine)?;
-                        if let Shape::Concat { row_ends, .. } = fine.shape()
-                            && row_ends.len() as u64 == plan.rows()
+            let Some(cell) = plan.refinement() else { break };
+            let width = &g.widths[column];
+            plan = match at.plan(cell) {
+                Ok(Some(fine)) => {
+                    let fine = plan.refined(fine)?;
+                    if let Shape::Concat { row_ends, .. } = fine.shape()
+                        && row_ends.len() > 1
+                    {
+                        width.store(fine.rows().div_ceil(row_ends.len() as u64), Relaxed);
+                        if row_ends.len() as u64 == plan.rows()
+                            && !layout(g, at, &plan, selected.insert(selection()?), width)
                         {
-                            let rows = selection()?;
-                            let whole = g.io.whole(&plan, 0, &rows);
-                            selected = Some(rows);
-                            if whole {
-                                break;
-                            }
+                            break;
                         }
-                        plan = fine;
-                        continue;
                     }
-                    Ok(None) => return Ok(None),
-                    Err(e) if short.get() => return Err(e),
-                    Err(_) => {
-                        at.missing.take();
-                    }
+                    fine
                 }
-            }
-            break;
+                Err(e) if short.get() => return Err(e),
+                Ok(None) if layout(g, at, &plan, selected.insert(selection()?), width) => {
+                    return Ok(None);
+                }
+                _ => {
+                    at.missing.take();
+                    break;
+                }
+            };
         }
         if let Shape::Concat { row_ends, .. } = plan.shape()
             && row_ends.len() as u64 != plan.rows()

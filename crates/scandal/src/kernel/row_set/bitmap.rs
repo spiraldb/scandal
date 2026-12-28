@@ -200,6 +200,14 @@ impl RowSet {
 
 #[inline]
 fn compress_word(data: u64, mut mask: u64) -> (u64, u32) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("bmi2") {
+        // SAFETY: the runtime check above guarantees BMI2.
+        return (
+            unsafe { std::arch::x86_64::_pext_u64(data, mask) },
+            mask.count_ones(),
+        );
+    }
     let mut out = 0u64;
     let mut bit = 0u32;
     while mask != 0 {

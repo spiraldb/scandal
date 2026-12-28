@@ -171,8 +171,10 @@ impl<'a, T: Copy + TryInto<u64>> Mapping<'a, T> {
                 (start, end)
             }
             Self::Views { offsets, sizes } => {
-                let start = index(offsets[i])?;
-                (start, start.checked_add(index(sizes[i])?).ok_or(invalid)?)
+                // Neither an empty view nor a null one names an element.
+                let size = if null { 0 } else { index(sizes[i])? };
+                let start = if size == 0 { 0 } else { index(offsets[i])? };
+                (start, start.checked_add(size).ok_or(invalid)?)
             }
         };
         if end > limit {

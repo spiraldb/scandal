@@ -42,14 +42,6 @@ impl ColumnPlan {
         Ok(Self::new(codes.rows(), dtype, Shape::Dict { codes, values }).holding(&cell))
     }
 
-    /// An array whose cardinality is only known after reading its header.
-    /// It has an independent row domain. Refinement supplies the exact count.
-    pub fn deferred_array(dtype: DType, array: Cell<ArrayRef>) -> Arc<Self> {
-        Self::read_entries(dtype, array, |array| {
-            Ok(Step::Ready(array.as_ref().clone(), 0))
-        })
-    }
-
     /// Decode a dictionary of unknown cardinality from declared inputs.
     /// Charge only the bytes added by the decoder. The refined column
     /// and the codes' consumer depend on the same checked value.
@@ -269,11 +261,13 @@ mod tests {
         );
         for (x, hit) in [(65535, false), (131068, true)] {
             let filter = eq(col("x"), lit(x as i64)).bind(&root)?;
-            let filters = Conditions::compile(&root, Some(&filter), &[], &session)?;
+            let filters = Conditions::compile(&root, Some(&filter), &[])?;
             let condition = filters.iter().next().unwrap();
             BITMAP_EVALS.set(0);
-            let proof = condition.prove_values(0..2, &values, &mut ctx)?;
-            assert_eq!(proof.permits_value(0, true), hit);
+            crate::condition::ZONE_TRIALS.set(0);
+            let proof = condition.prove_values(0..2, &values, true, &mut ctx)?;
+            assert_eq!(crate::condition::ZONE_TRIALS.take(), 1);
+            assert_eq!(proof.permits(0, true), hit);
             assert_eq!(BITMAP_EVALS.take(), usize::from(hit));
         }
         Ok(())

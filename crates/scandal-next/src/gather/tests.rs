@@ -43,6 +43,7 @@ fn fixture(limit: usize) -> (Arc<Gather>, Arc<AtomicUsize>) {
     static SESSION: std::sync::LazyLock<VortexSession> =
         std::sync::LazyLock::new(scandal::session::new_scan_session);
     let mut config = Config::new(SESSION.clone());
+    config.reads = 8;
     config.memory = limit;
     let bell = calls.clone();
     config.notify = Arc::new(move || {
@@ -598,7 +599,6 @@ fn moved_child_owns_credit_and_queued_reader_rings_the_host() {
     while g.turn().unwrap() {}
     let q = crate::scan::ReaderQueue::default();
     let read = q.fill(&g).next().unwrap().next_read(&g, 0).unwrap();
-    assert_eq!(read.span_in(&[]).unwrap(), read.span());
     assert_eq!(g.stats().bytes_in_flight, 3);
     rang.store(false, Release);
     land(read);
@@ -1082,7 +1082,10 @@ fn delete_cell_precedes_payload_and_preserves_ordinal_holes() {
     let g = Gather::open(
         Arc::new(plan),
         vec![0],
-        Config::new(scandal::session::new_scan_session()),
+        Config {
+            reads: 2,
+            ..Config::new(scandal::session::new_scan_session())
+        },
     )
     .unwrap();
     g.announce(0, Arc::from([8, 2, 8, 4, 0])).unwrap();
@@ -1594,4 +1597,41 @@ fn variable_width_views_must_fit_before_speculation() {
     first_wave(&g);
     assert!(g.packed.load(Relaxed) < 4096);
     assert!(matches!(g.pop().unwrap(), Poll::Ready(Some(_))));
+}
+
+#[test]
+fn an_optional_layout_must_beat_the_payload() {
+    let payload = Span {
+        object: 0,
+        offset: 0,
+        len: 3,
+    };
+    let layout = Cell::read(
+        Span {
+            offset: 100,
+            len: 1000,
+            ..payload
+        },
+        |_| panic!("the index costs more than the whole leaf"),
+    );
+    let col = ColumnPlan::array(3, DType::Primitive(PType::I64, NonNullable), payload, |b| {
+        Ok(PrimitiveArray::from_iter(b.iter().copied().map(i64::from)).into_array())
+    })
+    .with_refine(layout)
+    .unwrap();
+    let g = one_column(
+        Arc::new(col),
+        Config::new(scandal::session::new_scan_session()),
+    );
+    g.announce(0, Arc::from([2])).unwrap();
+    g.end();
+    while g.turn().unwrap() {}
+    let read = g.next_read(0).unwrap();
+    assert_eq!(read.span(), payload);
+    land(read);
+    while g.turn().unwrap() {}
+    let Poll::Ready(Some(out)) = g.pop().unwrap() else {
+        panic!()
+    };
+    assert_eq!(values(&out, &g), [2]);
 }

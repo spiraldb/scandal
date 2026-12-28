@@ -81,7 +81,11 @@ fn buy_only_a_profitable_table_and_emit_exact_states() {
         let p = group(vec![Arc::new(
             data(0, 1).with_evidence(Evidence::zones(cell)),
         )]);
-        let (rows, reads) = run(p.clone(), measures(&p), None, Wanted::All);
+        let (rows, reads) = run_on(p.clone(), measures(&p), None, Wanted::All, NO_WAIT);
+        // Even a small map risks a second trip for just 4 KiB of data.
+        let (disk_rows, disk_reads) = run(p.clone(), measures(&p), None, Wanted::All);
+        assert_eq!(disk_rows, rows);
+        assert_eq!(disk_reads, [0]);
         assert_eq!(reads, if cost == 32 { vec![20_000] } else { vec![0] });
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][..3], [4u64.into(), 4u64.into(), 0u64.into()]);
@@ -783,6 +787,7 @@ fn a_failed_optional_map_falls_back_to_the_measure() {
         query,
         &SESSION,
         image::Setup {
+            link: Some(NO_WAIT),
             sources: image::one(b"test"),
             ..Default::default()
         },

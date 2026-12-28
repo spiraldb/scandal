@@ -227,8 +227,7 @@ fn review_counts_belong_to_the_table() {
         Nullability::NonNullable,
     );
     let filter = lt(col("a"), 1000).bind(&dtype).unwrap();
-    let conditions =
-        crate::condition::Conditions::compile(&dtype, Some(&filter), &[], &session()).unwrap();
+    let conditions = crate::condition::Conditions::compile(&dtype, Some(&filter), &[]).unwrap();
     let c = conditions.iter().next().unwrap();
     let table =
         ZoneTable::from_zones(ty, (1..=1000).collect(), &vec![zone(0, 1); 1000], &mut ctx).unwrap();

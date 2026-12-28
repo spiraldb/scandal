@@ -49,7 +49,7 @@ use crate::common::{
 };
 
 /// Of a small file, read at once.
-const TAIL: usize = 64 << 10;
+const TAIL: usize = scandal_next::plan::Span::TRAILER_BYTES as usize;
 
 fn write(rng: &mut Rng, batch: &RecordBatch) -> (Bytes, String) {
     let mut properties = WriterProperties::builder()

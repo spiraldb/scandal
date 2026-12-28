@@ -6,10 +6,8 @@ use super::Bytes;
 use crate::scan::{Memory, Read};
 use futures::{StreamExt, stream::FuturesUnordered};
 use parking_lot::Mutex;
-use scandal_next_core::seam::Buffer;
 use scandal_next_core::work::Charge;
 use std::marker::PhantomData;
-use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Weak};
 
@@ -42,6 +40,7 @@ pub struct Load<T> {
     bank: Arc<Memory>,
     wake: Arc<dyn Fn() + Send + Sync>,
     landed: Landed,
+    missing: Vec<Span>,
     scope: Scope,
     /// What the last step lacked, and what the host reads now.
     io: Arc<Mutex<Requests>>,
@@ -50,7 +49,6 @@ pub struct Load<T> {
 
 #[derive(Default)]
 struct Requests {
-    wanted: Vec<Span>,
     flying: Vec<Span>,
     completed: Vec<(Span, VortexResult<Bytes>)>,
 }
@@ -74,14 +72,9 @@ impl Bind {
         let Some(io) = self.io.upgrade() else { return };
         let mut io = io.lock();
         io.flying.retain(|s| *s != span);
-        match result {
-            Some(Ok(bytes)) => {
-                let bytes = Bytes::charged(bytes, self.credit);
-                io.completed.push((span, Ok(bytes)));
-            }
-            Some(Err(error)) => io.completed.push((span, Err(error))),
-            None => io.wanted.push(span),
-        }
+        let Some(result) = result else { return };
+        io.completed
+            .push((span, result.map(|bytes| Bytes::charged(bytes, self.credit))));
     }
 }
 
@@ -103,49 +96,55 @@ impl Landed {
                 .iter()
                 .find(|(s, _)| s.object == span.object && (s.offset..end(s)).contains(&at))?;
             let stop = end(piece).min(end(&span));
-            parts.push(bytes.slice((at - piece.offset) as usize..(stop - piece.offset) as usize));
+            let mut part =
+                bytes.slice((at - piece.offset) as usize..(stop - piece.offset) as usize);
+            part.1 = (stop - at) as f64 / f64::from(piece.len);
+            parts.push(part);
             at = stop;
         }
         Some(Bytes::concat(&parts))
     }
 }
 
-/// The bytes that are missing and not on their way, with adjacent ones joined.
-#[expect(
-    clippy::single_range_in_vec_init,
-    reason = "One interval, including its boundaries, is the input."
-)]
-fn union(mut missing: Vec<Span>, known: &[Span]) -> Vec<Span> {
-    missing.sort_unstable();
-    let mut out = Vec::<Span>::new();
-    for span in missing {
-        let mut free: Vec<Range<u64>> = vec![span.offset..end(&span)];
-        for k in known.iter().chain(&out).filter(|k| k.object == span.object) {
-            free = free
-                .into_iter()
-                .flat_map(|r| [r.start..r.end.min(k.offset), r.start.max(end(k))..r.end])
-                .filter(|r| !r.is_empty())
-                .collect();
+// Walk the logical needs in address order. Stop at the first gap,
+// including one introduced by a landing since the parser ran.
+fn first(missing: &[Span], mut known: Vec<Span>) -> Option<Span> {
+    known.sort_unstable();
+    let mut paid = known.into_iter().peekable();
+    let mut needs = missing.iter().peekable();
+    while let Some(span) = needs.next() {
+        let object = span.object;
+        let mut start = span.offset;
+        let mut stop = end(span);
+        while let Some(s) = needs.next_if(|s| s.object == object && s.offset <= stop) {
+            stop = stop.max(end(s));
         }
-        for r in free {
-            let len = (r.end - r.start) as u32;
-            match out.last_mut() {
-                Some(last)
-                    if last.object == span.object
-                        && end(last) == r.start
-                        && last.len.checked_add(len).is_some() =>
-                {
-                    last.len += len
+        // Keep the covering span until the next need has passed its end.
+        while let Some(k) = paid.peek() {
+            if k.object > object || k.object == object && k.offset > start {
+                if k.object == object {
+                    stop = stop.min(k.offset);
                 }
-                _ => out.push(Span {
-                    object: span.object,
-                    offset: r.start,
-                    len,
-                }),
+                break;
             }
+            if k.object == object {
+                start = start.max(end(k));
+                if start >= stop {
+                    break;
+                }
+            }
+            paid.next();
+        }
+        if start < stop {
+            let len = (stop - start).min(u32::MAX.into()) as u32;
+            return Some(Span {
+                object,
+                offset: start,
+                len,
+            });
         }
     }
-    out
+    None
 }
 
 impl<T: Send + Sync + 'static> Load<T> {
@@ -172,6 +171,7 @@ impl<T: Send + Sync + 'static> Load<T> {
             bank,
             wake: Arc::new(wake),
             landed: Landed::default(),
+            missing: vec![],
             scope,
             io: Default::default(),
             value: PhantomData,
@@ -222,6 +222,7 @@ impl<T: Send + Sync + 'static> Load<T> {
 
     /// Parses what has landed. Without a value there is a read to ask for or one to wait for.
     pub fn step(&mut self) -> VortexResult<Option<Arc<T>>> {
+        self.missing.clear();
         let completed = std::mem::take(&mut self.io.lock().completed);
         for (span, result) in completed {
             let bytes = result
@@ -235,34 +236,11 @@ impl<T: Send + Sync + 'static> Load<T> {
                 .map_err(|e| self.named(Some(span.object), &format!(" {span:?}"), e))?;
             self.landed.0.push((span, bytes));
         }
-        let read = |address: &crate::execution::evaluation::Address| {
-            let span = address.span;
-            let mut bytes = self.landed.get(span)?;
-            let trips = self
-                .landed
-                .0
-                .iter()
-                .filter(|(s, _)| s.object == span.object && s.len > 0)
-                .map(|(s, _)| {
-                    end(s)
-                        .min(end(&span))
-                        .saturating_sub(s.offset.max(span.offset)) as f64
-                        / s.len as f64
-                })
-                .sum();
-            bytes.1 = trips;
-            Some(Ok(bytes))
-        };
+        let read = |a: &crate::execution::evaluation::Address| self.landed.get(a.span).map(Ok);
         let seen = Arrived::new(&read, &self.ctx, &self.scope);
         let root = catch_unwind(AssertUnwindSafe(|| seen.value(&self.root)))
             .unwrap_or_else(|_| Err(vortex_err!("a parser panicked")))
             .map_err(|e| self.named(seen.parsing.get(), "", e))?;
-        let missing: Vec<_> = seen
-            .missing
-            .take()
-            .into_iter()
-            .map(|address| address.span)
-            .collect();
         self.scope.keep(seen.cells.take());
         if let Some(value) = root {
             return value
@@ -270,15 +248,35 @@ impl<T: Send + Sync + 'static> Load<T> {
                 .map(Some)
                 .map_err(|_| vortex_err!("wrong bind result type"));
         }
-        if let Some(span) = missing
-            .iter()
-            .find(|span| matches!(self.scope.names.source(span.object), Source::Missing(_)))
-        {
-            vortex_bail!("unknown object {}", span.object)
+        for address in seen.missing.take() {
+            if matches!(address.source, Source::Missing(_)) {
+                vortex_bail!("unknown object {}", address.span.object)
+            }
+            self.missing.push(address.span);
         }
-        // A read can finish during parsing. Its result belongs to the next step.
+        self.missing.sort_unstable();
+        if self.missing.is_empty() {
+            let io = self.io.lock();
+            if io.flying.is_empty() && io.completed.is_empty() {
+                vortex_bail!("a footer waits for nothing")
+            }
+        }
+        Ok(None)
+    }
+
+    /// Only the caller about to start a read joins and pays for it.
+    /// Dropping a read uncovers its logical inputs again.
+    pub fn next_read(&mut self) -> Option<Read> {
+        if self.missing.is_empty() {
+            return None;
+        }
+        let timing = self
+            .scope
+            .link
+            .clone()
+            .map(|link| (link, self.scope.clock, (self.scope.clock)()));
         let mut io = self.io.lock();
-        let known: Vec<_> = self
+        let known = self
             .landed
             .0
             .iter()
@@ -286,24 +284,7 @@ impl<T: Send + Sync + 'static> Load<T> {
             .chain(io.flying.iter().copied())
             .chain(io.completed.iter().map(|(s, _)| *s))
             .collect();
-        io.wanted = union(missing, &known);
-        io.wanted.reverse();
-        if io.wanted.is_empty() && io.flying.is_empty() && io.completed.is_empty() {
-            vortex_bail!("a footer waits for nothing")
-        }
-        Ok(None)
-    }
-
-    /// The next read for a host that can start one now. Dropping it returns
-    /// the request to this load. Completion errors surface on the next step.
-    pub fn next_read(&mut self) -> Option<Read> {
-        let timing = self
-            .scope
-            .link
-            .clone()
-            .map(|link| (link, self.scope.clock, (self.scope.clock)()));
-        let mut io = self.io.lock();
-        let span = *io.wanted.last()?;
+        let span = first(&self.missing, known)?;
         let credit = match self
             .bank
             .take(span.len as usize, io.flying.is_empty(), &self.wake)
@@ -315,7 +296,6 @@ impl<T: Send + Sync + 'static> Load<T> {
                 return None;
             }
         };
-        io.wanted.pop();
         io.flying.push(span);
         Some(Read::bind(
             span,
@@ -370,11 +350,28 @@ impl<T: Send + Sync + 'static> Load<T> {
             if let Some(value) = self.step()? {
                 return Ok(value);
             }
+            let mut landed = false;
             while let Some(request) = self.next_read() {
                 let future = read(request.span());
-                reads.push(async move { request.complete(0, future.await) });
+                // Register a pending call only after its first poll. In
+                // particular no later request holds credit at that poll.
+                let mut call = Box::pin(async move {
+                    let result = future.await;
+                    let failed = result.is_err();
+                    request.complete(0, result);
+                    failed
+                });
+                match futures::poll!(&mut call) {
+                    std::task::Poll::Pending => reads.push(call),
+                    std::task::Poll::Ready(failed) => {
+                        landed = true;
+                        if failed {
+                            break;
+                        }
+                    }
+                }
             }
-            if reads.next().await.is_none() {
+            if !landed && reads.next().await.is_none() {
                 wait().await;
             }
         }

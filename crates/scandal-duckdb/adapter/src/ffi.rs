@@ -49,6 +49,7 @@ use scandal_next::scan::{OrderKey, TopN};
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_err;
+use vortex::scan::selection::Selection;
 
 use crate::TableScan;
 use crate::native_io::ReaderScan;
@@ -718,7 +719,7 @@ pub unsafe extern "C-unwind" fn duckdb_position_expression(
         return false;
     };
     let rows = match ids {
-        vortex::scan::selection::Selection::IncludeByIndex(ids) => {
+        Selection::IncludeByIndex(ids) => {
             let Ok(rows) = scandal::kernel::RowSet::from_indices(
                 ids.as_slice()
                     .iter()

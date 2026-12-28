@@ -188,9 +188,11 @@ impl ExecutionPlan for PositionGather {
                     .next_batch()
                     .await?
                     .ok_or_else(|| plan_datafusion_err!("missing delivery"))?;
+                let count = u32::try_from(batch.num_rows())
+                    .map_err(|_| plan_datafusion_err!("position batch too large"))?;
                 let mut absent = missing.into_iter().peekable();
                 let keep = UInt32Array::from_iter_values(
-                    (0..batch.num_rows() as u32).filter(|i| absent.next_if_eq(i).is_none()),
+                    (0..count).filter(|i| absent.next_if_eq(i).is_none()),
                 );
                 let batch = take_record_batch(&batch, &keep)?;
                 let mut columns = payload.columns().to_vec();

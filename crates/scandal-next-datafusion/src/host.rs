@@ -207,7 +207,11 @@ impl Host {
             {
                 *left -= 1;
                 if let Some(read) = self.local(read, &mut file, false) {
-                    resume = Some((read, file));
+                    // A handle mismatch never started the read. Drop it so
+                    // the pool can pull afresh. Only resume a started call.
+                    if file.lend().is_some() {
+                        resume = Some((read, file));
+                    }
                     break;
                 }
             }
@@ -255,7 +259,13 @@ impl Host {
                     &runtime,
                 );
             } else {
-                tasks.spawn_on(reader.remote(), &runtime);
+                let files = Arc::clone(&self.files);
+                tasks.spawn_on(
+                    async move {
+                        let _ = files.drive(reader.remote()).await;
+                    },
+                    &runtime,
+                );
             }
         }
         Ok(())
@@ -324,19 +334,20 @@ impl Reader<QueuedReader> {
         })
     }
 
-    async fn remote(mut self) {
+    async fn remote(mut self) -> VortexResult<()> {
         let host = &self.guard.host;
         let mut next = self.work.next_read(&host.scan, now());
         while let Some(read) = next {
             let sent = now();
             let bytes = match host.files.0.span(&read) {
-                Ok(span) => host.files.read(span).await,
+                Ok(span) => host.files.start(span).await,
                 Err(e) => Err(e),
             };
             read.complete_timed(sent, now, bytes);
             next = host.another();
         }
         self.guard.done = true;
+        Ok(())
     }
 }
 

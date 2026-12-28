@@ -1,12 +1,10 @@
 //! Subscription, pulling and landing. Only a pull chooses a physical extent.
 mod live;
 use crate::decode::scope::{self, Address, Args};
-use crate::plan::{ColumnPlan, Need, Object, Shape, Span};
+use crate::plan::{Object, Span};
 use crate::seam::Bytes;
 use parking_lot::Mutex;
-use scandal::kernel::RowSet;
 use scandal_next_core::Link;
-use scandal_next_core::seam::Buffer;
 use scandal_next_core::work::{Ask, Charge, Memory, Slot};
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
@@ -105,31 +103,8 @@ impl<W> Reads<W> {
         }
     }
 
-    /// Avoid making per-record slots only to join them back together.
-    /// The leading and trailing holes count against the same price.
-    pub fn whole(&self, stream: &ColumnPlan, base: u64, rows: &RowSet) -> bool {
-        let Shape::Leaf(leaf) = stream.shape() else {
-            return false;
-        };
-        let [Need::Bytes(span)] = leaf.inputs() else {
-            return false;
-        };
-        let Some(stride) = stream.dtype().element_size() else {
-            return false;
-        };
-        if (stride as u64).checked_mul(stream.rows()) != Some(u64::from(span.len))
-            || span.len as usize + rows.len() as usize * stride > self.memory.available()
-        {
-            return false;
-        }
-        let mut end = base;
-        let mut gap = 0;
-        rows.visit_runs(|run| {
-            gap = gap.max(run.start.saturating_sub(end));
-            end = run.end;
-        });
-        gap = gap.max((base + stream.rows()).saturating_sub(end));
-        gap * stride as u64 <= self.pull_gap()
+    pub(crate) fn outstanding(&self) -> u64 {
+        self.bytes.load(Relaxed) + self.traffic.flying.load(Relaxed) as u64
     }
 
     /// This pull shares a trip with the reads already under way. A host
@@ -349,6 +324,9 @@ pub(crate) trait Driver: Sized {
     fn gap_limit(&self) -> impl Fn(&Address) -> u64;
     fn priority(&self) -> impl Fn(&Self::User) -> bool;
     fn scattered(&self) -> bool;
+    fn transfer_limit(&self) -> u64 {
+        u64::MAX
+    }
     fn pack_ranges(&self) -> bool {
         false
     }
@@ -453,7 +431,8 @@ pub(crate) trait Driver: Sized {
         let gap = self.gap_limit();
         let mut queue = self.reads().queue.lock();
         // Others may have taken what was left, or the last flight.
-        if self.more() == 0 {
+        let pulls = self.more();
+        if pulls == 0 {
             return None;
         }
         // With room for the queue, preserve physical order. Under
@@ -522,6 +501,12 @@ pub(crate) trait Driver: Sized {
         // Reserve the observed working set before bridging gaps.
         // A declared input stays indivisible at the head.
         let mut cap = u32::MAX as u64;
+        // Split only to feed idle workers. Each additional request pays
+        // its own latency, even when several requests can overlap.
+        let io = self.reads();
+        if pulls.saturating_add(io.link.flying()) > 1 {
+            cap = cap.min(self.transfer_limit().max(size as u64));
+        }
         if self.scattered() {
             let spare = room.saturating_sub(self.decode_room());
             cap = cap.min(spare.max(size) as u64);
