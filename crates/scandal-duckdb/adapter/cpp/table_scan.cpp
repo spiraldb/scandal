@@ -723,8 +723,6 @@ unique_ptr<BaseStatistics> TableScanStatistics(ClientContext &, const FunctionDa
         }
     }
 
-    // Join estimation needs the input domain even when this scan
-    // already reports the output population of an absorbed filter.
     if (facts.distinct) {
         stats.SetDistinctCount(facts.distinct);
     }
