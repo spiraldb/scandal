@@ -1316,3 +1316,37 @@ fn address_prunes_before_manifest_reads() -> VortexResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn bucket_rejects_before_footers() -> VortexResult<()> {
+    let mut table = Table {
+        bucket: true,
+        ..Default::default()
+    };
+    let bucket = |x: i64| {
+        let h = murmur3::murmur3_32(&mut &x.to_le_bytes()[..], 0).unwrap();
+        ((h & 0x7fff_ffff) % 37) as i32
+    };
+    for x in 0..10 {
+        table.data(&[(x, None, 13, bucket(x))], 1, false, false, false);
+        table.data[x as usize]["data_file"]["lower_bounds"] = json!([]);
+    }
+    let keys = Scalar::list(
+        Scalar::from(6_i64).dtype().clone(),
+        vec![6_i64.into(), 8_i64.into()],
+        Nullability::NonNullable,
+    );
+    let filter = vortex_functions::expr::in_list(col("x"), lit(keys));
+    let matches = scan(&table, Some(filter), true)?;
+    assert_eq!(matches.count, 2);
+    for x in 0..10 {
+        let expected = [bucket(6), bucket(8)].contains(&bucket(x));
+        assert_eq!(!matches.reads[x as usize].is_empty(), expected);
+    }
+    let out = scan(&table, Some(eq(col("x"), lit(6_i64))), true)?;
+    assert_eq!(out.count, 1);
+    for x in 0..10 {
+        assert_eq!(out.reads[x as usize].is_empty(), bucket(x) != bucket(6));
+    }
+    Ok(())
+}

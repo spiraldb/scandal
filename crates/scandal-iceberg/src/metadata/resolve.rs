@@ -29,6 +29,8 @@ pub struct DataFile {
     pub snapshot_id: i64,
     pub partition_spec_id: i32,
     pub partition: BTreeMap<String, Value>,
+    /// Source id, transform and physical partition name, shared by a manifest.
+    pub transforms: std::sync::Arc<[(i32, String, String)]>,
     /// Identity partition values keyed by the original table field ID.
     pub identity_partitions: BTreeMap<i32, Value>,
     pub lower_bounds: BTreeMap<i32, Vec<u8>>,
@@ -225,6 +227,9 @@ impl ResolvedSnapshot {
                 })?;
             let identities =
                 snapshot.identity_fields(descriptor.partition_spec_id, &manifest.partition_ids)?;
+            let transforms = std::sync::Arc::from(
+                snapshot.transforms(descriptor.partition_spec_id, &manifest.partition_ids),
+            );
             let mut next = descriptor.first_row_id;
             for entry in std::mem::take(&mut manifest.entries) {
                 let added = match entry.status {
@@ -279,7 +284,9 @@ impl ResolvedSnapshot {
                     continue;
                 }
                 if f.content == 1 {
-                    if snapshot.next_row_id.is_none() { vortex_bail!("Iceberg v2 requires Parquet position deletes") }
+                    if snapshot.next_row_id.is_none() {
+                        vortex_bail!("Iceberg v2 requires Parquet position deletes")
+                    }
                     let (target, dv) =
                         f.deletion_vector(sequence_number, descriptor.partition_spec_id)?;
                     if deletes
@@ -320,6 +327,7 @@ impl ResolvedSnapshot {
                     file_sequence_number,
                     snapshot_id,
                     partition_spec_id: descriptor.partition_spec_id,
+                    transforms: std::sync::Arc::clone(&transforms),
                     identity_partitions: identities
                         .iter()
                         .map(|(source, name)| {

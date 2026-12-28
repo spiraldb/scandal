@@ -3,8 +3,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use scandal_iceberg::{IcebergLocations, decode_bound};
-use scandal_next::condition::{Conditions, InclusiveUpper, Zone, ZoneTable};
+use scandal_iceberg::IcebergLocations;
+use scandal_next::condition::{Conditions, Zone};
 use scandal_next::plan::{Cell, Plan, Span, Step};
 use vortex_array::ExecutionCtx;
 use vortex_array::dtype::DType;
@@ -234,7 +234,7 @@ fn excluded(
     let Some(summaries) = &manifest.partitions else {
         return Ok(false);
     };
-    let Some(ids) = snapshot.identity_sources(manifest.partition_spec_id) else {
+    let Some(ids) = snapshot.sources(manifest.partition_spec_id) else {
         return Ok(false);
     };
     if ids.len() != summaries.len() || conditions.is_empty() {
@@ -248,27 +248,31 @@ fn excluded(
         for path in c.fields() {
             let [field] = &path[..] else { continue };
             let id = snapshot.schema.fields[field.0].id;
-            let Some(i) = ids.iter().position(|source| *source == Some(id)) else {
+            let Some(kind) = snapshot.schema.fields[field.0].field_type.as_str() else {
                 continue;
             };
-            let summary = &summaries[i];
-            let dtype = &fields[field.0];
-            let decode = |bytes: &[u8]| decode_bound(dtype, bytes, true);
-            let zone = Zone {
-                min: summary.lower_bound.as_ref().and_then(|b| decode(b)),
-                upper: summary
-                    .upper_bound
-                    .as_ref()
-                    .and_then(|b| decode(b))
-                    .map(InclusiveUpper),
-                null_count: (!summary.contains_null).then_some(0),
-                nan_count: (summary.contains_nan == Some(false)).then_some(0),
-                ..Zone::default()
-            };
-            zones.push((
-                path,
-                ZoneTable::from_zones(dtype.clone(), Arc::from([1]), &[zone], ctx)?,
-            ));
+            for ((source, transform), summary) in ids.iter().zip(summaries) {
+                if *source != Some(id) || *transform == "void" {
+                    continue;
+                }
+                let zone = Zone {
+                    null_count: (!summary.contains_null).then_some(0),
+                    nan_count: (summary.contains_nan == Some(false)).then_some(0),
+                    ..Zone::default()
+                };
+                zones.push((
+                    path,
+                    crate::transforms::summary(
+                        kind,
+                        &fields[field.0],
+                        transform,
+                        summary.lower_bound.as_ref().map(|v| v.as_slice()),
+                        summary.upper_bound.as_ref().map(|v| v.as_slice()),
+                        zone,
+                        ctx,
+                    )?,
+                ));
+            }
         }
         let refs = zones.iter().map(|(path, z)| (*path, z)).collect::<Vec<_>>();
         if !c.prove(0..1, &refs, ctx)?.permits(0, true) {

@@ -122,7 +122,11 @@ pub struct SelectedSnapshot {
 impl TableMetadata {
     /// Use the log of the main branch, excluding staged and rolled-back commits.
     pub fn as_of(&self, millis: i64) -> VortexResult<SelectedSnapshot> {
-        let entry = self.snapshot_log.iter().rev().find(|e| e.timestamp_ms <= millis)
+        let entry = self
+            .snapshot_log
+            .iter()
+            .rev()
+            .find(|e| e.timestamp_ms <= millis)
             .ok_or_else(|| vortex_err!("no Iceberg snapshot at {millis}"))?;
         self.select(SnapshotSelector::Id(entry.snapshot_id))
     }
@@ -149,10 +153,15 @@ impl TableMetadata {
         let table: Self = serde_json::from_slice(bytes)
             .map_err(|e| vortex_err!("invalid Iceberg table metadata: {e}"))?;
         if !matches!(table.format_version, 2 | 3) {
-            vortex_bail!("expected Iceberg format v2 or v3, got {}", table.format_version);
+            vortex_bail!(
+                "expected Iceberg format v2 or v3, got {}",
+                table.format_version
+            );
         }
-        if table.table_uuid.is_empty() || table.next_row_id.is_some_and(|n| n < 0)
-            || (table.format_version == 3) != table.next_row_id.is_some() {
+        if table.table_uuid.is_empty()
+            || table.next_row_id.is_some_and(|n| n < 0)
+            || (table.format_version == 3) != table.next_row_id.is_some()
+        {
             vortex_bail!("invalid Iceberg table UUID or next-row-id");
         }
         let mut spec_ids = BTreeSet::new();

@@ -416,9 +416,10 @@ impl Condition {
             return Ok(Conclusion::default());
         }
         if let [field] = &self.fields[..]
-            && facts
-                .indexes(&field.path, &rows)
-                .any(|index| self.membership().is_some_and(|c| index.excludes(c)))
+            && facts.indexes(&field.path, &rows).any(|(index, relative)| {
+                self.membership()
+                    .is_some_and(|c| index.excludes_range(c, relative))
+            })
         {
             return Ok(Conclusion {
                 reject: RowSet::from_range(rows),

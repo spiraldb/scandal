@@ -90,6 +90,7 @@ pub type Row = (i64, Option<i32>, i32, i32);
 
 #[derive(Default)]
 pub struct Table {
+    pub bucket: bool,
     pub delta: bool,
     pub objects: Vec<Vec<u8>>,
     pub data: Vec<Value>,
@@ -186,6 +187,11 @@ impl Table {
 
     pub fn snapshot(&self, session: &VortexSession, id: u64) -> VortexResult<Arc<Plan>> {
         let mut metadata: Value = serde_json::from_slice(TABLE).unwrap();
+        if self.bucket {
+            metadata["partition-specs"][0]["fields"][0]["source-id"] = json!(1);
+            metadata["partition-specs"][0]["fields"][0]["transform"] = json!("bucket[37]");
+            metadata["schemas"][0]["fields"][3]["initial-default"] = json!(1);
+        }
         metadata["current-snapshot-id"] = json!(id);
         metadata["snapshots"][0]["snapshot-id"] = json!(id);
         let mut selected = TableMetadata::parse(&serde_json::to_vec(&metadata).unwrap())?

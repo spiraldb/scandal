@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+apache-avro = "0.22"
+chrono = { version = "0.4", default-features = false }
+murmur3 = "0.5"
 roaring.workspace = true
 scandal.workspace = true
 scandal-iceberg = { workspace = true, features = ["lowering"] }
@@ -20,12 +23,12 @@ vortex-session.workspace = true
 arrow-array.workspace = true
 parquet.workspace = true
 scandal-next = { path = "../scandal-next", features = ["gather"] }
-apache-avro = "0.22"
 arrow-schema.workspace = true
 serde_json = "1"
 vortex-arrow.workspace = true
 vortex-buffer.workspace = true
 vortex-expr.workspace = true
+vortex-functions.workspace = true
 
 [lints]
 workspace = true

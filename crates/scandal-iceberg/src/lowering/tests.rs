@@ -138,6 +138,7 @@ fn column_bounds_decode_all_iceberg_appendix_d_types_and_validate_counts()
         snapshot_id: 1,
         partition_spec_id: 0,
         partition: BTreeMap::new(),
+        transforms: Default::default(),
         identity_partitions: BTreeMap::new(),
         lower_bounds: lower,
         upper_bounds: upper,

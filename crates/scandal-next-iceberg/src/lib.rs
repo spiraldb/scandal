@@ -1,7 +1,8 @@
 //! A pinned Iceberg snapshot as a directory of unopened Parquet files.
-pub mod open;
 mod deletes;
 mod file;
+pub mod open;
+mod transforms;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -108,6 +109,12 @@ fn plan_at(
     // Each footer must agree with its manifest before it can supply rows.
     let rows = snapshot.files.iter().map(|file| file.row_count).sum();
     let files = Arc::new(files);
+    let mut transformed = std::collections::BTreeSet::new();
+    for data in &snapshot.files {
+        for (id, t, _) in data.transforms.iter() {
+            transformed.insert((*id, t.clone()));
+        }
+    }
     let metrics = Cell::ready((
         snapshot.files,
         snapshot.snapshot.schema,
@@ -141,6 +148,32 @@ fn plan_at(
         directory = directory.holding(&cell);
     }
     let mut directory = directory.with_objects(listed.into_inner())?;
+    for (id, transform) in transformed {
+        let Some(i) = table.fields().iter().position(|f| f.field_id == Some(id)) else {
+            continue;
+        };
+        let session = session.clone();
+        let zones = Cell::zones(metrics.clone(), move |(data, schema, table, _)| {
+            let kind = schema.fields[i].field_type.as_str().unwrap_or_default();
+            let values = data.iter().map(|d| {
+                let (_, t, name) = d
+                    .transforms
+                    .iter()
+                    .find(|(source, t, _)| *source == id && *t == transform)?;
+                Some((t.as_str(), d.partition.get(name)?))
+            });
+            transforms::files(
+                kind,
+                &table.fields()[i].dtype,
+                Directory::row_ends(count),
+                values,
+                &mut ExecutionCtx::new(session.clone()),
+            )
+        });
+        directory = directory.with_evidence(Evidence::Zones(Arc::new(move |path| {
+            (path == [FieldOrdinal(i)]).then(|| zones.clone())
+        })));
+    }
     if available.contains(&true) {
         let ends = Directory::row_ends(count);
         let zones = available
