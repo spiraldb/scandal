@@ -9,6 +9,7 @@ use vortex_array::ExecutionCtx;
 use vortex_array::scalar::Scalar;
 use datafusion::common::{ScalarValue, plan_datafusion_err};
 use async_trait::async_trait;
+use futures::{TryStreamExt, StreamExt, stream};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::common::{ColumnStatistics, Result};
 use datafusion::logical_expr::expr_rewriter::unnormalize_col;
@@ -48,7 +49,8 @@ impl fmt::Debug for NextTable {
 }
 
 impl NextTable {
-    /// A table over local files. Reads the first footer for the schema. Other files are checked when scanned.
+    /// A listing takes the union of file schemas. Explicit file lists keep
+    /// the first schema and check subsequent files when scanned.
     pub async fn open(paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Result<Self> {
         // The runtime already knows its width. Rediscovering the machine
         // on each bind walks the cgroup hierarchy on Linux.
@@ -73,7 +75,7 @@ impl NextTable {
                 inputs.push((Location::Path(path), None));
             }
         }
-        Self::open_all(inputs, Memory::new(usize::MAX), store, None, vec![]).await
+        Self::open_all(inputs, Memory::new(usize::MAX), store, None, vec![], 1).await
     }
 
     /// The same for anything that the session has an object store for.
@@ -103,7 +105,7 @@ impl NextTable {
         let pool = &state.runtime_env().memory_pool;
         let limit = crate::host::memory_limit(pool.memory_limit());
         let store = store.unwrap_or_else(|| Store::with_workers(limit, state.config().target_partitions()));
-        Self::open_all(inputs, Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit), store, table, vec![]).await
+        Self::open_all(inputs, Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit), store, table, vec![], state.config().target_partitions()).await
     }
 
     /// As for a DataFusion listing, partition names and Arrow types come from the caller.
@@ -143,12 +145,13 @@ impl NextTable {
         let pool = &state.runtime_env().memory_pool;
         let limit = crate::host::memory_limit(pool.memory_limit());
         let store = Store::with_workers(limit, state.config().target_partitions());
-        Self::open_all(inputs, Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit), store, None, columns).await
+        Self::open_all(inputs, Memory::shared(Arc::as_ptr(pool).cast::<()>() as usize, limit), store, None, columns, 1).await
     }
 
     async fn open_all(inputs: Vec<Input>, bank: Arc<Memory>, store: Arc<Store>, table: Option<String>,
-        columns: Vec<(String, Vec<Scalar>)>) -> Result<Self> {
+        columns: Vec<(String, Vec<Scalar>)>, concurrency: usize) -> Result<Self> {
         let session = default_scandal_session();
+        let union = columns.is_empty() && inputs.len() > 1 && inputs.iter().any(|(_, meta)| meta.is_some());
         let (places, metadata): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
         if table.is_none() && places.iter().any(|p| matches!(p.format(), Ok(crate::Format::DuckDb))) {
             return datafusion::common::plan_err!("use next_duckdb(path, table)");
@@ -159,11 +162,19 @@ impl NextTable {
                 files.0.pin(i, Version::Store(meta)).map_err(to_df)?;
             }
         }
-        let first = files.first(&session, bank).await.map_err(to_df)?;
-        let directory = Arc::clone(&files);
-        let recipes = session.clone();
-        let plan = Directory::with_columns(first, files.len(), move |i| directory.footer(i, &recipes), columns, &mut ExecutionCtx::new(session.clone()))
-            .map_err(to_df)?;
+        let mut ctx = ExecutionCtx::new(session.clone());
+        let plan = if union {
+            let plans = stream::iter(0..files.len())
+                .map(|i| files.load(i, &session, Arc::clone(&bank)))
+                .buffered(concurrency.max(1))
+                .try_collect().await.map_err(to_df)?;
+            Directory::union(plans, columns, &mut ctx)
+        } else {
+            let first = files.load(0, &session, bank).await.map_err(to_df)?;
+            let directory = Arc::clone(&files);
+            let recipes = session.clone();
+            Directory::with_columns(first, files.len(), move |i| directory.footer(i, &recipes), columns, &mut ctx)
+        }.map_err(to_df)?;
         let schema = Arc::new(
             session
                 .arrow()

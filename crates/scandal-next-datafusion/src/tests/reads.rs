@@ -438,13 +438,17 @@ async fn sources_prefix_uses_one_listing_and_one_footer() {
     }
     let counts = || (gate.lists.swap(0, SeqCst), gate.heads.swap(0, SeqCst), gate.asked.swap(0, SeqCst));
     counts();
-    let table = NextTable::open_in(&ctx.state(), ["gate://disk/many/"]).await.unwrap();
+    let table = NextTable::open_partitioned(&ctx.state(), ["gate://disk/many/"], &[], Some("filename")).await.unwrap();
     assert_eq!(table.files().len(), 10_000);
     assert_eq!(counts(), (1,0,1));
     ctx.register_parquet("native", "gate://disk/many/", Default::default()).await.unwrap();
     let native = counts();
     eprintln!("10k native LIST HEAD GET {native:?}");
-    assert!(native.0 + native.1 + native.2 >= 2);
+    let union = NextTable::open_in(&ctx.state(), ["gate://disk/many/"]).await.unwrap();
+    let requests = counts();
+    eprintln!("10k union LIST HEAD GET {requests:?}");
+    assert!(native.0 + native.1 + native.2 >= requests.0 + requests.1 + requests.2);
+    assert_eq!(union.files().len(), 10_000);
     let subset = NextTable::open_in(&ctx.state(), ["gate://disk/many/000?.parquet"]).await.unwrap();
     assert_eq!(subset.files().len(), 10);
 }

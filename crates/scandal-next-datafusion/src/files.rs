@@ -413,14 +413,16 @@ impl Files {
     /// Both formats start with the same suffix. Its response pins the
     /// revision just like HEAD. When the parsed footer might already be
     /// shared, discover only the revision and let Load check for reuse.
-    pub(crate) async fn first(
+    pub(crate) async fn load(
         self: &Arc<Self>,
+        i: usize,
         session: &VortexSession,
         bank: Arc<Memory>,
     ) -> VortexResult<Arc<Plan>> {
-        let location = &self.0.locations[0];
+        let location = &self.0.locations[i];
+        let object = u32::try_from(i)?;
         let trailer = if let Location::Object(store, url) = location
-            && self.1.is_empty() && self.3.is_none() && self.0.version(0).is_none()
+            && self.1.is_empty() && self.3.is_none() && self.0.version(i).is_none()
         {
             let options = GetOptions {
                 range: Some(GetRange::Suffix(Span::TRAILER_BYTES)),
@@ -432,11 +434,11 @@ impl Files {
                 .await
                 .map_err(|e| vortex_err!("{url}: {e}"))?;
             let size = result.meta.size;
-            let span = Span::trailer(0, size);
+            let span = Span::trailer(object, size);
             if result.range != (span.offset..size) {
                 vortex_bail!("{url}: {:?} came for trailer {span:?}", result.range)
             }
-            self.0.pin(0, Version::Store(result.meta.clone()))?;
+            self.0.pin(i, Version::Store(result.meta.clone()))?;
             self.0.issue(span);
             let bytes = result
                 .bytes()
@@ -449,7 +451,7 @@ impl Files {
             ))
         } else {
             self.read(Span {
-                object: 0,
+                object,
                 offset: 0,
                 len: 0,
             })
@@ -457,11 +459,11 @@ impl Files {
             None
         };
         let root = self
-            .footer(0, session)
+            .footer(i, session)
             .ok_or_else(|| vortex_err!("missing schema footer"))?;
         let progress = Arc::new(Notify::new());
         let wake = Arc::clone(&progress);
-        let load = Load::with_bank(&root, session, &self.0.objects, bank, move || {
+        let load = Load::with_bank(&root, session, &[], bank, move || {
             wake.notify_one()
         });
         let mut load = load.with_link(

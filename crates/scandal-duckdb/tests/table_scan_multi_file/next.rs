@@ -499,6 +499,10 @@ fn bind_opens_only_the_schema_file() -> VortexResult<()> {
         std::fs::hard_link(dir.path().join("seed.parquet"), dir.path().join(format!("{i}.parquet")))?;
     }
     let sql = format!("EXPLAIN SELECT id FROM next_parquet('{base}/*.parquet')");
+    eprintln!("native bind begins");
+    conn.query(&sql.replace("next_parquet", "read_parquet"))?;
+    eprintln!("next bind begins");
+    let reads = IO.file_reads.load(Ordering::Relaxed);
     let before = IO.open_files.load(Ordering::Relaxed);
     IO.peak_open_files.store(before, Ordering::Relaxed);
     let start = std::time::Instant::now();
@@ -507,6 +511,7 @@ fn bind_opens_only_the_schema_file() -> VortexResult<()> {
     eprintln!("10,000 paths, EXPLAIN {} ms, peak {peak} handles", start.elapsed().as_millis());
     result?;
     assert_eq!(peak, 1);
+    assert_eq!(IO.file_reads.load(Ordering::Relaxed) - reads, 1);
     Ok(())
 }
 
