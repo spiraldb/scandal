@@ -411,7 +411,7 @@ impl Files {
         for i in 0..self.len() {
             if self.0.version(i).is_none() {
                 self.read(Span {
-                    object: i as u32,
+                    object: u32::try_from(i)?,
                     offset: 0,
                     len: 0,
                 })
