@@ -581,7 +581,7 @@ impl<'a, W> Arrived<'a, W> {
                 );
                 Some(
                     if anywhere
-                        || wanted.decode.byte_kernel
+                        || matches!(wanted.decode, plan::Decode::Bytes)
                         || wanted.validity_only
                         || array.is::<crate::destination::Packed>()
                     {

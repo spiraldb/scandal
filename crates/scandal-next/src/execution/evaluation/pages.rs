@@ -3,23 +3,18 @@
 use super::*;
 use crate::decode::needs;
 use crate::ledger::Kind;
-use crate::plan::{AggRequest, BoundFieldExt, Reduction, SumKind};
+use crate::plan::AggRequest;
 use crate::plan::{AnyCell, Cuts, Evidence, Need, Plan, SortKey};
+use crate::query::integer_storage;
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_count::NullCount};
-use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
 use vortex_array::arrays::{ConstantArray, Dict, MaskedArray, dict::DictArraySlotsExt};
 use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
-use vortex_array::scalar_fn::builtin::compare::Compare;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
-use vortex_array::scalar_fn::builtin::literal::Literal;
-use vortex_array::scalar_fn::builtin::pack::Pack;
-use vortex_array::vtable::ArrayVTable;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::vortex_ensure;
 use vortex_functions::is_null::IsNull;
-use vortex_functions::like::Like;
 
 /// Tables on the rows they describe, by column.
 pub(super) type Found = Vec<(Range<u64>, Vec<(usize, Kind, Arc<dyn AnyCell>)>)>;
@@ -72,15 +67,6 @@ fn ends(plan: &ColumnPlan, grid: &[Range<u64>]) -> VortexResult<Vec<u64>> {
     })
 }
 
-// Integer storage, including dates and timestamps. The encoding is
-// injective here. A scheduling prefix is not enough to prove a tie.
-fn exact_rank(dtype: &DType) -> bool {
-    dtype.is_int()
-        || dtype
-            .as_extension_opt()
-            .is_some_and(|ext| ext.storage_dtype().is_int())
-}
-
 pub(in crate::execution) fn extrema(
     query: &crate::query::BoundQuery,
     limit: u64,
@@ -94,7 +80,7 @@ pub(in crate::execution) fn extrema(
         || limit != u64::MAX
         || !requests.iter().any(|r| {
             r.top_field_ordinal().is_some()
-                && exact_rank(&r.input_dtype())
+                && integer_storage(&r.input_dtype())
                 && (r.func().is::<Max>() || r.func().is::<Min>())
         })
     {
@@ -151,7 +137,7 @@ impl Program {
             return;
         };
         for ((slot, req), partial) in self.extrema.iter().zip(requests).zip(partials) {
-            if !exact_rank(partial.dtype()) || partial.is_null() {
+            if !integer_storage(partial.dtype()) || partial.is_null() {
                 continue;
             };
             let max = req.func().is::<Max>();
@@ -222,7 +208,7 @@ impl Program {
     ) -> Option<Scalar> {
         let slot = self.extrema.get(index)?;
         let max = req.func().is::<Max>();
-        if !(max || req.func().is::<Min>()) || !exact_rank(table.dtype()) {
+        if !(max || req.func().is::<Min>()) || !integer_storage(table.dtype()) {
             return None;
         }
         let rank = |value: &Scalar| {
@@ -750,89 +736,7 @@ impl Program {
                 DType::Utf8(_) | DType::Binary(_) | DType::Primitive(..) | DType::Bool(_)
             )
             && self.only_validity(index, false);
-        // A comparison across two columns consumes values, unlike a
-        // predicate that can be evaluated on the dictionary alone.
-        let column = &self.query.columns[index];
-        let mut materialize = false;
-        let mut needs_codes = false;
-        for test in self
-            .query
-            .conditions
-            .iter()
-            .filter(|t| t.input.columns.contains(&index))
-        {
-            let expr = test.expr();
-            if expr.is::<Compare>()
-                && test.input.columns.len() == 2
-                && expr
-                    .children()
-                    .iter()
-                    .all(|e| e.pure_field_path().is_some())
-                && exact_rank(&column.dtype)
-            {
-                materialize = true;
-            } else {
-                needs_codes = true;
-            }
-        }
-        let projected = match &self.query.projection {
-            Some((_, Output::Project(expr))) => {
-                let fields = expr.children();
-                expr.is_root()
-                    || (expr.is::<Pack>()
-                        && fields.iter().all(|e| e.pure_field_path().is_some())
-                        && fields.iter().filter(|e| column.matches(e)).count() == 1)
-            }
-            // Sums without a dictionary kernel consume values. Decode once
-            // before sharing the page among partial reductions. Other
-            // aggregates can use just validity or delegate to a code kernel.
-            Some((_, Output::Aggregate { keys, requests })) if keys.is_empty() => {
-                let mut uses = requests
-                    .iter()
-                    .filter(|req| req.input().is_some_and(|e| column.matches(e)));
-                let sum = requests
-                    .iter()
-                    .all(|r| r.is_row_count() || r.pure_field_path().is_some())
-                    && uses.next().is_some_and(|req| {
-                        matches!(
-                            req.reduction(),
-                            Reduction::Sum(
-                                SumKind::Legacy | SumKind::SumV2 { .. } | SumKind::Nullable { .. }
-                            )
-                        ) && uses.next().is_none()
-                            && ctx
-                                .session()
-                                .aggregate_fns()
-                                .find_aggregate_kernel(Dict.id(), req.func().id())
-                                .is_none()
-                    });
-                materialize |= sum;
-                sum
-            }
-            _ => false,
-        };
-        wanted.decode.projected = index < self.query.projected
-            && projected
-            && !needs_codes
-            && self.query.top.is_none()
-            && self.query.unnest.is_none();
-        wanted.decode.byte_kernel = matches!(
-            self.query.columns[index].dtype,
-            DType::Utf8(_) | DType::Binary(_)
-        ) && (matches!(&self.query.projection, Some((_, Output::Project(expr)))
-                if self.query.columns[index].reads_byte_length(expr))
-            || self.query.conditions.iter().any(|test| {
-                let expr = test.expr();
-                if let Some(options) = expr.as_opt::<Like>()
-                    && self.query.columns[index].matches(expr.child(0))
-                    && let Some(literal) = expr.child(1).as_opt::<Literal>()
-                    && let Some(pattern) = literal.as_utf8().value()
-                {
-                    crate::expr::like_substring(*options, pattern.as_str()).is_some()
-                } else {
-                    false
-                }
-            }));
+        wanted.decode = self.decode.get(index).copied().unwrap_or_default();
         let membership = self.membership.as_ref().filter(|_| index == 0);
         wanted.membership = membership.filter(|_| matches!(plan.shape(), Shape::List { .. }));
         // Select after the other tests have narrowed the page. The recipe
@@ -849,7 +753,9 @@ impl Program {
             .map(Arc::new);
         let plan = flags.as_ref().unwrap_or(plan);
         let mut array = at.chunk(plan, base, &selected, &wanted, &mut ctx)?;
-        if materialize && let Some(a) = &mut array {
+        if matches!(wanted.decode, crate::plan::Decode::Values)
+            && let Some(a) = &mut array
+        {
             crate::decode::prepare::prepare_packed(a, &mut ctx)?;
         }
         // Extract the mask before a slice or ancestor mask expands an

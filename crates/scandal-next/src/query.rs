@@ -5,7 +5,13 @@ use std::sync::Arc;
 use crate::fields::ScanMasks;
 use crate::kernel::unnest::Expansion;
 use crate::kernel::{AccumulatorSet, RowSet};
-use crate::plan::{AggRequest, Emit, UnnestSpec};
+use crate::plan::{AggRequest, BoundFieldExt, Decode, Emit, UnnestSpec};
+use vortex_array::scalar_fn::builtin::compare::Compare;
+use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::pack::Pack;
+use vortex_functions::like::Like;
+use vortex_session::VortexSession;
+
 use vortex_array::aggregate_fn::fns::count::Count;
 use vortex_array::dtype::{DType, FieldMask, Nullability, StructFields};
 use vortex_array::expr::BoundExpression;
@@ -200,5 +206,88 @@ impl BoundQuery {
             },
             limit,
         ))
+    }
+}
+
+// Integer storage, including dates and timestamps. The encoding is
+// injective here. A scheduling prefix is not enough to prove a tie.
+pub(crate) fn integer_storage(dtype: &DType) -> bool {
+    dtype.is_int()
+        || dtype
+            .as_extension_opt()
+            .is_some_and(|ext| ext.storage_dtype().is_int())
+}
+
+impl BoundQuery {
+    /// Bind once per column. A domain predicate needs codes, a row comparison
+    /// shares values across lanes, and a projection can wait for export.
+    pub(crate) fn decode(&self, i: usize, session: &VortexSession) -> Decode {
+        let column = &self.columns[i];
+        let tests = self
+            .conditions
+            .iter()
+            .filter(|t| t.input.columns.contains(&i));
+        let output = self.projection.as_ref().map(|(_, out)| out);
+        if matches!(column.dtype, DType::Utf8(_) | DType::Binary(_))
+            && (matches!(output, Some(Output::Project(e)) if column.reads_byte_length(e))
+                || tests.clone().any(|test| {
+                    let expr = test.expr();
+                    expr.as_opt::<Like>().is_some_and(|options| {
+                        column.matches(expr.child(0))
+                            && expr
+                                .child(1)
+                                .as_opt::<Literal>()
+                                .and_then(|lit| lit.as_utf8().value())
+                                .is_some_and(|text| {
+                                    crate::expr::like_substring(*options, text.as_str()).is_some()
+                                })
+                    })
+                }))
+        {
+            return Decode::Bytes;
+        }
+        if i >= self.projected || self.top.is_some() {
+            return Decode::Default;
+        }
+        let mut direct = Decode::Projected;
+        for t in tests {
+            let expr = t.expr();
+            if !expr.is::<Compare>()
+                || t.input.columns.len() != 2
+                || !expr
+                    .children()
+                    .iter()
+                    .all(|e| e.pure_field_path().is_some())
+                || !integer_storage(&column.dtype)
+            {
+                return Decode::Default;
+            }
+            direct = Decode::Values;
+        }
+        match output {
+            Some(Output::Project(e)) if e.is_root() => direct,
+            Some(Output::Project(e))
+                if e.is::<Pack>()
+                    && e.children().iter().all(|f| f.pure_field_path().is_some())
+                    && e.children().iter().filter(|f| column.matches(f)).count() == 1 =>
+            {
+                direct
+            }
+            Some(Output::Aggregate { keys, requests })
+                if keys.is_empty()
+                    && requests
+                        .iter()
+                        .all(|r| r.is_row_count() || r.pure_field_path().is_some()) =>
+            {
+                let mut uses = requests
+                    .iter()
+                    .filter(|r| r.input().is_some_and(|e| column.matches(e)));
+                match (uses.next(), uses.next()) {
+                    (Some(r), None) if r.consumes_values(session) => Decode::Values,
+                    _ => Decode::Default,
+                }
+            }
+            _ => Decode::Default,
+        }
     }
 }

@@ -589,9 +589,12 @@ pub type Opening<C> = Step<<C as Codec>::Opened, <<C as Codec>::Inputs as Reques
 
 /// Work the consumer can perform directly on the page.
 #[derive(Clone, Copy, Default)]
-pub struct Decode {
-    pub(crate) byte_kernel: bool,
-    pub(crate) projected: bool,
+pub enum Decode {
+    #[default]
+    Default,
+    Bytes,
+    Projected,
+    Values,
 }
 pub struct Run<'a, T>(&'a [Piece], PhantomData<T>, Decode);
 
@@ -599,12 +602,12 @@ impl<'a, T: 'static> Run<'a, T> {
     /// A byte length or pattern test can use page bytes. A codec may retain its
     /// original bytes to answer that expression, but must still support all reads.
     pub fn reads_page_bytes(&self) -> bool {
-        self.2.byte_kernel
+        matches!(self.2, Decode::Bytes)
     }
 
     /// The consumer accepts deferred output until it supplies a destination.
     pub fn projected(&self) -> bool {
-        self.2.projected
+        matches!(self.2, Decode::Projected | Decode::Values)
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Piece<&'a T>> {

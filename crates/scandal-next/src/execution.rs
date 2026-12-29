@@ -56,6 +56,7 @@ struct VisitKey {
 pub struct Program {
     plan: Arc<Plan>,
     query: BoundQuery,
+    decode: Vec<crate::plan::Decode>,
     membership: Option<evaluation::Membership>,
     // An attained integer bound from a seat, in scalar request order.
     extrema: Vec<arc_swap::ArcSwapOption<vortex_array::scalar::Scalar>>,
@@ -76,6 +77,9 @@ impl Program {
         Ok(Self {
             rates: Book::default(),
             plan,
+            decode: (0..query.columns.len())
+                .map(|i| query.decode(i, &session))
+                .collect(),
             query,
             membership,
             extrema,

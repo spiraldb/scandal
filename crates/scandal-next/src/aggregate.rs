@@ -3,8 +3,26 @@ use crate::kernel::group_by::group_by_field_names;
 use crate::plan::{AggRequest, Plan, Reduction, SumKind};
 use crate::query::{BoundQuery, Output};
 use crate::scan::{Query, Wanted};
+use vortex_array::aggregate_fn::session::AggregateFnSessionExt;
+use vortex_array::arrays::Dict;
+use vortex_array::vtable::ArrayVTable;
 use vortex_array::{ArrayRef, ExecutionCtx};
 use vortex_error::VortexResult;
+use vortex_session::VortexSession;
+
+impl AggRequest {
+    /// Direct sums take values unless the session can reduce the dictionary.
+    /// Other reductions may delegate to a code kernel or need only validity.
+    pub(crate) fn consumes_values(&self, session: &VortexSession) -> bool {
+        matches!(
+            self.reduction(),
+            Reduction::Sum(SumKind::Legacy | SumKind::SumV2 { .. } | SumKind::Nullable { .. })
+        ) && session
+            .aggregate_fns()
+            .find_aggregate_kernel(Dict.id(), self.func().id())
+            .is_none()
+    }
+}
 
 fn count_or_extremum(req: &AggRequest) -> bool {
     matches!(
