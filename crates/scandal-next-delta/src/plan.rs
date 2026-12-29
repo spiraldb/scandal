@@ -20,8 +20,8 @@ fn authority(path: &str) -> Option<(&str, &str)> {
     Some((scheme, rest.split('/').next()?))
 }
 
-pub(crate) fn resolve(root: &str, path: &str) -> VortexResult<String> {
-    let path = percent_decode_str(path)
+pub(crate) fn resolve(root: &str, encoded: &str) -> VortexResult<String> {
+    let path = percent_decode_str(encoded)
         .decode_utf8()
         .map_err(|e| vortex_err!("invalid Delta path: {e}"))?;
     vortex_ensure!(
@@ -40,12 +40,19 @@ pub(crate) fn resolve(root: &str, path: &str) -> VortexResult<String> {
     }
     if let Some(location) = authority(&path) {
         vortex_ensure!(Some(location) == store, "Delta path outside table store");
-        return Ok(path.into_owned());
+        return Ok(encoded.to_owned());
     }
     if path.starts_with('/') {
         vortex_ensure!(store.is_none(), "absolute local path in remote Delta table");
         return Ok(path.into_owned());
     }
+    // URL parsers decode the path once. A native filesystem takes the
+    // literal name, which may itself contain escaped partition characters.
+    let path = if authority(root).is_some() {
+        encoded
+    } else {
+        &path
+    };
     Ok(format!("{}/{path}", root.trim_end_matches('/')))
 }
 
@@ -80,18 +87,11 @@ impl Snapshot {
         if n == 0 {
             return Ok(Arc::new(Plan::concat(schema.dtype.clone(), vec![])?));
         }
-        let mut objects = BTreeMap::new();
+        let mut numbers = BTreeMap::new();
         let mut object = |path: &str| {
             let name = resolve(root, path)?.into_bytes();
-            let id = u32::try_from(objects.len())?;
-            objects.insert(
-                id,
-                Object {
-                    name,
-                    revision: b"delta-immutable".to_vec(),
-                },
-            );
-            Ok(id)
+            let id = u32::try_from(numbers.len())?;
+            Ok(*numbers.entry(name).or_insert(id))
         };
         let mut files = Vec::with_capacity(n);
         let mut counts = Vec::with_capacity(n);
@@ -117,6 +117,19 @@ impl Snapshot {
                 vector,
             }));
         }
+        // Several vectors can share a single file and its version byte.
+        let objects = numbers
+            .into_iter()
+            .map(|(name, id)| {
+                (
+                    id,
+                    Object {
+                        name,
+                        revision: b"delta-immutable".to_vec(),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         let files = Arc::new(files);
         let data = Arc::clone(&files);
         let dtype = schema.dtype.clone();
@@ -189,5 +202,24 @@ impl Snapshot {
                 zones.get(field.0)?.clone()
             }),
         ))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escaped_partition_paths_retain_the_filename() -> VortexResult<()> {
+        let path = "p=d%2520e%252Ff/x.parquet";
+        assert_eq!(resolve("/table", path)?, "/table/p=d%20e%2Ff/x.parquet");
+        assert_eq!(
+            resolve("s3://bucket/table", path)?,
+            format!("s3://bucket/table/{path}")
+        );
+        for path in ["file:///other", "s3://elsewhere/key", "%2e%2e/key"] {
+            assert!(resolve("s3://bucket/table", path).is_err());
+        }
+        Ok(())
     }
 }
