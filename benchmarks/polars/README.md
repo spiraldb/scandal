@@ -13,3 +13,8 @@ taskset -c 0-7 python compare.py data --readers native,parquet --rounds 2
 Plain outputs match exactly in order. Query checks compare names, types
 and all rows including duplicates, ignoring order with absolute and
 relative float tolerances of 1e-9.
+
+The `native` arm uses Polars Parquet. The `parquet` arm uses
+`scandal.collect(lf, engine=engine)`, as do the Vortex and Lance arms.
+Include `plain` to measure the ScanDAL Parquet IO plugin with ordinary
+`lf.collect(engine=engine)` in the same process.

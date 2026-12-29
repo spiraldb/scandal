@@ -35,4 +35,42 @@ Each function returns a `pl.LazyFrame`. File scans accept a local path or a glob
 
 Set `POLARS_MAX_THREADS` before importing Polars. A shared scan pool follows the Polars pool size up to the available CPUs. Binding reads schema metadata. Collection reads data and transfers Arrow buffers to Polars using the PyCapsule interface. Output buffers come from Polars' own allocator, so dropping a frame returns memory the way Polars does. Both streaming and in-memory collection work through `register_io_source`.
 
-Polars passes column names, a filter, a source prefix and a batch size hint. ScanDAL filters supported terms of row-local conjunctions. Polars applies the residual expression. An unfiltered `select(pl.len())` projects no data columns. Aggregations, sorting and joins stay in Polars. See the [host guide](../../docs/HOSTS.md) for details.
+Polars passes column names, a filter, a source prefix and a batch size hint. ScanDAL filters supported terms of row-local conjunctions. Polars applies the residual expression. An unfiltered `select(pl.len())` projects no data columns. ScanDAL sets a sorted hint only when the bound input proves a compatible order.
+
+## Push operations into the scan
+
+Use `scandal.collect` for one query or select a ScanDAL engine for a scope.
+The package leaves Polars' default engine alone.
+
+```python
+top = orders.sort("o_totalprice", "o_orderkey", descending=[True, False]).head(100)
+result = scandal.collect(top, engine="streaming")
+
+with pl.Config(engine_affinity=scandal.StreamingEngine()):
+    result = top.collect()
+    counts = orders.group_by("o_orderstatus").agg(pl.len()).collect()
+```
+
+Both local engines use the optimized plan exposed by Polars 2.2. Streaming and
+`scandal.collect(lf)` recognize whole plans. Explicit `engine="in-memory"`
+or `lf.collect(engine=scandal.InMemoryEngine())` can also replace a subtree
+under other Polars operations. Each such replacement materializes a DataFrame.
+The engines support synchronous collection. Ordinary `lf.collect()` without
+an engine selection uses the IO plugin alone.
+
+* A sliced sort ranks candidates in ScanDAL. Polars applies the final sort and
+  slice, including stable ties when requested.
+* Scalar and unordered grouped reductions support `len`, `count`, integer
+  `sum`, `min` and `max` over supported expressions. Polars merges partials.
+  Floating and decimal sums and ordered grouping stay in Polars.
+* ScanDAL can emit row-local comparisons, null tests and same-type arithmetic
+  (`+`, `-`, `*`), stop after a filtered prefix and expand one list with
+  `explode`. Preserving empty lists alone stays in Polars.
+* Semi-joins with visible build keys can pass range hints to the probe scan.
+  Polars checks the matches. General joins stay in Polars.
+* `orders.gather([12, 3, 12])` can read those positions directly when physical
+  positions equal visible row numbers. Gaps, filters and invalid indices
+  require Polars' own indexing semantics.
+
+The optimizer uses a private versioned visitor. Unsupported plans and visitor
+versions fall back to Polars. See the [host guide](../../docs/HOSTS.md).

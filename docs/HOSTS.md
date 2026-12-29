@@ -195,9 +195,57 @@ private Null field occupies that position and is dropped from the public frame.
 This lets `select(pl.len())` request an empty physical projection. A request for
 the first data column still reads its values.
 
-Nonzero slice offsets, computed projections, aggregates, group-by, Top-N,
-unnesting and dynamic join filters have no callback argument. The source cannot
-supply cardinality or column statistics.
+#### Choosing a Polars hook
+
+| Hook | Availability and execution |
+| --- | --- |
+| `polars.io.plugins.register_io_source` | Public, unstable. Both local engines call the generator on ordinary collection. The wrapper exposes `io_source` to identify a binding. Its private constructor `LazyFrame._scan_python_function` provides no parent plan. |
+| `pl.scan_external_reader` | Public, with unstable file readers. Both engines pass a projection, optional row index and signed pre-slice, filters and pipeline count. The reader can provide a file row count. The Top-N filter serializes as a display expression with one column and a `dynamic_pred` ID. Python cannot read the bound or evaluate the marker. |
+| `LazyFrameResolver.lazy()` | Public, unstable. Both engines resolve a schema, projection, limit, filters, filter-only columns and version to another LazyFrame before execution. An empty projection requests height. No parent or runtime filters are exposed. |
+| `PythonDatasetProvider` | Internal Rust dataset expansion at planning time, shared by local plans. It takes schema, projection, limit, filter columns, PyArrow predicate and version. No public Python registration. |
+| `LazyFrame.set_sorted` | Public assertion on both engines. ScanDAL reports a compatible leading order declared for the whole input, with known null placement or proof of no nulls. The IO plugin has no cardinality, statistics or per-column order callback. |
+| `LazyFrame.collect(engine=...)` | Public engine selection, unstable engine API. A caller can also set `pl.Config(engine_affinity=...)`. The private `post_opt_callback` receives an optimized `NodeTraverser`. Its `set_udf` returns a DataFrame and uses the in-memory executor even when streaming is requested. |
+
+#### Synchronous collection
+
+`scandal.collect(lf, engine="streaming")` and `scandal.StreamingEngine()` inspect
+the optimized root through `PyLazyFrame.visit()`. A recognized plan becomes a
+bound scan and a Polars finish on the requested engine. Default
+`scandal.collect(lf)` uses the same root recognition. Explicit in-memory collection
+uses `scandal.InMemoryEngine()` and the callback to replace matching subtrees.
+No callback replaces an arbitrary branch in the streaming graph. That needs a
+Polars hook accepting a streaming source in place of a subtree.
+
+The rules check visitor version (16, 2), source identity, typed expressions
+and operator options. An unsupported expression, residual predicate or source
+prefix prevents the combined rewrite. Ordinary IO pushdowns still apply.
+The adapter has no cost model.
+
+* Sliced sorts pass every supported key to `Wanted::TopN`. Polars sorts the
+  candidates and applies the offset and length. NaNs compare equal above other
+  numbers and signed zeros tie. Each key carries its direction and null placement.
+  Stable sorts retain all boundary ties in input order.
+* `Emit::Aggregate` produces partial groups for Polars to merge. Counts exclude
+  nulls and include NaNs. Float extrema ignore NaNs while a non-null count
+  distinguishes all-NaN from all-null inputs. Integer sums wrap at the Polars
+  result width, promote 8- and 16-bit integers to Int64 and return zero for
+  empty groups. Floating reductions that depend on accumulation order, decimal
+  sums and `maintain_order` grouping stay in Polars. Ordered partial groups
+  would need the first visible ordinal for every key.
+* `Emit::Project` uses the predicate binder and the wrapping arithmetic kernel
+  shared with DataFusion. A filtered slice requests `Wanted::First` through
+  the slice end. Dense file slices use a physical row interval. Single-column
+  `explode` uses `Emit::Unnest` for dropping both null and empty lists,
+  keeping null lists, or keeping both.
+* For a semi-join on same-type integer, float or string columns, a materialized
+  frame or direct ScanDAL build supplies key bounds as `Wanted::Candidates`.
+  A scan build materializes its keys once. Polars rechecks tuple equality and
+  preserves requested left order. Inner joins omit `validate` from the visitor.
+  Pruning an unmatched duplicate could hide a uniqueness error. General join
+  filtering needs visible validation and a runtime build-key publication hook.
+* Literal gathers over unfiltered files use `Gather` within a proven dense
+  prefix of the same pinned plan. Negative indices require the exact length.
+  Late reads through joins need revision-bound physical ordinals from Polars.
 
 The [SF10 comparison](../benchmarks/polars/README.md) checks ScanDAL against
 native Parquet with both Polars engines.
