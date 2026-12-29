@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Scheduling I/O · The Scandal Explainer</title>
+<title>Scheduling I/O · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -16,73 +16,56 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-4">Part IV — Keeping the machine busy</a> · Chapter 14</p>
     <h1>Scheduling I/O</h1>
-    <p class="lede">Given 100,000 potential reads and 64 request slots, which 64 should we issue? Some reads supply data we already need. Others tell us which of the remaining requests are worth issuing at all.</p>
+    <p class="lede">Most scan engines build an outbox queue of formed I/O requests and hand them to a reader pool. ScanDAL flips that around: nothing is formed, coalesced or charged until the exact instant the host is ready to start a read and calls <code>next_read</code>.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="ready">I/O dependencies</h2>
-    <p>Of the 64 slots, 63 are occupied for at least another 30 ms. The next batch depends on a read of region A. Region B may contain additional matching rows. Each data read takes 15 ms, and the format offers a Bloom filter for B that takes 12 ms to fetch and probe.</p>
-    <p>For an ordered limit of one batch, A contains enough qualifying rows to finish the scan. If its address is available, issuing A immediately delivers the result at 15 ms. Probing B first delays delivery to 27 ms without avoiding any required read. The limit already makes B unnecessary.</p>
-    <p>For a scan of all matches we also have to account for B. If a metadata computation already running on the CPU needs another 12 ms to locate A, we can fit the probe into that wait. Reading B directly ties up the last slot for 15 ms, delaying A by 3 ms.</p>
-    <pre><code>First request     Time in the last slot       Both regions resolved
-B’s filter, miss  probe 0–12   A 12–27              27 ms
-B’s filter, hit   probe 0–12   A 12–27   B 27–42    42 ms
-B directly        B     0–15   A 15–30              30 ms</code></pre>
-    <p>A possible hit still requires reading B. If the filter rules out B 90% of the time, the expected time for the two regions is 0.9 × 27 + 0.1 × 42 = 28.5 ms. At a 25% rejection rate it rises to 38.25 ms. With these timings the probe saves time only when the rejection rate exceeds 80%.</p>
-    <p>Only the pending requests matter to this comparison. Reads that share an existing transfer need no new slot. A pair of adjacent reads can become a single physical request. The scheduler prices the alternatives that remain after those adjustments.</p>
-    <div class="tbl-scroll">
-      <table class="tbl stack">
-        <thead><tr><th>Request</th><th>What it unlocks</th><th>What can go wrong</th></tr></thead>
-        <tbody>
-          <tr><td data-th="Request">Next required input</td><td data-th="What it unlocks">Delivery and release of queued output</td><td data-th="What can go wrong">A delay stalls delivery.</td></tr>
-          <tr><td data-th="Request">Manifest or offsets</td><td data-th="What it unlocks">Addresses for dependent reads</td><td data-th="What can go wrong">Descriptors for distant reads can fill memory.</td></tr>
-          <tr><td data-th="Request">Bloom filter</td><td data-th="What it unlocks">A chance to avoid a large read</td><td data-th="What can go wrong">A possible hit adds a dependent wait.</td></tr>
-          <tr><td data-th="Request">Filter column</td><td data-th="What it unlocks">Useful CPU work and a selection</td><td data-th="What can go wrong">Too much input queues behind a saturated CPU.</td></tr>
-          <tr><td data-th="Request">Payload</td><td data-th="What it unlocks">Output after filtering</td><td data-th="What can go wrong">An early request can fetch rejected rows.</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p>The scheduler protects the capacity needed to finish mandatory work. For example, an early payload read that uses the last available buffer can delay A even when the device has a free slot. The <a href="memory.html#reserve">memory reservation</a> for A therefore participates in the same decision.</p>
-
-    <h2 id="cover">The cost of discovery</h2>
-    <p>We can afford to defer a decision for as long as other useful work covers the wait. With 20 ms of independent work and a spare slot, a 12 ms index lookup can finish before we need to choose the next data read. With only 2 ms of work, the consumer may spend the other 10 ms waiting for us.</p>
-    <p>The <a href="execution.html#worker">Bloom filter calculation</a> weighs the exposed delay against the probability of avoiding a read. The same decision depends on downstream capacity. If workers already have more compressed input than they can decode, a speculative read occupies a buffer without bringing delivery forward.</p>
-
-    <h2 id="slots">Queue capacity</h2>
-    <p>The queue model below assigns one MiB of input capacity to each request, including metadata. That simplifying assumption lets us express both the memory grant and the CPU’s demand for input in units of requests. Scratch and output have separate reservations. The limits on discovery and speculation are illustrative policy choices.</p>
-    <p>At the initial settings, the link transfers 100 MiB/s × 0.03 s = 3 MiB during one first-byte delay. The model uses this estimate for three discovery requests. It also reserves one slot for mandatory work and admits 24 inputs for filtering. At 10% survival it rounds 2.4 expected survivors up to three speculative reads. That leaves 64 − 1 − 3 − 24 − 3 = 33 slots idle.</p>
+    <h2 id="pull">Hosts pull reads as late as possible</h2>
+    <p>Imagine an eager outbox queue holding 50 pre-formed reads waiting for an I/O slot. While they sit there, three things happen all the time in a real scan: a dynamic filter or <code>LIMIT</code> cancels half of them, an overlapping read lands that already contains bytes another request wanted, and two nearby spans become eligible to merge into one GET.</p>
+    <p>With an outbox queue, you have to build cancellation machinery, refund already-reserved buffers, and re-coalesce stale requests. In ScanDAL, <a class="term" data-term="pull-read" href="glossary.html#g-pull-read">pull reads</a> eliminate that entire class of problems:</p>
+    <ol>
+      <li><strong>Pending needs are weak and free:</strong> when a stretch or cell needs bytes, it registers a <code>Weak&lt;Slot&gt;</code> in an address-ordered map. Pending needs carry <strong>zero read-buffer memory charge</strong>.</li>
+      <li><strong>Cancellation is automatic:</strong> if a limit fills, a dynamic filter rejects a stretch, or a peer drops its continuation, the strong reference to its <code>Slot</code> drops—leaving only a dead weak pointer.</li>
+      <li><strong>Formation happens inside <code>Scan::next_read(now)</code>:</strong> only when the host is actually ready to start a read does ScanDAL (a) sweep dead weak entries, (b) check <code>live::Index</code> to see if a live extent already covers the span in memory, (c) choose the urgent head dependency (under memory pressure) or physical-order seed, (d) coalesce adjacent live spans of the same object revision, (e) charge the physical span on <code>Memory</code>, and (f) return a <code>Read</code> token!</li>
+    </ol>
+    <p>Even if the host pulls a <code>Read</code> token and decides it cannot dispatch it after all, simply dropping the <code>Read</code> returns its still-wanted spans to the queue and refunds its memory credit immediately.</p>
   </section>
-  <figure class="fig" id="fig-admit" data-fig="14.1" data-illustrative data-h="220" data-h-sm="220">
-    <div class="fig-controls" role="group" aria-label="Scheduling inputs">
-      <label class="range">Latency <code>30 ms</code><input type="range" aria-label="First-byte latency in milliseconds" min="0" max="100" step="5" value="30"></label>
-      <label class="range">Bandwidth <code>100 MiB/s</code><input type="range" aria-label="Bandwidth in MiB per second" min="50" max="1000" step="50" value="100"></label>
-      <label class="range">Slots <code>64</code><input type="range" aria-label="Concurrent request slots" min="1" max="64" value="64"></label>
-      <label class="range">CPU <code>24</code><input type="range" aria-label="Ready input target in requests" min="1" max="64" value="24"></label>
-      <label class="range">Grant <code>64 MiB</code><input type="range" aria-label="Available input grant in MiB" min="1" max="64" value="64"></label>
-      <label class="range">Survive <code>10%</code><input type="range" aria-label="Expected percentage of inputs with matches" min="0" max="100" step="5" value="10"></label>
-      <div class="seg" role="radiogroup" aria-label="Output order">
-        <button type="button" role="radio" aria-checked="true" data-value="free">Unordered</button>
-        <button type="button" role="radio" aria-checked="false" data-value="ordered">Row order</button>
+
+  <figure class="fig" id="fig-pull-reads" data-fig="14.1" data-illustrative data-h="256" data-h-sm="310">
+    <div class="fig-controls" role="group" aria-label="Pull-read comparison">
+      <div class="seg" role="radiogroup" aria-label="Read formation strategy">
+        <button type="button" role="radio" aria-checked="true" data-value="pull">Late pull (next_read)</button>
+        <button type="button" role="radio" aria-checked="false" data-value="outbox">Eager outbox queue</button>
       </div>
     </div>
-    <div class="fig-stage" role="img" aria-label="Assignment of up to 64 slots"></div>
+    <div class="fig-stage" role="group" aria-label="Comparison of eager outbox read formation versus late pull-time read formation across four scan events"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 14.1</span>A free network slot can stay idle when an input buffer is unavailable or when ordered delivery limits how far ahead the scan can read.</figcaption>
+    <figcaption><span class="fig-num">Figure 14.1</span>Step through four moments on one object. Late pull keeps weak needs at zero memory charge, drops cancelled ranges before forming a read, serves live hits from memory, and coalesces only the surviving spans when the host pulls.</figcaption>
   </figure>
+
   <section class="prose">
 
-    <h3 id="policy">Assumptions behind the model</h3>
-    <p>The model admits at most one request per slot and one per available MiB. In ordered mode it also caps the total at eight, including the next required input. One slot goes to that input first. The discovery allowance is the bandwidth-delay product in MiB rounded up, with a minimum of one and a maximum of eight when capacity permits.</p>
-    <p>The remaining slots go to independent filter reads up to the CPU target. Speculative reads are limited to half that target or the expected number of filter inputs with matches, whichever is smaller, rounding both up. When CPU is saturated, a deeper queue can increase the amount of retained input without increasing throughput.</p>
+    <h2 id="ready">Explore just enough; read just enough</h2>
+    <p>Pulling reads late still leaves a central question: how many reads should be in flight at once, and how far ahead should workers explore the plan? ScanDAL follows one guiding rule from the design: <em>explore just enough to feed I/O, and issue I/O just enough to feed work</em>.</p>
+    <ul>
+      <li><strong>Who owns the ceiling vs. the target:</strong> the host states a hard upper limit on concurrency in <code>Config.reads</code> (or leaves it unbounded on async object stores) and decides which threads run I/O. ScanDAL decides how many reads are actually worth starting right now based on the live <a class="term" data-term="link" href="glossary.html#g-link">link estimate</a>, CPU drain speed and queued work.</li>
+      <li><strong><code>Scan::more_reads()</code> and <code>ReaderQueue</code>:</strong> <code>more_reads()</code> invites the host to try up to N calls to <code>next_read(now)</code> without reserving anything—coalescing or cancellation may drain the queue in fewer calls. Hosts that schedule async reader tasks use <code>ReaderQueue::fill</code> after steps and landings so queued tasks do not pile up redundantly. Only a <code>next_read</code> returning <code>None</code> arms <code>Config.reader</code>.</li>
+      <li><strong>Priority under pressure:</strong> when memory has plenty of room, <code>next_read</code> pulls in physical object-and-offset order to maximize sequential locality. Under memory pressure (or when ordered delivery is waiting), it scans ahead for a span needed by the earliest unfinished delivery head (which can always borrow) and prefers an active waiting continuation over speculative read-ahead.</li>
+    </ul>
 
-    <h3 id="choice">Query priorities</h3>
-    <p>A stored aggregate state can free a request slot by eliminating the last use of an input. An ordering guarantee can make a previously speculative read mandatory. For the <a href="patterns.html#hundred">ranking query</a>, the scheduler can fetch the payloads of the first 96 guaranteed winners while workers rank candidates for the remaining four places.</p>
-    <p>A <a href="dynamic.html">join filter</a> can change priorities while the build set grows. Dropping reads requires a guarantee that no later key can match.</p>
+    <h2 id="cover">Speculative companions and exposed waits</h2>
+    <p>Waiting for every filter stretch to finish before requesting projected bytes leaves remote storage idle whenever a single stretch stalls on latency. Conversely, fetching everything eagerly wastes bandwidth on selective queries.</p>
+    <p>ScanDAL lets the same time model from <a href="execution.html#price">Chapter 7</a> govern speculative read-ahead (<code>File::pick</code> and <code>Scheduler::ride</code>):</p>
+    <ul>
+      <li>When a required read exposes a wait and spare read slots and round-trip slack remain (<code>round_trip_bytes − outstanding</code>), ScanDAL attaches passive <code>Resume::hint</code> subscriptions for likely payload pages or unopened files whose expected latency saved exceeds expected wasted transfer (<code>Trip::rides</code>).</li>
+      <li>A refinable coarse page is charged its <em>entire</em> transfer as possible waste, because even a surviving stretch might need only a tiny fraction of its fine pages.</li>
+      <li><code>Scheduler::ride</code> rechecks available bytes and slots under the queue lock because concurrent worker turns can price against the same slack simultaneously.</li>
+      <li>Passive hints never force decoding ahead of a decision—and if the filter rejects the stretch before the host pulls the hint, the weak reference disappears without ever issuing a read!</li>
+    </ul>
 
-    <h2 id="last">The point of submission</h2>
-    <p>While a request is queued, a new proof can eliminate its last subscriber. Even after admission the scheduler can release its reservation if the host has yet to submit the read. After submission the host may have to finish the transfer. The proof can still save the cost of decoding the result.</p>
-    <p>The host reports submission and completion times. A gap between a dependency becoming ready and a required submission, with both CPU and network idle, suggests the scheduler waited too long. Unused input accumulating behind a full output queue suggests it issued work too early.</p>
+    <h2 id="last">Measuring I/O without hidden clocks</h2>
+    <p>Because the host pulls a read at the exact moment it starts I/O and calls <code>read.complete_timed(sent, clock, result)</code> when bytes arrive, waiting and service share the exact same interval. ScanDAL feeds <code>(bytes, sent, landed)</code> directly into <code>Link::land</code> and separates setup/handling CPU (<code>Traffic::handled</code>) from network/disk latency—keeping all timing pure and deterministic inside the core.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

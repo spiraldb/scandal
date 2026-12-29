@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Physical I/O optimization · The Scandal Explainer</title>
+<title>Physical I/O optimization · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 <style>
@@ -20,63 +20,64 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-4">Part IV — Keeping the machine busy</a> · Chapter 15</p>
     <h1>Physical I/O optimization</h1>
-    <p class="lede">Once the format has mapped a selection to byte ranges, we have a fairly precise description of what we need to read. There’s still quite a bit of freedom in how we read it. In particular, it can pay to fetch bytes we know we’ll throw away.</p>
+    <p class="lede">Once a format names the byte spans it needs, there is still huge leverage in how those spans turn into physical reads. Sometimes reading extra gap bytes removes a whole round trip—and keeping live extents and parsed metadata around eliminates the next read altogether.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="spans">Read amplification</h2>
-    <p>In this example the format requests four ranges of one immutable object. The offsets below are in KiB, with an inclusive start and an exclusive end.</p>
+    <h2 id="spans">Read amplification and gaps</h2>
+    <p>Consider four wanted spans of one immutable file revision (offsets in KiB, half-open):</p>
     <pre><code>Wanted     [0,4)   [8,10) [11,17)          [27,29)
 Four       [0,4)   [8,10) [11,17)          [27,29)
 Two        [0,----------------17)          [27,29)
 One        [0,--------------------------------29)</code></pre>
-    <p>Four requests transfer exactly the 14 KiB we need. Combining the first three ranges saves two requests at the cost of 5 KiB of gaps. We call the ratio of transferred bytes to useful bytes <strong>read amplification</strong>. Here it’s 19 / 14 ≈ 1.36. Combining all four ranges brings it to 29 / 14 ≈ 2.07, just over a twofold limit.</p>
-    <p>We count overlapping ranges only once when computing the useful bytes. Alignment makes this surprisingly easy to get wrong. On a device that requires 4 KiB alignment, the middle two reads round out to [8, 12) and [8, 20). The second now covers the first in its entirety.</p>
-    <p>With one slot, each merge saves a serial wait. With four idle slots we can overlap the requests, and the extra 15 KiB may cost more than we save. On a memory-constrained host the 29 KiB buffer may not fit at all.</p>
+    <p>Four separate reads transfer exactly the 14 KiB we want. Merging the first three saves two requests at the cost of 5 KiB of gaps (read amplification 19 / 14 ≈ 1.36×). Merging all four brings it to 29 / 14 ≈ 2.07×. Whether that 10 KiB bridge pays off depends entirely on the storage link: on a 30 ms object store, saving one round trip pays for megabytes of gap; on a 0.1 ms local NVMe with plenty of concurrency, bridging a wide hole wastes bandwidth and memory.</p>
 
-    <h3 id="orders">Top-K gathers</h3>
-    <p>The four winning rows in the <a href="materialization.html#rank">Top-K gather</a> need customer IDs at [100, 104) and [108, 120), and descriptions at [256, 288) and [320, 416). That gives 16 bytes of IDs and 128 bytes of descriptions. Merging the ranges within each field adds 4 and 32 bytes respectively, for two reads totaling 180 bytes. A single read across both fields spans [100, 416), or 316 bytes. That exceeds twice the 144 useful bytes.</p>
-    <p>A compatible in-flight read of [88, 120) changes the choice without changing the winners. The worker subscribes to the two slices for winning customer IDs, saving a second customer read.</p>
+    <h3 id="orders">Top-N gathers</h3>
+    <p>In the <a href="materialization.html#rank">Top-100 gather</a> on file P, the four winners need customer IDs at <code>[100, 104)</code> and <code>[108, 120)</code>, plus descriptions at <code>[256, 288)</code> and <code>[320, 416)</code>—144 useful bytes total. Bridging the tiny 4-byte and 32-byte holes turns four reads into two (180 bytes); bridging the 136-byte hole between columns turns them into one 316-byte read. And if an earlier read already holds <code>[88, 120)</code> live in memory, the customer IDs need no read at all.</p>
+
+    <h2 id="coalesce">Coalescing from the live link model</h2>
+    <p><a class="term" data-term="coalescing" href="glossary.html#g-coalescing">Coalescing</a> in ScanDAL happens exclusively inside <a href="scheduling.html#pull"><code>Scan::next_read(now)</code></a> and uses <strong>zero hard-coded gap thresholds</strong>:</p>
+    <ul>
+      <li><strong>Dynamic gap limit from <code>Link</code>:</strong> ScanDAL derives the maximum bridgeable <a class="term" data-term="gap" href="glossary.html#g-gap">gap</a> directly from the measured link latency and transfer speed (<code>Link::gap</code> / <code>Link::scatter_gap</code>)—bridging a gap only when transferring the hole takes less time than paying another setup latency, and further capping it by available memory after decode headroom on scattered workloads.</li>
+      <li><strong>Adaptive transfer cap:</strong> when a single worker is running or CPU queues already have stock, contiguous spans stay together in one large read. When multiple workers are waiting for data to chew on, <code>transfer_limit</code> splits huge sequential extents so parallel reads feed idle cores sooner.</li>
+      <li><strong>Passive companions ride along:</strong> when a stretch attaches passive hints (<code>Resume::hint</code>) for likely downstream columns on the same object revision, <code>next_read</code> coalesces them right into the filter read if the gap fits the live link limit—eliminating a dependent round trip without ever forcing a separate read if cancelled first.</li>
+      <li><strong>Reversing past a priority seed:</strong> if memory pressure picked an urgent span in the middle of the queue, <code>next_read</code> scans both forward and backward along the same revision so earlier neighboring spans can ride on the same allocation.</li>
+    </ul>
+
+    <h3 id="q6">Column chunks under two links</h3>
+    <p>In the illustrative Parquet TPC-H Q6 layout below, <code>l_quantity</code>, <code>l_extendedprice</code> and <code>l_discount</code> sit back to back in each kept row group, with a ~166 KiB gap before <code>l_shipdate</code>. Switch between local NVMe and an object store to see how the same live link rule automatically splits the 166 KiB gap on fast NVMe and bridges it on high-latency object storage when companion columns are visible.</p>
   </section>
-  <section class="prose">
-    <h2 id="intents">Prefetching</h2>
-    <p>A caller requests a response with <code>IoIntent::Fetch</code> and a <code>FetchPriority</code>. It expresses an optional interest with <code>IoIntent::Hint</code> and a <code>ReadHint</code>. A scope can restrict a fetch to joining an existing read. Dispatch ranks pioneer work first, then ordinary demand, then speculation. The scheduler accounts for logical requests separately from in-flight physical transfers.</p>
-    <p>A filter needs bytes [0, 16). The projected field occupies [32, 64), but the positions to read depend on the filter. If only [40, 56) survives, two successive reads transfer 32 bytes.</p>
-    <p id="prefetch-gate">An <a class="term" data-term="io-intent" href="glossary.html#g-io-intent">I/O intent</a> distinguishes a fetch, which receives a response, from two kinds of hint. A speculative scope can lower a fetch’s priority while preserving its response. A worker can <a class="term" data-term="announce" href="glossary.html#g-announce">announce</a> the projected range [32, 64) so a nearby read can absorb it. Announcement alone starts nothing. A prefetch can start a separate speculative read if capacity permits. If the scheduler bridges the gap and reads [0, 64) up front, it spends 32 extra bytes to avoid a dependent wait.</p>
-
-    <h2 id="coalesce">Limits on extra bytes</h2>
-    <p><a class="term" data-term="coalescing" href="glossary.html#g-coalescing">Coalescing</a> combines ranges in the same version of an object into one <a class="term" data-term="physical-read" href="glossary.html#g-physical-read">physical read</a>. The union of the ranges counts each useful byte once. A <a class="term" data-term="gap" href="glossary.html#g-gap">gap</a> increases transfer and retention costs. A merge that removes a serial round trip can justify those costs. If the requests already run in parallel, little latency remains to recover.</p>
-    <p>Two 32 KiB ranges separated by 96 KiB need a 160 KiB read to cover 64 KiB of data. A 256 KiB distance limit admits the gap for consideration. A <a class="term" data-term="amplification-guard" href="glossary.html#g-amplification-guard">read-amplification guard</a> of twice the useful bytes rejects the 160 KiB span because 2 × 64 = 128 KiB. A third 32 KiB request in the middle increases the useful bytes to 96 KiB. The same 160 KiB span fits the guard because 160 is below 192.</p>
-
-    <h3 id="q6">Column boundaries</h3>
-    <p>In the TPC-H Q6 layout below, the chunks for <code>l_quantity</code>, <code>l_extendedprice</code> and <code>l_discount</code> are adjacent. A gap separates them from <code>l_shipdate</code>. The model always bridges gaps up to 64 KiB, tests larger ones up to 256 KiB against the guard and caps a read at 16 MiB. Without announcements the scheduler sees one column per round.</p>
-  </section>
-  <figure class="fig" id="fig-coalesce" data-fig="15.1" data-h="200" data-h-sm="210" data-illustrative>
+  <figure class="fig" id="fig-coalesce" data-fig="15.1" data-h="204" data-h-sm="214" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Coalescing controls">
-      <div class="seg" role="radiogroup" aria-label="Announcement">
-        <button type="button" role="radio" aria-checked="true" data-value="on">Announced</button>
-        <button type="button" role="radio" aria-checked="false" data-value="off">Not announced</button>
+      <div class="seg" role="radiogroup" aria-label="Companion hints">
+        <button type="button" role="radio" aria-checked="true" data-value="on">Companions visible</button>
+        <button type="button" role="radio" aria-checked="false" data-value="off">One column per round</button>
       </div>
-      <div class="seg" role="radiogroup" aria-label="Gap">
-        <button type="button" role="radio" aria-checked="true" data-value="bridge">Bridge the gap</button>
-        <button type="button" role="radio" aria-checked="false" data-value="split">Do not bridge</button>
+      <div class="seg" role="radiogroup" aria-label="Measured storage link">
+        <button type="button" role="radio" aria-checked="true" data-value="s3">Object store · 30 ms</button>
+        <button type="button" role="radio" aria-checked="false" data-value="nvme">Local NVMe · 0.1 ms</button>
       </div>
     </div>
     <div class="fig-stage" role="group" aria-label="Reads over the two Q6 row groups of the Parquet file, one row per round"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 15.1</span>When the format announces all four column ranges, the scheduler can combine them within each group. Without those announcements it sees only the current column.</figcaption>
+    <figcaption><span class="fig-num">Figure 15.1</span>No hard-coded KiB limits: the live link estimate bridges the 166 KiB gap on a 30 ms object store (2 reads total) and skips it on 0.1 ms local NVMe (4 reads total).</figcaption>
   </figure>
 
   <section class="prose">
 
-    <h2 id="interest">Shared reads</h2>
-    <p>A flight tracks one submitted read and the consumers waiting for it. A second request for the same representation of the same object version can share the flight wherever their byte ranges overlap. For a flight covering [0, 16), a request for [8, 24) still needs [16, 24). A cache entry has the same identity requirements. Replacing the object invalidates the old bytes even when all the offsets still fit.</p>
-    <p>A tighter score cutoff can eliminate a subscriber while the description read is queued. Scandal recomputes the range for the remaining subscribers. After submission a single remaining winner keeps the transfer alive. If all subscribers leave, Scandal requests cancellation where supported and retains the reservation until the host retires the transfer.</p>
+    <h2 id="interest">Shared slots, live extents and retained trailers</h2>
+    <p>Every byte span is identified by its <code>Object { name, revision }</code> and byte range. ScanDAL eliminates redundant transfers at three distinct layers:</p>
+    <ul>
+      <li><strong>In-flight sharing:</strong> multiple stretches or cells needing the same span subscribe to one <code>Slot</code> and receive sliced views of the exact same physical buffer when the <a class="term" data-term="flight" href="glossary.html#g-flight">flight</a> lands.</li>
+      <li><strong><code>live::Index</code> (live paid extents):</strong> while any slice of a completed read stays alive in memory, <code>live::Index</code> maps the entire original physical extent—<em>including bytes inside a bridged gap</em>. Before issuing a new read in <code>next_read</code>, ScanDAL checks <code>live::Index</code>; if a later request falls inside an already-live extent, it is satisfied instantly with zero I/O.</li>
+      <li><strong><code>Plan::holding_bytes</code> (retained trailers):</strong> when a format opens a file by reading its trailing 64 KiB suffix, small files or nearby page indexes often sit right inside that trailer. Passing the buffer to <code>holding_bytes</code> lends those slices to later reads without fetching them again.</li>
+    </ul>
 
-    <h2 id="gap-slabs">The lifetime of a gap</h2>
-    <p>A <a class="term" data-term="gap-slab" href="glossary.html#g-gap-slab">gap slab</a> keeps a merged allocation available for nearby requests. In the 64-byte example a subsequent request for [20, 24) hits the gap. Holding the slab costs 64 bytes even when only four are wanted. Dropping it under pressure trades a possible second transfer for immediate headroom.</p>
-    <p>The scan accounts separately for alignment padding, gaps and unused speculative bytes. Only the last category measures the direct cost of a prediction that no consumer used.</p>
+    <h2 id="store">Cross-scan metadata cache (<code>values::Store</code>)</h2>
+    <p>Reading the same table across ten queries should never re-fetch and re-parse the same footers, page indexes, dictionaries or delete bitmaps. ScanDAL provides one evictable, sharded <a class="term" data-term="store" href="glossary.html#g-store"><code>values::Store</code></a> shared across scans.</p>
+    <p>Formats opt in purely declaratively by tagging deterministic cells with <code>Cell::keyed</code> or <code>Cell::keyed_range</code>. Each entry is keyed by <code>(Object { name, revision }, Recipe)</code>—equal names with equal nonempty revisions share entries safely across scans, while empty revisions stay private. Under memory pressure, shards evict by <strong>GreedyDual-Size-Frequency</strong> (remake time saved per byte, scaled by hit frequency with aging). Eviction simply drops the store’s reference; any active scan keeps its own <code>Arc</code> undisturbed until it finishes.</p>
+    <p>Physical I/O accounting stays transparent in <code>Stats</code>: <code>bytes_read</code>, <code>bytes_bridged</code>, <code>bytes_overlapping</code>, <code>needs_withdrawn</code>, <code>bytes_abandoned</code> and <code>store_hits</code> are all tracked separately so you can tell useful data from gaps and cache hits at a glance.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

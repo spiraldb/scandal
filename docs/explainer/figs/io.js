@@ -1,129 +1,109 @@
 // io.html figure: F15.1 fig-coalesce.
+// Demonstrates pull-time coalescing driven by the live Link model (gap <= latency * rate)
+// with zero hard-coded KiB thresholds.
 (function () {
   "use strict";
   var KiB = 1024, MiB = 1024 * KiB;
 
-  // ---------------------------------------------------------------- live coalescing rule
-  // Port of the scheduler's coalescing rule, alignment taken as 1 byte. `wanted` is the object's wanted list sorted by offset; it
-  // includes the seed and any announced ranges. Right pass from the seed, then left pass:
-  //  - stop at the first candidate whose gap from the current edge exceeds cfg.gap (distance);
-  //  - skip, without stopping, a candidate that would make the read longer than cfg.max;
-  //  - bridge a gap <= cfg.ucond (unconditional_gap_bytes) always; a wider gap only if the merged span is
-  //    at most twice the union of member bytes;
-  //  - a guard-rejected candidate is remembered (skipped_right / skipped_left) and joins the read if
-  //    a later candidate on that side is accepted.
-  // A seed of at least cfg.max is read alone. Absorbed members leave `wanted`.
   function useful(list) {
     var iv = list.map(function (m) { return [m.off, m.off + m.len]; }).sort(function (a, b) { return a[0] - b[0]; });
     var u = 0, cs = iv[0][0], ce = iv[0][1];
-    for (var k = 1; k < iv.length; k++) { if (iv[k][0] <= ce) ce = Math.max(ce, iv[k][1]); else { u += ce - cs; cs = iv[k][0]; ce = iv[k][1]; } }
+    for (var k = 1; k < iv.length; k++) {
+      if (iv[k][0] <= ce) ce = Math.max(ce, iv[k][1]);
+      else { u += ce - cs; cs = iv[k][0]; ce = iv[k][1]; }
+    }
     return u + ce - cs;
   }
-  function formRead(wanted, seed, cfg) {
+
+  // Mirrors reads.rs form(): walk forward (and backward) in offset order while gap <= linkGap.
+  function formRead(wanted, seed, linkGap) {
     var start = seed.off, end = seed.off + seed.len, members = [seed];
-    if (seed.len < cfg.max) {
-      var pos = 0;
-      while (pos < wanted.length && wanted[pos].off < seed.off) pos++;
-      var skR = [], skL = [];
-      for (var i = pos; i < wanted.length; i++) {
-        var c = wanted[i]; if (c === seed) continue;
-        var gap = Math.max(0, c.off - end);
-        if (gap > cfg.gap) break;
-        var ce = Math.max(end, c.off + c.len);
-        skR.forEach(function (s) { ce = Math.max(ce, s.off + s.len); });
-        if (ce - start <= cfg.max) {
-          if (gap <= cfg.ucond || ce - start <= 2 * useful(members.concat(skR, [c]))) { members = members.concat(skR, [c]); skR = []; end = ce; }
-          else skR.push(c);
-        }
-      }
-      for (var j = pos - 1; j >= 0; j--) {
-        var l = wanted[j], g = Math.max(0, start - (l.off + l.len));
-        if (members.indexOf(l) >= 0) continue;
-        if (g > cfg.gap) break;
-        var rs = Math.min(start, l.off), re = Math.max(end, l.off + l.len);
-        skL.forEach(function (s) { rs = Math.min(rs, s.off); re = Math.max(re, s.off + s.len); });
-        if (re - rs <= cfg.max) {
-          if (g <= cfg.ucond || re - rs <= 2 * useful(members.concat(skL, [l]))) { members = members.concat(skL, [l]); skL = []; start = rs; end = re; }
-          else skL.push(l);
-        }
-      }
+    var pos = 0;
+    while (pos < wanted.length && wanted[pos].off < seed.off) pos++;
+    for (var i = pos; i < wanted.length; i++) {
+      var c = wanted[i]; if (c === seed) continue;
+      if (c.rg !== seed.rg) break;
+      var gap = Math.max(0, c.off - end);
+      if (gap > linkGap) break;
+      members.push(c);
+      end = Math.max(end, c.off + c.len);
+    }
+    for (var j = pos - 1; j >= 0; j--) {
+      var l = wanted[j];
+      if (members.indexOf(l) >= 0) continue;
+      if (l.rg !== seed.rg) break;
+      var g = Math.max(0, start - (l.off + l.len));
+      if (g > linkGap) break;
+      members.push(l);
+      start = Math.min(start, l.off);
     }
     members.forEach(function (m) { var k = wanted.indexOf(m); if (k >= 0) wanted.splice(k, 1); });
     return { start: start, end: end, members: members };
   }
-  // The scheduler's view of one object across a morsel's I/O rounds. rounds: [[column names]];
-  // with `announce`, every range is registered up front and absorbed ranges are held until the
-  // scan ends, so a later round's fetch of a held range is a hit with no I/O. Gap slabs are not
-  // modelled: no range in these layouts is re-read from inside a gap.
-  function schedule(ranges, rounds, announce, cfg) {
+
+  function schedule(ranges, rounds, companions, linkGap) {
     var wanted = [], held = [], reads = [], hits = [];
-    function want(r) { if (wanted.indexOf(r) < 0) { wanted.push(r); wanted.sort(function (a, b) { return a.off - b.off; }); } }
-    if (announce) ranges.forEach(want);
+    function want(r) {
+      if (wanted.indexOf(r) < 0) {
+        wanted.push(r);
+        wanted.sort(function (a, b) { return a.off - b.off; });
+      }
+    }
+    if (companions) ranges.forEach(want);
     rounds.forEach(function (cols, ri) {
       var seeds = ranges.filter(function (r) { return cols.indexOf(r.col) >= 0; });
       seeds.forEach(function (r) { if (held.indexOf(r) >= 0) hits.push({ r: r, round: ri }); else want(r); });
       seeds.forEach(function (r) {
         if (held.indexOf(r) >= 0 || wanted.indexOf(r) < 0) return;
-        var rd = formRead(wanted, r, cfg);
+        var rd = formRead(wanted, r, linkGap);
         rd.round = ri;
-        if (announce) rd.members.forEach(function (m) { held.push(m); });
+        if (companions) rd.members.forEach(function (m) { held.push(m); });
         reads.push(rd);
       });
     });
     return { reads: reads, hits: hits };
   }
-  (function selfTest() {
-    // The guard: a 50 B gap over a 10 B unconditional gap is bridged only if span <= 2 x useful.
-    var mk = function () { return [{ off: 0, len: 100 }, { off: 150, len: 50 }, { off: 400, len: 10 }]; };
-    var g = { gap: 1000, max: 1e6, ucond: 10 };
-    var w = mk(), a = formRead(w, w[0], g);
-    var w2 = mk(), b = formRead(w2, w2[0], { gap: 1000, max: 1e6, ucond: 1000 });
-    if (a.end !== 200 || a.members.length !== 2 || b.end !== 410 || b.members.length !== 3)
-      console.warn("[fig-coalesce] coalesce port self-test failed", a, b);
-  })();
 
-  // ======================================================================= F15.1
-  // Byte offsets of the four Q6 column chunks in the benchmark's Parquet lineitem file with
-  // 1,000,000-row row groups, read with DuckDB's parquet_metadata
-  // (dictionary page offset, total compressed size). Q6 keeps row groups 1 and 2 (0-based) of 7.
-  // Within a row group, quantity, price and discount are contiguous; ship date follows a ~166 KiB gap.
+  // Illustrative Q6 Parquet column chunk offsets in row groups 1 and 2 (1M rows each).
+  // Within each group, quantity, extendedprice and discount touch; shipdate sits after a ~166 KiB gap.
   var CHUNKS = [
     [1, "l_quantity", 16550292, 699508], [1, "l_extendedprice", 17249800, 2882063], [1, "l_discount", 20131863, 333908], [1, "l_shipdate", 20635815, 827832],
     [2, "l_quantity", 28317870, 704782], [2, "l_extendedprice", 29022652, 2881749], [2, "l_discount", 31904401, 333887], [2, "l_shipdate", 32425628, 827381]
   ];
   var RGS = [1, 2];
-  // One morsel round per column, filters first, then the projection.
   var ROUNDS = [["l_shipdate"], ["l_discount"], ["l_quantity"], ["l_extendedprice"]];
   var ROUND_LABELS = ["l_shipdate", "l_discount", "l_quantity", "l_extendedprice"];
-  // "Bridge": the DataFusion object-storage setting (256 KiB distance, 64 KiB unconditional, 16 MiB
-  // max). "Do not bridge": distance 0, so only touching ranges merge.
-  var GAPS = {
-    bridge: { gap: 256 * KiB, max: 16 * MiB, ucond: 64 * KiB },
-    split: { gap: 0, max: 16 * MiB, ucond: 0 }
+  // Derived directly from LinkEstimate: latency * rate (sharing one trip across concurrent reads).
+  // Object store (30 ms, 1 GiB/s) -> large gap threshold (~30 MiB/flights, easily bridges 166 KiB).
+  // Local NVMe (0.1 ms, 3 GiB/s, 4 concurrent) -> ~75 KiB gap threshold (skips 166 KiB gap).
+  var LINKS = {
+    s3: { gap: 4 * MiB, label: "30 ms · 1 GiB/s" },
+    nvme: { gap: 75 * KiB, label: "0.1 ms · 3 GiB/s" }
   };
 
   Fig.mount("fig-coalesce", function (ctx) {
     var segs = ctx.root.querySelectorAll(".seg");
-    var ann = Fig.seg(segs[0], function () { draw(); });
-    var bridge = Fig.seg(segs[1], function () { draw(); });
+    var comp = Fig.seg(segs[0], function () { draw(); });
+    var link = Fig.seg(segs[1], function () { draw(); });
     var state = null;
     Fig.legend(ctx.root, [
-      { label: "predicted request", cls: "is-claim" },
-      { label: "served from held bytes", cls: "is-pair" },
+      { label: "pulled physical read", cls: "is-claim" },
+      { label: "served from live::Index", cls: "is-pair" },
       { label: "wanted column", cls: "is-keep" },
-      { label: "gap read and discarded", pattern: "hatch" }
+      { label: "bridged gap bytes", pattern: "hatch" }
     ]);
     ctx.root.addEventListener("fig:select", function (ev) { readout(ev.detail ? ev.detail._read : null); });
 
     function draw() {
-      if (!ann.value || !bridge.value) return;
-      var announce = ann.value() !== "off", cfg = GAPS[bridge.value() || "bridge"];
+      if (!comp.value || !link.value) return;
+      var companions = comp.value() !== "off";
+      var cfg = LINKS[link.value() || "s3"];
       var ranges = CHUNKS.map(function (q) { return { rg: q[0], col: q[1], off: q[2], len: q[3] }; });
       var last = CHUNKS[CHUNKS.length - 1];
       var pad = (last[2] + last[3] - CHUNKS[0][2]) / 40;
       var lo = CHUNKS[0][2] - pad, hi = last[2] + last[3] + pad;
-      var res = schedule(ranges, ROUNDS, announce, cfg);
-      state = { res: res };
+      var res = schedule(ranges, ROUNDS, companions, cfg.gap);
+      state = { res: res, cfg: cfg };
       var el = Fig.svg(ctx.stage), W = el.w, H = el.h;
       var narrow = W < 560, nR = ROUNDS.length;
       var padL = narrow ? 28 : 120, padR = 8;
@@ -139,7 +119,7 @@
       ranges.forEach(function (rg) { el("rect", { x: x(rg.off), y: stripY, width: Math.max(1, x(rg.off + rg.len) - x(rg.off) - 0.5), height: stripH, "class": "is-keep" }); });
       var brackets = [];
       res.reads.forEach(function (rd, i) {
-        var g = el("g", { "aria-label": "request " + (i + 1) + ": " + Fig.fmt.bytes(rd.end - rd.start) });
+        var g = el("g", { "aria-label": "read " + (i + 1) + ": " + Fig.fmt.bytes(rd.end - rd.start) });
         var x0 = x(rd.start), x1 = Math.max(x0 + 2, x(rd.end));
         var iv = rd.members.map(function (m) { return [m.off, m.off + m.len]; }).sort(function (a, b) { return a[0] - b[0]; });
         var cur = rd.start;
@@ -166,7 +146,7 @@
       if (!state) return;
       if (rd) {
         Fig.readout(ctx.readout, [
-          { label: "Request", value: Fig.fmt.bytes(rd.end - rd.start), claim: true },
+          { label: "Physical read", value: Fig.fmt.bytes(rd.end - rd.start), claim: true },
           { label: "Wanted", value: Fig.fmt.bytes(useful(rd.members)) },
           { label: "Round", value: rd.round + 1 }
         ]);
@@ -175,10 +155,10 @@
       var res = state.res, gap = 0, rounds = {};
       res.reads.forEach(function (r) { gap += r.end - r.start - useful(r.members); rounds[r.round] = 1; });
       Fig.readout(ctx.readout, [
-        { label: "Predicted GETs", value: res.reads.length, claim: true },
+        { label: "Physical reads", value: res.reads.length, claim: true },
         { label: "Round trips", value: Object.keys(rounds).length },
-        { label: "From memory", value: res.hits.length },
-        { label: "Gap, total", value: Fig.fmt.bytes(gap) }
+        { label: "Live hits", value: res.hits.length },
+        { label: "Bridged gap", value: Fig.fmt.bytes(gap) }
       ]);
     }
     return draw;

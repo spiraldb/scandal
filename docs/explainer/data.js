@@ -35,45 +35,50 @@
     canon: canon,
 
     // Benchmark labels. `series` is the fixed chart-series slot (Fig.seriesClass(id) -> "is-series-N").
-    // Ids are stable; only the display text carries the product name (Scandal, on Vortex as its substrate).
+    // Ids are stable; only the display text carries the product name (ScanDAL, on Vortex as its substrate).
     labels: {
-      "scandal-df-vx": { long: "Scandal (Vortex files) on DataFusion", short: "Scandal · Vortex", series: 1 },
-      "scandal-df-pq": { long: "Scandal (Parquet files) on DataFusion", short: "Scandal · Parquet", series: 2 },
+      "scandal-df-vx": { long: "ScanDAL (Vortex files) on DataFusion", short: "ScanDAL · Vortex", series: 1 },
+      "scandal-df-pq": { long: "ScanDAL (Parquet files) on DataFusion", short: "ScanDAL · Parquet", series: 2 },
       "vortex-datafusion": { long: "vortex-datafusion (the upstream Vortex reader for DataFusion, baseline)", short: "vortex-datafusion", series: 3 },
       "df-parquet": { long: "DataFusion's built-in Parquet scan", short: "DataFusion Parquet", series: 4 },
       "parquet-rs": { long: "parquet-rs Arrow reader", short: "parquet-rs", series: 5 },
       "duckdb-read-parquet": { long: "DuckDB read_parquet", short: "DuckDB read_parquet", series: 6 },
       "duckdb-db": { long: "DuckDB native .duckdb storage", short: "DuckDB .duckdb", series: 4 },
-      "scandal-vortex": { long: "Scandal (Vortex files), no engine", short: "Scandal · Vortex", series: 1 },
-      "scandal-pq-vs-parquet-rs": { long: "Scandal (Parquet files) vs parquet-rs", short: "Scandal · Parquet", series: 2 },
-      "scandal-duckdb": { long: "Scandal on DuckDB vs DuckDB read_parquet", short: "Scandal · DuckDB", series: 1 },
-      "scandal-duckdb-vx": { long: "Scandal (Vortex files) on DuckDB", short: "Scandal · Vortex", series: 1 },
-      "scandal-duckdb-pq": { long: "Scandal (Parquet files) on DuckDB", short: "Scandal · Parquet", series: 2 },
-      "scandal-duckdb-db": { long: "Scandal (.duckdb files, pure Rust) on DuckDB", short: "Scandal · .duckdb", series: 3 },
+      "scandal-vortex": { long: "ScanDAL (Vortex files), no engine", short: "ScanDAL · Vortex", series: 1 },
+      "scandal-pq-vs-parquet-rs": { long: "ScanDAL (Parquet files) vs parquet-rs", short: "ScanDAL · Parquet", series: 2 },
+      "scandal-duckdb": { long: "ScanDAL on DuckDB vs DuckDB read_parquet", short: "ScanDAL · DuckDB", series: 1 },
+      "scandal-duckdb-vx": { long: "ScanDAL (Vortex files) on DuckDB", short: "ScanDAL · Vortex", series: 1 },
+      "scandal-duckdb-pq": { long: "ScanDAL (Parquet files) on DuckDB", short: "ScanDAL · Parquet", series: 2 },
+      "scandal-duckdb-db": { long: "ScanDAL (.duckdb files, pure Rust) on DuckDB", short: "ScanDAL · .duckdb", series: 3 },
       "vortex-v1": { long: "Vortex file reader v1", short: "Vortex v1", series: 3 },
       "vortex-v2": { long: "Vortex file reader v2 (scan_file)", short: "Vortex v2", series: 4 }
     },
 
     // Prefixes for code-reference checks.
     crateMap: [
-      { label: "vortex-scan", paths: ["crates/scandal/src/plan/", "crates/scandal/src/compile/", "crates/scandal/src/scan/", "crates/scandal/src/probe/", "crates/scandal/src/merge/", "crates/scandal/src/split/", "crates/scandal/src/sync/", "crates/scandal/src/kernel/", "crates/scandal/src/morsel/", "crates/scandal/src/lib.rs"] },
-      { label: "vortex-io", paths: ["crates/scandal/src/io/", "crates/scandal/src/budget/"] },
-      { label: "vortex-scan (host)", paths: ["crates/scandal/src/host/"] },
-      { label: "vortex-layout", paths: ["crates/scandal-vortex/"] },
-      { label: "vortex-parquet (proposed)", paths: ["crates/scandal-parquet/"] },
-      { label: "experimental", paths: ["crates/scandal-iceberg/", "crates/scandal-duckdb-format/"] },
-      { label: "vortex-datafusion", paths: ["crates/scandal-datafusion/"] },
-      { label: "vortex-duckdb", paths: ["crates/scandal-duckdb/"] },
-      { label: "scandal-ffi", paths: ["crates/scandal-ffi/"] },
-      { label: "upstream gap", paths: ["docs/UPSTREAM_VORTEX.md"] }
+      { label: "scandal-next-core", paths: ["crates/scandal-next-core/"] },
+      { label: "scandal-next", paths: ["crates/scandal-next/"] },
+      { label: "scandal-next-list", paths: ["crates/scandal-next-list/"] },
+      { label: "scandal-next-formats", paths: ["crates/scandal-next-formats/"] },
+      { label: "scandal-next-parquet", paths: ["crates/scandal-next-parquet/"] },
+      { label: "scandal-next-vortex", paths: ["crates/scandal-next-vortex/"] },
+      { label: "scandal-next-lance", paths: ["crates/scandal-next-lance/", "crates/scandal-next-lance-table/"] },
+      { label: "scandal-next-iceberg", paths: ["crates/scandal-next-iceberg/"] },
+      { label: "scandal-next-duckdb", paths: ["crates/scandal-next-duckdb/"] },
+      { label: "scandal-next-arrow", paths: ["crates/scandal-next-arrow/"] },
+      { label: "scandal-next-tablet", paths: ["crates/scandal-next-tablet/", "crates/scandal-next-toy/"] },
+      { label: "scandal-next-datafusion", paths: ["crates/scandal-next-datafusion/"] },
+      { label: "scandal-duckdb", paths: ["crates/scandal-duckdb/"] }
     ],
 
     // Nodes in the illustrative integration graph in Figure 1.3.
     formats: [
-      { id: "vortex", name: "Vortex" },
       { id: "parquet", name: "Parquet" },
+      { id: "vortex", name: "Vortex" },
+      { id: "lance", name: "Lance" },
       { id: "iceberg", name: "Iceberg" },
-      { id: "duckdb", name: ".duckdb" }
+      { id: "duckdb", name: ".duckdb" },
+      { id: "arrow", name: "Arrow IPC" }
     ],
     hosts: [
       { id: "datafusion", name: "DataFusion" },

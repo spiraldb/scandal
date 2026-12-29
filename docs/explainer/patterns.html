@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Ordering, traversal and early termination · The Scandal Explainer</title>
+<title>Ordering, Top-N and Gather · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -15,123 +15,115 @@
 <main id="main" class="page">
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-2">Part II — Planning a scan</a> · Chapter 8</p>
-    <h1>Ordering, traversal and early termination</h1>
-    <p class="lede">For an unordered limit we can stop as soon as we have enough qualifying rows. With an ordering requirement we also need to establish that nothing left to read belongs ahead of them. Sometimes the manifest alone tells us enough to rule out whole files.</p>
+    <h1>Ordering, Top-N and Gather</h1>
+    <p class="lede">For an unordered limit we can stop as soon as enough rows qualify. For Top-N we visit the most promising zones first to raise a cutoff and skip the rest. And for random-access lookups or shuffled training epochs, Gather fetches arbitrary physical positions while sharing reads and decodes across batches.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="traversals">Traversal order</h2>
+    <h2 id="traversals">Prefix limits and ordered handoff</h2>
     <pre><code>SELECT * FROM events LIMIT 100</code></pre>
-    <pre><code>SELECT * FROM events
-ORDER BY timestamp LIMIT 100</code></pre>
-    <pre><code>SELECT * FROM events
-ORDER BY score DESC LIMIT 100</code></pre>
-    <p>The six files in this example each contain 60 visible rows. Within each file timestamps increase, and the last timestamp of each file precedes the first timestamp of its successor. Each manifest entry includes a score upper bound. C and F are already resident.</p>
-    <pre><code>Physical order       A   B   C   D   E   F
-Best score          51  96  48  50  99  91
-Unordered            C → F
-Timestamp prefix     A → B
-Score search         E → B → F → …</code></pre>
-    <p>An unordered scan can deliver 60 resident rows from C and 40 from F. Timestamp order requires A and the first 40 rows of B. If B finishes first, its rows wait for A. Descending timestamps require reversing both the files and the rows within each file. Visiting F first but scanning it forwards starts with F’s earliest timestamp.</p>
-    <p>For score order, E and B supply 120 candidates. If the hundredth score is 87, only F among the remaining files has a bound high enough to improve it. The planner can omit A, C and D. That reasoning determines which files to visit, but E’s rows still have to compete with B’s and F’s before they can be emitted in order.</p>
+    <pre><code>SELECT * FROM events ORDER BY score DESC LIMIT 100</code></pre>
+    <p>ScanDAL scans forward in physical address order (or in Top-N zone visit order). With <code>Wanted::First(100)</code>, ranking joins stretch decisions in address order across a prefix: as soon as the prefix contains 100 surviving rows, the scheduler cuts all demand past that row (<code>Scheduler::cut</code>), dropping queued needs before the host pulls them. On a dense unfiltered prefix, ScanDAL avoids even constructing later row groups.</p>
+    <p>Ordered handoff (<code>Query.ordered = true</code>) is a separate join from prefix ranking. Workers can decode stretches in parallel while batches carry their physical <code>start</code> and monotonic <code>sequence</code> numbers so the host delivers rows in exact physical order.</p>
 
     <h3 id="frontier">Ordering through lazy discovery</h3>
-    <p>A manifest can establish that A precedes B without opening either file. We’re then free to handle any overlap between sorted runs <em>inside</em> B with a local merge. Only when the ranges of A and B also overlap do we need a merge across the files. A file with unknown bounds stays in contention.</p>
-    <p>An allowance of three batches leaves room for at most two later batches while the first is missing. Their physical buffers can exhaust the byte allowance even sooner. The <a href="memory.html">memory account</a> limits speculation even when the ordering proof permits it.</p>
+    <p>When a table has thousands of unopened files and a query asks for <code>Wanted::First(100)</code>, ScanDAL opens just enough leading files to cover the limit. A speculative file read ahead of the prefix is bounded by memory and the speculative window, and is dropped the moment the prefix fills.</p>
 
-    <h3 id="hundred">The Top-K cutoff</h3>
-    <p>The <a href="why.html#rank">ranking query</a> requests the 100 highest scores across two files containing 104 rows. File H supplies the 96 highest scores, from 196 down to 101. The remaining four come from file P’s eight rows.</p>
-    <p>P’s scores in file order are [20, 30, 60, 80, 10, 90, 100, 70]. Sorting the four highest scores puts position 6 first and sets the cutoff at 70.</p>
+    <h3 id="hundred">The Top-N cutoff</h3>
+    <p>The <a href="why.html#rank">ranking query</a> asks for the 100 highest scores across two files totaling 104 rows. File H’s manifest bounds tell us its 96 scores run from 196 down to 101, all strictly above P’s maximum of 100. H supplies the first 96 winners immediately, leaving four slots for P.</p>
+    <p>P’s scores in file order are <code>[20, 30, 60, 80, 10, 90, 100, 70]</code>. The four highest scores belong to positions <code>[6, 5, 3, 7]</code>, setting a cutoff of 70.</p>
     <pre><code>                     Positions        Scores
 File order            3  5  6  7       80  90 100  70
 Rank order            6  5  3  7      100  90  80  70</code></pre>
-    <p>The format can gather positions 5, 6 and 7 together. Scandal keeps the <a href="materialization.html#rank">rank of each position</a> because neither file order nor completion order guarantees score order.</p>
-  </section>
-  <section class="prose">
+    <p>The format gathers positions 3, 5, 6 and 7 in physical order; the host sorts the tiny winner set into rank order and applies <code>OFFSET</code>/<code>LIMIT</code>.</p>
 
     <h2 id="map">Physical prefixes</h2>
     <pre><code>SELECT id, description FROM orders_p
 WHERE quantity &gt; 10
-ORDER BY id ASC LIMIT 2</code></pre>
-    <p>The view <code>orders_p</code> exposes the file position as <code>id</code>. In <a href="why.html#why">file P</a>, blocks A through D each hold two consecutive rows. The values of <code>quantity</code> are 1 and 8 in A, then 15 and 30 in B. The first two qualifying IDs are therefore 2 and 3. Once B supplies 2 and 3 we can stop. A speculative result from D stays behind the earlier ranges until they finish or are proved empty. Without an ordering requirement, two qualifying rows from D and C can satisfy demand immediately.</p>
+LIMIT 2</code></pre>
+    <p>In <a href="why.html#why">file P</a>, block A fails <code>quantity &gt; 10</code> and block B supplies qualifying positions 2 and 3. With <code>ordered: true</code> and <code>Wanted::First(2)</code>, once A is proved empty and B settles, ScanDAL withdraws demand for C and D immediately.</p>
 
-    <h2 id="topk">Subtree ranking and result order</h2>
+    <h2 id="topk">Top-N visit order and deferred payloads</h2>
     <pre><code>SELECT id, description FROM orders_p
 WHERE quantity &gt; 10
-ORDER BY price DESC NULLS LAST, id ASC LIMIT 2</code></pre>
-    <p>Scandal chooses the <strong>subtree ranking</strong> using the highest price each block can contain. A high price helps establish a cutoff early. The query still requires sorting the qualifying rows by price and then by ID. All prices in this file are non-null.</p>
+ORDER BY price DESC NULLS LAST, id ASC
+LIMIT 2</code></pre>
+    <p>When a query passes <code>Wanted::TopN</code>, ScanDAL separates <em>visit order</em> from final output sorting. It ranks unopened files and zones by their best possible leading key bound—highest maximum for <code>DESC</code>, lowest minimum for <code>ASC</code>—so promising regions establish a tight <a class="term" data-term="cutoff" href="glossary.html#g-cutoff">cutoff</a> early.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
-        <thead><tr><th>Block</th><th>Bound</th><th>Qualifying rows so far</th><th>Next decision</th></tr></thead>
+        <thead><tr><th>Block</th><th>Upper bound</th><th>Winners so far</th><th>Next decision</th></tr></thead>
         <tbody>
-          <tr><td data-th="Block">D</td><td data-th="Bound">700</td><td data-th="Qualifying rows so far">6 at 700</td><td data-th="Next decision">One slot is still empty. Visit C.</td></tr>
-          <tr><td data-th="Block">C</td><td data-th="Bound">500</td><td data-th="Qualifying rows so far">6 at 700, 5 at 500</td><td data-th="Next decision">The second price sets a cutoff of 500.</td></tr>
-          <tr><td data-th="Block">B</td><td data-th="Bound">450</td><td data-th="Qualifying rows so far">Unchanged</td><td data-th="Next decision">Skip prices and descriptions.</td></tr>
-          <tr><td data-th="Block">A</td><td data-th="Bound">300</td><td data-th="Qualifying rows so far">Unchanged</td><td data-th="Next decision">Fails <code>quantity &gt; 10</code>.</td></tr>
+          <tr><td data-th="Block">D</td><td data-th="Upper bound">700</td><td data-th="Winners so far">row 6 (700)</td><td data-th="Next decision">One slot open; visit C next.</td></tr>
+          <tr><td data-th="Block">C</td><td data-th="Upper bound">500</td><td data-th="Winners so far">row 6 (700), row 5 (500)</td><td data-th="Next decision">Cutoff tightens to 500 via dynamic advice.</td></tr>
+          <tr><td data-th="Block">B</td><td data-th="Upper bound">450</td><td data-th="Winners so far">Unchanged</td><td data-th="Next decision">450 &lt; 500: skip B’s prices and descriptions.</td></tr>
+          <tr><td data-th="Block">A</td><td data-th="Upper bound">300</td><td data-th="Winners so far">Unchanged</td><td data-th="Next decision">300 &lt; 500: skipped unread.</td></tr>
         </tbody>
       </table>
     </div>
-    <p>If row 3’s price rises from 450 to 500, it ties the cutoff. Its lower ID puts it ahead of row 5, so the answer becomes <strong>6, 3</strong>. To exclude a block whose best price is 500, we’d also have to know that none of its rows at that price can beat ID 5.</p>
-    <p>The ordering contract matters here. Ordering by price alone with <code>WITH TIES</code> keeps both 500s. With nulls first, even a maximum of 450 can’t exclude a block unless we also know that it contains no nulls.</p>
-    <p>The cutoff must come from two <strong>eligible</strong> rows. If a <a href="contract.html#deep">residual filter</a> can still disqualify one of them, we may need a row we’ve just discarded.</p>
+    <p>Ties and null ordering are handled strictly. If row 3’s price were 500, block B’s bound would tie the cutoff and remain in contention; when <code>TopN.complete</code> is false (for example, additional tie-breaker keys stay in the host), ScanDAL retains every tie at the cutoff. With <code>NULLS FIRST</code>, a block cannot be excluded by its non-null maximum unless its <code>null_count</code> is proved zero. And if <code>Query::filter</code> may fail on some row, ScanDAL still ranks survivors but publishes no catalog cutoff so high scores never hide a <code>WHERE</code> error.</p>
 
-    <h3 id="hydrate">Deferred payloads</h3>
-    <p>Scandal retains each candidate’s sort key and its address in the snapshot. Once the winners are known, the format maps their addresses to the ranges needed for descriptions. Those reads can finish in either order. In the original example C’s description belongs in slot 1 even if it arrives before D’s, because row 6 ranks ahead of row 5.</p>
-    <p>On a million-file table the two winners may need only two descriptions. Finding them can still require inspecting a million bounds. A manifest with a maximum of 450 lets the planner exclude all its children once the cutoff reaches 500, even if none of their individual bounds have been read.</p>
-
-    <p>DataFusion’s experimental Top-K rewrite can wrap a narrow scan and a <code>scandal::operator::probe::RandomProbe</code> in one query. The host submits a <code>RandomProbeWave</code> with <code>push_input</code> and closes input with <code>finish_input()</code>. A <code>RandomProbeBatch</code> retains request indices, the found mask and original wave length, even when every lookup misses. The C adapter can instead return on <code>NeedInput</code> and reuse the probe for later calls.</p>
-
-    <h2 id="sorted-probe">Sorted probes</h2>
-    <p><code>scandal::operator::probe::SortedProbe</code> accepts ordered key slices. Both probes return <code>Batch</code>, <code>Yield</code>, <code>Blocked</code>, <code>NeedInput</code> or <code>Done</code> from <code>step()</code>. At <code>NeedInput</code>, submit another input with <code>push_input</code> or call <code>finish_input()</code>. A pending upstream source needs its own wake. Closing input releases a trailing run of equal keys. Keep stepping until <code>Done</code> because an anti-join can still emit an unmatched tail.</p>
-    <p>Before submitting more keys, <code>probe.earliest_run_cursor().seek_row_hint</code> gives the minimum physical row hint across runs. <code>probe.seek_key_hint()</code> borrows a key bound.</p>
-    <p>A <a class="term" data-term="semi-join" href="glossary.html#g-semi-join">semi-join</a> against the sorted keys [2, 3, 6] keeps three rows. Its <a class="term" data-term="anti-join" href="glossary.html#g-anti-join">anti-join</a> counterpart keeps [0, 1, 4, 5, 7]. Here IDs are non-null and we use EXISTS semantics. SQL NOT IN with a null in the lookup set needs a different rule.</p>
-    <p>A <a class="term" data-term="sorted-probe" href="glossary.html#g-sorted-probe">sorted probe</a> advances a cursor over block maxima [1, 3, 5, 7]. Key 2 skips A and opens B. Key 3 reuses B. Key 6 skips C and opens D. For the anti-join, A and C pass intact. In both cases key overlap identifies where comparisons remain necessary.</p>
-    <p>For a large jump the cursor can <a class="term" data-term="gallop" href="glossary.html#g-gallop">gallop</a> forward, doubling the search distance until a maximum can reach the key, then searching that interval by bisection. If equal keys span two zones, keep both. An unsorted probe stream needs sorting or a lookup that can move backward.</p>
+    <h3 id="hydrate">Deferred payload hydration</h3>
+    <p>During ranking, ScanDAL evaluates only filter and sort-key columns. Local winners tighten the shared dynamic advice so every worker immediately prunes weaker zones. Only after the final ranking merge settles the winning addresses and ties does ScanDAL fetch wide payload columns like <code>description</code>—often touching a handful of pages out of millions.</p>
   </section>
 
-  <figure class="fig" id="fig-gallop" data-fig="8.1" data-h="170" data-h-sm="190" data-illustrative>
-    <div class="fig-controls" role="group" aria-label="Gallop controls">
-      <div class="seg" role="radiogroup" aria-label="Key layout">
-        <button type="button" role="radio" aria-checked="true" data-value="burst">Keys in bursts</button>
-        <button type="button" role="radio" aria-checked="false" data-value="spread">Keys spread out</button>
+  <figure class="fig" id="fig-topn-visit" data-fig="8.1" data-h="210" data-h-sm="230" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Top-N visit order controls">
+      <div class="seg" role="radiogroup" aria-label="Visit order">
+        <button type="button" role="radio" aria-checked="true" data-value="ranked">Best bound first</button>
+        <button type="button" role="radio" aria-checked="false" data-value="physical">Physical order</button>
       </div>
+      <label class="range">Top N = <code data-k>2</code><input type="range" min="1" max="4" value="2" step="1" aria-label="Number of winners K"></label>
     </div>
-    <div class="fig-stage" role="group" aria-label="A sorted key stream and the zones it opens"></div>
+    <div class="fig-stage" role="group" aria-label="Twelve zones with different score ranges visited in physical order or best-bound order"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 8.1</span>Consecutive probes can reuse an open zone. Widely separated keys require more distinct regions for the same number of probes.</figcaption>
+    <figcaption><span class="fig-num">Figure 8.1</span>Visiting zones with the highest upper bounds first raises the Top-N cutoff immediately and skips weaker zones unread. Physical order scans early low-scoring zones before seeing the real winners.</figcaption>
   </figure>
 
   <section class="prose">
 
-    <h2 id="merge">Overlapping sorted runs</h2>
-    <p>A writer opens <code>scandal::operator::merge::Merge</code> with <code>open_runs</code> and calls <code>step()</code>. Alongside batches, yields, waits and completion, it can receive <code>MergeProgress::PassthroughZone</code>. Verify the source, schema and projection before copying <code>source_row_range</code> in physical coordinates. Keep servicing scheduler and budget wakes when waiting.</p>
-    <p>A <a class="term" data-term="k-way-merge" href="glossary.html#g-k-way-merge">merge</a> combines ordered runs. In this price table each update produces a run with one value per key.</p>
-    <pre><code>older     [1, 2]    [4, 6]    [10, 11]
-newer               [6, 8]             [13, 14]</code></pre>
-    <p>The first block ends at 2, strictly before the other run’s first key, 6. It’s a <a class="term" data-term="passthrough-zone" href="glossary.html#g-passthrough-zone">passthrough zone</a> if the output accepts its encoding and no other transformation needs the rows. The next two blocks share key 6, so the scan has to resolve that overlap before it can emit either block in full.</p>
-    <p>If key 6 carries 700 in the older run and 710 in the newer, the <a class="term" data-term="merge-policy" href="glossary.html#g-merge-policy">merge policy</a> matters. Keep-all emits both in the agreed order. Last-write-wins emits 710. A summing merge for additive contributions emits 1,410. The same sorted inputs support three different answers.</p>
+    <h2 id="gather">Physical positions and Gather</h2>
+    <p>Not every workload scans a table from front to back. Index lookups, late-materialization joins on physical positions, and shuffled model-training epochs need arbitrary batches of row addresses out of order—often with repeats and across many files.</p>
+    <p>ScanDAL handles these with a dedicated driver, <a class="term" data-term="gather" href="glossary.html#g-gather"><code>Gather</code></a>, that shares the exact same immutable <code>Plan</code>, pull-read protocol and <code>Memory</code> bank as <code>Scan</code>:</p>
+    <ul>
+      <li><strong>Cross-batch sharing:</strong> callers announce upcoming position batches in order. <code>Gather</code> groups hits into physical blocks, shares reads and decoded columns across overlapping batches in its <code>Recent</code> cache, and retains each block only through the last announced batch that references it.</li>
+      <li><strong>Block-level skipping:</strong> when a <code>Codec</code> exposes <code>block_end</code> (such as Lance mini-blocks), <code>Gather</code> expands only to the touched blocks within credit rather than decoding whole pages.</li>
+      <li><strong>Deletes, repeats and holes:</strong> complete aligned resident columns share a fast scatter map; gaps, partial coverage and <code>Plan::deletes</code> route through the plan. Each <code>Delivery</code> scatters rows back by original input ordinal, preserving duplicate positions and reporting deleted or out-of-range ordinals as missing.</li>
+    </ul>
+    <p>Both SQL hosts expose this directly: DataFusion rewrites bare inner equalities on a physical position column into <code>PositionJoin</code> / <code>PositionGather</code> (backed by <code>Take</code>), and DuckDB exposes <code>next_take_&lt;format&gt;</code> over tables of positions.</p>
   </section>
 
-  <figure class="fig" id="fig-merge-overlap" data-fig="8.2" data-h="184" data-h-sm="184" data-illustrative>
-    <div class="fig-controls" role="group" aria-label="Merge controls">
-      <div class="seg" role="radiogroup" aria-label="Share of the key range where the runs overlap">
-        <button type="button" role="radio" aria-checked="false" data-value="0">0%</button>
-        <button type="button" role="radio" aria-checked="false" data-value="2">25%</button>
-        <button type="button" role="radio" aria-checked="true" data-value="4">50%</button>
-        <button type="button" role="radio" aria-checked="false" data-value="8">100%</button>
+  <figure class="fig" id="fig-gather-share" data-fig="8.2" data-h="220" data-h-sm="250" data-illustrative>
+    <div class="fig-controls" role="group" aria-label="Gather sharing controls">
+      <div class="seg" role="radiogroup" aria-label="Strategy">
+        <button type="button" role="radio" aria-checked="true" data-value="shared">Gather (shared blocks)</button>
+        <button type="button" role="radio" aria-checked="false" data-value="isolated">Per-batch isolated</button>
+      </div>
+      <div class="seg" role="radiogroup" aria-label="Deletes">
+        <button type="button" role="radio" aria-checked="false" data-value="clean">No deletes</button>
+        <button type="button" role="radio" aria-checked="true" data-value="del">Row 5 deleted</button>
       </div>
     </div>
-    <div class="fig-stage" role="group" aria-label="Three sorted runs over one key range, and the merged output"></div>
+    <div class="fig-stage" role="group" aria-label="Three shuffled position batches accessing four blocks, sharing decodes and reporting deleted ordinals"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 8.2</span>Disjoint runs can pass through in order. Where their ranges overlap, the merge compares keys and resolves duplicates.</figcaption>
+    <figcaption><span class="fig-num">Figure 8.2</span>Three announced batches request shuffled positions (including repeats of row 2 and deleted row 5). <code>Gather</code> reads and decodes each touched block once, retains it through the last interested batch, and reports deleted positions as missing ordinals.</figcaption>
   </figure>
 
   <section class="prose">
 
-    <h2 id="deletes">File versions and position deletes</h2>
-    <p>A <a class="term" data-term="positional-delete" href="glossary.html#g-positional-delete">positional delete</a> addresses a specific file version. A <a class="term" data-term="deletion-vector" href="glossary.html#g-deletion-vector">deletion vector</a> can represent many such positions. In a <a href="domains.html#visibility">version of P</a> split into two four-row files F and G, deleting G’s local row 2 removes original row 6 before it enters the ranking. The winners become 5 and 3. In the <a href="plan.html#three-states">price sum</a> for quantities above 10, subtract 700 from 2,000 to get 1,300. US revenue stays at 28,750 because row 6 ships to the UK.</p>
-    <p>Choosing two winners before applying the delete leaves just one. Applying it to positions in a compacted array can remove a different row. Scandal keeps the original address through selection, checks visibility before counting a winner and retrieves the description from the same snapshot.</p>
+    <h2 id="sorted-in">Sorted <code>IN</code> lookups</h2>
+    <p>When a column carries <code>Evidence::Sorted</code> or <code>Evidence::FieldOrder</code>, ScanDAL accelerates <code>col IN (...)</code> predicates by narrowing the key set against each zone’s bounds and—inside a page—checking local order and adaptively timing sequential walking versus binary/gallop search (<code>condition/keys</code>).</p>
+
+    <h2 id="deletes">Deletes without renumbering</h2>
+    <p>Both <a class="term" data-term="positional-delete" href="glossary.html#g-positional-delete">position deletes</a> (Iceberg Parquet delete files, Lance Arrow IPC arrays) and <a class="term" data-term="deletion-vector" href="glossary.html#g-deletion-vector">deletion vectors</a> (Iceberg v3 Puffin vectors, Lance Roaring bitmaps) lower into <code>Plan::deletes</code> or <code>Plan::deleting</code>. Physical addresses never shift when a row is deleted: deleting row 6 in file P removes it before Top-N ranking (making winners 5 and 3 instead of 6 and 5), before <code>SUM(price)</code> (dropping 2,000 to 1,300), and inside <code>Gather</code> (reporting row 6’s ordinal as missing).</p>
+
+    <h2 id="deferred">What is not in the engine today</h2>
+    <p>Three adjacent patterns are intentionally absent or deferred in the current engine:</p>
+    <ul>
+      <li><strong>Reverse physical scans:</strong> ScanDAL supports forward physical order and Top-N zone visit order; reverse physical traversal is not implemented.</li>
+      <li><strong>Streaming sorted-key probes:</strong> static/dynamic <code>IN</code> filters and physical-position <code>Gather</code> exist; streaming sorted-key semi/anti-joins do not.</li>
+      <li><strong>Sorted-run merges and compaction:</strong> ScanDAL reads only. K-way sorted merges, writes and compaction sit outside the current engine.</li>
+    </ul>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

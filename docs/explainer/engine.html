@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Integrating a query engine · The Scandal Explainer</title>
+<title>Integrating a query engine · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -16,52 +16,81 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-5">Part V — Integration</a> · Chapter 20</p>
     <h1>Integrating a query engine</h1>
-    <p class="lede">There are two translations involved in integrating a query engine. We translate part of the engine’s plan into a scan request, then use Scandal’s reply to work out which operators the engine still needs. The second translation also tells us what kind of data has to cross the boundary.</p>
+    <p class="lede">A host adapter supplies CPU, performs requested I/O, lowers expressions, exports batches and pushes down everything it can. It holds no price, threshold or strategy—ScanDAL makes every scan decision the same way for every host.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
-    <h2 id="embed">Field references</h2>
-    <p>The adapter binds field references to the schema of a particular snapshot. For <code>SELECT price FROM orders_p</code> the projection consists of one reference, and the result is a single <a class="term" data-term="vector" href="glossary.html#g-vector">vector</a> of prices. The format determines how to fetch those values.</p>
 
-    <h2 id="translation">Expression translation</h2>
+    <h2 id="embed">What a host adapter owns (and what it does not)</h2>
+    <p>Integrating a query engine takes four concrete bridges:</p>
+    <ol>
+      <li><strong>Load metadata with <code>seam::Load</code>:</strong> drive footer and table-manifest cells through the same pull-read loop as scans, sharing the host’s <code>Memory</code> bank and <code>values::Store</code>.</li>
+      <li><strong>Lower queries into <code>Query</code>:</strong> bind filters, projection expressions, aggregates, Top-N keys, <code>LIMIT</code> and <code>UNNEST</code> to the plan’s root <code>DType</code> (supplying the host’s <code>FloatOrder</code>). Where the host’s planner does not push an operator down on its own (such as Top-N or a physical-position join), add a thin host optimizer rule that recognizes the shape and hands it over whole without pricing it.</li>
+      <li><strong>Drive <code>Scan</code> (and <code>Gather</code>):</strong> create up to <code>Config.workers</code> handles, step them on host threads or async tasks, pull reads via <code>scan.next_read(now)</code> through the host’s storage layer, and convert output Vortex arrays into the engine’s native <a class="term" data-term="vector" href="glossary.html#g-vector">vectors</a> (zero-copy where layouts match).</li>
+      <li><strong>Report scan-owned statistics:</strong> a filter pushed into <code>Query::filter</code> belongs to ScanDAL alone. ScanDAL evaluates it, estimates surviving rows and distinct keys with true bounds, and reports them to the host planner so join and aggregate choices never combine two overlapping guesses.</li>
+    </ol>
+
+    <h2 id="translation">Expression lowering and column reuse</h2>
     <pre><code>SELECT SUM(price * quantity)
 FROM orders_p
 WHERE country = 'US' AND quantity &gt; 10</code></pre>
-    <p>The adapter binds three distinct fields. We only need <code>country</code> for the filter, whereas <code>quantity</code> occurs in both the comparison and the product. Binding both occurrences to the same field lets the worker reuse the quantities it decoded for the filter when it computes the three surviving products.</p>
-    <pre><code>Position        2       3       5
-Price         350     450     500
-Quantity       15      30      20
-Amount      5,250  13,500  10,000</code></pre>
+    <p>Lowering binds <code>country</code>, <code>quantity</code> and <code>price</code> to the root struct. Because <code>quantity</code> appears in both <code>filter</code> and <code>emit</code>, ScanDAL decodes each surviving <code>quantity</code> page once and reuses it in the multiplication, emitting a single partial sum state (<strong>28,750</strong>) for the host’s final aggregate operator to merge and finalize.</p>
+    <pre><code>use scandal_next::scan::{Config, Query, Scan, Wanted};
 
-    <h3 id="agreement">Optimizer decisions</h3>
-    <p>The <a href="contract.html#boundary">scan agreement</a> tells the optimizer which operators it can remove. If Scandal applies both predicates exactly and returns <code>price * quantity</code> as a column called <code>amount</code>, the engine keeps only the sum. Its input is a single column, even though the scan reads three.</p>
-    <p>If the engine accepts <a href="aggregation.html#boundary">partial states</a>, it keeps the merge and finalization steps. It removes both only when the scan guarantees a final sum over the entire input.</p>
-    <p>The adapter chooses the output before preparing the scan. For example, a rule that pushes partial aggregation must keep a finalizer in the engine plan. It can use <code>ScanRequest::new_with_session</code> when the session supplies extension rules.</p>
-    <pre><code>use scandal::operator::scan::ScanRequest;
+let scan = Scan::open(Arc::new(plan), query, config)?;
+let mut worker = scan.worker();
+// Drive worker.step(|| clock_ns()) and scan.next_read(clock_ns())</code></pre>
 
-let request = ScanRequest::new(filter, emit);
-let prepared = layout.prepare(request, order)?;
-let scan = prepared.start(scheduler);
-let mut worker = scan.worker();</code></pre>
-    <p>The host wraps the worker in its stream or table function and services <code>scan.scheduler()</code>. Other access patterns have their own concrete drivers. A sorted join can use <code>operator::probe::SortedProbe</code>. A narrow scan can feed winner addresses to <code>operator::probe::RandomProbe</code>. A compaction writer can use <code>operator::merge::Merge</code>.</p>
+    <h2 id="drivers">DataFusion and DuckDB today</h2>
+    <p>ScanDAL ships two full SQL host integrations sharing the same default <code>Formats</code> registry (Arrow IPC, Lance, Parquet and Vortex, extensible via <code>*_with_formats</code> / <code>register_next_formats_with</code>):</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Host</th><th>SQL functions &amp; entry points</th><th>Pushed down today</th><th>Current limits (be upfront)</th></tr></thead>
+        <tbody>
+          <tr>
+            <td data-th="Host"><strong>Apache DataFusion 56</strong><br>(<code>scandal-next-datafusion</code>)</td>
+            <td data-th="SQL functions &amp; entry points"><code>next_parquet</code>, <code>next_vortex</code>, <code>next_arrow</code>, <code>next_lance_file</code>, <code>next_duckdb</code>, <code>next_iceberg</code>, <code>next_lance</code>, plus <code>next_&lt;format&gt;</code>; <code>NextTable</code> + <code>register_rules</code>.</td>
+            <td data-th="Pushed down today">Exact &amp; fallible-guarded filters, dynamic join filters with deferred probe fan-in, computed projections, scalar/grouped/<code>COUNT(DISTINCT)</code> aggregates, Top-N (including expression keys), single-partition <code>LIMIT</code>, <code>UNNEST</code>, directories/globs/<code>object_store</code> with <code>If-Match</code> checks, union-by-name, shared <code>Store</code>, cardinality/column stats, <code>Take</code> (<code>Gather</code>) and <code>PositionJoin</code>.</td>
+            <td data-th="Current limits (be upfront)">No <code>FileFormatFactory</code> / <code>CREATE EXTERNAL TABLE</code>. No nested struct subfield projection pushdown. Soft memory bank (not DataFusion’s hard <code>MemoryReservation</code>). SQL table functions need a multi-thread Tokio runtime and do not expose Hive/<code>filename</code>/<code>allow_empty</code> options (<code>open_partitioned</code> is Rust-only).</td>
+          </tr>
+          <tr>
+            <td data-th="Host"><strong>DuckDB v2.0</strong><br>(<code>scandal-duckdb</code>)</td>
+            <td data-th="SQL functions &amp; entry points"><code>next_parquet</code>, <code>next_vortex</code>, <code>next_arrow</code>, <code>next_lance_file</code>, <code>next_duckdb</code>, <code>next_iceberg</code>, <code>next_lance</code>, plus <code>next_&lt;format&gt;</code>, <code>next_revision_*</code> and <code>next_take_*</code>.</td>
+            <td data-th="Pushed down today">Static, complex &amp; struct-extract filters, dynamic join prefix-range filters, computed projections &amp; nested struct subfield projection, scalar/grouped/<code>DISTINCT</code> aggregates + metadata fast path, Top-N (column keys), <code>LIMIT</code>, <code>UNNEST</code>, physical-position late materialization &amp; <code>next_take_*</code>, DuckDB <code>FileSystem</code> + <code>AsyncPool</code>, <code>filename</code>/<code>hive_partitioning</code>/<code>allow_empty</code>/<code>union_by_name</code>, shared <code>Store</code>, <code>EXPLAIN ANALYZE</code> counters, query interrupts.</td>
+            <td data-th="Current limits (be upfront)">No progress bar (<code>progress()</code> returns <code>-1.0</code>). <code>next_lance</code> lacks <code>next_take</code>/<code>next_revision</code> and list-of-paths. <code>next_duckdb</code> and <code>next_iceberg</code> lack Hive/<code>filename</code>/<code>union_by_name</code> and shared <code>Store</code>. <code>next_take_*</code> runs synchronously. No Bloom table filter pushdown. Top-N skips computed keys and dynamic-filter queries.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
 
-    <h2 id="drivers">Batch delivery in DataFusion and DuckDB</h2>
-    <p>When the engine keeps the sum, the adapters for DataFusion and DuckDB both request a single column of amounts. The first <a href="hosts.html#who-saves">turn</a> requests the country codes, quantities and validity bits. The format uses the resulting selection to identify the byte ranges for prices. The two adapters differ in how they wait for those bytes and how they pass the products to the aggregate.</p>
-    <p><strong>DataFusion.</strong> The adapter exposes a stream of Arrow record batches. A poll submits the first read through the host, registers a wakeup and returns pending. Once the prices arrive and the products are ready, the stream yields a three-row batch with one column. DataFusion sums that column to get <strong>28,750</strong>.</p>
-    <p><strong>DuckDB.</strong> A worker advances the scan from its local execution state. It can run the comparisons inline and let the host schedule other work during the price read. The adapter fills one vector in a data chunk and sets its cardinality to three. DuckDB’s aggregate consumes the same three products.</p>
-    <p>To share a returned buffer we need the right representation and a way to keep the allocation alive. If either is missing, the adapter copies the values into engine-owned memory. Until ownership transfers, the buffer counts against the run’s <a href="memory.html">memory grant</a>.</p>
+    <h3 id="agreement">Registering in DataFusion</h3>
+    <pre><code>let state = register_rules(SessionStateBuilder::new().with_default_features()).build();
+let ctx = SessionContext::new_with_state(state);
+register_table_functions(&amp;ctx)?;
 
-    <h2 id="rank">Ordering and join guarantees</h2>
-    <p>The <a href="why.html#rank">100 rows with the highest scores</a> may all come from one partition. A hundred sorted rows from another worker can all fall outside the result. The optimizer keeps a global ranking operation unless the scan promises global winners with matching tie and null rules. Once the engine has 100 qualifying rows it can publish their lowest score to help the scan exclude weaker regions.</p>
-    <p>For a <a href="why.html#join">join on customer ID</a>, the adapter can supply a completed set of matching keys. Membership tells the scan which rows to keep. It cannot attach the customer’s columns or reproduce duplicate matches. The join remains in the engine. The adapter disconnects the key source when the run ends so another execution can use different keys.</p>
+let df = ctx
+    .sql("SELECT COUNT(*) FROM next_parquet('data/lineitem.parquet') WHERE l_quantity &lt; 24")
+    .await?;</code></pre>
 
-    <h2 id="metrics">The physical plan</h2>
-    <pre><code>Aggregate SUM(amount)             3 in, 1 out
-└─ Scan orders_p                  8 in, 3 out
+    <h3 id="rank">Physical positions and late materialization in SQL</h3>
+    <p>Both hosts let a narrow scan emit physical positions and pass them back into <code>Gather</code> for late materialization. In DuckDB, for instance, a query can filter first and fetch wide columns afterward with <code>next_take_parquet</code>:</p>
+    <pre><code>CREATE TABLE hits AS
+  SELECT pos FROM next_parquet('data/lineitem.parquet', position := 'pos')
+  WHERE l_orderkey = 1;
+
+SELECT * FROM next_take_parquet(
+  'data/lineitem.parquet',
+  (SELECT pos FROM hits),
+  position := 'pos'
+);</code></pre>
+    <p>In DataFusion, the <code>PositionJoin</code> physical rule recognizes a bare inner equality on a scan’s named position column and rewrites it automatically into a <code>Take</code> backed by <code>Gather</code>.</p>
+
+    <h2 id="metrics">What stays in the host plan</h2>
+    <pre><code>FinalAggregate SUM(partial_0)     1 partial in, 1 row out
+└─ NextScan orders_p              8 rows in, 1 partial out
    Filter    country = 'US' AND quantity &gt; 10
-   Return    price * quantity AS amount</code></pre>
-    <p>In the packed copy of P, the format maps the filter inputs to [0, 17). Prices for positions 2 and 3 occupy [40, 56), and the price for position 5 occupies [64, 72). Reading those ranges separately transfers 17 + 16 + 8 = <strong>41 bytes</strong>.</p>
-    <p>If the scheduler combines the price reads, [40, 72) includes the eight bytes for position 4. The <a href="trace.html">read timeline</a> then reports 49 bytes across two requests. The scan still computes three products. The extra price crosses the storage boundary but never reaches the engine.</p>
+   Emit      Aggregate SUM(price * quantity)</code></pre>
+    <p>In the packed copy of file P, filter inputs occupy <code>[0, 17)</code> and surviving prices occupy <code>[40, 56)</code> and <code>[64, 72)</code>—41 useful bytes, or 49 bytes across two pulled reads when the live link bridges the 8-byte gap at row 4. Only the single partial sum crosses into the query engine.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

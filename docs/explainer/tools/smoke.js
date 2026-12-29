@@ -70,7 +70,7 @@ for (const p of pages) {
   if (chapter) {
     if (!html.includes('data-chapter="' + chapter.id + '"') ||
         !html.includes('<h1>' + chapter.title + '</h1>') ||
-        !html.includes('<title>' + chapter.title + ' · The Scandal Explainer</title>'))
+        !html.includes('<title>' + chapter.title + ' · The ScanDAL Explainer</title>'))
       fail(p + ": page title or chapter ID disagrees with menu");
     const figs = [...html.matchAll(/<figure [^>]*id="([^"]+)"[^>]*data-fig="([^"]+)"/g)];
     if (figs.length) {

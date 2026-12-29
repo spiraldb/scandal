@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Measuring a scan engine · The Scandal Explainer</title>
+<title>Measuring a scan engine · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -16,18 +16,16 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-6">Part VI — Understanding performance</a> · Chapter 22</p>
     <h1>Measuring a scan engine</h1>
-    <p class="lede">A request count tells us very little about elapsed time on its own. Eight reads can cost a single round trip or eight, depending on which reads we can issue together and which ones need the results of earlier work.</p>
+    <p class="lede">A request count tells us very little about elapsed time on its own. Eight reads can cost a single round trip or eight, depending on which reads overlap and which ones wait on an earlier decision. Good scan measurement counts physical work first, then pairs timings at real scale.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="q6-end">Request counts and elapsed time</h2>
-    <p>The <strong>critical path</strong> is the longest chain of dependencies leading to the result. A read on that path delays delivery by its exposed duration. Another read of the same size can finish entirely within the wait for the first.</p>
-    <p>In this example the Parquet reader describes four row groups. Each has one 64 KiB page of <code>quantity</code> for the filter and one 64 KiB page of <code>price</code> for the sum. The reader maps each page to a single byte range, so the scheduler has eight potential transfers.</p>
+    <h2 id="q6-end">Request counts vs. sequential waits</h2>
+    <p>The <strong>critical path</strong> is the longest chain of dependent waits leading to the result. On remote object storage, the three numbers that matter most are physical reads, bytes transferred and the number of <strong>waits in sequence</strong>.</p>
+    <p>Consider four row groups, each with one 64 KiB page of <code>quantity</code> and one 64 KiB page of <code>price</code>, on an illustrative link where each page takes 12 ms to arrive (transfer and CPU negligible beside latency):</p>
     <pre><code>SELECT SUM(price) FROM orders WHERE quantity &gt; 10</code></pre>
-    <p>The calculations in this chapter use illustrative timings. Each page takes 12 ms to arrive. CPU and transfer costs are negligible beside that wait. When every group contains a match, the query needs all eight pages.</p>
-    <p>If the scheduler issues all four reads of <code>quantity</code> and waits for the filter before requesting prices, two rounds take 24 ms. With eight slots and enough memory, it can submit the same eight reads together in one 12 ms round.</p>
-    <p>If only one group contains a match, filtering first brings us down to five pages but still takes two rounds. With eight slots, reading both fields up front buys us 12 ms for an extra 192 KiB. With four slots both strategies take two rounds, and we pay the same 192 KiB for no improvement at all.</p>
+    <p>If every group has a match, filtering first takes two 12 ms rounds (24 ms), whereas pulling all eight reads together with eight slots finishes in 12 ms. If only one group matches, filtering first reads five pages in two rounds (24 ms); with eight slots, reading both columns up front buys 12 ms for 192 extra KiB—yet with only four slots, both strategies take two rounds and the extra 192 KiB buys nothing at all.</p>
   </section>
   <figure class="fig" id="fig-bench-explorer" data-fig="22.1" data-h="202" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Read schedule">
@@ -40,37 +38,29 @@
     </div>
     <div class="fig-stage" role="img" aria-label="Elapsed time with filtering first and eager reads"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 22.1</span>Each segment is a 12 ms round of concurrent reads. A group without matches needs no price read if filtering finishes first.</figcaption>
+    <figcaption><span class="fig-num">Figure 22.1</span>Each segment is one 12 ms round of concurrent reads. Whether speculative reading beats late filtering depends on both concurrency and how many groups survive.</figcaption>
   </figure>
   <section class="prose">
     <h2 id="measure">First result and throughput</h2>
-    <p>A sum produces a single result after all contributing groups finish. A projection can return a batch as soon as one group is ready, provided the caller accepts any order. In the <a href="trace.html#rank">ranking example</a>, sorted scores establish the first 96 winners before the last four descriptions arrive. The first batch is ready at 8 ms and the last at 11 ms.</p>
-    <p>We measure time to first batch from the start of the run to delivery of the first nonempty batch. For end-to-end throughput we keep the clock running until the consumer accepts the final result.</p>
-    <p>The numerator deserves some thought too. A ranking query delivering 100 rows in 11 ms produces about 9,091 output rows per second. A global sum produces one row whether we scan a kilobyte or a terabyte. Input rows per CPU second and physical bytes per qualifying row tell us more about that computation.</p>
+    <p>A global sum emits one row when all groups finish. An unordered projection emits its first batch as soon as one stretch delivers; a <a href="trace.html#rank">Top-100 scan</a> with sorted file H emits its first 96 winners at 8 ms while P’s four descriptions land at 11 ms. Measure <strong>time to first batch</strong> separately from <strong>end-to-end completion</strong>, and normalize throughput by input rows per CPU second and physical bytes per surviving row rather than output rows alone.</p>
 
-    <h2 id="cost-model">A dependent read</h2>
-    <p>In the <a href="trace.html#revenue">filtered aggregate trace</a>, the filter inputs arrive at 4 ms. Computing the selection takes 1 ms, the dependent price read takes 4 ms and the final computation takes 1 ms.</p>
-    <p>Between 4 and 5 ms the device is idle because the worker has yet to identify the required price. If the selection is ready at 5 ms but the host delays submission until 8 ms, the device remains idle for three more milliseconds. Only the second interval has a known request ready to issue. With the same service times it moves completion from 10 to 13 ms.</p>
-
-    <h3 id="diagnose">Resource limits and scheduling delays</h3>
+    <h2 id="cost-model">Diagnosing what actually limits a scan</h2>
+    <p>When a scan is slower than expected, count physical work first (<code>Stats</code>), then match the symptom to the bottleneck:</p>
     <div class="tbl-scroll"><table class="tbl stack">
-      <thead><tr><th>Observation</th><th>Likely cause</th><th>Comparison</th></tr></thead>
+      <thead><tr><th>Observation</th><th>Likely cause</th><th>What settles it</th></tr></thead>
       <tbody>
-        <tr><td data-th="Observation">The transfer rate reaches the device’s sustained bandwidth.</td><td data-th="Likely cause">Storage limits throughput.</td><td data-th="Comparison">Reducing the bytes read helps more than adding request slots.</td></tr>
-        <tr><td data-th="Observation">Completed inputs accumulate and every CPU is busy.</td><td data-th="Likely cause">Computation limits progress.</td><td data-th="Comparison">CPU time per decoded value distinguishes a cheaper kernel from fewer calls.</td></tr>
-        <tr><td data-th="Observation">A worker needs scratch while small views retain large buffers.</td><td data-th="Likely cause">The memory grant prevents admission.</td><td data-th="Comparison">Copying the views can reduce peak memory and unblock the worker.</td></tr>
-        <tr><td data-th="Observation">A ready read waits with an idle device, a free slot and enough memory.</td><td data-th="Likely cause">The scheduler or host delays submission.</td><td data-th="Comparison">The time from eligibility to submission isolates that delay.</td></tr>
+        <tr><td data-th="Observation">Transfer rate hits device bandwidth.</td><td data-th="Likely cause">Storage bandwidth bound.</td><td data-th="What settles it">Reducing <code>bytes_read</code> / <code>bytes_bridged</code> beats adding concurrency.</td></tr>
+        <tr><td data-th="Observation"><code>read_ns</code> is high while bandwidth is low.</td><td data-th="Likely cause">Sequential round trips (latency bound).</td><td data-th="What settles it">Check coalescing, companion hints and whether a refinement added a trip.</td></tr>
+        <tr><td data-th="Observation"><code>ready</code> stays non-empty and all cores are busy.</td><td data-th="Likely cause">CPU / decode bound.</td><td data-th="What settles it">Compare <code>decode_ns</code> and <code>values_tested</code> against <code>rows_delivered</code>.</td></tr>
+        <tr><td data-th="Observation"><code>debt_bytes</code> is nonzero and non-head work parks.</td><td data-th="Likely cause">Shared memory bank pressure.</td><td data-th="What settles it">Check <code>peak_bytes</code>, large bridged reads and downstream consumer stalls.</td></tr>
       </tbody>
     </table></div>
-    <p>An empty queue can also mean the consumer has stopped accepting output. Time blocked on the consumer belongs in the end-to-end total. Separating it from grant waits and device idle time explains which change can improve throughput.</p>
 
-    <h2 id="method">Comparable units of work</h2>
-    <p>In the TPC-H Q6 example used in the <a href="plan.html#fig-zone-strip">zone diagram</a>, the scan sums discounted sales for shipments in 1994 within a discount range and a quantity limit. The illustrative layout distributes 6,000,008 rows across 733 zones of up to 8,192 rows. The coarser layout divides the same rows into seven groups of up to a million rows.</p>
-    <p>Of the 140 zones overlapping 1994, 82 lie entirely within it. The scan needs individual date comparisons in the remaining 58. Using only row group statistics leaves two groups, both of which cross a boundary of the year. A Parquet reader with a page index can refine those bounds before filtering. Two groups can require more comparisons than 58 zones because the groups contain many more rows.</p>
-    <p>A decoder can skip comparisons while reading the same compressed input. Conversely, a merged read can transfer bytes for rows that the worker never decodes. To separate these effects, Scandal counts the union of demanded ranges, physical bytes transferred, values decoded and speculative bytes with no eventual consumer.</p>
+    <h2 id="method">Counting work before timing</h2>
+    <p>In the illustrative TPC-H Q6 model used earlier in the book (6,000,008 rows across 733 fine zones of 8,192 rows vs. seven 1,000,000-row groups), fine zones accept 82 zones outright and leave 58 fringe zones for row-level date tests, whereas coarse row groups leave two huge groups straddling 1994. Counting <code>reads</code>, <code>bytes_read</code>, <code>bytes_bridged</code>, <code>pages_decoded</code> and <code>values_tested</code> often answers whether a change helped before a single stopwatch runs.</p>
 
-    <h3 id="tpch-configs">Page coverage</h3>
-    <p>Eight matching rows on one 64 KiB page require 64 KiB. The same eight rows on eight different pages require 512 KiB. A gather can also read gaps when it combines distant requests. The figure isolates the cost of transferring consecutive pages in a single request at 100 MiB/s with no cache hits.</p>
+    <h3 id="tpch-configs">Latency vs. bytes saved</h3>
+    <p>Figure 22.2 isolates transferring consecutive 64 KiB pages at 100 MiB/s. Skipping seven pages saves 4.375 ms of wire time—an 8× speedup with zero latency, shrinking to 1.14× behind a 30 ms object-store wait. And if discovering which single page to read costs an extra 30 ms round trip that cannot overlap other work, reading the whole coarse chunk wins.</p>
   </section>
   <figure class="fig" id="fig-same-parquet" data-fig="22.2" data-h="202" data-illustrative>
     <div class="fig-controls" role="group" aria-label="Transfer model">
@@ -82,40 +72,39 @@
     </div>
     <div class="fig-stage" role="img" aria-label="Transfer time for selected pages and for a full column"></div>
     <div class="fig-readout" aria-live="polite"></div>
-    <figcaption><span class="fig-num">Figure 22.2</span>At 100 MiB/s, omitting seven 64 KiB pages saves 4.375 ms of transfer time. A fixed first-byte delay applies to both requests.</figcaption>
+    <figcaption><span class="fig-num">Figure 22.2</span>At 100 MiB/s, skipping seven 64 KiB pages saves 4.375 ms on the wire. A 30 ms first-byte delay dominates both requests equally.</figcaption>
   </figure>
   <section class="prose">
-    <p>One page takes 0.625 ms to transfer. Eight take 5 ms. Adding a 30 ms wait changes the ratio from 8 to about 1.14, even though the smaller read still saves 448 KiB. If finding the selection adds another 30 ms request that cannot overlap anything else, the full read finishes first.</p>
 
-    <h2 id="tpch">Results across queries</h2>
-    <p>Total elapsed time and the <a class="term" data-term="geomean" href="glossary.html#g-geomean">geometric mean</a> of speedups answer different questions. In this example one query drops from 60 to 30 ms and a second rises from 5 to 10 ms. Running the pair in sequence takes 40 ms instead of 65. The geometric mean of the two ratios is √(2 × 0.5) = 1. The longer query accounts for most of the time saved.</p>
+    <h2 id="tpch">How we benchmark ScanDAL</h2>
+    <p>Small single-file benchmarks are useful during development, yet they mislead about real scans: fixed startup costs and single round trips dominate, and one file per table completely hides what planners and pushdowns lose when footers are still unread. Our measurement rules are strict:</p>
+    <ul>
+      <li><strong>Real scale and multi-file tables:</strong> published benchmarks use <strong>SF10 or larger</strong> for TPC-H and TPC-DS and <strong>all 100 million rows</strong> for ClickBench, split across multiple files per table as real tables are, on both local disks and object storage (always stating when object storage is simulated).</li>
+      <li><strong>One worker up to hardware core count:</strong> we measure scaling from 1 worker up to the physical core count, never oversubscribed beyond it.</li>
+      <li><strong>Paired A/B on the same cores:</strong> comparing two builds alternates both on the same pinned cores (good to ~1–2% even on a busy machine), treating differences under ~3% as noise.</li>
+      <li><strong>Both geomean and total time:</strong> the <a class="term" data-term="geomean" href="glossary.html#g-geomean">geometric mean</a> of per-query ratios weights each query equally, while total elapsed time shows where wall-clock time actually went—for example, cutting one query from 60 to 30 ms while another regresses from 5 to 10 ms gives geomean 1.0× yet saves 25 ms overall.</li>
+      <li><strong>Exact result equivalence:</strong> every benchmark verifies full answer equality—checking row multiplicity, nulls and ordering—before accepting a timing.</li>
+    </ul>
 
-    <h3 id="clickbench">Metadata costs</h3>
-    <p>A scan can answer <code>COUNT(*)</code> from exact visible row counts. Zero data reads is consistent with a cold start that opens every footer. The trace distinguishes metadata requests from data requests and records actual transferred bytes separately from object size. A simulator that charges the full file size for a metadata lookup can make the cost of discovery dominate the comparison.</p>
+    <h3 id="results">Suite results</h3>
+    <p>Full multi-file SF10+ measurements comparing ScanDAL against each engine’s built-in readers across DataFusion and DuckDB are currently underway. We do not carry over numbers from earlier prototypes or smaller scales:</p>
+    <div class="tbl-scroll">
+      <table class="tbl stack">
+        <thead><tr><th>Engine &amp; format</th><th>TPC-H SF10</th><th>ClickBench (100M)</th><th>TPC-DS SF10</th></tr></thead>
+        <tbody>
+          <tr><td data-th="Engine &amp; format">DataFusion · Parquet</td><td data-th="TPC-H SF10">pending</td><td data-th="ClickBench (100M)">pending</td><td data-th="TPC-DS SF10">pending</td></tr>
+          <tr><td data-th="Engine &amp; format">DataFusion · Vortex</td><td data-th="TPC-H SF10">pending</td><td data-th="ClickBench (100M)">pending</td><td data-th="TPC-DS SF10">pending</td></tr>
+          <tr><td data-th="Engine &amp; format">DataFusion · Lance</td><td data-th="TPC-H SF10">pending</td><td data-th="ClickBench (100M)">pending</td><td data-th="TPC-DS SF10">pending</td></tr>
+          <tr><td data-th="Engine &amp; format">DuckDB · Parquet</td><td data-th="TPC-H SF10">pending</td><td data-th="ClickBench (100M)">pending</td><td data-th="TPC-DS SF10">pending</td></tr>
+          <tr><td data-th="Engine &amp; format">DuckDB · Vortex</td><td data-th="TPC-H SF10">pending</td><td data-th="ClickBench (100M)">pending</td><td data-th="TPC-DS SF10">pending</td></tr>
+          <tr><td data-th="Engine &amp; format">DuckDB · Lance</td><td data-th="TPC-H SF10">pending</td><td data-th="ClickBench (100M)">pending</td><td data-th="TPC-DS SF10">pending</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Nor are traditional SQL suites the whole story: point lookups and shuffled training epochs exercise <code>Gather</code>, block-level skipping (<code>Codec::block_end</code>) and cross-batch caching in ways TPC-H and ClickBench never touch, so we judge features by the workloads that need them.</p>
 
-    <h3 id="duckdb">Host overhead and scaling</h3>
-    <p>Replaying the same request and completion sequence with equal grants helps isolate the cost of driving the scan under two hosts. Comparing complete SQL queries answers a broader question because expression translation, output conversion and the operators that remain in each engine can all change elapsed time.</p>
-    <p>A drop in <a href="parallel.html#scale">scaling efficiency</a> has several possible causes. One busy worker at the end of a trace points to skew or a serial merge. Four workers waiting for the same read point to a shared dependency.</p>
-
-    <h3 id="measured-overlap">When an aggregate limits parallelism</h3>
-    <p>Consider <code>SELECT SUM(adv_engine_id), COUNT(*), AVG(region_id) FROM hits</code> on ten million synthetic rows. Can workers safely add values in different orders?</p>
-    <p>Scandal uses the row count and column bounds to check. Ten million Int32 values fit in an Int64 sum. The region IDs range from 0 to 249, so even their largest possible sum here is exactly representable in Float64. Workers can accumulate partial sums independently and combine them before the final division.</p>
-    <p>Compare CB-Q2 with the individual SUM and AVG controls in the <a href="../benchmark-archive.html#scaling">physical core sweep</a>. Look at both elapsed time and speedup. A reader with a low single-core cost can finish first even when its speedup is smaller.</p>
-
-    <h2 id="rules">The cost of an optimization</h2>
-    <p>A comparison between a Bloom lookup and a direct scan holds the snapshot, predicate, cache state, memory grant and storage conditions fixed. The fraction of negative lookups tells us how often the index avoids data reads. A possible hit still requires a data read. Its timing shows how much delay the lookup adds when it fails to exclude the block. Repeating the comparison with a busy queue and an empty one separates the work saved from the latency hidden.</p>
-
-    <h3 id="losses">Planning overhead</h3>
-    <p>A contiguous read with the same decoder is a useful control for a dense projection. Holding bytes fixed while increasing the number of blocks exposes per-block overhead. A lazy table needs a different control. Holding the first matching file fixed while adding unopened files tests whether initial planning depends on the entire directory. A growing allocation count before the first submission suggests eager construction of layout or work records.</p>
-
-    <h3 id="correctness">Result equivalence</h3>
-    <p>We check multiplicity in every comparison and ordering whenever the query requires it. Checking the final sum alone can miss a duplicated $500 purchase and an omitted $500 purchase. Comparing qualifying positions catches the error.</p>
-
-    <h3 id="limits">Limits of the model</h3>
-    <p>The examples isolate one cost at a time. In an end-to-end run, requests can compete for bandwidth, decompression can overlap storage, and the consumer can retain output. Repeated runs with the same input and sink expose variation in both median and tail latency.</p>
-
-    <h3 id="related">Avoided reads</h3>
-    <p>Two runs can exclude the same regions and transfer different numbers of bytes. Comparing the time of each proof with the <a href="execution.html#timing">submission and decode times</a> distinguishes avoided transfers from avoided computation. A shared transfer counts as avoided only if all of its consumers release it before submission.</p>
+    <h2 id="rules">Honest surprises</h2>
+    <p>Whenever a benchmark turns up a surprising regression, we treat it as a bug in our model rather than adding a per-query special case. If a finer page-index refinement slows down a scan, that is an engine defect in the time model—not a reason to hide pages from the planner. If a cold single-file query loses to a stripped-down loop, checking <code>Stats</code> tells us immediately whether the extra time went into metadata reads, bridged bytes, decode overhead or lock contention.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>

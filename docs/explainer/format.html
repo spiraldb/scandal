@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <script src="appearance.js"></script>
-<title>Implementing a format · The Scandal Explainer</title>
+<title>Implementing a format · The ScanDAL Explainer</title>
 <link rel="icon" href="assets/favicon.svg">
 <link rel="stylesheet" href="styles.css">
 </head>
@@ -16,86 +16,97 @@
   <header class="chapter-head">
     <p class="eyebrow"><a href="index.html#part-5">Part V — Integration</a> · Chapter 19</p>
     <h1>Implementing a format</h1>
-    <p class="lede">A format can participate in a scan with just one leaf that decodes the entire file. Each bit of structure we expose beyond that gives the planner another opportunity to avoid work.</p>
+    <p class="lede">A format reader in ScanDAL is completely declarative: export one <code>Format</code> value, parse your footer in a pure <code>Cell</code>, and return a <code>Plan</code> tree. Whole-column decoding is enough to get started; every extra piece of structure you expose unlocks more planner optimizations automatically.</p>
   </header>
   <nav class="toc" aria-label="On this page"></nav>
   <section class="prose">
 
-    <h2 id="leaf">A minimal decoder</h2>
-    <p>File P contains eight rows in 416 bytes. We know the schema and row count, so we can describe the whole file as a single struct array. The simplified <code>LeafNode</code> interface separates locating the bytes from decoding them. That gives the scheduler a chance to combine reads from several leaves before any decoder runs.</p>
-    <pre><code>trait LeafNode {
-    fn row_count(&amp;self) -&gt; u64;
-    fn dtype(&amp;self) -&gt; &amp;DType;
-    fn reads(&amp;self, rows: &amp;RowSet, out: &amp;mut Vec&lt;IoRequest&gt;);
-    fn decode(&amp;self, rows: &amp;RowSet,
-              bufs: &amp;ReadBuffers, cx: &amp;mut DecodeContext&lt;'_&gt;)
-              -&gt; VortexResult&lt;ArrayRef&gt;;
-}</code></pre>
-    <p>Our first implementation requests [0, 416) for any nonempty selection. The host supplies those bytes and the scratch space. We decode the struct and return the selected positions in increasing physical order. A caller that needs duplicates or a different order retains a <a href="domains.html#selection">gather permutation</a>.</p>
+    <h2 id="leaf">Exporting a <code>Format</code> and parsing the footer</h2>
+    <p>A single-table file format exports one <code>Format</code> constant naming the format, its file extensions (without dots) and a pure callback that turns the file’s trailing byte <code>Span</code> (typically the last 64 KiB) into a <code>Cell&lt;Arc&lt;Plan&gt;&gt;</code>:</p>
+    <pre><code>use scandal_next::format::Format;
 
-    <h2 id="columns">Field access</h2>
-    <p>To let the planner prune fields, we can replace the single leaf with a <code>Struct</code> containing one leaf per field. Scandal follows the dependencies of the projection and filter expressions to find the leaves it needs. We can apply exactly the same trick to a nested struct.</p>
-    <p>The <a href="trace.html#timeline">scan timelines</a> use this byte layout for file P. The directory and country dictionary are already in memory.</p>
+pub const FORMAT: Format = Format::new("tablet", &amp;["tablet"], |tail, _| open_tail(tail));</code></pre>
+    <p>Two optional modifiers refine that promise: <code>.aligned(alignment)</code> asks hosts for aligned read buffers (Vortex asks for 64-byte alignment), and <code>.dense()</code> promises that every physical row position in <code>0..plan.rows()</code> exists before table-level deletes—enabling zero-open <code>COUNT(*)</code> from manifest counts (checked at open time).</p>
+    <p>Inside <code>open_tail</code>, <code>Cell::read((tail, None::&lt;Span&gt;), ...)</code> parses the trailer synchronously. If the footer fits inside the initial 64 KiB suffix, it returns <code>Step::Ready(Arc::new(plan), weight)</code> immediately. If the footer is larger, it returns <code>Step::More(missing_prefix)</code> and runs once more when the prefix lands. Calling <code>plan.holding_bytes(object, tail_offset, tail)</code> lends those already-fetched bytes to later column or index reads without another I/O.</p>
+
+    <h2 id="columns">From whole-buffer columns to a custom <code>Codec</code></h2>
+    <p>To get a working reader in an afternoon, start with <code>Plan::group</code> (or <code>Plan::concat</code> of row groups) and <code>ColumnPlan::array(rows, dtype, span, |bytes| ...)</code>, which decodes a whole leaf into a Vortex <code>ArrayRef</code>. That already gets field pruning, parallel reads, coalescing, caching and integration with DataFusion, DuckDB, Iceberg and Lance tables.</p>
+    <p>When a column supports selective decoding or shares one decompression step across batches, implement <a class="term" data-term="codec" href="glossary.html#g-codec"><code>Codec</code></a>. Here is a minimal fixed-width little-endian <code>i64</code> codec modeled on our <a href="interface.html#bytes">packed prices</a> (and <code>scandal-next-tablet</code>’s <code>Fixed&lt;T&gt;</code>):</p>
+    <pre><code>impl Codec for FixedI64 {
+    type Inputs = Span;
+    type Opened = ByteBuffer;
+
+    fn dtype(&amp;self) -&gt; DType {
+        DType::Primitive(PType::I64, Nullability::NonNullable)
+    }
+
+    fn open(&amp;self, _: u32, bytes: &amp;ByteBuffer) -&gt; VortexResult&lt;Opening&lt;Self&gt;&gt; {
+        Ok(Step::Ready(bytes.clone(), 0)) // weight 0: read buffer already charged
+    }
+
+    fn cuts(&amp;self, _: u32, _: Option&lt;&amp;ByteBuffer&gt;) -&gt; Cuts {
+        Cuts::Anywhere
+    }
+
+    fn decode(&amp;self, run: Run&lt;'_, ByteBuffer&gt;, _: &amp;mut ExecutionCtx) -&gt; VortexResult&lt;ArrayRef&gt; {
+        let mut out = Vec::new();
+        for piece in run.iter() {
+            for (k, row) in piece.rows.clone().enumerate() {
+                if piece.mask.value(k) {
+                    let at = usize::try_from(row)? * 8;
+                    out.push(i64::from_le_bytes(piece.opened[at..at + 8].try_into()?));
+                }
+            }
+        }
+        Ok(PrimitiveArray::from_iter(out).into_array())
+    }
+}</code></pre>
+    <p>Notice what <code>Codec</code> separates: <code>open</code> runs once per leaf (for example, decompressing a Zstd page), <code>cuts</code> tells ScanDAL whether rows can be sliced freely (<code>Cuts::Anywhere</code>) or must decode intact (<code>Cuts::Whole</code>), optional <code>block_end</code> exposes skippable inner blocks (like Lance mini-blocks for <code>Gather</code>), and <code>decode</code> fuses compatible adjacent leaves into a single <code>Run</code>.</p>
+
+    <h2 id="offers">Optional structure and what each piece buys</h2>
+    <p>Once your minimal reader passes tests, every additional structure or evidence hook you expose unlocks engine optimizations without adding a line of scheduling code to your format:</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
-        <thead><tr><th>Field</th><th>Span</th><th>Encoding</th></tr></thead>
+        <thead><tr><th>Optional hook</th><th>API</th><th>What ScanDAL does with it</th></tr></thead>
         <tbody>
-          <tr><td data-th="Field">Country</td><td data-th="Span">[0, 8)</td><td data-th="Encoding">One dictionary code per row</td></tr>
-          <tr><td data-th="Field">Quantity</td><td data-th="Span">[8, 16) and [16, 17)</td><td data-th="Encoding">Eight integers and one validity byte</td></tr>
-          <tr><td data-th="Field">Price</td><td data-th="Span">[24, 88)</td><td data-th="Encoding">Eight 64-bit integers</td></tr>
-          <tr><td data-th="Field">Customer ID</td><td data-th="Span">[88, 120)</td><td data-th="Encoding">Eight 32-bit integers</td></tr>
-          <tr><td data-th="Field">Score</td><td data-th="Span">[120, 152)</td><td data-th="Encoding">Eight 32-bit integers</td></tr>
-          <tr><td data-th="Field">Description</td><td data-th="Span">[160, 416)</td><td data-th="Encoding">Eight fixed 32-byte slots</td></tr>
+          <tr><td data-th="Optional hook">Coarse-to-fine pages</td><td data-th="API"><code>ColumnPlan::packed</code>, <code>Plan::with_refine</code></td><td data-th="What ScanDAL does with it">Fetches page indexes only when the time model predicts refining beats reading the coarse chunk.</td></tr>
+          <tr><td data-th="Optional hook">First-class dictionaries</td><td data-th="API"><code>ColumnPlan::dict</code>, <code>read_entries</code></td><td data-th="What ScanDAL does with it">Evaluates predicates on entry tables first; skips codes when entries rule out or settle all rows.</td></tr>
+          <tr><td data-th="Optional hook">Separate validity</td><td data-th="API"><code>ColumnPlan::nullable</code></td><td data-th="What ScanDAL does with it">Answers <code>IS NULL</code> / <code>IS NOT NULL</code> and null-only checks without reading value pages.</td></tr>
+          <tr><td data-th="Optional hook">Lists &amp; list views</td><td data-th="API"><code>ColumnPlan::list</code></td><td data-th="What ScanDAL does with it">Answers <code>list_len</code> from offsets alone, pushes element filters down and cuts <code>UNNEST</code> on <code>LIMIT</code>.</td></tr>
+          <tr><td data-th="Optional hook">Row-level deletes</td><td data-th="API"><code>Plan::deletes</code>, <code>Plan::deleting</code>, <code>selected_flags</code></td><td data-th="What ScanDAL does with it">Masks deleted rows without renumbering addresses; derives live count bounds.</td></tr>
+          <tr><td data-th="Optional hook">Zone statistics</td><td data-th="API"><code>Evidence::Zones</code>, <code>ZoneTable</code></td><td data-th="What ScanDAL does with it">Prunes groups/pages, proves conjuncts true, folds aggregates and guides Top-N visit order.</td></tr>
+          <tr><td data-th="Optional hook">Membership &amp; order</td><td data-th="API"><code>Evidence::Membership</code>, <code>Sorted</code>, <code>Index</code></td><td data-th="What ScanDAL does with it">Bloom/dictionary/bucket exclusions, sorted <code>IN</code> search, snapshot-verified candidate bitmaps.</td></tr>
+          <tr><td data-th="Optional hook">Scoping &amp; cross-scan reuse</td><td data-th="API"><code>Plan::holding</code>, <code>Cell::keyed</code>, <code>keyed_range</code></td><td data-th="What ScanDAL does with it">Shares metadata across siblings and caches parsed values in <code>values::Store</code> across scans.</td></tr>
+          <tr><td data-th="Optional hook">Table-format bindings</td><td data-th="API"><code>with_iceberg_ids</code>, <code>with_physical_columns</code>, <code>Children::typed</code></td><td data-th="What ScanDAL does with it">Lets Iceberg bind by field ID, Lance tables by physical column, and decode directly into promoted types.</td></tr>
         </tbody>
       </table>
     </div>
-    <p>The price leaf can serve <code>SELECT price FROM orders_p</code> with a single 64-byte request. For a sparse selection its address calculation depends on which positions survive. These two Rust methods implement the single-row calculation and decode for signed little-endian prices, omitting the surrounding trait and array builder.</p>
 
-    <pre><code>struct Prices;
+    <h3 id="lazy">Four invariants every format must obey</h3>
+    <ol>
+      <li><strong>Pure and synchronous:</strong> no I/O, no thread spawns, no clock reads and no locking across waits inside cells or codecs.</li>
+      <li><strong>Disjoint co-needed inputs:</strong> among byte spans that can be needed together, no byte of an object appears twice—share overlapping bytes through a <code>Cell</code> (alternatives via <code>with_refine</code> may cover the same bytes).</li>
+      <li><strong>Exact counts and types:</strong> every leaf, concat child, struct field, validity plan and delete mask must match its declared row count and <code>DType</code>.</li>
+      <li><strong>Sound evidence:</strong> lower bounds may round down and <code>InclusiveUpper</code> may round up; set <code>min_exact</code>/<code>max_exact</code> only when attained; supply <code>nan_count</code> before float comparisons can prove true; never let <code>Membership::excludes</code> reject a stored value. A format answers for its statistics.</li>
+    </ol>
 
-impl Prices {
-    fn bytes(row: usize) -&gt; Option&lt;std::ops::Range&lt;usize&gt;&gt; {
-        if row &gt;= 8 { return None; }
-        let start = 24 + 8 * row;
-        Some(start..start + 8)
-    }
+    <h2 id="register">Registering a format and reader sizes</h2>
+    <p>Hosts accept one explicit, validated <code>Formats</code> list (<code>scandal_next_formats::defaults()</code> includes Arrow IPC, Lance, Parquet and Vortex). Extending it with your custom format wires it into DataFusion, DuckDB, Iceberg and Lance tables in three lines:</p>
+    <pre><code>let formats = scandal_next_formats::defaults().with(my_format::FORMAT)?;
+scandal_next_datafusion::register_table_functions_with(&amp;ctx, formats.clone())?;
+db.register_next_formats_with(session, formats)?;</code></pre>
+    <p>How much code does a format reader take? Measured in non-test, non-comment lines of Rust (delegating low-level decompression/parsers to existing format crates where available): <code>scandal-next-tablet</code> (self-contained binary format with custom codecs, dicts, lists, validity, deletes and zones) is <strong>542 lines</strong>; Arrow IPC is <strong>687</strong>; Vortex is <strong>1,093</strong>; Iceberg table layer is <strong>1,276</strong>; DuckDB files is <strong>1,310</strong>; Lance files + table is <strong>2,639</strong>; and Parquet (with V1/V2 pages, page indexes, Bloom filters, nested structs/lists/maps and Arrow fallback) is <strong>4,368 lines</strong>.</p>
 
-    fn decode(input: &amp;[u8]) -&gt; Result&lt;i64, std::array::TryFromSliceError&gt; {
-        Ok(i64::from_le_bytes(input.try_into()?))
-    }
-}</code></pre>
-    <p>For position 5, <code>Prices::bytes(5)</code> returns <code>Some(64..72)</code>. The scheduler can combine this range with another request. The host then supplies the exact eight-byte slice to the decoder.</p>
-    <pre><code>Offset      64 65 66 67 68 69 70 71
-Hex bytes   f4 01 00 00 00 00 00 00
-Price       244 + 1 × 256 = 500</code></pre>
-    <p>Converting the slice to an eight-byte array rejects a short read. Returning an empty array on a short read is particularly unhelpful here, since the query can finish successfully with a slightly smaller sum. The caller also treats an out-of-range position as an error.</p>
-    <p>With <a href="interface.html#bytes">block compression</a>, the leaf translates a requested position into a block read and an index within the decoded array. This changes both methods without changing the selection the planner supplies.</p>
-
-    <h2 id="lazy">Lazy metadata</h2>
-    <p>A table format exposes a sequence of lazy children, each with a file version and any known extent. To serve an ordered prefix, the scan opens only enough children to establish the first visible rows. An earlier child of unknown extent can delay delivery even if later children are ready.</p>
-    <p>A file replacement at the same path needs a new identity. Otherwise a cached byte range for an older version can silently select a different price. Object handles belong to an individual run, so two hosts can open the same version through different storage APIs.</p>
-
-    <h2 id="offers">Optional capabilities</h2>
-    <p>For the revenue query, a bound on <code>quantity</code> can exclude an entire block, while an index can narrow a selection within it. Each capability applies to a specific region. In this file, A contains quantities 1 and 8, B contains 15 and 30, and both rows in B ship to the US. The final row of the table also uses the score bounds of a second file H for the ranking query.</p>
-    <div class="tbl-scroll">
-      <table class="tbl stack">
-        <thead><tr><th>Format capability</th><th>New legal action</th><th>Failure case to check</th></tr></thead>
-        <tbody>
-          <tr><td data-th="Format capability">Quantity upper bound</td><td data-th="New legal action">Prune A at 8.</td><td data-th="Failure case to check">An estimate of 8 cannot rule out 11.</td></tr>
-          <tr><td data-th="Format capability">Minimum and null count</td><td data-th="New legal action">Prove <code>quantity &gt; 10</code> for B.</td><td data-th="Failure case to check">A nullable parent can invalidate the proof.</td></tr>
-          <tr><td data-th="Format capability">Country bitmap</td><td data-th="New legal action">Restrict comparisons to US positions.</td><td data-th="Failure case to check">An approximate index keeps a residual.</td></tr>
-          <tr><td data-th="Format capability">Exposed dictionary</td><td data-th="New legal action">Evaluate country on distinct entries.</td><td data-th="Failure case to check">Plain pages outside its coverage still need filtering.</td></tr>
-          <tr><td data-th="Format capability">Product sum</td><td data-th="New legal action">Merge B’s 18,750.</td><td data-th="Failure case to check">A deleted row makes the physical sum stale.</td></tr>
-          <tr><td data-th="Format capability">Specialized aggregate kernel</td><td data-th="New legal action">Accumulate frequencies without expanding rows.</td><td data-th="Failure case to check">Respect nulls and overflow for the requested function.</td></tr>
-          <tr><td data-th="Format capability">Ordered bounds</td><td data-th="New legal action">Start ranking with H.</td><td data-th="Failure case to check">Bounds alone don’t sort the rows inside H.</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p>The format gives the scope, precision and acquisition cost of each offer. A missing statistic simply leaves the planner with the original leaf operation. A truncated stream required by that operation is an error. Treating a failed decode as an empty selection can silently reduce the sum.</p>
-
-    <h2 id="test">A reference decoder</h2>
-    <p>The whole-file decoder supplies a reference result for each optimization. Removing the stored product sum changes the reads but preserves the result. Deleting a contributing row changes the result and tests whether the optimized path rejects a stale partial. Comparing both paths on the same snapshot distinguishes an error in coverage from a decoding error.</p>
-    <p>The <a href="engine.html#embed">engine adapter</a> sees the same price field whether it comes from the whole struct, a contiguous array or a compressed stream. It can bind the field once and leave the choice of access method to the scan.</p>
+    <h2 id="test">Auditing and testing a reader</h2>
+    <p>ScanDAL ships a built-in structural and statistical auditor behind the <code>audit</code> feature (<code>scandal_next::audit::file</code> / <code>audit</code>). It eagerly walks every node of your plan and verifies:</p>
+    <ul>
+      <li>no dependency cycles in cells or plans,</li>
+      <li>disjoint byte spans among co-needed inputs,</li>
+      <li>every <code>holding_bytes</code> slice matches the underlying object bytes,</li>
+      <li>every <code>with_refine</code> plan produces identical rows, addresses and deletes to its coarse parent, and</li>
+      <li>every <code>ZoneTable</code> matches the decoded column’s true min, upper bound, attainment flags, null count, NaN count and sum.</li>
+    </ul>
+    <p>Because <code>audit</code> decodes leaves with an all-true mask, pair it with real scan tests across skewed selectivities (<code>0%</code>, <code>0.1%</code>, <code>50%</code>, <code>99.9%</code>, <code>100%</code>), partial <code>Query::rows</code> masks, and different <code>LinkEstimate</code> profiles—checking both output equivalence against a reference reader and <code>scan.stats()</code> read counts.</p>
   </section>
 </main>
 <div id="sp-chapter-foot"></div>
