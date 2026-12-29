@@ -11,7 +11,7 @@ use vortex_array::scalar::NumericOperator;
 use vortex_array::scalar_fn::builtin::numeric::Numeric;
 use vortex_array::scalar_fn::{Arity, ChildName, ExecutionArgs, ScalarFnId, ScalarFnVTable};
 use vortex_array::{ArrayRef, ExecutionCtx, IntoArray, match_each_decimal_value_type};
-use vortex_buffer::Buffer;
+use vortex_buffer::{Buffer, BufferMut};
 use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 use vortex_expr::{Expression, ScalarFnExprExt};
 use vortex_mask::Mask;
@@ -203,21 +203,21 @@ impl Output {
         let l = Operand::<W>::new(left, &mask)?;
         let r = Operand::<W>::new(right, &mask)?;
         match_each_decimal_value_type!(self.dtype.canonical_values_type(), |T| {
-            let values = (0..left.len())
-                .map(|i| {
-                    let (a, b) = (l.at(i), r.at(i));
-                    match self.op {
-                        NumericOperator::Add => a.checked_add(&b),
-                        NumericOperator::Sub => a.checked_sub(&b),
-                        NumericOperator::Mul => a.checked_mul(&b),
-                        _ => unreachable!(),
-                    }
-                    .and_then(<T as BigCast>::from)
-                    .or_else(|| (!mask.value(i)).then_some(T::default()))
-                    .ok_or_else(|| vortex_err!("decimal overflow"))
-                })
-                .collect::<VortexResult<Buffer<T>>>()?;
-            Ok(DecimalArray::try_new(values, self.dtype, validity, ctx)?.into_array())
+            let mut values = BufferMut::<T>::with_capacity(left.len());
+            for i in 0..left.len() {
+                let (a, b) = (l.at(i), r.at(i));
+                let value = match self.op {
+                    NumericOperator::Add => a.checked_add(&b),
+                    NumericOperator::Sub => a.checked_sub(&b),
+                    NumericOperator::Mul => a.checked_mul(&b),
+                    _ => unreachable!(),
+                }
+                .and_then(<T as BigCast>::from)
+                .or_else(|| (!mask.value(i)).then_some(T::default()))
+                .ok_or_else(|| vortex_err!("decimal overflow"))?;
+                values.push(value);
+            }
+            Ok(DecimalArray::try_new(values.freeze(), self.dtype, validity, ctx)?.into_array())
         })
     }
 }

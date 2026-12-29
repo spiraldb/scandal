@@ -237,15 +237,7 @@ fn projected_add() {
 }
 #[test]
 fn projected_mul() {
-    for seed in (4..1000).step_by(5) {
-        let mut rng = Random(seed);
-        let _ = rng.yes();
-        if rng.yes() {
-            case(seed).unwrap();
-            return;
-        }
-    }
-    panic!("no multiplication");
+    case(79).unwrap()
 }
 
 #[test]
