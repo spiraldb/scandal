@@ -42,7 +42,7 @@ let mut worker = scan.worker();
 // Drive worker.step(|| clock_ns()) and scan.next_read(clock_ns())</code></pre>
 
     <h2 id="drivers">DataFusion and DuckDB today</h2>
-    <p>ScanDAL ships two full SQL host integrations sharing the same default <code>Formats</code> registry (Arrow IPC, Lance, Parquet and Vortex, extensible via <code>*_with_formats</code> / <code>register_next_formats_with</code>):</p>
+    <p>DataFusion and DuckDB accept an explicit <code>Formats</code> registry. The executable chooses which file and table readers to include. A table and file can share a name. With both Lance readers registered, <code>next_lance</code> opens a dataset and <code>next_lance_file</code> opens a file.</p>
     <div class="tbl-scroll">
       <table class="tbl stack">
         <thead><tr><th>Host</th><th>SQL functions &amp; entry points</th><th>Pushed down today</th><th>Current limits (be upfront)</th></tr></thead>
@@ -66,7 +66,7 @@ let mut worker = scan.worker();
     <h3 id="agreement">Registering in DataFusion</h3>
     <pre><code>let state = register_rules(SessionStateBuilder::new().with_default_features()).build();
 let ctx = SessionContext::new_with_state(state);
-register_table_functions(&amp;ctx)?;
+register_table_functions(&amp;ctx, scandal_next_formats::defaults())?;
 
 let df = ctx
     .sql("SELECT COUNT(*) FROM next_parquet('data/lineitem.parquet') WHERE l_quantity &lt; 24")
