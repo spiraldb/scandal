@@ -6902,6 +6902,7 @@ dependencies = [
  "vortex-functions",
  "vortex-mask",
  "vortex-session",
+ "vortex-uuid",
 ]
 
 [[package]]

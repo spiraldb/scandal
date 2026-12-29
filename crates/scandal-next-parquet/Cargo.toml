@@ -22,6 +22,7 @@ scandal-next = { path = "../scandal-next" }
 crc32fast = "1"
 vortex-parquet-variant.workspace = true
 vortex-temporal.workspace = true
+vortex-uuid.workspace = true
 smallvec = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true, features = ["arrow"] }

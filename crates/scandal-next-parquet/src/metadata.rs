@@ -27,19 +27,16 @@ pub(crate) fn arrow_field_to_vortex_dtype(
     session: &VortexSession,
 ) -> VortexResult<DType> {
     let nullability: Nullability = field.is_nullable().into();
-    if field.extension_type_name().is_some() {
+    if let Some(name) = field.extension_type_name() {
         return match session.arrow().from_arrow_field(field) {
-            Ok(dt) => Ok(dt),
-            Err(err) => {
-                // If the caller passed a bare `VortexSession::empty()` without `vortex-uuid`
-                // initialized, degrade `FixedSizeBinary(N)` gracefully to `DType::Binary`
-                // instead of failing file open.
-                if matches!(field.data_type(), DataType::FixedSizeBinary(_)) {
-                    Ok(DType::Binary(nullability))
-                } else {
-                    Err(err)
-                }
+            // Unknown fixed-width extensions still have readable binary storage.
+            Err(_)
+                if name != "arrow.uuid"
+                    && matches!(field.data_type(), DataType::FixedSizeBinary(_)) =>
+            {
+                Ok(DType::Binary(nullability))
             }
+            result => result,
         };
     }
 

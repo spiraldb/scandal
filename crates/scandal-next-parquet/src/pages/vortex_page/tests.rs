@@ -28,16 +28,14 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use super::decode::{PageAccumulator, PageLayout};
-use super::{
-    PageValidity, ParquetPage, ParquetPageData, ParquetPageDict, register_parquet_page_kernels,
-};
+use super::{PageValidity, ParquetPage, ParquetPageData, ParquetPageDict, initialize_session};
 use crate::metadata::ParquetSchemaMap;
 use crate::pages::array_reader::try_decode_flat_column_via_array_reader;
 use scandal_next::session::new_scan_session;
 
 fn test_session() -> VortexSession {
     let session = VortexSession::empty();
-    register_parquet_page_kernels(&session);
+    initialize_session(&session);
     session
 }
 

@@ -136,7 +136,7 @@ fn open_file(
 ) -> Cell<Arc<Plan>> {
     let object = tail.object;
     let len = tail.offset + u64::from(tail.len);
-    crate::pages::vortex_page::register_parquet_page_kernels(session);
+    crate::pages::vortex_page::initialize_session(session);
     let session = session.clone();
     let decode = session.clone();
     let parsed = Cell::read((tail, None::<Span>), move |(last, prefix)| {

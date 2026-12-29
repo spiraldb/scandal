@@ -87,6 +87,10 @@ impl ParquetPageDecoder {
                     PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
                 )
             }
+            DType::FixedSizeList(elem, _, _) => {
+                phys == PhysicalType::FIXED_LEN_BYTE_ARRAY
+                    && matches!(elem.as_ref(), DType::Primitive(PType::U8, _))
+            }
             DType::Extension(ext) => {
                 if phys == PhysicalType::INT96 {
                     matches!(ext.storage_dtype(), DType::Primitive(PType::I64, _))
