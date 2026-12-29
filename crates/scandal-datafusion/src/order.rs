@@ -38,11 +38,20 @@ impl ScandalTable {
     pub(crate) fn properties(
         &self,
         output: SchemaRef,
-        projection: &[usize],
+        column: impl Fn(usize) -> Option<usize>,
         predicates: &[PushedPredicate],
     ) -> Result<EquivalenceProperties> {
         let mut eq = EquivalenceProperties::new(Arc::clone(&output));
-        for (slot, &index) in projection.iter().enumerate() {
+        for slot in 0..output.fields().len() {
+            let Some(index) = column(slot) else { continue };
+            if index == self.0.schema.fields().len() {
+                // The virtual address increases across directory lanes.
+                eq.add_ordering([PhysicalSortExpr::new_default(Arc::new(Column::new(
+                    output.field(slot).name(),
+                    slot,
+                )))]);
+                continue;
+            }
             let declared = self.3.filter(|(i, _)| *i == index).map(|(_, order)| order);
             if let Some(options) = self.order(&self.0.plan, FieldOrdinal(index), declared) {
                 eq.add_ordering([PhysicalSortExpr {
@@ -57,7 +66,9 @@ impl ScandalTable {
                 let [value] = clause.literals.as_slice() else {
                     continue;
                 };
-                let Some(slot) = projection.iter().position(|i| *i == clause.column.0) else {
+                let Some(slot) =
+                    (0..output.fields().len()).find(|&i| column(i) == Some(clause.column.0))
+                else {
                     continue;
                 };
                 let field = output.field(slot);

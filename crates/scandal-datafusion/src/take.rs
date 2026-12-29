@@ -7,6 +7,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
 use datafusion::common::Result;
 use datafusion::execution::TaskContext;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use futures::future::{BoxFuture, FutureExt, poll_fn};
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::task::AtomicWaker;
@@ -27,6 +28,7 @@ pub struct Take {
     wake: Arc<AtomicWaker>,
     reads: FuturesUnordered<BoxFuture<'static, ()>>,
     done: bool,
+    metrics: Option<(ExecutionPlanMetricsSet, usize)>,
     export: ArrowBatchExport,
     ctx: ExecutionCtx,
 }
@@ -109,6 +111,7 @@ impl ScandalTable {
             wake,
             reads: FuturesUnordered::new(),
             done: false,
+            metrics: None,
             export: ArrowBatchExport::identity(schema, &t.session),
             ctx: t.session.create_execution_ctx(),
         })
@@ -116,6 +119,10 @@ impl ScandalTable {
 }
 
 impl Take {
+    pub(crate) fn report_to(&mut self, metrics: ExecutionPlanMetricsSet, partition: usize) {
+        self.metrics = Some((metrics, partition));
+    }
+
     pub fn announce(&mut self, id: u64, positions: Arc<[u64]>) -> Result<()> {
         self.gather
             .announce(id, positions)
@@ -198,8 +205,9 @@ impl Take {
                 let span = files.0.span(&read).map_err(to_df)?;
                 self.reads.push(
                     async move {
+                        let sent = now();
                         let result = files.read(span).await;
-                        read.complete(now(), result);
+                        read.complete_timed(sent, now, result);
                     }
                     .boxed(),
                 );
@@ -215,6 +223,19 @@ impl Drop for Take {
     fn drop(&mut self) {
         if !self.done {
             self.stop()
+        }
+        if let Some((metrics, partition)) = &self.metrics {
+            let stats = self.stats();
+            for (name, value) in [
+                ("reads", stats.reads),
+                ("bytes_read", stats.bytes_read),
+                ("pages_decoded", stats.pages_decoded),
+                ("bytes_decoded", self.gather.decoded()),
+            ] {
+                MetricBuilder::new(metrics)
+                    .counter(name, *partition)
+                    .add(usize::try_from(value).unwrap_or(usize::MAX));
+            }
         }
     }
 }

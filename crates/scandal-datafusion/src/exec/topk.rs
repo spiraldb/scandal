@@ -54,6 +54,8 @@ fn attach(plan: &Plan, keys: &mut [PhysicalSortExpr], fetch: usize) -> Result<Op
     }
     if let Some(scan) = plan.downcast_ref::<ScandalExec>() {
         if scan.positioned()
+            || scan.limit.is_some()
+            || scan.skip != 0
             || scan.top_n.is_some()
             || !scan.dynamic.is_empty()
             || scan.filters.iter().any(|p| p.has_residual())

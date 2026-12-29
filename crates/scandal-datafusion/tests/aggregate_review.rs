@@ -517,3 +517,100 @@ async fn decimal_above_precision_within_i128() {
         }
     }
 }
+
+#[tokio::test]
+async fn filtered_and_distinct_measures_preserve_empty_groups_and_nulls() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("t.parquet");
+    let batch = RecordBatch::try_from_iter([
+        (
+            "k",
+            Arc::new(Int64Array::from_iter_values((0..12000).map(|i| i % 3)))
+                as arrow_array::ArrayRef,
+        ),
+        (
+            "v",
+            Arc::new(Int64Array::from_iter(
+                // AVG(DISTINCT) must deduplicate again after casting to Float64.
+                (0..12000).map(|i| match i {
+                    1 | 2 => Some((1_i64 << 53) + i - 1),
+                    _ => (i % 7 != 0).then_some(i % 5),
+                }),
+            )) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&path).unwrap(),
+        batch.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let native = SessionContext::new();
+    native.register_batch("t", batch.clone()).unwrap();
+    for partitions in [1, 4] {
+        let ctx = SessionContext::new_with_state(
+            register_rules(
+                SessionStateBuilder::new()
+                    .with_config(SessionConfig::new().with_target_partitions(partitions))
+                    .with_default_features(),
+            )
+            .build(),
+        );
+        ctx.register_table(
+            "t",
+            Arc::new(
+                ScandalTable::open([path.clone()], scandal_formats::defaults())
+                    .await
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+        for (sql, reduces) in [
+            (
+                "select count(*) filter(where v>2), sum(v) filter(where k=5), avg(v) filter(where k=2) from t",
+                true,
+            ),
+            (
+                "select k, count(*) filter(where k=2), min(v) filter(where k=1), max(v) filter(where k=0), sum(v) filter(where k=1) from t group by k",
+                true,
+            ),
+            (
+                "select sum(distinct v), avg(distinct v), min(distinct v), max(distinct v), count(*) from t",
+                true,
+            ),
+            (
+                "select k, sum(distinct v) filter(where k=1), avg(distinct v) filter(where v>1), count(distinct v) filter(where k>1) from t group by k",
+                false,
+            ),
+        ] {
+            let expected = query(&native, sql, &mut 0).await.unwrap();
+            let actual = query(&ctx, sql, &mut 0).await.unwrap();
+            assert_eq!(actual, expected, "{sql}");
+            let plan = ctx
+                .sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let text = displayable(plan.as_ref()).indent(false).to_string();
+            collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+            let mut leaf = &plan;
+            while !leaf.children().is_empty() {
+                leaf = leaf.children()[0];
+            }
+            let partials = leaf.metrics().unwrap().output_rows().unwrap();
+            assert!(
+                text.contains("emit=aggregate") || text.contains("emit=group_by"),
+                "{text}"
+            );
+            assert!(
+                !reduces || partials < batch.num_rows(),
+                "{sql} returned {partials} partials: {text}"
+            );
+        }
+    }
+}

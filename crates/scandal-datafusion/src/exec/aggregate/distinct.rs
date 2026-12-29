@@ -1,5 +1,5 @@
-//! Exact COUNT(DISTINCT) for Int64. Each accumulator owns its keys until it
-//! exports a partial. Only the final aggregation may replace a set by its size.
+//! Exact Int64 sets for partial DISTINCT aggregates. DataFusion merges the sets
+//! and computes the final count, sum or average.
 
 use std::sync::Arc;
 
@@ -58,7 +58,7 @@ impl DistinctCount {
         i64::try_from(len).map_err(|_| vortex_err!("COUNT(DISTINCT) exceeds Int64"))
     }
 
-    /// Convert one Vortex partial to DataFusion's single-row `List<Int64>` state.
+    /// Convert one partial to the list type of the final accumulator.
     /// Zero-copies aligned little-endian buffers directly into Arrow `ScalarBuffer<i64>`.
     pub(super) fn arrow_state(scalar: &Scalar, target: &DataType) -> DFResult<ArrowArrayRef> {
         let DataType::List(field) = target else {
@@ -98,7 +98,7 @@ impl DistinctCount {
         Ok(Arc::new(ListArray::try_new(
             Arc::clone(field),
             OffsetBuffer::new(vec![0, end].into()),
-            Arc::new(values),
+            super::partial_array(Arc::new(values), field.data_type())?,
             None,
         )?))
     }

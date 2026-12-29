@@ -155,7 +155,7 @@ pub fn convert_raw_group_by_record_batch(
                 )?));
                 continue;
             }
-            ScandalAggExpr::CountDistinct { .. } | ScandalAggExpr::AvgSingle { .. } => {
+            ScandalAggExpr::DistinctInt64 { .. } | ScandalAggExpr::AvgSingle { .. } => {
                 return Err(DataFusionError::Internal(
                     "Unexpected scalar state inside ScanEmit::GroupBy".to_string(),
                 ));

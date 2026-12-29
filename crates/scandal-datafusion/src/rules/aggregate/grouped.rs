@@ -85,7 +85,7 @@ pub(super) fn try_rewrite_grouped_aggregate<T: AggregateSource>(
     }
 
     let Some(lowered_aggs) = try_lower_aggs_full(
-        agg.aggr_expr(),
+        agg,
         AggOutput::Grouped,
         scandal_exec.as_ref(),
         proj_exprs.as_deref(),

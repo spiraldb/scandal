@@ -14,9 +14,9 @@ use scandal::format::{Formats, Lookup, Options, Source, Table};
 use scandal::lookup::{AsyncHost, Entry, Parser, Value};
 use scandal::plan::{Cell, Plan};
 use scandal::scan::LinkEstimate;
-use scandal::seam::Load;
+
 use scandal::values::Store;
-use tokio::sync::Notify;
+
 use vortex_error::{VortexResult, vortex_err};
 use vortex_session::VortexSession;
 
@@ -36,6 +36,7 @@ pub(crate) struct Resolver<'a> {
     formats: &'a Formats,
     session: &'a VortexSession,
     store: Arc<Store>,
+    bank: Arc<scandal::scan::Memory>,
     listed: Mutex<HashMap<String, ObjectMeta>>,
 }
 
@@ -52,6 +53,7 @@ impl<'a> Resolver<'a> {
             session,
             store: Arc::clone(store),
             listed: Default::default(),
+            bank: crate::host::bank(&state.runtime_env().memory_pool),
         }
     }
     fn location(&self, path: &str) -> VortexResult<Location> {
@@ -188,7 +190,9 @@ impl AsyncHost for Resolver<'_> {
         parse: Parser,
     ) -> VortexResult<(Arc<Value>, Self::Metadata)> {
         let files = self.files(vec![path])?;
-        let value = files.whole(self.session, parse).await?;
+        let value = files
+            .whole(self.session, Arc::clone(&self.bank), parse)
+            .await?;
         Ok((value, files))
     }
     async fn read(
@@ -201,13 +205,8 @@ impl AsyncHost for Resolver<'_> {
         if immutable {
             files.0.publish_immutable();
         }
-        let load = Load::new(&cell, self.session, &[]).with_link(
-            Some(Arc::clone(&self.store)),
-            Arc::clone(&files.2),
-            crate::host::now,
-            Arc::clone(&files.0.pinned),
-        );
-        let value = files.bind_load(load, Arc::new(Notify::new())).await?;
+        let (load, progress) = files.loader(&cell, self.session, Arc::clone(&self.bank));
+        let value = files.bind_load(load, progress).await?;
         Ok((value, files))
     }
 }

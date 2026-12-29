@@ -38,6 +38,7 @@ use tempfile::TempDir;
 use crate::ScandalTable;
 use crate::exec::ScandalExec;
 
+mod filters;
 mod order;
 mod reads;
 
