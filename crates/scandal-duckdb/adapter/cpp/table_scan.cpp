@@ -717,6 +717,14 @@ unique_ptr<NodeStatistics> TableScanCardinality(ClientContext &, const FunctionD
     return out;
 }
 
+double TableScanProgress(ClientContext &, const FunctionData *, const GlobalTableFunctionState *state) {
+    if (!state) {
+        return 0;
+    }
+    const auto &global = state->Cast<TableScanGlobalState>();
+    return duckdb_table_scan_progress(global.ffi_global->DataPtr());
+}
+
 void TableScanMetrics(TableFunctionGetMetricsInput &input) {
     if (!input.global_state) {
         return;
@@ -869,6 +877,7 @@ TableFunction MakeTableScan(const shared_ptr<TableScanInfo> &info, idx_t extra_a
     fn.statistics = TableScanStatistics;
     fn.to_string = TableScanToString;
     fn.get_metrics = TableScanMetrics;
+    fn.table_scan_progress = TableScanProgress;
     if (replayable) {
         fn.serialize = TableScanSerialize;
         fn.deserialize = TableScanDeserialize;

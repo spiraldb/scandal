@@ -814,6 +814,7 @@ pub(super) enum Output {
 pub(super) struct Host {
     pub output: Output,
     pub reading: Readers,
+    estimated_bytes: f64,
     validated: OnceLock<VortexResult<()>>,
 }
 
@@ -837,6 +838,14 @@ impl Host {
         open: impl FnOnce(Config) -> VortexResult<Scan>,
         mut config: Config,
     ) -> VortexResult<Self> {
+        // Freeze the denominator before workers discover other file sizes.
+        let count = files.list.locations.len();
+        let sample = Directory::sample(count);
+        let estimated_bytes = count as f64 / sample.len().max(1) as f64
+            * sample
+                .filter_map(|i| files.list.version(i))
+                .map(|s| s.len() as f64)
+                .sum::<f64>();
         let mut file = File::new(files, context);
         if !remote {
             let slots = config.reads.min(file.files.list.locations.len());
@@ -868,10 +877,22 @@ impl Host {
             config.reader = Arc::new(move || more.ring_one());
         }
         Ok(Self {
+            estimated_bytes,
             reading: Readers::new(Reading::new(open(config)?, file, bells, pool)),
             output,
             validated: OnceLock::new(),
         })
+    }
+
+    pub(super) fn progress(&self) -> f64 {
+        if matches!(self.validated.get(), Some(Ok(()))) {
+            return 100.;
+        }
+        if self.estimated_bytes == 0. {
+            return 0.;
+        }
+        let bytes = self.reading.completed_bytes.load(Relaxed);
+        (100. * bytes as f64 / self.estimated_bytes).min(100.)
     }
 
     pub fn local(&self) -> Local {

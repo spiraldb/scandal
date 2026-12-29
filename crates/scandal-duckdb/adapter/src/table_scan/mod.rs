@@ -150,6 +150,13 @@ impl TableGlobalState {
         self.max_threads
     }
 
+    pub(crate) fn progress(&self) -> f64 {
+        match &self.engine {
+            Engine::Metadata(_) => 100.,
+            Engine::Next(host) => host.progress(),
+        }
+    }
+
     pub(crate) fn stats(&self) -> Option<scandal_next::scan::Stats> {
         match &self.engine {
             Engine::Next(host) => Some(host.reading.scan.stats()),

@@ -132,6 +132,8 @@ duckdb_vx_data duckdb_table_scan_init_global(const void *table,
 
 extern idx_t duckdb_table_scan_max_threads(const void *global);
 
+extern double duckdb_table_scan_progress(const void *global);
+
 extern void duckdb_table_scan_metrics(const void *global, duckdb_vx_string_map map);
 
 extern uint64_t duckdb_table_scan_files(const void *table);

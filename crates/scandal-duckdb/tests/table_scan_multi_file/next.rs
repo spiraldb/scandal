@@ -185,7 +185,15 @@ fn next_returns_blocked_for_http() -> VortexResult<()> {
     Ok(())
 }
 
+#[repr(C)]
+struct QueryProgress {
+    percentage: f64,
+    rows_processed: u64,
+    total_rows_to_process: u64,
+}
+
 unsafe extern "C" {
+    fn duckdb_query_progress(connection: *mut c_void) -> QueryProgress;
     fn duckdb_interrupt(connection: *mut c_void);
 }
 
@@ -1082,4 +1090,44 @@ fn delta_snapshot() -> VortexResult<()> {
         &query,
     );
     Ok(())
+}
+
+#[test]
+fn scan_progress_during_a_filtered_reduction() -> VortexResult<()> {
+    let dir = tempdir()?;
+    let db = Database::open_in_memory()?;
+    scandal_duckdb::initialize(&db)?;
+    let conn = db.connect()?;
+    let conn: &ConnectionRef = &conn;
+    conn.query("SET threads=1")?;
+    let path = dir.path().join("progress.parquet");
+    conn.query(&format!(
+        "COPY (SELECT hash(i) AS k FROM range(4000000) t(i)) TO '{}' (FORMAT parquet, ROW_GROUP_SIZE 65536)",
+        path.display()
+    ))?;
+    conn.query("SET enable_progress_bar=true")?;
+    conn.query("SET enable_progress_bar_print=false")?;
+    conn.query("SET progress_bar_time=0")?;
+    let sql = format!(
+        "SELECT sum(hash(k)) FROM next_parquet('{}') WHERE k > 0",
+        path.display()
+    );
+    thread::scope(|scope| {
+        let query = scope.spawn(|| rows(conn, &sql).map(|rows| rows.len()));
+        let mut last = 0.;
+        let mut intermediate = false;
+        while !query.is_finished() {
+            // SAFETY: DuckDB permits polling a live connection from another thread.
+            let now = unsafe { duckdb_query_progress(conn.as_ptr().cast()) }.percentage;
+            if now >= 0. {
+                assert!((last..=100.).contains(&now), "{last} -> {now}");
+                intermediate |= now > 0. && now < 100.;
+                last = now;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(query.join().map_err(|_| vortex_err!("query panicked"))??, 1);
+        assert!(intermediate, "no progress before completion, last {last}");
+        Ok(())
+    })
 }
