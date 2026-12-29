@@ -171,20 +171,23 @@ The iterator restores sequence order and cancels the scan on drop. Binding,
 starting a scan and waiting for batches release the GIL.
 
 Polars' `register_io_source` supplies projected names (including predicate inputs),
-a predicate, a prefix length and a batch size hint. The adapter recognizes typed
-comparisons, Boolean combinations, null and NaN checks, intervals and literal
-string tests in `Expr.meta.serialize(format="json")`. Float comparisons use
-canonical NaNs and equal signed zeros. Unknown shapes or literal representations
-leave the entire original expression to Polars. A prefix counts rows before the
-predicate, so a simultaneous predicate runs on the prefix. Polars evaluates
-row-separable residuals on each batch and other residuals on the full input.
+a predicate, a prefix length and a batch size hint. The package splits top-level
+row-local conjunctions and retains the original Polars expressions for residuals.
+ScanDAL evaluates typed comparisons, Boolean combinations, null and NaN checks,
+intervals, literal membership and string tests representable by LIKE. Decimal
+thresholds use the column scale. Float comparisons use canonical NaNs and equal
+signed zeros. Polars applies residuals to each batch or, for windows and reductions,
+to the whole input. A simultaneous prefix applies before the predicate.
+
+For a height-only query Polars keeps the first field in the source schema. A
+private Null field occupies that position and is dropped from the public frame.
+This lets `select(pl.len())` request an empty physical projection. A request for
+the first data column still reads its values.
 
 Nonzero slice offsets, computed projections, aggregates, group-by, Top-N,
 unnesting and dynamic join filters have no callback argument. The source cannot
-supply cardinality or column statistics. Even `select(pl.len())` can request an
-ordinary column. A custom engine could inspect a Python scan through
-`IOSourceScanFunction.io_source` and lower parent operators after optimization.
+supply cardinality or column statistics.
 
 The [SF10 comparison](../../benchmarks/polars/README.md) measures both
 Polars engines, replays the actual callback outputs and reports how much
-work reaches the iterator for each slower query.
+work reaches the iterator for each query.
