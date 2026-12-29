@@ -33,8 +33,13 @@ use crate::fields::ScanMasks;
 use crate::kernel::RowSet;
 use crate::kernel::dict_filter::eval_codes_mask;
 use crate::plan::BoundFieldExt;
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Release},
+};
 use vortex_array::arrays::bool::BoolArrayExt;
 use vortex_array::arrays::{BoolArray, ConstantArray, Dict, dict::DictArraySlotsExt};
 use vortex_array::arrays::{
@@ -120,7 +125,7 @@ impl Advice {
 
 /// The conjuncts of a filter in written order, and after them those of the advice.
 #[derive(Default)]
-pub struct Conditions(Vec<Condition>);
+pub struct Conditions(Vec<Condition>, Option<ArcSwap<Snapshot>>);
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Reading {
@@ -149,6 +154,7 @@ pub struct Condition {
     /// Proofs for the latest generation seen.
     membership: OnceLock<Option<MembershipClause>>,
     proofs: Mutex<Arc<Proofs>>,
+    revision: AtomicU64,
 }
 
 pub(crate) struct Proofs {
@@ -193,24 +199,25 @@ impl Conditions {
     /// A poll publishes all the independent hints from one snapshot. Take
     /// their locks in query order so an older poll cannot overwrite a newer one.
     pub(crate) fn refresh(&self) {
-        let mut hints = self
-            .iter()
-            .filter(|c| c.reading == Reading::Advice)
-            .peekable();
-        if hints.peek().is_none() {
+        let Some(watch) = &self.1 else { return };
+        let previous = watch.load();
+        let Some(mut snapshot) = previous.update() else {
             return;
-        }
-        let mut snapshot = Snapshot::default();
+        };
         let mut held = SmallVec::<[_; 2]>::new();
-        for c in hints {
+        for c in self.iter().filter(|c| c.reading == Reading::Advice) {
             let Some(proofs) = c.proofs.try_lock() else {
                 return;
             };
             held.push((c, proofs));
         }
+        if !Arc::ptr_eq(&previous, &watch.load()) {
+            return;
+        }
         for (c, proofs) in &mut held {
             c.refresh(&mut snapshot, proofs);
         }
+        watch.store(Arc::new(snapshot));
     }
 
     pub(crate) fn build(
@@ -246,7 +253,11 @@ impl Conditions {
                 )?);
             }
         }
-        Ok(Self(conditions))
+        let watch = conditions
+            .iter()
+            .any(|c| c.reading == Reading::Advice)
+            .then(|| ArcSwap::from_pointee(snapshot));
+        Ok(Self(conditions, watch))
     }
 
     /// One more test, before those that are there.
@@ -350,6 +361,7 @@ impl Condition {
             reading,
             expands: false,
             proofs: Mutex::new(Arc::new(proofs)),
+            revision: AtomicU64::new(0),
         })
     }
 
@@ -411,18 +423,14 @@ impl Condition {
     }
 
     pub fn generation(&self) -> Generation {
-        if self.reading == Reading::Advice {
+        if matches!(self.reading, Reading::Advice | Reading::Direct) {
             self.refresh(&mut Snapshot::default(), &mut self.proofs.lock());
         }
         self.revision()
     }
 
     pub(crate) fn revision(&self) -> Generation {
-        if matches!(self.reading, Reading::Fixed | Reading::Strip) {
-            0
-        } else {
-            self.proofs().generation
-        }
+        self.revision.load(Acquire)
     }
 
     pub(crate) fn local(&self) -> bool {
@@ -770,6 +778,7 @@ impl Condition {
                 proofs.generation + 1,
                 &self.fields,
             ));
+            self.revision.store(proofs.generation, Release);
         }
     }
 

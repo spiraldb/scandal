@@ -1417,3 +1417,28 @@ fn ranking_must_have_a_stable_order() -> VortexResult<()> {
     );
     Ok(())
 }
+
+thread_local!(pub(super) static REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+#[test]
+fn unchanged_advice_does_not_rebuild() -> VortexResult<()> {
+    let n = Arc::new(AtomicI32::new(12));
+    let dtype = root_dtype(Nullability::NonNullable);
+    let expr =
+        vortex_functions::expr::dynamic_expression(Arc::new(Nested(n.clone())), vec![col("a")])
+            .bind(&dtype)?;
+    let conditions = Conditions::build(
+        &mut Fields::new(&dtype),
+        None,
+        &[Advice::new(expr)?],
+        Reading::Advice,
+    )?;
+    REBUILDS.set(0);
+    for limit in [12, 12, 10, 10, 10, 7, 7, 7] {
+        n.store(limit, Atomic::Relaxed);
+        conditions.refresh();
+    }
+    assert_eq!(REBUILDS.get(), 2);
+    assert_eq!(conditions.get(ConditionId(0)).revision(), 2);
+    Ok(())
+}

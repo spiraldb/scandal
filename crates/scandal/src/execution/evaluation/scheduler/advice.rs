@@ -21,7 +21,7 @@ impl Strip {
         if let Template::Fixed(frozen) = &query.template {
             return frozen.clone();
         }
-        let batch = if query.conditions.iter().any(|c| c.local()) {
+        let batch = if query.is_aggregate() || query.conditions.iter().any(|c| c.local()) {
             0
         } else {
             batch

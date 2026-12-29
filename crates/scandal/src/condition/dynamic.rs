@@ -27,6 +27,7 @@ pub fn snapshot_dynamic_expr(expr: &BoundExpression) -> VortexResult<BoundExpres
 }
 
 struct Body {
+    generation: u64,
     scope: DType,
     expr: Option<VortexResult<BoundExpression>>,
 }
@@ -40,7 +41,33 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    // Dependencies include the predicates returned by another source. A new
+    // predicate can replace them all. Unversioned comparisons supply their
+    // own scalar as a version, so reuse that reading when rebuilding.
+    pub(super) fn update(&self) -> Option<Self> {
+        if self
+            .predicates
+            .iter()
+            .any(|(s, b)| s.source().generation() != b.generation)
+        {
+            return Some(Self::default());
+        }
+        let mut changed = false;
+        let mut values = smallvec::SmallVec::<[_; 2]>::new();
+        for (cmp, old) in &self.values {
+            let value = cmp.scalar();
+            changed |= value != *old;
+            values.push((cmp, value));
+        }
+        changed.then(|| Self {
+            values: values.into_iter().map(|(k, v)| (k.clone(), v)).collect(),
+            ..Self::default()
+        })
+    }
+
     pub(super) fn advice(&mut self, expr: &BoundExpression) -> BoundExpression {
+        #[cfg(test)]
+        super::tests::REBUILDS.set(super::tests::REBUILDS.get() + 1);
         self.node(expr, true).unwrap_or_else(|_| bound_lit(true))
     }
 
@@ -90,6 +117,7 @@ impl Snapshot {
                 .predicates
                 .entry(source.clone())
                 .or_insert_with(|| Body {
+                    generation: source.source().generation(),
                     expr: Some(source.current(&scope)),
                     scope: scope.clone(),
                 });

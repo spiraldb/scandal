@@ -1874,3 +1874,55 @@ fn each_unary_test_runs_once_per_shared_page() -> VortexResult<()> {
     assert_eq!(scan.stats().values_tested, 3 * 68);
     Ok(())
 }
+
+#[test]
+fn aggregate_lanes_share_one_reading_per_strip() -> VortexResult<()> {
+    let n = 65536;
+    let ends = (1..=8).map(|i| i * n).collect::<Vec<_>>();
+    let filter = vortex_expr::gt(vortex_expr::col("a"), vortex_expr::lit((7 * n - 1) as i64));
+    let plan = table(vec![ints(0..(8 * n) as i64, &ends, 0)]);
+    let reads = Arc::new(AtomicI64::new(0));
+    let source = reads.clone();
+    let expr = dynamic(
+        CompareOperator::Lt,
+        move || Some(source.fetch_add(1, Relaxed).into()),
+        DType::Primitive(PType::I64, NonNullable),
+        false,
+        vortex_expr::col("a"),
+    )
+    .bind(plan.dtype())?;
+    let query = Query {
+        rows: None,
+        filter: Some(filter.bind(plan.dtype())?),
+        ordered: false,
+        wanted: Wanted::All,
+        emit: Emit::grouped_aggregate(vec![expr], vec![AggRequest::row_count()])?,
+    };
+    let config = Config {
+        workers: 8,
+        batch_rows: 512,
+        ..Config::new(crate::session::new_scan_session())
+    };
+    let scan = scan::Scan::open(plan, query, config)?;
+    let mut worker = scan.worker();
+    let mut batches = 0;
+    let clock = AtomicU64::new(1);
+    loop {
+        match worker.step(|| clock.fetch_add(1, Relaxed))? {
+            Progress::Done => break,
+            Progress::Output(_) => batches += 1,
+            Progress::Continue => (),
+            Progress::Idle => {
+                let read = scan.next_read(clock.load(Relaxed)).expect("pending page");
+                let len = read.span().len;
+                read.complete(
+                    clock.fetch_add(1, Relaxed),
+                    Ok(vec![0; len as usize].into()),
+                );
+            }
+        }
+    }
+    assert!(batches > 1, "{batches}");
+    assert_eq!(reads.load(Relaxed), 1);
+    Ok(())
+}
