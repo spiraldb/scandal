@@ -11,11 +11,11 @@ use vortex_error::{VortexResult, vortex_bail, vortex_ensure, vortex_err};
 
 use super::{Children, ColumnPlan, FieldOrdinal, Plan, Shape};
 
-type Storage = dyn Any + Send + Sync;
-type Bind = dyn Fn(&[Option<(&Storage, usize)>], &DType) -> VortexResult<ColumnPlan> + Send + Sync;
+type Layout = [Option<(usize, usize)>];
+type Bind = dyn Fn(&[Arc<Plan>], &Layout, &DType) -> VortexResult<ColumnPlan> + Send + Sync;
 
 struct PhysicalField {
-    file: Box<Storage>,
+    file: Box<dyn Any + Send + Sync>,
     bind: Box<Bind>,
 }
 
@@ -77,20 +77,20 @@ impl Plan {
     ) -> Self {
         self.file_metadata.get_or_insert_default().physical = Some(PhysicalField {
             file: Box::new(file),
-            bind: Box::new(move |columns, target| {
-                let inputs = columns
-                    .iter()
-                    .map(|column| {
-                        column
-                            .map(|(file, index)| {
-                                let file = file.downcast_ref::<T>().ok_or_else(|| {
-                                    vortex_err!("incompatible physical field readers")
-                                })?;
-                                Ok((file, index))
-                            })
-                            .transpose()
-                    })
-                    .collect::<VortexResult<Vec<_>>>()?;
+            bind: Box::new(move |files, columns, target| {
+                let mut inputs = Vec::with_capacity(columns.len());
+                for column in columns {
+                    let Some((i, index)) = *column else {
+                        inputs.push(None);
+                        continue;
+                    };
+                    let file = files
+                        .get(i)
+                        .and_then(|file| file.file_metadata.as_ref()?.physical.as_ref())
+                        .and_then(|input| input.file.downcast_ref::<T>())
+                        .ok_or_else(|| vortex_err!("missing or incompatible physical file {i}"))?;
+                    inputs.push(Some((file, index)));
+                }
                 bind(&inputs, target)
             }),
         });
@@ -107,30 +107,17 @@ impl Plan {
         let first = files
             .first()
             .ok_or_else(|| vortex_err!("no physical files"))?;
-        let physical = files
-            .iter()
-            .map(|file| file.file_metadata.as_ref()?.physical.as_ref())
-            .collect::<Option<Vec<_>>>();
-        let Some(physical) = physical else {
+        let Some(physical) = first
+            .file_metadata
+            .as_ref()
+            .and_then(|m| m.physical.as_ref())
+        else {
             let [Some((0, index))] = columns else {
                 vortex_bail!("file cannot bind nested physical columns")
             };
             return first.physical_column(*index, target);
         };
-        let inputs = columns
-            .iter()
-            .map(|column| {
-                column
-                    .map(|(i, index)| {
-                        let file = physical
-                            .get(i)
-                            .ok_or_else(|| vortex_err!("missing physical file {i}"))?;
-                        Ok((file.file.as_ref(), index))
-                    })
-                    .transpose()
-            })
-            .collect::<VortexResult<Vec<_>>>()?;
-        let mut plan = (physical[0].bind)(&inputs, target)?;
+        let mut plan = (physical.bind)(files, columns, target)?;
         for file in files {
             plan.check(target, file.rows..=file.rows, "physical field")?;
             plan.held.extend_from_slice(&file.held);

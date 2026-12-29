@@ -130,13 +130,23 @@ async fn subfields_follow_ids_across_fragment_files() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_list_items_preserve_offsets_and_missing_children() -> Result<()> {
+    split_lists([2, 0, 4, 2, 0, 4]).await?;
+    let error = split_lists([2, 0, 4, 0, 2, 4]).await.unwrap_err();
+    assert!(
+        error.to_string().contains("shared offsets or validity"),
+        "{error}"
+    );
+    Ok(())
+}
+
+async fn split_lists(lengths: [usize; 6]) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("items.lance");
     let values = |start: i64| Arc::new(Int64Array::from_iter_values(start..start + 12)) as ArrayRef;
     let items = structure(vec![("x", values(0)), ("y", values(100))], 1);
     let list = ListArray::new(
         Arc::new(Field::new("item", items.data_type().clone(), true)),
-        OffsetBuffer::from_lengths([2, 0, 4, 2, 0, 4]),
+        OffsetBuffer::from_lengths(lengths),
         items,
         None,
     );

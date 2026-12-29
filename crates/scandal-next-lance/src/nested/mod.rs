@@ -182,6 +182,16 @@ impl Node {
         let ty = self.dtype.as_nonnullable();
         let required = match &ty {
             DType::Struct(..) => {
+                // Equal item counts can still place the same elements in
+                // different rows when siblings come from different files.
+                for i in self.children.iter().filter_map(|child| child.source) {
+                    if paths[i].object != path.object {
+                        vortex_ensure!(
+                            paths[i].layers[..=depth] == path.layers[..=depth],
+                            "Lance files disagree on shared offsets or validity"
+                        );
+                    }
+                }
                 let children = self
                     .children
                     .iter()

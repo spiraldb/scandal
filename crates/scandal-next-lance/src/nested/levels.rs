@@ -23,6 +23,7 @@ pub(crate) struct Parts {
     dictionary: Option<Arc<Plan>>,
 }
 
+#[derive(PartialEq)]
 pub(super) struct Layer {
     pub valid: Vec<bool>,
     pub offsets: Vec<u64>,
@@ -35,6 +36,7 @@ impl Layer {
 }
 
 pub(super) struct Path {
+    pub object: u32,
     pub layers: Vec<Layer>,
     pub values: Arc<Plan>,
 }
@@ -248,6 +250,10 @@ impl Path {
         } else {
             Arc::new(Plan::concat(pages.dtype.clone(), vec![])?)
         };
-        Ok(Self { layers, values })
+        Ok(Self {
+            object: pages.object,
+            layers,
+            values,
+        })
     }
 }
