@@ -52,7 +52,8 @@ pub fn hint(size: u64) -> VortexResult<Cell<u64>> {
             .and_then(|s| s.trim().trim_start_matches('v').parse().ok())
             .ok_or_else(|| vortex_err!("invalid Iceberg version-hint.text"))?;
         Ok(Step::Ready(value, 0))
-    }))
+    })
+    .keyed::<Selector>(0, size, 0))
 }
 
 #[derive(Clone, Default)]
@@ -133,8 +134,12 @@ pub fn metadata(
         .map_or("", |(base, _)| base)
         .to_owned();
     let session = session.clone();
-    Ok(Cell::read(span(0, size)?, move |bytes| {
-        let meta = TableMetadata::parse(bytes)?;
+    // Selector and session belong to the binding, only the decoded JSON is shared.
+    let json = Cell::read(span(0, size)?, |bytes| {
+        Ok(Step::Ready(TableMetadata::parse(bytes)?, bytes.len()))
+    })
+    .keyed::<TableMetadata>(0, size, 0);
+    Ok(Cell::read(json, move |meta| {
         let selected = match &selector {
             Selector::Current if !meta.has_current_snapshot() => None,
             Selector::Current => Some(meta.select(SnapshotSelector::Current)?),
@@ -158,7 +163,7 @@ pub fn metadata(
                 selected,
                 base: base.clone(),
             },
-            bytes.len(),
+            0,
         ))
     }))
 }
@@ -190,10 +195,14 @@ impl Table {
         let conditions = Conditions::compile(&self.dtype, filter, &[])?;
         let base = self.base.clone();
         let session = session.clone();
-        Ok(Cell::read(span(0, size)?, move |bytes| {
+        // The list is filtered per scan. A manifest can inherit defaults from
+        // its listing, so only its physical bytes are independent of the snapshot.
+        let list = Cell::read(span(0, size)?, |b| Ok(Step::Ready(b.clone(), b.len())))
+            .keyed::<Listing>(0, size, 0);
+        Ok(Cell::read(list, move |bytes| {
             let mut selected = snapshot.clone();
             let mut ctx = ExecutionCtx::new(session.clone());
-            let manifests = selected.matching_manifests(bytes, |m| {
+            let manifests = selected.matching_manifests(&bytes, |m| {
                 !excluded(&snapshot, m, &fields, &conditions, &mut ctx).unwrap_or(false)
             })?;
             let paths = manifests
@@ -203,7 +212,11 @@ impl Table {
             let requests = manifests
                 .iter()
                 .enumerate()
-                .map(|(i, m)| span(i, m.manifest_length as u64))
+                .map(|(i, m)| {
+                    let range = span(i, m.manifest_length as u64)?;
+                    Ok(Cell::read(range, |b| Ok(Step::Ready(b.clone(), b.len())))
+                        .keyed_range::<Manifest>(range, 0))
+                })
                 .collect::<VortexResult<Vec<_>>>()?;
             let session = session.clone();
             let base = base.clone();
@@ -212,7 +225,7 @@ impl Table {
                 let decoded = manifests
                     .iter()
                     .zip(inputs)
-                    .map(|(m, b)| m.decode(b))
+                    .map(|(m, b)| m.decode(&b))
                     .collect::<VortexResult<_>>()?;
                 let numbers = RefCell::new(BTreeMap::new());
                 let plan = crate::plan_at(
@@ -230,7 +243,7 @@ impl Table {
                 )?;
                 Ok(Step::Ready(plan, 0))
             });
-            Ok(Step::Ready(Listing { paths, directory }, bytes.len()))
+            Ok(Step::Ready(Listing { paths, directory }, 0))
         }))
     }
 }
