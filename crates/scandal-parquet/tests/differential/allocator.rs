@@ -18,12 +18,14 @@ use scandal::session::new_scan_session;
 use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use vortex_array::ExecutionCtx;
-use vortex_array::arrays::Constant;
+use vortex_array::arrays::{Constant, PrimitiveArray};
 use vortex_array::dtype::Nullability;
 use vortex_array::memory::MemorySessionExt;
+use vortex_array::validity::Validity;
+use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_arrow::{ArrowExportOptions, ArrowSessionExt, CompactBuffers};
 use vortex_buffer::BufferAllocatorRef;
+use vortex_error::VortexResult;
 use vortex_expr::{col, pack};
 use vortex_functions::expr::list_sum;
 
@@ -190,5 +192,19 @@ fn host_owns_nested_buffers() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(n, input.num_rows());
         assert!(count >= input.num_columns() + 1);
     }
+    Ok(())
+}
+
+#[test]
+fn import_all_null_validity() -> VortexResult<()> {
+    let tracker = Tracking::default();
+    let session = new_scan_session().with_allocator(BufferAllocatorRef::new(tracker.clone()));
+    let input = PrimitiveArray::new(
+        vortex_buffer::Buffer::from(vec![0u64; 5]),
+        Validity::AllInvalid,
+    );
+    let imported = scandal::session::import_array(input.into_array(), &ExecutionCtx::new(session))?;
+    assert!(tracker.owns(imported.buffer_handles()[0].as_host().as_slice()));
+    assert!(matches!(imported.validity()?, Validity::AllInvalid));
     Ok(())
 }

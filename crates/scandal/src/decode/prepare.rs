@@ -193,6 +193,11 @@ enum Detach {
 }
 
 fn detach(array: ArrayRef, ctx: &mut ExecutionCtx, mode: Detach) -> VortexResult<ArrayRef> {
+    // Constants (including all-null validity) serialize an inline scalar
+    // on demand. There is no backing buffer to replace.
+    if mode != Detach::Canonical && array.is::<Constant>() {
+        return Ok(array);
+    }
     let mut array = match array.dtype() {
         _ if mode != Detach::Canonical => array,
         DType::Utf8(_) | DType::Binary(_) => array
