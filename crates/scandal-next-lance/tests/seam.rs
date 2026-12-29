@@ -72,7 +72,7 @@ fn file(rng: &mut Rng) -> (Bytes, RecordBatch) {
 
 #[test]
 fn random_pages() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let mut total = readers::Totals::default();
     let mut seen = BTreeMap::new();
     let first = std::env::var("SCANDAL_SEED").map_or(0u64, |s| s.parse().unwrap());

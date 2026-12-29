@@ -34,7 +34,7 @@ use crate::common::{Rng, column, concat, expected, predicate, same_rows, scan, t
 use crate::support::{Options, layouts, write};
 
 fn session() -> VortexSession {
-    scandal::session::new_scan_session()
+    scandal_next::session::new_scan_session()
 }
 
 #[expect(
@@ -512,7 +512,7 @@ mod shares;
 
 #[test]
 fn shares_match_source() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let batch = RecordBatch::try_from_iter([
         (
             "k",

@@ -200,7 +200,7 @@ mod tests {
             object: 0,
             field: Field::new("x", DataType::Utf8, false),
             dtype: DType::Utf8(NonNullable),
-            session: scandal::session::new_scan_session(),
+            session: scandal_next::session::new_scan_session(),
         }
     }
 

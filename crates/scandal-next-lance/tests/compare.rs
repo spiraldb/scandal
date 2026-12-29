@@ -9,8 +9,7 @@
         reason = "Test fixtures use bounded inputs and fail on unexpected results."
     )
 )]
-//! The same scans on this reader and on the current one, which decodes with Lance's own scheduler
-//! and decoder. The rows must be equal. Prints the reads and bytes of each, the footer included.
+//! Check selected rows against the Arrow input under local and remote read costs.
 
 #[path = "../../scandal-next-parquet/tests/common/mod.rs"]
 #[allow(dead_code)]
@@ -19,25 +18,17 @@ mod common;
 mod support;
 
 use std::cell::Cell as Count;
-use std::future::Future;
-use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
 
 use arrow_array::types::Float32Type;
 use arrow_array::*;
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use lance_file::version::ConcreteFileVersion;
-use scandal::io::{
-    ByteRead, IoLimits, IoScheduler, ObjectIdentity, ObjectSpec, PhysicalReadResult,
-};
-use scandal::operator::scan::{Scan as OldScan, ScanOrder, ScanRequest, ScanWorkerProgress};
-use scandal::plan::{ColumnSelection, FieldOrdinal, IoContext, LazyNode, Plan as OldPlan};
+use scandal_next::plan::FieldOrdinal;
 use scandal_next::plan::{Object, Span};
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
-use vortex_array::buffer::BufferHandle;
-use vortex_buffer::{Alignment, ByteBuffer};
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_expr::{Expression, and, col, eq, lit, lt};
 use vortex_session::VortexSession;
@@ -140,102 +131,6 @@ fn new(
     )
 }
 
-fn serve(scheduler: &IoScheduler, disk: &Disk) -> usize {
-    let mut reads = vec![];
-    scheduler.take_reads(usize::MAX, &mut reads);
-    let len = disk.file.len() as u64;
-    for read in &reads {
-        let (offset, size) = match read.read {
-            ByteRead::Range {
-                byte_offset,
-                len_bytes,
-                ..
-            } => (byte_offset, len_bytes as usize),
-            ByteRead::Suffix { len_bytes } => {
-                let n = u64::from(len_bytes).min(len);
-                (len - n, n as usize)
-            }
-        };
-        let bytes = ByteBuffer::copy_from_aligned(disk.read(offset, size), Alignment::new(64));
-        scheduler.complete(
-            read.id,
-            Ok(PhysicalReadResult::new(
-                BufferHandle::new_host(bytes),
-                Some(len),
-            )),
-        );
-    }
-    reads.len()
-}
-
-fn old(
-    disk: &Disk,
-    filter: Option<&Expression>,
-    projection: &[usize],
-    session: &VortexSession,
-) -> VortexResult<Batches> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()?;
-    let _entered = runtime.enter();
-    let scheduler = Arc::new(IoScheduler::new(IoLimits::nvme(), None));
-    let spec = ObjectSpec::new(
-        ObjectIdentity::unique("file"),
-        16,
-        None,
-        Some(disk.file.len() as u64),
-    );
-    scheduler.register(spec.clone());
-    let file = {
-        let scope = scheduler.scope();
-        let mut io_session = scope.session();
-        let mut io = IoContext::new(&scope, &mut io_session);
-        let mut opening = pin!(scandal_lance_file::LanceFormat.open_file(&spec, &mut io));
-        loop {
-            match opening
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-            {
-                Poll::Ready(file) => break file?,
-                Poll::Pending => {
-                    serve(&scheduler, disk);
-                }
-            }
-        }
-    };
-    let filter = filter.map(|filter| filter.bind(file.dtype())).transpose()?;
-    let columns = ColumnSelection::from_indices(
-        projection
-            .iter()
-            .map(|&field| FieldOrdinal(field))
-            .collect(),
-    );
-    let request =
-        ScanRequest::project_columns_with_session(file.dtype(), filter, columns, session)?;
-    let scan = OldScan::builder_with_scheduler(
-        Arc::new(OldPlan::Lazy(file)),
-        request,
-        scheduler,
-        ScanOrder::RowOrdered,
-    )?
-    .with_session(session.clone())
-    .start();
-    let (mut worker, mut batches) = (scan.worker(), vec![]);
-    loop {
-        match worker.step_inline()? {
-            ScanWorkerProgress::Batch(array) => batches.push(array),
-            ScanWorkerProgress::Done => return Ok(batches),
-            // Its decoder runs on threads of Tokio, so there may be nothing to read for now.
-            _ => {
-                if serve(scan.scheduler(), disk) == 0 {
-                    std::thread::sleep(std::time::Duration::from_micros(200))
-                }
-            }
-        }
-    }
-}
-
 const ROWS: usize = 20_000;
 
 fn table() -> RecordBatch {
@@ -303,7 +198,7 @@ fn table() -> RecordBatch {
 
 #[test]
 fn same_rows_as_the_current_reader() -> VortexResult<()> {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let batch = table();
     let id = |compare: fn(_, _) -> _, value: i64| compare(col("id"), lit(value));
     let cases: Vec<(&str, Option<Expression>, Vec<usize>)> = vec![
@@ -360,31 +255,26 @@ fn same_rows_as_the_current_reader() -> VortexResult<()> {
         let mut kinds = Default::default();
         layouts(&file, &mut kinds);
         println!(
-            "\nversion {version}, {} KB, {kinds:?}\n{:28} {:>20} {:>20} {:>20}",
+            "\nversion {version}, {} KB, {kinds:?}\n{:28} {:>20} {:>20}",
             file.len() >> 10,
             "reads / KB",
-            "current",
-            "new, local",
-            "new, remote"
+            "local",
+            "remote"
         );
         for (name, filter, projection) in &cases {
             let want = expected(&batch, filter.as_ref(), projection, &session);
             print!("{name:28}");
-            for engine in 0..3 {
+            for link in [local, remote] {
                 let disk = Disk {
                     file: file.clone(),
                     reads: Count::new(0),
                     bytes: Count::new(0),
                 };
-                let got = match engine {
-                    0 => old(&disk, filter.as_ref(), projection, &session)?,
-                    1 => new(&disk, filter.as_ref(), projection, local, &session)?,
-                    _ => new(&disk, filter.as_ref(), projection, remote, &session)?,
-                };
+                let got = new(&disk, filter.as_ref(), projection, link, &session)?;
                 let got = concat(got, &want, &session);
                 assert!(
                     got.len() == want.len() && same_rows(&got, &want),
-                    "{name}, version {version}, engine {engine}"
+                    "{name}, version {version}"
                 );
                 print!(
                     " {:>20}",

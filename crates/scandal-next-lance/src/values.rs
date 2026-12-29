@@ -258,7 +258,7 @@ pub(crate) fn coded(
 
 #[test]
 fn strings_reject_an_offset_splitting_a_codepoint() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     let block = DataBlock::VariableWidth(VariableWidthBlock {
         data: LanceBuffer::from("é".as_bytes().to_vec()),
         offsets: LanceBuffer::from(
@@ -277,7 +277,7 @@ fn strings_reject_an_offset_splitting_a_codepoint() {
 
 #[test]
 fn dictionary_selection_keeps_index_width() {
-    let session = scandal::session::new_scan_session();
+    let session = scandal_next::session::new_scan_session();
     for (bits, ptype) in [
         (8, PType::U8),
         (16, PType::U16),
