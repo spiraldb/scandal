@@ -228,13 +228,12 @@ impl Table {
             manifests,
             |path| Ok(path.parse().unwrap()),
             session,
-            &scandal_next::format::Formats::from_files([
-                scandal_next_parquet::FORMAT,
-                scandal_next_vortex::FORMAT,
-                scandal_next_arrow::FORMAT,
-                scandal_next_lance::FORMAT,
-                scandal_next_tablet::FORMAT,
-            ])?,
+            &scandal_next::format::Formats::new()
+                .file(scandal_next_parquet::Parquet)
+                .file(scandal_next_vortex::Vortex)
+                .file(scandal_next_arrow::Arrow)
+                .file(scandal_next_lance::Lance)
+                .file(scandal_next_tablet::Tablet),
         )
     }
 }

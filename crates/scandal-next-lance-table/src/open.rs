@@ -5,8 +5,10 @@ use hashbrown::HashMap;
 use lance_table::format::Manifest;
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::deletion::relative_deletion_file_path;
-use scandal_next::format::{Argument, Formats, Lookup, Options, Table as Bound, TableFormat};
-use scandal_next::plan::{Cell, Count, Plan, Span, Step};
+use scandal_next::format::{
+    Argument, Cardinality, Formats, Lookup, OptionSpec, Options, Table as Bound, TableFormat,
+};
+use scandal_next::plan::{Cell, Plan, Span, Step};
 use scandal_next::scan::LinkEstimate;
 use vortex_array::{dtype::DType, expr::BoundExpression};
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -55,8 +57,16 @@ impl TableFormat for Lance {
         "lance"
     }
 
-    fn options(&self) -> &[(&str, Argument)] {
-        &[("version", Argument::Unsigned)]
+    fn options(&self) -> &[OptionSpec] {
+        &[OptionSpec {
+            name: "version",
+            kind: Argument::Unsigned,
+            required: false,
+        }]
+    }
+
+    fn replayable(&self) -> bool {
+        true
     }
 
     fn positions(&self) -> bool {
@@ -81,7 +91,7 @@ impl TableFormat for Lance {
         let session = session.clone();
         let formats = formats.clone();
         Ok(Lookup::list(format!("{root}/_versions"), move |paths| {
-            let (version, path) = select(paths.into_iter(), version)?;
+            let (version, path) = select(paths.into_iter().map(|entry| entry.path), version)?;
             Ok(Lookup::whole(
                 path,
                 move |size| manifest(size, version),
@@ -165,11 +175,8 @@ impl Bound for Table {
     fn dtype(&self) -> &DType {
         self.plan.dtype()
     }
-    fn count(&self) -> Count {
+    fn count(&self) -> Option<Cardinality> {
         self.count
-    }
-    fn resident(&self) -> Option<Arc<Plan>> {
-        Some(Arc::clone(&self.plan))
     }
     fn plan(&self, _: Option<&BoundExpression>) -> VortexResult<Lookup<Arc<Plan>>> {
         Ok(Lookup::Ready(Arc::clone(&self.plan)))

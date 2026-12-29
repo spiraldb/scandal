@@ -29,7 +29,8 @@ use lance_table::format::{DeletionFileType, Manifest};
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table::io::deletion::relative_deletion_file_path;
 use scandal::session::new_scan_session;
-use scandal_next::format::{FileFormat, Format, Formats, Lookup, TableFormat};
+use scandal_next::format::{Cardinality, FileFormat, Formats, Lookup, TableFormat};
+use scandal_next::lookup::Entry;
 use scandal_next::plan::{Cell, Plan, Span};
 use scandal_next::scan::{Config, LinkEstimate, Progress, Query, Scan, Wanted};
 use scandal_next_lance_table::{Lance, Table};
@@ -57,26 +58,25 @@ fn object(root: &Path, path: &str) -> scandal_next::plan::Object {
     }
 }
 
-fn formats() -> vortex_error::VortexResult<Formats> {
-    Formats::from_files([
-        scandal_next_lance::FORMAT,
-        scandal_next_arrow::FORMAT,
-        scandal_next_tablet::FORMAT,
-    ])
+fn formats() -> Formats {
+    Formats::new()
+        .file(scandal_next_lance::Lance)
+        .file(scandal_next_arrow::Arrow)
+        .file(scandal_next_tablet::Tablet)
 }
 
 #[derive(Debug)]
-struct CountOpens(Format, Arc<AtomicUsize>);
+struct CountOpens<F>(F, Arc<AtomicUsize>);
 
-impl FileFormat for CountOpens {
+impl<F: FileFormat> FileFormat for CountOpens<F> {
     fn name(&self) -> &str {
-        self.0.name
+        self.0.name()
     }
     fn extensions(&self) -> &[&str] {
-        self.0.extensions
+        self.0.extensions()
     }
     fn dense(&self) -> bool {
-        self.0.dense
+        self.0.dense()
     }
     fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
         self.1.fetch_add(1, Ordering::Relaxed);
@@ -91,8 +91,8 @@ fn manifest_lookup_and_shared_readers() -> Result<()> {
     let data = Arc::new(AtomicUsize::new(0));
     let deletes = Arc::new(AtomicUsize::new(0));
     let formats = Formats::new()
-        .file(CountOpens(scandal_next_lance::FORMAT, Arc::clone(&data)))
-        .file(CountOpens(scandal_next_arrow::FORMAT, Arc::clone(&deletes)))
+        .file(CountOpens(scandal_next_lance::Lance, Arc::clone(&data)))
+        .file(CountOpens(scandal_next_arrow::Arrow, Arc::clone(&deletes)))
         .table(Lance);
     let request = Lance.open(
         root,
@@ -105,7 +105,12 @@ fn manifest_lookup_and_shared_readers() -> Result<()> {
         panic!("expected a manifest listing")
     };
     let paths = fs::read_dir(dir)?
-        .map(|p| Ok(p?.path().to_str().unwrap().to_owned()))
+        .map(|p| {
+            Ok(Entry {
+                path: p?.path().to_str().unwrap().to_owned(),
+                ..Default::default()
+            })
+        })
         .collect::<std::io::Result<_>>()?;
     let Lookup::Whole(path, cell, loaded) = listed(paths)? else {
         panic!("expected a manifest")
@@ -129,8 +134,10 @@ fn manifest_lookup_and_shared_readers() -> Result<()> {
     let Lookup::Ready(table) = sized(vec![Some(fs::metadata(&paths[0])?.len())])? else {
         panic!("unexpected metadata read")
     };
-    assert_eq!(table.count().exact(), Some(2));
-    let plan = table.resident().unwrap();
+    assert_eq!(table.count(), Some(Cardinality::Exact(2)));
+    let Lookup::Ready(plan) = table.plan(None)? else {
+        panic!("unexpected planning request")
+    };
     assert_eq!(plan.objects().len(), 3);
     for _ in 0..2 {
         plan.get(0)?;
@@ -166,7 +173,7 @@ fn listing(
         },
         session,
         LinkEstimate::OBJECT_STORE,
-        formats()?,
+        formats(),
     )?;
     Ok((table, paths))
 }

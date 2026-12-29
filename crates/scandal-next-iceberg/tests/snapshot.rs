@@ -836,7 +836,7 @@ fn widened_columns_keep_exact_group_zones_and_drop_inexact_bounds() -> VortexRes
             manifests,
             |p| Ok(p.parse().unwrap()),
             &session,
-            &scandal_next::format::Formats::new().file(scandal_next_parquet::FORMAT),
+            &scandal_next::format::Formats::new().file(scandal_next_parquet::Parquet),
         )
     };
     let objects = [parquet_bytes];
@@ -1404,7 +1404,7 @@ fn address_prunes_before_manifest_reads() -> VortexResult<()> {
                 Some(&filter),
                 &session,
                 Default::default(),
-                scandal_next::format::Formats::new().file(scandal_next_parquet::FORMAT),
+                scandal_next::format::Formats::new().file(scandal_next_parquet::Parquet),
             )?;
             let manifests = scandal_next::seam::Load::new(&cell, &session, &[])
                 .run(|_| Ok(ByteBuffer::copy_from(list)), || unreachable!())?;

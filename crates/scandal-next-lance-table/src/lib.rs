@@ -20,7 +20,7 @@ use prost::Message;
 use scandal::kernel::RowSet;
 use scandal::plan::FieldOrdinal;
 use scandal_next::fields::Path;
-use scandal_next::format::{Formats, Reader};
+use scandal_next::format::{Cardinality, FileFormat, Formats};
 use scandal_next::plan::{Cell, Children, ColumnPlan, Count, Directory, Object, Plan, Span, Step};
 use vortex_array::dtype::DType;
 use vortex_array::scalar::Scalar;
@@ -30,7 +30,7 @@ use vortex_expr::{Expression, col};
 use vortex_session::VortexSession;
 
 struct Data {
-    reader: Reader,
+    reader: Arc<dyn FileFormat>,
     tail: Span,
     footer: OnceLock<Cell<Arc<Plan>>>,
 }
@@ -53,7 +53,7 @@ struct Files {
 pub struct Table {
     pub plan: Arc<Plan>,
     ids: Arc<[i32]>,
-    count: Count,
+    count: Option<Cardinality>,
 }
 
 impl Table {
@@ -99,6 +99,7 @@ impl Table {
         link: scandal_next::scan::LinkEstimate,
         formats: Formats,
     ) -> VortexResult<Self> {
+        formats.validate()?;
         ensure_can_read_manifest(manifest).map_err(|e| vortex_err!("Lance manifest: {e}"))?;
         let fragments = Arc::clone(&manifest.fragments);
         vortex_ensure!(
@@ -158,7 +159,7 @@ impl Table {
                     "invalid Lance data path"
                 );
                 let reader = data_format(&formats, &file.path)?;
-                count = count.file(&reader);
+                count = count.file(reader.as_ref());
                 if !files.data.contains_key(&file.path) {
                     let tail = pin(&format!("data/{}", file.path))?;
                     files.data.insert(
@@ -189,26 +190,27 @@ impl Table {
             ends.push(end);
         }
         let fields = Arc::clone(&ids);
-        let session = session.clone();
+        let recipes = session.clone();
         let files = Arc::new(files);
         let plan = Plan::lazy(dtype.clone(), ends.into(), move |i| {
             let ids = Arc::clone(&fields);
             if compact {
-                fragment(&fragments[i], None, ids, &dtype, &files, &session)
+                fragment(&fragments[i], None, ids, &dtype, &files, &recipes)
             } else {
                 unopened_fragment(
                     &fragments[i],
                     ids,
                     dtype.clone(),
                     Arc::clone(&files),
-                    session.clone(),
+                    recipes.clone(),
                 )
             }
             .map(Arc::new)
         })?;
+        let plan = plan.with_counts(counts)?.with_objects(objects)?;
         Ok(Self {
-            count: counts.iter().copied().sum(),
-            plan: Arc::new(plan.with_counts(counts)?.with_objects(objects)?),
+            count: plan.cardinality(session),
+            plan: Arc::new(plan),
             ids,
         })
     }
@@ -252,7 +254,7 @@ fn valid_data_path(path: &str) -> bool {
 
 // Lance manifests declare column positions and use the file suffix for
 // storage. A path without a suffix denotes a native Lance data file.
-fn data_format(formats: &Formats, path: &str) -> VortexResult<Reader> {
+fn data_format(formats: &Formats, path: &str) -> VortexResult<Arc<dyn FileFormat>> {
     let path = FilePath::new(path);
     if path.extension().is_none() {
         formats.named("lance")

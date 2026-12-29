@@ -24,6 +24,25 @@ mod stats;
 pub use file::File;
 pub use footer::{open, open_projected, open_tail, open_tail_with, open_with};
 
-use scandal_next::format::Format;
+use scandal_next::format::FileFormat;
+use scandal_next::plan::{Cell, Plan, Span};
+use std::sync::Arc;
+use vortex_session::VortexSession;
 
-pub const FORMAT: Format = Format::new("parquet", &["parquet"], open_tail).dense();
+#[derive(Debug, Clone, Copy)]
+pub struct Parquet;
+
+impl FileFormat for Parquet {
+    fn name(&self) -> &str {
+        "parquet"
+    }
+    fn extensions(&self) -> &[&str] {
+        &["parquet"]
+    }
+    fn open(&self, tail: Span, session: &VortexSession) -> Cell<Arc<Plan>> {
+        open_tail(tail, session)
+    }
+    fn dense(&self) -> bool {
+        true
+    }
+}
