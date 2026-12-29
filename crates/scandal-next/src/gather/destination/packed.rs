@@ -12,9 +12,7 @@ use vortex_array::arrays::{
     VarBinView, VarBinViewArray,
 };
 use vortex_array::buffer::BufferHandle;
-use vortex_array::dtype::DecimalType;
 use vortex_array::dtype::{DType, PType};
-use vortex_array::match_each_native_ptype;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::vtable::{ArrayVTable, OperationsVTable, ValidityVTable};
@@ -22,6 +20,7 @@ use vortex_array::{
     Array, ArrayEq, ArrayHash, ArrayId, ArrayParts, ArrayRef, ArrayView, EqMode, ExecutionCtx,
     ExecutionResult, IntoArray,
 };
+use vortex_array::{match_each_decimal_value_type, match_each_native_ptype};
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_error::{VortexResult, vortex_ensure, vortex_err};
@@ -70,13 +69,19 @@ impl PackedData {
             });
         }
         if let Some(decimal) = values.as_opt::<Decimal>() {
-            vortex_ensure!(
-                decimal.values_type() == DecimalType::I64,
-                "invalid decimal dictionary"
-            );
-            let ty = decimal.decimal_dtype();
-            let buffer = self.gather(decimal.buffer::<i64>().as_slice(), len, ctx)?;
-            return Ok(DecimalArray::try_new(buffer, ty, validity, ctx)?.into_array());
+            let width = decimal.values_type();
+            let bytes = match_each_decimal_value_type!(width, |T| {
+                self.gather(decimal.buffer::<T>().as_slice(), len, ctx)?
+                    .into_byte_buffer()
+            });
+            // Every selected value belongs to the same validated decimal domain.
+            return Ok(DecimalArray::try_new_handle_from_trusted_values(
+                BufferHandle::new_host(bytes),
+                width,
+                decimal.decimal_dtype(),
+                validity,
+            )?
+            .into_array());
         }
         let views = values
             .as_opt::<VarBinView>()
@@ -182,11 +187,9 @@ impl Packed {
         Ok(storage
             .as_opt::<Primitive>()
             .is_some_and(|p| p.buffer_handle().is_on_host())
-            || storage.as_opt::<Decimal>().is_some_and(|d| {
-                d.values_type() == DecimalType::I64
-                    && d.buffer_handle().is_on_host()
-                    && !values.is::<Extension>()
-            })
+            || values
+                .as_opt::<Decimal>()
+                .is_some_and(|d| d.buffer_handle().is_on_host())
             || values
                 .as_opt::<VarBinView>()
                 .is_some_and(|v| v.views_handle().is_on_host()))
