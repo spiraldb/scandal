@@ -43,7 +43,11 @@ impl File {
         park: impl FnOnce() -> Resume,
     ) -> VortexResult<bool> {
         let (program, cols, begin) = (&d.program, &self.cols, now());
-        let Projection { rows: live, spans } = self.strip(index).projection.get().unwrap();
+        let Projection {
+            rows: live,
+            spans,
+            pending,
+        } = self.strip(index).projection.get().unwrap();
         let extent = &self.strip(index).decision.rows;
         // Compare the rows a copy would write with those it could release.
         // Count the whole selection before cutting host batches: each batch
@@ -183,7 +187,11 @@ impl File {
                     return Ok(false);
                 };
                 batch.array = array;
-                d.enqueue(rows.len() as f64, batch, credit);
+                if d.ordered {
+                    pending.lock().push((batch, credit, rows.len() as f64));
+                } else {
+                    d.enqueue(rows.len() as f64, batch, credit);
+                }
             }
             // The last row before a limit may put out more than is left of it.
             Output::Unnest(expansion) => {
@@ -242,7 +250,7 @@ impl File {
     }
 
     // Release inputs after the last host batch.
-    pub(super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) -> bool {
+    pub(super) fn retire(&self, d: &Scheduler, push: &SendWork<'_>, i: usize) {
         let Strip {
             decision: strip,
             projection,
@@ -268,18 +276,53 @@ impl File {
                 d.resize_window(ahead.is_some() && projection.get().is_none());
             }
         }
-        if d.ordered
-            && (i + 1 < self.through.load(Acquire)
-                || i + 1 == self.strips.len() && self.g + 1 < d.groups.len())
-        {
-            self.signal(d, push, i + 1, Goal::Groups)
-        }
         if self.requested(&strip.rows) {
             d.open_spans.fetch_sub(1, Relaxed);
         }
         if d.prefix && !strip.decided().unwrap().is_empty() {
             d.ranked_prefix.fetch_sub(1, Relaxed);
         }
-        self.remaining.fetch_sub(1, AcqRel) == 1
+        if d.ordered && matches!(d.program.query.output(), Output::Project(_)) {
+            self.publish(d, i);
+            return;
+        }
+        if d.ordered && self.has_next(d, i) {
+            self.signal(d, push, i + 1, Goal::Groups)
+        }
+        self.delivered(d);
+    }
+
+    fn has_next(&self, d: &Scheduler, i: usize) -> bool {
+        i + 1 < self.through.load(Acquire)
+            || i + 1 == self.strips.len() && self.g + 1 < d.groups.len()
+    }
+
+    fn delivered(&self, d: &Scheduler) {
+        if self.remaining.fetch_sub(1, AcqRel) == 1 {
+            d.active[self.g].store(None);
+        }
+    }
+
+    // A completed strip owns only funded batches. Close a contiguous run
+    // in one turn, including strips with no survivors. Never expose a gap
+    // to a host which may have a bounded number of outstanding batches.
+    fn publish(&self, d: &Scheduler, i: usize) {
+        let mut ready = self.join(d, i, 2);
+        while let Some((g, j)) = ready {
+            let file = d.active[g].load_full().unwrap();
+            if let Some(projection) = file.strip(j).projection.get() {
+                let mut outputs = std::mem::take(&mut *projection.pending.lock());
+                outputs.sort_unstable_by_key(|(b, ..)| b.start);
+                for (batch, credit, inputs) in outputs {
+                    d.enqueue(inputs, batch, credit);
+                }
+            }
+            file.delivered(d);
+            ready = if file.has_next(d, j) {
+                file.join(d, j + 1, 2)
+            } else {
+                None
+            };
+        }
     }
 }

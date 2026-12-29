@@ -7,11 +7,17 @@ impl File {
         push(((self.g, op), None), r)
     }
     pub(super) fn signal(&self, d: &Scheduler, push: &SendWork<'_>, i: usize, op: Goal) {
-        let (bit, chain) = if op == Goal::Rank {
-            (1, d.prefix)
-        } else {
-            (2, d.ordered)
-        };
+        let rank = op == Goal::Rank;
+        if !rank && (!d.ordered || matches!(d.program.query.output(), Output::Project(_))) {
+            self.send(push, op, i..i + 1);
+        } else if let Some((file, index)) = self.join(d, i, if rank { 1 } else { 2 }) {
+            push(((file, op), None), index..index + 1)
+        }
+    }
+
+    // Both the local result and its predecessor must arrive. At a file
+    // boundary either can arrive before the next file is installed.
+    pub(super) fn join(&self, d: &Scheduler, i: usize, bit: usize) -> Option<(usize, usize)> {
         let (file, index, gate) = if i == self.strips.len() {
             (self.g + 1, 0, &d.boundaries[self.g + 1])
         } else {
@@ -25,9 +31,7 @@ impl File {
                 },
             )
         };
-        if !chain || self.g == 0 && i == 0 || gate.fetch_or(bit, AcqRel) & bit != 0 {
-            push(((file, op), None), index..index + 1)
-        }
+        (file == 0 && index == 0 || gate.fetch_or(bit, AcqRel) & bit != 0).then_some((file, index))
     }
     pub(super) fn resume(&self, push: &SendWork<'_>, (id, i, ticket): User, col: usize) {
         if id.is_none() || self.strip(i).missing.fetch_sub(1, AcqRel) == 1 {

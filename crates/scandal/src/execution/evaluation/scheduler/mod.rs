@@ -169,6 +169,7 @@ use std::collections::BTreeMap;
 
 pub(crate) type Op = ((usize, Goal), Ticket);
 type WorkCursor = Cursor<Op, Seat, vortex_error::VortexError>;
+type Delivery = (Batch, Vec<Backing>, f64);
 type PlanInputs = Mutex<Option<file::Inputs>>;
 type Tests = Vec<(ConditionId, RowSet, RowSet)>;
 
@@ -249,7 +250,7 @@ pub(crate) struct Scheduler {
     grown: Vec<[AtomicU64; 2]>,
     movement: AtomicU64,
     host: AtomicU64,
-    output: SegQueue<(Batch, Vec<Backing>, f64)>,
+    output: SegQueue<Delivery>,
     sequence: AtomicU64,
     drain: AtomicUsize,
 }
