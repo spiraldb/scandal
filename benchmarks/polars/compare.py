@@ -112,6 +112,35 @@ def equal(q, a, b):
     )
 
 
+def repeat_orders(paths):
+    """Reverse the observed order for pairs over 10% apart in the first round."""
+    pairs = {}
+    for path in paths:
+        for line in path.read_text().splitlines():
+            row = json.loads(line)
+            if "q" in row:
+                pairs.setdefault((row["q"], row["engine"]), {})[row["reader"]] = row["wall"]
+    for (q, engine), arms in pairs.items():
+        readers = [
+            name
+            for name in reversed(arms)
+            if name == "native" or abs(arms[name] / arms["native"] - 1) > 0.10
+        ]
+        if len(readers) > 1:
+            yield 1, q, engine, readers
+
+
+def orders(args):
+    if args.repeat_from:
+        yield from repeat_orders(args.repeat_from)
+        return
+    readers = args.readers.split(",")
+    for r in range(args.offset, args.offset + args.rounds):
+        for i, q in enumerate(args.queries.split(",")):
+            for j, engine in enumerate(args.engines.split(",")):
+                yield r, q, engine, readers[::-1] if (i + j + r) % 2 else readers
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
@@ -121,8 +150,8 @@ def main():
     parser.add_argument("--engines", default="streaming,in-memory")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--repeat-from", type=Path, nargs="+")
     args = parser.parse_args()
-    readers = args.readers.split(",")
     print(
         json.dumps(
             {
@@ -134,32 +163,29 @@ def main():
         flush=True,
     )
     failed = False
-    for r in range(args.offset, args.offset + args.rounds):
-        for i, q in enumerate(args.queries.split(",")):
-            for j, engine in enumerate(args.engines.split(",")):
-                order = readers[::-1] if (i + j + r) % 2 else readers
-                results = {}
-                for reader in order:
-                    row = {"q": q, "engine": engine, "reader": reader, "round": r}
-                    try:
-                        frame, metrics = measure(args, q, engine, reader)
-                        row.update(metrics)
-                        if results:
-                            equal(q, next(iter(results.values())), frame)
-                        else:
-                            results[reader] = frame
-                        del frame
-                    except (
-                        pl.exceptions.PolarsError,
-                        AssertionError,
-                        ValueError,
-                        RuntimeError,
-                        OSError,
-                    ) as exc:
-                        failed = True
-                        row["error"] = str(exc)[:500]
-                    print(json.dumps(row), flush=True)
-                results.clear()
+    for r, q, engine, order in orders(args):
+        results = {}
+        for reader in order:
+            row = {"q": q, "engine": engine, "reader": reader, "round": r}
+            try:
+                frame, metrics = measure(args, q, engine, reader)
+                row.update(metrics)
+                if results:
+                    equal(q, next(iter(results.values())), frame)
+                else:
+                    results[reader] = frame
+                del frame
+            except (
+                pl.exceptions.PolarsError,
+                AssertionError,
+                ValueError,
+                RuntimeError,
+                OSError,
+            ) as exc:
+                failed = True
+                row["error"] = str(exc)[:500]
+            print(json.dumps(row), flush=True)
+        results.clear()
     sys.exit(int(failed))
 
 
