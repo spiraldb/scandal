@@ -273,7 +273,7 @@ impl crate::query::BoundQuery {
                     keep: unnest.keep.as_ref(),
                     limit,
                     membership: None,
-                    byte_kernel: false,
+                    decode: Default::default(),
                     validity_only: false,
                 };
             }

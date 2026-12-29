@@ -7,6 +7,7 @@ use bytes::Bytes;
 use parquet::basic::Encoding;
 use parquet::column::page::Page;
 use parquet::util::bit_util::BitPacking;
+use scandal_next::destination::{IndexSink, IndexStream};
 use vortex_array::validity::Validity;
 #[cfg(test)]
 use vortex_buffer::Buffer;
@@ -299,6 +300,42 @@ impl DefLevelSplitter {
 /// Hybrid RLE / BitPack decoder for dictionary indices and definition levels.
 #[derive(Debug, Default)]
 pub struct HybridRleDecoder;
+
+impl IndexStream for HybridRleDecoder {
+    fn write(&self, page: &[u8], mut count: usize, sink: &mut dyn IndexSink) -> VortexResult<()> {
+        let (&width, mut input) = page
+            .split_first()
+            .ok_or_else(|| vortex_err!("Missing dictionary bit width"))?;
+        vortex_ensure!(width <= 32, "Invalid dictionary bit width {width}");
+        if width == 0 {
+            return sink.repeat(0, count);
+        }
+        let width = usize::from(width);
+        // Reuse the SIMD unpacker's native block group. No page-sized index array.
+        let mut scratch = [MaybeUninit::<u32>::uninit(); 8 * 32];
+        while count != 0 {
+            let (run, n) = Self::read_run(&mut input, width, count)?;
+            match run {
+                Run::Repeated(code) => sink.repeat(code, n)?,
+                Run::Packed(mut bytes) => {
+                    let mut left = n;
+                    while left > 0 {
+                        let take = left.min(scratch.len());
+                        let (part, tail) = bytes.split_at((take * width).div_ceil(8));
+                        let block = &mut scratch[..take];
+                        Self::unpack_packed(part, width, block, false);
+                        // SAFETY: unpack_packed initializes every slot including the tail.
+                        sink.indices(unsafe { block.assume_init_ref() })?;
+                        bytes = tail;
+                        left -= take;
+                    }
+                }
+            }
+            count -= n;
+        }
+        Ok(())
+    }
+}
 
 enum Run<'a> {
     Repeated(u32),
@@ -757,7 +794,7 @@ impl HybridRleDecoder {
         let mut max_code = 0u32;
         while !output.is_empty() {
             let (run, n) = Self::read_run(&mut input, width, output.len())?;
-            let mut packed = match run {
+            let packed = match run {
                 Run::Repeated(value) => {
                     max_code = max_code.max(value);
                     // One vector store for short runs. The next run writes
@@ -775,44 +812,7 @@ impl HybridRleDecoder {
             };
             let (head, rest) = output.split_at_mut(n);
             output = rest;
-            let (blocks, tail) = head.as_chunks_mut::<32>();
-            let block_bytes = width * 4;
-            #[cfg(target_arch = "x86_64")]
-            let blocks = if width <= 24
-                && packed.len() >= block_bytes + 16usize.saturating_sub(width)
-                && is_x86_feature_detected!("avx2")
-            {
-                // Narrow groups need a readable suffix for the 16-byte load.
-                let n = (packed.len() - 16usize.saturating_sub(width)) / block_bytes;
-                let (prefix, rest) = blocks.split_at_mut(n);
-                // SAFETY: AVX2 was detected and the prefix leaves the required suffix.
-                let max = unsafe { avx2::unpack(packed, prefix, width) };
-                max_code = max_code.max(max);
-                packed = &packed[n * block_bytes..];
-                rest
-            } else {
-                blocks
-            };
-            for block in blocks {
-                let (bytes, remaining) = packed.split_at(block_bytes);
-                packed = remaining;
-                #[cfg(all(
-                    target_arch = "aarch64",
-                    target_endian = "little",
-                    target_feature = "neon"
-                ))]
-                if let Some(max) = neon::unpack(bytes, block, width) {
-                    max_code = max_code.max(max);
-                    continue;
-                }
-                max_code = max_code.max(Self::unpack(bytes, block, width, check_packed));
-            }
-            if !tail.is_empty() {
-                let mut padded = [0u8; 128];
-                padded[..packed.len()].copy_from_slice(packed);
-                let bytes = &padded[..block_bytes];
-                max_code = max_code.max(Self::unpack(bytes, tail, width, check_packed));
-            }
+            max_code = max_code.max(Self::unpack_packed(packed, width, head, check_packed));
         }
         if let Some(len) = dict_len {
             vortex_ensure!(
@@ -821,6 +821,54 @@ impl HybridRleDecoder {
             );
         }
         Ok(())
+    }
+
+    fn unpack_packed(
+        mut packed: &[u8],
+        width: usize,
+        head: &mut [MaybeUninit<u32>],
+        check_packed: bool,
+    ) -> u32 {
+        let mut max_code = 0;
+        let (blocks, tail) = head.as_chunks_mut::<32>();
+        let block_bytes = width * 4;
+        #[cfg(target_arch = "x86_64")]
+        let blocks = if width <= 24
+            && packed.len() >= block_bytes + 16usize.saturating_sub(width)
+            && is_x86_feature_detected!("avx2")
+        {
+            // Narrow groups need a readable suffix for the 16-byte load.
+            let n = (packed.len() - 16usize.saturating_sub(width)) / block_bytes;
+            let (prefix, rest) = blocks.split_at_mut(n);
+            // SAFETY: AVX2 was detected and the prefix leaves the required suffix.
+            let max = unsafe { avx2::unpack(packed, prefix, width) };
+            max_code = max_code.max(max);
+            packed = &packed[n * block_bytes..];
+            rest
+        } else {
+            blocks
+        };
+        for block in blocks {
+            let (bytes, remaining) = packed.split_at(block_bytes);
+            packed = remaining;
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon"
+            ))]
+            if let Some(max) = neon::unpack(bytes, block, width) {
+                max_code = max_code.max(max);
+                continue;
+            }
+            max_code = max_code.max(Self::unpack(bytes, block, width, check_packed));
+        }
+        if !tail.is_empty() {
+            let mut padded = [0u8; 128];
+            padded[..packed.len()].copy_from_slice(packed);
+            let bytes = &padded[..block_bytes];
+            max_code = max_code.max(Self::unpack(bytes, tail, width, check_packed));
+        }
+        max_code
     }
 
     #[inline]

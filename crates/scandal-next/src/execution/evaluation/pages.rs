@@ -3,7 +3,7 @@
 use super::*;
 use crate::decode::needs;
 use crate::ledger::Kind;
-use crate::plan::AggRequest;
+use crate::plan::{AggRequest, BoundFieldExt};
 use crate::plan::{AnyCell, Cuts, Evidence, Need, Plan, SortKey};
 use rustc_hash::FxHashMap;
 use vortex_array::aggregate_fn::fns::{count::Count, max::Max, min::Min, null_count::NullCount};
@@ -12,6 +12,7 @@ use vortex_array::dtype::{DType, Nullability};
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::builtin::is_not_null::IsNotNull;
 use vortex_array::scalar_fn::builtin::literal::Literal;
+use vortex_array::scalar_fn::builtin::pack::Pack;
 use vortex_array::{ExecutionCtx, IntoArray};
 use vortex_error::vortex_ensure;
 use vortex_functions::is_null::IsNull;
@@ -746,7 +747,16 @@ impl Program {
                 DType::Utf8(_) | DType::Binary(_) | DType::Primitive(..) | DType::Bool(_)
             )
             && self.only_validity(index, false);
-        wanted.byte_kernel = matches!(
+        wanted.decode.projected = index < self.query.projected
+            && matches!(&self.query.projection, Some((_, Output::Project(expr))) if expr.is_root() || (expr.is::<Pack>() && expr.children().iter().all(|e|e.pure_field_path().is_some()) && expr.children().iter().filter(|e| self.query.columns[index].matches(e)).count()==1))
+            && !self
+                .query
+                .conditions
+                .iter()
+                .any(|test| test.input.columns.contains(&index))
+            && self.query.top.is_none()
+            && self.query.unnest.is_none();
+        wanted.decode.byte_kernel = matches!(
             self.query.columns[index].dtype,
             DType::Utf8(_) | DType::Binary(_)
         ) && (matches!(&self.query.projection, Some((_, Output::Project(expr)))

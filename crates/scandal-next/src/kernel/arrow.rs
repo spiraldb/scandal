@@ -1,4 +1,5 @@
 //! Export a projected struct into the host's Arrow fields.
+use crate::destination::{Packed, PackedData};
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef as ArrowArray, Decimal128Array, StructArray};
@@ -110,14 +111,14 @@ fn direct(
                 DecimalType::I64 => widen!(i64),
                 _ => return None,
             };
-            Some(
+            Some(out.and_then(|out| {
                 Decimal128Array::new(out.into_arrow_scalar_buffer(), None)
                     .with_precision_and_scale(*precision, *scale)
                     .map(|values| Arc::new(values) as ArrowArray)
-                    .map_err(Into::into),
-            )
+                    .map_err(Into::into)
+            }))
         }
-        (DType::Primitive(p, _), dt) if array.is::<Chunked>() => {
+        (DType::Primitive(p, _), dt) if array.is::<Chunked>() || array.is::<Packed>() => {
             macro_rules! primitive {
                 ($t:ty, $array:ty) => {{
                     let out = collect(
@@ -132,10 +133,9 @@ fn direct(
                         },
                         std::convert::identity,
                     )?;
-                    Some(Ok(Arc::new(<$array>::new(
-                        out.into_arrow_scalar_buffer(),
-                        None,
-                    ))))
+                    Some(out.map(|out| {
+                        Arc::new(<$array>::new(out.into_arrow_scalar_buffer(), None)) as ArrowArray
+                    }))
                 }};
             }
             match (p, dt) {
@@ -152,13 +152,26 @@ fn direct(
     }
 }
 
+enum Indices {
+    Expanded(Buffer<u32>),
+    Packed(PackedData),
+}
+
 fn collect<T: Copy, U: Copy + 'static>(
     array: &ArrayRef,
     alloc: &BufferAllocatorRef,
     buffer: impl Fn(&ArrayRef) -> Option<Buffer<T>>,
     convert: impl Fn(T) -> U + Copy,
-) -> Option<Buffer<U>> {
+) -> Option<VortexResult<Buffer<U>>> {
     let page = |part: &ArrayRef| {
+        if let Some(packed) = part.as_opt::<Packed>()
+            && let [Some(entries)] = part.slots()
+        {
+            return Some((
+                buffer(entries)?,
+                Some(Indices::Packed(packed.data().clone())),
+            ));
+        }
         let (values, codes) = if let Some(d) = part.as_opt::<Dict>() {
             let codes = d.codes().as_opt::<Primitive>()?;
             if codes.ptype() != PType::U32
@@ -170,7 +183,10 @@ fn collect<T: Copy, U: Copy + 'static>(
             if !all_valid(d.values()) {
                 return None;
             }
-            (buffer(d.values())?, Some(codes.to_buffer::<u32>()))
+            (
+                buffer(d.values())?,
+                Some(Indices::Expanded(codes.to_buffer::<u32>())),
+            )
         } else {
             if !all_valid(part) {
                 return None;
@@ -187,19 +203,31 @@ fn collect<T: Copy, U: Copy + 'static>(
     let mut out = alloc.with_capacity(array.len());
     for (entries, codes) in pages {
         let values = entries.as_slice();
-        if let Some(codes) = codes {
-            out.try_extend_trusted(
-                codes
-                    .as_slice()
-                    .iter()
-                    .map(|&index| values.get(index as usize).copied().map(convert).ok_or(())),
-            )
-            .ok()?;
+        if let Some(Indices::Packed(packed)) = codes {
+            if let Err(error) = packed.append(&mut out, |idx| {
+                values.get(idx as usize).copied().map(convert)
+            }) {
+                return Some(Err(error));
+            }
+        } else if let Some(Indices::Expanded(codes)) = codes {
+            if out
+                .try_extend_trusted(
+                    codes
+                        .as_slice()
+                        .iter()
+                        .map(|&index| values.get(index as usize).copied().map(convert).ok_or(())),
+                )
+                .is_err()
+            {
+                return Some(Err(vortex_error::vortex_err!(
+                    "dictionary index out of bounds"
+                )));
+            }
         } else {
             out.extend_trusted(values.iter().copied().map(convert));
         }
     }
-    Some(out.freeze())
+    Some(Ok(out.freeze()))
 }
 
 fn all_valid(array: &ArrayRef) -> bool {

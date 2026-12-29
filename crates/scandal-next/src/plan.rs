@@ -522,12 +522,12 @@ pub trait ErasedCodec: Any + Send + Sync {
     fn open_erased(&self, part: u32, layout: u32, inputs: &Inputs) -> VortexResult<Step<Opened>>;
     /// Selected rows of consecutive leaves as one array.
     fn decode_erased(&self, run: &[Piece], ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-        self.decode_projected(run, false, ctx)
+        self.decode_projected(run, Decode::default(), ctx)
     }
     fn decode_projected(
         &self,
         run: &[Piece],
-        byte_kernel: bool,
+        decode: Decode,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef>;
 }
@@ -586,13 +586,24 @@ pub trait Codec: Send + Sync + 'static {
 pub type Bound<'a, R> = <R as Requests>::Bound<'a>;
 pub type Opening<C> = Step<<C as Codec>::Opened, <<C as Codec>::Inputs as Requests>::More>;
 
-pub struct Run<'a, T>(&'a [Piece], PhantomData<T>, bool);
+/// Work the consumer can perform directly on the page.
+#[derive(Clone, Copy, Default)]
+pub struct Decode {
+    pub(crate) byte_kernel: bool,
+    pub(crate) projected: bool,
+}
+pub struct Run<'a, T>(&'a [Piece], PhantomData<T>, Decode);
 
 impl<'a, T: 'static> Run<'a, T> {
     /// A byte length or pattern test can use page bytes. A codec may retain its
     /// original bytes to answer that expression, but must still support all reads.
     pub fn reads_page_bytes(&self) -> bool {
-        self.2
+        self.2.byte_kernel
+    }
+
+    /// The consumer accepts deferred output until it supplies a destination.
+    pub fn projected(&self) -> bool {
+        self.2.projected
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Piece<&'a T>> {
@@ -630,10 +641,10 @@ impl<C: Codec> ErasedCodec for C {
     fn decode_projected(
         &self,
         run: &[Piece],
-        byte_kernel: bool,
+        decode: Decode,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let array = self.decode(Run(run, PhantomData, byte_kernel), ctx)?;
+        let array = self.decode(Run(run, PhantomData, decode), ctx)?;
         let expected = self.dtype();
         vortex_ensure!(
             array.dtype() == &expected,
@@ -682,10 +693,10 @@ impl ErasedCodec for Whole {
     fn decode_projected(
         &self,
         run: &[Piece],
-        byte_kernel: bool,
+        decode: Decode,
         _: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let run = Run(run, PhantomData::<ArrayRef>, byte_kernel);
+        let run = Run(run, PhantomData::<ArrayRef>, decode);
         let mut pieces = run.iter();
         let select = |piece: Piece<&ArrayRef>| {
             let array = piece

@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::pages::HybridRleDecoder;
 use crate::pages::array_reader::try_decode_flat_column_via_array_reader;
 use crate::pages::decompress::FastPageDecompressor;
 use crate::pages::vortex_page::decode::{
@@ -14,6 +15,7 @@ use bytes::Bytes;
 use parquet::basic::{Encoding, PageType, Type as PhysicalType};
 use parquet::file::metadata::ColumnChunkMetaData;
 use parquet::schema::types::ColumnDescPtr;
+use scandal_next::destination::{EncodedPage, Packed};
 use scandal_next::plan::RowSet;
 use scandal_next::plan::{
     Bound, Buffer, Cell, Codec, ColumnPlan as Plan, Opening, Piece, Run, Span, Step,
@@ -387,6 +389,21 @@ impl Codec for Pages {
     }
 
     fn decode(&self, run: Run<'_, Page>, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        if self.codes
+            && run.projected()
+            && run
+                .iter()
+                .all(|p| p.opened.validity.is_all_present() && p.rows.start == 0)
+        {
+            let pages = run
+                .iter()
+                .map(|p| EncodedPage {
+                    bytes: ByteBuffer::from(p.opened.values.clone()),
+                    selection: p.mask,
+                })
+                .collect();
+            return Packed::encode(HybridRleDecoder, pages, self.dtype.clone());
+        }
         // Keep the physical page boundaries for byte kernels. A
         // promoted column still needs the ordinary conversion below.
         if run.reads_page_bytes()

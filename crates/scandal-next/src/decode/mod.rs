@@ -507,7 +507,14 @@ impl<'a, W> Arrived<'a, W> {
                     self.chunk(codes, *base, rows, wanted, ctx)?
                 };
                 match codes.zip(entries.map(|v| v.downcast::<Dictionary>().unwrap())) {
-                    Some((codes, dict)) => Some(dict.select(dict.checked(codes, ctx)?)?),
+                    Some((codes, dict)) => {
+                        if let Some(array) = crate::destination::Packed::bind(&codes, &dict.array)?
+                        {
+                            Some(array)
+                        } else {
+                            Some(dict.select(dict.checked(codes, ctx)?)?)
+                        }
+                    }
                     None => None,
                 }
             }
@@ -562,16 +569,22 @@ impl<'a, W> Arrived<'a, W> {
                 crate::counters::codec();
                 let array = first
                     .codec()
-                    .decode_projected(&pieces, wanted.byte_kernel, ctx)?;
+                    .decode_projected(&pieces, wanted.decode, ctx)?;
                 vortex_ensure!(
                     array.dtype() == plan.dtype() && array.len() == count,
                     "invalid decoded page"
                 );
-                Some(if anywhere || wanted.byte_kernel || wanted.validity_only {
-                    array
-                } else {
-                    array.execute::<Canonical>(ctx)?.into_array()
-                })
+                Some(
+                    if anywhere
+                        || wanted.decode.byte_kernel
+                        || wanted.validity_only
+                        || array.is::<crate::destination::Packed>()
+                    {
+                        array
+                    } else {
+                        array.execute::<Canonical>(ctx)?.into_array()
+                    },
+                )
             }
             Shape::List { .. } => self.lists(plan, None, *base, rows, wanted, ctx)?,
             Shape::Struct { .. } => self.fields(plan, *base, rows, wanted, ctx)?,
