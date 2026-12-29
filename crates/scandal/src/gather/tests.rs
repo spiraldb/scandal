@@ -1,7 +1,10 @@
 use super::*;
+use crate::fields::Path;
+use crate::plan::FieldOrdinal;
 use crate::plan::{
     Bound, Cell, Children, Codec, ColumnPlan, Directory, Object, Opening, Run, Step,
 };
+use crate::scan::{Progress, Query, Scan, Wanted};
 use crate::seam::Load;
 use crate::values::Store;
 use scandal_core::Estimate;
@@ -1850,5 +1853,79 @@ fn invalid_views_hidden_by_flags_across_pages() -> VortexResult<()> {
             valid.then_some(2)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn flags_and_child_inputs_share_the_first_round() -> VortexResult<()> {
+    let span = |offset| Span {
+        object: 0,
+        offset,
+        len: 1,
+    };
+    let bits = Arc::new(ColumnPlan::array(
+        2,
+        DType::Bool(NonNullable),
+        span(0),
+        |_| Ok(vortex_array::arrays::BoolArray::from_iter([true, false]).into_array()),
+    ));
+    let ints =
+        |a: &[u64]| ColumnPlan::resident(PrimitiveArray::from_iter(a.iter().copied()).into_array());
+    let values = ints(&[11, 12]);
+    let ty = values.dtype().clone();
+    let keys = Arc::new(ColumnPlan::array(2, ty.clone(), span(1000000), |_| {
+        Ok(PrimitiveArray::from_iter([0u64, 99]).into_array())
+    }));
+    let lists = ColumnPlan::list(
+        DType::list(ty.clone(), NonNullable),
+        keys.clone(),
+        values.clone(),
+        Some(ints(&[1, 99])),
+    )?;
+    let dict = ColumnPlan::dict(keys.clone(), values)?;
+    let packed = ColumnPlan::packed(
+        2,
+        ty.clone(),
+        Cell::read(span(1000000), move |_| {
+            Ok(Step::Ready(
+                ColumnPlan::resident(PrimitiveArray::from_iter([0u64, 2]).into_array()),
+                0,
+            ))
+        }),
+    );
+    let concat = ColumnPlan::concat(ty, vec![keys])?;
+    let mut first = vec![];
+    for child in [lists, dict, packed, concat] {
+        let col = ColumnPlan::nullable(Arc::new(child), bits.clone())?;
+        let mut config = Config::new(crate::session::new_scan_session());
+        config.reads = 8;
+        let g = one_column(Arc::new(col), config);
+        let q = Query {
+            rows: None,
+            ordered: true,
+            filter: None,
+            wanted: Wanted::All,
+            emit: Path::project(g.plan.dtype(), vec![FieldOrdinal(0).into()])?,
+        };
+        let mut config = Config::new(crate::session::new_scan_session());
+        config.reads = 8;
+        let scan = Scan::open(g.plan.clone(), q, config)?;
+        let mut worker = scan.worker();
+        while matches!(worker.step(|| 0)?, Progress::Continue) {}
+        let reads: Vec<_> = std::iter::from_fn(|| scan.next_read(0)).collect();
+        assert_eq!(reads.len(), 2);
+        for r in reads {
+            r.complete(1, Ok(vec![0].into()));
+        }
+        g.announce(0, Arc::from([0, 1]))?;
+        g.end();
+        while g.turn()? {}
+        let reads: Vec<_> = std::iter::from_fn(|| g.next_read(0)).collect();
+        first.push(reads.len());
+        for read in reads {
+            read.complete(1, Ok(vec![0].into()));
+        }
+    }
+    assert_eq!(first, [2; 4]);
     Ok(())
 }

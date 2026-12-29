@@ -5,8 +5,9 @@ use vortex_error::VortexResult;
 use vortex_expr::{Lambda, pack, root, var};
 use vortex_functions::expr::{list_contains, list_transform};
 
-struct Flags;
-impl Codec for Flags {
+use vortex_array::arrays::{ListViewArray, listview::ListViewArraySlotsExt};
+struct CountFlags(Arc<AtomicI64>);
+impl Codec for CountFlags {
     type Inputs = Cell<ArrayRef>;
     type Opened = Arc<ArrayRef>;
     fn dtype(&self) -> DType {
@@ -16,11 +17,18 @@ impl Codec for Flags {
         Ok(Step::Ready(flags, 0))
     }
     fn decode(&self, run: Run<'_, Self::Opened>, _: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.0.fetch_add(1, Relaxed);
         assert!(
             !run.projected() && !run.reads_page_bytes(),
             "a flag must be usable before delivery"
         );
-        Ok(run.iter().next().unwrap().opened.as_ref().clone())
+        let piece = run.iter().next().unwrap();
+        piece
+            .opened
+            .as_ref()
+            .clone()
+            .slice(piece.rows.start as usize..piece.rows.end as usize)?
+            .filter(piece.mask)
     }
 }
 
@@ -137,7 +145,7 @@ pub(super) fn case(seed: u64) -> VortexResult<()> {
         let valid = if mode == 6 {
             Arc::new(ColumnPlan::leaf(
                 n as u64,
-                Arc::new(Flags).leaf(0, Cell::ready(f)),
+                Arc::new(CountFlags(Arc::default())).leaf(0, Cell::ready(f)),
             ))
         } else {
             ColumnPlan::resident(f)
@@ -204,6 +212,90 @@ fn shared_flags(n: u64) -> VortexResult<()> {
     for (i, v) in result.iter().enumerate() {
         let x = i as u64 % n;
         assert_eq!(v.as_primitive().as_::<u64>(), (x != 0).then_some(x));
+    }
+    Ok(())
+}
+
+#[test]
+fn nullable_leaf_reads_parent_flags_once() -> VortexResult<()> {
+    let count = Arc::new(AtomicI64::new(0));
+    let flags = |values: [bool; 3]| {
+        let calls = count.clone();
+        Arc::new(ColumnPlan::leaf(
+            3,
+            Arc::new(CountFlags(calls))
+                .leaf(0, Cell::ready(BoolArray::from_iter(values).into_array())),
+        ))
+    };
+    let values = PrimitiveArray::from_iter(0..3u64);
+    let x = Arc::new(ColumnPlan::nullable(
+        ColumnPlan::resident(values.clone().into_array()),
+        flags([true, true, false]),
+    )?);
+    let s = ColumnPlan::structure(
+        3,
+        schema(&["x"], std::slice::from_ref(&x), Nullability::Nullable),
+        Children::resident(vec![x]),
+        Some(flags([true, false, true])),
+    )?;
+    let plan = group(&["s"], vec![Arc::new(s)]);
+    let emit = Path::project(
+        plan.dtype(),
+        vec![Path::from(&[FieldOrdinal(0), FieldOrdinal(0)][..])],
+    )?;
+    let q = Query {
+        rows: None,
+        ordered: true,
+        filter: None,
+        wanted: Wanted::All,
+        emit,
+    };
+    let answer = image::scan(plan, q, &SESSION, Default::default(), |_, _| unreachable!())?;
+    let ctx = &mut ExecutionCtx::new(SESSION.clone());
+    let out = answer.batches[0]
+        .array
+        .clone()
+        .execute::<StructArray>(ctx)?
+        .unmasked_field(0)
+        .clone()
+        .execute::<PrimitiveArray>(ctx)?;
+    assert_eq!(
+        out.validity()?
+            .execute_mask(3, ctx)?
+            .iter()
+            .collect::<Vec<_>>(),
+        [true, false, false]
+    );
+    assert_eq!(
+        out.as_slice::<u64>().as_ptr(),
+        values.as_slice::<u64>().as_ptr()
+    );
+    assert_eq!(count.load(Relaxed), 2);
+    Ok(())
+}
+
+#[test]
+fn null_lists_have_empty_ranges() -> VortexResult<()> {
+    let x = list(ints([0, 1000, 1000, 1000, 1001]), ints(0..1001), None)?;
+    let col = nested(x, vec![true, false, false, true]);
+    let values = scandal::seam::load(&col.array_value()?, &SESSION, |_| unreachable!())?;
+    let ctx = &mut ExecutionCtx::new(SESSION.clone());
+    let a = values
+        .as_ref()
+        .clone()
+        .execute::<StructArray>(ctx)?
+        .unmasked_field(0)
+        .clone()
+        .execute::<ListViewArray>(ctx)?;
+    assert_eq!(a.elements().len(), 1001);
+    for i in [1, 2] {
+        assert_eq!(
+            a.sizes()
+                .execute_scalar(i, ctx)?
+                .as_primitive()
+                .as_::<u64>(),
+            Some(0)
+        );
     }
     Ok(())
 }

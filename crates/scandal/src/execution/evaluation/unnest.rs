@@ -107,9 +107,7 @@ impl BoundQuery {
                         masks: unnest.masks.clone(),
                         keep: unnest.keep.as_ref(),
                         limit,
-                        membership: None,
-                        decode: Default::default(),
-                        validity_only: false,
+                        ..Default::default()
                     };
                 }
                 // The name of the list means the element there.
