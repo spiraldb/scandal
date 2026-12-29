@@ -2,6 +2,7 @@
 //! lexicographic order. A predicate always sees one complete tuple.
 use crate::kernel::RowSet;
 use arc_swap::ArcSwapOption;
+use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -385,6 +386,23 @@ pub(crate) struct Best {
 }
 
 impl Best {
+    // Any k distinct rows prove an inclusive cutoff. Each seat visits
+    // disjoint stretches, so a busy seat can simply be omitted.
+    pub fn tighten(order: &Order, seats: &[Mutex<Self>], ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        let k = order.k() as usize;
+        let mut rows = vec![];
+        for seat in seats {
+            if let Some(best) = seat.try_lock() {
+                rows.extend(best.rows.iter().take(k).cloned());
+            }
+        }
+        if k > 0 && rows.len() > k {
+            let (_, cut, _) = rows.select_nth_unstable_by(k - 1, |a, b| a.key().cmp(b.key()));
+            order.publish(cut, ctx)?;
+        }
+        Ok(())
+    }
+
     pub fn enter(
         &mut self,
         order: &Order,

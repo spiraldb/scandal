@@ -69,14 +69,15 @@ pub(in super::super) fn bounds(
     Some((low, high))
 }
 
-/// Missing evidence is no reason to move. Where every interval has a
-/// common point, choosing by an extreme alone can only be a guess.
-pub(in super::super) fn sort<T>(runs: &mut [(Option<Bounds>, T)]) {
+/// Even overlapping zones can distinguish a short ranking. When there
+/// are more known extremes than places, try the most promising ones first.
+pub(in super::super) fn sort<T>(program: &Program, runs: &mut [(Option<Bounds>, T)]) {
+    let places = program.query.top.as_ref().map_or(u64::MAX, |top| top.k());
     for known in runs.split_mut(|r| r.0.is_none()) {
         let Some(best_end) = known.iter().map(|r| &r.0.as_ref().unwrap().1).min() else {
             continue;
         };
-        if known.iter().any(|r| &r.0.as_ref().unwrap().0 > best_end) {
+        if known.len() as u64 > places || known.iter().any(|r| &r.0.as_ref().unwrap().0 > best_end) {
             known.sort_by(|a, b| a.0.as_ref().unwrap().0.cmp(&b.0.as_ref().unwrap().0));
         }
     }
@@ -127,7 +128,7 @@ impl Scheduler {
                 start = i + 1;
             }
         }
-        sort(&mut runs);
+        sort(&self.program, &mut runs);
         if runs
             .iter()
             .map(|(_, (g, range))| (*g, range.start))
